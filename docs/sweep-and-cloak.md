@@ -254,6 +254,34 @@ prismor sweep --purge             # redact with no vault backup (no recovery)
 Run `prismor sweep` dry first; if something looks like a false positive, check
 the cloak pattern list before reaching for `--purge`.
 
+### Forgot the vault passphrase?
+
+Once a vault exists, `--redact` and `--clean` ask for its passphrase:
+
+![prismor sweep asking for the vault passphrase](sweep-and-cloak/vault-passphrase.png)
+
+The passphrase is not stored anywhere and cannot be recovered or reset. Values
+already in that vault stay locked unless you remember it.
+
+1. Press `Ctrl+C`. A wrong passphrase changes no files, so you can also try the
+   one in your password manager first.
+2. Rename the old vault. Do not delete it, in case you remember the passphrase later:
+
+   ```bash
+   mv ~/.prismor/sweep.vault.enc ~/.prismor/sweep.vault.old.enc
+   ```
+
+3. Run `prismor sweep --redact` again. It asks you to choose a new passphrase.
+
+If you need a locked key and have no other copy, create a new one at the
+provider and revoke the old one.
+
+**For better durability**, do not rely on the sweep vault as the only copy of a
+key you still use. On Prismor Enterprise, an admin can hold it in the
+[org vault](#from-your-org-console), which syncs it back to enrolled devices.
+The org vault does not unlock a sweep vault, and its values cannot be read back
+from the console, so keep your own master copy in a secret manager.
+
 ---
 
 ## See also
