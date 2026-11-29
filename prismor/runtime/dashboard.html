@@ -2330,6 +2330,7 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .tok-stats .kpi-big { font-size: 24px; margin: 10px 0 6px; }
   .tok-sub-title { margin: 18px 0 8px; }
   .tok-src { color: var(--muted); font-size: 11px; }
+  .tok-share { height: 8px; border-radius: 4px; background: var(--accent, #4f6bed); min-width: 2px; }
   .sess-cost { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; margin-left: 4px; }
   @media (max-width: 720px) { .tok-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; } }
   .kpi-big { font-size: 32px; font-weight: 500; letter-spacing: -.02em; color: var(--ink); margin: 16px 0 12px; line-height: 1; font-variant-numeric: tabular-nums; }
@@ -3688,6 +3689,21 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
         <tbody id="tokModelBody"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
       </table>
     </div>
+    <div class="bar tok-sub-title">
+      <div class="kpi-label">Usage by
+        <select id="tokBy" class="fsel" onchange="loadTokenBreakdown()" title="Group the window's usage">
+          <option value="day">day</option><option value="week">week</option><option value="month">month</option>
+          <option value="project">project</option><option value="agent">agent</option>
+        </select>
+      </div>
+      <div class="kpi-sub" id="tokBySub"></div>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead><tr><th id="tokByHead">Day</th><th style="width:34%">Share of cost</th><th class="right">Turns</th><th class="right">Tokens</th><th class="right">Est. cost</th></tr></thead>
+        <tbody id="tokByBody"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
+      </table>
+    </div>
     <div class="kpi-label tok-sub-title" title="Approximate: characters of tool output divided by four. Works for every agent, including ones Prismor cannot read real usage for.">Largest tool outputs · approx. <i class="help">?</i></div>
     <div style="overflow-x:auto">
       <table>
@@ -4037,6 +4053,7 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
             <th data-col="workspace">Workspace<span class="sort-ind">↕</span></th>
             <th data-col="riskScore">Risk Score<span class="sort-ind">↕</span></th>
             <th data-col="findingsCount" class="right">Findings<span class="sort-ind">↕</span></th>
+            <th class="right" title="Estimated at list prices from the session's transcript or proxy calls. A subscription plan is billed differently.">Est. cost</th>
             <th data-col="updatedAt">Last Active<span class="sort-ind">↕</span></th>
           </tr>
         </thead>
@@ -8348,7 +8365,7 @@ async function loadSessions() {
 function renderSessions(rows) {
   const tbody=document.getElementById('sessBody');
   renderOverviewSessions(rows.slice(0, 5));
-  if(!rows.length){tbody.innerHTML='<tr><td colspan="7" class="empty">'+(sessFiltersActive()?'No sessions match these filters.':'No sessions yet')+'</td></tr>';return;}
+  if(!rows.length){tbody.innerHTML='<tr><td colspan="8" class="empty">'+(sessFiltersActive()?'No sessions match these filters.':'No sessions yet')+'</td></tr>';return;}
   tbody.innerHTML=rows.map(s=>{
     const rc=riskClass(s.riskScore);
     const srcCls=s.source==='supply_chain'?'supply':'';
@@ -8360,9 +8377,17 @@ function renderSessions(rows) {
       '<td style="color:var(--gray-500)" title="'+safeAttr(s.workspace || '')+'">'+safe(s.workspaceName || workspaceName(s.workspace))+'</td>'+
       '<td><div class="risk-wrap"><div class="risk-bar"><div class="risk-fill '+rc+'" style="width:'+s.riskScore+'%"></div></div><span class="risk-num">'+s.riskScore+'</span></div></td>'+
       '<td class="right"'+(s.findingsCount>0?' style="color:var(--pink-600);font-weight:600"':'')+'>'+s.findingsCount+'</td>'+
+      '<td class="right">'+sessCostCell(s)+'</td>'+
       '<td>'+tsCell(s.updatedAt,s.updatedAtAbs)+'</td>'+
     '</tr>';
   }).join('');
+}
+// "–" with a reason, never $0: no usage found and no known price are not free.
+function sessCostCell(s){
+  if(!s.costKnown) return '<span style="color:var(--gray-400)" title="No token usage on this machine for this session (this agent\'s usage is not readable)">–</span>';
+  const tip=fmtNum(s.costTurns||0)+' model turns · '+fmtTok(s.costTokens||0)+' tokens';
+  if(s.costUsd===null||s.costUsd===undefined) return '<span title="'+safeAttr(tip+' · no known price for its model')+'">not priced</span>';
+  return '<span title="'+safeAttr(tip)+'">'+fmtUsd(s.costUsd)+'</span>';
 }
 function sessionStatusMarkup(s) {
   if ((s.findingsCount || 0) > 0) {
@@ -8822,12 +8847,13 @@ const TOK_SOURCE = {reported: 'charged, as reported by the provider', openrouter
   litellm: 'provider list price', override: 'your pricing.json', snapshot: 'built-in price snapshot (prices not fetched yet)',
   mixed: 'reported and list prices'};
 async function loadTokens(){
+  loadTokenBreakdown();
   const set = (id, html) => { document.getElementById(id).innerHTML = html; };
   try{
     const days = document.getElementById('globalDays').value;
     const d = await apiFetch('/api/tokens?days=' + days, {timeoutMs: 60000});
     const all = d.byModel || [], models = _tokAll ? all : all.slice(0, OVERVIEW_ROWS);
-    set('tokSub', 'Real usage from Claude Code and Codex transcripts and calls through <code>prismor proxy</code>. ' +
+    set('tokSub', 'Real usage from Claude Code, Codex, Copilot CLI, Gemini CLI and OpenCode logs, and calls through <code>prismor proxy</code>. ' +
       'Other agents show only the tool-output estimate below.');
     set('tokUsd', fmtUsd(d.usd));
     const unp = d.unpriced || [];
@@ -8860,6 +8886,33 @@ async function loadTokens(){
   }catch(e){
     set('tokSub', 'Failed to load: ' + safe(e.message));
     set('tokModelBody', '<tr><td colspan="7" class="empty">–</td></tr>');
+  }
+}
+
+async function loadTokenBreakdown(){
+  const body = document.getElementById('tokByBody');
+  const by = document.getElementById('tokBy').value;
+  document.getElementById('tokByHead').textContent = {day:'Day', week:'Week of', month:'Month', project:'Project', agent:'Agent'}[by];
+  try{
+    const days = document.getElementById('globalDays').value;
+    const d = await apiFetch('/api/tokens?by=' + by + '&days=' + days, {timeoutMs: 60000});
+    const rows = d.rows || [];
+    // Newest period first; projects and agents arrive costliest first.
+    if (['day','week','month'].includes(by)) rows.reverse();
+    const top = Math.max(0, ...rows.map(r => r.usd || 0));
+    document.getElementById('tokBySub').textContent = d.since + ' to ' + d.until + ' · ' + fmtUsd(d.usd) + ' total';
+    body.innerHTML = rows.length ? rows.map(r => {
+      const tok = r.input + r.output + r.cache_read + r.cache_5m + r.cache_1h;
+      const pct = top && r.usd ? Math.max(1, Math.round(r.usd / top * 100)) : 0;
+      const label = by === 'project' ? shortId(r.key, 48) : r.key;
+      return '<tr><td><code title="' + safeAttr(r.key) + '">' + safe(label) + '</code></td>' +
+        '<td>' + (pct ? '<div class="tok-share" style="width:' + pct + '%"></div>' : '') + '</td>' +
+        '<td class="right">' + fmtNum(r.turns) + '</td>' +
+        '<td class="right">' + fmtTok(tok) + '</td>' +
+        '<td class="right">' + (r.usd === null ? '<span title="No price known for these models">–</span>' : fmtUsd(r.usd)) + '</td></tr>';
+    }).join('') : '<tr><td colspan="5" class="empty">No model usage recorded in this window.</td></tr>';
+  }catch(e){
+    body.innerHTML = '<tr><td colspan="5" class="empty">Failed to load: ' + safe(e.message) + '</td></tr>';
   }
 }
 
@@ -9229,6 +9282,7 @@ function renderSessionControl(items, workspace) {
           '<span class="agent-pill link" onclick="openAgentView(\'' + safeAttr(s.agent||'') + '\')">' + agentIcon(s.agent) + safe(s.agent||'?') + '</span>' +
         '</div>' +
         '<div class="sess-ws" title="' + safeAttr(ws) + '">' + safe(wsLabel || ws) + ' · last active ' + (s.updatedAt||'-') +
+          (s.costKnown ? ' · ' + sessCostCell(s) + (s.costUsd != null ? ' est.' : '') : '') +
           (s.title ? ' · <span class="dev-mono">' + safe(shortId(sessId, 13)) + '</span>' : '') + '</div>' +
         '<div id="' + detailId + '" class="sess-detail"></div>' +
       '</div>' +

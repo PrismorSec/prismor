@@ -535,7 +535,7 @@ rules:
     when: "rate.error != null"
     action: block
 
-  # settings.models / settings.spend_budgets (see docs/spend-budgets.md).
+  # settings.models / settings.spend_budgets (see docs/prismor-runtime.md#allowed-models-and-spend-budgets).
   # Like the rate limit, select these in enforce mode to block.
   - id: model-not-allowed
     severity: HIGH
