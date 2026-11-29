@@ -315,6 +315,25 @@ def _is_separator(bare: str, k: int) -> bool:
     return True
 
 
+# A wrapper in front of grep only changes who runs it: `sudo grep "a|b" log`
+# searches text exactly like the bare grep does (#1048). Only grep is unwrapped,
+# and only past flags that cannot start a shell (`sudo -s`/`-i` can), so any
+# other shape keeps the wrapper and stays an interpreter.
+_WRAPPED_GREP = re.compile(
+    r"(?P<lead>(?:^|[;|&(\n])[ \t]*)"
+    r"(?:(?:(?:sudo|doas)(?:[ \t]+(?:-[nEHkS]+|-[ug][ \t]+[\w.-]+))*"
+    r"|env|nohup|timeout[ \t]+\d+[smhd]?|(?:LANG|LC_[A-Z]+)=[\w.-]*)[ \t]+)+"
+    r"(?=[ef]?grep(?:\s|$))"
+)
+
+
+def _unwrap_grep(bare: str) -> str:
+    """Blank wrappers in front of a grep, keeping every offset where it was."""
+    return _WRAPPED_GREP.sub(
+        lambda m: m["lead"] + " " * (len(m[0]) - len(m["lead"])), bare
+    )
+
+
 def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
     """True when the match lies wholly inside inert text.
 
@@ -347,7 +366,7 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
     # script body would otherwise open a span that swallows the rest of the
     # command, hiding a trailing ``; python3 x.py`` from the interpreter check.
     spans = quoted_spans(_blank(command, hspans))
-    bare = _blank(_outside_quotes(command, spans), hspans)
+    bare = _unwrap_grep(_blank(_outside_quotes(command, spans), hspans))
 
     lead, trimmed = match_start, match_end
     while lead < trimmed and command[lead].isspace():
