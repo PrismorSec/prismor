@@ -1912,6 +1912,17 @@ def main(argv: Optional[List[str]] = None) -> None:
             emit(payload, as_json=args.json, formatter=format_session_tokens)
             return
         show_all = getattr(args, "all", False)
+        if args.by or args.since or args.until:
+            from prismor.runtime.token_usage import token_breakdown
+            try:
+                payload = token_breakdown(args.by or "day", since=args.since, until=args.until,
+                                          workspace=None if show_all else workspace)
+            except ValueError as exc:
+                print(f"prismor tokens: {exc}", file=sys.stderr)
+                sys.exit(2)
+            payload["scope"] = "all workspaces" if show_all else "this workspace"
+            emit(payload, as_json=args.json, formatter=format_token_breakdown)
+            return
         from prismor.runtime.token_usage import token_stats
         payload = token_stats(None if show_all else workspace, hours=args.hours)
         payload.update(hours=args.hours, scope="all workspaces" if show_all else "this workspace")
@@ -2096,6 +2107,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             try:
                 from prismor.runtime.hooks import payload_session_id
                 _sid = payload_session_id(args.agent, payload, workspace)
+                from prismor.runtime.token_usage import record_turn_end
+                record_turn_end(workspace, _sid, args.agent, payload)
                 # Background-task notifications the desktop app queued without
                 # a UserPromptSubmit hook: recorded before the turn's reply.
                 if args.agent == "claude":
@@ -2124,6 +2137,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         if str(payload.get("hook_event_name") or "") == "SubagentStop":
             try:
                 from prismor.runtime import subagents as _subagents
+                from prismor.runtime.token_usage import record_turn_end
+                record_turn_end(workspace, str(payload.get("session_id") or ""), args.agent, payload)
                 if _claim_hook_call(payload, args.agent):
                     _subagents.queue_notice(str(payload.get("session_id") or ""),
                                             _subagents.summary(payload))
@@ -5228,7 +5243,7 @@ def build_parser() -> argparse.ArgumentParser:
     # ── tokens ─────────────────────────────────────────────────────────
     tokens_parser = subparsers.add_parser(
         "tokens",
-        help="Show token usage and where it's going (Claude Code)",
+        help="Token usage and estimated cost: where it goes, and by day, week, month, model or project",
     )
     tokens_parser.add_argument("--workspace", help="Workspace path")
     tokens_parser.add_argument(
@@ -5237,6 +5252,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tokens_parser.add_argument("--hours", type=int, default=24, metavar="N", help="Look-back window in hours (default: 24)")
     tokens_parser.add_argument("--session", metavar="ID", help="Per-session usage and estimated cost (Claude Code / Codex)")
+    tokens_parser.add_argument("--by", choices=["day", "week", "month", "model", "project", "agent", "session"],
+                               help="Group usage and cost by this (default: day when --since or --until is set)")
+    tokens_parser.add_argument("--since", metavar="YYYY-MM-DD", help="First local day to include (default: 30 days ago)")
+    tokens_parser.add_argument("--until", metavar="YYYY-MM-DD", help="Last local day to include (default: today)")
     tokens_parser.add_argument("--json", action="store_true", help="Output raw JSON")
 
     # ── install-hooks ──────────────────────────────────────────────────
@@ -9273,7 +9292,43 @@ def format_session_tokens(payload: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_token_breakdown(payload: Dict[str, Any]) -> str:
+    from prismor.runtime.pricing import fmt_usd
+    by, rows = payload["by"], payload["rows"]
+    title = {"day": "Day", "week": "Week of", "month": "Month", "model": "Model",
+             "project": "Project", "agent": "Agent", "session": "Session"}[by]
+    lines = [f"Token usage by {by} — {payload['since']} to {payload['until']} ({payload.get('scope', 'this workspace')})",
+             "=" * 40]
+    if not rows:
+        lines.append("No token usage recorded in this range.")
+        return "\n".join(lines)
+    labels = [r["key"] if by != "project" else _short_home(r["key"]) for r in rows]
+    w = max(len(title), *(len(x) for x in labels))
+    w = min(w, 48)
+    lines.append(f"{title:<{w}}  {'Turns':>7}  {'Input':>8}  {'Output':>8}  {'Cache read':>10}  {'Cache write':>11}  {'Est. cost':>10}")
+    for label, r in zip(labels, rows):
+        if len(label) > w:
+            label = "..." + label[-(w - 3):]
+        lines.append(f"{label:<{w}}  {r['turns']:>7,}  {_k(r['input']):>8}  {_k(r['output']):>8}  "
+                     f"{_k(r['cache_read']):>10}  {_k(r['cache_5m'] + r['cache_1h']):>11}  {fmt_usd(r['usd']):>10}")
+    lines.append(f"{'Total':<{w}}  {payload['turns']:>7,}  {'':>8}  {'':>8}  {'':>10}  {'':>11}  {fmt_usd(payload['usd']):>10}")
+    if payload.get("unpriced"):
+        lines.append(f"Not priced (no known rate, left out of cost): {', '.join(payload['unpriced'])}")
+    lines.append("Estimated at list prices; a subscription plan is billed differently.")
+    return "\n".join(lines)
+
+
+def _k(n: int) -> str:
+    return f"{n / 1e9:.1f}B" if n >= 1e9 else f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.1f}k" if n >= 1e3 else str(n)
+
+
+def _short_home(path: str) -> str:
+    home = str(Path.home())
+    return "~" + path[len(home):] if path.startswith(home) else path
+
+
 def format_tokens(payload: Dict[str, Any]) -> str:
+    from prismor.runtime.pricing import fmt_usd
     hours = payload.get("hours", 24)
     lines = [
         f"Token usage — last {hours}h ({payload.get('scope', 'this workspace')})",
@@ -9288,7 +9343,15 @@ def format_tokens(payload: Dict[str, Any]) -> str:
             f"Cache read:     {payload['cacheReadTokens']:>12,}  ({hit_rate}% cache-hit rate)",
             f"Cache write:    {payload['cacheCreationTokens']:>12,}",
             f"Total:          {total_real:>12,}",
+            f"Est. cost:      {fmt_usd(payload.get('usd')):>12}"
+            + (f"  (not priced: {', '.join(payload['unpriced'])})" if payload.get("unpriced") else ""),
         ])
+        models = [m for m in payload.get("byModel", []) if m.get("turns")]
+        if models:
+            lines.extend(["", "By model", "-" * 8])
+            for m in models:
+                lines.append(f"  {m['model']:<32} {fmt_usd(m['usd']):>10}   {m['turns']:,} turns  "
+                             f"in {m['input']:,}  out {m['output']:,}")
         if hit_rate < 40:
             lines.append("")
             lines.append(

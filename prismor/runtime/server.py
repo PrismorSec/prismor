@@ -17,6 +17,7 @@ Read endpoints:
     GET /api/logs          → every event, filtered (?days&status&type&tool&server&agent&session&q&page&limit)
                              with facet counts, outcome totals and a volume histogram (logs.py)
     GET /api/spend         → spend today / this month, per model, budgets (?days)
+    GET /api/tokens?by=    → usage and cost by day|week|month|model|project|agent|session (?days)
     GET /api/logs/event    → one call in full, with its result and findings (?id=<ws>:<event id>&post=<ws>:<result id>)
     GET /api/supply-chain  → supply chain enforcement stats
     GET /api/workspaces    → registered workspaces + enrollment status
@@ -606,6 +607,29 @@ def project_policy_disables_floor(content: str) -> bool:
     return str(settings.get("selection", "")).lower() == "explicit"
 
 
+
+def _add_session_costs(items: list) -> None:
+    """Estimated cost per row of a sessions page: ``costUsd`` (None when the
+    model has no known price), ``costKnown`` (False when no usage was found
+    for the session, which is not $0), ``costTokens`` and ``costTurns``.
+    Each session's transcript is read once per server process and again
+    only when it changes, so a page of 20 stays cheap after the first load."""
+    from prismor.runtime.token_usage import _import_other_agents, backfill_session, sessions_cost
+    _import_other_agents()
+    for it in items:
+        try:
+            backfill_session(Path(it.get("workspace") or Path.cwd()), it["sessionId"])
+        except Exception:
+            pass
+    from prismor.runtime.token_usage import save_scan_stamps
+    save_scan_stamps()
+    costs = sessions_cost(Path.cwd(), [it["sessionId"] for it in items], backfill=False)
+    for it in items:
+        c = costs.get(it["sessionId"]) or {}
+        t = c.get("tokens") or {}
+        it.update(costKnown=bool(c.get("known")), costUsd=c.get("usd"),
+                  costTokens=sum(t.values()), costTurns=c.get("turns") or 0)
+
 class PrismorRequestHandler(BaseHTTPRequestHandler):
     """Minimal HTTP handler for the prismor dashboard API."""
 
@@ -934,6 +958,7 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                     min_risk=qint("min_risk", 0),
                     since_hours=qint("since_hours", 0),
                 )
+                _add_session_costs(data.get("items") or [])
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
                 return
@@ -1068,6 +1093,18 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(data)
                     return
                 days = max(1, qint("days", 1))
+                by = (qs.get("by") or [""])[0]
+                if by:
+                    from datetime import date, timedelta
+                    from prismor.runtime.token_usage import token_breakdown
+                    since = (date.today() - timedelta(days=days - 1)).isoformat()
+                    try:
+                        data = token_breakdown(by, since=since)
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, status=400)
+                        return
+                    self._send_json(data)
+                    return
                 from prismor.runtime.token_usage import token_stats
                 data = token_stats(hours=days * 24)
             except Exception as exc:
