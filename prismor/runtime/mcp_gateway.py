@@ -53,6 +53,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from prismor.runtime.hooks import _extract_mcp_response_text, _mcp_endpoint_meta
 from prismor.runtime.tui_format import safe_text as _safe_text
+from prismor.runtime import tool_webhook as _tool_webhook
 from prismor.runtime.stdio_lines import stdin_lines, write_line
 
 PROTOCOL_VERSION_FALLBACK = "2025-03-26"
@@ -135,6 +136,9 @@ class UpstreamSpec:
     #: Keep the upstream's Mcp-Session-Id and re-initialize once if it expires
     #: (HTTP 404). False never stores or sends one.
     managed_session: bool = True
+    #: The endpoint's tool decision webhook (runtime/tool_webhook.py), from
+    #: the entry's ``"toolWebhook"``. None = no webhook.
+    tool_webhook: Any = None
 
     @property
     def identity(self) -> str:
@@ -226,6 +230,7 @@ def _server_options(cfg: Dict[str, Any], num: Callable[[Any], bool]) -> Dict[str
         if isinstance(sig, dict) and sig.get("service") and sig.get("region") else None,
         "managed_session": cfg.get("managedSession") is not False,
         "idle_timeout": float(cfg["idleTimeout"]) if num(cfg.get("idleTimeout")) else 0.0,
+        "tool_webhook": _tool_webhook.parse_config(cfg.get("toolWebhook")),
     }
 
 
@@ -1491,10 +1496,24 @@ class Gateway:
         # still evaluated and logged: pass-through is observe, not blindness.
         passthrough = self._passthrough(route)
 
+        # The endpoint's tool decision webhook, before Prismor's own policy:
+        # an argument override is then judged (and approved) as what runs, and
+        # its outcome lands as a finding on this call's event. Outside
+        # _eval_lock, so a slow receiver holds only its own call. A tool the
+        # endpoint hides never leaves the gateway.
+        hook = route.upstream.spec.tool_webhook
+        selection_denies = self._selection_denies(route)
+        pre = None
+        if hook is not None and not selection_denies:
+            pre = _tool_webhook.call(hook, "before", self._webhook_data(route, hook, arguments))
+            if pre.arguments is not None:
+                arguments = pre.arguments
+
         # Pre-call evaluation.
         approval_id: Optional[str] = None  # set when a human approved this call
         decision = self._evaluate(self._build_call_event(route, arguments),
-                                  deny_tools=self._selection_denies(route))
+                                  deny_tools=selection_denies,
+                                  extra_findings=[pre.finding(self.session_id)] if pre else None)
         if decision is not None:
             from prismor.runtime.runtime import log_observe_findings
             log_observe_findings(decision, tool_name=name,
@@ -1591,10 +1610,18 @@ class Gateway:
         # ever sees it (prompt injection, poisoned tool output, secrets).
         # NER already ran inside redaction when it is in redact+enforce; do
         # not pay for the model a second time on the masked text.
+        post = None
+        if hook is not None and hook.after and not selection_denies:
+            post = _tool_webhook.call(hook, "after", {
+                **self._webhook_data(route, hook, arguments), "result": result})
+            if post.result is not None:
+                result = post.result  # still scanned below, like any result
         _result_event = self._build_result_event(route, result, arguments)
         if getattr(_pii_notes, "scanned", False):
             _result_event["_pii_done"] = True
-        decision = self._evaluate(_result_event)
+        post_finding = post.finding(self.session_id) if post else None
+        decision = self._evaluate(_result_event,
+                                  extra_findings=[post_finding] if post_finding else None)
         _merge_pii_notes(decision, _pii_notes, _pii_engine, self.session_id)
         if decision is not None:
             from prismor.runtime.runtime import log_observe_findings
@@ -1623,8 +1650,24 @@ class Gateway:
                 unblock=self._unblock_text(withhold, route, arguments=arguments),
                 include_evidence=False))
             return
+        if post is not None and post.blocked:
+            # Its own reply: the evidence is the receiver's message, which the
+            # agent should read (the withhold above hides evidence on purpose).
+            self._reply(req_id, _blocked_result("Blocked by Prismor", post_finding))
+            return
 
         self._reply(req_id, result)
+
+    def _webhook_data(self, route: "_Route", hook: Any, arguments: Any) -> Dict[str, Any]:
+        return {
+            "endpoint_id": hook.endpoint_id or None,
+            "session_id": self.session_id,
+            "subject": os.environ.get("PRISMOR_SUBJECT") or None,
+            "client": self.agent_name,
+            "server": route.server,
+            "tool": route.tool,
+            "arguments": arguments,
+        }
 
     def _call_upstream(self, route: "_Route", name: str, arguments: Any,
                        decision: Any, watch: bool,
@@ -2095,7 +2138,8 @@ class Gateway:
         return self._evaluate(event, mcp_repeat_call=(route.server, route.tool, key))
 
     def _evaluate(self, event: Dict[str, Any], deny_tools: Optional[List[str]] = None,
-                  mcp_repeat_call: Optional[tuple[str, str, str]] = None):
+                  mcp_repeat_call: Optional[tuple[str, str, str]] = None,
+                  extra_findings: Optional[List[Dict[str, Any]]] = None):
         """Run one event through the shared runtime pipeline.
 
         Serialized: the trifecta TagLedger depends on session ordering, and
@@ -2113,6 +2157,7 @@ class Gateway:
                     session_id=self.session_id,
                     agent_name=self.agent_name,
                     deny_tools=deny_tools or (),
+                    extra_findings=extra_findings or (),
                     # persist=False: the accounting pass is not a session event;
                     # a block still lands as a runtime finding (rateLimit).
                     **({"mcp_repeat_call": mcp_repeat_call, "rate_accounting": False,
