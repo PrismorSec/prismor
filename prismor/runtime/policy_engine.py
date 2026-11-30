@@ -4136,6 +4136,12 @@ class PolicyEngine:
                 match = rule.patterns.search(line.text)
                 if match is None:
                     continue
+                if line.tail and line.tail.startswith(line.text):
+                    # Seen with the lines after it, the match must still start
+                    # on this line: a loop that sleeps a few lines down is a poll.
+                    match = rule.patterns.search(line.tail, 0, len(line.tail))
+                    if match is None or match.start() >= len(line.text):
+                        continue
                 if self._is_allowlisted(rule.id, line.text):
                     continue
                 if is_inert_match(line.text, match.start(), match.end()):
