@@ -2734,6 +2734,40 @@ rules:
     guidance: "inspect saved work with `git stash list` and `git stash show` before deleting it."
     action: warn
 
+  - id: docker-push
+    severity: HIGH
+    category: change_control
+    title: Pushes a Docker image to a registry
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - |-
+        (?x-i:
+          \A(?=.*\bdocker\b)
+          # A shell -c argument can contain a list of commands.
+          (?:[ \t]*(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+(?:'(?=[^']*'\s*\Z)|"(?=[^"]*"\s*\Z)))?
+          # Skip earlier commands without treating separators in quotes or comments as commands.
+          (?:(?:[^\n;&|(`'"\\#]|\\.|(?<=[^\s;&|()])\#|'[^']*'|"(?:[^"\\]|\\.)*")*
+             (?:[\n;&|(`]|(?<![^\s;&|()])\#[^\n]*\n))*[ \t]*
+          (?:(?:sudo|env|exec|command|\w+=[^\s;&|]+)[ \t]+)*
+          (?:(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+['"])?
+          (?:[^\s;&|'"]*/)?docker(?:\.exe)?
+          # Global options precede the optional image subcommand.
+          (?:[ \t]+(?:-D|--(?:debug|tls|tlsverify)|
+             (?:--(?:context|host|config|log-level|tlscacert|tlscert|tlskey)(?:=|[ \t]+)|-[cHl][ \t]*)
+             (?:[^\s;&|'"<>]+|'[^'\n]*'|"[^"\n]*")))*
+          (?:[ \t]+image)?[ \t]+push
+          # A help flag applies only to this invocation, including help after the image name.
+          (?!(?:[^\n;&|()'"\\#]|(?<=[<>])&|(?<=[^\s;&|()])\#|\\[^\n]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*")*
+             [ \t](?P<docker_quote>['"]?)(?:--help|-h)(?P=docker_quote)(?=[\s;&|()<>]|$|['"](?:$|[ \t;&|)])))
+          # Skip push options and require an image operand.
+          (?:[ \t]+(?:--platform(?:=|[ \t]+)(?:[^\s;&|'"<>]+|'[^'\n]*'|"[^"\n]*")|
+              --(?:all-tags|quiet|disable-content-trust)(?:=(?:true|false))?|-[aq]+))*
+          [ \t]+(?:--[ \t]+)?['"]?(?=[^-\s;&|()<>'"#])
+        )
+    guidance: "confirm the registry, repository and image tag before pushing."
+    action: warn
+
   - id: git-push-protected-branch
     severity: HIGH
     category: change_control
