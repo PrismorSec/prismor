@@ -443,6 +443,7 @@ def evaluate_tool_call(
     rate_accounting: bool = True,
     rate_scope: Optional[ratelimit.Scope] = None,
     mcp_repeat_call: Optional[tuple[str, str, str]] = None,
+    extra_findings: Sequence[Dict[str, Any]] = (),
 ) -> Decision:
     """Evaluate one normalized tool-call ``event`` against active policy.
 
@@ -475,6 +476,9 @@ def evaluate_tool_call(
         mcp_repeat_call: gateway-owned (server, tool, call fingerprint) for a
             separate local admission after security evaluation. Never accepted
             from event metadata or HTTP; contains no raw tool arguments.
+        extra_findings: findings the caller already decided (the MCP gateway's
+            tool decision webhook), added after rule exemptions so an exemption
+            cannot drop them. Logged and shipped like any other finding.
         taint_store: optional session-taint store to use instead of the on-disk
             per-session file. Callers with no local box (the hosted
             inference-hook channel) pass one ``InMemoryTaintStore`` shared
@@ -1209,6 +1213,7 @@ def evaluate_tool_call(
         sys.stderr.write(f"[prismor] rule-exemption error: {exc}\n")
 
     findings.extend(_host_rate_findings)
+    findings.extend(dict(f) for f in extra_findings)
     try:
         from prismor.runtime.sandbox import denial_finding
         _denied = denial_finding(event, engine.sandbox_config)
