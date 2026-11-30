@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+## [1.80.13] — 2026-11-30
+
+### Fixed
+- **A hosted MCP endpoint tells the agent where to sign in.** On a 401 the agent got a bare `HTTP 401`, or a hint to run `prismor mcp-gateway login` on the hosted function, where nobody can. A gateway entry may now carry `"signInUrl"` (https only); a 401, or a 403 `insufficient_scope`, then tells the model to have the person open that page and sign in. The console sends the server's page for hosted endpoints. Without it, the local CLI hint is unchanged. (#1054)
+
 ## [1.80.12] — 2026-11-30
 
 ### Fixed
