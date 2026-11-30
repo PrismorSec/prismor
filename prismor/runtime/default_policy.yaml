@@ -622,8 +622,8 @@ rules:
       - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+)mkfs\b'
       # A real device only: /dev/null, stdout and friends are sinks, not disks.
       - 'dd\s+if=.*of=/dev/(?!(?:null|zero|stdout|stderr|tty|fd/)(?:\s|$))'
-      - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+)shutdown\b'
-      - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+)reboot\b'
+      - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+|\b(?:(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\s+|eval\s+)["'']?\s*(?:(?:sudo|doas)\s+)?)shutdown\b'
+      - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+|\b(?:(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\s+|eval\s+)["'']?\s*(?:(?:sudo|doas)\s+)?)reboot\b'
       - 'launchctl\s+unload\b'
       # Windows: wipe a drive or volume, drop restore points, power off, and a
       # recursive delete of an OS dir at any depth in any flag order (the
