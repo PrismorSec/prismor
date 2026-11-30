@@ -139,6 +139,10 @@ class UpstreamSpec:
     #: The endpoint's tool decision webhook (runtime/tool_webhook.py), from
     #: the entry's ``"toolWebhook"``. None = no webhook.
     tool_webhook: Any = None
+    #: Where the person signs in to this server, from the entry's
+    #: ``"signInUrl"`` (a hosted endpoint: the console's server page). A 401
+    #: then names it, instead of a CLI login nobody can run on that machine.
+    sign_in_url: Optional[str] = None
 
     @property
     def identity(self) -> str:
@@ -221,6 +225,7 @@ def _server_options(cfg: Dict[str, Any], num: Callable[[Any], bool]) -> Dict[str
     fwd = cfg.get("forwardHeaders")
     sig = cfg.get("sigv4")
     body = cfg.get("maxBodyBytes")
+    sign_in = cfg.get("signInUrl")
     return {
         "forward_headers": [str(h) for h in fwd if isinstance(h, str) and h.lower() not in NEVER_FORWARD]
         if isinstance(fwd, list) else [],
@@ -231,6 +236,7 @@ def _server_options(cfg: Dict[str, Any], num: Callable[[Any], bool]) -> Dict[str
         "managed_session": cfg.get("managedSession") is not False,
         "idle_timeout": float(cfg["idleTimeout"]) if num(cfg.get("idleTimeout")) else 0.0,
         "tool_webhook": _tool_webhook.parse_config(cfg.get("toolWebhook")),
+        "sign_in_url": sign_in if isinstance(sign_in, str) and sign_in.startswith("https://") else None,
     }
 
 
@@ -674,17 +680,30 @@ class UpstreamHttp(Upstream):
                     raise UpstreamError(f"MCP server '{self.spec.name}' ended the session again right after a new one was opened")
         except _Unauthorized as exc:
             # A token the server no longer takes: refresh (or pick up a newer
-            # sign-in) and retry once. Without one, the model is told which
-            # command the human has to run instead of a bare "HTTP 401".
+            # sign-in) and retry once. Without one, the model is told what the
+            # human has to do (the sign-in page, else the CLI login) instead of
+            # a bare "HTTP 401".
             if self.oauth is None:
+                if self.spec.sign_in_url:
+                    raise UpstreamError(self._sign_in_hint())
                 raise UpstreamError(f"MCP server '{self.spec.name}' HTTP {exc.code}: {exc.reason}")
-            from prismor.runtime.mcp_oauth import login_hint
             if auth is None or not self.oauth.unauthorized(auth):
-                raise UpstreamError(login_hint(self.spec.name))
+                raise UpstreamError(self._sign_in_hint())
             try:
                 return self._send_once(body, timeout, want_reply, self.oauth.authorization())
             except _Unauthorized:
-                raise UpstreamError(login_hint(self.spec.name))
+                raise UpstreamError(self._sign_in_hint())
+
+    def _sign_in_hint(self, again: str = "") -> str:
+        url = self.spec.sign_in_url
+        if url:
+            return (f"MCP server '{self.spec.name}' {again or 'needs sign-in'}. Ask the user to open "
+                    f"{url} and press Sign in (or Sign in again), then retry.")
+        from prismor.runtime.mcp_oauth import login_hint
+        if again:
+            return (f"MCP server '{self.spec.name}' {again}. Ask the user to run "
+                    f"`prismor mcp-gateway login {self.spec.name}` again, then retry.")
+        return login_hint(self.spec.name)
 
     def _send_once(self, body: Dict[str, Any], timeout: float, want_reply: bool,
                    auth: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -749,10 +768,9 @@ class UpstreamHttp(Upstream):
                 challenge = parse_www_authenticate(exc.headers.get("WWW-Authenticate") or "")
                 if challenge.get("error") == "insufficient_scope":
                     self.oauth.insufficient_scope(challenge.get("scope") or "")
-                    raise UpstreamError(
-                        f"MCP server '{self.spec.name}' needs more access than was granted"
-                        f"{' (' + challenge['scope'] + ')' if challenge.get('scope') else ''}. "
-                        f"Ask the user to run `prismor mcp-gateway login {self.spec.name}` again, then retry.")
+                    raise UpstreamError(self._sign_in_hint(
+                        "needs more access than was granted"
+                        f"{' (' + challenge['scope'] + ')' if challenge.get('scope') else ''}"))
             raise UpstreamError(
                 f"MCP server '{self.spec.name}' HTTP {exc.code}: {exc.reason}")
         except (urllib.error.URLError, OSError, ValueError) as exc:
