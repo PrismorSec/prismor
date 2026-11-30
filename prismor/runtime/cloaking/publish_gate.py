@@ -27,6 +27,8 @@ import zipfile
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional, Set, Tuple
 
+from prismor.runtime import safe_git
+
 _MAX_FILES = 20000
 _MAX_BYTES = 5 * 1024 * 1024
 _SKIP_DIRS = {".git", "node_modules", "target", "__pycache__", ".venv", "venv"}
@@ -237,7 +239,9 @@ def _compose_contexts(base: Path, files: List[str]) -> List[Path]:
 
 def _git_bytes(cwd: Path, *args: str) -> bytes:
     try:
-        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, timeout=15).stdout
+        return safe_git.run(args, cwd, timeout=15).stdout
+    except safe_git.UnsafeRepoConfig:
+        raise
     except Exception:  # noqa: BLE001
         return b""
 
@@ -295,6 +299,8 @@ def check(command: str, cwd: str, vault: Set[str]) -> Optional[str]:
         reason = None
         try:
             reason = _check_one(name, a, base, vault, packed)
+        except safe_git.UnsafeRepoConfig as exc:
+            reason = f"`{name}` cannot be checked safely: {exc}"
         except Exception:  # noqa: BLE001
             reason = None
         if reason:

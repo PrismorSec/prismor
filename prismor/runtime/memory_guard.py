@@ -13,6 +13,7 @@ import json
 import os
 import re
 import subprocess
+from prismor.runtime import safe_git
 from prismor.runtime.winutil import norm_eol
 import sys
 from datetime import datetime, timezone
@@ -57,14 +58,8 @@ def _workspace_trust_path(workspace: Path) -> Path:
 def _git(cmd: list, cwd: str, timeout: int = _GIT_TIMEOUT) -> subprocess.CompletedProcess | None:
     """Run a git command with timeout. Returns None on any failure."""
     try:
-        return subprocess.run(
-            ["git"] + cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=cwd,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return safe_git.run(cmd, cwd, timeout=timeout, text=True)
+    except (subprocess.TimeoutExpired, OSError):
         return None
 
 
@@ -209,13 +204,7 @@ def _classify_change(
         # applies universal-newline translation and would produce a
         # different hash for CRLF-committed files.
         try:
-            show = subprocess.run(
-                ["git", "show", f"HEAD:{rel}"],
-                capture_output=True,
-                text=False,
-                timeout=_GIT_TIMEOUT,
-                cwd=str(repo_root),
-            )
+            show = safe_git.run(["show", f"HEAD:{rel}"], str(repo_root), timeout=_GIT_TIMEOUT)
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             show = None
         if show and show.returncode == 0:
@@ -230,7 +219,14 @@ def _classify_change(
                 )
 
     # ── Check 2: Uncommitted working-tree change? ────────────────────
-    diff = _git(["diff", "--name-only", "HEAD", "--", rel], cwd=str(repo_root))
+    try:
+        diff = _git(["diff", "--name-only", "HEAD", "--", rel], cwd=str(repo_root))
+    except safe_git.UnsafeRepoConfig as exc:
+        return (
+            "unclassified_change",
+            "MEDIUM",
+            f"{path.name} changed — the repository's git config could not be checked: {exc}",
+        )
     if diff and diff.returncode == 0 and rel in diff.stdout:
         # Was this file written by a tool call earlier in THIS session?
         if session_log_dir and session_log_dir.is_dir():
