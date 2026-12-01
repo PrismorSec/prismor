@@ -2676,15 +2676,17 @@ def main(argv: Optional[List[str]] = None) -> None:
                 _inline_ask = _v0 == "step_up" and not payload.get("agent_id") and (
                     args.agent in ("claude", "qwen", "copilot", "antigravity")
                     or (args.agent == "cursor" and _agent_event in _CURSOR_ASK_EVENTS))
+                from prismor.runtime import approvals_local as _appr
                 from prismor.runtime import system_install as _si
                 # On a system install the machine's admin (or the org's
                 # approval queue) decides, not the user whose agent was blocked.
+                _block_rid = str(blocking.get("ruleId") or "")
                 if (_v0 in ("block", "step_up") and not _inline_ask
                         and _hook_event in ("PreToolUse", "", None)
-                        and str(blocking.get("ruleId") or "") not in _SP_IDS
+                        and _block_rid not in _SP_IDS
+                        and _appr.supports_rule(_block_rid)
                         and not _ws_scope.is_managed(workspace)
                         and not _si.is_system_managed()):
-                    from prismor.runtime import approvals_local as _appr
                     _afp = _appr.fingerprint(args.agent, workspace, payload, event)
                     _call_id = str(payload.get("tool_use_id") or payload.get("toolUseId") or "")
                     _granted = _appr.consume(_afp, _call_id)
@@ -7866,9 +7868,13 @@ def _approvals_cmd(args: Any) -> int:
         return 1
     rec = _appr.decide(args.id, approve=args.action == "approve")
     if rec is None:
-        print(f"No approval request {args.id!r}. See: prismor approvals", file=sys.stderr)
+        print(
+            f"No approval request {args.id!r} in {_appr.path()}. "
+            "See: prismor approvals --all",
+            file=sys.stderr,
+        )
         return 1
-    if rec.get("decided_at") is None or rec["status"] not in ("approved", "denied"):
+    if not rec.get("changed", True) or rec.get("decided_at") is None or rec["status"] not in ("approved", "denied"):
         print(f"{rec['id']} is already {rec['status']}.", file=sys.stderr)
         return 1
     agent = safe_text(rec.get("agent") or "the agent")

@@ -54,10 +54,19 @@ APPROVED_TTL = 30 * 60  # an unused approval lapses after 30 minutes
 MAX_WAIT = 45
 _HOLD_AGENTS = frozenset({"claude", "codex"})
 _KEEP = 200  # newest records kept; older decided ones are pruned
+# Rules where one-shot approval cannot resolve the block (e.g. Codex cloak
+# cannot rewrite Bash commands or scrub output even if approved once).
+_NO_APPROVAL_RULE_PREFIXES = ("codex-cloak-",)
+
+
+def supports_rule(rule_id: str) -> bool:
+    """Whether a finding rule supports one-shot local human approval."""
+    rid = str(rule_id or "")
+    return not any(rid.startswith(prefix) for prefix in _NO_APPROVAL_RULE_PREFIXES)
 
 
 def _home() -> Path:
-    return Path(os.environ.get("PRISMOR_HOME", str(Path.home() / ".prismor")))
+    return Path(os.environ.get("PRISMOR_HOME") or str(Path.home() / ".prismor"))
 
 
 def path() -> Path:
@@ -211,22 +220,41 @@ def decide(rid: str, approve: bool) -> Optional[Dict[str, Any]]:
     with _locked() as state:
         _expire(state["requests"])
         rec = state["requests"].get(rid.strip().lower())
-        if rec is None or rec.get("status") != "pending":
-            return dict(rec) if rec else None
+        if rec is None:
+            return None
+        if rec.get("status") != "pending":
+            out = dict(rec)
+            out["changed"] = False
+            return out
         now = time.time()
         rec["status"] = "approved" if approve else "denied"
         rec["decided_at"] = now
         rec["valid_until"] = now + APPROVED_TTL
         out = dict(rec)
+        out["changed"] = True
         out["was_waiting"] = float(rec.get("waiting_until") or 0) > now
         return out
 
 
 def list_requests(include_done: bool = False) -> List[Dict[str, Any]]:
-    with _locked() as state:
-        _expire(state["requests"])
-        recs = [dict(r) for r in state["requests"].values()
-                if include_done or r.get("status") in ("pending", "approved")]
+    """List approval requests without requiring a write lock on the store.
+
+    ``locked_json_update`` replaces ``approvals.json`` atomically, so a direct
+    read is tear-free and works even in read-only sandboxes where opening
+    ``approvals.json.lock`` for writing would fail with PermissionError.
+    """
+    p = path()
+    try:
+        loaded = json.loads(p.read_text(encoding="utf-8"))
+        raw_reqs = loaded.get("requests") if isinstance(loaded, dict) else {}
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return []
+    if not isinstance(raw_reqs, dict):
+        return []
+    reqs = {k: dict(v) for k, v in raw_reqs.items() if isinstance(v, dict)}
+    _expire(reqs)
+    recs = [dict(r) for r in reqs.values()
+            if include_done or r.get("status") in ("pending", "approved")]
     return sorted(recs, key=lambda r: float(r.get("created", 0)), reverse=True)
 
 
