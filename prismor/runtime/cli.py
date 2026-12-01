@@ -2684,7 +2684,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 if (_v0 in ("block", "step_up") and not _inline_ask
                         and _hook_event in ("PreToolUse", "", None)
                         and _block_rid not in _SP_IDS
-                        and _appr.supports_rule(_block_rid)
+                        and _appr.supports_finding(blocking)
                         and not _ws_scope.is_managed(workspace)
                         and not _si.is_system_managed()):
                     _afp = _appr.fingerprint(args.agent, workspace, payload, event)
@@ -2699,10 +2699,11 @@ def main(argv: Optional[List[str]] = None) -> None:
                             finding=blocking, summary=_what, waiting_seconds=_wait,
                             workspace=str(workspace or ""), tool=str(normalized.get("toolName") or payload.get("tool_name") or payload.get("toolName") or ""))
                         if _wait:
+                            _appr_cmd = _appr.approve_command(_approval_req["id"])
                             _appr.notify(f"Prismor: {args.agent} is waiting",
-                                         f"{blocking.get('title')} - prismor approvals approve {_approval_req['id']}")
+                                         f"{blocking.get('title')} - {_appr_cmd}")
                             sys.stderr.write(
-                                f"[prismor] waiting {_wait}s for approval: prismor approvals approve {_approval_req['id']}\n")
+                                f"[prismor] waiting {_wait}s for approval: {_appr_cmd}\n")
                             if _appr.wait(_approval_req["id"], _wait, _call_id):
                                 _granted = _approval_req
                                 _approval_req = None
@@ -2778,9 +2779,10 @@ def main(argv: Optional[List[str]] = None) -> None:
             if _approval_req is not None:
                 # Narrowest way out first: this call, once. Addressed to the
                 # agent too, since it is the one that has to relay it and retry.
+                from prismor.runtime import approvals_local as _appr_fmt
                 unblock_text = (
                     f"To run just this once, the user approves it in their own terminal:\n"
-                    f"  prismor approvals approve {_approval_req['id']}\n"
+                    f"  {_appr_fmt.approve_command(_approval_req['id'])}\n"
                     "Agent: ask the user to run that, wait for them to say it is done, then retry "
                     "this exact call once. Do not try a different way around the block."
                     + (f"\n\n{unblock_text}" if unblock_text else "")
@@ -7827,7 +7829,11 @@ def _approvals_cmd(args: Any) -> int:
     import datetime as _dt
 
     if args.action == "list":
-        recs = _appr.list_requests(include_done=args.all)
+        try:
+            recs = _appr.list_requests(include_done=args.all)
+        except PermissionError:
+            print(f"Cannot read approval store {_appr.path()} (permission denied).", file=sys.stderr)
+            return 1
         if args.json:
             print(json.dumps(recs, indent=2))
             return 0
@@ -7842,11 +7848,15 @@ def _approvals_cmd(args: Any) -> int:
                 print(f"        {safe_text(r['summary'][:160])}")
         pending = [r for r in recs if r["status"] == "pending"]
         if pending:
-            print(f"\nApprove one: prismor approvals approve {pending[0]['id']}")
+            print(f"\nApprove one: {_appr.approve_command(pending[0]['id'])}")
         return 0
 
     if args.action == "stats":
-        s = _appr.stats(_parse_since(args.since))
+        try:
+            s = _appr.stats(_parse_since(args.since))
+        except PermissionError:
+            print(f"Cannot read approval store {_appr.path()} (permission denied).", file=sys.stderr)
+            return 1
         if args.json:
             print(json.dumps(s, indent=2))
             return 0
@@ -7866,7 +7876,11 @@ def _approvals_cmd(args: Any) -> int:
         # holds inside an unlock window, where the self-edit rule is lifted.
         print("prismor approvals approve must be run by you, in a terminal.", file=sys.stderr)
         return 1
-    rec = _appr.decide(args.id, approve=args.action == "approve")
+    try:
+        rec = _appr.decide(args.id, approve=args.action == "approve")
+    except PermissionError:
+        print(f"Cannot update approval store {_appr.path()} (permission denied).", file=sys.stderr)
+        return 1
     if rec is None:
         print(
             f"No approval request {args.id!r} in {_appr.path()}. "

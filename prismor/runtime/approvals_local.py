@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import secrets
+import shlex
 import subprocess
 import sys
 import time
@@ -54,15 +55,42 @@ APPROVED_TTL = 30 * 60  # an unused approval lapses after 30 minutes
 MAX_WAIT = 45
 _HOLD_AGENTS = frozenset({"claude", "codex"})
 _KEEP = 200  # newest records kept; older decided ones are pruned
-# Rules where one-shot approval cannot resolve the block (e.g. Codex cloak
-# cannot rewrite Bash commands or scrub output even if approved once).
+# Rules where one-shot local approval cannot resolve or must not bypass the
+# block (Codex cloak cannot rewrite Bash commands or scrub output; kill
+# switches and org-enforced tool denies are not locally overridable).
 _NO_APPROVAL_RULE_PREFIXES = ("codex-cloak-",)
+_NO_APPROVAL_RULE_IDS = frozenset({"agent-disabled", "org-tool-deny"})
 
 
 def supports_rule(rule_id: str) -> bool:
     """Whether a finding rule supports one-shot local human approval."""
     rid = str(rule_id or "")
+    if rid in _NO_APPROVAL_RULE_IDS:
+        return False
     return not any(rid.startswith(prefix) for prefix in _NO_APPROVAL_RULE_PREFIXES)
+
+
+def supports_finding(finding: Dict[str, Any]) -> bool:
+    """Whether a blocking finding supports one-shot local human approval."""
+    if not supports_rule(str(finding.get("ruleId") or "")):
+        return False
+    # Org-owned egress rules cannot be locally overridden.
+    if finding.get("egressSource") == "remote":
+        return False
+    return True
+
+
+def approve_command(rid: str) -> str:
+    """Copy-pasteable CLI command to approve ``rid`` in the same store."""
+    base = f"prismor approvals approve {rid}"
+    try:
+        from prismor.runtime.store import relocated_home_env
+        relocated = relocated_home_env().get("PRISMOR_HOME")
+    except Exception:
+        relocated = None
+    if relocated:
+        return f"PRISMOR_HOME={shlex.quote(relocated)} {base}"
+    return base
 
 
 def _home() -> Path:
@@ -247,6 +275,8 @@ def list_requests(include_done: bool = False) -> List[Dict[str, Any]]:
     try:
         loaded = json.loads(p.read_text(encoding="utf-8"))
         raw_reqs = loaded.get("requests") if isinstance(loaded, dict) else {}
+    except PermissionError:
+        raise
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return []
     if not isinstance(raw_reqs, dict):
