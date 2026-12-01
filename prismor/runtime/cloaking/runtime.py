@@ -24,6 +24,16 @@ from prismor.runtime.cloaking.secrets_store import secrets_dir
 # fixtures write the literal placeholder syntax without tripping the guard.
 _PLACEHOLDER_RE = re.compile(r"@@SECRET:([a-zA-Z0-9_-]{1,64})@@")
 _ENV_ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+# Recognize a literal `prismor cloak run -- ...` invocation with static
+# arguments (and optional `2>&1`). Leave shell expansions, redirections, and
+# compound commands to the regular guard.
+_STATIC_CLOAK_ARG = r"""(?:[-\w./,:+@=%]|'[^'\r\n]*'|"[^"\\$`\r\n!]*")+"""
+_STATIC_CLOAK_RUN_RE = re.compile(
+    rf"""\A[ \t]*prismor[ \t]+cloak[ \t]+run[ \t]+--"""
+    rf"""(?:[ \t]+{_STATIC_CLOAK_ARG})+"""
+    rf"""(?:[ \t]+2>&1)?"""
+    rf"""[ \t]*(?=\Z|\|(?![|&]))"""
+)
 
 _READER_UTILS = frozenset({
     "cat", "bat", "less", "more", "head", "tail", "grep", "egrep", "fgrep",
@@ -276,40 +286,67 @@ def _finding(session_id: str, evidence: str, remediation: str, suffix: str) -> D
 def _codex_secret_read_reason(event: Dict[str, Any]) -> Optional[str]:
     """Deny reason if a Codex Bash command would print a registered secret."""
     try:
-        secrets = {k: v.strip() for k, v in _read_secret_map().items() if len(v.strip()) >= 8}
+        registered = _read_secret_map()
+        secrets = {
+            k: v.strip()
+            for k, v in registered.items()
+            if len(v.strip()) >= _MIN_SCRUB_LEN
+        }
         if not secrets:
             return None
-        command = str(event.get("command") or "")
-        try:
-            tokens = shlex.split(command, comments=False, posix=True)
-        except ValueError:
-            tokens = command.split()
-        cleaned = [t.strip(";|&<>()`'\" ") for t in tokens]
-        uses_reader = any(
-            os.path.basename(t) in _READER_UTILS for t in cleaned if t and not t.startswith("-")
-        )
-        if not uses_reader and "<" not in tokens:
-            return None
+        command = str(event.get("command") or "").rstrip(" \t\r\n")
         cwd = (event.get("metadata") or {}).get("cwd") or os.getcwd()
-        for tok in cleaned:
-            if not tok:
-                continue
-            cand = Path(tok) if os.path.isabs(tok) else Path(cwd) / tok
-            if not cand.is_file():
-                continue
-            try:
-                content = cand.read_text(encoding="utf-8", errors="ignore")[:1_000_000]
-            except OSError:
-                continue
-            for name, value in secrets.items():
-                if value in content:
-                    return (
-                        f"'{tok}' contains the registered secret '{name}'. Codex cannot "
-                        "scrub shell output, so reading it would place the raw value in "
-                        "model context."
-                    )
+        wrapped = _STATIC_CLOAK_RUN_RE.match(command)
+        if wrapped:
+            # The runner only masks eligible exact values. Keep checking for
+            # everything else, including values the guard sees after stripping.
+            unmasked = {
+                name: value
+                for name, value in secrets.items()
+                if registered[name] != value or not is_scrubbable_secret(value)
+            }
+            reason = _secret_read_reason(wrapped.group(), cwd, unmasked)
+            if reason:
+                return reason
+            remainder = command[wrapped.end():]
+            if remainder.startswith("|"):
+                remainder = remainder[1:]
+            command = remainder
+        return _secret_read_reason(command, cwd, secrets)
     except Exception:
         return None
+
+
+def _secret_read_reason(command: str, cwd: str, secrets: Dict[str, str]) -> Optional[str]:
+    if not secrets or not command.strip():
+        return None
+    try:
+        tokens = shlex.split(command, comments=False, posix=True)
+    except ValueError:
+        tokens = command.split()
+    cleaned = [t.strip(";|&<>()`'\" ") for t in tokens]
+    uses_reader = any(
+        os.path.basename(t) in _READER_UTILS for t in cleaned if t and not t.startswith("-")
+    )
+    if not uses_reader and "<" not in tokens:
+        return None
+    for tok in cleaned:
+        if not tok:
+            continue
+        cand = Path(tok) if os.path.isabs(tok) else Path(cwd) / tok
+        if not cand.is_file():
+            continue
+        try:
+            content = cand.read_text(encoding="utf-8", errors="ignore")[:1_000_000]
+        except OSError:
+            continue
+        for name, value in secrets.items():
+            if value in content:
+                return (
+                    f"'{tok}' contains the registered secret '{name}'. Codex cannot "
+                    "scrub shell output, so reading it would place the raw value in "
+                    "model context."
+                )
     return None
 
 
