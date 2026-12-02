@@ -2940,14 +2940,14 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
     --r-ctl: 6px; --r-card: 8px;
   }
   html[data-theme="dark"] {
-    --sui-bg: oklch(0.14 0.0024 260);
-    --sui-surface: oklch(0.17 0.0036 260);
-    --sui-elevated: oklch(0.2 0.0054 260);
-    --sui-inset: oklch(0.11 0.0036 260);
-    --sui-fg: oklch(0.94 0.0036 260);
+    --sui-bg: oklch(0.125 0 0);
+    --sui-surface: oklch(0.165 0 0);
+    --sui-elevated: oklch(0.2 0 0);
+    --sui-inset: oklch(0.145 0 0);
+    --sui-fg: oklch(0.96 0 0);
     --sui-fg-emph: oklch(0.84 0.0048 260);
-    --sui-fg-muted: oklch(0.72 0.0066 260);
-    --sui-fg-subtle: oklch(0.6 0.006 260);
+    --sui-fg-muted: oklch(0.72 0 0);
+    --sui-fg-subtle: oklch(0.62 0 0);
     --sui-border: oklch(0.94 0.0036 260 / 0.12);
     --sui-border-muted: oklch(0.94 0.0036 260 / 0.066);
     --sui-border-emph: oklch(0.94 0.0036 260 / 0.18);
@@ -3364,6 +3364,474 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
     .logs-toolbar .finput { flex: 1 1 100%; min-width: 0; }
     .ring-legend { align-self: stretch; min-width: 0; }
   }
+/* ── affectUI Components (DecisionInbox, ChangeSummary, SmartRecommendation, ToolCallCard, NumberTicker) ── */
+/* 5. ToolCallCard + ToolCallGroup (Session Detail) */
+.aui-tcg{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:0 0 10px;margin-bottom:10px;border-bottom:1px solid var(--sui-border-muted)}
+.aui-tcg-summary{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--gray-700);font-weight:600}
+.aui-tcg-pills{display:inline-flex;background:var(--gray-100);border:1px solid var(--gray-200);border-radius:8px;padding:2px;gap:2px}
+.aui-tcg-pill{border:none;background:none;padding:4px 9px;border-radius:6px;font:600 11px var(--font-ui);color:var(--gray-600);cursor:pointer;transition:background .15s,color .15s}
+.aui-tcg-pill:hover{color:var(--gray-900)}
+.aui-tcg-pill.active{background:var(--surface);color:var(--gray-900);box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.aui-tc-card{background:var(--surface);border:1px solid var(--gray-200);border-radius:11px;overflow:hidden;margin-bottom:12px;flex:none}
+.aui-tc-head{display:flex;align-items:center;gap:10px;padding:11px 12px;border-bottom:1px solid var(--gray-100);background:var(--gray-50)}
+.aui-tc-icon{width:30px;height:30px;border-radius:8px;background:var(--surface);border:1px solid var(--gray-200);display:inline-flex;align-items:center;justify-content:center;color:var(--gray-700);flex:none;font-size:13px}
+.aui-tc-meta{min-width:0;flex:1}
+.aui-tc-name{font:600 12.5px var(--font-ui);font-variant-numeric:tabular-nums;color:var(--gray-900);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.aui-tc-sum{font-size:11.5px;color:var(--gray-500);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.aui-tc-status{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--gray-800);flex:none;white-space:nowrap}
+.aui-tc-status::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--gray-400)}
+.aui-tc-status.st-allow::before{background:#2f7d4f}
+.aui-tc-status.st-warn::before{background:#d97706}
+.aui-tc-status.st-block::before{background:#b03a2e}
+.aui-tc-sec{padding:10px 12px;border-bottom:1px solid var(--gray-100)}
+.aui-tc-sec:last-child{border-bottom:none}
+.aui-tc-sec-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+.aui-tc-sec-lbl{font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--gray-500)}
+.aui-tc-copy{border:1px solid var(--gray-200);background:var(--surface);color:var(--gray-600);border-radius:6px;padding:2px 7px;font:600 10.5px var(--font-ui);cursor:pointer}
+.aui-tc-copy:hover{color:var(--gray-900);border-color:var(--gray-300)}
+.aui-tc-code-wrap{position:relative;max-height:175px;overflow:hidden;border-radius:8px;background:var(--gray-50);border:1px solid var(--gray-200)}
+.aui-tc-code-wrap.is-open{max-height:none}
+.aui-tc-code{margin:0;padding:9px 10px;font:11.5px/1.5 var(--font-ui);color:var(--gray-800);white-space:pre-wrap;word-break:break-word}
+.aui-tc-fade{position:absolute;left:0;right:0;bottom:0;height:44px;background:linear-gradient(to bottom,transparent,var(--gray-50));display:flex;align-items:flex-end;justify-content:center;padding-bottom:6px}
+.aui-tc-code-wrap.is-open .aui-tc-fade{position:static;height:auto;background:none;padding:4px 0 6px}
+.aui-tc-more{border:1px solid var(--gray-200);background:var(--surface);color:var(--gray-700);border-radius:4px;padding:2px 10px;font:600 10.5px var(--font-ui);cursor:pointer}
+.aui-tc-more:hover{color:var(--gray-900)}
+.aui-tc-quickbar{display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding:9px 12px;background:var(--gray-50);border-top:1px solid var(--gray-100)}
+
+
+/* ── affectUI skin: existing components re-drawn with affectUI's buttons, segmented control, tags, tooltip and empty state ── */
+:root{--aui-ink:#171717;--aui-muted:#737373;--aui-line:#e5e5e5;--aui-tray:#f0f0f0;--aui-ease:cubic-bezier(.22,1,.36,1);
+  --aui-pill-shadow:0 0 0 .5px rgba(0,0,0,.08),0 1px 2px rgba(0,0,0,.08),0 2px 8px -2px rgba(0,0,0,.06)}
+html[data-theme="dark"]{--aui-ink:#fafafa;--aui-muted:#a3a3a3;--aui-line:rgba(255,255,255,.14);--aui-tray:rgba(255,255,255,.07);
+  --aui-pill-shadow:0 0 0 .5px rgba(255,255,255,.1),0 1px 2px rgba(0,0,0,.5)}
+/* Buttons: dark gradient primary, white bordered default, quiet ghost */
+.btn-primary,.btn-ok,.prismor-cta-btn,.aui-btn-pri{border-radius:8px;font-weight:500;letter-spacing:-.01em;transition:background-color .16s ease,box-shadow .16s ease,transform .16s var(--aui-ease)}
+html:not([data-theme="dark"]) .btn-primary,html:not([data-theme="dark"]) .btn-ok,html:not([data-theme="dark"]) .prismor-cta-btn,html:not([data-theme="dark"]) .aui-btn-pri{
+  background:linear-gradient(#323137,#201e25);color:#fafafa;border:1px solid #0d0d0d;
+  box-shadow:inset 0 1px 0 #4b4951,0 1px 2px rgba(0,0,0,.1)}
+html:not([data-theme="dark"]) .btn-primary:hover,html:not([data-theme="dark"]) .btn-ok:hover,html:not([data-theme="dark"]) .prismor-cta-btn:hover,html:not([data-theme="dark"]) .aui-btn-pri:hover{background:linear-gradient(#3c3b42,#29272f);opacity:1}
+.btn-primary:active,.btn-ok:active,.aui-btn-pri:active{transform:translateY(.5px) scale(.99)}
+.btn-line,.fbtn,.sess-act-btn,.ext-filter,.ext-approve,.upgrade-btn,.theme-toggle,.pg-btn,.view-back,.aui-btn-sec{
+  background:var(--sui-surface);color:var(--aui-ink);border:1px solid var(--aui-line);border-radius:8px;font-weight:500;letter-spacing:-.01em;
+  box-shadow:0 1px 2px rgba(0,0,0,.06);transition:background-color .16s ease,box-shadow .16s ease,transform .16s var(--aui-ease)}
+.btn-line:hover,.fbtn:hover,.sess-act-btn:hover,.ext-filter:hover,.ext-approve:hover,.upgrade-btn:hover,.theme-toggle:hover,.pg-btn:not(:disabled):hover,.view-back:hover,.aui-btn-sec:hover{background:var(--sui-inset);box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.btn-line:active,.fbtn:active,.sess-act-btn:active,.aui-btn-sec:active{transform:translateY(.5px)}
+.btn-ghost,.inline-link-btn{border-radius:8px;font-weight:500;letter-spacing:-.01em;color:var(--aui-muted)}
+.btn-ghost:hover,.inline-link-btn:hover{background:var(--aui-tray);color:var(--aui-ink)}
+html .fbtn.active,html .ext-filter.on,html .rules-filters .fbtn.active,.pg-num.cur{background:var(--aui-ink);color:var(--sui-bg);border-color:var(--aui-ink);box-shadow:none}
+:is(.btn-primary,.btn-ok,.btn-line,.btn-ghost,.fbtn,.sess-act-btn,.ext-filter,.aui-btn-pri,.aui-btn-sec):focus-visible{outline:2px solid rgba(0,96,226,.7);outline-offset:2px}
+/* sizes for the small action buttons */
+.aui-btn-pri,.aui-btn-sec{height:28px;padding:0 11px;font:500 12px var(--font-ui);cursor:pointer}
+/* Segmented control: grey tray, white sliding-style pill */
+.seg,.aui-tcg-pills{display:inline-flex;flex:none;padding:3px;gap:0;border:0;border-radius:10px;background:var(--aui-tray)}
+.seg button,.aui-tcg-pill{height:26px;padding:0 11px;border:0;border-radius:7px;background:transparent;color:var(--aui-muted);font:500 12.5px var(--font-ui);letter-spacing:-.005em;cursor:pointer;transition:color .16s ease,background-color .16s ease,box-shadow .2s var(--aui-ease)}
+.seg button:hover:not(.on):not(:disabled),.aui-tcg-pill:hover:not(.active){color:var(--aui-ink)}
+.seg button.on,.aui-tcg-pill.active{background:var(--sui-surface);color:var(--aui-ink);box-shadow:var(--aui-pill-shadow)}
+/* Tags: outline, 4px radius, a dot carries the colour (affectUI badge tones, without the tinted fill) */
+.badge,.agent-pill,.src-pill,.status-pill,.scoped-tag,.adv-pill,.sugg-pill,.trigger-kind,.tool-tag-badge,.hook-pill,.rule-verdict,.rule-lock,.ext-badge,.ext-cap,.ext-kind,.ext-cause,.flow-node-chip,.flow-node-verdict,.aui-tag{
+  background:transparent !important;color:var(--aui-ink) !important;border:1px solid var(--aui-line) !important;border-radius:4px !important;height:20px;padding:0 7px;font-size:11.5px;font-weight:500;letter-spacing:0;box-shadow:none}
+.aui-tag{display:inline-flex;align-items:center;gap:5px;line-height:1;text-transform:capitalize;font-size:11px}
+.tag-deny::before,.status-blocked::before,.rule-verdict.blocks::before,.ext-cap.remote_instructions::before,.ext-cap.network::before,
+.rule-verdict.reports::before,.status-paused::before,.src-pill.supply::before,.ext-badge.new::before,.ext-badge.changed::before,.ext-cap.runs_code::before,.ext-cap.declares_hooks::before,.ext-cause.unreviewed::before,
+.tag-net::before,.status-scoped::before,.tag-allow::before,.status-active::before,.ext-badge.approved::before{content:"";width:6px;height:6px;border-radius:50%;flex:none;background:#a3a3a3}
+.tag-deny::before,.status-blocked::before,.rule-verdict.blocks::before,.ext-cap.remote_instructions::before,.ext-cap.network::before{background:#c4320a}
+.rule-verdict.reports::before,.status-paused::before,.src-pill.supply::before,.ext-badge.new::before,.ext-badge.changed::before,.ext-cap.runs_code::before,.ext-cap.declares_hooks::before,.ext-cause.unreviewed::before{background:#d97706}
+.tag-net::before,.status-scoped::before{background:#2456d6}
+.tag-allow::before,.status-active::before,.ext-badge.approved::before{background:#1e8a4f}
+.aui-tag.sev-critical::before,.aui-tag.sev-high::before{content:"";width:6px;height:6px;border-radius:50%;background:#c4320a}
+/* Empty state: icon-less, centred, affectUI type scale */
+.empty,.flow-empty,.node-panel-empty{padding:40px 24px;font-size:13.5px;line-height:20px;color:var(--aui-muted);letter-spacing:-.01em;text-wrap:balance}
+/* Tooltip: small dark label (light in dark theme) replacing native title hovers */
+.aui-tip{position:fixed;z-index:10001;max-width:240px;padding:5px 9px;border-radius:8px;background:#171717;color:#fff;font:500 12.5px/18px var(--font-ui);letter-spacing:-.005em;
+  box-shadow:0 8px 20px -8px rgba(0,0,0,.32),0 2px 6px -2px rgba(0,0,0,.12);pointer-events:none;animation:auiTipIn .16s var(--aui-ease) both;overflow-wrap:anywhere}
+html[data-theme="dark"] .aui-tip{background:#fafafa;color:#171717}
+@keyframes auiTipIn{from{opacity:0;transform:translateY(3px)}}
+@media(prefers-reduced-motion:reduce){.aui-tip{animation:none}.btn-primary,.btn-line,.fbtn,.seg button{transition:none}}
+
+/* ── Overview in the reference layout: metric cards, stacked chart, toolbar + approvals table ── */
+.ref-grid{display:grid;grid-template-columns:minmax(220px,.42fr) minmax(0,1.58fr);gap:16px;margin:20px 0 28px;align-items:stretch}
+.ref-metrics{display:grid;grid-template-rows:1fr 1fr;gap:16px}
+.ref-card{background:var(--sui-surface);border:1px solid var(--sui-border);border-radius:12px;padding:16px 18px;display:flex;flex-direction:column;min-width:0;box-shadow:var(--sui-shadow-xs)}
+.ref-card-h{display:flex;align-items:center;gap:9px;font-size:13px;font-weight:500;color:var(--sui-fg-muted)}
+.ref-card-h .ref-sub{margin-left:auto;font-size:12px;font-weight:400;color:var(--sui-fg-subtle)}
+.ref-dot{display:inline-block;width:10px;height:10px;border-radius:50%;flex:none;background:#a3a3a3}
+.ref-dot.ok{background:#22b455}.ref-dot.bad{background:#e5484d}.ref-dot.warn{background:#f5a524}
+.ref-big{font-size:38px;line-height:1.1;font-weight:500;letter-spacing:-.02em;color:var(--sui-fg);margin:14px 0 auto;font-variant-numeric:tabular-nums}
+.ref-delta{font-size:12.5px;color:var(--sui-fg-muted);margin-top:18px}
+/* chart */
+.ref-chart{padding:16px 18px 14px}
+.cc{position:relative;display:flex;gap:10px;height:230px;margin:14px 0 8px}
+.cc-y{display:flex;flex-direction:column;justify-content:space-between;font-size:12px;color:var(--sui-fg-subtle);font-variant-numeric:tabular-nums;padding-bottom:22px;text-align:right;min-width:30px}
+.cc-y span{line-height:0;transform:translateY(0)}
+.cc-plot{position:relative;flex:1;min-width:0;padding-bottom:22px}
+.cc-grid{position:absolute;left:0;right:0;height:0;border-top:1px dashed var(--sui-border-muted);margin-top:0}
+.cc-plot .cc-grid:first-child{margin-top:0}
+.cc-cols{position:absolute;inset:0 0 22px 0;display:flex;align-items:flex-end;gap:3px}
+.cc-col{flex:1;height:100%;display:flex;align-items:flex-end;cursor:default;min-width:0}
+.cc-col:hover{background:var(--sui-hover);border-radius:4px}
+.cc-stack{width:100%;display:flex;flex-direction:column;gap:1px;min-height:2px}
+.cc-stack b{display:block;min-height:0;border-radius:2px}
+.cc-p{background:#7aa7f7}.cc-b{background:#a35cf0}
+.cc-x{position:absolute;left:0;right:0;bottom:0;height:20px;display:flex;gap:3px;font-size:12px;color:var(--sui-fg-subtle)}
+.cc-x span{flex:1;text-align:center;white-space:nowrap;overflow:visible;min-width:0}
+.cc-tip{position:absolute;top:6px;z-index:5;min-width:150px;padding:8px 10px;border-radius:8px;background:var(--sui-elevated,var(--sui-surface));border:1px solid var(--sui-border-emph);box-shadow:var(--sui-shadow-overlay);font-size:12.5px;line-height:20px;color:var(--sui-fg);pointer-events:none}
+.cc-tip>div{display:flex;align-items:center;gap:8px}.cc-tip b{margin-left:auto;font-weight:500;font-variant-numeric:tabular-nums}
+.sw{display:inline-block;width:12px;height:12px;border-radius:3px}.sw-pass{background:#7aa7f7}.sw-block{background:#a35cf0}
+.cc-legend{display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;font-size:12.5px;color:var(--sui-fg-muted);border-top:1px solid var(--sui-border-muted);padding-top:12px}
+.cc-legend>span{display:inline-flex;align-items:center;gap:7px}.cc-legend b{font-weight:500;color:var(--sui-fg);font-variant-numeric:tabular-nums}
+.cc-sp{flex:1}.cc-sev{color:var(--sui-fg-subtle)}
+/* toolbar + table */
+.ov-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 10px}
+.ov-title{font-size:15px;font-weight:500;color:var(--sui-fg)}
+.ov-tools{display:flex;align-items:center;gap:8px}
+.ov-search{display:flex;align-items:center;gap:8px;height:34px;width:240px;padding:0 12px;border:1px solid var(--sui-border-emph);border-radius:8px;background:var(--sui-surface);color:var(--sui-fg-subtle)}
+.ov-search:focus-within{outline:2px solid rgba(0,96,226,.5);outline-offset:1px}
+.ov-search .icon{width:16px;height:16px;flex:none}
+.ov-search input{border:0;background:transparent;outline:0;font:13.5px var(--font-ui);color:var(--sui-fg);width:100%;min-width:0}
+.ov-tools .btn-line{height:34px;display:inline-flex;align-items:center;gap:7px;padding:0 12px;font-size:13px}
+.ov-tools .btn-line .icon{width:16px;height:16px}.ov-ico{width:36px;padding:0;justify-content:center}
+.ov-table{border:1px solid var(--sui-border);border-radius:12px;overflow:hidden;background:var(--sui-surface);margin-bottom:24px;overflow-x:auto}
+.ov-table table{width:100%;border-collapse:collapse}
+.ov-table th{font-weight:400;font-size:13px;color:var(--sui-fg-subtle);padding:12px 14px;background:var(--sui-inset);border-bottom:1px solid var(--sui-border-muted);text-align:left;white-space:nowrap}
+.ov-table td{padding:12px 14px;border-bottom:1px solid var(--sui-border-muted);font-size:13.5px;color:var(--sui-fg);white-space:nowrap;vertical-align:middle}
+.ov-table tr:last-child td{border-bottom:0}.ov-table th.right,.ov-table td.right{text-align:right}
+.ov-table td.sess-cell-title{max-width:280px;overflow:hidden;text-overflow:ellipsis}
+.ov-agent{display:inline-flex;vertical-align:middle;margin-right:8px}
+.ov-table .st{display:inline-flex;align-items:center;gap:8px}
+.ov-risk{display:inline-flex;align-items:center;gap:10px;font-variant-numeric:tabular-nums}
+.ov-risk-bar{width:84px;height:4px;border-radius:2px;background:var(--aui-tray);overflow:hidden}.ov-risk-bar i{display:block;height:100%;background:#7aa7f7;border-radius:2px}
+.ov-appr{display:inline-flex;gap:8px}
+.ov-x,.ov-ok{width:32px;height:32px;border-radius:8px;border:1px solid var(--sui-border-emph);background:var(--sui-surface);color:var(--sui-fg);font-size:14px;cursor:pointer;line-height:1;display:inline-flex;align-items:center;justify-content:center;transition:background-color .16s ease,transform .16s var(--aui-ease)}
+.ov-x:hover{background:var(--sui-inset)}.ov-ok:hover{background:#22b455;border-color:#22b455;color:#fff}.ov-x:active,.ov-ok:active{transform:scale(.96)}
+.ov-none{color:var(--sui-fg-subtle)}
+@media(max-width:900px){.ref-grid{grid-template-columns:1fr}.ref-metrics{grid-template-rows:none;grid-template-columns:1fr 1fr}}
+html[data-theme="dark"] .ref-card{box-shadow:inset 0 1px 0 rgba(255,255,255,.04)}
+
+/* Needs-attention block: plain text, no boxes */
+.hero{display:block}
+.attn-list{list-style:none;margin:10px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}
+.attn-list li,.attn-list>*{background:none !important;border:0 !important;box-shadow:none !important;padding:0 !important;border-radius:0 !important;font-size:13.5px;color:var(--sui-fg-muted)}
+.attn-list li b,.attn-list li strong{color:var(--sui-fg);font-weight:500}
+.hero-actions{margin-top:14px}
+
+/* ── Reference look on every page: card surfaces, tables, toolbars, KPI tiles ── */
+.page .card,.card{background:var(--sui-surface);border:1px solid var(--sui-border);border-radius:12px;padding:16px 18px;box-shadow:var(--sui-shadow-xs)}
+html[data-theme="dark"] .page .card{box-shadow:inset 0 1px 0 rgba(255,255,255,.04)}
+.card-title{font-size:15px;font-weight:500;color:var(--sui-fg);letter-spacing:-.01em}
+.page table{width:100%;border-collapse:collapse}
+.page th{font-weight:400;font-size:13px;color:var(--sui-fg-subtle);padding:11px 14px;background:var(--sui-inset);border-bottom:1px solid var(--sui-border-muted);text-align:left;white-space:nowrap;text-transform:none;letter-spacing:0}
+.page th:first-child{border-top-left-radius:8px}.page th:last-child{border-top-right-radius:8px}
+.page td{padding:11px 14px;border-bottom:1px solid var(--sui-border-muted);font-size:13.5px;color:var(--sui-fg)}
+.page tbody tr:last-child td{border-bottom:0}
+.page tbody tr.clickable-row:hover td{background:var(--sui-hover)}
+.page th.right,.page td.right{text-align:right;font-variant-numeric:tabular-nums}
+/* Toolbars: search + selects look like the Overview search box */
+.page .finput,.page .fsel,.page select.fsel,.page input.finput{height:34px;padding:0 12px;border:1px solid var(--sui-border-emph);border-radius:8px;background:var(--sui-surface);color:var(--sui-fg);font:13.5px var(--font-ui);outline:0}
+.page .fsel{padding-right:28px}
+.page .finput:focus,.page .fsel:focus{outline:2px solid rgba(0,96,226,.5);outline-offset:1px}
+.page .finput::placeholder{color:var(--sui-fg-subtle)}
+.sess-filters,.logs-toolbar{gap:8px}
+/* KPI strips on other pages become separate tiles */
+.page .kpi-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;border:0;background:none;box-shadow:none}
+.page .kpi-strip>div{background:var(--sui-surface);border:1px solid var(--sui-border);border-radius:12px;padding:16px 18px;box-shadow:var(--sui-shadow-xs);border-left:1px solid var(--sui-border)}
+.page .kpi-strip .kpi-label{font-size:13px;font-weight:500;color:var(--sui-fg-muted)}
+.page .kpi-strip .kpi-big{font-size:30px;font-weight:500;letter-spacing:-.02em;color:var(--sui-fg);margin:10px 0 6px}
+.page .kpi-strip .kpi-sub{font-size:12.5px;color:var(--sui-fg-muted)}
+/* Risk bars follow the Overview bar */
+.risk-bar{height:4px;border-radius:2px;background:var(--aui-tray);overflow:hidden}
+.risk-fill,.risk-fill.high,.risk-fill.med,.risk-fill.low,.risk-fill.critical{background:#7aa7f7 !important;border-radius:2px}
+/* Page headings */
+.page .section h2{font-size:20px;font-weight:500;letter-spacing:-.015em}
+.page .section .hint{font-size:13.5px;color:var(--sui-fg-muted)}
+
+.sess-detail-row td{padding:0 !important;border:0 !important}
+.sess-detail.open{margin:0;padding:12px 16px 16px;background:var(--sui-inset);border-top:1px solid var(--sui-border-muted)}
+.sess-ws-cell{color:var(--sui-fg-muted);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sess-ctrl-btns{display:inline-flex;gap:8px}
+.card .ov-table{border:0;border-radius:0;margin-bottom:0;background:none}
+
+/* Enabled / Disabled: neutral button with a status dot, like the other states */
+html .en-toggle.on,html .en-toggle.off{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 12px;border-radius:8px;background:var(--sui-surface);color:var(--sui-fg);border:1px solid var(--aui-line);box-shadow:0 1px 2px rgba(0,0,0,.06);font-weight:500;font-size:12.5px}
+html .en-toggle.on:hover,html .en-toggle.off:hover{background:var(--sui-inset)}
+html .en-toggle::before{content:"";width:6px;height:6px;border-radius:50%;background:#a3a3a3}
+html .en-toggle.on::before{background:#22b455}html .en-toggle.off::before{background:#e5484d}
+
+/* Fleet teaser: follow the theme instead of a hardcoded white */
+.locked-hero{background:var(--sui-surface);border:1px dashed var(--sui-border-emph);border-radius:12px}
+.locked-hero h3{color:var(--sui-fg);font-weight:500;font-size:15px}.locked-hero p{color:var(--sui-fg-muted);font-size:13.5px}
+.fleet-preview{background:var(--sui-surface);border:1px solid var(--sui-border);border-radius:12px}
+.fleet-preview .overlay{background:linear-gradient(180deg,transparent,var(--sui-surface))}
+.fleet-preview .overlay span{background:var(--sui-surface);color:var(--sui-fg-muted);border:1px solid var(--sui-border-emph);box-shadow:none}
+
+.hook-chip,.hook-chip.slow,.hook-chip.fail{display:inline-flex;align-items:center;gap:6px;background:transparent !important;color:var(--sui-fg-muted) !important;border:1px solid var(--aui-line) !important;border-radius:4px !important;font-weight:500}
+.hook-chip.slow::before,.hook-chip.fail::before{content:"";width:6px;height:6px;border-radius:50%;flex:none}
+.hook-chip.slow::before{background:#d97706}.hook-chip.fail::before{background:#e5484d}
+
+/* ── Reference polish: header cluster, glowing dots, ⋯ menus, 4-series chart, Turns bars ── */
+.ref-hero{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;flex-wrap:wrap}
+.ref-hero-l{min-width:0;flex:1 1 420px}
+.ref-cluster{display:flex;align-items:center;gap:0;flex:none;border:1px solid var(--sui-border);border-radius:12px;background:var(--sui-surface);padding:4px;box-shadow:var(--sui-shadow-xs)}
+.ref-status{display:inline-flex;align-items:center;gap:9px;padding:0 16px 0 12px;font-size:15px;color:var(--sui-fg)}
+.ref-cbtn{display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 18px;border:1px solid var(--sui-border-emph);border-radius:8px;background:var(--sui-surface);color:var(--sui-fg);font:500 14.5px var(--font-ui);letter-spacing:-.01em;cursor:pointer;margin-left:4px;transition:background-color .16s ease}
+.ref-cbtn:hover{background:var(--sui-inset)}.ref-cbtn .icon{width:16px;height:16px}
+.ref-dot.lg{width:13px;height:13px}
+.ref-dot.ok{background:#2fbf5b;box-shadow:0 0 10px rgba(47,191,91,.55)}.ref-dot.bad{background:#ef4a4a;box-shadow:0 0 10px rgba(239,74,74,.5)}.ref-dot.warn{background:#f5a524;box-shadow:0 0 8px rgba(245,165,36,.45)}
+.ref-card{padding:20px 22px}
+.ref-card-h{font-size:15px;color:var(--sui-fg-muted);gap:11px}
+.ref-more{margin-left:auto;border:0;background:none;color:var(--sui-fg-muted);font-size:18px;letter-spacing:1px;line-height:1;cursor:pointer;padding:2px 6px;border-radius:6px}
+.ref-more:hover{background:var(--sui-hover);color:var(--sui-fg)}
+.ref-card-h .ref-sub{margin-left:auto}.ref-card-h .ref-sub+.ref-more{margin-left:8px}
+.ref-title{font-size:16px;color:var(--sui-fg);font-weight:400}
+.ref-big{font-size:46px;font-weight:400;letter-spacing:-.03em;margin:18px 0 auto}
+.ref-big small{font-size:20px;color:var(--sui-fg-muted);margin-left:2px}
+.ref-delta{font-size:14px;color:var(--sui-fg-muted);margin-top:22px}
+.ref-chart{padding:20px 22px 16px}
+.cc{height:260px;gap:14px}
+.cc-y{font-size:13px}.cc-x{font-size:13px}
+.cc-cols{gap:2px}.cc-col{align-items:flex-end}
+.cc-stack{gap:0}.cc-stack b{border-radius:0;min-height:0}
+.cc-stack b:first-child{border-radius:2px 2px 0 0}
+.sw-a{background:#6f9cf5}.sw-f{background:#d9e6ff}.sw-q{background:#6a5ae0}.sw-b{background:#b05cf0}
+.sw{width:15px;height:15px;border-radius:4px}
+.cc-tip{min-width:210px;padding:10px 12px;font-size:14px;line-height:24px;background:var(--sui-surface);border:1px solid var(--sui-border-emph);border-radius:10px}
+.cc-tip-h{color:var(--sui-fg);margin-bottom:2px}
+.cc-tip>div:not(.cc-tip-h){color:var(--sui-fg-muted)}.cc-tip b{color:var(--sui-fg)}
+.cc-legend{font-size:14px;gap:8px 20px;padding-top:14px}
+.cc-total{color:var(--sui-fg-muted)}
+/* table */
+.ov-title{font-size:16px;font-weight:400}
+.ov-search{height:44px;width:300px;font-size:15px;border-radius:10px}.ov-search input{font-size:15px}
+.ov-tools .btn-line{height:44px;font-size:15px;border-radius:10px}.ov-ico{width:48px}
+.ov-table th{font-size:14px;padding:14px 16px}.ov-table td{font-size:15px;padding:16px 16px}
+.ov-table th.sortable{cursor:pointer;user-select:none}.ov-table th.sortable:hover{color:var(--sui-fg)}
+.srt{font-style:normal;margin-left:4px;color:var(--sui-fg-subtle)}
+.ov-table tbody tr:hover td{background:var(--sui-hover)}
+.ov-table tbody tr:hover .ov-ok{background:#1f9d4c;border-color:#1f9d4c;color:#fff}
+.ov-x,.ov-ok{width:38px;height:38px;border-radius:8px;font-size:16px}
+.ov-turns{display:inline-flex;align-items:center;gap:10px;font-variant-numeric:tabular-nums}
+.ov-bars{display:inline-flex;align-items:flex-end;gap:2px;height:16px}
+.ov-bars i{display:block;width:4px;border-radius:1px;background:#7b6cf0}.ov-bars i.off{background:var(--aui-tray)}
+.ov-risk-bar{width:96px;height:5px}
+@media(max-width:900px){.ref-cluster{width:100%;flex-wrap:wrap}}
+
+/* ── Full-reference pass: flat shell, profile block, 2x2 metrics, Run-feed table ── */
+@media (min-width:901px){
+  .page.active{background:transparent;border:0;box-shadow:none;border-radius:0;margin-right:0;margin-bottom:0;padding:28px 36px 40px}
+}
+.tab-nav{border-right:1px solid var(--sui-border) !important}
+.topbar{border-bottom:1px solid var(--sui-border) !important}
+.nav-profile{display:flex;align-items:center;gap:12px;padding:14px 8px 10px}
+.nav-avatar{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,#7b6cf0,#4f8ff7);color:#fff;display:inline-flex;align-items:center;justify-content:center;font-weight:600;font-size:15px;flex:none}
+.nav-who{display:flex;flex-direction:column;min-width:0}.nav-who b{font-weight:500;font-size:14.5px;color:var(--sui-fg)}.nav-who small{font-size:12px;color:var(--sui-fg-subtle)}
+.tab-nav .tab-btn{min-height:38px;padding:8px 12px;font-size:14.5px;gap:12px}
+.tab-nav .tab-btn .icon{width:18px;height:18px}
+.tab-nav .tab-btn.active{background:var(--sui-selected);box-shadow:inset 0 0 0 1px var(--sui-border)}
+.nav-group{font-size:12px;padding:18px 12px 6px}
+/* header */
+.ov-h1{font-size:26px;font-weight:400;letter-spacing:-.02em;color:var(--sui-fg);margin:0}
+.ov-sub{font-size:14.5px;color:var(--sui-fg-muted);margin:6px 0 0}
+.ov-sub #attnTitle{color:var(--sui-fg-muted)}
+.ref-hero .attn-list{margin-top:8px}.ref-hero .attn-sub{margin-top:6px;font-size:13px;color:var(--sui-fg-subtle)}
+/* 2x2 cards + chart */
+.ref-grid{grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:16px;margin:22px 0 30px}
+.ref-metrics{grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:16px}
+.ref-card{padding:18px 20px}
+.ref-card-h{font-size:14px;gap:10px}
+.ref-big{font-size:40px;margin:14px 0 auto}
+.ref-big small{font-size:18px}
+.ref-delta{font-size:13px;margin-top:18px}
+.ref-dot{width:12px;height:12px}.ref-dot.blue{background:#4f8ff7;box-shadow:0 0 10px rgba(79,143,247,.5)}
+.ref-dot.lg{width:12px;height:12px}
+.ref-more{font-size:17px}
+/* table */
+.ov-chip{display:inline-block;margin-left:10px;padding:3px 9px;border:1px solid var(--sui-border-emph);border-radius:6px;font-size:12.5px;color:var(--sui-fg-muted);vertical-align:middle;background:var(--sui-inset)}
+.ov-title{font-size:18px}
+.ov-table th.ck,.ov-table td.ck{width:44px;padding-right:0}
+.ov-table input[type=checkbox]{appearance:none;width:18px;height:18px;border:1px solid var(--sui-border-emph);border-radius:4px;background:var(--sui-inset);display:inline-block;vertical-align:middle;cursor:pointer;position:relative}
+.ov-table input[type=checkbox]:checked{background:#7b6cf0;border-color:#7b6cf0}
+.ov-table input[type=checkbox]:checked::after{content:"";position:absolute;left:5px;top:1px;width:5px;height:10px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
+.ov-table tbody tr.sel td{background:var(--sui-selected)}
+.ov-auto{color:var(--sui-fg-muted);font-size:14.5px}
+.ov-table td.sess-cell-title{max-width:260px}
+.ov-agent{margin-right:10px}
+.ov-table .sess-status,.ov-table .st{font-size:15px}
+@media(max-width:900px){.ref-metrics{grid-template-columns:1fr 1fr}}
+
+/* No coloured edge lines: the decision card is a plain bordered block */
+.drawer-policy-card,.drawer-policy-card.allowed,.drawer-policy-card.warned,html[data-theme="dark"] .drawer-policy-card,html[data-theme="dark"] .drawer-policy-card.allowed,html[data-theme="dark"] .drawer-policy-card.warned{
+  border:1px solid var(--sui-border) !important;border-radius:10px !important;background:var(--sui-inset) !important}
+/* A status that already has its own dot gets no second one */
+.status-pill:has(.status-dot)::before,.sess-status:has(.sess-status-dot)::before{content:none !important;display:none !important}
+.status-dot{width:7px;height:7px}
+
+/* ── Page headers, stat grids and the Agents page ── */
+.pg-head{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;flex-wrap:wrap;margin-bottom:6px}
+.stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px;margin:20px 0 28px}
+.stat-grid .ref-big{margin:12px 0 auto;font-size:36px}
+.stat-grid .ref-card{min-height:132px}
+.ag-name{display:inline-flex;align-items:center;gap:12px}
+.ag-ico{display:inline-flex;width:30px;height:30px;align-items:center;justify-content:center;border:1px solid var(--sui-border);border-radius:8px;background:var(--sui-inset);flex:none}
+.ag-txt{display:flex;flex-direction:column;line-height:1.25}.ag-txt b{font-weight:500;font-size:15px}.ag-txt small{font-size:12px;color:var(--sui-fg-subtle)}
+.ag-seen{color:var(--sui-fg-muted)}
+.ag-blk.hot .ov-risk-bar i{background:#b05cf0}
+.ag-mode{height:32px;min-width:150px}
+tr.agent-off td{opacity:.6}
+.aui-switch{position:relative;width:40px;height:24px;border-radius:12px;border:1px solid var(--sui-border-emph);background:var(--aui-tray);cursor:pointer;padding:0;transition:background-color .2s var(--aui-ease),border-color .2s}
+.aui-switch i{position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.3);transition:transform .22s var(--aui-ease)}
+.aui-switch.on{background:#2fbf5b;border-color:#2fbf5b}.aui-switch.on i{transform:translateX(16px)}
+.aui-switch:focus-visible{outline:2px solid rgba(0,96,226,.7);outline-offset:2px}
+
+/* Every page header reads like the Overview one: plain title, quiet subtitle, no icon or rule */
+.page .section:first-child{margin:0 0 6px;padding:0;border:0}
+.page .section:first-child h2{font-size:26px !important;font-weight:400 !important;letter-spacing:-.02em;color:var(--sui-fg);display:block;margin:0}
+.page .section:first-child h2 .sec-ico,.page .section:first-child .rule{display:none}
+.page .section:first-child .hint,.page .section:first-child p.hint{display:block;font-size:14.5px !important;color:var(--sui-fg-muted);margin:6px 0 0}
+.page .bar.sess-filters,.page .logs-toolbar{margin:4px 0 14px}
+
+/* ── Per-agent page ── */
+.agent-head{align-items:center}
+.ag-title{display:flex;align-items:center;gap:16px;min-width:0}
+.agent-avatar.ag-big{width:56px;height:56px;border-radius:14px;border:1px solid var(--sui-border);background:var(--sui-surface);display:inline-flex;align-items:center;justify-content:center;font-size:22px;color:var(--sui-fg);flex:none;box-shadow:var(--sui-shadow-xs)}
+.agent-avatar.ag-big svg,.agent-avatar.ag-big img{width:28px;height:28px}
+.agent-avatar.ag-big.blocked{opacity:.6}
+.ag-status{display:inline-block;margin-left:14px;vertical-align:middle;font-size:14px}
+.ag-sel{display:inline-flex;align-items:center;gap:10px;padding:0 12px 0 14px;color:var(--sui-fg-muted);font-size:14px}
+.ag-sel select{height:34px;border:1px solid var(--sui-border-emph);border-radius:8px;background:var(--sui-surface);color:var(--sui-fg);font:14px var(--font-ui);padding:0 10px;max-width:200px}
+.ag-sw{display:inline-flex;align-items:center;gap:10px;padding:0 14px 0 8px;border-left:1px solid var(--sui-border);margin-left:4px;height:30px;font-size:14px;color:var(--sui-fg)}
+#agentStats.stat-grid{margin-top:22px}
+/* settings rows: label + hint on the left, control on the right */
+.agent-ctrl-card,#agentExtCard{margin-bottom:24px}
+.agent-ctrl{display:grid;grid-template-columns:minmax(220px,1fr) auto;grid-template-areas:"lbl ctl" "hint ctl";align-items:center;column-gap:24px;row-gap:2px;padding:16px 0;border-bottom:1px solid var(--sui-border-muted)}
+.agent-ctrl:last-child{border-bottom:0}
+.agent-ctrl>label{grid-area:lbl;font-size:15px;font-weight:500;color:var(--sui-fg)}
+.agent-ctrl>.agent-ctrl-hint{grid-area:hint;font-size:13px;color:var(--sui-fg-muted);line-height:1.45}
+.agent-ctrl>select,.agent-ctrl>button,.agent-ctrl>.aui-switch{grid-area:ctl;justify-self:end}
+.agent-ctrl>select{height:34px;min-width:180px}
+.tp-block{display:block}.tp-block summary{display:flex;align-items:center;gap:14px;cursor:pointer;list-style:none}
+.tp-block summary label{font-size:15px;font-weight:500;color:var(--sui-fg);cursor:pointer}
+.tp-grid{margin:12px 0;border:1px solid var(--sui-border);border-radius:10px;overflow:hidden}
+.tp-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:10px 14px;border-bottom:1px solid var(--sui-border-muted)}
+.tp-row:last-child{border-bottom:0}
+.tp-tool{font-size:14px;color:var(--sui-fg)}
+.tp-btns{display:inline-flex;padding:3px;border-radius:10px;background:var(--aui-tray);gap:0}
+.tp-btn{height:26px;padding:0 12px;border:0;border-radius:7px;background:transparent;color:var(--aui-muted);font:500 12.5px var(--font-ui);cursor:pointer;display:inline-flex;align-items:center;gap:7px}
+.tp-btn:hover:not(.on){color:var(--sui-fg)}
+.tp-btn.on{background:var(--sui-surface);color:var(--sui-fg);box-shadow:var(--aui-pill-shadow)}
+.tp-btn.on::before{content:"";width:6px;height:6px;border-radius:50%;background:#a3a3a3}
+.tp-btn.tp-allow.on::before{background:#2fbf5b}.tp-btn.tp-ask.on::before{background:#f5a524}.tp-btn.tp-deny.on::before{background:#ef4a4a}
+.tp-block summary::-webkit-details-marker{display:none}.tp-block summary::marker{content:""}.tp-block summary::after{content:"\203A";margin-left:auto;font-size:18px;color:var(--sui-fg-subtle);transition:transform .18s ease}.tp-block[open] summary::after{transform:rotate(90deg)}
+
+/* ── Dropdown: button + menu (affectUI Select) ── */
+.aui-native{position:absolute !important;opacity:0 !important;pointer-events:none !important;width:1px !important;height:1px !important;margin:0 !important;padding:0 !important;border:0 !important}
+.aui-sel{display:inline-flex;align-items:center;justify-content:space-between;gap:10px;height:34px;padding:0 10px 0 12px;border:1px solid var(--sui-border-emph);border-radius:8px;background:var(--sui-surface);color:var(--sui-fg);font:14px var(--font-ui);letter-spacing:-.005em;cursor:pointer;max-width:100%;min-width:0;box-shadow:0 1px 2px rgba(0,0,0,.05);transition:background-color .16s ease,border-color .16s ease}
+.aui-sel:hover{background:var(--sui-inset)}
+.aui-sel[aria-expanded="true"]{border-color:var(--aui-ink);box-shadow:0 0 0 3px var(--sui-selected)}
+.aui-sel:focus-visible{outline:2px solid rgba(0,96,226,.7);outline-offset:2px}
+.aui-sel:disabled{opacity:.5;cursor:not-allowed}
+.aui-sel-t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.aui-sel svg{flex:none;color:var(--sui-fg-subtle)}
+.aui-sel.agent-switch,.aui-sel.ag-mode{height:32px}
+.aui-menu{position:fixed;z-index:10002;max-width:360px;padding:4px;border:1px solid var(--sui-border-emph);border-radius:10px;background:var(--sui-surface);box-shadow:0 12px 32px -8px rgba(0,0,0,.28),0 2px 8px rgba(0,0,0,.08);animation:auiTipIn .14s var(--aui-ease) both;font-family:var(--font-ui)}
+html[data-theme="dark"] .aui-menu{background:var(--sui-elevated);box-shadow:0 12px 32px -8px rgba(0,0,0,.7),0 0 0 1px rgba(255,255,255,.04)}
+.aui-menu-search{padding:2px 2px 6px}
+.aui-menu-search input{width:100%;height:32px;padding:0 10px;border:1px solid var(--sui-border-emph);border-radius:7px;background:var(--sui-inset);color:var(--sui-fg);font:13.5px var(--font-ui);outline:0}
+.aui-menu-search input:focus{border-color:var(--aui-ink)}
+.aui-menu-list{max-height:300px;overflow-y:auto}
+.aui-opt{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:8px 10px;border:0;border-radius:7px;background:none;color:var(--sui-fg);font:14px var(--font-ui);text-align:left;cursor:pointer}
+.aui-opt:hover,.aui-opt.act{background:var(--sui-hover)}
+.aui-opt.on{font-weight:500}.aui-opt svg{flex:none;color:var(--sui-fg)}
+.aui-opt:disabled{opacity:.45;cursor:not-allowed}
+.aui-opt-empty{padding:10px;font-size:13px;color:var(--sui-fg-subtle)}
+@media(prefers-reduced-motion:reduce){.aui-menu{animation:none}}
+
+/* ── Logs ── */
+.logs-stats{border:0;background:none;gap:16px;grid-template-columns:repeat(auto-fit,minmax(210px,1fr))}
+.logs-stat,.logs-stat+.logs-stat{display:flex;flex-direction:column;padding:18px 20px;background:var(--sui-surface);border:1px solid var(--sui-border);border-radius:12px;box-shadow:var(--sui-shadow-xs)}
+.logs-stat span{order:1;display:flex;align-items:center;gap:10px;font-size:14px;color:var(--sui-fg-muted)}
+.logs-stat span::before{content:"";width:12px;height:12px;border-radius:50%;background:#4f8ff7;box-shadow:0 0 10px rgba(79,143,247,.5)}
+.logs-stat:nth-child(2) span::before{background:#ef4a4a;box-shadow:0 0 10px rgba(239,74,74,.5)}
+.logs-stat:nth-child(3) span::before{background:#f5a524;box-shadow:0 0 8px rgba(245,165,36,.45)}
+.logs-stat:nth-child(4) span::before{background:#a35cf0;box-shadow:0 0 10px rgba(163,92,240,.5)}
+.logs-stat b{order:2;font-size:38px;font-weight:400;letter-spacing:-.03em;margin:12px 0 6px}
+.logs-stat small{order:3;font-size:13px}
+.logs-bar,.logs-bar.s-blocked,.logs-bar.s-flagged,.logs-bar.s-asked{background:transparent !important}
+.logs-table th,.logs-spend th{background:var(--sui-inset);font-weight:400;color:var(--sui-fg-subtle)}
+.logs-spend-head .logs-spend-title{font-size:16px;font-weight:400}
+.logs-chart-head{font-size:16px;color:var(--sui-fg);margin-bottom:8px}
+
+/* ── Extensions ── */
+.ext-stat,.ext-stat.warn{display:flex;flex-direction:column;padding:18px 20px;background:var(--sui-surface);border:1px solid var(--sui-border);border-radius:12px;box-shadow:var(--sui-shadow-xs)}
+.ext-stat>span{order:1;display:flex;align-items:center;gap:10px;font-size:14px;color:var(--sui-fg-muted)}
+.ext-stat>span::before{content:"";width:12px;height:12px;border-radius:50%;background:#f5a524;box-shadow:0 0 8px rgba(245,165,36,.45)}
+.ext-stat:nth-child(2)>span::before{background:#4f8ff7;box-shadow:0 0 10px rgba(79,143,247,.5)}
+.ext-stat:nth-child(3)>span::before{background:#2fbf5b;box-shadow:0 0 10px rgba(47,191,91,.5)}
+.ext-stat:nth-child(4)>span::before{background:#ef4a4a;box-shadow:0 0 10px rgba(239,74,74,.5)}
+.ext-stat b,.ext-stat.warn b{order:2;font-size:38px;font-weight:400;letter-spacing:-.03em;margin:12px 0 6px;color:var(--sui-fg)}
+.ext-stat small{order:3;font-size:13px;color:var(--sui-fg-muted);margin-top:0}
+#extList{border:1px solid var(--sui-border);border-radius:12px;background:var(--sui-surface);overflow:hidden}
+#extList .ext-row{border:0;border-bottom:1px solid var(--sui-border-muted);border-radius:0;margin:0;background:none}
+#extList .ext-row:last-child{border-bottom:0}
+#extList .ext-row:hover{background:var(--sui-hover)}
+.ext-agent{background:transparent !important;color:var(--sui-fg) !important;border:1px solid var(--aui-line) !important;border-radius:4px !important}
+
+/* ── Policy ── */
+#rulesList{border:1px solid var(--sui-border);border-radius:12px;background:var(--sui-surface);overflow:hidden}
+#rulesList>*{border-radius:0 !important}
+#rulesList>*+*{border-top:1px solid var(--sui-border-muted)}
+
+/* ═══ Responsive (last, so it wins) ═══════════════════════════════════════ */
+html,body{max-width:100%;overflow-x:hidden}
+.ov-table,.logs-spend,.card>div[style*="overflow-x"]{overflow-x:auto;-webkit-overflow-scrolling:touch}
+@media (max-width:1100px){
+  .ref-grid{grid-template-columns:minmax(0,1fr)}
+  .ref-metrics{grid-template-columns:repeat(4,minmax(0,1fr));grid-template-rows:none}
+  .ref-chart .cc{height:240px}
+}
+@media (max-width:900px){
+  .page.active{padding:20px 18px 32px}
+  .nav-profile{display:none !important}
+  .tab-nav .tab-btn{justify-content:center;padding:9px 0;min-height:40px}
+  .ref-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ref-hero,.pg-head{flex-direction:column;align-items:stretch;gap:14px}
+  .ref-hero-l{flex:0 0 auto}
+  .ref-cluster{width:100%;flex-wrap:wrap;justify-content:flex-start}
+  .ov-toolbar{align-items:stretch}.ov-tools{width:100%;flex-wrap:wrap}
+  .ov-search{flex:1 1 200px;width:auto}
+  .ov-table table{min-width:860px}
+  .agent-head .ref-cluster{justify-content:space-between}
+  .ag-sw{border-left:0;margin-left:0}
+  .topbar-right .last-updated{display:none}
+}
+@media (max-width:640px){
+  .page.active{padding:16px 14px 84px}
+  .topbar{padding:0 10px}.topbar-right{gap:6px;overflow:hidden}
+  #refreshBtn,#orgBtn,#rtPause{display:none !important}
+  .ov-h1{font-size:22px}.ov-sub{font-size:13.5px}
+  .ref-card,.ref-chart{padding:14px}
+  .ref-card-h{font-size:13px;gap:8px}
+  .ref-big{font-size:28px;margin:10px 0 auto}.ref-big small{font-size:14px}
+  .ref-delta{font-size:12px;margin-top:10px}
+  .ref-metrics{gap:10px}.ref-grid{gap:10px;margin:16px 0 22px}
+  .ref-chart .ref-card-h .ref-sub{display:none}
+  .cc{height:190px;gap:8px;margin:10px 0 6px}.cc-y{min-width:22px;font-size:11.5px}.cc-x{font-size:11.5px}
+  .cc-legend{gap:6px 14px;font-size:12.5px}
+  .ref-cbtn{height:34px;padding:0 12px;font-size:13.5px;margin-left:2px}
+  .ref-status{padding:0 8px 0 6px;font-size:13.5px}
+  .ov-title{font-size:16px}.ov-chip{margin-left:6px}
+  .ov-search{height:38px;font-size:14px}.ov-tools .btn-line{height:38px;font-size:13.5px}.ov-ico{width:40px}
+  .ov-table th,.ov-table td{padding:12px 12px;font-size:14px}
+  .stat-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:14px 0 20px}
+  .stat-grid .ref-card{min-height:104px}.stat-grid .ref-big{font-size:26px;margin:8px 0 auto}
+  .logs-stats{grid-template-columns:repeat(2,minmax(0,1fr)) !important;gap:10px}
+  .logs-stat b{font-size:26px;margin:8px 0 4px}.logs-stat,.logs-stat+.logs-stat{padding:14px}
+  .ext-stat,.ext-stat.warn{padding:14px}.ext-stat b,.ext-stat.warn b{font-size:26px;margin:8px 0 4px}
+  .agent-ctrl{grid-template-columns:minmax(0,1fr);grid-template-areas:"lbl" "hint" "ctl";row-gap:6px}
+  .agent-ctrl>select,.agent-ctrl>button,.agent-ctrl>.aui-switch,.agent-ctrl>.aui-sel{justify-self:start;margin-top:6px}
+  .tp-row{flex-wrap:wrap}
+  .ag-title{gap:12px}.agent-avatar.ag-big{width:44px;height:44px}
+  .ag-sel span{display:none}.ag-sel select,.ag-sel .aui-sel{max-width:150px}
+  .aui-menu{max-width:calc(100vw - 16px)}
+}
 </style>
 </head>
 <body>
@@ -3403,6 +3871,8 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
   <symbol id="i-pause" viewBox="0 0 24 24"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></symbol>
   <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></symbol>
   <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
   <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></symbol>
   <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/></symbol>
@@ -3422,6 +3892,7 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
 
 <!-- ═══ SIDEBAR ═══════════════════════════════════════════════════ -->
 <div class="tab-nav" role="navigation" aria-label="Main">
+  <div class="nav-profile"><span class="nav-avatar">P</span><span class="nav-who"><b>This device</b><small id="navVer">Prismor</small></span></div>
   <div class="nav-group">Run</div>
   <button class="tab-btn active" data-tab="overview" data-label="Overview"><svg class="icon"><use href="#i-home"/></svg><span>Overview</span></button>
   <button class="tab-btn" data-tab="sessions" data-label="Sessions"><svg class="icon"><use href="#i-radio"/></svg><span>Sessions</span><span class="tab-count" id="navSessions"></span></button>
@@ -3608,37 +4079,60 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
 <!-- PAGE: OVERVIEW                                                 -->
 <!-- ═══════════════════════════════════════════════════════════════ -->
 <div id="page-overview" class="page active">
-  <section class="hero">
-    <div>
-      <div class="kpi-label">Needs attention</div>
-      <h1 id="attnTitle" class="attn-title">Checking…</h1>
+  <section class="hero ref-hero">
+    <div class="ref-hero-l">
+      <h1 class="ov-h1">Overview</h1>
+      <p class="ov-sub">Real-time monitoring across all agents &middot; <span id="attnTitle">Checking…</span></p>
       <ul id="attnList" class="attn-list"></ul>
       <p class="attn-sub" id="attnSub">Every tool call is checked against your policy before it runs.</p>
-      <div class="hero-actions">
-        <button class="btn-ok" onclick="document.querySelector('.tab-btn[data-tab=&quot;sessions&quot;]')?.click()"><svg class="icon"><use href="#i-play"/></svg> Open sessions</button>
-        <button class="btn-line" onclick="gotoPolicy()"><svg class="icon"><use href="#i-shield"/></svg> Policy control</button>
-      </div>
     </div>
-    <div class="ring-wrap">
-      <div class="ring">
-        <canvas id="ringChart"></canvas>
-        <div class="ring-center"><div class="ring-pct" id="ringPct">–</div><div class="ring-cap">allowed</div></div>
-      </div>
-      <div class="ring-legend">
-        <div><span class="sw" style="background:var(--ok)"></span>Allowed<b id="ringPassed">-</b></div>
-        <div><span class="sw" style="background:var(--bad)"></span>Blocked<b id="ringBlocked">-</b></div>
-      </div>
+    <div class="ref-cluster">
+      <span class="ref-status"><i class="ref-dot ok" id="ovStatusDot"></i><span id="ovStatusTxt">Active</span></span>
+      <button class="ref-cbtn" onclick="gotoPolicy()">Policy control</button>
+      <button class="ref-cbtn" onclick="document.querySelector('.tab-btn[data-tab=&quot;sessions&quot;]')?.click()"><svg class="icon"><use href="#i-play"/></svg> Open sessions</button>
+    </div>
+    <div class="ring-wrap" hidden>
+      <div class="ring"><canvas id="ringChart"></canvas><div class="ring-center"><div class="ring-pct" id="ringPct">–</div><div class="ring-cap">allowed</div></div></div>
+      <div class="ring-legend"><div><span class="sw" style="background:var(--ok)"></span>Allowed<b id="ringPassed">-</b></div><div><span class="sw" style="background:var(--bad)"></span>Blocked<b id="ringBlocked">-</b></div></div>
     </div>
   </section>
 
-  <div class="strip-head">
-    <span class="kpi-label">Agent activity · <span id="hintActivity">last 7 days</span></span>
-  </div>
-  <div class="kpi-strip">
-    <div><div class="kpi-label" id="kpiCallsLabel" title="Tool calls that went through a Prismor hook and got a decision."><span class="kpi-live-dot" title="An agent made a call in the last 5 minutes"></span>Calls screened <i class="help">?</i></div><div id="kpiToolCalls" class="kpi-big">-</div><div id="kpiToolsDelta" class="kpi-sub kpi-delta neutral"></div></div>
-    <div><div class="kpi-label" title="Calls a rule stopped before they ran. Warn-only matches are not counted here.">Blocked <i class="help">?</i></div><div id="kpiDangerous" class="kpi-big">-</div><div id="kpiDangerousDelta" class="kpi-sub kpi-delta"></div></div>
-    <div><div class="kpi-label" title="Sessions with at least one call in this window.">Sessions <i class="help">?</i></div><div id="kpiSessions" class="kpi-big">-</div><div class="kpi-sub"><span id="kpiAgentCount">–</span> agents registered</div></div>
-    <div><div class="kpi-label" title="Every rule match, blocking or not, by the severity the rule carries. One call can fire several rules.">Rules fired <i class="help">?</i></div><div id="kpiFindings" class="kpi-big">-</div><div class="kpi-sub"><span id="sevCritical">-</span> critical · <span id="sevHigh">-</span> high · <span id="sevMedium">-</span> medium · <span id="sevLow">-</span> low</div></div>
+  <div class="ref-grid">
+    <div class="ref-metrics">
+      <div class="ref-card">
+        <div class="ref-card-h"><i class="ref-dot blue"></i><span title="Tool calls that went through a Prismor hook and got a decision.">Calls screened</span><button class="ref-more" title="Open logs" aria-label="Open logs" onclick="document.querySelector('.tab-btn[data-tab=&quot;logs&quot;]')?.click()">&middot;&middot;&middot;</button></div>
+        <div id="kpiToolCalls" class="ref-big">-</div>
+        <div id="kpiToolsDelta" class="ref-delta kpi-delta neutral"></div>
+      </div>
+      <div class="ref-card">
+        <div class="ref-card-h"><i class="ref-dot ok"></i><span title="Share of screened tool calls that were allowed.">Allow rate</span><button class="ref-more" title="Open sessions" aria-label="Open sessions" onclick="document.querySelector('.tab-btn[data-tab=&quot;sessions&quot;]')?.click()">&middot;&middot;&middot;</button></div>
+        <div class="ref-big"><span id="kpiRate">-</span><small>%</small></div>
+        <div class="ref-delta" id="ovRateSub">&nbsp;</div>
+      </div>
+      <div class="ref-card">
+        <div class="ref-card-h"><i class="ref-dot warn"></i><span title="Every rule match, blocking or not. One call can fire several rules.">Rules fired</span><button class="ref-more" title="Open policy" aria-label="Open policy" onclick="gotoPolicy()">&middot;&middot;&middot;</button></div>
+        <div id="kpiFindings" class="ref-big">-</div>
+        <div class="ref-delta"><span id="sevCritical">-</span> critical &middot; <span id="sevHigh">-</span> high &middot; <span id="sevMedium">-</span> medium &middot; <span id="sevLow">-</span> low</div>
+      </div>
+      <div class="ref-card">
+        <div class="ref-card-h"><i class="ref-dot bad"></i><span title="Calls a rule stopped before they ran. Warn-only matches are not counted here.">Blocked</span><button class="ref-more" title="Open blocked calls" aria-label="Open blocked calls" onclick="auiOpenLogsFiltered({verdict:'blocked'})">&middot;&middot;&middot;</button></div>
+        <div id="kpiDangerous" class="ref-big">-</div>
+        <div id="kpiDangerousDelta" class="ref-delta kpi-delta"></div>
+      </div>
+    </div>
+    <div class="ref-card ref-chart">
+      <div class="ref-card-h"><span class="ref-title">Tool calls</span><span class="ref-sub">Agent activity &middot; <span id="hintActivity">last 7 days</span></span><button class="ref-more" title="Open logs" aria-label="Open logs" onclick="document.querySelector('.tab-btn[data-tab=&quot;logs&quot;]')?.click()">&middot;&middot;&middot;</button></div>
+      <div id="callsChart" class="cc"><div class="empty">Loading…</div></div>
+      <div class="cc-legend">
+        <span class="cc-total">Total <b id="ccTotal">-</b></span>
+        <span><i class="sw sw-a"></i>Allowed <b id="ccPass">-</b></span>
+        <span><i class="sw sw-f"></i>Flagged <b id="ccFlag">-</b></span>
+        <span><i class="sw sw-q"></i>Asked <b id="ccAsk">-</b></span>
+        <span><i class="sw sw-b"></i>Blocked <b id="ccBlock">-</b></span>
+        <span class="cc-sp"></span>
+        <span title="Sessions with at least one call in this window.">Sessions <b id="kpiSessions">-</b> &middot; <span id="kpiAgentCount">-</span> agents</span>
+      </div>
+    </div>
   </div>
 
   <details class="how-it-works">
@@ -3652,26 +4146,19 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   </div>
   </details>
 
-  <div class="card">
-    <div class="bar" style="margin-bottom:14px">
-      <div>
-        <div class="card-title">Recent Sessions</div>
-        <div style="font-size: 12px;color:var(--gray-500);margin-top:4px">
-          Clean runs appear here too.
-        </div>
-      </div>
-      <div class="bar-right">
-        <button class="inline-link-btn" onclick="document.querySelector('.tab-btn[data-tab=&quot;sessions&quot;]')?.click()">Open full drilldown</button>
-      </div>
+  <div class="ov-toolbar">
+    <div class="ov-title">Recent sessions <span class="ov-chip" id="ovCount"></span></div>
+    <div class="ov-tools">
+      <label class="ov-search"><svg class="icon"><use href="#i-search"/></svg><input id="ovSearch" type="search" placeholder="Search" oninput="renderOverviewSessions(window._ovRows||[])" aria-label="Search recent sessions"></label>
+      <button class="btn-line ov-ico" title="Filter in the full session list" onclick="document.querySelector('.tab-btn[data-tab=&quot;sessions&quot;]')?.click()" aria-label="Filter"><svg class="icon"><use href="#i-filter"/></svg></button>
+      <button class="btn-line" onclick="ovExportCsv()"><svg class="icon"><use href="#i-download"/></svg> Export data</button>
     </div>
-    <div style="overflow-x:auto">
-      <table>
-        <thead>
-          <tr><th>Session</th><th>Agent</th><th>Status</th><th>Last Active</th></tr>
-        </thead>
-        <tbody id="ovSessBody"></tbody>
-      </table>
-    </div>
+  </div>
+  <div class="ov-table">
+    <table>
+      <thead><tr><th class="ck"><input type="checkbox" id="ovAll" aria-label="Select all" onchange="ovSelAll(this.checked)"></th><th>Session</th><th>Agent</th><th>Status</th><th>Turns</th><th>Risk</th><th class="right sortable" onclick="ovSortBy('tokens')">Tokens <i class="srt" id="srtTokens"></i></th><th class="right">Cost</th><th>Started</th><th class="right sortable" onclick="ovSortBy('appr')">Approval <i class="srt" id="srtAppr"></i></th></tr></thead>
+      <tbody id="ovSessBody"></tbody>
+    </table>
   </div>
 
   <div class="card" id="tokCard">
@@ -3916,31 +4403,39 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
 <!-- PAGE: AGENTS                                                   -->
 <!-- ═══════════════════════════════════════════════════════════════ -->
 <div id="page-agents" class="page">
-  <div class="section" style="margin-top:0">
-    <h2><svg class="icon sec-ico"><use href="#i-bot"/></svg>Agents</h2><div class="rule"></div>
-    <span class="hint">Kill switch, mode and IAM profile for each agent. <strong>Blocked</strong> stops the agent, <strong>Observe</strong> only logs, <strong>Enforce</strong> blocks. Saved to <code>.prismor/agents.yaml</code>.</span>
-  </div>
-
-
-  <div class="card">
-    <div class="bar" style="margin-bottom:14px">
-      <span id="agentsCount" class="result-count"></span>
-      <div class="bar-right">
-      </div>
+  <div class="pg-head">
+    <div>
+      <h1 class="ov-h1">Agents</h1>
+      <p class="ov-sub">Kill switch, mode and IAM profile for each agent. Saved to <code>.prismor/agents.yaml</code>.</p>
     </div>
-    <div style="overflow-x:auto">
-      <table>
-        <thead><tr>
-          <th>Agent</th><th>Status</th><th>Mode</th>
-          <th class="right" title="Sessions active in the top-bar window">Sessions</th><th class="right" title="Sessions with at least one finding, in the window">Flagged</th><th>Last Seen</th>
-          <th class="right" title="Off = kill switch: every tool call denied">Enabled</th>
-        </tr></thead>
-        <tbody id="agentsBody"><tr><td colspan="7" class="empty">Loading agents…</td></tr></tbody>
-      </table>
-      <div id="agentsPagerWrap"></div>
+    <div class="ref-cluster">
+      <button class="ref-cbtn" onclick="gotoPolicy()">Policy control</button>
     </div>
   </div>
-
+  <div class="stat-grid" id="agentsStats">
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot blue"></i><span>Agents</span></div><div class="ref-big" id="agStatAll">-</div><div class="ref-delta" id="agStatAllSub">&nbsp;</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot ok"></i><span>Enabled</span></div><div class="ref-big" id="agStatOn">-</div><div class="ref-delta">allowed to run</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot bad"></i><span title="Kill switch is on: every tool call is denied">Switched off</span></div><div class="ref-big" id="agStatOff">-</div><div class="ref-delta">every call denied</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot warn"></i><span>Calls blocked</span></div><div class="ref-big" id="agStatBlocked">-</div><div class="ref-delta" id="agStatBlockedSub">&nbsp;</div></div>
+  </div>
+  <div class="ov-toolbar">
+    <div class="ov-title">All agents <span class="ov-chip" id="agentsCount"></span></div>
+    <div class="ov-tools">
+      <label class="ov-search"><svg class="icon"><use href="#i-search"/></svg><input id="agentsSearch" type="search" placeholder="Search agents" oninput="renderAgents(_agentsCache)" aria-label="Search agents"></label>
+      <button class="btn-line" id="agentsIdleBtn" onclick="_showIdleAgents=!_showIdleAgents;renderAgents(_agentsCache)">Show idle</button>
+    </div>
+  </div>
+  <div class="ov-table">
+    <table>
+      <thead><tr>
+        <th>Agent</th><th>Status</th><th>Mode</th>
+        <th title="Tool calls in the top-bar window">Calls</th><th title="Calls a rule stopped in the window">Blocked</th><th>Last seen</th>
+        <th class="right" title="Off = kill switch: every tool call denied">Enabled</th>
+      </tr></thead>
+      <tbody id="agentsBody"><tr><td colspan="7" class="empty">Loading agents…</td></tr></tbody>
+    </table>
+    <div id="agentsPagerWrap"></div>
+  </div>
 </div>
 
 <!-- ═══════════════════════════════════════════════════════════════ -->
@@ -3981,6 +4476,13 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
     <span class="hint">Every agent session on this device. Open one to see its calls, or pause, clear scope or unblock it.</span>
   </div>
 
+
+  <div class="stat-grid">
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot blue"></i><span>Sessions</span></div><div class="ref-big" id="ssTotal">-</div><div class="ref-delta" id="ssTotalSub">&nbsp;</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot warn"></i><span>Awaiting approval</span></div><div class="ref-big" id="ssAwait">-</div><div class="ref-delta">calls held for a person</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot bad"></i><span>Calls blocked</span></div><div class="ref-big" id="ssBlocked">-</div><div class="ref-delta" id="ssBlockedSub">&nbsp;</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot ok"></i><span>Calls screened</span></div><div class="ref-big" id="ssCalls">-</div><div class="ref-delta" id="ssCallsSub">&nbsp;</div></div>
+  </div>
 
   <div class="bar sess-filters" id="sessFilters">
     <input id="sfSearch" class="finput" type="search" spellcheck="false" autocomplete="off" placeholder="Search prompt or session id" />
@@ -4113,22 +4615,21 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
     </div>
   </div>
 
-  <div class="agent-hero">
-    <div class="agent-avatar" id="agentAvatar">?</div>
-    <div class="agent-hero-main">
-      <div class="agent-hero-name">
-        <span id="agentHeroName">agent</span>
-        <span id="agentHeroStatus"></span>
+  <div class="pg-head agent-head">
+    <div class="ag-title">
+      <span class="agent-avatar ag-big" id="agentAvatar">?</span>
+      <div>
+        <h1 class="ov-h1"><span id="agentHeroName">agent</span><span id="agentHeroStatus" class="ag-status"></span></h1>
+        <p class="ov-sub" id="agentHeroSub">-</p>
       </div>
-      <div class="agent-hero-sub" id="agentHeroSub">-</div>
     </div>
-    <div class="agent-switch-wrap">
-      <label>View agent</label>
-      <select id="agentViewSelect" class="agent-switch" onchange="openAgentView(this.value)"></select>
+    <div class="ref-cluster">
+      <label class="ag-sel"><span>View agent</span><select id="agentViewSelect" class="agent-switch" onchange="openAgentView(this.value)"></select></label>
+      <span class="ag-sw" id="agentHeroSwitch"></span>
     </div>
   </div>
 
-  <div class="agent-stats" id="agentStats"></div>
+  <div class="stat-grid" id="agentStats"></div>
 
   <div class="card" id="agentExtCard" style="margin-bottom:16px">
     <div class="bar" style="margin-bottom:10px">
@@ -4143,21 +4644,15 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
     <div id="agentControls"></div>
   </div>
 
-  <div class="card">
-    <div class="bar" style="margin-bottom:14px">
-      <div class="card-title">Sessions for this agent</div>
-      <div class="bar-right"><span id="agentSessCount" class="result-count"></span></div>
-    </div>
-    <div style="overflow-x:auto">
-      <table>
-        <thead><tr>
-          <th>Session</th><th>Workspace</th><th>Risk</th>
-          <th class="right">Findings</th><th>Last Active</th>
-        </tr></thead>
-        <tbody id="agentSessBody"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
-      </table>
-      <div id="agentSessPagerWrap"></div>
-    </div>
+  <div class="ov-toolbar">
+    <div class="ov-title">Sessions <span class="ov-chip" id="agentSessCount"></span></div>
+  </div>
+  <div class="ov-table">
+    <table>
+      <thead><tr><th>Session</th><th>Workspace</th><th>Risk</th><th class="right">Findings</th><th>Last active</th></tr></thead>
+      <tbody id="agentSessBody"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
+    </table>
+    <div id="agentSessPagerWrap"></div>
   </div>
 </div>
 
@@ -4205,6 +4700,7 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
             <span><i class="block"></i>blocked</span>
           </div>
         </div>
+        <div id="sessToolGroupBar"></div>
         <div id="sessFlowCanvas"><div class="flow-empty">Loading session flow…</div></div>
       </div>
     </div>
@@ -4219,6 +4715,13 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   <div class="section" style="margin-top:0">
     <h2><svg class="icon sec-ico"><use href="#i-shield"/></svg>Policy Control</h2><div class="rule"></div>
     <span class="hint">The rules every tool call is checked against. Only a person can change them; changes apply within 30 s.</span>
+  </div>
+
+  <div class="stat-grid" id="rulesStats">
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot blue"></i><span>Rules</span></div><div class="ref-big" id="rsTotal">-</div><div class="ref-delta" id="rsTotalSub">&nbsp;</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot bad"></i><span title="Rules that stop the call">Blocking</span></div><div class="ref-big" id="rsBlock">-</div><div class="ref-delta">stop the call</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot warn"></i><span title="Rules that log and let the call proceed">Reporting</span></div><div class="ref-big" id="rsReport">-</div><div class="ref-delta">call proceeds</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot"></i><span>Off</span></div><div class="ref-big" id="rsOff">-</div><div class="ref-delta" id="rsOffSub">&nbsp;</div></div>
   </div>
 
   <!-- One question first: who does this apply to? Everything below follows it. -->
@@ -7405,19 +7908,23 @@ function renderAgentHero(agentName){
     sub.textContent = (a.framework && a.framework!==a.name ? a.framework+' · ' : '') +
       'mode: ' + (a.mode||'inherit') + ' · last seen ' + fmtLastSeen(a.last_seen);
     stats.innerHTML =
-      agentStat('Sessions · ' + windowDays() + 'd', fmtNum(a.total_calls||0)) +
-      agentStat('Flagged sessions', fmtNum(a.blocked_calls||0), (a.blocked_calls||0)>0) +
-      agentStat('Findings', fmtNum(findings), findings>0);
+      agentStat('Calls · ' + windowDays() + 'd', fmtNum(a.total_calls||0), 'blue') +
+      agentStat('Calls blocked', fmtNum(a.blocked_calls||0), 'bad', a.total_calls ? (Math.round((a.blocked_calls||0)/a.total_calls*1000)/10) + '% of calls' : '') +
+      agentStat('Sessions', fmtNum(sessions.length), 'ok', 'recorded for this agent') +
+      agentStat('Findings', fmtNum(findings), 'warn', 'rule matches across sessions');
+    const sw = document.getElementById('agentHeroSwitch');
+    if (sw) sw.innerHTML = '<span class="ag-sw-l">Enabled</span><button class="aui-switch ' + (a.enabled ? 'on' : '') + '" role="switch" aria-checked="' + (a.enabled ? 'true' : 'false') + '" aria-label="Enable or disable this agent" onclick="agentToggleBtn(\'' + safeAttr(a.name) + '\',' + (a.enabled ? 'true' : 'false') + ')"><i></i></button>';
   } else {
     avatar.className='agent-avatar';
     status.innerHTML='';
     sub.textContent = sessions.length + ' session' + (sessions.length===1?'':'s') + ' recorded';
-    stats.innerHTML = agentStat('Sessions', fmtNum(sessions.length)) + agentStat('Findings', fmtNum(findings), findings>0);
+    stats.innerHTML = agentStat('Sessions', fmtNum(sessions.length), 'ok') + agentStat('Findings', fmtNum(findings), 'warn');
+    const sw0 = document.getElementById('agentHeroSwitch'); if (sw0) sw0.innerHTML = '';
   }
 }
-function agentStat(label, value, accent){
-  return '<div class="agent-stat"><div class="agent-stat-label">'+safe(label)+'</div>'+
-    '<div class="agent-stat-value'+(accent?' accent':'')+'">'+value+'</div></div>';
+function agentStat(label, value, tone, sub){
+  return '<div class="ref-card"><div class="ref-card-h"><i class="ref-dot ' + (tone || 'blue') + '"></i><span>' + safe(label) + '</span></div>' +
+    '<div class="ref-big">' + value + '</div><div class="ref-delta">' + (sub ? safe(sub) : '&nbsp;') + '</div></div>';
 }
 function renderAgentControls(agentName){
   // Drawn on the agent page and on Policy Control when that agent is picked.
@@ -7446,7 +7953,7 @@ function _renderAgentControlsInto(el, agentName){
       '<span class="agent-ctrl-hint">observe = log only · enforce = block in real time · inherit = follow global policy</span></div>'+
     iamBlock+
     '<div class="agent-ctrl"><label>Agent enabled</label>'+
-      '<button class="en-toggle '+(a.enabled?'on':'off')+'" onclick="agentToggleBtn(\''+safeAttr(a.name)+'\','+(a.enabled?'true':'false')+')">'+(a.enabled?'Enabled':'Disabled')+'</button>'+
+      '<button class="aui-switch '+(a.enabled?'on':'')+'" role="switch" aria-checked="'+(a.enabled?'true':'false')+'" aria-label="Agent enabled" onclick="agentToggleBtn(\''+safeAttr(a.name)+'\','+(a.enabled?'true':'false')+')"><i></i></button>'+
       '<span class="agent-ctrl-hint">off = kill switch: every tool call from this agent is denied until re-enabled</span></div>'+
     renderToolPolicyGrid(a);
 }
@@ -7491,7 +7998,7 @@ function renderToolPolicyGrid(a){
   const nAsk = tools.filter(t => state(t) === 'ask').length, nDeny = tools.filter(t => state(t) === 'deny').length;
   const brief = tools.length + ' tools · ' + ([nAsk ? nAsk + ' ask' : '', nDeny ? nDeny + ' deny' : ''].filter(Boolean).join(' · ') || 'all allowed');
   const key = a.name || '\u0000global';
-  return '<details class="agent-ctrl tp-block"' + (_tpOpen[key] === false ? '' : ' open') + ' ontoggle="_tpOpen[\''+safeJsArg(key)+'\']=this.open">'+
+  return '<details class="agent-ctrl tp-block"' + (_tpOpen[key] === true ? ' open' : '') + ' ontoggle="_tpOpen[\''+safeJsArg(key)+'\']=this.open">'+
     '<summary><label>Tool permissions</label><span class="agent-ctrl-hint">'+safe(brief)+'</span></summary>'+
     '<div class="tp-grid">'+rows+'</div>'+
     '<span class="agent-ctrl-hint">Per-tool handling for '+(a.name ? 'this agent' : 'every agent')+'. Ask routes the call '+
@@ -7528,19 +8035,19 @@ function sessionBelongsToAgent(s, agentName){
 function renderAgentSessions(agentName){
   const rows = _allSessionsCache.filter(s=>sessionBelongsToAgent(s, agentName));
   const tbody = document.getElementById('agentSessBody');
-  document.getElementById('agentSessCount').textContent = fmtNum(rows.length)+' session'+(rows.length===1?'':'s');
+  document.getElementById('agentSessCount').textContent = fmtNum(rows.length)+' total';
   const pager = document.getElementById('agentSessPagerWrap');
   pager.innerHTML = '';
   if(!rows.length){ tbody.innerHTML='<tr><td colspan="5" class="empty">No sessions recorded for this agent yet.</td></tr>'; return; }
   const pg = clientPage('agentSessPager', rows, 25, () => renderAgentSessions(agentName), agentName);
   pager.innerHTML = pg.html;
   tbody.innerHTML = pg.rows.map(s=>{
-    const rc=riskClass(s.riskScore);
+    const risk=Math.max(0,Math.min(100,Math.round(Number(s.riskScore)||0)));
     return '<tr class="clickable-row" onclick="openSessionView(\''+safeAttr(s.sessionId)+'\',\''+safeAttr(s.workspace)+'\')">'+
-      '<td'+(s.title?' class="sess-cell-title"':' class="mono"')+' title="'+safeAttr(s.sessionId)+'">'+safe(s.title||shortId(s.sessionId,24))+'</td>'+
-      '<td style="color:var(--gray-500)" title="'+safeAttr(s.workspace||'')+'">'+safe(s.workspaceName||workspaceName(s.workspace))+'</td>'+
-      '<td><div class="risk-wrap"><div class="risk-bar"><div class="risk-fill '+rc+'" style="width:'+s.riskScore+'%"></div></div><span class="risk-num">'+s.riskScore+'</span></div></td>'+
-      '<td class="right"'+(s.findingsCount>0?' style="color:var(--pink-600);font-weight:600"':'')+'>'+s.findingsCount+'</td>'+
+      '<td class="sess-cell-title" title="'+safeAttr(s.sessionId)+'">'+safe(s.title||shortId(s.sessionId,24))+'</td>'+
+      '<td class="ag-seen" title="'+safeAttr(s.workspace||'')+'">'+safe(s.workspaceName||workspaceName(s.workspace))+'</td>'+
+      '<td><span class="ov-risk"><span class="ov-risk-bar"><i style="width:'+risk+'%"></i></span>'+risk+'%</span></td>'+
+      '<td class="right">'+(s.findingsCount>0?'<span class="st"><i class="ref-dot bad"></i>'+fmtNum(s.findingsCount)+'</span>':'<span class="ov-none">0</span>')+'</td>'+
       '<td>'+tsCell(s.updatedAt,s.updatedAtAbs)+'</td></tr>';
   }).join('');
   pg.wire();
@@ -7942,12 +8449,54 @@ function subagentCards(turn, lanes){
   }
   return wrap;
 }
+let _flowVerdictFilter = 'all', _flowVisible = null;
+function setFlowVerdictFilter(f) {
+  _flowVerdictFilter = f;
+  renderSessionFlow(_flowTrail || []);
+}
 function renderSessionFlow(trail){
   const canvas = document.getElementById('sessFlowCanvas');
+  const bar = document.getElementById('sessToolGroupBar');
+  if (_flowTrail !== trail) _flowVerdictFilter = 'all';
   _flowTrail = trail;
-  if (!trail.length){ canvas.innerHTML = '<div class="flow-empty">Nothing recorded for this session yet.</div>'; return; }
+  if (!trail.length){
+    if (bar) bar.innerHTML = '';
+    canvas.innerHTML = '<div class="flow-empty">Nothing recorded for this session yet.</div>';
+    return;
+  }
+  const counts = {all: trail.length, allow: 0, warn: 0, block: 0};
+  let msSum = 0, msN = 0;
+  trail.forEach(ev => {
+    const v = flowVerdict(ev);
+    if (counts[v] !== undefined) counts[v]++;
+    if (ev.hookMs != null && Number.isFinite(ev.hookMs)) { msSum += ev.hookMs; msN++; }
+  });
+  const avgMs = msN ? Math.round(msSum / msN) : null;
+  if (bar) {
+    const pills = [
+      ['all', 'All (' + counts.all + ')'],
+      ['warn', 'Warned (' + counts.warn + ')'],
+      ['block', 'Blocked (' + counts.block + ')'],
+    ];
+    bar.innerHTML = '<div class="aui-tcg">'
+      + '<div class="aui-tcg-summary">'
+      + '<span>Used ' + fmtNum(counts.all) + ' call' + (counts.all === 1 ? '' : 's') + '</span>'
+      + (counts.block ? '<span class="aui-tc-status st-block">' + counts.block + ' blocked</span>' : '')
+      + (counts.warn ? '<span class="aui-tc-status st-warn">' + counts.warn + ' warned</span>' : '')
+      + (avgMs != null ? '<span style="font-weight:500;color:var(--gray-500)">avg ' + fmtMs(avgMs) + '</span>' : '')
+      + '</div>'
+      + '<div class="aui-tcg-pills" role="tablist" aria-label="Filter tool calls">'
+      + pills.map(([k, lbl]) => '<button type="button" class="aui-tcg-pill' + (_flowVerdictFilter === k ? ' active' : '') + '" onclick="setFlowVerdictFilter(\'' + k + '\')">' + lbl + '</button>').join('')
+      + '</div></div>';
+  }
+  const visible = _flowVerdictFilter === 'all' ? trail : trail.filter(ev => flowVerdict(ev) === _flowVerdictFilter);
+  _flowVisible = visible;
+  if (!visible.length) {
+    canvas.innerHTML = '<div class="flow-empty">No ' + safe(_flowVerdictFilter) + ' calls in this session. <button class="inline-link-btn" onclick="setFlowVerdictFilter(\'all\')">Show all</button></div>';
+    return;
+  }
   const tree = document.createElement('div'); tree.className='sess-tree';
-  groupTrail(trail).forEach(turn=>{
+  groupTrail(visible).forEach(turn=>{
     const box = document.createElement('div'); box.className='tree-turn';
     const kids = document.createElement('div'); kids.className='tree-children';
     const head = treeRowEl({cls:'turn', caret:true, label:turn.label, sub:turn.sub, count:turn.count,
@@ -7983,7 +8532,7 @@ function selectFlowNode(idx){
   document.querySelectorAll('#sessFlowCanvas .tree-leaf').forEach(n=>{
     n.classList.toggle('sel', parseInt(n.dataset.idx,10)===idx);
   });
-  const ev = (_flowTrail||[])[idx];
+  const ev = (_flowVisible||_flowTrail||[])[idx];
   _flowSelEvent = ev || null;
   if (!ev){ renderNodePanelDefault(_sessionViewState && _sessionViewState.data); return; }
   renderNodePanel(ev);
@@ -8013,48 +8562,69 @@ function renderNodePanel(ev){
   const panel=document.getElementById('sessNodePanel');
   const policy=ev.policy||{};
   const v=flowVerdict(ev);
-  const decLabel={allow:'Allowed',warn:'Warned (observe)',block:'Blocked'}[v];
-  const decCls={allow:'tag-allow',warn:'tag-net',block:'tag-deny'}[v];
+  const decLabel={allow:'Allowed',warn:'Warned',block:'Blocked'}[v];
+  const stCls={allow:'st-allow',warn:'st-warn',block:'st-block'}[v];
   const categoryLabel=catLabel(policy.category)||'';
-  panel.innerHTML='<h4>Tool call</h4>'+
-    '<div class="drawer-event-card">'+
-      '<div class="drawer-rule-row"><span class="drawer-rule-label">Decision</span>'+
-        '<span class="scoped-tag '+decCls+'">'+decLabel+'</span>'+
-        (v!=='allow'?'<span class="sev-badge '+sevClass(ev.severity||'low')+'">'+safe(ev.severity||'low')+'</span>':'')+'</div>'+
-      '<div class="drawer-rule-row"><span class="drawer-rule-label">Tool tag</span>'+
-        '<span class="scoped-tag tag-net">'+safe(ev.toolTag||ev.type||'unknown')+'</span></div>'+
-      '<div class="drawer-rule-row"><span class="drawer-rule-label">Type</span>'+
-        '<span class="scoped-tag tag-allow">'+safe(ev.type||'event')+'</span></div>'+      ((ev.agentEvent || ev.hookMs != null) ? '<div class="drawer-rule-row"><span class="drawer-rule-label">Hook</span>'+
-        '<span style="font-size: 12px;color:var(--gray-600)">'+safe(ev.agentEvent||'hook')+(ev.hookMs != null ? ' '+fmtMs(ev.hookMs) : '')+
-        (ev.postHookMs != null ? ' &middot; PostToolUse '+fmtMs(ev.postHookMs) : '')+'</span></div>' : '')+
-      hookRunsHtml(ev)+
-      (ev.extension ? '<div class="drawer-rule-row stack"><span class="drawer-rule-label">Caused by</span>'+
-        '<div style="font-size: 12px;line-height:1.5;color:var(--gray-600)">'+extCauseChip(ev.extension)+
-        '<div>The '+safe(ev.extension.kind)+' '+safe(ev.extension.via||'caused this call')+'.'+
-        (ev.extension.reviewed ? '' : ' No human has reviewed it.')+'</div></div></div>' : '')+
-      '<div class="drawer-rule-row" style="align-items:flex-start"><span class="drawer-rule-label">When</span>'+
-        '<div style="font-size: 12px;color:var(--gray-600)">'+safe(ev.tsAbs||ev.ts||'')+'</div></div>'+
-      '<div class="drawer-rule-row stack" style="margin-bottom:0"><span class="drawer-rule-label">Action</span>'+
-        '<div class="drawer-code">'+safe(ev.action||'')+'</div></div>'+
-      ((policy.ruleId||policy.title||policy.evidence||categoryLabel)?
-        '<div class="drawer-policy-card '+({allow:'allowed',warn:'warned',block:''})[v]+'">'+
-          '<div class="drawer-rule-row"><span class="drawer-rule-label">Policy</span>'+
-            '<div><div style="font-size: 12px;font-weight:600;color:var(--gray-800)">'+safe(policy.ruleId||policy.id||'runtime-policy')+'</div>'+
-            (categoryLabel?'<div style="font-size: 11px;color:var(--gray-500);margin-top:2px">'+safe(categoryLabel)+'</div>':'')+'</div></div>'+
-          (policy.title?'<div class="drawer-rule-row stack"><span class="drawer-rule-label">Rule</span><div style="font-size: 12px;color:var(--gray-700);line-height:1.4">'+safe(policy.title)+'</div></div>':'')+
-          (policy.matched?'<div class="drawer-rule-row stack"><span class="drawer-rule-label">Matched</span><div class="match-hit">'+safe(policy.matched)+'</div></div>':'')+
-          (policy.pattern?'<div class="drawer-rule-row stack"><span class="drawer-rule-label">Pattern</span><div><details><summary>Show the regex ('+String(policy.pattern).length+' chars)</summary><div class="match-pattern">'+safe(policy.pattern)+'</div></details></div></div>':'')+
-          (policy.when?'<div class="drawer-rule-row stack"><span class="drawer-rule-label">Condition that held</span><div class="drawer-code">when: '+safe(policy.when)+'</div></div>':'')+
-          (policy.evidence?'<div class="drawer-rule-row stack"><span class="drawer-rule-label">Why it matched</span>'+reasonHtml(policy)+'</div>':'')+
-          '<div class="drawer-rule-row stack" style="margin-bottom:0"><span class="drawer-rule-label">What happened</span>'+modeHtml(policy, v)+'</div>'+
-          (v!=='allow'?'<div class="drawer-rule-row" style="margin:8px 0 0"><a class="link" onclick="openDoc(\'faq.md\',\'How do I allow something that was blocked?\')">How do I allow this?</a>'+
-            '<a class="link" style="margin-left:14px" onclick="openDoc(\'faq.md\',\'Why was my command blocked?\')">Why was this flagged?</a></div>':'')+
-        '</div>':'')+
-    '</div>';
+  const toolName = ev.toolTag || ev.type || 'tool_call';
+  const toolIcon = ev.type === 'shell' ? '&gt;_' : ev.type === 'file_write' || ev.type === 'file_read' ? '&#128196;' : ev.type === 'network' || ev.type === 'web' ? '&#127760;' : '&#9881;';
+  const durStr = ev.hookMs != null ? ' · ' + fmtMs(ev.hookMs) : '';
+  const summaryLine = (ev.artifacts && (ev.artifacts.description || ev.artifacts.command || ev.artifacts.path || ev.artifacts.url)) || ev.action || '';
+  const a = ev.artifacts || {};
+  const resultPayload = a.response || a.stdout || a.stderr || '';
+  const ruleId = policy.ruleId || policy.id || '';
+
+  panel.innerHTML =
+    '<div class="aui-tc-card">'
+    + '<div class="aui-tc-head">'
+      + '<span class="aui-tc-icon" aria-hidden="true">' + toolIcon + '</span>'
+      + '<div class="aui-tc-meta">'
+        + '<div class="aui-tc-name">' + safe(toolName)
+          + (ev.type && ev.type !== toolName ? '<span class="aui-tag">' + safe(ev.type) + '</span>' : '')
+          + (v !== 'allow' ? '<span class="sev-badge ' + sevClass(ev.severity || 'low') + '">' + safe(ev.severity || 'low') + '</span>' : '')
+        + '</div>'
+        + '<div class="aui-tc-sum" title="' + safeAttr(summaryLine) + '">' + safe(String(summaryLine).slice(0, 120)) + '</div>'
+      + '</div>'
+      + '<span class="aui-tc-status ' + stCls + '">' + (v === 'allow' ? '&#10003; ' : v === 'warn' ? '&#9888; ' : '&#10005; ') + decLabel + safe(durStr) + '</span>'
+    + '</div>'
+    + auiCodeBlockHtml('Arguments / Action', ev.action || '', 'aui-tc-arg')
+    + (resultPayload ? auiCodeBlockHtml('Tool result', resultPayload, 'aui-tc-res') : '')
+    + (ruleId ? '<div class="aui-tc-quickbar">'
+        + '<button type="button" class="aui-btn-sec" onclick="auiOpenPolicyRule(\'' + safeJsArg(ruleId) + '\')">Open rule in Policy</button>'
+        + '<button type="button" class="aui-btn-sec" data-copy="' + safeAttr(String(ev.action || '')) + '" onclick="auiCopyText(this.dataset.copy, this)">Copy call</button>'
+      + '</div>' : '')
+    + '</div>'
+    + '<div class="drawer-event-card">'
+      + ((ev.agentEvent || ev.hookMs != null) ? '<div class="drawer-rule-row"><span class="drawer-rule-label">Hook</span>'
+        + '<span style="font-size: 12px;color:var(--gray-600)">' + safe(ev.agentEvent || 'hook') + (ev.hookMs != null ? ' ' + fmtMs(ev.hookMs) : '')
+        + (ev.postHookMs != null ? ' &middot; PostToolUse ' + fmtMs(ev.postHookMs) : '') + '</span></div>' : '')
+      + hookRunsHtml(ev)
+      + (ev.extension ? '<div class="drawer-rule-row stack"><span class="drawer-rule-label">Caused by</span>'
+        + '<div style="font-size: 12px;line-height:1.5;color:var(--gray-600)">' + extCauseChip(ev.extension)
+        + '<div>The ' + safe(ev.extension.kind) + ' ' + safe(ev.extension.via || 'caused this call') + '.'
+        + (ev.extension.reviewed ? '' : ' No human has reviewed it.') + '</div></div></div>' : '')
+      + '<div class="drawer-rule-row" style="align-items:flex-start"><span class="drawer-rule-label">When</span>'
+        + '<div style="font-size: 12px;color:var(--gray-600)">' + safe(ev.tsAbs || ev.ts || '') + '</div></div>'
+      + ((policy.ruleId || policy.title || policy.evidence || categoryLabel) ?
+        '<div class="drawer-policy-card ' + ({allow:'allowed',warn:'warned',block:''})[v] + '">'
+          + '<div class="drawer-rule-row"><span class="drawer-rule-label">Policy</span>'
+            + '<div><div style="font-size: 12px;font-weight:600;color:var(--gray-800)">' + safe(policy.ruleId || policy.id || 'runtime-policy') + '</div>'
+            + (categoryLabel ? '<div style="font-size: 11px;color:var(--gray-500);margin-top:2px">' + safe(categoryLabel) + '</div>' : '') + '</div></div>'
+          + (policy.title ? '<div class="drawer-rule-row stack"><span class="drawer-rule-label">Rule</span><div style="font-size: 12px;color:var(--gray-700);line-height:1.4">' + safe(policy.title) + '</div></div>' : '')
+          + (policy.matched ? '<div class="drawer-rule-row stack"><span class="drawer-rule-label">Matched</span><div class="match-hit">' + safe(policy.matched) + '</div></div>' : '')
+          + (policy.pattern ? '<div class="drawer-rule-row stack"><span class="drawer-rule-label">Pattern</span><div><details><summary>Show the regex (' + String(policy.pattern).length + ' chars)</summary><div class="match-pattern">' + safe(policy.pattern) + '</div></details></div></div>' : '')
+          + (policy.when ? '<div class="drawer-rule-row stack"><span class="drawer-rule-label">Condition that held</span><div class="drawer-code">when: ' + safe(policy.when) + '</div></div>' : '')
+          + (policy.evidence ? '<div class="drawer-rule-row stack"><span class="drawer-rule-label">Why it matched</span>' + reasonHtml(policy) + '</div>' : '')
+          + '<div class="drawer-rule-row stack" style="margin-bottom:0"><span class="drawer-rule-label">What happened</span>' + modeHtml(policy, v) + '</div>'
+          + (v !== 'allow' ? '<div class="drawer-rule-row" style="margin:8px 0 0"><a class="link" onclick="openDoc(\'faq.md\',\'How do I allow something that was blocked?\')">How do I allow this?</a>'
+            + '<a class="link" style="margin-left:14px" onclick="openDoc(\'faq.md\',\'Why was my command blocked?\')">Why was this flagged?</a></div>' : '')
+        + '</div>' : '')
+    + '</div>';
   panel.querySelector('.drawer-event-card').insertAdjacentHTML('beforeend', precheckHtml(ev));
   panel.insertAdjacentHTML('beforeend', artifactsHtml(ev));
   panel.insertAdjacentHTML('beforeend', nodeActionsHtml(ev));
   renderNaExisting(naTarget(ev));
+  auiWireCodeFades(panel);
+  panel.scrollTop = 0;
 }
 
 // What the event actually carried. The log has held this all along -- the
@@ -8383,7 +8953,7 @@ async function loadSessions() {
 }
 function renderSessions(rows, hiddenMcp) {
   const tbody=document.getElementById('sessBody');
-  renderOverviewSessions(rows.slice(0, 5));
+  renderOverviewSessions(rows.slice(0, 20));
   if(!rows.length){
     if(hiddenMcp && !_showMcpHandshakes){
       tbody.innerHTML='<tr><td colspan="8" class="empty">No active agent sessions match. '+fmtNum(hiddenMcp)+' idle MCP connection'+(hiddenMcp===1?' is':'s are')+' hidden · <a href="#" onclick="toggleMcpHandshakes();return false">Show</a></td></tr>';
@@ -8421,21 +8991,127 @@ function sessionStatusMarkup(s) {
   }
   return '<span class="sess-status"><span class="sess-status-dot"></span>Clean</span>';
 }
+function ssFillStats() {
+  const st = window._stats, k = (st && st.kpis) || {}, set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+  set('ssTotal', fmtNum(k.activeSessions || 0)); set('ssTotalSub', 'with a call in this window');
+  set('ssBlocked', fmtNum(k.dangerousCommandsPrevented24h || 0));
+  const d = st && st.kpis && st.kpis.deltas; set('ssBlockedSub', d && d.dangerous != null ? (d.dangerous > 0 ? '+' : '') + d.dangerous + '% vs yesterday' : ' ');
+  set('ssCalls', fmtNum(k.toolCallsInspected24h || 0)); set('ssCallsSub', d && d.tools != null ? (d.tools > 0 ? '+' : '') + d.tools + '% vs yesterday' : ' ');
+  set('ssAwait', fmtNum((typeof _approvals !== 'undefined' ? _approvals : []).filter(r => r.status === 'pending').length));
+}
+function ovPending(sessionId) { return (typeof _approvals !== 'undefined' ? _approvals : []).find(r => r.session_id === sessionId && r.status === 'pending'); }
+const _ovSel = new Set();
+function ovSelOne(id, on) { on ? _ovSel.add(id) : _ovSel.delete(id); renderOverviewSessions(window._ovRows || []); }
+function ovSelAll(on) { (window._ovVisible || []).forEach(id => on ? _ovSel.add(id) : _ovSel.delete(id)); renderOverviewSessions(window._ovRows || []); }
+let _ovSort = { key: 'appr', dir: -1 };
+function ovSortBy(key) { _ovSort = { key, dir: _ovSort.key === key ? -_ovSort.dir : -1 }; renderOverviewSessions(window._ovRows || []); }
+function ovTurnsBars(n) {
+  const k = n > 400 ? 5 : n > 150 ? 4 : n > 50 ? 3 : n > 10 ? 2 : n > 0 ? 1 : 0, h = [5, 8, 12, 9, 14];
+  return '<span class="ov-bars">' + h.map((x, i) => '<i style="height:' + x + 'px"' + (i < k ? '' : ' class="off"') + '></i>').join('') + '</span>';
+}
 function renderOverviewSessions(rows) {
   const tbody = document.getElementById('ovSessBody');
   if (!tbody) return;
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="4" class="empty">No sessions yet. Run a Bash command in Codex and refresh.</td></tr>';
+  window._ovRows = rows;
+  const q = ((document.getElementById('ovSearch') || {}).value || '').trim().toLowerCase();
+  const have = new Set(rows.map(r => r.sessionId)), seen = new Set();
+  const extra = (typeof _approvals !== 'undefined' ? _approvals : []).filter(r => r.status === 'pending' && !have.has(r.session_id) && !seen.has(r.session_id) && seen.add(r.session_id)).map(r => {
+    const mins = Math.max(0, Math.round((Date.now() / 1000 - r.created) / 60));
+    return { sessionId: r.session_id, agent: r.agent, workspace: r.workspace, title: r.title, riskScore: { CRITICAL: 90, HIGH: 70, MEDIUM: 45 }[String(r.severity).toUpperCase()] || 25,
+      findingsCount: 1, updatedAt: mins < 60 ? mins + 'm ago' : Math.round(mins / 60) + 'h ago', updatedAtAbs: '' };
+  });
+  let list = extra.concat(rows).filter(s => !q || ((s.title || '') + ' ' + s.sessionId + ' ' + (s.agent || '')).toLowerCase().includes(q))
+    .map(s => ({ s, p: ovPending(s.sessionId) }));
+  const key = _ovSort.key, dir = _ovSort.dir;
+  list.sort((x, y) => key === 'tokens' ? dir * ((x.s.costTokens || 0) - (y.s.costTokens || 0)) : dir * ((!!x.p) - (!!y.p)));
+  list = list.slice(0, 8);
+  window._ovVisible = list.map(x => x.s.sessionId);
+  const cnt = document.getElementById('ovCount'); if (cnt && typeof sessState !== 'undefined') cnt.textContent = fmtNum(sessState.total || rows.length) + ' sessions';
+  const t = document.getElementById('srtTokens'), a2 = document.getElementById('srtAppr');
+  if (t) t.textContent = key === 'tokens' ? (dir < 0 ? '↓' : '↑') : '⇅'; if (a2) a2.textContent = key === 'appr' ? (dir < 0 ? '↓' : '↑') : '⇅';
+  if (!list.length) {
+    tbody.innerHTML = '<tr><td colspan="10" class="empty">' + (q ? 'No sessions match.' : 'No sessions yet. Run a Bash command in Codex and refresh.') + '</td></tr>';
     return;
   }
-  tbody.innerHTML = rows.map(s => (
-    '<tr class="clickable-row" onclick="navigateToSession(\'' + safeAttr(s.sessionId) + '\', \'' + safeAttr(s.workspace) + '\')">' +
-      '<td' + (s.title ? ' class="sess-cell-title"' : ' class="mono"') + ' title="' + safeAttr(s.sessionId) + '">' + safe(s.title || shortId(s.sessionId, 24)) + '</td>' +
-      '<td><span class="agent-pill link" onclick="event.stopPropagation();openAgentView(\'' + safeAttr(s.agent) + '\')">' + agentIcon(s.agent) + safe(s.agent) + '</span></td>' +
-      '<td>' + sessionStatusMarkup(s) + '</td>' +
+  tbody.innerHTML = list.map(({ s, p }) => {
+    const risk = Math.max(0, Math.min(100, Math.round(Number(s.riskScore) || 0)));
+    const status = p ? '<span class="st"><i class="ref-dot warn"></i>Awaiting</span>' : sessionStatusMarkup(s);
+    const cost = s.costKnown && s.costUsd != null ? '$' + Number(s.costUsd).toFixed(s.costUsd < 1 ? 3 : 2) : '-';
+    const tok = s.costTokens ? fmtNum(s.costTokens) : '-';
+    const turns = s.costTurns || 0;
+    const appr = p ? '<span class="ov-appr"><button class="ov-x" title="Deny" aria-label="Deny" onclick="event.stopPropagation();decideApproval(\'' + safeAttr(p.id) + '\',false)">&#10005;</button>'
+      + '<button class="ov-ok" title="Approve once" aria-label="Approve once" onclick="event.stopPropagation();decideApproval(\'' + safeAttr(p.id) + '\',true)">&#10003;</button></span>' : '<span class="ov-auto">Auto</span>';
+    const sel = _ovSel.has(s.sessionId);
+    return '<tr class="clickable-row' + (sel ? ' sel' : '') + '" onclick="navigateToSession(\'' + safeAttr(s.sessionId) + '\', \'' + safeAttr(s.workspace) + '\')">' +
+      '<td class="ck" onclick="event.stopPropagation()"><input type="checkbox" ' + (sel ? 'checked ' : '') + 'aria-label="Select session" onchange="ovSelOne(\'' + safeAttr(s.sessionId) + '\',this.checked)"></td>' +
+      '<td class="sess-cell-title" title="' + safeAttr(s.sessionId) + '">' + safe(s.title || shortId(s.sessionId, 24)) + '</td>' +
+      '<td><span class="ov-agent">' + agentIcon(s.agent) + '</span>' + safe(s.agent || '-') + '</td>' +
+      '<td>' + status + '</td>' +
+      '<td><span class="ov-turns">' + ovTurnsBars(turns) + (turns ? fmtNum(turns) : '-') + '</span></td>' +
+      '<td><span class="ov-risk"><span class="ov-risk-bar"><i style="width:' + risk + '%"></i></span>' + risk + '%</span></td>' +
+      '<td class="right">' + tok + '</td><td class="right">' + cost + '</td>' +
       '<td>' + tsCell(s.updatedAt, s.updatedAtAbs) + '</td>' +
-    '</tr>'
-  )).join('');
+      '<td class="right">' + appr + '</td></tr>';
+  }).join('');
+}
+function ovExportCsv() {
+  let rows = window._ovRows || [];
+  if (_ovSel.size) rows = rows.filter(s => _ovSel.has(s.sessionId));
+  const esc = v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+  const csv = ['session,agent,findings,risk,tokens,cost_usd,updated'].concat(rows.map(s =>
+    [s.sessionId, s.agent, s.findingsCount, s.riskScore, s.costTokens, s.costUsd, s.updatedAtAbs].map(esc).join(','))).join('\n');
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'prismor-sessions.csv'; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+// Fine stacked bars (allowed, flagged, asked, blocked) with a hover tooltip.
+const CC_SERIES = [['allowed', 'Allowed', 'sw-a'], ['flagged', 'Flagged', 'sw-f'], ['asked', 'Asked', 'sw-q'], ['blocked', 'Blocked', 'sw-b']];
+async function loadCallsChart(days, tsFallback) {
+  const n = Math.max(1, parseInt(days, 10) || 7);
+  const bh = Math.max(1, Math.round(n * 24 / 60));
+  try {
+    const d = await apiFetch('/api/logs?days=' + n + '&limit=1&bucket_hours=' + bh, { timeoutMs: 30000 });
+    renderCallsChart(d.histogram || [], bh);
+  } catch (e) {
+    renderCallsChart((tsFallback || []).map(p => ({ t: p.date, allowed: p.passed || 0, flagged: 0, asked: 0, blocked: p.intercepted || 0 })), 24);
+  }
+}
+let _ccW = 0;
+window.addEventListener('resize', () => { const h = document.getElementById('callsChart'); if (!h || !window._ccPts || Math.abs(h.clientWidth - _ccW) < 40) return; _ccW = h.clientWidth; clearTimeout(window._ccT); window._ccT = setTimeout(() => renderCallsChart(window._ccPts, window._ccBh), 150); });
+function renderCallsChart(pts, bh) {
+  const host = document.getElementById('callsChart'); if (!host) return;
+  if (!pts.length) { host.innerHTML = '<div class="empty">No calls in this window.</div>'; return; }
+  const tot = p => CC_SERIES.reduce((a, [k]) => a + (p[k] || 0), 0);
+  const max = Math.max(1, ...pts.map(tot));
+  const mag = Math.pow(10, Math.floor(Math.log10(max))), step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(v => max / v <= 4) || mag;
+  const top = Math.ceil(max / step) * step, ticks = []; for (let v = top; v >= 0; v -= step) ticks.push(v);
+  const k = v => v >= 1000 ? (v / 1000).toFixed(v % 1000 ? 1 : 0) + 'k' : String(v);
+  const label = (iso, long) => { const d = new Date(iso); if (isNaN(d)) return String(iso).slice(5);
+    return bh < 24 ? d.toLocaleString([], long ? { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' } : { day: 'numeric', month: 'short' }) : d.toLocaleDateString([], { day: 'numeric', month: 'short' }); };
+  window._ccPts = pts; window._ccBh = bh;
+  const every = Math.ceil(pts.length / Math.max(2, Math.floor((host.clientWidth || 640) / 84)));
+  host.innerHTML = '<div class="cc-y">' + ticks.map(v => '<span>' + k(v) + '</span>').join('') + '</div>'
+    + '<div class="cc-plot">' + ticks.map((v, i) => '<i class="cc-grid" style="top:' + (i / (ticks.length - 1) * 100) + '%"></i>').join('')
+    + '<div class="cc-cols">' + pts.map((p, i) => '<div class="cc-col" data-i="' + i + '"><div class="cc-stack" style="height:' + (tot(p) / top * 100) + '%">'
+        + CC_SERIES.slice().reverse().map(([key, , sw]) => '<b class="' + sw + '" style="flex:' + (p[key] || 0) + '"></b>').join('') + '</div></div>').join('') + '</div>'
+    + '<div class="cc-x">' + pts.map((p, i) => '<span>' + (i % every === 0 ? safe(label(p.t)) : '') + '</span>').join('') + '</div>'
+    + '<div class="cc-tip" hidden></div></div>';
+  const tip = host.querySelector('.cc-tip'), plot = host.querySelector('.cc-plot');
+  host.querySelectorAll('.cc-col').forEach(col => {
+    col.addEventListener('mouseenter', () => {
+      const p = pts[col.dataset.i];
+      tip.innerHTML = '<div class="cc-tip-h">' + safe(label(p.t, true)) + '</div>' + CC_SERIES.slice().reverse().map(([key, name, sw]) => '<div><i class="sw ' + sw + '"></i>' + name + ' <b>' + fmtNum(p[key] || 0) + '</b></div>').join('');
+      tip.hidden = false;
+      const c = col.getBoundingClientRect(), r = plot.getBoundingClientRect();
+      tip.style.left = Math.min(Math.max(0, c.left - r.left + c.width / 2 - tip.offsetWidth / 2), r.width - tip.offsetWidth) + 'px';
+    });
+    col.addEventListener('mouseleave', () => { tip.hidden = true; });
+    col.addEventListener('click', () => { if (tip.hidden || tip.dataset.i !== col.dataset.i) { col.dispatchEvent(new Event('mouseenter')); tip.dataset.i = col.dataset.i; } else { tip.hidden = true; tip.dataset.i = ''; } });
+  });
+  const sum = f => pts.reduce((a, p) => a + (p[f] || 0), 0), set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = fmtNum(v); };
+  set('ccPass', sum('allowed')); set('ccFlag', sum('flagged')); set('ccAsk', sum('asked')); set('ccBlock', sum('blocked')); set('ccTotal', pts.reduce((a, p) => a + tot(p), 0));
+  const all = pts.reduce((a, p) => a + tot(p), 0), rate = document.getElementById('kpiRate');
+  const rs = document.getElementById('ovRateSub'); if (rs) rs.textContent = all ? fmtNum(sum('allowed')) + ' allowed of ' + fmtNum(all) : ' ';
+  if (rate) rate.textContent = all ? (Math.round((1 - sum('blocked') / all) * 1000) / 10).toFixed(1) : '-';
 }
 function updateSessHeaders(){
   document.querySelectorAll('#sessThead th[data-col]').forEach(th=>{
@@ -8758,10 +9434,10 @@ async function loadStats(){
       document.getElementById('hintSupply').textContent=r;
     }
     const k=data.kpis||{};
-    document.getElementById('kpiSessions').textContent=fmtNum(k.activeSessions||0);
-    document.getElementById('kpiToolCalls').textContent=fmtNum(k.toolCallsInspected24h||0);
+    auiTicker(document.getElementById('kpiSessions'), fmtNum(k.activeSessions||0));
+    auiTicker(document.getElementById('kpiToolCalls'), fmtNum(k.toolCallsInspected24h||0));
     markLiveCalls();
-    document.getElementById('kpiDangerous').textContent=fmtNum(k.dangerousCommandsPrevented24h||0);
+    auiTicker(document.getElementById('kpiDangerous'), fmtNum(k.dangerousCommandsPrevented24h||0));
     const d=k.deltas||{};
     if(d.tools!==undefined){const cls=d.tools>0?'up':'down';document.getElementById('kpiToolsDelta').innerHTML='<span class="'+cls+'">'+(d.tools>0?'+':'')+d.tools+'%</span> vs yesterday';}
     if(d.dangerous!==undefined){const cls=d.dangerous>0?'up':'down';document.getElementById('kpiDangerousDelta').innerHTML='<span class="'+cls+'">'+(d.dangerous>0?'+':'')+d.dangerous+'%</span> vs yesterday';}
@@ -8776,7 +9452,7 @@ async function loadStats(){
     document.getElementById('ringPct').innerHTML=total?pctText.replace('%','<small>%</small>'):'–';
     document.getElementById('ringPassed').textContent=fmtNum(passed);
     document.getElementById('ringBlocked').textContent=fmtNum(blocked);
-    document.getElementById('kpiFindings').textContent=fmtNum(findings);
+    auiTicker(document.getElementById('kpiFindings'), fmtNum(findings));
     renderAttention({blocked, total, findings, days});
     // The whole window in one sentence a newcomer can read without the charts.
     const sess=k.activeSessions||0, winTxt=String(days)==='1'?'the last 24 hours':'the last '+days+' days';
@@ -8806,6 +9482,8 @@ async function loadStats(){
     lineChart.data.datasets[0].data=ts.map(t=>t.passed);
     lineChart.data.datasets[1].data=ts.map(t=>t.intercepted);
     lineChart.update();
+    loadCallsChart(days, ts);
+    window._stats = data; ssFillStats();
     const ab=data.agentBlockedCommands||[];
     agentBarChart.data.labels=ab.map(a=>a.agent); agentBarChart.data.datasets[0].data=ab.map(a=>a.blocked); agentBarChart.update();
     const tb=data.toolCallBreakdown||[];
@@ -9117,16 +9795,22 @@ function renderAgents(data) {
   const idle = all.filter(agentIsIdle).length;
   const agents = _showIdleAgents ? all : all.filter(a => !agentIsIdle(a));
   const profiles = data.iam_profiles || [];
-  document.getElementById('agentsCount').innerHTML =
-    safe(agents.length + ' agent' + (agents.length === 1 ? '' : 's') + (_showIdleAgents ? ' registered' : ' active in this window'))
-    + (idle ? ' · <a href="#" onclick="_showIdleAgents=!_showIdleAgents;renderAgents(_agentsCache);return false">'
-      + (_showIdleAgents ? 'hide' : 'show') + ' ' + idle + ' idle</a>' : '');
+  const q = ((document.getElementById('agentsSearch') || {}).value || '').trim().toLowerCase();
+  const shown = q ? agents.filter(a => (a.name + ' ' + (a.framework || '')).toLowerCase().includes(q)) : agents;
+  const sum = (arr, f) => arr.reduce((n, a) => n + (a[f] || 0), 0);
+  const setT = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+  setT('agStatAll', fmtNum(all.length)); setT('agStatAllSub', fmtNum(all.length - idle) + ' active in this window');
+  setT('agStatOn', fmtNum(all.filter(a => a.enabled).length)); setT('agStatOff', fmtNum(all.filter(a => !a.enabled).length));
+  const totCalls = sum(all, 'total_calls'), totBlocked = sum(all, 'blocked_calls');
+  setT('agStatBlocked', fmtNum(totBlocked)); setT('agStatBlockedSub', totCalls ? (Math.round(totBlocked / totCalls * 1000) / 10) + '% of ' + fmtNum(totCalls) + ' calls' : ' ');
+  setT('agentsCount', fmtNum(shown.length) + (_showIdleAgents ? ' registered' : ' active'));
+  const ib = document.getElementById('agentsIdleBtn'); if (ib) { ib.hidden = !idle && !_showIdleAgents; ib.textContent = _showIdleAgents ? 'Hide idle' : 'Show ' + idle + ' idle'; }
   const tbody = document.getElementById('agentsBody');
-  const pg = clientPage('agentsPager', agents, 25, () => renderAgents(_agentsCache), String(_showIdleAgents));
+  const pg = clientPage('agentsPager', shown, 25, () => renderAgents(_agentsCache), String(_showIdleAgents) + q);
   document.getElementById('agentsPagerWrap').innerHTML = pg.html;
   pg.wire();
-  if (!agents.length) {
-    tbody.innerHTML = idle
+  if (!shown.length) {
+    tbody.innerHTML = q ? '<tr><td colspan="7" class="empty">No agent matches.</td></tr>' : idle
       ? '<tr><td colspan="7" class="empty">No agent ran in this window. Widen it in the top bar, or show the ' + idle + ' idle agents.</td></tr>'
       : '<tr><td colspan="7" class="empty">No agents yet. Run <code>prismor install</code>, '  +
         'then start Claude Code, Codex, or Cursor.</td></tr>';
@@ -9147,17 +9831,20 @@ function renderAgents(data) {
       .concat(profiles.map(p =>
         '<option value="' + safeAttr(p) + '"' + (a.iam_profile === p ? ' selected' : '') + '>' + safe(p) + '</option>'))
       .join('');
-    return '<tr class="' + (a.enabled ? '' : 'agent-off') + '">' +
-      '<td>' + agentIcon(a.name, a.framework) + '<span class="agent-name link" onclick="openAgentView(\'' + safeAttr(a.name) + '\')">' + safe(a.name) + '</span>' +
-        (a.framework && a.framework !== a.name ? ' <span class="agent-pill">' + safe(a.framework) + '</span>' : '') + '</td>' +
+    const open = 'openAgentView(\'' + safeAttr(a.name) + '\')';
+    const maxCalls = Math.max(1, ...pg.rows.map(x => x.total_calls || 0));
+    const callPct = Math.round((a.total_calls || 0) / maxCalls * 100);
+    const blkPct = a.total_calls ? Math.round((a.blocked_calls || 0) / a.total_calls * 100) : 0;
+    return '<tr class="clickable-row ' + (a.enabled ? '' : 'agent-off') + '" onclick="' + open + '">' +
+      '<td><span class="ag-name"><span class="ag-ico">' + agentIcon(a.name, a.framework) + '</span><span class="ag-txt"><b>' + safe(a.name) + '</b>' +
+        (a.framework && a.framework !== a.name ? '<small>' + safe(a.framework) + '</small>' : '') + '</span></span></td>' +
       '<td>' + status + '</td>' +
-      '<td><select class="fsel" onchange="agentSet(\'' + safeAttr(a.name) + '\',{mode:this.value||null})">' + modeOpts + '</select></td>' +
-      '<td class="right">' + fmtNum(a.total_calls || 0) + '</td>' +
-      '<td class="right"' + (a.blocked_calls > 0 ? ' style="color:var(--pink-600);font-weight:600"' : '') + '>' + fmtNum(a.blocked_calls || 0) + '</td>' +
-      '<td style="color:var(--gray-400)">' + safe(fmtLastSeen(a.last_seen)) + '</td>' +
-      '<td class="right"><button class="en-toggle ' + (a.enabled ? 'on' : 'off') + '" '+
-        'onclick="agentToggleBtn(\'' + safeAttr(a.name) + '\',' + (a.enabled ? 'true' : 'false') + ')">' +
-        (a.enabled ? 'Enabled' : 'Disabled') + '</button></td>' +
+      '<td onclick="event.stopPropagation()"><select class="fsel ag-mode" onchange="agentSet(\'' + safeAttr(a.name) + '\',{mode:this.value||null})">' + modeOpts + '</select></td>' +
+      '<td><span class="ov-risk"><span class="ov-risk-bar"><i style="width:' + callPct + '%"></i></span>' + fmtNum(a.total_calls || 0) + '</span></td>' +
+      '<td><span class="ov-risk ag-blk' + (a.blocked_calls > 0 ? ' hot' : '') + '"><span class="ov-risk-bar"><i style="width:' + Math.max(a.blocked_calls ? 4 : 0, blkPct) + '%"></i></span>' + fmtNum(a.blocked_calls || 0) + '</span></td>' +
+      '<td class="ag-seen">' + safe(fmtLastSeen(a.last_seen)) + '</td>' +
+      '<td class="right" onclick="event.stopPropagation()"><button class="aui-switch ' + (a.enabled ? 'on' : '') + '" role="switch" aria-checked="' + (a.enabled ? 'true' : 'false') + '" aria-label="' + (a.enabled ? 'Disable ' : 'Enable ') + safeAttr(a.name) + '" ' +
+        'onclick="agentToggleBtn(\'' + safeAttr(a.name) + '\',' + (a.enabled ? 'true' : 'false') + ')"><i></i></button></td>' +
     '</tr>';
   }).join('');
 }
@@ -9296,32 +9983,28 @@ function renderSessionControl(items, workspace, hiddenMcp) {
       : '<div class="empty">No sessions recorded yet. Start an agent in a Prismor-enabled workspace.</div>';
     return;
   }
-  body.innerHTML = items.map((s, i) => {
+  const rowsHtml = items.map((s, i) => {
     const sessId = s.sessionId;
     const detailId = 'scdet-' + i;
     const ws = s.workspace || workspace || '';
     const wsLabel = s.workspaceName || workspaceName(ws);
-    return '<div class="sess-ctrl-row">' +
-      '<div>' +
-        '<div class="sess-id-wrap">' +
-          // Named by what it was asked to do; the id stays for reference.
-          '<span class="sess-id link' + (s.title ? ' sess-title' : '') + '" title="Open session ' + safeAttr(sessId) + '" ' +
-            'onclick="navigateToSession(\'' + safeAttr(sessId) + '\',\'' + safeAttr(ws) + '\')">' +
-            safe(s.title || shortId(sessId, 32)) + '</span>' +
-          '<span id="pill-' + i + '">' + statusPill(s, null) + '</span>' +
-          '<span class="agent-pill link" onclick="openAgentView(\'' + safeAttr(s.agent||'') + '\')">' + agentIcon(s.agent) + safe(s.agent||'?') + '</span>' +
-        '</div>' +
-        '<div class="sess-ws" title="' + safeAttr(ws) + '">' + safe(wsLabel || ws) + ' · last active ' + (s.updatedAt||'-') +
-          (s.costKnown ? ' · ' + sessCostCell(s) + (s.costUsd != null ? ' est.' : '') : '') +
-          (s.title ? ' · <span class="dev-mono">' + safe(shortId(sessId, 13)) + '</span>' : '') + '</div>' +
-        '<div id="' + detailId + '" class="sess-detail"></div>' +
-      '</div>' +
-      '<div class="sess-ctrl-btns">' +
-        '<button class="sess-act-btn open" onclick="navigateToSession(\'' + safeAttr(sessId) + '\',\'' + safeAttr(ws) + '\')">Open</button>' +
+    const open = 'navigateToSession(\'' + safeAttr(sessId) + '\',\'' + safeAttr(ws) + '\')';
+    const cost = s.costKnown && s.costUsd != null ? sessCostCell(s) : '<span class="ov-none">-</span>';
+    return '<tr class="clickable-row" onclick="' + open + '">' +
+      '<td class="sess-cell-title" title="' + safeAttr(sessId) + '">' + safe(s.title || shortId(sessId, 32)) + '</td>' +
+      '<td><span id="pill-' + i + '">' + statusPill(s, null) + '</span></td>' +
+      '<td><span class="agent-pill link" onclick="event.stopPropagation();openAgentView(\'' + safeAttr(s.agent||'') + '\')">' + agentIcon(s.agent) + safe(s.agent||'?') + '</span></td>' +
+      '<td class="sess-ws-cell" title="' + safeAttr(ws) + '">' + safe(wsLabel || ws) + '</td>' +
+      '<td class="right">' + (s.costTokens ? fmtTok(s.costTokens) : '<span class="ov-none">-</span>') + '</td>' +
+      '<td class="right">' + cost + '</td>' +
+      '<td>' + safe(s.updatedAt || '-') + '</td>' +
+      '<td class="right"><span class="sess-ctrl-btns" onclick="event.stopPropagation()">' +
+        '<button class="sess-act-btn open" onclick="' + open + '">Open</button>' +
         '<button class="sess-act-btn expand" title="Scope, recent blocks, and pause or resume protection" onclick="toggleSessDetail(\'' + detailId + '\',\'' + safeAttr(sessId) + '\',\'' + safeAttr(ws) + '\',' + i + ')">Controls</button>' +
-      '</div>' +
-    '</div>';
+      '</span></td></tr>' +
+      '<tr class="sess-detail-row"><td colspan="8"><div id="' + detailId + '" class="sess-detail"></div></td></tr>';
   }).join('');
+  body.innerHTML = '<div class="ov-table"><table><thead><tr><th>Session</th><th>Status</th><th>Agent</th><th>Workspace</th><th class="right">Tokens</th><th class="right">Cost</th><th>Last active</th><th class="right">Actions</th></tr></thead><tbody>' + rowsHtml + '</tbody></table></div>';
 }
 
 async function toggleSessDetail(detailId, sessId, ws, idx) {
@@ -9501,6 +10184,8 @@ async function loadApprovals() {
   // Redraw only when something changed, so an open command and the scroll position stay put.
   const sig = _approvals.map(r => r.id + (apprHeld(r) ? '!' : '')).join(',');
   if (sig !== _apprSig && document.getElementById('apprOverlay').classList.contains('open')) renderApprovals();
+  if (typeof ssFillStats === 'function') ssFillStats();
+  if (window._ovRows && sig !== window._ovApprSig) { window._ovApprSig = sig; renderOverviewSessions(window._ovRows); }
 }
 function openApprovals() { document.getElementById('apprOverlay').classList.add('open'); renderApprovals(); }
 function closeApprovals() { document.getElementById('apprOverlay').classList.remove('open'); }
@@ -9595,6 +10280,9 @@ function renderRuntime(r) {
   if (v) v.innerHTML = r.update_available
     ? '<button class="upgrade-btn rt-update" title="You have ' + safeAttr(r.version) + '. See what changed and update." onclick="openChangelog()">Update to ' + safe(r.latest) + '</button>'
     : '<span title="Installed Prismor version' + (r.latest ? ': the latest release' : '') + '">v' + safe(r.version) + (r.latest ? ' · latest' : '') + '</span>';
+  const nv = document.getElementById('navVer'); if (nv) nv.textContent = 'Prismor v' + r.version;
+  const od = document.getElementById('ovStatusDot'), ot = document.getElementById('ovStatusTxt');
+  if (od && ot) { od.className = 'ref-dot ' + (r.paused ? 'warn' : 'ok'); ot.textContent = r.paused ? (r.paused_by_org ? 'Paused by org' : 'Paused') : 'Active'; }
   const p = document.getElementById('rtPause');
   if (!p) return;
   const until = r.paused_until ? 'Paused until ' + new Date(r.paused_until * 1000).toLocaleString() : 'Paused';
@@ -9925,6 +10613,10 @@ function renderRules() {
   // thing these toggles actually change.
   const blockCount = _rulesCatalog.filter(r => r.blocks && _rulesState[r.id]).length;
   const knowsMode = _rulesCatalog.some(r => r.mode);
+  { const t = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+    t('rsTotal', fmtNum(_rulesCatalog.length)); t('rsTotalSub', lockedCount + ' pinned (safety floor)');
+    t('rsBlock', fmtNum(blockCount)); t('rsReport', fmtNum(onCount - blockCount));
+    t('rsOff', fmtNum(_rulesCatalog.length - onCount)); t('rsOffSub', _rulesDirty() ? 'unsaved changes' : 'switched off'); }
   document.getElementById('rulesCount').innerHTML =
     (knowsMode
       ? '<strong>' + blockCount + ' blocking</strong> · ' + (onCount - blockCount) + ' reporting'
@@ -10399,7 +11091,7 @@ function renderLogs() {
 
   // Chart: stacked by outcome, colors from the status dots.
   const css = getComputedStyle(document.documentElement);
-  const col = { allowed: css.getPropertyValue('--dot-gray').trim(), flagged: css.getPropertyValue('--dot-warn').trim(), asked: css.getPropertyValue('--dot-info').trim(), blocked: css.getPropertyValue('--dot-danger').trim() };
+  const col = { allowed: '#7aa7f7', flagged: css.getPropertyValue('--dot-warn').trim(), asked: css.getPropertyValue('--dot-info').trim(), blocked: '#a35cf0' };
   document.getElementById('logsLegend').innerHTML = ['allowed', 'flagged', 'asked', 'blocked'].map(k => '<span><i style="background:' + col[k] + '"></i>' + LOG_STATUS[k][1] + '</span>').join('');
   const labels = d.histogram.map(b => { const t = new Date(b.t); return d.hourly ? t.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : t.toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'UTC' }); });
   const sets = ['allowed', 'flagged', 'asked', 'blocked'].map(k => ({ label: LOG_STATUS[k][1], data: d.histogram.map(b => b[k]), backgroundColor: col[k], borderWidth: 0, borderRadius: 2, maxBarThickness: 28 }));
@@ -10700,6 +11392,147 @@ new MutationObserver(ms => ms.forEach(m => m.addedNodes.forEach(n => n.nodeType 
   const wanted = parseHash();
   if (wanted) applyViewState(wanted);
   else recordView(currentViewState(), true);
+}
+// ── affectUI Components: NumberTicker + DecisionInbox ──
+
+function auiTicker(el, formatted) { if (el) el.textContent = String(formatted == null ? '–' : formatted); }
+
+function auiOpenPolicyRule(ruleId) {
+  gotoPolicy();
+  setTimeout(() => {
+    const inp = document.getElementById('ruleSearch') || document.querySelector('#page-policy input[type="search"], #page-policy input[placeholder*="Search"]');
+    if (inp && ruleId) { inp.value = ruleId; inp.dispatchEvent(new Event('input', { bubbles: true })); }
+  }, 220);
+}
+// ── affectUI Select: every <select> gets a styled button + menu; the native element stays the source of truth ──
+(function () {
+  const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+  Object.defineProperty(HTMLSelectElement.prototype, 'value', { get() { return desc.get.call(this); }, set(v) { desc.set.call(this, v); if (this._auiSync) this._auiSync(); } });
+  const idx = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex');
+  Object.defineProperty(HTMLSelectElement.prototype, 'selectedIndex', { get() { return idx.get.call(this); }, set(v) { idx.set.call(this, v); if (this._auiSync) this._auiSync(); } });
+  let menu = null, openFor = null;
+  const CHEV = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+  function closeMenu() { if (menu) { menu.remove(); menu = null; } if (openFor) { openFor.btn.setAttribute('aria-expanded', 'false'); openFor = null; } }
+  function label(sel) { const o = sel.options[sel.selectedIndex]; return o ? o.textContent : ''; }
+  function openMenu(sel, btn) {
+    closeMenu(); openFor = { sel, btn }; btn.setAttribute('aria-expanded', 'true');
+    const opts = [...sel.options].map((o, i) => ({ i, text: o.textContent, value: o.value, off: o.disabled }));
+    menu = document.createElement('div'); menu.className = 'aui-menu'; menu.setAttribute('role', 'listbox');
+    const searchable = opts.length > 8;
+    menu.innerHTML = (searchable ? '<div class="aui-menu-search"><input type="search" placeholder="Search" aria-label="Search options"></div>' : '') + '<div class="aui-menu-list"></div>';
+    const list = menu.querySelector('.aui-menu-list'); let active = Math.max(0, sel.selectedIndex);
+    const draw = (q) => {
+      const vis = opts.filter(o => !q || o.text.toLowerCase().includes(q));
+      list.innerHTML = vis.length ? vis.map(o => '<button type="button" role="option" class="aui-opt' + (o.i === sel.selectedIndex ? ' on' : '') + (o.i === active ? ' act' : '') + '"' + (o.off ? ' disabled' : '') + ' data-i="' + o.i + '"><span>' + safe(o.text) + '</span>' + (o.i === sel.selectedIndex ? '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg>' : '') + '</button>').join('') : '<div class="aui-opt-empty">No matches</div>';
+    };
+    draw('');
+    document.body.appendChild(menu);
+    const r = btn.getBoundingClientRect(); menu.style.minWidth = Math.max(r.width, 160) + 'px';
+    const mh = menu.offsetHeight; let top = r.bottom + 6; if (top + mh > innerHeight - 8 && r.top - mh - 6 > 8) top = r.top - mh - 6;
+    menu.style.top = top + 'px'; menu.style.left = Math.min(Math.max(8, r.left), innerWidth - menu.offsetWidth - 8) + 'px';
+    const pick = (i) => { sel.selectedIndex = i; sel.dispatchEvent(new Event('input', { bubbles: true })); sel.dispatchEvent(new Event('change', { bubbles: true })); closeMenu(); btn.focus(); };
+    menu.addEventListener('mousedown', e => e.preventDefault());
+    menu.addEventListener('click', e => { const b = e.target.closest('.aui-opt'); if (b && !b.disabled) pick(+b.dataset.i); });
+    const input = menu.querySelector('input');
+    if (input) { input.addEventListener('input', () => draw(input.value.trim().toLowerCase())); input.focus(); }
+    const sc = menu.querySelector('.aui-opt.on'); if (sc) sc.scrollIntoView({ block: 'nearest' });
+    menu._key = e => {
+      const items = [...list.querySelectorAll('.aui-opt:not([disabled])')]; if (!items.length && e.key !== 'Escape') return;
+      let a = items.findIndex(x => x.classList.contains('act'));
+      if (e.key === 'ArrowDown') a = Math.min(items.length - 1, a + 1); else if (e.key === 'ArrowUp') a = Math.max(0, a - 1);
+      else if (e.key === 'Enter') { e.preventDefault(); if (items[a]) pick(+items[a].dataset.i); return; }
+      else if (e.key === 'Escape') { e.preventDefault(); closeMenu(); btn.focus(); return; } else return;
+      e.preventDefault(); items.forEach(x => x.classList.remove('act')); items[a].classList.add('act'); items[a].scrollIntoView({ block: 'nearest' });
+    };
+  }
+  function enhance(sel) {
+    if (sel._aui || sel.multiple || sel.size > 1 || sel.closest('[data-native-select]')) return;
+    sel._aui = true;
+    const btn = document.createElement('button'); btn.type = 'button';
+    btn.className = 'aui-sel ' + (sel.className || ''); btn.setAttribute('aria-haspopup', 'listbox'); btn.setAttribute('aria-expanded', 'false');
+    btn.innerHTML = '<span class="aui-sel-t"></span>' + CHEV;
+    const sync = () => {
+      btn.querySelector('.aui-sel-t').textContent = label(sel); btn.disabled = sel.disabled; btn.hidden = sel.hidden;
+      if (sel.title) btn.title = sel.title; if (sel.id) btn.setAttribute('aria-label', (document.querySelector('label[for="' + sel.id + '"]') || {}).textContent || sel.getAttribute('aria-label') || sel.id);
+    };
+    sel._auiSync = sync; sync();
+    sel.classList.add('aui-native'); sel.tabIndex = -1; sel.setAttribute('aria-hidden', 'true');
+    sel.insertAdjacentElement('afterend', btn);
+    btn.addEventListener('click', e => { e.stopPropagation(); if (openFor && openFor.btn === btn) closeMenu(); else openMenu(sel, btn); });
+    btn.addEventListener('keydown', e => { if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); openMenu(sel, btn); } });
+    sel.addEventListener('change', sync);
+    new MutationObserver(sync).observe(sel, { childList: true, subtree: true, attributes: true, attributeFilter: ['selected', 'disabled', 'hidden', 'label'] });
+  }
+  const run = (root) => (root.querySelectorAll ? root : document).querySelectorAll('select').forEach(enhance);
+  run(document);
+  new MutationObserver(ms => ms.forEach(m => m.addedNodes.forEach(n => { if (n.nodeType === 1) { if (n.tagName === 'SELECT') enhance(n); else if (n.querySelector) n.querySelectorAll('select').forEach(enhance); } }))).observe(document.body, { childList: true, subtree: true });
+  document.addEventListener('mousedown', e => { if (menu && !menu.contains(e.target)) closeMenu(); }, true);
+  document.addEventListener('keydown', e => { if (menu && menu._key) menu._key(e); }, true);
+  window.addEventListener('resize', closeMenu); document.addEventListener('scroll', e => { if (menu && !menu.contains(e.target)) closeMenu(); }, true);
+})();
+// ── affectUI Tooltip: replaces the browser's native title hover ──
+(function () {
+  let tip = null, timer = null, host = null;
+  function hide() { clearTimeout(timer); timer = null; if (tip) { tip.remove(); tip = null; } host = null; }
+  function show(el, text) {
+    hide(); host = el; tip = document.createElement('div'); tip.className = 'aui-tip'; tip.setAttribute('role', 'tooltip'); tip.textContent = text;
+    document.body.appendChild(tip);
+    const r = el.getBoundingClientRect(), t = tip.getBoundingClientRect();
+    let x = Math.min(Math.max(8, r.left + r.width / 2 - t.width / 2), innerWidth - t.width - 8);
+    let y = r.top - t.height - 6; if (y < 8) y = r.bottom + 6;
+    tip.style.left = x + 'px'; tip.style.top = y + 'px';
+  }
+  document.addEventListener('mouseover', e => {
+    const el = e.target.closest && e.target.closest('[title],[data-tip]');
+    if (!el || el === host) return;
+    if (el.hasAttribute('title')) { el.setAttribute('data-tip', el.getAttribute('title')); el.removeAttribute('title'); }
+    const text = el.getAttribute('data-tip'); if (!text) return;
+    clearTimeout(timer); timer = setTimeout(() => show(el, text), 300);
+  });
+  document.addEventListener('mouseout', e => { if (!e.relatedTarget || !host || !host.contains(e.relatedTarget)) hide(); });
+  document.addEventListener('scroll', hide, true); document.addEventListener('mousedown', hide, true);
+})();
+function auiOpenLogsFiltered(opts) {
+  document.querySelector('.tab-btn[data-tab="logs"]')?.click();
+  setTimeout(() => {
+    if (opts && opts.verdict) { try { logsSet('status', opts.verdict, true); } catch (e) {} }
+  }, 200);
+}
+function auiFormatJsonHtml(raw) {
+  const str = String(raw == null ? '' : raw).trim();
+  if (!str) return '<span style="color:var(--gray-400)">—</span>';
+  let pretty = str, isJson = false;
+  if ((str.startsWith('{') && str.endsWith('}')) || (str.startsWith('[') && str.endsWith(']'))) {
+    try { pretty = JSON.stringify(JSON.parse(str), null, 2); isJson = true; } catch (_) {}
+  }
+  if (!isJson) return safe(pretty);
+  return safe(pretty)
+    .replace(/(&quot;[^&]*?&quot;)\s*:/g, '<span class="aui-j-key">$1</span>:')
+    .replace(/:\s*(&quot;[^&]*?&quot;)/g, ': <span class="aui-j-str">$1</span>')
+    .replace(/:\s*(-?\d+(?:\.\d+)?)/g, ': <span class="aui-j-num">$1</span>')
+    .replace(/:\s*(true|false|null)\b/g, ': <span class="aui-j-bool">$1</span>');
+}
+function auiCodeBlockHtml(label, raw, cls) {
+  const txt = String(raw == null ? '' : raw);
+  return '<div class="aui-tc-sec ' + cls + '"><div class="aui-tc-sec-head"><span class="aui-tc-sec-lbl">' + safe(label) + '</span>'
+    + '<button type="button" class="aui-tc-copy" data-copy="' + safeAttr(txt) + '" onclick="auiCopyText(this.dataset.copy, this)">Copy</button></div>'
+    + '<div class="aui-tc-code-wrap"><pre class="aui-tc-code">' + auiFormatJsonHtml(txt) + '</pre></div></div>';
+}
+function auiWireCodeFades(root) {
+  if (!root) return;
+  root.querySelectorAll('.aui-tc-code-wrap').forEach(wrap => {
+    if (wrap.scrollHeight > wrap.clientHeight + 8) {
+      const fade = document.createElement('div'); fade.className = 'aui-tc-fade';
+      const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'aui-tc-more'; btn.textContent = 'Show all';
+      btn.onclick = () => { const open = wrap.classList.toggle('is-open'); btn.textContent = open ? 'Show less' : 'Show all'; };
+      fade.appendChild(btn); wrap.appendChild(fade);
+    }
+  });
+}
+function auiCopyText(text, btn) {
+  navigator.clipboard.writeText(String(text || '')).then(() => {
+    if (btn) { const prev = btn.textContent; btn.textContent = 'Copied ✓'; setTimeout(() => { btn.textContent = prev; }, 1400); }
+  }, () => toast('Copy failed', true));
 }
 </script>
 </body>
