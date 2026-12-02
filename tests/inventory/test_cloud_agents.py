@@ -22,7 +22,7 @@ def _cli(responses, calls=None):
     def run(argv, *, timeout=30, cwd=None):
         if calls is not None:
             calls.append(list(argv))
-        got = responses.get((argv[1], argv[2]))
+        got = responses.get((argv[1], argv[2]), {} if argv[2] == "list-harnesses" else None)
         if isinstance(got, dict):
             return SimpleNamespace(returncode=0, stdout=json.dumps(got).encode(), stderr=b"")
         code, err = got if isinstance(got, tuple) else (got or 255, b"")
@@ -87,6 +87,36 @@ def test_aws_login_problems_are_auth_and_name_the_permission(tmp_path):
         assert [r.attributes["error_code"] for r in rows] == ["auth", "auth"], err
         assert "bedrock:ListAgents" in rows[0].attributes["hint"]
         assert "bedrock-agentcore:ListAgentRuntimes" in rows[1].attributes["hint"]
+
+
+def test_aws_lists_agentcore_harnesses(tmp_path):
+    """Fields from the ListHarnesses API reference (HarnessSummary)."""
+    run = _cli({("sts", "get-caller-identity"): {"Account": "123456789012"},
+                ("bedrock-agent", "list-agents"): {"agentSummaries": []},
+                ("bedrock-agentcore-control", "list-agent-runtimes"): {"agentRuntimes": []},
+                ("bedrock-agentcore-control", "list-harnesses"): {"harnesses": [
+                    {"harnessId": "H1", "harnessName": "triage", "harnessVersion": "2", "status": "READY",
+                     "arn": "arn:aws:bedrock-agentcore:eu-west-1:123456789012:harness/H1"}]}})
+    (row,) = runner.run(["aws"], _ctx(tmp_path, {"cloud": {"aws": {"regions": ["eu-west-1"]}}}, run=run))
+    assert (row.kind, row.product, row.name, row.version) == ("cloud_agent", "agentcore-harness", "triage", "2")
+    assert row.attributes["status"] == "READY" and row.attributes["arn"].endswith("harness/H1")
+    assert "no_guardrail" not in row.attributes and row.risk.signals == []
+
+
+def test_an_old_aws_cli_is_reported_once_and_the_rest_still_runs(tmp_path):
+    calls = []
+    run = _cli({("sts", "get-caller-identity"): {"Account": "1"},
+                ("bedrock-agent", "list-agents"): {"agentSummaries": [{"agentId": "A", "agentName": "a"}]},
+                ("bedrock-agentcore-control", "list-agent-runtimes"): {"agentRuntimes": []},
+                ("bedrock-agentcore-control", "list-harnesses"):
+                    (252, b"aws: error: argument operation: Invalid choice, valid choices are: list-agent-runtimes")},
+               calls)
+    settings = {"cloud": {"aws": {"regions": ["eu-west-1", "us-west-2"]}}}
+    rows = list(runner.run(["aws"], _ctx(tmp_path, settings, run=run)))
+    diags = [r for r in rows if r.kind == "diagnostic"]
+    assert [d.attributes["error_code"] for d in diags] == ["unsupported"]
+    assert sum(c[2] == "list-harnesses" for c in calls) == 1
+    assert len([r for r in rows if r.kind == "cloud_agent"]) == 2   # one per region
 
 
 def test_aws_dry_run_makes_no_call(tmp_path):
