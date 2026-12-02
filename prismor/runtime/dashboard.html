@@ -4035,6 +4035,13 @@ html,body{max-width:100%;overflow-x:hidden}
     <thead><tr><th>Agent</th><th>Status</th><th>Mode</th><th>Running</th></tr></thead>
     <tbody id="discAgentsBody"><tr><td colspan="4" class="empty">Scanning…</td></tr></tbody>
   </table></div>
+  <div id="discContainers" hidden>
+    <div class="ov-toolbar"><div class="ov-title">Agents in containers <span class="ov-chip" id="discContainersCount"></span></div></div>
+    <div class="ov-table"><table>
+      <thead><tr><th>Agent</th><th>Container</th><th>Image</th><th>Status</th></tr></thead>
+      <tbody id="discContainersBody"></tbody>
+    </table></div>
+  </div>
   <div class="ov-toolbar"><div class="ov-title">MCP servers <span class="ov-chip" id="discMcpCount"></span></div></div>
   <div class="ov-table"><table>
     <thead><tr><th>Server</th><th>Declared by</th><th>Status</th><th>Risk</th></tr></thead>
@@ -5439,6 +5446,16 @@ function renderDiscovery(d) {
     safe(m.risk && m.risk !== 'none' ? m.risk : '—') + '</td></tr>'
   ).join('') : '<tr><td colspan="4" class="empty">No MCP servers found.</td></tr>';
 
+  const boxes = d.containers || [];
+  document.getElementById('discContainers').hidden = !boxes.length;
+  set('discContainersCount', fmtNum(boxes.length) + ' running');
+  document.getElementById('discContainersBody').innerHTML = boxes.map(c =>
+    '<tr><td>' + safe(c.agent) + '</td><td>' + safe(c.container) + '</td><td><span class="hint">' + safe(c.image) + '</span></td><td>' +
+    discPill('blocked', 'Not hooked', 'Hooks on this machine do not reach inside a container') + '</td></tr>'
+  ).join('');
+
+  // null = that scan failed, which is not the same as finding nothing.
+  const failed = [d.apps ? '' : 'desktop apps', d.extensions ? '' : 'browser extensions'].filter(Boolean).join(' and ');
   const rows = (d.apps || []).map(a => ({kind: 'App', ...a}))
     .concat((d.extensions || []).map(x => ({kind: 'Browser extension', ...x})));
   set('discAppsCount', fmtNum(rows.length) + ' found');
@@ -5446,7 +5463,11 @@ function renderDiscovery(d) {
     '<tr><td>' + safe(r.name) + (r.version ? ' <span class="hint">' + safe(r.version) + '</span>' : '') + '</td><td>' + safe(r.kind) +
     '</td><td><span class="hint">' + safe(r.detail) + '</span></td><td>' +
     safe([r.heuristic ? 'matched by what it can reach, not by id' : '', ...(r.notes || [])].filter(Boolean).join('; ') || '—') + '</td></tr>'
-  ).join('') : '<tr><td colspan="4" class="empty">No desktop AI apps or browser extensions found.</td></tr>';
+  ).join('') : failed ? '' : '<tr><td colspan="4" class="empty">No desktop AI apps or browser extensions found.</td></tr>';
+  if (failed) {
+    document.getElementById('discAppsBody').innerHTML +=
+      '<tr><td colspan="4" class="empty">Could not scan ' + safe(failed) + '. Re-scan to try again.</td></tr>';
+  }
 }
 
 // ── Docs: browse and search the Markdown docs shipped with this install ───

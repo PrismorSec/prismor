@@ -18,10 +18,16 @@ CACHE_SECONDS = 60.0
 _cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 
-def _surface_rows(workspace: Path, name: str) -> list:
+def _surface_rows(workspace: Path, name: str) -> Optional[list]:
+    """Rows for one inventory surface; None when the scan failed, which the page
+    must not show as "none found"."""
     try:
         from prismor.runtime.inventory import runner
         ctx = runner.context_from_env(workspace)
+        records = list(runner.run([name], ctx))
+        found = [r for r in records if r.kind != "diagnostic"]
+        if records and not found:
+            return None
         return [
             {
                 "name": r.name,
@@ -33,10 +39,10 @@ def _surface_rows(workspace: Path, name: str) -> list:
                 "heuristic": r.attributes.get("confidence") == "heuristic",
                 "notes": [s["evidence"] for s in r.risk.signals],
             }
-            for r in runner.run([name], ctx) if r.kind != "diagnostic"
+            for r in found
         ]
     except Exception:
-        return []
+        return None
 
 
 def discovery_payload(workspace: Path, *, fresh: bool = False,
@@ -70,6 +76,7 @@ def discovery_payload(workspace: Path, *, fresh: bool = False,
             for c in report["credentials"]
         ],
         "live": [dict(asdict(a), shadow=a.shadow) for a in discover.live_agents(workspace)],
+        "containers": [asdict(c) for c in discover.container_agents()],
         "apps": _surface_rows(workspace, "apps"),
         "extensions": _surface_rows(workspace, "browser"),
     }
