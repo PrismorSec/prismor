@@ -303,6 +303,31 @@ def _redirects_to_text(segment: str, command: str) -> bool:
     return True
 
 
+# `sudo`/`doas` run argv, not a shell, unless told to start one (-s, -i) or
+# given no command. Their flags that take a value, so the value is not read as
+# the command word.
+_PRIV_WRAPPERS = frozenset({"sudo", "doas"})
+_PRIV_SHELL_FLAGS = frozenset({"-s", "-i", "--shell", "--login"})
+_PRIV_VALUE_FLAGS = frozenset({"-u", "-g", "-h", "-p", "-C", "-U", "-r", "-t", "-T", "-D",
+                               "--user", "--group", "--host", "--prompt", "--close-from",
+                               "--other-user", "--role", "--type", "--command-timeout", "--chdir"})
+
+
+def _priv_command(tokens: List[str], i: int) -> Optional[int]:
+    """Index of the command a sudo/doas at ``tokens[i]`` runs, or None when it
+    starts a shell (a flag such as -s/-i, or no command at all)."""
+    j = i + 1
+    while j < len(tokens) and tokens[j].startswith("-"):
+        flag = tokens[j]
+        if flag in _PRIV_SHELL_FLAGS or (not flag.startswith("--") and len(flag) > 2 and any(c in "si" for c in flag[1:])):
+            return None
+        if flag == "--":
+            j += 1
+            break
+        j += 2 if flag in _PRIV_VALUE_FLAGS else 1
+    return j if j < len(tokens) else None
+
+
 def _is_separator(bare: str, k: int) -> bool:
     """``bare[k]`` ends a pipeline segment. The ``&`` of a redirect (``2>&1``,
     ``&>file``, ``>&2``) does not: splitting there cut ``echo "..." 2>&1`` into
@@ -383,8 +408,16 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
                 for a, b in command_substitution_spans(body)
             ))
 
-    for word in bare.replace(_SEPARATORS[0], " ").replace(_SEPARATORS[1], " ").replace(_SEPARATORS[2], " ").split():
-        if word.rsplit("/", 1)[-1] in _INTERPRETERS:
+    words = bare.replace(_SEPARATORS[0], " ").replace(_SEPARATORS[1], " ").replace(_SEPARATORS[2], " ").split()
+    for k, word in enumerate(words):
+        name = word.rsplit("/", 1)[-1]
+        if name in _PRIV_WRAPPERS:
+            # The command it runs is scanned as the next word; only a shell it
+            # starts itself (`echo ... | sudo -s`) makes it an interpreter.
+            if _priv_command(words, k) is None:
+                return False
+            continue
+        if name in _INTERPRETERS:
             return False
 
     for h in hdocs:
@@ -439,6 +472,9 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
         if "<" in segment or (">" in segment and not _redirects_to_text(segment, command)):
             return False
         tokens = segment.split()
+        if tokens and tokens[0].rsplit("/", 1)[-1] in _PRIV_WRAPPERS:
+            at = _priv_command(tokens, 0)
+            tokens = tokens[at:] if at is not None else []
         if not tokens:
             return False
         argv0 = tokens[0].rsplit("/", 1)[-1]

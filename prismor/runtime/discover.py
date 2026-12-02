@@ -27,15 +27,18 @@ The heavy lifting for MCP parsing lives in ``scanner``; for key patterns in
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
 import re
 import shutil
 import sys
+import uuid
+from datetime import datetime, timezone
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 # ── record types ─────────────────────────────────────────────────────────────
 
@@ -191,7 +194,7 @@ def _registry_meta() -> Dict[str, Any]:
         return {}
 
 
-def discover_agents(workspace: Path) -> List[AgentRecord]:
+def discover_agents(workspace: Path, *, incomplete: Optional[Callable[[], None]] = None) -> List[AgentRecord]:
     """Inventory AI coding agents installed on this machine.
 
     Presence and governed-ness come from ``enterprise.discovery`` so this view
@@ -204,6 +207,8 @@ def discover_agents(workspace: Path) -> List[AgentRecord]:
         from prismor.runtime.enterprise import discovery as _discovery
         report = _discovery.discover(workspace)
     except Exception:
+        if incomplete is not None:
+            incomplete()
         return []
 
     meta = _registry_meta()
@@ -428,7 +433,8 @@ def _is_gateway_entry(command: Sequence[str], url: str) -> bool:
     return "prismor" in url.lower() and "gateway" in url.lower()
 
 
-def discover_mcp(workspace: Path, home: Optional[Path] = None) -> List[McpRecord]:
+def discover_mcp(workspace: Path, home: Optional[Path] = None, *,
+                 incomplete: Optional[Callable[[], None]] = None) -> List[McpRecord]:
     """Inventory every MCP server declared anywhere on this machine.
 
     A server is governed when it is routed through `prismor mcp-gateway`. The
@@ -445,6 +451,8 @@ def discover_mcp(workspace: Path, home: Optional[Path] = None) -> List[McpRecord
     try:
         from prismor.runtime import scanner
     except Exception:
+        if incomplete is not None:
+            incomplete()
         return []
 
     # Another user's profile must not pick up the caller's scanner paths.
@@ -463,9 +471,13 @@ def discover_mcp(workspace: Path, home: Optional[Path] = None) -> List[McpRecord
             # scanner.parse_config reads and json.loads the whole file with no
             # cap; ~/.claude.json in particular can grow large.
             if path.stat().st_size > _MAX_CONFIG_BYTES:
+                if incomplete is not None:
+                    incomplete()
                 continue
-            entries = scanner.parse_config(path, agent=agent)
+            entries = scanner.parse_config(path, agent=agent, strict=incomplete is not None)
         except Exception:
+            if incomplete is not None:
+                incomplete()
             continue
         for entry in entries:
             if entry.get("kind") == "skill":
@@ -1083,7 +1095,8 @@ def _managed_by_cloak(env_name: str, cloak: Set[str]) -> Tuple[bool, str]:
     return False, ""
 
 
-def discover_credentials(workspace: Path, *, scan_files: bool = True) -> List[CredentialRecord]:
+def discover_credentials(workspace: Path, *, scan_files: bool = True,
+                         incomplete: Optional[Callable[[], None]] = None) -> List[CredentialRecord]:
     """Inventory AI-provider credentials, and diff against Cloak.
 
     Values are never read for the environment sweep — only variable names are
@@ -1111,8 +1124,8 @@ def discover_credentials(workspace: Path, *, scan_files: bool = True) -> List[Cr
             break
 
     if scan_files:
-        records.extend(_scan_config_credentials(workspace, cloak))
-        records.extend(_scan_rc_credentials(Path.home(), cloak))
+        records.extend(_scan_config_credentials(workspace, cloak, incomplete=incomplete))
+        records.extend(_scan_rc_credentials(Path.home(), cloak, incomplete=incomplete))
 
     records.sort(key=lambda r: (r.managed, r.provider, r.location))
     return records
@@ -1133,7 +1146,8 @@ _CRED_FILES = (
 )
 
 
-def _scan_config_credentials(workspace: Path, cloak: Set[str]) -> List[CredentialRecord]:
+def _scan_config_credentials(workspace: Path, cloak: Set[str], *,
+                             incomplete: Optional[Callable[[], None]] = None) -> List[CredentialRecord]:
     """Look for provider keys embedded in agent config files.
 
     Reuses ``sweep``'s provider patterns. Matched values are discarded
@@ -1144,6 +1158,8 @@ def _scan_config_credentials(workspace: Path, cloak: Set[str]) -> List[Credentia
     try:
         from prismor.runtime.sweep import _FALLBACK_PATTERNS, TOOL_DIRS
     except Exception:
+        if incomplete is not None:
+            incomplete()
         return []
 
     targets: List[Path] = []
@@ -1169,9 +1185,13 @@ def _scan_config_credentials(workspace: Path, cloak: Set[str]) -> List[Credentia
     for path in targets:
         try:
             if path.stat().st_size > 512 * 1024:
+                if incomplete is not None:
+                    incomplete()
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
+            if incomplete is not None:
+                incomplete()
             continue
         specific = [p for name, p in _FALLBACK_PATTERNS if name != "generic-api-key"]
         for provider, pattern in _FALLBACK_PATTERNS:
@@ -1199,17 +1219,24 @@ def _scan_config_credentials(workspace: Path, cloak: Set[str]) -> List[Credentia
     return records
 
 
-def _scan_rc_credentials(home: Path, cloak: Set[str]) -> List[CredentialRecord]:
+def _scan_rc_credentials(home: Path, cloak: Set[str], *,
+                         incomplete: Optional[Callable[[], None]] = None) -> List[CredentialRecord]:
     """Provider keys exported from shell rc files. The value is never stored."""
     export_name = re.compile(r"(?m)^[ \t]*export[ \t]+([A-Za-z_][A-Za-z0-9_]*)=")
     records: List[CredentialRecord] = []
     for filename in (".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile"):
         path = home / filename
         try:
-            if not path.is_file() or path.stat().st_size > 512 * 1024:
+            if not path.is_file():
+                continue
+            if path.stat().st_size > 512 * 1024:
+                if incomplete is not None:
+                    incomplete()
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
+            if incomplete is not None:
+                incomplete()
             continue
         seen: Set[str] = set()
         for match in export_name.finditer(text):
@@ -1283,9 +1310,15 @@ def governed_context() -> Dict[str, Any]:
 
 def build_report(workspace: Path, *, scan_files: bool = True) -> Dict[str, Any]:
     """Run every inventory and return the full shadow-AI report."""
-    agents = discover_agents(workspace)
-    mcp = discover_mcp(workspace)
-    credentials = discover_credentials(workspace, scan_files=scan_files)
+    started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    complete = {"agent", "mcp", "credential"}
+    if not scan_files:
+        complete.discard("credential")
+    agents = discover_agents(workspace, incomplete=lambda: complete.discard("agent"))
+    mcp = discover_mcp(workspace, incomplete=lambda: complete.discard("mcp"))
+    credentials = discover_credentials(
+        workspace, scan_files=scan_files, incomplete=lambda: complete.discard("credential"),
+    )
     context = governed_context()
 
     shadow_agents = [a for a in agents if a.shadow and a.coverable]
@@ -1315,6 +1348,14 @@ def build_report(workspace: Path, *, scan_files: bool = True) -> Dict[str, Any]:
 
     return {
         "workspace": str(workspace),
+        "scan": {
+            "id": uuid.uuid4().hex,
+            "started_at": started_at,
+            # Host-wide observations are included, but only this project was scanned.
+            "scope": "workspace",
+            "workspace_key": hashlib.sha256(os.fsencode(workspace.resolve())).hexdigest(),
+            "complete_kinds": sorted(complete),
+        },
         "context": context,
         "summary": summary,
         "agents": [asdict(a) for a in agents],
@@ -1364,11 +1405,17 @@ def report_payload(report: Dict[str, Any]) -> Dict[str, Any]:
         return fixes.get((kind, name),
                          {"fixable": False, "fix_command": "", "fix_blocked_reason": ""})
 
+    def _local(path: Any) -> bool:
+        workspace = report.get("workspace")
+        return bool(path and workspace and _is_workspace_scoped(Path(path), Path(workspace)))
+
     findings: List[Dict[str, Any]] = []
     for agent in report.get("agents") or []:
         name = agent.get("name") or agent.get("id") or ""
+        paths = agent.get("config_paths") or []
         findings.append({
             "kind": "agent",
+            "workspace_scoped": bool(paths) and all(_local(path) for path in paths),
             "name": name,
             "detail": (agent.get("config_paths") or [""])[0],
             "managed": bool(agent.get("managed")),
@@ -1383,6 +1430,7 @@ def report_payload(report: Dict[str, Any]) -> Dict[str, Any]:
         name = server.get("name") or ""
         findings.append({
             "kind": "mcp",
+            "workspace_scoped": _local(server.get("source")),
             "name": name,
             # Already redacted at record construction; see redact_url.
             "detail": server.get("url") or " ".join(server.get("command") or []),
@@ -1396,6 +1444,7 @@ def report_payload(report: Dict[str, Any]) -> Dict[str, Any]:
         provider = cred.get("provider") or ""
         findings.append({
             "kind": "credential",
+            "workspace_scoped": cred.get("location_kind") == "file" and _local(cred.get("location")),
             "name": provider,
             "detail": cred.get("location") or "",
             "managed": bool(cred.get("managed")),
@@ -1414,6 +1463,7 @@ def report_payload(report: Dict[str, Any]) -> Dict[str, Any]:
         1 for f in findings if not f.get("managed") and f.get("fixable"))
     payload: Dict[str, Any] = {
         "findings": findings,
+        **({"scan": report["scan"]} if "scan" in report else {}),
         "summary": summary,
         "cli_version": _version,
     }

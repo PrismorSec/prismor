@@ -87,6 +87,9 @@ class Line(NamedTuple):
 
     text: str
     origin: str  # "<path>:<lineno>"
+    # This line and the lines after it, so a lookahead in a rule (a `while
+    # true` loop's `sleep`) can see past the line. Empty: only ``text``.
+    tail: str = ""
 
 
 _WRAPPER_ARG = re.compile(r"^\d+(\.\d+)?[smhd]?$")
@@ -184,14 +187,18 @@ def _read(path: Path) -> Optional[str]:
             return None
         if path.stat().st_size > _MAX_BYTES:
             return None
-        return path.read_text(errors="replace", encoding="utf-8")
+        data = path.read_bytes()
+        if b"\0" in data[:8192]:
+            return None  # a compiled program: its strings are data, not shell (pg_ctl's "Shutdown modes")
+        return data.decode("utf-8", errors="replace")
     except (OSError, ValueError):
         return None
 
 
 def _shell_lines(text: str, label: str) -> List[Line]:
     out: List[Line] = []
-    for n, raw in enumerate(text.splitlines(), 1):
+    rows = text.splitlines()
+    for n, raw in enumerate(rows, 1):
         line = raw.strip()
         if not line or _SHELL_COMMENT.match(raw):
             continue
@@ -201,7 +208,7 @@ def _shell_lines(text: str, label: str) -> List[Line]:
             line = m.group("body").strip()
             if not line:
                 continue
-        out.append(Line(line, f"{label}:{n}"))
+        out.append(Line(line, f"{label}:{n}", "\n".join(x.strip() for x in rows[n - 1:n + 200])))
     return out
 
 

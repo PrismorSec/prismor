@@ -44,6 +44,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
+from prismor.runtime import safe_git
+
 __all__ = [
     "discover_extensions", "sync", "approve", "session_notice", "registry_changed",
     "match_install_command", "install_finding", "note_install_command",
@@ -169,8 +171,7 @@ def _git_origin(path: Path) -> Optional[str]:
     if key not in _GIT_CACHE:
         def _git(*a: str) -> str:
             try:
-                return subprocess.run(["git", "-C", key, *a], capture_output=True, text=True,
-                                      timeout=2).stdout.strip()
+                return safe_git.run(a, key, timeout=2, text=True).stdout.strip()
             except Exception:
                 return ""
         url, sha = _git("config", "--get", "remote.origin.url"), _git("rev-parse", "HEAD")

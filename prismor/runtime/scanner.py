@@ -464,7 +464,8 @@ def _extract_mcp_servers(data: Dict[str, Any], agent: str) -> List[Dict[str, Any
     return servers
 
 
-def parse_config(config_path: Path, agent: Optional[str] = None) -> List[Dict[str, Any]]:
+def parse_config(config_path: Path, agent: Optional[str] = None, *,
+                 strict: bool = False) -> List[Dict[str, Any]]:
     """Parse a single config file and return extracted skill/server entries.
 
     ``agent`` should be passed by callers that already know it (e.g.
@@ -488,6 +489,8 @@ def parse_config(config_path: Path, agent: Optional[str] = None) -> List[Dict[st
         try:
             text = decode_bytes(config_path.read_bytes())
         except OSError:
+            if strict:
+                raise
             return []
         entries = [_extract_skill_manifest(text, config_path)]
     else:
@@ -500,8 +503,12 @@ def parse_config(config_path: Path, agent: Optional[str] = None) -> List[Dict[st
             else:
                 data = json.loads(text)
         except (json.JSONDecodeError, tomllib.TOMLDecodeError, OSError):
+            if strict:
+                raise
             return []
         if not isinstance(data, dict):
+            if strict:
+                raise ValueError("Expected an object in the config")
             return []
         entries = _extract_mcp_servers(data, agent)
 

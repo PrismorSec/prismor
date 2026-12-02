@@ -112,16 +112,43 @@ prismor enroll-status   # exit 0 = enrolled (or control plane unreachable), 1 = 
 
 ## Remove
 
+### System-wide install (run as root / elevated admin)
+
 ```bash
-prismor uninstall-hooks --scope system --agent all   # also removes the sync timer / task
-rm -rf /etc/prismor                                  # Windows: Remove-Item -Recurse C:\ProgramData\Prismor
+# macOS (or run /opt/prismor/bin/prismor-uninstall if installed via the .pkg)
+sudo prismor uninstall-hooks --scope system --agent all   # removes system hooks + launchd sync plist
+sudo rm -rf "/Library/Application Support/Prismor" /opt/prismor
+sudo pkgutil --forget dev.prismor.system
+
+# Linux
+sudo prismor uninstall-hooks --scope system --agent all   # removes system hooks + systemd prismor-sync.timer
+sudo rm -rf /etc/prismor /opt/prismor
 ```
 
-Both run without a terminal as an admin.
+```powershell
+# Windows (elevated PowerShell / SYSTEM, or run uninstall.ps1)
+& "$env:ProgramFiles\Prismor\current\python.exe" -m prismor.runtime.immunity_cli uninstall-hooks --scope system --agent all
+Remove-Item -Recurse -Force "$env:ProgramFiles\Prismor", "$env:ProgramData\Prismor"
+```
+
+These run without a terminal as an admin.
+
+### Also remove any pre-existing per-user or per-project Prismor files
+
+If Prismor was previously installed at user/global or repo scope on the machine:
+
+```bash
+prismor uninstall-hooks --scope global --agent all
+prismor cloak uninstall --scope global --agent all
+prismor uninstall-hooks --scope project --agent all       # run inside any repo with project hooks
+prismor cloak uninstall --scope project --agent all
+prismor logout
+rm -rf ~/.prismor .prismor .prismor-warden
+pipx uninstall prismor                                    # or: pip uninstall prismor / uv tool uninstall prismor
+```
 
 ## Limits
 
-- macOS system installs are not built yet.
 - A user who relocates `PRISMOR_HOME` spools telemetry where `system-sync`
   doesn't look; their screening is unaffected.
 - Users can't file console approval or exemption requests themselves (that

@@ -1399,10 +1399,18 @@ def _session_from_row(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
-def _truncate(value: str, max_length: int = 4000) -> str:
-    if len(value) <= max_length:
-        return value
-    return f"{value[: max_length - 3]}..."
+def _truncate(value: Any, max_length: int = 4000) -> str:
+    if value is None:
+        text = ""
+    elif isinstance(value, str):
+        text = value
+    elif isinstance(value, (dict, list)):
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    else:
+        text = str(value)
+    if len(text) <= max_length:
+        return text
+    return f"{text[: max_length - 3]}..."
 
 
 # ── Dashboard aggregate stats ─────────────────────────────────────────────────
@@ -3736,6 +3744,35 @@ def get_window_token_requests(hours: int, workspace: Optional[Path] = None) -> D
     finally:
         conn.close()
     return out
+
+
+def get_token_rows(since: str, until: str, workspace: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Every recorded turn with ``since <= ts < until`` (UTC, ISO seconds),
+    with the columns ``token_usage.token_breakdown`` groups on."""
+    conn = _connect_ro(prismor_home() / "prismor.db")
+    if conn is None:
+        return []
+    # Rows stored before the agent column existed have none: take the session's.
+    sql = ("SELECT ts, model, workspace_path, session_id,"
+           "       COALESCE(agent, (SELECT s.agent FROM sessions s WHERE s.session_id = token_usage.session_id LIMIT 1)) as agent,"
+           "       COALESCE(input_tokens,0) as input, COALESCE(output_tokens,0) as output,"
+           "       COALESCE(cache_read_tokens,0) as cache_read,"
+           "       COALESCE(cache_creation_tokens,0) - COALESCE(cache_1h_tokens,0) as cache_5m,"
+           "       COALESCE(cache_1h_tokens,0) as cache_1h, reported_cost_usd as reported"
+           "  FROM token_usage WHERE ts >= ? AND ts < ?")
+    args: List[Any] = [since, until]
+    if workspace:
+        sql += " AND workspace_path IN (?, ?)"
+        args += [canonical_workspace_path(workspace), str(workspace)]
+    try:
+        return [{"ts": r["ts"], "model": r["model"], "workspace": r["workspace_path"], "agent": r["agent"],
+                 "session": r["session_id"], "input": r["input"], "output": r["output"],
+                 "cache_read": r["cache_read"], "cache_5m": r["cache_5m"], "cache_1h": r["cache_1h"],
+                 "reported": r["reported"]} for r in conn.execute(sql, args)]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
 
 
 def get_active_sessions(hours: int) -> List[tuple]:

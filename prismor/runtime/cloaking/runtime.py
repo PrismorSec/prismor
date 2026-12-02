@@ -24,6 +24,16 @@ from prismor.runtime.cloaking.secrets_store import secrets_dir
 # fixtures write the literal placeholder syntax without tripping the guard.
 _PLACEHOLDER_RE = re.compile(r"@@SECRET:([a-zA-Z0-9_-]{1,64})@@")
 _ENV_ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+# Recognize a literal `prismor cloak run -- ...` invocation with static
+# arguments (and optional `2>&1`). Leave shell expansions, redirections, and
+# compound commands to the regular guard.
+_STATIC_CLOAK_ARG = r"""(?:[-\w./,:+@=%]|'[^'\r\n]*'|"[^"\\$`\r\n!]*")+"""
+_STATIC_CLOAK_RUN_RE = re.compile(
+    rf"""\A[ \t]*prismor[ \t]+cloak[ \t]+run[ \t]+--"""
+    rf"""(?:[ \t]+{_STATIC_CLOAK_ARG})+"""
+    rf"""(?:[ \t]+2>&1)?"""
+    rf"""[ \t]*(?=\Z|\|(?![|&]))"""
+)
 
 _READER_UTILS = frozenset({
     "cat", "bat", "less", "more", "head", "tail", "grep", "egrep", "fgrep",
@@ -220,6 +230,73 @@ def _split_env_assignments(args: List[str]) -> tuple[Dict[str, str], List[str]]:
     return env_updates, args[index:]
 
 
+def _is_cloak_run_command(command: str) -> bool:
+    """True iff ``command`` is a single ``prismor cloak run`` invocation.
+
+    Rejects any unquoted shell chaining (``;``, ``&&``, ``||``, ``|``, newlines,
+    command substitution) so a second command carrying a raw placeholder cannot
+    piggyback on a leading ``prismor cloak run``.
+    """
+    import shlex
+
+    # Quick check for unquoted shell separators/substitutions by tokenizing with
+    # punctuation_chars=True so unquoted `;`, `|`, `&`, `\n` split out as tokens.
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        raw_tokens = list(lex)
+    except ValueError:
+        return False
+    if not raw_tokens:
+        return False
+    for tok in raw_tokens:
+        if tok in (";", "&", "&&", "|", "||", "\n"):
+            return False
+    # Also reject unquoted command substitution (`$(` or backticks) outside single quotes.
+    in_sq = False
+    in_dq = False
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if ch == "\\" and not in_sq:
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif not in_sq:
+            if ch == "`" or (ch == "$" and i + 1 < len(command) and command[i + 1] == "("):
+                return False
+        i += 1
+
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        return False
+    idx = 0
+    # Allow leading env assignments only if they don't carry placeholders themselves.
+    while idx < len(tokens) and _ENV_ASSIGNMENT_RE.fullmatch(tokens[idx]):
+        if placeholder_names(tokens[idx]):
+            return False
+        idx += 1
+    if idx >= len(tokens):
+        return False
+    exe = Path(tokens[idx]).name.lower()
+    if exe in ("prismor", "prismor.exe", "immunity", "immunity.exe", "immunity-agent"):
+        rest = tokens[idx + 1:]
+    elif exe.startswith("python") and idx + 2 < len(tokens) and tokens[idx + 1] == "-m" and tokens[idx + 2] in (
+        "prismor.runtime.immunity_cli",
+        "prismor.runtime.cli",
+    ):
+        rest = tokens[idx + 3:]
+    else:
+        return False
+    if len(rest) < 3 or rest[0] != "cloak" or rest[1] != "run":
+        return False
+    return True
+
+
 def codex_cloak_finding(event: Dict[str, Any], session_id: str) -> Optional[Dict[str, Any]]:
     """Return a blocking finding for Codex cloak limitations, if applicable."""
     if event.get("type") != "shell":
@@ -238,14 +315,18 @@ def codex_cloak_finding(event: Dict[str, Any], session_id: str) -> Optional[Dict
                 "is not registered."
             )
             remediation = f"Register it first with: prismor cloak add {missing[0]}"
-        else:
-            reason = (
-                "Codex hooks cannot rewrite Bash commands or scrub Bash output. "
-                "Executing this command would send the literal placeholder "
-                f"{', '.join('@@SECRET:' + name + '@@' for name in names)} "
-                "to the downstream process."
-            )
-            remediation = "Run it through Prismor instead: prismor cloak run -- <command>"
+            return _finding(session_id, reason, remediation, "codex-cloak-placeholder")
+        # `prismor cloak run -- <cmd>` is the exact remediation we instruct Codex
+        # to use: it decloaks placeholders and scrubs stdout/stderr itself (#1068).
+        if _is_cloak_run_command(command):
+            return None
+        reason = (
+            "Codex hooks cannot rewrite Bash commands or scrub Bash output. "
+            "Executing this command would send the literal placeholder "
+            f"{', '.join('@@SECRET:' + name + '@@' for name in names)} "
+            "to the downstream process."
+        )
+        remediation = "Run it through Prismor instead: prismor cloak run -- <command>"
         return _finding(session_id, reason, remediation, "codex-cloak-placeholder")
 
     read_reason = _codex_secret_read_reason(event)
@@ -276,40 +357,67 @@ def _finding(session_id: str, evidence: str, remediation: str, suffix: str) -> D
 def _codex_secret_read_reason(event: Dict[str, Any]) -> Optional[str]:
     """Deny reason if a Codex Bash command would print a registered secret."""
     try:
-        secrets = {k: v.strip() for k, v in _read_secret_map().items() if len(v.strip()) >= 8}
+        registered = _read_secret_map()
+        secrets = {
+            k: v.strip()
+            for k, v in registered.items()
+            if len(v.strip()) >= _MIN_SCRUB_LEN
+        }
         if not secrets:
             return None
-        command = str(event.get("command") or "")
-        try:
-            tokens = shlex.split(command, comments=False, posix=True)
-        except ValueError:
-            tokens = command.split()
-        cleaned = [t.strip(";|&<>()`'\" ") for t in tokens]
-        uses_reader = any(
-            os.path.basename(t) in _READER_UTILS for t in cleaned if t and not t.startswith("-")
-        )
-        if not uses_reader and "<" not in tokens:
-            return None
+        command = str(event.get("command") or "").rstrip(" \t\r\n")
         cwd = (event.get("metadata") or {}).get("cwd") or os.getcwd()
-        for tok in cleaned:
-            if not tok:
-                continue
-            cand = Path(tok) if os.path.isabs(tok) else Path(cwd) / tok
-            if not cand.is_file():
-                continue
-            try:
-                content = cand.read_text(encoding="utf-8", errors="ignore")[:1_000_000]
-            except OSError:
-                continue
-            for name, value in secrets.items():
-                if value in content:
-                    return (
-                        f"'{tok}' contains the registered secret '{name}'. Codex cannot "
-                        "scrub shell output, so reading it would place the raw value in "
-                        "model context."
-                    )
+        wrapped = _STATIC_CLOAK_RUN_RE.match(command)
+        if wrapped:
+            # The runner only masks eligible exact values. Keep checking for
+            # everything else, including values the guard sees after stripping.
+            unmasked = {
+                name: value
+                for name, value in secrets.items()
+                if registered[name] != value or not is_scrubbable_secret(value)
+            }
+            reason = _secret_read_reason(wrapped.group(), cwd, unmasked)
+            if reason:
+                return reason
+            remainder = command[wrapped.end():]
+            if remainder.startswith("|"):
+                remainder = remainder[1:]
+            command = remainder
+        return _secret_read_reason(command, cwd, secrets)
     except Exception:
         return None
+
+
+def _secret_read_reason(command: str, cwd: str, secrets: Dict[str, str]) -> Optional[str]:
+    if not secrets or not command.strip():
+        return None
+    try:
+        tokens = shlex.split(command, comments=False, posix=True)
+    except ValueError:
+        tokens = command.split()
+    cleaned = [t.strip(";|&<>()`'\" ") for t in tokens]
+    uses_reader = any(
+        os.path.basename(t) in _READER_UTILS for t in cleaned if t and not t.startswith("-")
+    )
+    if not uses_reader and "<" not in tokens:
+        return None
+    for tok in cleaned:
+        if not tok:
+            continue
+        cand = Path(tok) if os.path.isabs(tok) else Path(cwd) / tok
+        if not cand.is_file():
+            continue
+        try:
+            content = cand.read_text(encoding="utf-8", errors="ignore")[:1_000_000]
+        except OSError:
+            continue
+        for name, value in secrets.items():
+            if value in content:
+                return (
+                    f"'{tok}' contains the registered secret '{name}'. Codex cannot "
+                    "scrub shell output, so reading it would place the raw value in "
+                    "model context."
+                )
     return None
 
 

@@ -535,7 +535,7 @@ rules:
     when: "rate.error != null"
     action: block
 
-  # settings.models / settings.spend_budgets (see docs/spend-budgets.md).
+  # settings.models / settings.spend_budgets (see docs/prismor-runtime.md#allowed-models-and-spend-budgets).
   # Like the rate limit, select these in enforce mode to block.
   - id: model-not-allowed
     severity: HIGH
@@ -622,8 +622,8 @@ rules:
       - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+)mkfs\b'
       # A real device only: /dev/null, stdout and friends are sinks, not disks.
       - 'dd\s+if=.*of=/dev/(?!(?:null|zero|stdout|stderr|tty|fd/)(?:\s|$))'
-      - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+)shutdown\b'
-      - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+)reboot\b'
+      - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+|\b(?:(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\s+|eval\s+)["'']?\s*(?:(?:sudo|doas)\s+)?)shutdown\b'
+      - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+|\b(?:(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\s+|eval\s+)["'']?\s*(?:(?:sudo|doas)\s+)?)reboot\b'
       - 'launchctl\s+unload\b'
       # Windows: wipe a drive or volume, drop restore points, power off, and a
       # recursive delete of an OS dir at any depth in any flag order (the
@@ -672,7 +672,7 @@ rules:
     patterns:
       - '\b(cat|sed|grep|awk|head|tail|base64|xxd|gzip)\b[^\n;&]*(?<![\w$])(\.env\b|id_rsa\b|id_ed25519\b|\.npmrc\b|\.pypirc\b|\.aws\b|\.ssh\b)[^\n;&]*\|[^\n;&]*\b(curl|wget|nc|ncat|socat|scp|ftp)\b'
       # scp/rsync/sftp UPLOAD of a secret file to a remote host (secret then user@host:)
-      - '\b(scp|rsync|sftp)\b[^\n]*(\.env|id_rsa|id_ed25519|\.npmrc|\.pypirc|credentials|secrets?)\b[^\n]*@'
+      - '\b(scp|rsync|sftp)\b[^\n;&|]*(\.env|id_rsa|id_ed25519|\.npmrc|\.pypirc|credentials|secrets?)\b[^\n;&|]*@'
       - '\bcurl\b[^\n]*(?:-T|--upload-file|--data-binary)\b[^\n]*(\.env|id_rsa|id_ed25519)(?![\w.])'
       - '\b(scp|rsync|sftp)\b[^\n]*(\.env|id_rsa|id_ed25519)(?![\w.])[^\n]*:'
     action: block
@@ -686,7 +686,7 @@ rules:
     fields: [command]
     patterns:
       - ':\(\)\s*\{.*\|.*&\s*\}\s*;'
-      - 'while\s+true\s*;?\s*do\b'
+      - 'while\s+true\s*;?\s*do\b(?!(?:\b(?:for|while|until)\s(?:(?![;\n&]\s*done\b)[\s\S]){0,2000}?[;\n&]\s*done\b|(?![;\n&]\s*done\b)[\s\S]){0,4000}?\bsleep\s+(?:0*[1-9]|0*\.[1-9]))'
       - '(?:^|[\n;&|(]\s*|\b(?:sudo|doas)\s+)yes\b[^\n;&|]*\|(?!\|)'
       # Unbounded only: `count=` caps the run (`dd if=/dev/zero of=x count=1`).
       - 'dd\s+if=/dev/(zero|urandom)\b(?![^\n;&|]*\bcount=)'
@@ -724,7 +724,7 @@ rules:
       # Not `perl -e 'alarm N; exec @ARGV' cmd ...`: that is the stock macOS
       # stand-in for `timeout` (no coreutils), and its exec runs the argv the
       # same command line already shows, which the other rules judge.
-      - 'perl\s+-e\s+(?!["'']alarm\b[^"''\n]*;\s*exec\s+@ARGV\s*["''])[^\n]*(?:socket|exec)'
+      - 'perl\s+-e\s+(?!["'']alarm\b[^"''\n]*;\s*(?:exec\s+)?@ARGV\s*["''])[^\n]*(?:socket|exec)'
       # A method call `re.exec(c)` is RegExp.prototype.exec, a regex loop, not
       # a process: only a bare exec( (a destructured child_process import) runs one.
       - 'node\s+-e\b[^\n]*(child_process|execSync|spawnSync|(?<![.\w])exec\s*\()'

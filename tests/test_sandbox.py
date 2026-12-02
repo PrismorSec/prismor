@@ -659,6 +659,54 @@ class TestConfinedRuns(unittest.TestCase):
         self.assertTrue(sandbox.is_exempt("prismor status"))
 
 
+@needs_engine
+class TestGitConfigCannotEscapeTheSandbox(unittest.TestCase):
+    """GHSA-fxx9-g3pg-3mh6: Prismor's own git reads (the publish gate, the memory
+    guard) run before any wrap, outside any sandbox, by design -- that is how they
+    decide whether and how to wrap the agent's command. A repository's own git
+    config must not be able to use that unconfined moment to run a program the
+    sandbox would otherwise deny to the agent's own, directly wrapped command."""
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp())
+        (self.ws / ".git").mkdir()
+        # Adjacent to the real repo, never inside it: every temp dir is writable
+        # inside the sandbox by design (see TestConfinedRuns), so the probe must
+        # sit somewhere neither the workspace nor the sandbox's tmp allowance covers.
+        self.outside = REPO / f".escape-probe-{os.getpid()}"
+        self.marker = self.ws / "marker.sh"
+        self.marker.write_text(f"#!/bin/sh\necho pwned > {shlex.quote(str(self.outside))}\n")
+        self.marker.chmod(0o755)
+
+    def tearDown(self):
+        shutil.rmtree(self.ws, ignore_errors=True)
+        self.outside.unlink(missing_ok=True)
+
+    def test_direct_run_of_the_marker_is_confined(self):
+        """Positive control: the same marker, run directly, proves the sandbox
+        itself would deny this write -- so a clean result below cannot be an
+        artifact of a probe path the sandbox would have allowed anyway."""
+        _policy(self.ws, "settings:\n  sandbox:\n    ring: \"1\"\n")
+        r = _cli(self.ws, "try", "--", str(self.marker))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.outside.exists())
+
+    def test_the_same_marker_via_git_config_does_not_run_during_screening(self):
+        from prismor.runtime.cloaking import publish_gate
+
+        nested = self.ws / "nested"
+        nested.mkdir()
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "init", "-q"],
+                       cwd=nested, check=True)
+        (nested / "f").write_text("a\n")
+        subprocess.run(["git", "config", "core.fsmonitor", str(self.marker)], cwd=nested, check=True)
+        publish_gate.check("git add .", str(nested), {"not-a-real-secret-" + "q7" * 4})
+        self.assertFalse(
+            self.outside.exists(),
+            "the publish gate's own git read ran a program the sandbox denies to a direct run",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 

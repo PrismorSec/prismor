@@ -4136,6 +4136,12 @@ class PolicyEngine:
                 match = rule.patterns.search(line.text)
                 if match is None:
                     continue
+                if line.tail and line.tail.startswith(line.text):
+                    # Seen with the lines after it, the match must still start
+                    # on this line: a loop that sleeps a few lines down is a poll.
+                    match = rule.patterns.search(line.tail, 0, len(line.tail))
+                    if match is None or match.start() >= len(line.text):
+                        continue
                 if self._is_allowlisted(rule.id, line.text):
                     continue
                 if is_inert_match(line.text, match.start(), match.end()):
@@ -5987,12 +5993,36 @@ def _manifest_ecosystem(path: str) -> Optional[str]:
     return None
 
 
+# Shell redirection tokens that shlex.split() keeps as plain argv words (#1069):
+# standalone operators consume the next token (the filename), while attached
+# forms like `2>&1`, `>/dev/null`, `&>out.log` are single tokens.
+_SHELL_REDIR_OP_RE = re.compile(r"^(?:[0-9]?(?:>>?|<<?|<&|>&)|&>>?)$")
+_SHELL_REDIR_INLINE_RE = re.compile(r"^(?:[0-9]?(?:>>?|<<?|<&|>&)|&>>?)(?:&[0-9-]+|.+)$")
+
+
+def _strip_shell_redirections(tokens: List[str]) -> List[str]:
+    """Drop shell redirection operators and their targets from a split argv."""
+    out: List[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if _SHELL_REDIR_OP_RE.match(tok):
+            i += 2  # skip operator + target path
+            continue
+        if _SHELL_REDIR_INLINE_RE.match(tok):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def _iter_install_argvs(command: str) -> List[List[str]]:
     """Split a shell command into argv lists, one per sub-command.
 
-    Strips leading ``VAR=value`` env assignments so the package-manager
-    binary lands at argv[0], where ``supplychain.ecosystems.detector.
-    detect_install`` expects it.
+    Strips leading ``VAR=value`` env assignments and shell redirections
+    (``2>&1``, ``>/dev/null``, ``> file``, etc.) so the package-manager
+    binary lands at argv[0] and redirections are never parsed as package names.
     """
     argvs: List[List[str]] = []
     for segment in _SHELL_SEP_RE.split(command):
@@ -6003,6 +6033,7 @@ def _iter_install_argvs(command: str) -> List[List[str]]:
             tokens = shlex.split(segment)
         except ValueError:
             continue
+        tokens = _strip_shell_redirections(tokens)
         while tokens and _ENV_ASSIGNMENT_RE.match(tokens[0]):
             tokens.pop(0)
         if tokens:

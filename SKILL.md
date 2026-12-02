@@ -724,9 +724,11 @@ dive: [`docs/prompt-guardrails.md`](./docs/prompt-guardrails.md).
 
 **Pause is not an unblock tool.** `prismor pause` (24h, or `--for 30m`) and
 `prismor pause-hard` (until `prismor resume`) suspend *enforcement only* —
-observe-mode logging keeps running, so the session is still recorded, and
-secret masking stays on. These are for a human who needs breathing room during
-an incident, never for getting one command through. Don't run them on your own
+observe-mode logging keeps running, secret masking stays on, and safety-floor
+rules still block. Only a human at a real terminal can lift floor rules with
+`prismor pause --hard` and their unlock password (Prismor self-protection stays
+on even then). These are for a human who needs breathing room during an
+incident, never for getting one command through. Don't run them on your own
 initiative.
 
 ---

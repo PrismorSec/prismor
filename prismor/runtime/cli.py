@@ -1014,14 +1014,19 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if args.command == "resume":
         from prismor.runtime import pause as _pause
+        _prev_local = _pause._local_state()
+        _had_local_floor = bool(_prev_local and _prev_local.get("floor") is True)
         existed = _pause.clear_paused()
         # An org pause is not ours to lift — clearing the local marker above is
-        # still right (it stops a stale local pause outliving the org one), but
+        # still right (it stops a stale local pause outliving the org one, and
+        # turns floor rules back on if `pause --hard` was active), but
         # enforcement stays off, so say so rather than printing "resumed" over a
         # machine that is still paused.
         _org = _pause.org_state()
         if _org is not None and _org.get("paused"):
             why = f' Reason: "{_org.get("reason")}".' if _org.get("reason") else ""
+            if _had_local_floor:
+                print(f"  {_color('▶  Floor rules are active again', _GREEN)} — cleared your local `pause --hard` floor lift.")
             print(f"  {_color('⏸  Still paused by your organization', _YELLOW)} — this was pushed from the Prismor console.{why}")
             print(f"  {_color('Ask an admin to resume it there; `prismor resume` cannot lift an org pause.', _DIM)}")
             return
@@ -1912,6 +1917,17 @@ def main(argv: Optional[List[str]] = None) -> None:
             emit(payload, as_json=args.json, formatter=format_session_tokens)
             return
         show_all = getattr(args, "all", False)
+        if args.by or args.since or args.until:
+            from prismor.runtime.token_usage import token_breakdown
+            try:
+                payload = token_breakdown(args.by or "day", since=args.since, until=args.until,
+                                          workspace=None if show_all else workspace)
+            except ValueError as exc:
+                print(f"prismor tokens: {exc}", file=sys.stderr)
+                sys.exit(2)
+            payload["scope"] = "all workspaces" if show_all else "this workspace"
+            emit(payload, as_json=args.json, formatter=format_token_breakdown)
+            return
         from prismor.runtime.token_usage import token_stats
         payload = token_stats(None if show_all else workspace, hours=args.hours)
         payload.update(hours=args.hours, scope="all workspaces" if show_all else "this workspace")
@@ -2096,6 +2112,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             try:
                 from prismor.runtime.hooks import payload_session_id
                 _sid = payload_session_id(args.agent, payload, workspace)
+                from prismor.runtime.token_usage import record_turn_end
+                record_turn_end(workspace, _sid, args.agent, payload)
                 # Background-task notifications the desktop app queued without
                 # a UserPromptSubmit hook: recorded before the turn's reply.
                 if args.agent == "claude":
@@ -2124,6 +2142,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         if str(payload.get("hook_event_name") or "") == "SubagentStop":
             try:
                 from prismor.runtime import subagents as _subagents
+                from prismor.runtime.token_usage import record_turn_end
+                record_turn_end(workspace, str(payload.get("session_id") or ""), args.agent, payload)
                 if _claim_hook_call(payload, args.agent):
                     _subagents.queue_notice(str(payload.get("session_id") or ""),
                                             _subagents.summary(payload))
@@ -2652,6 +2672,17 @@ def main(argv: Optional[List[str]] = None) -> None:
         # approval queue owns those), and not where the agent can ask inline -
         # its native prompt is the better surface there.
         _approval_req = None
+        from prismor.runtime.hooks import _is_pre_action as _is_pre_action_appr
+        _is_pre_tool_appr = (
+            _hook_event in ("PreToolUse", "PermissionRequest", "", None)
+            or (_is_pre_action_appr(str(_hook_event or ""))
+                and _hook_event not in ("UserPromptSubmit", "userPromptSubmitted", "beforeSubmitPrompt"))
+        )
+        _base_appr_scope = "project" if getattr(args, "workspace", None) else "global"
+        _hook_appr_scope = (
+            f"{_base_appr_scope}:{_hook_event}"
+            if _hook_event and _hook_event != "PreToolUse" else _base_appr_scope
+        )
         if blocking is not None and not force_observe and not _paused:
             try:
                 from prismor.runtime.contract import verdict_of as _verdict_of
@@ -2661,32 +2692,37 @@ def main(argv: Optional[List[str]] = None) -> None:
                 _inline_ask = _v0 == "step_up" and not payload.get("agent_id") and (
                     args.agent in ("claude", "qwen", "copilot", "antigravity")
                     or (args.agent == "cursor" and _agent_event in _CURSOR_ASK_EVENTS))
+                from prismor.runtime import approvals_local as _appr
                 from prismor.runtime import system_install as _si
                 # On a system install the machine's admin (or the org's
                 # approval queue) decides, not the user whose agent was blocked.
+                _block_rid = str(blocking.get("ruleId") or "")
                 if (_v0 in ("block", "step_up") and not _inline_ask
-                        and _hook_event in ("PreToolUse", "", None)
-                        and str(blocking.get("ruleId") or "") not in _SP_IDS
+                        and _is_pre_tool_appr
+                        and _block_rid not in _SP_IDS
+                        and _appr.supports_finding(blocking)
                         and not _ws_scope.is_managed(workspace)
                         and not _si.is_system_managed()):
-                    from prismor.runtime import approvals_local as _appr
                     _afp = _appr.fingerprint(args.agent, workspace, payload, event)
-                    _call_id = str(payload.get("tool_use_id") or payload.get("toolUseId") or "")
-                    _granted = _appr.consume(_afp, _call_id)
+                    _call_id = _appr.extract_call_id(payload)
+                    _granted = _appr.consume(_afp, _call_id, hook_scope=_hook_appr_scope)
                     if _granted is None:
                         _wait = _appr.wait_seconds(args.agent)
                         _what = str(event.get("command") or event.get("path") or event.get("url")
                                     or blocking.get("evidence") or normalized.get("toolName") or "")
+                        _tool_name = str(normalized.get("toolName") or _appr.extract_tool_name(payload, event) or "")
                         _approval_req = _appr.request(
                             _afp, agent=args.agent, session_id=str(normalized.get("sessionId") or ""),
                             finding=blocking, summary=_what, waiting_seconds=_wait,
-                            workspace=str(workspace or ""), tool=str(normalized.get("toolName") or payload.get("tool_name") or payload.get("toolName") or ""))
+                            workspace=str(workspace or ""), tool=_tool_name,
+                            call_id=_call_id, hook_scope=_hook_appr_scope)
                         if _wait:
+                            _appr_cmd = _appr.approve_command(_approval_req["id"])
                             _appr.notify(f"Prismor: {args.agent} is waiting",
-                                         f"{blocking.get('title')} - prismor approvals approve {_approval_req['id']}")
+                                         f"{blocking.get('title')} - {_appr_cmd}")
                             sys.stderr.write(
-                                f"[prismor] waiting {_wait}s for approval: prismor approvals approve {_approval_req['id']}\n")
-                            if _appr.wait(_approval_req["id"], _wait, _call_id):
+                                f"[prismor] waiting {_wait}s for approval: {_appr_cmd}\n")
+                            if _appr.wait(_approval_req["id"], _wait, _call_id, hook_scope=_hook_appr_scope):
                                 _granted = _approval_req
                                 _approval_req = None
                     if _granted is not None:
@@ -2709,13 +2745,20 @@ def main(argv: Optional[List[str]] = None) -> None:
                             pass
             except Exception:
                 _approval_req = None  # approvals are a way out, never a reason to fail
-        elif _hook_event in ("PreToolUse", "", None):
+        elif _is_pre_tool_appr and args.mode == "enforce" and not force_observe and not _paused:
             # The call is running: if it was waiting for a decision (the person
             # allowed it another way, e.g. in the agent's own prompt or with
             # `prismor allow`), close the request so the dashboard stops asking.
+            # Never close from an observe/paused hook or a sibling hook on the
+            # same blocked call — an observe project hook paired with an enforce
+            # global hook would immediately resolve every pending request.
             try:
                 from prismor.runtime import approvals_local as _appr
-                _appr.resolve(_appr.fingerprint(args.agent, workspace, payload, event))
+                _appr.resolve(
+                    _appr.fingerprint(args.agent, workspace, payload, event),
+                    call_id=_appr.extract_call_id(payload),
+                    hook_scope=_hook_appr_scope,
+                )
             except Exception:
                 pass
 
@@ -2761,9 +2804,10 @@ def main(argv: Optional[List[str]] = None) -> None:
             if _approval_req is not None:
                 # Narrowest way out first: this call, once. Addressed to the
                 # agent too, since it is the one that has to relay it and retry.
+                from prismor.runtime import approvals_local as _appr_fmt
                 unblock_text = (
                     f"To run just this once, the user approves it in their own terminal:\n"
-                    f"  prismor approvals approve {_approval_req['id']}\n"
+                    f"  {_appr_fmt.approve_command(_approval_req['id'])}\n"
                     "Agent: ask the user to run that, wait for them to say it is done, then retry "
                     "this exact call once. Do not try a different way around the block."
                     + (f"\n\n{unblock_text}" if unblock_text else "")
@@ -5228,7 +5272,7 @@ def build_parser() -> argparse.ArgumentParser:
     # ── tokens ─────────────────────────────────────────────────────────
     tokens_parser = subparsers.add_parser(
         "tokens",
-        help="Show token usage and where it's going (Claude Code)",
+        help="Token usage and estimated cost: where it goes, and by day, week, month, model or project",
     )
     tokens_parser.add_argument("--workspace", help="Workspace path")
     tokens_parser.add_argument(
@@ -5237,6 +5281,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tokens_parser.add_argument("--hours", type=int, default=24, metavar="N", help="Look-back window in hours (default: 24)")
     tokens_parser.add_argument("--session", metavar="ID", help="Per-session usage and estimated cost (Claude Code / Codex)")
+    tokens_parser.add_argument("--by", choices=["day", "week", "month", "model", "project", "agent", "session"],
+                               help="Group usage and cost by this (default: day when --since or --until is set)")
+    tokens_parser.add_argument("--since", metavar="YYYY-MM-DD", help="First local day to include (default: 30 days ago)")
+    tokens_parser.add_argument("--until", metavar="YYYY-MM-DD", help="Last local day to include (default: today)")
     tokens_parser.add_argument("--json", action="store_true", help="Output raw JSON")
 
     # ── install-hooks ──────────────────────────────────────────────────
@@ -5670,7 +5718,11 @@ def build_parser() -> argparse.ArgumentParser:
     pause_p.add_argument("--hard", action="store_true",
                          help="Lift the floor rules too (destructive commands, secret exfiltration, ...), "
                               "except Prismor's self-protection. Needs a terminal and the unlock password.")
-    pause_hard_p = subparsers.add_parser("pause-hard", help="Pause local ENFORCEMENT indefinitely, until you run `prismor resume` (observe mode stays on)")
+    pause_hard_p = subparsers.add_parser(
+        "pause-hard",
+        help="Pause local ENFORCEMENT indefinitely until `prismor resume` "
+             "(floor rules stay on; use `prismor pause --hard` to lift floor rules)",
+    )
     pause_hard_p.add_argument("--reason", help="Why you're pausing — shown in the console next to the device")
     subparsers.add_parser("resume", help="Resume enforcement after `prismor pause` / `prismor pause-hard`")
 
@@ -7673,7 +7725,11 @@ def _pause_refusal(command: str, workspace: Path, floor: bool = False) -> Option
     if _sys.is_system_managed():
         if _sys.is_admin():
             return None
-        how = "an Administrator shell" if _sys.IS_WINDOWS else f"sudo prismor {command}"
+        inv = f"{command} --hard" if floor else command
+        how = "an Administrator shell" if _sys.IS_WINDOWS else f"sudo prismor {inv}"
+        if floor:
+            return (f"This machine has a system-wide Prismor install; `prismor {inv}` is "
+                    f"admin-only here ({how}).")
         return (f"This machine has a system-wide Prismor install; `prismor {command}` is "
                 f"admin-only here ({how}), or ask your org admin to pause it from the console.")
     if floor:
@@ -7806,7 +7862,11 @@ def _approvals_cmd(args: Any) -> int:
     import datetime as _dt
 
     if args.action == "list":
-        recs = _appr.list_requests(include_done=args.all)
+        try:
+            recs = _appr.list_requests(include_done=args.all)
+        except PermissionError:
+            print(f"Cannot read approval store {_appr.path()} (permission denied).", file=sys.stderr)
+            return 1
         if args.json:
             print(json.dumps(recs, indent=2))
             return 0
@@ -7821,11 +7881,15 @@ def _approvals_cmd(args: Any) -> int:
                 print(f"        {safe_text(r['summary'][:160])}")
         pending = [r for r in recs if r["status"] == "pending"]
         if pending:
-            print(f"\nApprove one: prismor approvals approve {pending[0]['id']}")
+            print(f"\nApprove one: {_appr.approve_command(pending[0]['id'])}")
         return 0
 
     if args.action == "stats":
-        s = _appr.stats(_parse_since(args.since))
+        try:
+            s = _appr.stats(_parse_since(args.since))
+        except PermissionError:
+            print(f"Cannot read approval store {_appr.path()} (permission denied).", file=sys.stderr)
+            return 1
         if args.json:
             print(json.dumps(s, indent=2))
             return 0
@@ -7845,11 +7909,19 @@ def _approvals_cmd(args: Any) -> int:
         # holds inside an unlock window, where the self-edit rule is lifted.
         print("prismor approvals approve must be run by you, in a terminal.", file=sys.stderr)
         return 1
-    rec = _appr.decide(args.id, approve=args.action == "approve")
-    if rec is None:
-        print(f"No approval request {args.id!r}. See: prismor approvals", file=sys.stderr)
+    try:
+        rec = _appr.decide(args.id, approve=args.action == "approve")
+    except PermissionError:
+        print(f"Cannot update approval store {_appr.path()} (permission denied).", file=sys.stderr)
         return 1
-    if rec.get("decided_at") is None or rec["status"] not in ("approved", "denied"):
+    if rec is None:
+        print(
+            f"No approval request {args.id!r} in {_appr.path()}. "
+            "See: prismor approvals --all",
+            file=sys.stderr,
+        )
+        return 1
+    if not rec.get("changed", True) or rec.get("decided_at") is None or rec["status"] not in ("approved", "denied"):
         print(f"{rec['id']} is already {rec['status']}.", file=sys.stderr)
         return 1
     agent = safe_text(rec.get("agent") or "the agent")
@@ -9273,7 +9345,43 @@ def format_session_tokens(payload: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_token_breakdown(payload: Dict[str, Any]) -> str:
+    from prismor.runtime.pricing import fmt_usd
+    by, rows = payload["by"], payload["rows"]
+    title = {"day": "Day", "week": "Week of", "month": "Month", "model": "Model",
+             "project": "Project", "agent": "Agent", "session": "Session"}[by]
+    lines = [f"Token usage by {by} — {payload['since']} to {payload['until']} ({payload.get('scope', 'this workspace')})",
+             "=" * 40]
+    if not rows:
+        lines.append("No token usage recorded in this range.")
+        return "\n".join(lines)
+    labels = [r["key"] if by != "project" else _short_home(r["key"]) for r in rows]
+    w = max(len(title), *(len(x) for x in labels))
+    w = min(w, 48)
+    lines.append(f"{title:<{w}}  {'Turns':>7}  {'Input':>8}  {'Output':>8}  {'Cache read':>10}  {'Cache write':>11}  {'Est. cost':>10}")
+    for label, r in zip(labels, rows):
+        if len(label) > w:
+            label = "..." + label[-(w - 3):]
+        lines.append(f"{label:<{w}}  {r['turns']:>7,}  {_k(r['input']):>8}  {_k(r['output']):>8}  "
+                     f"{_k(r['cache_read']):>10}  {_k(r['cache_5m'] + r['cache_1h']):>11}  {fmt_usd(r['usd']):>10}")
+    lines.append(f"{'Total':<{w}}  {payload['turns']:>7,}  {'':>8}  {'':>8}  {'':>10}  {'':>11}  {fmt_usd(payload['usd']):>10}")
+    if payload.get("unpriced"):
+        lines.append(f"Not priced (no known rate, left out of cost): {', '.join(payload['unpriced'])}")
+    lines.append("Estimated at list prices; a subscription plan is billed differently.")
+    return "\n".join(lines)
+
+
+def _k(n: int) -> str:
+    return f"{n / 1e9:.1f}B" if n >= 1e9 else f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.1f}k" if n >= 1e3 else str(n)
+
+
+def _short_home(path: str) -> str:
+    home = str(Path.home())
+    return "~" + path[len(home):] if path.startswith(home) else path
+
+
 def format_tokens(payload: Dict[str, Any]) -> str:
+    from prismor.runtime.pricing import fmt_usd
     hours = payload.get("hours", 24)
     lines = [
         f"Token usage — last {hours}h ({payload.get('scope', 'this workspace')})",
@@ -9288,7 +9396,15 @@ def format_tokens(payload: Dict[str, Any]) -> str:
             f"Cache read:     {payload['cacheReadTokens']:>12,}  ({hit_rate}% cache-hit rate)",
             f"Cache write:    {payload['cacheCreationTokens']:>12,}",
             f"Total:          {total_real:>12,}",
+            f"Est. cost:      {fmt_usd(payload.get('usd')):>12}"
+            + (f"  (not priced: {', '.join(payload['unpriced'])})" if payload.get("unpriced") else ""),
         ])
+        models = [m for m in payload.get("byModel", []) if m.get("turns")]
+        if models:
+            lines.extend(["", "By model", "-" * 8])
+            for m in models:
+                lines.append(f"  {m['model']:<32} {fmt_usd(m['usd']):>10}   {m['turns']:,} turns  "
+                             f"in {m['input']:,}  out {m['output']:,}")
         if hit_rate < 40:
             lines.append("")
             lines.append(
