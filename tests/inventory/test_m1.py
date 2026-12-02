@@ -350,7 +350,7 @@ def test_report_keeps_legacy_findings(monkeypatch, tmp_path):
     from prismor.runtime import discover, inventory_cli
     sent = []
     monkeypatch.setattr(discover, "build_report",
-                        lambda ws: {"agents": [{"name": "claude"}], "mcp": [], "credentials": [], "summary": {}})
+                        lambda ws, **_: {"agents": [{"name": "claude"}], "mcp": [], "credentials": [], "summary": {}})
     monkeypatch.setattr(discover, "send_report", lambda report: sent.append(report) or True)
     inventory_cli._emit([{"kind": "agent"}] * 3, [], {}, report=True, workspace=tmp_path)
     assert len(sent) == 1

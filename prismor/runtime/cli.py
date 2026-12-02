@@ -736,7 +736,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         # refresh does not immediately repeat it.
         try:
             from prismor.runtime import discover as _discover
-            _discover.send_report(_discover.build_report(workspace))
+            _discover.send_report(_discover.build_report(workspace, blind_spots=True))
             _discover._stamp_report()
         except Exception:
             pass
