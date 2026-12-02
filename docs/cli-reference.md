@@ -167,7 +167,7 @@ live client check. Disposable state is not an OS sandbox.
 The probe uses Python's isolated mode (`-I`); dependencies available only through
 user-site packages or `PYTHONPATH` are excluded and can fail the import probe.
 
-Cursor reinstall and uninstall remove recognized Prismor launchers, not other
+Grok Build (Cursor), `--agent cursor`: reinstall and uninstall remove recognized Prismor launchers, not other
 tools whose command text mentions `hook-dispatch`. Legacy event keys are removed
 only when cleanup removes their last entry. Third-party entries and unrelated
 settings are preserved; custom wrappers that cannot be recognized remain for
@@ -381,7 +381,7 @@ password itself, and the window closes on its own.
 
 ### Let your agent create or edit policy
 
-You can have your agent (Claude Code, Codex, Cursor, ...) write a policy for
+You can have your agent (Claude Code, Codex, Grok Build (Cursor), ...) write a policy for
 you, or change one, as long as you open the door first:
 
 ```
@@ -432,7 +432,7 @@ outside all of this, the same as every other Prismor control.
 | `prismor mirror status` | `--workspace` | Where the mirror is configured, whether it is governing / passing through / paused, its tool roster, live gateway processes. |
 | `prismor mirror passthrough <on\|off>` | `--workspace` | Runtime switch, no restart: `on` runs mirrored built-ins ungoverned (logged, not blocked or redacted). `prismor pause` does the same for hooks + gateway together, with auto-resume. |
 | `prismor mcp-gateway [serve]` | `--config` (default `~/.prismor/mcp-gateway.json`), `--upstream`, `--server name=<url\|command>`, `--mode <observe\|enforce>` (default observe), `--namespace <plain\|none>`, `--mirror`, `--idle-timeout SECONDS`, `--workspace`, `--session-id`, `--identity-issuer`/`--identity-audience`/`--identity-jwks`/`--identity-mode`/`--identity-user-claim`/`--identity-team-claim`/`--identity-roles-claim` | One stdio MCP server in front of every server in `--config`. Each `tools/call` is policy-evaluated before it is forwarded, and each response is injection-scanned before the model sees it. Tools are namespaced `<server>__<tool>`. `--idle-timeout` stops a stdio server after that many seconds without a call and starts it again on the next one. See [MCP Gateway](mcp-gateway.md#stopping-idle-servers). |
-| `prismor mcp-gateway install` | `--all`, `--mode` (default enforce) | Move this workspace's `.mcp.json` servers behind the gateway (backup kept). The entry it writes pins `--mode enforce` unless you pass `--mode observe`. `--all` migrates every MCP config on the machine (Claude Desktop, Cursor, VS Code, …). `uninstall` restores the backup. |
+| `prismor mcp-gateway install` | `--all`, `--mode` (default enforce) | Move this workspace's `.mcp.json` servers behind the gateway (backup kept). The entry it writes pins `--mode enforce` unless you pass `--mode observe`. `--all` migrates every MCP config on the machine (Claude Desktop, Grok Build (Cursor) , VS Code, …). `uninstall` restores the backup. |
 | `prismor acp -- <agent command…>` | `--mode <enforce\|observe>` (default enforce), `--workspace`, `--no-audit` | Stdio proxy for Agent Client Protocol editors (Zed, JetBrains, CodeCompanion, agent-shell). Put it in front of the agent in the editor's `agent_servers` entry. It screens `terminal/create`, `fs/*` and `session/request_permission` before the editor carries them out, redacts and scans what comes back, resolves `@@SECRET:…@@` placeholders, and turns `step_up` into the editor's own permission prompt. Tools the agent runs in-process are audited after the fact but can only be enforced by its native hooks. See [ACP proxy](acp.md). |
 | `prismor egress migrate` | `--workspace` | Convert a legacy warn-only `settings.egress_allowlist` into an enforceable `settings.egress`. |
 | `prismor egress request <host>` | `--reason` (required), `--workspace` | Enrolled devices: ask your org's admins to allow a host. Lands in the console under Policy → Requests; approving adds it to the egress allowlist of the policy governing your device. See [Network Isolation](network-isolation.md#when-your-agent-is-blocked-request-access). |

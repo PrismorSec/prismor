@@ -274,8 +274,8 @@ prismor surfaces     # every agent, and what (if anything) is watching it
 prismor discover agents   # agents on this machine that Prismor does not cover
 ```
 
-Hooks can be installed for Claude Code, Codex, Cursor, Windsurf, Copilot,
-Gemini CLI, OpenClaw, Hermes, Grok, Kiro, Crush, OpenHands, Qwen Code, Continue,
+Hooks can be installed for Claude Code, Codex, Grok Build (Cursor), Windsurf, Copilot,
+Gemini CLI, OpenClaw, Hermes, Grok Build CLI, Kiro, Crush, OpenHands, Qwen Code, Continue,
 Goose, OpenCode and Antigravity. Add one with:
 
 ```bash
