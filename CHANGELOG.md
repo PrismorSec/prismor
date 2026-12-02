@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+- **A `python3 -c` package check is no longer blocked as `rce-canary`.** A loop that only calls `__import__(name)`, drops the result and prints which packages are installed is allowed. Any other `__import__` in a `-c` string still blocks: a dotted, assigned, wrapped or concatenated call, any extra statement, or a list that names `os`, `subprocess`, `socket`, `pty` and similar modules. (#1058)
+- **A block prints `prismor report-fp` and the console link only when its event was sent.** They were printed on every enrolled device, so in a personal workspace, which sends nothing, they led nowhere. When a global and a project hook screen one call, both now print the id that was sent. `report-fp` also sends events still waiting in the offline spool first. (#1058)
+
 ## [1.80.13] — 2026-11-30
 
 ### Fixed

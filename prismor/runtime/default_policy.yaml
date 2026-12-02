@@ -716,11 +716,18 @@ rules:
       # A bare `import os` is not RCE — `python -c "import os; print(os.getcwd())"`
       # and reading `os.environ[...]` are routine, benign introspection. Flag the
       # actual execution sinks instead: exec()/eval() calls, os.system/os.popen/
-      # os.exec*/os.spawn*, subprocess, __import__, and socket (reverse shells).
+      # os.exec*/os.spawn*, subprocess, and socket (reverse shells).
       # Only inside the -c string itself: a sink named later in the same shell
       # line (`python3 -c "print(1)" && grep subprocess x.py`) is not the code
       # being run.
-      - 'python[23]?\s+-c\s+(?:"[^"]*|''[^'']*)(?:\bexec\s*\(|\beval\s*\(|os\.(?:system|popen|exec|spawn)|\bsubprocess\b|__import__|socket\.)'
+      - 'python[23]?\s+-c\s+(?:"[^"]*|''[^'']*)(?:\bexec\s*\(|\beval\s*\(|os\.(?:system|popen|exec|spawn)|\bsubprocess\b|socket\.)'
+      # __import__ is a sink too, except in a package probe: a -c string made
+      # ONLY of `for NAME in [names]:`, try/except/else, pass/continue, a bare
+      # __import__(name) whose result is dropped, and print() of names and plain
+      # strings. Nothing in that grammar can call into what it imported. A
+      # dotted, assigned, wrapped or concatenated __import__, any other
+      # statement, or a listed module name (os, subprocess, socket, ...) blocks.
+      - 'python[23]?\s+-c\s+(?!(?P<pyq>["''])(?!(?:(?='')(?P=pyq)"''"''|(?!(?P=pyq)).)*\b(?:os|posix|nt|subprocess|_posixsubprocess|multiprocessing|pty|socket|socketserver|ctypes|shutil|sys|builtins|importlib|runpy|urllib|http|ftplib|telnetlib|smtplib|asyncio|pexpect|paramiko|fabric)\b)[\s;]*(?:\b(?:for\s+\w+\s+in\s+\w+\s*:|(?:for\s+\w+\s+in|\w+\s*=)\s*[\[(]\s*(?:(?:(?!(?P=pyq))["'']|(?='')(?P=pyq)"''"'')[\w.-]+(?:(?!(?P=pyq))["'']|(?='')(?P=pyq)"''"'')\s*(?:,\s*|(?=[\])])))+[\])]\s*:?|(?:try|else)\s*:|except(?:\s+\w+|\s*\([\s\w,]+\))?(?:\s+as\s+\w+)?\s*:|__import__\(\s*(?:(?:(?!(?P=pyq))["'']|(?='')(?P=pyq)"''"'')[\w.-]+(?:(?!(?P=pyq))["'']|(?='')(?P=pyq)"''"'')|\w+)\s*\)|print\(\s*(?:(?:(?:end|sep)=)?(?:f?(?:(?!(?P=pyq))["'']|(?='')(?P=pyq)"''"'')(?:[^"''\\$`{}]|\{\w+\})*(?:(?!(?P=pyq))["'']|(?='')(?P=pyq)"''"'')|\w+)\s*(?:,\s*|(?=\))))+\)|(?:pass|continue)\b)[\s;]*)+(?P=pyq)(?=[\s;&|)]|$))(?:"[^"]*|''[^'']*)__import__'
       # Not `perl -e 'alarm N; exec @ARGV' cmd ...`: that is the stock macOS
       # stand-in for `timeout` (no coreutils), and its exec runs the argv the
       # same command line already shows, which the other rules judge.

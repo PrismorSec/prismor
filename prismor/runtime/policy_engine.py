@@ -2554,7 +2554,7 @@ class PolicyEngine:
                 # `$'\x72m'` run the same program as the plain spelling but
                 # match no literal pattern. Same fallback shape as the fold.
                 for dequoted in _dequoted():
-                    if rule.patterns.search(dequoted):
+                    if _dequoted_hit(rule.patterns, dequoted, str(event.get("command") or "")):
                         matched_evidence = field_values.get("command", "")
                         folded_evidence = dequoted
                         evasion = "shell_quote_obfuscation"
@@ -5122,6 +5122,45 @@ def _dequote_shell(cmd: str) -> Optional[str]:
 
 
 _HEREDOC_START_RE = re.compile(r"<<-?[ \t]*['\"]?(\w+)['\"]?")
+
+
+# A `python -c` string still open at the end of its line.
+_OPEN_PY_PROGRAM_RE = re.compile(
+    r"""python[23]?\s+-c\s+(?:"[^"\n]*|'[^'\n]*)\n""", re.IGNORECASE)
+# The whole shell word after `python -c`, quoted pieces and bare ones.
+_PY_PROGRAM_RE = re.compile(
+    r"""(python[23]?\s+-c\s+)((?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|[^\s"'\\;&|<>()])+)""", re.IGNORECASE | re.DOTALL)
+
+
+def _join_py_programs(cmd: str) -> str:
+    """Spell each multi-line ``python -c`` program as Python gets it, on one
+    line in one pair of ``"`` with only ``'`` inside, so a pattern reads all of
+    it. It is found by its own quotes: an odd quote elsewhere cannot hide it."""
+    def _one_line(m: "re.Match[str]") -> str:
+        if "\n" not in m.group(2):
+            return m.group(0)
+        try:
+            program = "".join(shlex.split(m.group(2)))
+        except ValueError:
+            program = m.group(2)
+        return m.group(1) + '"' + program.replace('"', "'").replace("\n", " ") + '"'
+    return _PY_PROGRAM_RE.sub(_one_line, cmd)
+
+
+def _dequoted_hit(patterns: "re.Pattern[str]", dequoted: str, raw: str) -> bool:
+    """``patterns`` matches the dequoted text of the command ``raw``.
+
+    ``_dequote_shell`` works line by line, so it strips the Python quotes in a
+    multi-line ``python -c`` program, and a package probe no longer reads as
+    one. A match that runs from ``python -c "`` into those lines is judged
+    again on the program as Python gets it. A match inside the lines counts."""
+    pos, respell = 0, False
+    while (m := patterns.search(dequoted, pos)) is not None:
+        head = _OPEN_PY_PROGRAM_RE.match(dequoted, m.start())
+        if head is None or m.end() <= head.end():
+            return True
+        pos, respell = head.end(), True
+    return respell and patterns.search(_join_py_programs(raw)) is not None
 
 
 def _floor_allowlist_rejected(rule_id: str, entry: "AllowlistEntry", rule: Optional["CompiledRule"]) -> bool:
