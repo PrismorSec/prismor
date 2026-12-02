@@ -13,8 +13,8 @@ environment::
         token_env: PRISMOR_GRAPH_TOKEN   # name of the env var, never the token
         tenant_id: 00000000-0000-0000-0000-000000000000   # optional
 
-Written from Microsoft's reference (2026-11-13 revision). Not run against a real
-tenant.
+Written from Microsoft's reference (2026-11-13 revision). Run against one real
+tenant without an Agent 365 licence (403), so no real record has been read.
 """
 from __future__ import annotations
 
