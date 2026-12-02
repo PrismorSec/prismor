@@ -234,6 +234,22 @@ def test_pip_requirement_flag_still_consumes_value():
     assert [p.name for p in ev.packages] == ["flask"]
 
 
+def test_iter_install_argvs_strips_shell_redirections():
+    from prismor.runtime.policy_engine import _iter_install_argvs
+
+    # Bare `npm install 2>&1` must not treat `2>&1` as an npm package (#1069).
+    argvs = _iter_install_argvs("npm install 2>&1")
+    assert argvs == [["npm", "install"]]
+    ev = detect_install(argvs[0])
+    assert ev is None or ev.packages == []
+
+    # Package install with multiple redirection forms keeps only real packages.
+    argvs2 = _iter_install_argvs("npm install lodash >/dev/null 2>&1 && pip install 'requests>=2.31.0' > /tmp/out.log 2>&1")
+    assert argvs2 == [["npm", "install", "lodash"], ["pip", "install", "requests>=2.31.0"]]
+    assert [p.name for p in detect_install(argvs2[0]).packages] == ["lodash"]
+    assert [p.name for p in detect_install(argvs2[1]).packages] == ["requests"]
+
+
 # ── OSV wiring ──────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("eco,osv", [

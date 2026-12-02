@@ -412,9 +412,9 @@ outside all of this, the same as every other Prismor control.
 | `prismor approvals [list\|approve <id>\|deny <id>]` | `--all`, `--json` | One-shot human approval for a blocked action: the identical call runs once. Needs a terminal. See [Making exceptions](#making-exceptions). |
 | `prismor unlock` | `--for`, `--status`, `--set-password`, `--system-password`, `--forget`, `--workspace` | Open a short window (default 3 minutes) in which the agent may edit Prismor's own policy. Asks for your unlock password; needs a terminal. `--system-password` verifies against your operating-system account instead of storing a Prismor one. |
 | `prismor lock` | — | Close the self-edit window early. |
-| `prismor pause` | `--for DURATION` (default `24h`), `--reason` | Suspend local enforcement: tool calls are still screened and logged (observe), but nothing blocks. Auto-resumes after `--for` (`30m`, `2h`, `1d`). The reason is shown in the console next to the device. Agents cannot run it. See [Pause and resume](pause-and-login.md). |
-| `prismor pause-hard` | `--reason` | Same as `pause`, with no auto-resume: enforcement stays off until `prismor resume`. |
-| `prismor resume` | — | Resume enforcement after `pause` / `pause-hard`. |
+| `prismor pause` | `--for DURATION` (default `24h`), `--reason`, `--hard` | Suspend local enforcement: tool calls are still screened and logged (observe), while safety-floor rules stay on. Auto-resumes after `--for` (`30m`, `2h`, `1d`). `--hard` lifts floor rules too (except Prismor self-protection) and requires a real terminal + unlock password (or admin on a system install). Agents cannot run it. See [Pause and resume](pause-and-login.md). |
+| `prismor pause-hard` | `--reason` | Same as `pause` with no auto-resume: enforcement stays off until `prismor resume`, while floor rules stay on. Use `prismor pause --hard` to lift floor rules. |
+| `prismor resume` | — | Resume enforcement after `pause` / `pause-hard` (and clear any local `pause --hard` floor lift even during an org pause). |
 | `prismor policy init` | `--workspace` | Scaffold `.prismor/policy.yaml`. |
 | `prismor policy show` | `--workspace` | Print active rules after merging defaults + project overrides. |
 | `prismor policy export` | `--json`, `--output PATH`, `--workspace` | Print the effective merged policy as stable, sorted JSON — patterns already resolved and disabled rules dropped — for non-Python consumers and for committing/diffing. |
