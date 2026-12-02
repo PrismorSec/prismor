@@ -87,8 +87,13 @@ def collect(ctx: ScanContext) -> Iterable[InventoryRecord]:
             if isinstance(item, dict) and item.get("id"):
                 yield _record(ctx, tenant, item)
         url = body.get("@odata.nextLink")
-        if not url or urlsplit(str(url)).hostname != "graph.microsoft.com":
+        if not url:
             return
+        if urlsplit(str(url)).hostname != "graph.microsoft.com":
+            break
+    yield diagnostic(SURFACE, error_code="truncated", surface="identity",
+                     hint="more agent identities exist than were listed "
+                          f"(stopped after {_MAX_PAGES} pages or at a link outside Microsoft Graph)")
 
 
 def _record(ctx: ScanContext, tenant: Optional[str], item: Dict[str, Any]) -> InventoryRecord:
