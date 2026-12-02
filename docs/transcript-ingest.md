@@ -64,7 +64,7 @@ run against real transcripts.
 | Codex | `$CODEX_HOME/sessions/**/rollout-*.jsonl` | Verified — envelope and non-JSON tool arguments |
 | Cursor | `~/.cursor/projects/*/agent-transcripts/*/*.jsonl` | Verified: 16 sessions. Records carry no timestamps or workspace, so file times are used |
 | Copilot CLI | `$COPILOT_HOME/session-state/*/events.jsonl` | Verified: 15 sessions |
-| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.jsonl` (under `$GEMINI_CLI_HOME` when set) | **Partly verified**: real files confirmed the header and prompts. The tool-call format was read from Gemini CLI's source; no recorded call was available |
+| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.jsonl` (under `$GEMINI_CLI_HOME` when set) | Verified against a real Gemini CLI 0.72.0 session with a file read and a shell command. MCP calls and file edits were not in it |
 | Hermes | `$HERMES_HOME/sessions/**/*.jsonl` | **Unverified** — contract-tested only; no Hermes transcripts were available |
 | Everything else | — | Not yet implemented; see below |
 
@@ -121,11 +121,6 @@ pattern, and the raw upstream payload is dropped entirely.
   The report says what is missing and when; it does not assert why.
 - **`--coverage` compares against this user's store** (`~/.prismor`). Sessions
   captured by another user account, or before the store was reset, read as gaps.
-- **`--coverage` counts subagent transcripts as sessions.** Claude Code stores
-  them next to the parent's, and they are captured live under the parent's id,
-  so each one reads as a gap. The [unwatched session
-  count](attestation-bundle.md#unwatched-sessions) skips them, so its number
-  can be lower.
 
 ## Flags
 

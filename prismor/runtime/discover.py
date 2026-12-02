@@ -1348,6 +1348,7 @@ def blind_spot_counts(workspace: Path, *, window_days: float = BLIND_SPOT_WINDOW
     try:
         import time
         from prismor.runtime.transcripts.adapters import get_adapters
+        from prismor.runtime.transcripts.base import subagent_parent
         from prismor.runtime.transcripts.driver import _live_session_ids
 
         cutoff = time.time() - window_days * 86400
@@ -1357,11 +1358,7 @@ def blind_spot_counts(workspace: Path, *, window_days: float = BLIND_SPOT_WINDOW
             for session in adapter.discover():
                 if session.mtime < cutoff:
                     continue
-                # A subagent's transcript is stored beside its parent's and is
-                # captured live under the parent's session id, so it is not a
-                # session of its own. Counting it made every spawned subagent
-                # read as an unwatched session.
-                if "subagents" in session.path.parts:
+                if subagent_parent(session.path):
                     continue
                 if _last_active(session.path, session.mtime) < cutoff:
                     continue

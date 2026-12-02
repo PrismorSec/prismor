@@ -6,9 +6,9 @@ its own line: ``{id, timestamp, type, content, toolCalls?}`` where ``type`` is
 ``user`` or ``gemini`` and ``toolCalls`` entries carry ``{id, name, args}``. The
 whole list can also be rewritten as ``{"$set": {"messages": [...]}}``.
 
-The format was read from Gemini CLI's ``chatRecordingService.ts`` (2026-12-02).
-Real session files confirmed only the header and user messages; no recorded tool
-call was available to check.
+Checked against a session recorded by Gemini CLI 0.72.0 with a file read and a
+shell command (``tests/fixtures/transcripts/gemini``). The ``$set.messages`` form
+was seen in an August 2026 recording.
 
 A message is written again when its tool calls or results change, so message and
 call ids are de-duplicated per session. Tool names are Gemini's own
@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from prismor.runtime.transcripts.base import (
     DiscoveredSession, JsonlAdapter, env_root, home,
@@ -81,6 +81,14 @@ class GeminiAdapter(JsonlAdapter):
             return path.stem
         found = header.get("sessionId") if isinstance(header, dict) else None
         return found if isinstance(found, str) and found else path.stem
+
+    def workspace_for(self, path: Path) -> Optional[Path]:
+        """The folder the session ran in, which Gemini keeps beside ``chats/``."""
+        try:
+            root = (path.parent.parent / ".project_root").read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            return None
+        return Path(root) if root else None
 
     def handles(self, record: Dict[str, Any]) -> bool:
         return any(m.get("toolCalls") or _prompt(m) for m in _messages(record))
