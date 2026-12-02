@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from prismor.runtime import approvals_local
 from prismor.runtime.cloaking.runtime import codex_cloak_finding, run_decloaked_command
 from prismor.runtime.cloaking.runtime import decloak_text, placeholder_names
 from prismor.runtime.cloaking.secrets_store import add_secret
@@ -182,11 +183,88 @@ class TestCodexCloakRuntime(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, f"stdout={proc.stdout}\nstderr={proc.stderr}")
         self.assertIn("Codex cannot safely auto-decloak this command", proc.stderr)
         self.assertIn("prismor cloak run -- <command>", proc.stderr)
+        self.assertNotIn("prismor approvals approve", proc.stderr)
+        self.assertEqual(approvals_local.list_requests(include_done=True), [])
 
         data = get_events_page(verdict="blocked")
         event = next(item for item in data["items"] if item["sessionId"] == "codex-cloak-e2e")
         self.assertEqual(event["verdict"], "blocked")
         self.assertEqual(event["policy"]["ruleId"], "codex-cloak-placeholder")
+
+    def test_codex_unregistered_placeholder_omits_one_time_approval(self):
+        # Regression for #1062: unregistered placeholder blocks cannot be solved
+        # by one-time approval, so the notice must omit `prismor approvals approve`
+        # and avoid creating a dead-end approval record.
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex-cloak-missing",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo @@SECRET:UNREGISTERED_TOKEN@@"},
+            "cwd": str(self.workspace),
+        }
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        env["PRISMOR_HOME"] = str(self.home / ".prismor")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "prismor" / "runtime" / "cli.py"),
+                "hook-dispatch",
+                "--agent",
+                "codex",
+                "--workspace",
+                str(self.workspace),
+                "--mode",
+                "enforce",
+            ],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+        self.assertEqual(proc.returncode, 2, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("codex-cloak-placeholder", proc.stderr)
+        self.assertIn("prismor cloak add UNREGISTERED_TOKEN", proc.stderr)
+        self.assertNotIn("prismor approvals approve", proc.stderr)
+        self.assertEqual(approvals_local.list_requests(include_done=True), [])
+
+    def test_codex_read_guard_omits_one_time_approval(self):
+        secret_file = self.workspace / "leak.txt"
+        secret_file.write_text("token=sk-test-1234567890\n", encoding="utf-8")
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex-cloak-read",
+            "tool_name": "Bash",
+            "tool_input": {"command": f"cat {secret_file}"},
+            "cwd": str(self.workspace),
+        }
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        env["PRISMOR_HOME"] = str(self.home / ".prismor")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "prismor" / "runtime" / "cli.py"),
+                "hook-dispatch",
+                "--agent",
+                "codex",
+                "--workspace",
+                str(self.workspace),
+                "--mode",
+                "enforce",
+            ],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+        self.assertEqual(proc.returncode, 2, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("codex-cloak-read-guard", proc.stderr)
+        self.assertIn("prismor cloak run -- <command>", proc.stderr)
+        self.assertNotIn("prismor approvals approve", proc.stderr)
+        self.assertEqual(approvals_local.list_requests(include_done=True), [])
 
 
 if __name__ == "__main__":

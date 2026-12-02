@@ -295,6 +295,96 @@ class TestHookApprovals(unittest.TestCase):
         self.assertEqual(self._raw_hook(payload, agent="cursor").returncode, 0)
         self.assertEqual(self._raw_hook(payload, agent="cursor").returncode, 2)
 
+    def test_list_requests_is_read_only(self):
+        # Listing must not open a write lock so read-only sandboxes can still inspect the queue.
+        req = approvals_local.request("fp-ro", agent="codex", session_id="s1", finding={"ruleId": "r"}, summary="cmd")
+        lock_file = approvals_local.path().with_name(approvals_local.path().name + ".lock")
+        if lock_file.exists():
+            lock_file.unlink()
+        recs = approvals_local.list_requests()
+        self.assertEqual([r["id"] for r in recs], [req["id"]])
+        self.assertFalse(lock_file.exists(), "list_requests should not create a write lock")
+
+    def test_decide_marks_already_decided_and_empty_prismor_home_falls_back(self):
+        req = approvals_local.request("fp-dup", agent="codex", session_id="s1", finding={"ruleId": "r"}, summary="cmd")
+        first = approvals_local.decide(req["id"], approve=True)
+        self.assertTrue(first["changed"])
+        second = approvals_local.decide(req["id"], approve=False)
+        self.assertFalse(second["changed"])
+        self.assertEqual(second["status"], "approved")
+
+        with patch.dict(os.environ, {"PRISMOR_HOME": ""}):
+            self.assertEqual(approvals_local._home(), Path.home() / ".prismor")
+
+    def test_cli_reports_missing_store_path_and_already_decided(self):
+        from prismor.runtime import cli as runtime_cli
+        import argparse
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        req = approvals_local.request("fp-cli", agent="codex", session_id="s1", finding={"ruleId": "r"}, summary="cmd")
+        approvals_local.decide(req["id"], approve=True)
+
+        err = StringIO()
+        with patch.object(sys.stdin, "isatty", return_value=True), redirect_stderr(err):
+            rc = runtime_cli._approvals_cmd(argparse.Namespace(action="approve", id=req["id"]))
+        self.assertEqual(rc, 1)
+        self.assertIn(f"{req['id']} is already approved.", err.getvalue())
+
+        err2 = StringIO()
+        with patch.object(sys.stdin, "isatty", return_value=True), redirect_stderr(err2):
+            rc2 = runtime_cli._approvals_cmd(argparse.Namespace(action="approve", id="deadbeef"))
+        self.assertEqual(rc2, 1)
+        self.assertIn(str(approvals_local.path()), err2.getvalue())
+        self.assertIn("prismor approvals --all", err2.getvalue())
+
+    def test_supports_finding_excludes_non_overridable_subsystems(self):
+        for finding in (
+            {"ruleId": "codex-cloak-placeholder"},
+            {"ruleId": "codex-cloak-read-guard"},
+            {"ruleId": "agent-disabled"},
+            {"ruleId": "org-tool-deny"},
+            {"ruleId": "egress-deny", "egressSource": "remote"},
+            {"ruleId": "egress-allowlist", "egressSource": "remote"},
+        ):
+            with self.subTest(finding=finding):
+                self.assertFalse(approvals_local.supports_finding(finding))
+
+        for finding in (
+            {"ruleId": "approval-canary"},
+            {"ruleId": "egress-allowlist", "egressSource": "local"},
+        ):
+            with self.subTest(finding=finding):
+                self.assertTrue(approvals_local.supports_finding(finding))
+
+    def test_approve_command_surfaces_relocated_prismor_home(self):
+        # self.home is a temp dir (relocated), so approve_command includes PRISMOR_HOME.
+        relocated_cmd = approvals_local.approve_command("abc123")
+        self.assertIn(f"PRISMOR_HOME={self.home}", relocated_cmd)
+        self.assertTrue(relocated_cmd.endswith("prismor approvals approve abc123"))
+
+        # Default ~/.prismor keeps the clean form.
+        with patch.dict(os.environ, {"PRISMOR_HOME": str(Path.home() / ".prismor")}):
+            self.assertEqual(approvals_local.approve_command("abc123"), "prismor approvals approve abc123")
+        with patch.dict(os.environ, {}, clear=False):
+            env_copy = os.environ.copy()
+            env_copy.pop("PRISMOR_HOME", None)
+            with patch.dict(os.environ, env_copy, clear=True):
+                self.assertEqual(approvals_local.approve_command("abc123"), "prismor approvals approve abc123")
+
+    def test_list_requests_surfaces_permission_error_in_cli(self):
+        from prismor.runtime import cli as runtime_cli
+        import argparse
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        err = StringIO()
+        with patch.object(approvals_local, "list_requests", side_effect=PermissionError("denied")), redirect_stderr(err):
+            rc = runtime_cli._approvals_cmd(argparse.Namespace(action="list", all=False, json=False))
+        self.assertEqual(rc, 1)
+        self.assertIn("permission denied", err.getvalue())
+        self.assertIn(str(approvals_local.path()), err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
