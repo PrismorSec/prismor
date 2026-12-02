@@ -348,7 +348,7 @@ def _unwrap(bare: str, spans) -> str:
         # Before anything but a text command only sudo/doas are dropped, and not
         # on the reading end of a pipe: `echo "..." | sudo tee /etc/cron.d/x`
         # installs the text as root.
-        before = text[:m.start()].rstrip(" \t\n{")
+        before = text[:m.start()].rstrip(" \t\n({")
         piped = before.endswith(("|", "|&")) and not before.endswith("||")
         if m["cmd"].rsplit("/", 1)[-1] in _INERT_SINKS or (m["priv"] and not piped):
             harmless.append(m.span())

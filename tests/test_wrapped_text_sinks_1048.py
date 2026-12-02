@@ -96,6 +96,11 @@ def test_wrapped_execution_still_blocks(tmp_path, command):
     assert _verdict(tmp_path, command) == "block"
 
 
+def test_privileged_writer_in_a_subshell_blocks_at_runtime(tmp_path):
+    # The raw `(sudo` is one word to the matcher; the engine's dequoted spelling splits it.
+    assert _verdict(tmp_path, f"{ECHO} | (sudo tee /etc/cron.d/x)") == "block"
+
+
 @pytest.mark.parametrize("unit", ["sudo -n ", "sudo -u a ", "nice ", "env ", "timeout 5 ", "a/", "LC_ALL=C "])
 def test_long_wrapper_chain_is_judged_quickly(unit):
     command = unit * 3000 + f"- {ECHO}"
