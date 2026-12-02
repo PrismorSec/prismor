@@ -76,7 +76,8 @@ _HIDDEN_HOME = (".aws", ".azure", ".config/gcloud", ".kube", ".docker", ".netrc"
 # config, shell startup files) or change Prismor itself. Read-only even when
 # they sit inside a writable directory.
 # .git/config: core.hooksPath / core.fsmonitor move hook execution out of .git/hooks.
-_PROTECTED_ROOT = (".prismor", ".git/hooks", ".git/config", ".claude", ".codex", ".cursor", ".gemini",
+# .git/commondir: git then reads config and hooks from the dir it names.
+_PROTECTED_ROOT = (".prismor", ".git/hooks", ".git/config", ".git/commondir", ".claude", ".codex", ".cursor", ".gemini",
                    ".vscode", ".github/hooks", ".mcp.json")
 _PROTECTED_HOME = (".prismor", ".ssh", ".gnupg", ".claude", ".codex", ".cursor", ".gemini",
                    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile",
