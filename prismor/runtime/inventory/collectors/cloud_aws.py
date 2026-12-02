@@ -80,7 +80,7 @@ def collect(ctx: ScanContext) -> Iterable[InventoryRecord]:
             if data is None:
                 yield diagnostic(SURFACE, error_code=error, surface="cloud", name=f"{kind}:{region}",
                                  hint=(f"AWS refused the login; it must be valid and allow {permission}"
-                                       if error == "auth" else f"could not list {kind} in {region}"))
+                                       if error == "auth" else f"could not list {kind} in {region}; AWS may not offer it there"))
                 continue
             items = data.get(key) or []
             for item in items[:_MAX_ITEMS]:
