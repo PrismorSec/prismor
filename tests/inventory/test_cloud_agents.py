@@ -125,6 +125,25 @@ def test_entra_refusal_and_missing_token_are_auth_diagnostics(tmp_path, monkeypa
     assert [r.attributes["error_code"] for r in runner.run(["entra"], _ctx(tmp_path, {}))] == ["not_configured"]
 
 
+def test_a_cut_off_list_says_so(tmp_path, monkeypatch):
+    from prismor.runtime.inventory.collectors import cloud_aws, cloud_entra
+    codes = lambda rows: [r.attributes["error_code"] for r in rows if r.kind == "diagnostic"]
+
+    monkeypatch.setattr(cloud_aws, "_MAX_ITEMS", 1)
+    agents = [{"agentId": str(i), "agentName": f"a{i}"} for i in range(2)]
+    run = _cli({("sts", "get-caller-identity"): {}, ("bedrock-agent", "list-agents"): {"agentSummaries": agents},
+                ("bedrock-agentcore-control", "list-agent-runtimes"): {"agentRuntimes": []}})
+    rows = list(runner.run(["aws"], _ctx(tmp_path, {"cloud": {"aws": {"regions": ["eu-west-1"]}}}, run=run)))
+    assert codes(rows) == ["truncated"] and len(rows) == 2
+
+    monkeypatch.setenv("PRISMOR_TEST_ENTRA", _token())
+    monkeypatch.setattr(cloud_entra, "_MAX_PAGES", 1)
+    page = {"value": [{"id": "1"}], "@odata.nextLink": "https://graph.microsoft.com/beta/next"}
+    assert codes(runner.run(["entra"], _ctx(tmp_path, ENTRA, http=_http([(200, page)])))) == ["truncated"]
+    last = {"value": [{"id": "1"}]}
+    assert codes(runner.run(["entra"], _ctx(tmp_path, ENTRA, http=_http([(200, last)])))) == []
+
+
 def test_cloud_surfaces_are_opt_in_and_not_part_of_endpoint():
     assert not {"cloud.aws", "identity.entra"} & set(runner.SURFACES["endpoint"])
     assert runner.SURFACES["cloud"] == ["cloud.aws", "identity.entra"]

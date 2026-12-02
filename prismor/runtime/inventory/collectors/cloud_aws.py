@@ -25,6 +25,9 @@ from prismor.runtime.inventory.schema import Governance, InventoryRecord, Locati
 SURFACE = "cloud.aws"
 REQUIRES = {"os": ["windows", "darwin", "linux"], "auth": "aws-cli", "extras": []}
 
+#: Records kept per service and region.
+_MAX_ITEMS = 2000
+
 _AUTH_HINTS = ("accessdenied", "unauthorized", "expiredtoken", "unable to locate credentials",
                "invalidclienttokenid", "security token")
 
@@ -75,9 +78,13 @@ def collect(ctx: ScanContext) -> Iterable[InventoryRecord]:
                 yield diagnostic(SURFACE, error_code=error, surface="cloud", name=f"{kind}:{region}",
                                  hint=f"could not list {kind} in {region}")
                 continue
-            for item in (data.get(key) or [])[:2000]:
+            items = data.get(key) or []
+            for item in items[:_MAX_ITEMS]:
                 if isinstance(item, dict):
                     yield _record(ctx, kind, region, account, item)
+            if len(items) > _MAX_ITEMS:
+                yield diagnostic(SURFACE, error_code="truncated", surface="cloud", name=f"{kind}:{region}",
+                                 hint=f"{len(items)} {kind} in {region}; only the first {_MAX_ITEMS} are listed")
 
 
 def _record(ctx: ScanContext, kind: str, region: str, account: Optional[str], item: Dict[str, Any]) -> InventoryRecord:
