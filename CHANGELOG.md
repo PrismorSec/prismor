@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.81.0] — 2026-12-02
+
 ### Added
 - **Allow MCP servers by what they are, not by their name.** `settings.mcp_servers.allow` takes a URL, an npm or PyPI package, an exact command, or a hosted connector. With `mcp-server-not-allowed` in enforce mode every other server is refused: agent hooks stop its calls, and the MCP gateway does not start it or connect to it. A repository's policy cannot replace a list the user or admin set. Off unless configured. See [Allowed MCP servers](docs/mcp-allowlist.md).
 - **A Discovery page in the local dashboard.** It lists the agents, MCP servers, desktop AI apps and browser extensions on the machine, whether Prismor governs them, which agents are running now, and how many recent sessions ran without Prismor. See [Dashboard](docs/dashboard.md#discovery-tab). (#1087)
