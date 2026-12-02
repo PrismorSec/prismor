@@ -1,8 +1,9 @@
 """Microsoft Entra agent identities, through Microsoft Graph.
 
-Read-only and opt-in. Calls ``GET https://graph.microsoft.com/beta/
-servicePrincipals/microsoft.graph.agentIdentity`` (beta only at the time of
-writing; permission ``AgentIdentity.Read.All``). Configured in
+Read-only and opt-in. Calls ``GET https://graph.microsoft.com/v1.0/
+servicePrincipals/microsoft.graph.agentIdentity`` (permission
+``AgentIdentity.Read.All``). Only agents with an Entra identity are listed; the
+Microsoft 365 agent registry, which also holds Copilot Studio agents, is not read. Configured in
 ``inventory.yaml``; the token itself stays in the environment::
 
     cloud:
@@ -27,7 +28,7 @@ from prismor.runtime.inventory.schema import Governance, InventoryRecord, Locati
 SURFACE = "identity.entra"
 REQUIRES = {"os": ["windows", "darwin", "linux"], "auth": "entra-token", "extras": []}
 
-_FIRST = "https://graph.microsoft.com/beta/servicePrincipals/microsoft.graph.agentIdentity?$top=100"
+_FIRST = "https://graph.microsoft.com/v1.0/servicePrincipals/microsoft.graph.agentIdentity?$top=100"
 _MAX_PAGES = 20
 
 
@@ -102,11 +103,9 @@ def _record(ctx: ScanContext, tenant: Optional[str], item: Dict[str, Any]) -> In
         "platform": "entra",
         "resource_id": ident,
         "blueprint_id": str(item.get("agentIdentityBlueprintId") or ""),
-        "instance_mode": str(item.get("instanceMode") or ""),
         "account_enabled": item.get("accountEnabled"),
         "created_by_app_id": str(item.get("createdByAppId") or ""),
         "created_at": str(item.get("createdDateTime") or ""),
-        "lifecycle_state": str(item.get("lifecyclePolicyComplianceState") or ""),
     }
     return InventoryRecord(
         kind="agent_identity",
@@ -120,5 +119,5 @@ def _record(ctx: ScanContext, tenant: Optional[str], item: Dict[str, Any]) -> In
         location=Location(tenant_id=tenant, os=ctx.os_name, scope="cloud"),
         governance=Governance(managed=False, governed_by="none", coverable=False),
         attributes=attrs,
-        evidence=[{"type": "api", "ref": "graph beta servicePrincipals/microsoft.graph.agentIdentity"}],
+        evidence=[{"type": "api", "ref": "graph v1.0 servicePrincipals/microsoft.graph.agentIdentity"}],
     )

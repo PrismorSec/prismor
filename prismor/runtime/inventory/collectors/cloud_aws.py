@@ -28,8 +28,10 @@ REQUIRES = {"os": ["windows", "darwin", "linux"], "auth": "aws-cli", "extras": [
 #: Records kept per service and region.
 _MAX_ITEMS = 2000
 
-_AUTH_HINTS = ("accessdenied", "unauthorized", "expiredtoken", "unable to locate credentials",
-               "invalidclienttokenid", "security token")
+#: Lowercase fragments of AWS CLI errors that mean the login or its permissions,
+#: including a role that wants an MFA code and a profile that does not exist.
+_AUTH_HINTS = ("accessdenied", "unauthorized", "unrecognizedclient", "expiredtoken", "invalidclienttokenid",
+               "security token", "credentials", "mfa code", "config profile", "sso session", "sso token")
 
 
 def _aws(ctx: ScanContext, *args: str) -> "tuple[Optional[Dict[str, Any]], str]":
@@ -69,14 +71,16 @@ def collect(ctx: ScanContext) -> Iterable[InventoryRecord]:
         return
     account = _account(ctx)
     for region in regions:
-        for service, operation, key, kind in (
-            ("bedrock-agent", "list-agents", "agentSummaries", "bedrock-agent"),
-            ("bedrock-agentcore-control", "list-agent-runtimes", "agentRuntimes", "agentcore-runtime"),
+        for service, operation, key, kind, permission in (
+            ("bedrock-agent", "list-agents", "agentSummaries", "bedrock-agent", "bedrock:ListAgents"),
+            ("bedrock-agentcore-control", "list-agent-runtimes", "agentRuntimes", "agentcore-runtime",
+             "bedrock-agentcore:ListAgentRuntimes"),
         ):
             data, error = _aws(ctx, service, operation, "--region", region)
             if data is None:
                 yield diagnostic(SURFACE, error_code=error, surface="cloud", name=f"{kind}:{region}",
-                                 hint=f"could not list {kind} in {region}")
+                                 hint=(f"AWS refused the login; it must be valid and allow {permission}"
+                                       if error == "auth" else f"could not list {kind} in {region}"))
                 continue
             items = data.get(key) or []
             for item in items[:_MAX_ITEMS]:

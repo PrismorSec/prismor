@@ -75,6 +75,20 @@ def test_aws_failures_become_one_diagnostic_each_and_never_carry_stderr(tmp_path
     assert "SECRETDETAIL" not in json.dumps([r.to_dict() for r in rows])
 
 
+def test_aws_login_problems_are_auth_and_name_the_permission(tmp_path):
+    """Messages as AWS CLI 2.31 printed them."""
+    for err in (b"An error occurred (AccessDeniedException) when calling the ListAgents operation: not authorized",
+                b"An error occurred (InvalidClientTokenId): The security token included in the request is invalid.",
+                b"Enter MFA code for arn:aws:iam::111111111111:mfa/x: \n",
+                b"The config profile (nope) could not be found"):
+        run = _cli({("sts", "get-caller-identity"): 255, ("bedrock-agent", "list-agents"): (255, err),
+                    ("bedrock-agentcore-control", "list-agent-runtimes"): (255, err)})
+        rows = list(runner.run(["aws"], _ctx(tmp_path, {"cloud": {"aws": {"regions": ["eu-west-1"]}}}, run=run)))
+        assert [r.attributes["error_code"] for r in rows] == ["auth", "auth"], err
+        assert "bedrock:ListAgents" in rows[0].attributes["hint"]
+        assert "bedrock-agentcore:ListAgentRuntimes" in rows[1].attributes["hint"]
+
+
 def test_aws_dry_run_makes_no_call(tmp_path):
     calls = []
     list(runner.run(["aws"], _ctx(tmp_path, AWS, run=_cli({}, calls), dry_run=True)))
@@ -112,7 +126,7 @@ def test_entra_pages_through_graph_and_labels_the_tenant(tmp_path, monkeypatch):
     assert [r.name for r in rows] == ["Sales agent", "HR agent"]
     assert rows[0].location.tenant_id == "tenant-1" and rows[0].attributes["blueprint_id"] == "b1"
     assert len(seen) == 2 and all("graph.microsoft.com" in u for u, _ in seen)
-    assert seen[0][0].endswith("microsoft.graph.agentIdentity?$top=100")
+    assert seen[0][0] == "https://graph.microsoft.com/v1.0/servicePrincipals/microsoft.graph.agentIdentity?$top=100"
 
 
 def test_entra_refusal_and_missing_token_are_auth_diagnostics(tmp_path, monkeypatch):
