@@ -703,12 +703,20 @@ def _dispatch_prismor(
     from prismor.runtime.enterprise import telemetry_spool as _spool
 
     timeout = float(cfg.get("timeout_seconds", 6))
-    if any(r.get("verdict") == "blocked" for r in records):
-        upload_telemetry(records, timeout=timeout)
-        return
-    _spool.append(records)
-    if _spool.pending_count() >= FLUSH_BATCH:
-        upload_telemetry([], timeout=timeout)
+    try:
+        if any(r.get("verdict") == "blocked" for r in records):
+            upload_telemetry(records, timeout=timeout)
+        else:
+            _spool.append(records)
+            if _spool.pending_count() >= FLUSH_BATCH:
+                upload_telemetry([], timeout=timeout)
+    finally:
+        # Uploaded, or spooled for the next upload: the console has (or will
+        # have) this exact event id, so a block message may link to it. A key
+        # the server just rejected delivered nothing.
+        if not _identity.revoked_backoff_active():
+            for finding in findings:
+                finding["onConsole"] = True
 
 
 #: Set by upload_in_background(): the daemon thread that does the uploading.

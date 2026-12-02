@@ -2396,6 +2396,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         _current_engine = decision.engine
         current_findings = decision.findings
         blocking = decision.blocking
+        _share_console_events(payload, args.agent, _hook_claimed, current_findings, blocking)
         if _hook_claimed:
             try:
                 from prismor.runtime import subagents as _subagents
@@ -9047,6 +9048,58 @@ def _redact_evidence(evidence: str) -> str:
 _HOOK_CLAIM_WINDOW_S = 30
 
 
+def _hook_claim_path(payload: Dict[str, Any], agent: str) -> Path:
+    import hashlib
+    from prismor.runtime.store import prismor_home
+    ident = (payload.get("tool_use_id") or payload.get("toolUseId")
+             or json.dumps([payload.get("tool_name") or payload.get("toolName"),
+                            payload.get("tool_input") or payload.get("toolArgs"),
+                            payload.get("prompt"), payload.get("source")],
+                           sort_keys=True, default=str))
+    key = hashlib.sha256("|".join([
+        agent, str(payload.get("session_id") or payload.get("sessionId") or ""),
+        str(payload.get("hook_event_name") or payload.get("hookEventName") or ""), str(ident),
+    ]).encode("utf-8")).hexdigest()[:32]
+    return prismor_home() / "hook-claims" / key
+
+
+#: How long a block waits for the sibling hook that records the same call.
+_SIBLING_EVENT_WAIT_S = 2.0
+
+
+def _share_console_events(payload: Dict[str, Any], agent: str, claimed: bool,
+                          findings: List[Dict[str, Any]], blocking: Optional[Dict[str, Any]]) -> None:
+    """Give both hooks on one call the event id the console really has.
+
+    With a global and a project install only the claiming hook sends the event;
+    the other one minted an id nobody sent and printed it in its block message
+    (#1058). The claiming hook leaves {rule id: event id} in its claim
+    file, and a hook that blocks without the claim waits briefly for it. No
+    answer means no id to show. Best-effort: never affects the verdict."""
+    try:
+        if claimed:
+            path = _hook_claim_path(payload, agent)
+            if path.exists():
+                tmp = path.with_suffix(f".{os.getpid()}")
+                tmp.write_text(json.dumps({str(f.get("ruleId")): f.get("eventId")
+                                           for f in findings if f.get("onConsole")}), encoding="utf-8")
+                os.replace(tmp, path)
+        elif blocking is not None:
+            path = _hook_claim_path(payload, agent)
+            # Never spend the watchdog's last two seconds: in observe mode it would
+            # let the blocked call through.
+            from prismor.runtime.hook_failclosed import time_left
+            left = time_left()
+            deadline = time.time() + min(_SIBLING_EVENT_WAIT_S, _SIBLING_EVENT_WAIT_S if left is None else left - 2)
+            while not (text := path.read_text(encoding="utf-8")) and time.time() < deadline:
+                time.sleep(0.05)
+            event_id = json.loads(text or "{}").get(str(blocking.get("ruleId")))
+            if event_id:
+                blocking.update(eventId=event_id, onConsole=True)
+    except Exception:
+        pass
+
+
 def _claim_hook_call(payload: Dict[str, Any], agent: str) -> bool:
     """True for the first hook process to see this exact call; False for a
     second install (global + project) firing on the same call. Keyed on the
@@ -9062,20 +9115,9 @@ def _claim_hook_call(payload: Dict[str, Any], agent: str) -> bool:
     if not (payload.get("tool_use_id") or payload.get("toolUseId")) and _event_name not in ("SessionStart", "sessionStart"):
         return True
     try:
-        import hashlib
-        from prismor.runtime.store import prismor_home
-        ident = (payload.get("tool_use_id") or payload.get("toolUseId")
-                 or json.dumps([payload.get("tool_name") or payload.get("toolName"),
-                                payload.get("tool_input") or payload.get("toolArgs"),
-                                payload.get("prompt"), payload.get("source")],
-                               sort_keys=True, default=str))
-        key = hashlib.sha256("|".join([
-            agent, str(payload.get("session_id") or payload.get("sessionId") or ""),
-            str(payload.get("hook_event_name") or payload.get("hookEventName") or ""), str(ident),
-        ]).encode("utf-8")).hexdigest()[:32]
-        d = prismor_home() / "hook-claims"
+        path = _hook_claim_path(payload, agent)
+        d = path.parent
         d.mkdir(parents=True, exist_ok=True)
-        path = d / key
         now = time.time()
         for _ in range(2):
             try:

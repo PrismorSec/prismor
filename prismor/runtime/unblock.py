@@ -569,10 +569,12 @@ def _review_lines(finding: Dict[str, Any], session_id: Optional[str], enrolled: 
     """If the block looks wrong: report it and hand the user the console link.
 
     The report only asks; a reviewer's label is what teaches `prismor learn`.
-    Enrolled devices only, since the event lives on the org console.
+    Only for an event that was handed to the console (sinks._dispatch_prismor
+    sets ``onConsole``). Enrollment alone is not enough: a personal workspace
+    sends nothing, so its id and link lead nowhere (#1058).
     """
     event_id = finding.get("eventId")
-    if not enrolled or not event_id:
+    if not enrolled or not event_id or not finding.get("onConsole"):
         return []
     try:
         from prismor.runtime.enterprise import fp_report as _fp
