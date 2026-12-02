@@ -110,6 +110,15 @@ CAPS: Dict[str, HookCaps] = {
     # to the tool's output, which tool.execute.after may mutate
     # (packages/plugin/src/index.ts, session/tools.ts in sst/opencode).
     "opencode": HookCaps(post_context=FLAT),
+    # https://docs.openhands.dev/sdk/guides/hooks: an exit-0 UserPromptSubmit
+    # hook prints {"additionalContext": "..."} (the inject_git_context example).
+    # SessionStart and PostToolUse semantics are not documented, so not listed.
+    "openhands": HookCaps(prompt_context=FLAT),
+    # continuedev/continue extensions/cli/src/hooks/hookRunner.ts collects
+    # hookSpecificOutput.additionalContext for UserPromptSubmit (and plain
+    # stdout). Where the CLI places the collected text was not read; if it is
+    # dropped the notice is lost, never misdelivered.
+    "continue": HookCaps(prompt_context=NESTED),
 }
 
 _NONE = HookCaps()
