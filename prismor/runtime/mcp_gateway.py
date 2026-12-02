@@ -2011,8 +2011,10 @@ class Gateway:
                 "tool_name": f"mcp__{spec.name}__connect",
             },
         }
-        decision = self._evaluate(event)
+        decision = self._evaluate(event, persist=False)
         if decision is not None:
+            if decision.blocking is not None or getattr(decision, "findings", None):
+                self._persist_flagged_connect(event, decision)
             try:
                 from prismor.runtime.runtime import log_observe_findings
                 log_observe_findings(decision, mode=self.mode,
@@ -2155,9 +2157,52 @@ class Gateway:
         key = ratelimit.repeat_key(self.session_id, route.server, route.tool, arguments)
         return self._evaluate(event, mcp_repeat_call=(route.server, route.tool, key))
 
+    def _persist_flagged_connect(self, event: Dict[str, Any], decision: Any) -> None:
+        """Record an upstream connect handshake only when policy flagged or blocked it.
+
+        Clean handshakes fire on every IDE reconnect/health-check even when no
+        MCP tool is ever called; persisting them creates thousands of empty
+        ``mcp-*`` sessions. Flagged or blocked connects stay in the audit trail.
+        """
+        try:
+            from prismor.runtime.cli import analyze_session_incremental
+            from prismor.runtime.store import (
+                append_session_event,
+                persist_runtime_findings,
+                read_session_events,
+                save_session_snapshot,
+            )
+            append_session_event(self.workspace, self.session_id, event)
+            events = read_session_events(self.workspace, self.session_id) or [event]
+            analysis = analyze_session_incremental(
+                events, repo_root=self.workspace, workspace=self.workspace,
+                session_id=self.session_id,
+            )
+            save_session_snapshot(
+                workspace=self.workspace,
+                session_id=self.session_id,
+                agent=GATEWAY_AGENT,
+                agent_name=self.agent_name,
+                source="hook",
+                repo_url=None,
+                events=events,
+                analysis=analysis,
+                append_only=True,
+            )
+            findings = list(getattr(decision, "findings", None) or ())
+            if decision.blocking is not None and decision.blocking not in findings:
+                findings.append(decision.blocking)
+            if findings:
+                persist_runtime_findings(
+                    self.workspace, self.session_id, findings, len(events) - 1,
+                )
+        except Exception:
+            pass
+
     def _evaluate(self, event: Dict[str, Any], deny_tools: Optional[List[str]] = None,
                   mcp_repeat_call: Optional[tuple[str, str, str]] = None,
-                  extra_findings: Optional[List[Dict[str, Any]]] = None):
+                  extra_findings: Optional[List[Dict[str, Any]]] = None,
+                  persist: bool = True):
         """Run one event through the shared runtime pipeline.
 
         Serialized: the trifecta TagLedger depends on session ordering, and
@@ -2166,6 +2211,18 @@ class Gateway:
         """
         try:
             from prismor.runtime.runtime import evaluate_tool_call
+            extra_kw: Dict[str, Any] = {}
+            if mcp_repeat_call is not None:
+                # persist=False: the accounting pass is not a session event;
+                # a block still lands as a runtime finding (rateLimit).
+                extra_kw = {
+                    "mcp_repeat_call": mcp_repeat_call,
+                    "rate_accounting": False,
+                    "register_agent": False,
+                    "persist": False,
+                }
+            elif not persist:
+                extra_kw = {"persist": False, "register_agent": False}
             with self._eval_lock:
                 return evaluate_tool_call(
                     event=event,
@@ -2176,11 +2233,7 @@ class Gateway:
                     agent_name=self.agent_name,
                     deny_tools=deny_tools or (),
                     extra_findings=extra_findings or (),
-                    # persist=False: the accounting pass is not a session event;
-                    # a block still lands as a runtime finding (rateLimit).
-                    **({"mcp_repeat_call": mcp_repeat_call, "rate_accounting": False,
-                        "register_agent": False, "persist": False}
-                       if mcp_repeat_call is not None else {}),
+                    **extra_kw,
                 )
         except Exception as exc:
             # Fail open on engine *errors* only in observe mode; in enforce

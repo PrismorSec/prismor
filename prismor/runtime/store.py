@@ -1787,14 +1787,18 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
         try:
             # ── KPIs ──────────────────────────────────────────────────────
             row = conn.execute(
-                "SELECT COUNT(*) FROM sessions WHERE updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)",
+                f"SELECT COUNT(*) FROM sessions s "  # nosec B608
+                f"WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
+                f"AND NOT ({_MCP_HANDSHAKE_SESSION_SQL})",
                 (f"-{hours} hours",),
             ).fetchone()
             active_sessions += (row[0] or 0)
 
             row = conn.execute(
-                "SELECT COUNT(*) FROM sessions WHERE updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
-                "AND updated_at < datetime('now', ?)",
+                f"SELECT COUNT(*) FROM sessions s "  # nosec B608
+                f"WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
+                f"AND s.updated_at < datetime('now', ?) "
+                f"AND NOT ({_MCP_HANDSHAKE_SESSION_SQL})",
                 (f"-{hours * 2} hours", f"-{hours} hours"),
             ).fetchone()
             active_prev += (row[0] or 0)
@@ -2184,6 +2188,19 @@ _VALID_SESSION_SORTS: Dict[str, str] = {
     "updatedAt": "updated_at",
 }
 
+# An idle MCP gateway startup handshake: an ``mcp-gateway`` session with zero
+# findings whose recorded events are *only* ``mcp__*__connect`` network checks
+# (or no events at all). Historically written on every IDE reconnect/health-check
+# even when no MCP tool was ever invoked.
+_MCP_HANDSHAKE_SESSION_SQL = (
+    "s.agent = 'mcp-gateway' AND COALESCE(s.findings_count, 0) = 0 "
+    "AND NOT EXISTS ("
+    "  SELECT 1 FROM events e "
+    "  WHERE e.session_id = s.session_id "
+    "    AND (e.type != 'network' OR COALESCE(e.raw_json, '') NOT LIKE '%__connect\"%')"
+    ")"
+)
+
 
 def _since_filter(since_hours: int):
     """A predicate keeping ISO timestamps from the last ``since_hours`` (all when 0)."""
@@ -2214,14 +2231,18 @@ def get_sessions_page(
     findings: str = "",
     min_risk: int = 0,
     since_hours: int = 0,
+    include_mcp_handshakes: bool = False,
 ) -> Dict[str, Any]:
     """Return a paginated list of sessions across all registered workspaces.
 
     Filters apply before paging: ``agent`` and ``workspace`` match exactly,
     ``search`` is a substring of the session id or of any prompt in it,
     ``findings`` is ``with`` or ``clean``, ``min_risk`` is a floor on the risk score and ``since_hours``
-    keeps sessions active within that window. ``facets`` lists the agents and
-    workspaces of the unfiltered set so a picker can offer every value.
+    keeps sessions active within that window. Idle MCP gateway connect-only
+    handshakes are excluded unless ``include_mcp_handshakes`` is True; their
+    count is returned as ``hiddenMcpHandshakes`` so the UI can offer a toggle.
+    ``facets`` lists the agents and workspaces of the unfiltered set so a
+    picker can offer every value.
     """
     sort_col = _VALID_SESSION_SORTS.get(sort, "updated_at")
     reverse = direction.lower() != "asc"
@@ -2235,10 +2256,12 @@ def get_sessions_page(
             continue
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
-            name_col = "agent_name" if "agent_name" in cols else "agent"
+            name_col = "s.agent_name" if "agent_name" in cols else "s.agent"
             for row in conn.execute(
-                f"SELECT session_id, agent, {name_col} as agent_name, source, risk_score, findings_count, "  # nosec B608
-                "started_at, updated_at, workspace_path FROM sessions"
+                f"SELECT s.session_id, s.agent, {name_col} as agent_name, s.source, s.risk_score, s.findings_count, "  # nosec B608
+                f"s.started_at, s.updated_at, s.workspace_path, "
+                f"CASE WHEN {_MCP_HANDSHAKE_SESSION_SQL} THEN 1 ELSE 0 END AS is_mcp_handshake "
+                f"FROM sessions s"
             ):
                 workspace_path = row["workspace_path"] or str(ws)
                 rows.append({
@@ -2254,6 +2277,7 @@ def get_sessions_page(
                     "updatedAtAbs": _absolute_time_store(row["updated_at"] or ""),
                     "_sortRaw": row[sort_col] or "",
                     "_updatedRaw": row["updated_at"] or "",
+                    "isMcpHandshake": bool(row["is_mcp_handshake"]),
                     "workspace": workspace_path,
                     "workspaceName": Path(workspace_path).name if workspace_path else "",
                 })
@@ -2289,6 +2313,10 @@ def get_sessions_page(
         hits = _sessions_with_prompt(needle, workspaces)
         rows = [r for r in rows if needle in r["sessionId"].lower() or r["sessionId"] in hits]
 
+    hidden_mcp_handshakes = sum(1 for r in rows if r["isMcpHandshake"])
+    if not include_mcp_handshakes:
+        rows = [r for r in rows if not r["isMcpHandshake"]]
+
     rows.sort(key=lambda x: x["_sortRaw"] or "", reverse=reverse)
     total = len(rows)
     limit = max(1, min(limit, 200))
@@ -2303,7 +2331,15 @@ def get_sessions_page(
     for r in items:
         r["title"] = titles.get(r["sessionId"], "")
 
-    return {"items": items, "total": total, "page": page, "pages": pages, "limit": limit, "facets": facets}
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "pages": pages,
+        "limit": limit,
+        "facets": facets,
+        "hiddenMcpHandshakes": hidden_mcp_handshakes,
+    }
 
 
 def _sessions_with_prompt(needle: str, workspaces: List[Path]) -> set:

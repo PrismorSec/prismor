@@ -957,6 +957,7 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                     findings=qstr("findings"),
                     min_risk=qint("min_risk", 0),
                     since_hours=qint("since_hours", 0),
+                    include_mcp_handshakes=qstr("include_mcp_handshakes").lower() in ("1", "true", "yes"),
                 )
                 _add_session_costs(data.get("items") or [])
             except Exception as exc:

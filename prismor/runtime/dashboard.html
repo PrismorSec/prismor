@@ -4996,8 +4996,10 @@ function extCauseChip(x) {
 // Agent marks from thesvg.org. Monochrome marks ship a light and a dark
 // variant; both are rendered and CSS shows the one that fits the theme.
 const _AGENT_SVG = {claude:'claude-code', 'claude-code':'claude-code', 'claude-desktop':'claude', 'claude-agent-sdk':'anthropic',
+  antigravity:'google-antigravity', 'antigravity-client':'google-antigravity', 'google-antigravity':'google-antigravity',
   codex:'codex', cursor:'cursor', copilot:'github-copilot', windsurf:'windsurf', gemini:'gemini-cli', opencode:'opencode',
-  openclaw:'openclaw', hermes:'hermes', grok:'grok', qwen:'qwen', kiro:'kiro', openhands:'openhands', continue:'continue',
+  openclaw:'openclaw', hermes:'hermes', grok:'grok', 'grok-build':'grok', 'grok-cli':'grok', 'grok-code':'grok',
+  qwen:'qwen', kiro:'kiro', openhands:'openhands', continue:'continue',
   'openai-agents':'openai', langchain:'langchain', crewai:'crewai', 'pydantic-ai':'pydantic', mastra:'mastra',
   'google-adk':'google', 'autogen-core':'microsoft', 'semantic-kernel':'microsoft', 'agent-framework':'microsoft', llamaindex:'llamaindex', smolagents:'huggingface', n8n:'n8n'};
 const _AGENT_SVG_MONO = new Set(['codex', 'cursor', 'github-copilot', 'windsurf', 'grok', 'qwen', 'openai', 'anthropic']);
@@ -8306,6 +8308,14 @@ function sessWindowQuery() {
   const v = document.getElementById('sfSince')?.value || '';
   return v === '' ? '&since_hours=' + windowDays() * 24 : '';
 }
+let _showMcpHandshakes = false;
+function sessMcpQuery() { return _showMcpHandshakes ? '&include_mcp_handshakes=1' : ''; }
+function toggleMcpHandshakes() {
+  _showMcpHandshakes = !_showMcpHandshakes;
+  sessState.page = 1;
+  _sessCtrlData.page = 1;
+  loadSessionControl();
+}
 let _sessFacetsFilled = false;
 function fillSessFacets(facets) {
   if (_sessFacetsFilled || !facets) return;
@@ -8322,6 +8332,14 @@ function fillSessFacets(facets) {
 }
 function sessCountLabel(total) {
   return fmtNum(total) + ' session' + (total === 1 ? '' : 's') + (sessFiltersActive() ? ' match' : '');
+}
+function sessCountHtml(total, hiddenMcp) {
+  const base = safe(sessCountLabel(total));
+  if (!hiddenMcp) return base;
+  const noun = 'idle MCP connection' + (hiddenMcp === 1 ? '' : 's');
+  const tip = 'Startup egress checks from prismor mcp-gateway where no MCP tool was called and no findings occurred';
+  return base + ' · <a href="#" title="' + safeAttr(tip) + '" onclick="toggleMcpHandshakes();return false">'
+    + (_showMcpHandshakes ? 'hide ' : 'show ') + fmtNum(hiddenMcp) + ' ' + noun + '</a>';
 }
 Object.values(SESS_FILTER_IDS).forEach(id => {
   const el = document.getElementById(id);
@@ -8352,20 +8370,28 @@ async function loadSessions() {
   const {page,limit,sort,dir} = sessState;
   const seq = ++_sessSeq;
   try {
-    const data = await apiFetch(`/api/sessions?page=${page}&limit=${limit}&sort=${sort}&dir=${dir}` + sessFilterQuery() + sessWindowQuery());
+    const data = await apiFetch(`/api/sessions?page=${page}&limit=${limit}&sort=${sort}&dir=${dir}` + sessFilterQuery() + sessWindowQuery() + sessMcpQuery());
     if (seq !== _sessSeq) return;  // a newer search superseded this one
+    const hiddenMcp = data.hiddenMcpHandshakes || 0;
     sessState.page=data.page; sessState.pages=data.pages; sessState.total=data.total;
     fillSessFacets(data.facets);
-    renderSessions(data.items);
+    renderSessions(data.items, hiddenMcp);
     buildPager('sessPager',sessState,loadSessions);
-    document.getElementById('sessCount').textContent=sessCountLabel(data.total);
+    document.getElementById('sessCount').innerHTML=sessCountHtml(data.total, hiddenMcp);
     updateSessHeaders();
   } catch(e){console.error('[prismor] sessions:',e);}
 }
-function renderSessions(rows) {
+function renderSessions(rows, hiddenMcp) {
   const tbody=document.getElementById('sessBody');
   renderOverviewSessions(rows.slice(0, 5));
-  if(!rows.length){tbody.innerHTML='<tr><td colspan="8" class="empty">'+(sessFiltersActive()?'No sessions match these filters.':'No sessions yet')+'</td></tr>';return;}
+  if(!rows.length){
+    if(hiddenMcp && !_showMcpHandshakes){
+      tbody.innerHTML='<tr><td colspan="8" class="empty">No active agent sessions match. '+fmtNum(hiddenMcp)+' idle MCP connection'+(hiddenMcp===1?' is':'s are')+' hidden · <a href="#" onclick="toggleMcpHandshakes();return false">Show</a></td></tr>';
+    } else {
+      tbody.innerHTML='<tr><td colspan="8" class="empty">'+(sessFiltersActive()?'No sessions match these filters.':'No sessions yet')+'</td></tr>';
+    }
+    return;
+  }
   tbody.innerHTML=rows.map(s=>{
     const rc=riskClass(s.riskScore);
     const srcCls=s.source==='supply_chain'?'supply':'';
@@ -9228,16 +9254,17 @@ async function loadSessionControl() {
   const { page, limit } = _sessCtrlData;
   const seq = ++_sessCtrlSeq;
   try {
-    const data = await apiFetch(`/api/sessions?page=${page}&limit=${limit}&sort=updatedAt&dir=desc` + sessFilterQuery() + sessWindowQuery());
+    const data = await apiFetch(`/api/sessions?page=${page}&limit=${limit}&sort=updatedAt&dir=desc` + sessFilterQuery() + sessWindowQuery() + sessMcpQuery());
     if (seq !== _sessCtrlSeq) return;
+    const hiddenMcp = data.hiddenMcpHandshakes || 0;
     fillSessFacets(data.facets);
     _sessCtrlData.items = data.items || [];
     _sessCtrlData.total = data.total || 0;
     _sessCtrlData.pages = data.pages || 1;
     _sessCtrlData.page = data.page || 1;
     _sessCtrlCache = { items: data.items || [], total: data.total || 0, pages: data.pages || 1, page: data.page || 1 };
-    renderSessionControl(data.items || [], ws);
-    document.getElementById('scSessCount').textContent = sessCountLabel(data.total || 0);
+    renderSessionControl(data.items || [], ws, hiddenMcp);
+    document.getElementById('scSessCount').innerHTML = sessCountHtml(data.total || 0, hiddenMcp);
     buildPager('scSessPager', _sessCtrlData, () => loadSessionControl());
   } catch(e) {
     console.error('[prismor] session-ctrl:', e);
@@ -9257,13 +9284,16 @@ function statusPill(item, scoped) {
   if (paused) return '<span class="status-pill status-paused"><span class="status-dot"></span>Paused</span>';
   if (hasScoped) return '<span class="status-pill status-scoped"><span class="status-dot"></span>Scoped</span>';
   if (hasBlocks) return '<span class="status-pill status-blocked"><span class="status-dot"></span>' + n + ' ' + noun + (n === 1 ? '' : 's') + '</span>';
+  if (item.isMcpHandshake) return '<span class="status-pill status-idle" title="MCP gateway startup egress check with no tool calls"><span class="status-dot"></span>Handshake</span>';
   return '<span class="status-pill status-active"><span class="status-dot"></span>Active</span>';
 }
 
-function renderSessionControl(items, workspace) {
+function renderSessionControl(items, workspace, hiddenMcp) {
   const body = document.getElementById('sessCtrlBody');
   if (!items.length) {
-    body.innerHTML = '<div class="empty">No sessions recorded yet. Start an agent in a Prismor-enabled workspace.</div>';
+    body.innerHTML = (hiddenMcp && !_showMcpHandshakes)
+      ? '<div class="empty">No active agent sessions in this window. ' + fmtNum(hiddenMcp) + ' idle MCP connection' + (hiddenMcp === 1 ? ' is' : 's are') + ' hidden · <a href="#" onclick="toggleMcpHandshakes();return false">Show</a></div>'
+      : '<div class="empty">No sessions recorded yet. Start an agent in a Prismor-enabled workspace.</div>';
     return;
   }
   body.innerHTML = items.map((s, i) => {
