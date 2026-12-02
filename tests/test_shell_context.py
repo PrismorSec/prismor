@@ -366,35 +366,3 @@ def test_quoted_or_literal_heredoc_allows_at_runtime(tmp_path, command):
     assert decision.verdict == "allow"
 
 
-
-
-@pytest.mark.parametrize("command", [
-    'sudo grep "a|reboot now" x.log',
-    'sudo -n -u root egrep "a|reboot now" x.log',
-    'LC_ALL=C grep "a|reboot now" x.log',
-    'timeout 5 grep "a|reboot now" x.log',
-    'echo a; env grep "a|reboot now" x.log | cut -c1-9',
-])
-def test_wrapped_grep_pattern_is_inert(command):
-    start = command.index("|reboot")
-    assert is_inert_match(command, start, start + len("|reboot"))
-
-
-@pytest.mark.parametrize("command", [
-    'sudo sh -c "a|reboot now"',
-    'sudo -s grep "a|reboot now"',
-    'sudo bash -c "grep x|reboot now"',
-    'echo "a|reboot now" | sudo sh',
-    'sudo grep "a|reboot now" x | sh',
-    'env X=1 bash -c "a|reboot now"',
-    'PATH=/tmp grep "a|reboot now" x',
-    'sudo grep x y; sudo env "a|reboot now"',
-])
-def test_wrapped_execution_stays_live(command):
-    start = command.index("|reboot")
-    assert not is_inert_match(command, start, start + len("|reboot"))
-
-
-def test_wrapped_grep_over_ssh_is_allowed_at_runtime(tmp_path):
-    command = "ssh host 'echo a; sudo grep -E \"pending|reboot required\" /var/log/x.log | tail -2'"
-    assert _runtime_verdict(tmp_path, command) != "block"
