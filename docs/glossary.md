@@ -7,7 +7,7 @@ links to the page that covers it in depth. New to Prismor? Start with
 ## Agent
 
 An AI coding assistant that can take actions on your computer, such as Claude
-Code, Codex, Cursor or Copilot. Prismor watches what agents do. Each agent
+Code, Codex, Grok Build (Cursor) or Copilot. Prismor watches what agents do. Each agent
 registers itself the first time it runs in a project Prismor protects. See
 [Dashboard: Agents tab](dashboard.md#agents-tab).
 

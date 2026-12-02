@@ -1,7 +1,7 @@
 # Deploy with Microsoft Intune (Windows)
 
 The Prismor Windows package installs a [system install](system-install.md):
-one machine-wide setup that screens every user's Claude Code, Codex, Cursor
+one machine-wide setup that screens every user's Claude Code, Codex, Grok Build (Cursor)
 and Gemini CLI. It carries its own Python, so the device needs nothing else.
 The same folder works for SCCM and for a GPO startup script.
 

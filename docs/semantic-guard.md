@@ -359,7 +359,7 @@ Use `heuristic` in latency-critical CI pipelines. Use `hybrid` everywhere else.
 ## Any agent, any model
 
 The guard runs inside the shared policy engine, so it fires for every surface
-Prismor screens — Claude Code, Codex, Cursor, Windsurf, OpenCode hooks, the MCP
+Prismor screens — Claude Code, Codex, Grok Build (Cursor), Windsurf, OpenCode hooks, the MCP
 gateway, the inference-hook server, and every SDK adapter (LangChain, CrewAI,
 OpenAI Agents, browser-use, …). Only the LLM layer needs a model. OpenAI
 (`gpt-*`, `o*`), Gemini (`gemini/...`) and Anthropic (`claude-*`) ids are called
@@ -437,7 +437,7 @@ settings:
 EOF
 ```
 
-### Cursor / Windsurf / Codex
+### Grok Build (Cursor)  / Windsurf / Codex
 
 The same policy file is shared across all agents. Enable once and it applies to
 every agent Prismor monitors in that workspace.

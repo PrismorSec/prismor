@@ -28,7 +28,7 @@ The surfaces below add a unified inventory
 |---|---|
 | `prismor discover endpoint --all-users` | Local profiles: agents, MCP configs, JetBrains, VS Code-family extensions, WSL homes |
 | `prismor discover jetbrains` | JetBrains IDEs, AI Assistant, Junie, Copilot for JetBrains |
-| `prismor discover extensions` | VS Code, Insiders, vscode-server, Cursor, Windsurf extension directories |
+| `prismor discover extensions` | VS Code, Insiders, vscode-server, Grok Build (Cursor), Windsurf extension directories |
 | `prismor discover wsl` | Running WSL distros only (`wsl.exe -l --running -q`) |
 | `prismor discover inventory` | Whatever `inventory.yaml` lists under `surfaces` |
 
@@ -89,5 +89,5 @@ Items marked `verified: false` in `prismor/runtime/inventory/catalog/` still
 match, with `confidence: unverified`. See the catalog NOTICE and the pull
 request for the list. JetBrains `llm.mcpServers.xml` element names come from
 published user configs; the official help page documents the JSON shape only.
-Cursor and Windsurf extension directories were not confirmed
+Grok Build (Cursor) and Windsurf extension directories were not confirmed
 against a current vendor doc.

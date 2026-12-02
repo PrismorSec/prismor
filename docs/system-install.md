@@ -28,7 +28,7 @@ one token, a use limit and an expiry, redeemed by every machine the script
 runs on.
 
 No user needs to run anything. The next time anyone on the machine starts
-Claude Code, Codex, Cursor or Gemini CLI, its tool calls go through Prismor.
+Claude Code, Codex, Grok Build (Cursor) or Gemini CLI, its tool calls go through Prismor.
 
 ## What it writes
 
@@ -36,7 +36,7 @@ Claude Code, Codex, Cursor or Gemini CLI, its tool calls go through Prismor.
 |---|---|---|---|
 | `/etc/claude-code/managed-settings.d/50-prismor.json` | `/Library/Application Support/ClaudeCode/managed-settings.d/50-prismor.json` | `C:\Program Files\ClaudeCode\managed-settings.d\50-prismor.json` | Claude Code hooks. A drop-in, so an existing `managed-settings.json` is left alone. |
 | `/etc/codex/requirements.toml` | `/etc/codex/requirements.toml` | `C:\ProgramData\OpenAI\Codex\requirements.toml` | Codex managed hooks, with `[features].hooks = true` pinned. Added as a marked block, so an org's own requirements stay as they are. |
-| `/etc/cursor/hooks.json` | `/Library/Application Support/Cursor/hooks.json` | `C:\ProgramData\Cursor\hooks.json` | Cursor enterprise hooks (merged with any already there) |
+| `/etc/cursor/hooks.json` | `/Library/Application Support/Cursor/hooks.json` | `C:\ProgramData\Cursor\hooks.json` | Grok Build (Cursor) enterprise hooks (merged with any already there) |
 | `/etc/gemini-cli/settings.json` | `/Library/Application Support/GeminiCli/settings.json` | `C:\ProgramData\gemini-cli\settings.json` | Gemini CLI system settings (merged) |
 | `/etc/prismor/` | `/Library/Application Support/Prismor/` | `C:\ProgramData\Prismor\` | Marker (`system.json`), rule selection (`policy.yaml`), the hook launcher, the device identity and the org policy cache |
 | systemd `prismor-sync.timer` | launchd `/Library/LaunchDaemons/dev.prismor.system-sync.plist` | scheduled task `Prismor System Sync` (SYSTEM) | Runs `prismor system-sync` every minute |
@@ -56,7 +56,7 @@ repointing `%ProgramData%` changes nothing.
   user sets `[features] hooks = false`. If the org's file already declares
   `[features]` or `[hooks]`, TOML can't hold a second copy, so setup leaves the
   file alone, skips Codex and prints the block to merge by hand.
-- **Cursor** documents enterprise hooks as highest priority, run alongside
+- **Grok Build (Cursor)** documents enterprise hooks as highest priority, run alongside
   the user's, with any deny winning.
 - **Gemini CLI** ranks system settings above user and project settings; its
   docs don't say whether hook lists merge across levels.
