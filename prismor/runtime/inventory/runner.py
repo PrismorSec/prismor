@@ -130,7 +130,18 @@ def _seal(ctx: ScanContext, record: InventoryRecord) -> InventoryRecord:
 
 
 def _dedupe(records: List[InventoryRecord]) -> List[InventoryRecord]:
-    """Prefer a more specific collector when two rows describe one file."""
+    """Prefer a more specific row when two describe one thing."""
+    # AgentCore runs each harness on a runtime it creates and names
+    # ``harness_<harness name>``, and lists that runtime too. Same agent.
+    backing = {
+        (r.location.account, r.location.region, f"harness_{r.name}")
+        for r in records if r.product == "agentcore-harness"
+    }
+    records = [
+        r for r in records
+        if r.product != "agentcore-runtime"
+        or (r.location.account, r.location.region, r.name) not in backing
+    ]
     rank = {
         "endpoint.jetbrains": 3,
         "endpoint.extensions": 3,
