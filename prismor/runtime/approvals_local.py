@@ -55,7 +55,7 @@ SIBLING_HOOK_WINDOW = 5.0  # dual global+project hooks firing on the same call w
 # and only on agents where holding was verified end to end.
 MAX_WAIT = 45
 _HOLD_AGENTS = frozenset({"claude", "codex"})
-_KEEP = 200  # newest records kept; older decided ones are pruned
+_KEEP = 200  # newest finished records kept; pending and approved ones always are
 _CALL_ID_KEYS = ("tool_use_id", "toolUseId", "call_id", "callId", "tool_call_id", "toolCallId")
 _SESSION_ID_KEYS = (
     "session_id", "sessionId", "conversationId", "conversation_id",
@@ -97,16 +97,16 @@ def supports_finding(finding: Dict[str, Any]) -> bool:
 
 
 def approve_command(rid: str) -> str:
-    """Copy-pasteable CLI command to approve ``rid`` in the same store."""
+    """Copy-pasteable CLI command to approve ``rid`` in the same store.
+
+    Always names the store, by absolute path: the person's terminal has its own
+    $PRISMOR_HOME, $HOME and cwd, and any of them can differ from the hook's."""
     base = f"prismor approvals approve {rid}"
-    try:
-        from prismor.runtime.store import relocated_home_env
-        relocated = relocated_home_env().get("PRISMOR_HOME")
-    except Exception:
-        relocated = None
-    if relocated:
-        return f"PRISMOR_HOME={shlex.quote(relocated)} {base}"
-    return base
+    home = _home().absolute()
+    # cmd and PowerShell have no VAR=value prefix: keep the default form runnable.
+    if os.name == "nt" and home == Path.home() / ".prismor":
+        return base
+    return f"PRISMOR_HOME={shlex.quote(str(home))} {base}"
 
 
 def _home() -> Path:
@@ -136,11 +136,12 @@ def _expire(reqs: Dict[str, Dict[str, Any]]) -> None:
             rec["status"] = "expired"
         if rec.get("status") == "approved" and now > float(rec.get("valid_until", 0)):
             rec["status"] = "expired"
-    if len(reqs) > _KEEP:
-        done = sorted((r for r in reqs.values() if r.get("status") != "pending"),
-                      key=lambda r: float(r.get("created", 0)))
-        for rec in done[: len(reqs) - _KEEP]:
-            reqs.pop(rec["id"], None)
+    # Prune finished records only, oldest decision first. Counting pending ones
+    # too dropped an approval the moment it was given once _KEEP were waiting.
+    done = sorted((r for r in reqs.values() if r.get("status") not in ("pending", "approved")),
+                  key=lambda r: float(r.get("used_at") or r.get("decided_at") or r.get("created", 0)))
+    for rec in done[:-_KEEP]:
+        reqs.pop(rec["id"], None)
 
 
 def extract_call_id(payload: Dict[str, Any]) -> str:
