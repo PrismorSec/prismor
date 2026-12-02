@@ -199,7 +199,7 @@ What AI is on this machine, and whether Prismor governs it. It is
 
 The page re-scans every 5 minutes while it is open; **Re-scan** does it now. It
 is read-only. To fix what it finds, run `prismor discover --fix`. Cloud agents
-(`discover aws`, `discover entra`) are not on this page.
+(`discover aws`, `discover entra`, `discover m365`) are not on this page.
 
 ### Policy tab
 

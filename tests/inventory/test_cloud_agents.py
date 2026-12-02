@@ -190,4 +190,4 @@ def test_a_cut_off_list_says_so(tmp_path, monkeypatch):
 
 def test_cloud_surfaces_are_opt_in_and_not_part_of_endpoint():
     assert not {"cloud.aws", "identity.entra"} & set(runner.SURFACES["endpoint"])
-    assert runner.SURFACES["cloud"] == ["cloud.aws", "identity.entra"]
+    assert runner.SURFACES["cloud"] == ["cloud.aws", "identity.entra", "lowcode.m365"]
