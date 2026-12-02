@@ -2667,6 +2667,17 @@ def main(argv: Optional[List[str]] = None) -> None:
         # approval queue owns those), and not where the agent can ask inline -
         # its native prompt is the better surface there.
         _approval_req = None
+        from prismor.runtime.hooks import _is_pre_action as _is_pre_action_appr
+        _is_pre_tool_appr = (
+            _hook_event in ("PreToolUse", "PermissionRequest", "", None)
+            or (_is_pre_action_appr(str(_hook_event or ""))
+                and _hook_event not in ("UserPromptSubmit", "userPromptSubmitted", "beforeSubmitPrompt"))
+        )
+        _base_appr_scope = "project" if getattr(args, "workspace", None) else "global"
+        _hook_appr_scope = (
+            f"{_base_appr_scope}:{_hook_event}"
+            if _hook_event and _hook_event != "PreToolUse" else _base_appr_scope
+        )
         if blocking is not None and not force_observe and not _paused:
             try:
                 from prismor.runtime.contract import verdict_of as _verdict_of
@@ -2680,28 +2691,30 @@ def main(argv: Optional[List[str]] = None) -> None:
                 # On a system install the machine's admin (or the org's
                 # approval queue) decides, not the user whose agent was blocked.
                 if (_v0 in ("block", "step_up") and not _inline_ask
-                        and _hook_event in ("PreToolUse", "", None)
+                        and _is_pre_tool_appr
                         and str(blocking.get("ruleId") or "") not in _SP_IDS
                         and not _ws_scope.is_managed(workspace)
                         and not _si.is_system_managed()):
                     from prismor.runtime import approvals_local as _appr
                     _afp = _appr.fingerprint(args.agent, workspace, payload, event)
-                    _call_id = str(payload.get("tool_use_id") or payload.get("toolUseId") or "")
-                    _granted = _appr.consume(_afp, _call_id)
+                    _call_id = _appr.extract_call_id(payload)
+                    _granted = _appr.consume(_afp, _call_id, hook_scope=_hook_appr_scope)
                     if _granted is None:
                         _wait = _appr.wait_seconds(args.agent)
                         _what = str(event.get("command") or event.get("path") or event.get("url")
                                     or blocking.get("evidence") or normalized.get("toolName") or "")
+                        _tool_name = str(normalized.get("toolName") or _appr.extract_tool_name(payload, event) or "")
                         _approval_req = _appr.request(
                             _afp, agent=args.agent, session_id=str(normalized.get("sessionId") or ""),
                             finding=blocking, summary=_what, waiting_seconds=_wait,
-                            workspace=str(workspace or ""), tool=str(normalized.get("toolName") or payload.get("tool_name") or payload.get("toolName") or ""))
+                            workspace=str(workspace or ""), tool=_tool_name,
+                            call_id=_call_id, hook_scope=_hook_appr_scope)
                         if _wait:
                             _appr.notify(f"Prismor: {args.agent} is waiting",
                                          f"{blocking.get('title')} - prismor approvals approve {_approval_req['id']}")
                             sys.stderr.write(
                                 f"[prismor] waiting {_wait}s for approval: prismor approvals approve {_approval_req['id']}\n")
-                            if _appr.wait(_approval_req["id"], _wait, _call_id):
+                            if _appr.wait(_approval_req["id"], _wait, _call_id, hook_scope=_hook_appr_scope):
                                 _granted = _approval_req
                                 _approval_req = None
                     if _granted is not None:
@@ -2724,13 +2737,20 @@ def main(argv: Optional[List[str]] = None) -> None:
                             pass
             except Exception:
                 _approval_req = None  # approvals are a way out, never a reason to fail
-        elif _hook_event in ("PreToolUse", "", None):
+        elif _is_pre_tool_appr and args.mode == "enforce" and not force_observe and not _paused:
             # The call is running: if it was waiting for a decision (the person
             # allowed it another way, e.g. in the agent's own prompt or with
             # `prismor allow`), close the request so the dashboard stops asking.
+            # Never close from an observe/paused hook or a sibling hook on the
+            # same blocked call — an observe project hook paired with an enforce
+            # global hook would immediately resolve every pending request.
             try:
                 from prismor.runtime import approvals_local as _appr
-                _appr.resolve(_appr.fingerprint(args.agent, workspace, payload, event))
+                _appr.resolve(
+                    _appr.fingerprint(args.agent, workspace, payload, event),
+                    call_id=_appr.extract_call_id(payload),
+                    hook_scope=_hook_appr_scope,
+                )
             except Exception:
                 pass
 
