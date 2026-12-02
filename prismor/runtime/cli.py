@@ -1014,14 +1014,19 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if args.command == "resume":
         from prismor.runtime import pause as _pause
+        _prev_local = _pause._local_state()
+        _had_local_floor = bool(_prev_local and _prev_local.get("floor") is True)
         existed = _pause.clear_paused()
         # An org pause is not ours to lift — clearing the local marker above is
-        # still right (it stops a stale local pause outliving the org one), but
+        # still right (it stops a stale local pause outliving the org one, and
+        # turns floor rules back on if `pause --hard` was active), but
         # enforcement stays off, so say so rather than printing "resumed" over a
         # machine that is still paused.
         _org = _pause.org_state()
         if _org is not None and _org.get("paused"):
             why = f' Reason: "{_org.get("reason")}".' if _org.get("reason") else ""
+            if _had_local_floor:
+                print(f"  {_color('▶  Floor rules are active again', _GREEN)} — cleared your local `pause --hard` floor lift.")
             print(f"  {_color('⏸  Still paused by your organization', _YELLOW)} — this was pushed from the Prismor console.{why}")
             print(f"  {_color('Ask an admin to resume it there; `prismor resume` cannot lift an org pause.', _DIM)}")
             return
@@ -2667,6 +2672,17 @@ def main(argv: Optional[List[str]] = None) -> None:
         # approval queue owns those), and not where the agent can ask inline -
         # its native prompt is the better surface there.
         _approval_req = None
+        from prismor.runtime.hooks import _is_pre_action as _is_pre_action_appr
+        _is_pre_tool_appr = (
+            _hook_event in ("PreToolUse", "PermissionRequest", "", None)
+            or (_is_pre_action_appr(str(_hook_event or ""))
+                and _hook_event not in ("UserPromptSubmit", "userPromptSubmitted", "beforeSubmitPrompt"))
+        )
+        _base_appr_scope = "project" if getattr(args, "workspace", None) else "global"
+        _hook_appr_scope = (
+            f"{_base_appr_scope}:{_hook_event}"
+            if _hook_event and _hook_event != "PreToolUse" else _base_appr_scope
+        )
         if blocking is not None and not force_observe and not _paused:
             try:
                 from prismor.runtime.contract import verdict_of as _verdict_of
@@ -2682,29 +2698,31 @@ def main(argv: Optional[List[str]] = None) -> None:
                 # approval queue) decides, not the user whose agent was blocked.
                 _block_rid = str(blocking.get("ruleId") or "")
                 if (_v0 in ("block", "step_up") and not _inline_ask
-                        and _hook_event in ("PreToolUse", "", None)
+                        and _is_pre_tool_appr
                         and _block_rid not in _SP_IDS
                         and _appr.supports_finding(blocking)
                         and not _ws_scope.is_managed(workspace)
                         and not _si.is_system_managed()):
                     _afp = _appr.fingerprint(args.agent, workspace, payload, event)
-                    _call_id = str(payload.get("tool_use_id") or payload.get("toolUseId") or "")
-                    _granted = _appr.consume(_afp, _call_id)
+                    _call_id = _appr.extract_call_id(payload)
+                    _granted = _appr.consume(_afp, _call_id, hook_scope=_hook_appr_scope)
                     if _granted is None:
                         _wait = _appr.wait_seconds(args.agent)
                         _what = str(event.get("command") or event.get("path") or event.get("url")
                                     or blocking.get("evidence") or normalized.get("toolName") or "")
+                        _tool_name = str(normalized.get("toolName") or _appr.extract_tool_name(payload, event) or "")
                         _approval_req = _appr.request(
                             _afp, agent=args.agent, session_id=str(normalized.get("sessionId") or ""),
                             finding=blocking, summary=_what, waiting_seconds=_wait,
-                            workspace=str(workspace or ""), tool=str(normalized.get("toolName") or payload.get("tool_name") or payload.get("toolName") or ""))
+                            workspace=str(workspace or ""), tool=_tool_name,
+                            call_id=_call_id, hook_scope=_hook_appr_scope)
                         if _wait:
                             _appr_cmd = _appr.approve_command(_approval_req["id"])
                             _appr.notify(f"Prismor: {args.agent} is waiting",
                                          f"{blocking.get('title')} - {_appr_cmd}")
                             sys.stderr.write(
                                 f"[prismor] waiting {_wait}s for approval: {_appr_cmd}\n")
-                            if _appr.wait(_approval_req["id"], _wait, _call_id):
+                            if _appr.wait(_approval_req["id"], _wait, _call_id, hook_scope=_hook_appr_scope):
                                 _granted = _approval_req
                                 _approval_req = None
                     if _granted is not None:
@@ -2727,13 +2745,20 @@ def main(argv: Optional[List[str]] = None) -> None:
                             pass
             except Exception:
                 _approval_req = None  # approvals are a way out, never a reason to fail
-        elif _hook_event in ("PreToolUse", "", None):
+        elif _is_pre_tool_appr and args.mode == "enforce" and not force_observe and not _paused:
             # The call is running: if it was waiting for a decision (the person
             # allowed it another way, e.g. in the agent's own prompt or with
             # `prismor allow`), close the request so the dashboard stops asking.
+            # Never close from an observe/paused hook or a sibling hook on the
+            # same blocked call — an observe project hook paired with an enforce
+            # global hook would immediately resolve every pending request.
             try:
                 from prismor.runtime import approvals_local as _appr
-                _appr.resolve(_appr.fingerprint(args.agent, workspace, payload, event))
+                _appr.resolve(
+                    _appr.fingerprint(args.agent, workspace, payload, event),
+                    call_id=_appr.extract_call_id(payload),
+                    hook_scope=_hook_appr_scope,
+                )
             except Exception:
                 pass
 
@@ -5693,7 +5718,11 @@ def build_parser() -> argparse.ArgumentParser:
     pause_p.add_argument("--hard", action="store_true",
                          help="Lift the floor rules too (destructive commands, secret exfiltration, ...), "
                               "except Prismor's self-protection. Needs a terminal and the unlock password.")
-    pause_hard_p = subparsers.add_parser("pause-hard", help="Pause local ENFORCEMENT indefinitely, until you run `prismor resume` (observe mode stays on)")
+    pause_hard_p = subparsers.add_parser(
+        "pause-hard",
+        help="Pause local ENFORCEMENT indefinitely until `prismor resume` "
+             "(floor rules stay on; use `prismor pause --hard` to lift floor rules)",
+    )
     pause_hard_p.add_argument("--reason", help="Why you're pausing — shown in the console next to the device")
     subparsers.add_parser("resume", help="Resume enforcement after `prismor pause` / `prismor pause-hard`")
 
@@ -7696,7 +7725,11 @@ def _pause_refusal(command: str, workspace: Path, floor: bool = False) -> Option
     if _sys.is_system_managed():
         if _sys.is_admin():
             return None
-        how = "an Administrator shell" if _sys.IS_WINDOWS else f"sudo prismor {command}"
+        inv = f"{command} --hard" if floor else command
+        how = "an Administrator shell" if _sys.IS_WINDOWS else f"sudo prismor {inv}"
+        if floor:
+            return (f"This machine has a system-wide Prismor install; `prismor {inv}` is "
+                    f"admin-only here ({how}).")
         return (f"This machine has a system-wide Prismor install; `prismor {command}` is "
                 f"admin-only here ({how}), or ask your org admin to pause it from the console.")
     if floor:
