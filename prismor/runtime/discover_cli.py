@@ -429,3 +429,31 @@ def discover_keys(workspace: Path, *, as_json: bool = False,
         run_fix({"credentials": records}, workspace=workspace,
                 repo_root=repo_root or Path(__file__).resolve().parent.parent.parent,
                 mode=mode, kinds=("credential",), assume_yes=assume_yes)
+
+
+def discover_live(workspace: Path, *, as_json: bool = False) -> None:
+    """Agents running right now, and whether Prismor hooks them.
+
+    Not part of `all` or the console report: what is running changes by the
+    second, and the signed bundle has to stay reproducible.
+    """
+    agents = _discover.live_agents(workspace)
+    containers = _discover.container_agents()
+    if as_json:
+        print(json.dumps({"live_agents": [asdict(a) | {"shadow": a.shadow} for a in agents],
+                          "containers": [asdict(c) for c in containers]}, indent=2))
+        return
+    print()
+    print(f"  {_c('RUNNING NOW', _BOLD)}")
+    if not agents:
+        print(f"    {_c('no AI coding agent processes found', _DIM)}")
+    for a in agents:
+        badge = _badge(True) if a.managed else (_badge(False) if a.coverable
+                                                else _c("no coverage", _YELLOW))
+        print(f"    {badge:<22} {a.name}{_c(f'  ({a.processes} process' + ('es' if a.processes != 1 else '') + ')', _DIM)}")
+    if containers:
+        print()
+        print(f"  {_c('IN CONTAINERS', _BOLD)}  {_c('host hooks do not reach inside a container', _DIM)}")
+        for c in containers:
+            print(f"    {_c('not hooked', _RED):<22} {c.agent}  {_c(c.container + ' · ' + c.image, _DIM)}")
+    print()

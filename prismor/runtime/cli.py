@@ -5070,7 +5070,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     discover_parser.add_argument(
         "section", nargs="?", default="all",
-        help="Legacy inventories (all/agents/mcp/keys) or an inventory surface "
+        help="Legacy inventories (all/agents/mcp/keys), live (agents running now, "
+             "not part of all) or an inventory surface "
              "(endpoint, jetbrains, extensions, wsl, inventory, or one an installed "
              "plugin adds)",
     )
@@ -6939,7 +6940,7 @@ def _run_discover(args, workspace: Path, repo_root: Path) -> None:
     from prismor.runtime import discover_cli
 
     section = getattr(args, "section", "all") or "all"
-    if section not in {"all", "agents", "mcp", "keys"}:
+    if section not in {"all", "agents", "mcp", "keys", "live"}:
         from prismor.runtime import inventory_cli
         raise SystemExit(inventory_cli.execute(args, workspace))
 
@@ -6954,7 +6955,9 @@ def _run_discover(args, workspace: Path, repo_root: Path) -> None:
         "mode": getattr(args, "fix_mode", "observe"),
     }
 
-    if section == "agents":
+    if section == "live":
+        discover_cli.discover_live(workspace, as_json=as_json)
+    elif section == "agents":
         discover_cli.discover_agents(workspace, as_json=as_json, **fix_kw)
     elif section == "mcp":
         discover_cli.discover_mcp(workspace, as_json=as_json,
