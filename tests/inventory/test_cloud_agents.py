@@ -1,0 +1,130 @@
+"""Cloud-hosted agents: AWS Bedrock / AgentCore (CLI) and Entra agent identities (Graph)."""
+from __future__ import annotations
+
+import base64
+import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+from prismor.runtime.inventory import runner
+from prismor.runtime.inventory.context import HttpResult, ScanContext
+
+
+def _ctx(tmp_path, settings=None, **kw) -> ScanContext:
+    base = dict(os_name="linux", workspace=tmp_path, org_salt="s", hostname="h", machine_id="m",
+                now=datetime(2026, 12, 2, tzinfo=timezone.utc), settings=settings or {})
+    base.update(kw)
+    return ScanContext(**base)
+
+
+def _cli(responses, calls=None):
+    """Fake `aws`: responses maps (service, operation) -> dict, or an int exit code / (code, stderr)."""
+    def run(argv, *, timeout=30, cwd=None):
+        if calls is not None:
+            calls.append(list(argv))
+        got = responses.get((argv[1], argv[2]))
+        if isinstance(got, dict):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(got).encode(), stderr=b"")
+        code, err = got if isinstance(got, tuple) else (got or 255, b"")
+        return SimpleNamespace(returncode=code, stdout=b"", stderr=err)
+    return run
+
+
+AWS = {"cloud": {"aws": {"regions": ["us-east-1"]}}}
+
+
+def test_aws_lists_bedrock_agents_and_agentcore_runtimes(tmp_path):
+    calls = []
+    run = _cli({
+        ("sts", "get-caller-identity"): {"Account": "123456789012"},
+        ("bedrock-agent", "list-agents"): {"agentSummaries": [
+            {"agentId": "A1", "agentName": "support-bot", "agentStatus": "PREPARED",
+             "guardrailConfiguration": {"guardrailIdentifier": "g"}},
+            {"agentId": "A2", "agentName": "ops-bot", "agentStatus": "PREPARED"}]},
+        ("bedrock-agentcore-control", "list-agent-runtimes"): {"agentRuntimes": [
+            {"agentRuntimeId": "R1", "agentRuntimeName": "coder", "status": "READY",
+             "agentRuntimeArn": "arn:aws:bedrock-agentcore:us-east-1:1:runtime/R1", "agentRuntimeVersion": "3"}]},
+    }, calls)
+    rows = [r for r in runner.run(["aws"], _ctx(tmp_path, AWS, run=run)) if r.kind == "cloud_agent"]
+    by = {r.name: r for r in rows}
+    assert set(by) == {"support-bot", "ops-bot", "coder"}
+    assert by["ops-bot"].attributes["no_guardrail"] is True
+    assert [s["id"] for s in by["ops-bot"].risk.signals] == ["NO_GUARDRAIL"]
+    assert by["support-bot"].risk.signals == []
+    assert by["coder"].version == "3" and by["coder"].location.account == "123456789012"
+    assert not by["coder"].governance.coverable
+    assert all("--region" not in c or "us-east-1" in c for c in calls)
+
+
+def test_aws_does_nothing_without_configuration(tmp_path):
+    calls = []
+    rows = list(runner.run(["aws"], _ctx(tmp_path, {}, run=_cli({}, calls))))
+    assert calls == []                                  # no credentialed call without opt-in
+    assert [r.attributes["error_code"] for r in rows] == ["not_configured"]
+
+
+def test_aws_failures_become_one_diagnostic_each_and_never_carry_stderr(tmp_path):
+    run = _cli({
+        ("sts", "get-caller-identity"): 255,
+        ("bedrock-agent", "list-agents"): (254, b"AccessDeniedException: arn:aws:iam::1:user/bob SECRETDETAIL"),
+        ("bedrock-agentcore-control", "list-agent-runtimes"): (255, b"timeout"),
+    })
+    rows = list(runner.run(["aws"], _ctx(tmp_path, AWS, run=run)))
+    diags = [r for r in rows if r.kind == "diagnostic"]
+    assert [d.attributes["error_code"] for d in diags] == ["auth", "unavailable"]
+    assert "SECRETDETAIL" not in json.dumps([r.to_dict() for r in rows])
+
+
+def test_aws_dry_run_makes_no_call(tmp_path):
+    calls = []
+    list(runner.run(["aws"], _ctx(tmp_path, AWS, run=_cli({}, calls), dry_run=True)))
+    assert calls == []
+
+
+def _token(tid="tenant-1"):
+    body = base64.urlsafe_b64encode(json.dumps({"tid": tid}).encode()).rstrip(b"=").decode()
+    return f"h.{body}.s"
+
+
+def _http(pages, seen=None):
+    def http(method, url, *, headers=None, body=None, timeout=30):
+        if seen is not None:
+            seen.append((url, dict(headers or {})))
+        status, payload = pages.pop(0)
+        return HttpResult(status, {}, json.dumps(payload).encode())
+    return http
+
+
+ENTRA = {"cloud": {"entra": {"token_env": "PRISMOR_TEST_ENTRA"}}}
+
+
+def test_entra_pages_through_graph_and_labels_the_tenant(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRISMOR_TEST_ENTRA", _token())
+    seen = []
+    http = _http([
+        (200, {"value": [{"id": "1", "displayName": "Sales agent", "agentIdentityBlueprintId": "b1",
+                          "accountEnabled": True}],
+               "@odata.nextLink": "https://graph.microsoft.com/beta/next"}),
+        (200, {"value": [{"id": "2", "displayName": "HR agent"}],
+               "@odata.nextLink": "https://evil.example/steal"}),   # foreign host: never followed
+    ], seen)
+    rows = [r for r in runner.run(["entra"], _ctx(tmp_path, ENTRA, http=http)) if r.kind == "agent_identity"]
+    assert [r.name for r in rows] == ["Sales agent", "HR agent"]
+    assert rows[0].location.tenant_id == "tenant-1" and rows[0].attributes["blueprint_id"] == "b1"
+    assert len(seen) == 2 and all("graph.microsoft.com" in u for u, _ in seen)
+    assert seen[0][0].endswith("microsoft.graph.agentIdentity?$top=100")
+
+
+def test_entra_refusal_and_missing_token_are_auth_diagnostics(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRISMOR_TEST_ENTRA", _token())
+    rows = list(runner.run(["entra"], _ctx(tmp_path, ENTRA, http=_http([(403, {})]))))
+    assert [r.attributes["error_code"] for r in rows] == ["auth"]
+    monkeypatch.delenv("PRISMOR_TEST_ENTRA")
+    rows = list(runner.run(["entra"], _ctx(tmp_path, ENTRA, http=_http([]))))
+    assert [r.attributes["error_code"] for r in rows] == ["auth"]
+    assert [r.attributes["error_code"] for r in runner.run(["entra"], _ctx(tmp_path, {}))] == ["not_configured"]
+
+
+def test_cloud_surfaces_are_opt_in_and_not_part_of_endpoint():
+    assert not {"cloud.aws", "identity.entra"} & set(runner.SURFACES["endpoint"])
+    assert runner.SURFACES["cloud"] == ["cloud.aws", "identity.entra"]

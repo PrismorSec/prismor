@@ -1,7 +1,7 @@
 # MCP Gateway
 
 `prismor mcp-gateway` is a single MCP connector that fronts **all** of your MCP
-servers. Your agent (Claude Code, Cursor, Claude Desktop — any MCP client) is
+servers. Your agent (Claude Code, Grok Build (Cursor), Claude Desktop or any other MCP client) is
 configured with one MCP server: Prismor. The gateway aggregates your real
 servers behind it and becomes the enforcement point for every tool call:
 
@@ -96,7 +96,7 @@ prismor mcp-gateway uninstall     # restores the original .mcp.json
 ```
 
 `--all` migrates every config `prismor discover` can find — Claude Desktop,
-Cursor, Windsurf, VS Code, Cline — not just the workspace's own `.mcp.json`.
+Grok Build (Cursor), Windsurf, VS Code, Cline — not just the workspace's own `.mcp.json`.
 It handles any JSON config declaring servers under `mcpServers` or `servers`
 (VS Code's spelling), preserves everything outside that block verbatim, and
 writes a `.bak` alongside each file before changing it.
@@ -563,6 +563,13 @@ downstream server name** — so existing matchers work unchanged: trifecta tag
 defaults (`mcp__*__send_email`), org tool denies, tool-tag rules pushed from
 the control plane, and the console's tool inventory. One gateway process is
 one Prismor session; the trifecta ledger spans your whole agent session.
+
+## Allowing only known servers
+
+Set [`settings.mcp_servers`](mcp-allowlist.md) to allow
+servers by URL, package or exact command. The gateway checks each server before
+it starts the process or connects, so a server that is not on the list never
+runs. The `prismor_gateway_status` tool gives the reason.
 
 ## Tool definitions are checked before the model reads them
 

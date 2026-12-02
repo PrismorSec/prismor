@@ -333,6 +333,7 @@ _DEFAULT_FIELDS: Dict[str, List[str]] = {
     "mcp_repeat": ["content"],
     "spend_budget": ["content"],
     "model_policy": ["content"],
+    "mcp_allowlist": ["content"],
     "shell": ["command"],
     "file_read": ["path"],
     "file_write": ["path"],
@@ -1557,6 +1558,11 @@ class PolicyEngine:
         self.models: Optional[Dict[str, Any]] = None
         self.spend_budgets: Optional[List[Dict[str, Any]]] = None
         self.spend_error: Optional[str] = None
+        # settings.mcp_servers (see mcp_allowlist.py); same handling.
+        self.mcp_servers: Optional[Dict[str, Any]] = None
+        self.mcp_servers_error: Optional[str] = None
+        #: Rules a repo's policy may neither change nor allowlist.
+        self._project_locked_rule_ids: set[str] = set()
         self.mcp_tool_repeat_limits: Dict[str, Dict[str, int]] = {}
         self.mcp_tool_repeat_limits_error: Optional[str] = None
         self.mcp_tool_repeat_limits_source = "default"
@@ -1745,8 +1751,24 @@ class PolicyEngine:
                 # previous rate rules while leaving their settings behind.
                 self.rate_limit_error = "; ".join(_rate_errors)
                 return
+        # A repo may bring its own MCP allow list, but not replace or switch off
+        # the one the user or the machine's admin already set.
+        if source == "project" and settings.get("mcp_servers") is not None:
+            self._project_locked_rule_ids.add("mcp-server-not-allowed")
+        # The org layer comes last, so undo what the local layers already did.
+        if source == "remote" and _layer_settings.get("mcp_servers") is not None:
+            _rid = "mcp-server-not-allowed"
+            self._org_rule_ids.add(_rid)
+            if (rules_by_id.get(_rid) or {}).get("_layer") in _LOCAL_LAYERS:
+                rules_by_id[_rid] = self._drop_local_loosening(rules_by_id[_rid], {"id": _rid})
+            if isinstance(settings.get("rule_exemptions"), list):
+                settings["rule_exemptions"] = _without_exemptions(settings["rule_exemptions"], {_rid})
         for rule in override_raw.get("rules", []) or []:
             rule_id = rule.get("id", "")
+            if source == "project" and rule_id in self._project_locked_rule_ids:
+                sys.stderr.write(f"[prismor] Ignoring the project policy's change to '{rule_id}' "
+                                 "(settings.mcp_servers is set in an earlier policy layer)\n")
+                continue
             default = rules_by_id.get(rule_id)
             # A rule is floor-protected if its own id is hand-listed OR its
             # default category is one of the core block categories — matching
@@ -1878,6 +1900,18 @@ class PolicyEngine:
                 "(only the console may set a device to observe)\n"
             )
             override_settings.pop("device_mode", None)
+        if source == "project" and isinstance(override_settings.get("rule_exemptions"), list):
+            override_settings["rule_exemptions"] = _without_exemptions(
+                override_settings["rule_exemptions"], self._project_locked_rule_ids)
+        # Admin-granted, from the signed bundle. A repo must not exempt itself.
+        if source != "remote" and "repo_exemptions" in override_settings:
+            sys.stderr.write(f"[prismor] Ignoring settings.repo_exemptions from the {source} policy layer "
+                             "(only the signed org policy may set it)\n")
+            override_settings.pop("repo_exemptions")
+        if "mcp_servers" in override_settings and source == "project" and self._project_locked_rule_ids:
+            sys.stderr.write("[prismor] Ignoring settings.mcp_servers from the project policy layer "
+                             "(already set in an earlier policy layer)\n")
+            override_settings.pop("mcp_servers")
         # Identity config names the issuer whose tokens Prismor believes. From a
         # repo or local file it would let whoever writes that file mint users
         # and roles, so only the signed org policy may set it.
@@ -2174,6 +2208,11 @@ class PolicyEngine:
             else:
                 setattr(self, _key, settings[_key])
         self.spend_error = "; ".join(_spend_errors) or None
+        if settings.get("mcp_servers") is not None:
+            from prismor.runtime import mcp_allowlist as _mcp_allowlist
+            self.mcp_servers_error = "; ".join(_mcp_allowlist.validate(settings["mcp_servers"])) or None
+            if not self.mcp_servers_error:
+                self.mcp_servers = settings["mcp_servers"]
         self.mcp_tool_repeat_limits = settings.get("mcp_tool_repeat_limits", {})
         # Org per-agent controls (kill-switch / forced mode / IAM profile per
         # named agent) from the verified signed remote policy. Only populated on
@@ -4613,7 +4652,8 @@ class PolicyEngine:
                 continue
             # A local exception can't excuse a rule the org enforces. That takes
             # an org exemption, which the console grants and records.
-            if entry.source in _LOCAL_LAYERS and rule_id in self._org_rule_ids:
+            if ((entry.source in _LOCAL_LAYERS and rule_id in self._org_rule_ids)
+                    or (entry.source == "project" and rule_id in self._project_locked_rule_ids)):
                 continue
             # A `rule_ids: ["*"]` or match-anything entry blanks every floor and
             # self-protection finding. Those rules stay pinned; a named allow
@@ -6230,6 +6270,12 @@ _VALID_EVENT_TYPES: frozenset[str] = frozenset(set(_DEFAULT_FIELDS) | {"mcp"})
 _VALID_FIELDS: frozenset[str] = frozenset(_extract_fields({}))
 
 
+def _without_exemptions(exemptions: List[Any], rule_ids: set[str]) -> List[Any]:
+    """``rule_exemptions`` minus those that relax one of ``rule_ids``."""
+    return [e for e in exemptions if not (isinstance(e, dict) and e.get("ruleId") in rule_ids
+                                          and e.get("action") != "deny")]
+
+
 def validate_policy(path: Path) -> List[str]:
     """Validate a policy YAML file. Returns a list of error messages (empty = valid)."""
     errors: List[str] = []
@@ -6266,6 +6312,9 @@ def validate_policy(path: Path) -> List[str]:
                          ("spend_budgets", _budgets.validate_budgets)):
         if (raw.get("settings") or {}).get(_key) is not None:
             errors.extend(_check(raw["settings"][_key]))
+    if (raw.get("settings") or {}).get("mcp_servers") is not None:
+        from prismor.runtime import mcp_allowlist as _mcp_allowlist
+        errors.extend(_mcp_allowlist.validate(raw["settings"]["mcp_servers"]))
 
     named, cond_errors = compile_named_conditions((raw.get("settings") or {}).get("conditions"))
     errors.extend(cond_errors)

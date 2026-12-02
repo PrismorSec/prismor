@@ -1659,3 +1659,119 @@ def _coverage(agents_total: int, agents_shadow: int,
         return None
     shadow = agents_shadow + mcp_shadow + creds_shadow
     return int(round(100.0 * (total - shadow) / total))
+
+
+# ── live probe: what is running right now ────────────────────────────────────
+#
+# `discover` answers from files, which is what keeps the signed attestation
+# bundle reproducible. Who is running right now varies by the second and by
+# shell, so it lives here, behind its own section (`discover live`), and is
+# never folded into the report or the bundle.
+
+#: Interpreters whose first non-flag argument is the program actually run.
+_INTERPRETERS = {"node", "nodejs", "bun", "deno", "python", "python3", "uv", "uvx", "npx"}
+
+
+@dataclass
+class LiveAgentRecord:
+    """An AI coding agent with a process running on this machine now."""
+
+    id: str
+    name: str
+    #: how many matching processes (IDE agents run helpers, so >1 is normal)
+    processes: int = 0
+    managed: bool = False
+    coverable: bool = True
+
+    @property
+    def shadow(self) -> bool:
+        return self.coverable and not self.managed
+
+
+@dataclass
+class ContainerAgentRecord:
+    """A running container whose image or command is an AI coding agent.
+
+    Hooks on the host cannot reach inside a container, so none of these is
+    governed by the host's Prismor install.
+    """
+
+    container: str
+    image: str
+    agent: str
+
+
+def _program(command: str) -> str:
+    """Lowercase program name of a ``ps`` command line, looking past an
+    interpreter (``node /x/bin/gemini`` is gemini)."""
+    tokens = command.split()
+    for i, token in enumerate(tokens[:4]):
+        base = os.path.basename(token).lower().removesuffix(".exe")
+        if i == 0 and base in _INTERPRETERS:
+            continue
+        if token.startswith("-"):
+            continue
+        for ext in _SCRIPT_EXT:
+            base = base.removesuffix(ext)
+        return base
+    return ""
+
+
+def live_agents(workspace: Path) -> List[LiveAgentRecord]:
+    """Agents with a running process, and whether Prismor hooks them.
+
+    Matching is on the program name only, so a shell that merely mentions
+    ``claude`` in an argument does not count.
+    """
+    by_binary = {b: agent_id for agent_id, bins in _AGENT_BINARIES.items() for b in bins}
+    counts: Dict[str, int] = {}
+    me = str(os.getpid())
+    for pid, _ppid, _rss, command in _ps_rows():
+        agent_id = by_binary.get(_program(command))
+        if agent_id and pid != me:
+            counts[agent_id] = counts.get(agent_id, 0) + 1
+    if not counts:
+        return []
+    installed = {a.id: a for a in discover_agents(workspace)}
+    records = []
+    for agent_id, n in sorted(counts.items()):
+        known = installed.get(agent_id)
+        records.append(LiveAgentRecord(
+            id=agent_id,
+            name=known.name if known else agent_id,
+            processes=n,
+            managed=bool(known and known.managed),
+            coverable=known.coverable if known else True,
+        ))
+    return records
+
+
+def container_agents() -> List[ContainerAgentRecord]:
+    """Running Docker containers whose image or command names an agent.
+
+    ``[]`` where docker is absent or not answering: this is a best-effort
+    probe, and a stopped daemon must not fail the command.
+    """
+    if not shutil.which("docker"):
+        return []
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["docker", "ps", "--no-trunc", "--format", "{{.Names}}\t{{.Image}}\t{{.Command}}"],
+            capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    by_binary = {b: agent_id for agent_id, bins in _AGENT_BINARIES.items() for b in bins}
+    found = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        name, image, command = parts[0], parts[1], parts[2].strip('"')
+        # Whole words only: `cn` (continue) must not match `scan` or `cnn`.
+        words = set(re.split(r"[^a-z0-9]+", f"{image.split(':')[0]} {command}".lower()))
+        for binary, agent_id in by_binary.items():
+            if binary in words:
+                found.append(ContainerAgentRecord(container=name, image=image, agent=agent_id))
+                break
+    return found

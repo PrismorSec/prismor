@@ -12,7 +12,8 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 from prismor.runtime.inventory import correlate, risk
 from prismor.runtime.inventory.collectors import (
-    endpoint_core, endpoint_jetbrains, endpoint_wsl, ide_extensions,
+    cloud_aws, cloud_entra, endpoint_apps, endpoint_browser, endpoint_core, endpoint_jetbrains, endpoint_wsl,
+    ide_extensions,
 )
 from prismor.runtime.inventory.context import ScanContext, machine_id_default, os_name_default
 from prismor.runtime.inventory.ids import record_id, scope_key_endpoint
@@ -25,16 +26,27 @@ _COLLECTORS: Dict[str, Collector] = {
     endpoint_jetbrains.SURFACE: endpoint_jetbrains.collect,
     ide_extensions.SURFACE: ide_extensions.collect,
     endpoint_wsl.SURFACE: endpoint_wsl.collect,
+    endpoint_apps.SURFACE: endpoint_apps.collect,
+    endpoint_browser.SURFACE: endpoint_browser.collect,
+    cloud_aws.SURFACE: cloud_aws.collect,
+    cloud_entra.SURFACE: cloud_entra.collect,
 }
 
 SURFACES = {
     "endpoint": [
         endpoint_core.SURFACE, endpoint_jetbrains.SURFACE,
         ide_extensions.SURFACE, endpoint_wsl.SURFACE,
+        endpoint_apps.SURFACE, endpoint_browser.SURFACE,
     ],
     "jetbrains": [endpoint_jetbrains.SURFACE],
     "extensions": [ide_extensions.SURFACE],
     "wsl": [endpoint_wsl.SURFACE],
+    "apps": [endpoint_apps.SURFACE],
+    "browser": [endpoint_browser.SURFACE],
+    # Credentialed and opt-in: never part of `endpoint`.
+    "aws": [cloud_aws.SURFACE],
+    "entra": [cloud_entra.SURFACE],
+    "cloud": [cloud_aws.SURFACE, cloud_entra.SURFACE],
 }
 
 #: Entry-point group for collectors shipped outside this package. Each entry

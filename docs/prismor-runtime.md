@@ -175,9 +175,11 @@ With no `fields:`, a rule matches the full `mcp__server__tool` tag, which is wha
 
 #### What it doesn't cover yet
 
-Two limits to know before you lean on this.
+Three limits to know before you lean on this.
 
-**Agent coverage.** Prismor tags MCP calls for Claude, Copilot, Codex, Grok, Kiro, Windsurf, Qwen Code, Continue CLI, and Antigravity. Cursor, Hermes, OpenClaw, Crush, OpenHands, and Goose don't tag them yet, so an `mcp` rule stays silent on those six. If your team runs one of them, the rule won't fire and nothing tells you it didn't.
+**Names.** These rules match the name a server was given, not what it runs. To allow only servers you know, use [Allowed MCP servers](mcp-allowlist.md).
+
+**Agent coverage.** Prismor tags MCP calls for Claude, Copilot, Codex, Grok, Windsurf, Cursor, Gemini CLI, OpenCode, Qwen Code, Continue CLI, and Antigravity. Kiro, Hermes, OpenClaw, Crush, OpenHands, and Goose don't tag them yet, so an `mcp` rule stays silent on those six. If your team runs one of them, the rule won't fire and nothing tells you it didn't. Grok, Windsurf, Cursor, Gemini CLI, OpenCode and Antigravity keep their own tool names, so a `^mcp__` pattern misses there: match on `fields: [mcp_server]` or `[mcp_tool]`.
 
 **Where approval actually prompts.** Only Claude, Copilot, Qwen Code, and Antigravity have an inline approval surface (Qwen's hooks are Claude-Code-shaped and its `hookSpecificOutput.permissionDecision` also documents an `"ask"` value; Antigravity gets `"force_ask"`, which prompts even when the user chose "Always Allow"), so `step_up` shows a real "ask" prompt there. On Codex, Grok, Kiro, Windsurf, Crush, OpenHands, Continue CLI, and Goose there's nowhere to draw the prompt, so the open-source runtime fails the call closed: it blocks instead of asking, which is the safe direction, but the human never sees the question. The enterprise build adds an async approval queue for exactly this case: the held action is posted to the control plane, an admin approves or denies it from the console (Approvals tab), and the agent blocks on that decision — failing closed on timeout, denial, or a network error. The runtime primitive is `await_step_up` (see [audit-trail.md](audit-trail.md)). The LangChain, CrewAI, browser-use, and OpenAI Agents adapters route a headless `step_up` through it automatically; the async surfaces use `await_step_up_async`, which runs the wait in a worker thread so a pending approval never stalls the event loop the agent is running on. The other framework adapters treat `step_up` as a deny.
 
@@ -354,6 +356,12 @@ dashboard Logs page shows spend today and this month, each budget's use, and
 per model the requests, tokens, cost and median latency (proxy calls only).
 An invalid `models` or `spend_budgets` value is dropped. It then reports
 `spend-budget-unavailable` and does not pass calls without a check.
+
+## Allowed MCP servers
+
+`settings.mcp_servers` allows MCP servers by URL, package or exact command, and
+refuses every other one. A server cannot get in by taking an allowed name. See
+[Allowed MCP servers](mcp-allowlist.md).
 
 ## Semantic Guard
 

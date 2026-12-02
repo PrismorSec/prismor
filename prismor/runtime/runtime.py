@@ -444,6 +444,7 @@ def evaluate_tool_call(
     rate_scope: Optional[ratelimit.Scope] = None,
     mcp_repeat_call: Optional[tuple[str, str, str]] = None,
     extra_findings: Sequence[Dict[str, Any]] = (),
+    mcp_spec: Optional[Any] = None,
 ) -> Decision:
     """Evaluate one normalized tool-call ``event`` against active policy.
 
@@ -869,6 +870,30 @@ def evaluate_tool_call(
                 _f["remediation"] = ("Inspect `prismor spend status`; ask the operator to raise the "
                                      "budget or allow the model.")
                 findings.append(_f)
+
+    # Allowed MCP servers (mcp_allowlist.py). ``mcp_spec`` is the gateway's own
+    # record of the server; a hook call carries only its name, looked up in the
+    # agent's config. Never taken from the event, which a caller can write.
+    _mcp_name = str(event.get("mcp_server") or getattr(mcp_spec, "name", "") or "")
+    if (_mcp_name and mcp_repeat_call is None
+            and (engine.mcp_servers is not None or engine.mcp_servers_error)
+            and _is_pre_action(str(event.get("agent_event") or ""))
+            and event.get("agent_event") != "PreCheck"):
+        from prismor.runtime import mcp_allowlist as _mcp_allowlist
+        _mcp_report = _mcp_allowlist.report(
+            engine.mcp_servers, engine.mcp_servers_error, server=_mcp_name,
+            tool=str(event.get("mcp_tool") or ""), agent=str(event.get("agent") or agent),
+            workspace=workspace, meta=meta, spec=mcp_spec)
+        for _f in engine.evaluate(
+                {"type": "mcp_allowlist", "agent_event": "PreToolUse",
+                 "content": json.dumps(_mcp_report, sort_keys=True)},
+                _session_seq, session_id=session_id, subject=subject,
+                rate_context=_mcp_report, trace=_trace):
+            _what = f" ({_mcp_report['identity']})" if _mcp_report["identity"] else ""
+            _f["evidence"] = f"{_mcp_name}{_what}: {_mcp_report['reason']}"
+            _f["reason"] = f"{_f.get('title') or 'MCP server not allowed'}: {_f['evidence']}"
+            _f["remediation"] = "Ask the policy owner to add this server to settings.mcp_servers.allow."
+            findings.append(_f)
 
     # A multi-file patch is one event with one `path`; every other file it
     # touches gets the path rules too. Content is dropped so the content rules,

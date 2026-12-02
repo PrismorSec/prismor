@@ -193,7 +193,7 @@ self-protection rules; the dashboard write API is one of the guarded routes.
 ### Agents tab
 
 The **Agents** tab manages every agent that has run in a Prismor-enabled
-workspace (Claude Code, Codex, Cursor, … — they auto-register on first run):
+workspace (Claude Code, Codex, Grok Build (Cursor) and others; they auto-register on first run):
 
 - **Enabled toggle** — the per-agent kill switch. Off = every tool call from
   that agent is denied with a CRITICAL `agent-disabled` finding.
