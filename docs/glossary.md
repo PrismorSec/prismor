@@ -80,7 +80,8 @@ instead of its own observe or enforce override. See [Dashboard: Agents tab](dash
 
 A separate program that gives an agent extra tools, for example to talk to
 GitHub or a database. MCP stands for Model Context Protocol. Prismor can sit in
-front of MCP servers and check each call. See [MCP gateway](mcp-gateway.md).
+front of MCP servers and check each call. See [MCP gateway](mcp-gateway.md). You
+can also list the servers you allow: see [Allowed MCP servers](mcp-allowlist.md).
 
 ## Mode
 

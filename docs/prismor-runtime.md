@@ -175,9 +175,11 @@ With no `fields:`, a rule matches the full `mcp__server__tool` tag, which is wha
 
 #### What it doesn't cover yet
 
-Two limits to know before you lean on this.
+Three limits to know before you lean on this.
 
-**Agent coverage.** Prismor tags MCP calls for Claude, Copilot, Codex, Grok, Kiro, Windsurf, Qwen Code, Continue CLI, and Antigravity. Cursor, Hermes, OpenClaw, Crush, OpenHands, and Goose don't tag them yet, so an `mcp` rule stays silent on those six. If your team runs one of them, the rule won't fire and nothing tells you it didn't.
+**Names.** These rules match the name a server was given, not what it runs. To allow only servers you know, use [Allowed MCP servers](mcp-allowlist.md).
+
+**Agent coverage.** Prismor tags MCP calls for Claude, Copilot, Codex, Grok, Windsurf, Cursor, Gemini CLI, OpenCode, Qwen Code, Continue CLI, and Antigravity. Kiro, Hermes, OpenClaw, Crush, OpenHands, and Goose don't tag them yet, so an `mcp` rule stays silent on those six. If your team runs one of them, the rule won't fire and nothing tells you it didn't. Grok, Windsurf, Cursor, Gemini CLI, OpenCode and Antigravity keep their own tool names, so a `^mcp__` pattern misses there: match on `fields: [mcp_server]` or `[mcp_tool]`.
 
 **Where approval actually prompts.** Only Claude, Copilot, Qwen Code, and Antigravity have an inline approval surface (Qwen's hooks are Claude-Code-shaped and its `hookSpecificOutput.permissionDecision` also documents an `"ask"` value; Antigravity gets `"force_ask"`, which prompts even when the user chose "Always Allow"), so `step_up` shows a real "ask" prompt there. On Codex, Grok, Kiro, Windsurf, Crush, OpenHands, Continue CLI, and Goose there's nowhere to draw the prompt, so the open-source runtime fails the call closed: it blocks instead of asking, which is the safe direction, but the human never sees the question. The enterprise build adds an async approval queue for exactly this case: the held action is posted to the control plane, an admin approves or denies it from the console (Approvals tab), and the agent blocks on that decision — failing closed on timeout, denial, or a network error. The runtime primitive is `await_step_up` (see [audit-trail.md](audit-trail.md)). The LangChain, CrewAI, browser-use, and OpenAI Agents adapters route a headless `step_up` through it automatically; the async surfaces use `await_step_up_async`, which runs the wait in a worker thread so a pending approval never stalls the event loop the agent is running on. The other framework adapters treat `step_up` as a deny.
 
@@ -357,81 +359,9 @@ An invalid `models` or `spend_budgets` value is dropped. It then reports
 
 ## Allowed MCP servers
 
-A tool name such as `mcp__github__create_issue` carries only the label someone
-gave the server. Any server can be labelled `github`. `mcp_servers` allows
-servers by what they run or connect to, and refuses every other one:
-
-```yaml
-version: "1.0"
-settings:
-  mcp_servers:
-    allow:
-      - url: https://mcp.linear.app/*            # a final /* is the only wildcard
-      - url: https://api.githubcopilot.com/mcp
-      - npm: "@modelcontextprotocol/server-filesystem"
-      - npm: "@playwright/mcp@1.2.3"             # this version only
-      - pypi: mcp-server-fetch
-      - command: ["/usr/local/bin/acme-mcp", "serve"]
-      - connector: claude.ai Gmail               # no config on this machine
-rules:
-  - id: mcp-server-not-allowed
-    mode: enforce
-```
-
-Without the setting, any server is allowed. An empty list allows none. An
-invalid value refuses every MCP call until it is fixed (`prismor policy
-validate` shows the problem). Start with `mode: observe` to see which servers
-your agents use before you block.
-
-| Entry | Matches |
-| --- | --- |
-| `url` | Scheme, host, port and path. The query string is ignored. Also matches `npx mcp-remote <url>`. |
-| `npm` | `npx [-y] <package>`. Without a version, any published version or tag. |
-| `pypi` | `uvx <package>`, the same way. |
-| `command` | The exact program and arguments. Use it for `docker run`, `bunx`, `pnpm dlx`, `uvx --from` and `cmd /c npx`. |
-| `connector` | The name only, and only when no definition of that name is on this machine: hosted connectors and servers built into the agent's app. |
-
-A package name counts only when it is a plain registry name. An npm alias
-(`x@npm:y`), a Git, URL or file source, `--registry`, `--package`, or a path to
-another `npx` does not match. A server is also refused when its `env` sets a
-variable that can change what runs, such as `PATH`, `NODE_OPTIONS`,
-`LD_PRELOAD`, `npm_config_*` or `UV_*`.
-
-Arguments after an allowed package are not checked. Do not allow a package
-whose job is to start or connect to other servers (`@smithery/cli`,
-`supergateway`, `mcp-proxy`): its arguments choose the server. Allow the exact
-`command` instead.
-
-Where each check runs:
-
-- **MCP gateway.** It checks a server before it starts the process or connects,
-  and again on each call. A refused server never runs.
-- **Hooks.** They check each MCP tool call. The agent has already started the
-  server by then, so a hook stops the calls and not the process. Prismor looks
-  the name up in the config files of the agent that made the call. If several
-  definitions have that name, each must be allowed.
-
-Hooks identify MCP servers for Claude Code, Codex, Cursor, Windsurf, Copilot,
-Gemini CLI, Antigravity, OpenCode and Qwen Code. For Grok and Continue, Prismor
-does not read their MCP config, so only `connector` entries match. Kiro, Crush,
-OpenHands, Goose, Hermes and OpenClaw calls do not name the server in a form
-Prismor reads, so this check does not cover them; route their servers through
-the gateway. The LLM proxy does not run this check.
-
-A repository's `.prismor/policy.yaml` cannot replace a list set in
-`~/.prismor/policy.yaml` or by the machine's admin, change the rule's mode, or
-add an exception to it. The signed organization
-policy replaces both, and the same protection then applies against every local
-policy file.
-
-Known limits:
-
-- Hooks cannot see servers passed on the command line (`claude --mcp-config`).
-  Such a server can reuse the name of an allowed one.
-- Hooks read the config as it is at the time of the call. A server started
-  before an edit keeps running the old command.
-- A package entry says which package is asked for. `npx` can still take it from
-  a local `node_modules`, or from the registry in the project's `.npmrc`.
+`settings.mcp_servers` allows MCP servers by URL, package or exact command, and
+refuses every other one. A server cannot get in by taking an allowed name. See
+[Allowed MCP servers](mcp-allowlist.md).
 
 ## Semantic Guard
 

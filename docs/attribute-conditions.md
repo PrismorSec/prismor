@@ -44,7 +44,7 @@ they all go through one [decision contract](decision-contract.md).
 | `subagent.age` | seconds since the subagent's first allowed call (`0` on the main agent) | same |
 | `rate.count`, `rate.limit`, `rate.error` | attempted admission ordinal, configured rolling-minute capacity, and accounting error (`null` on success) | trusted live admission gate, on the internal `rate_limit` event only; defaults to `0`, `0`, `null` otherwise |
 | `rate.used`, `rate.limit`, `rate.scope`, `rate.period`, `rate.allowed`, `rate.model` | spend so far (USD) and the cap of the tightest budget, its scope and period; whether the model is allowed, and which model | trusted live spend gate, on the internal `spend_budget` and `model_policy` events only |
-| `rate.allowed`, `rate.server`, `rate.identity`, `rate.reason` | whether the MCP server is on the [allow list](prismor-runtime.md#allowed-mcp-servers), its name, what it runs or connects to, and why it was refused | trusted MCP allow-list check, on the internal `mcp_allowlist` event only |
+| `rate.allowed`, `rate.server`, `rate.identity`, `rate.reason` | whether the MCP server is on the [allow list](mcp-allowlist.md), its name, what it runs or connects to, and why it was refused | trusted MCP allow-list check, on the internal `mcp_allowlist` event only |
 
 A caller can *name* a user (`subject: "user:alice"`) but cannot grant itself a
 role: roles and claims come only from a

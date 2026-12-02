@@ -68,6 +68,10 @@ The console's Extensions **Off** switch writes `Skill:<name>` and
 `mcp__<server>__*` entries. Allow entries stay exact: a server-wide tag can
 only tighten.
 
+A tag matches the name a server was given. To allow servers by what they run or
+connect to, see [Allowed MCP servers](mcp-allowlist.md). An org or local allow
+for a tool does not let a server past that list.
+
 ## Why this changed
 
 Earlier, the dashboard's "Allowed" badge meant only *"no org-level deny

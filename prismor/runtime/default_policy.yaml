@@ -17,6 +17,9 @@ settings:
   # models: {allow: ["claude-sonnet-*"], deny: ["*opus*"]}
   # spend_budgets: [{scope: session, usd: 5}, {scope: user, usd: 200, period: monthly}]
   # Select model-not-allowed and spend-budget-exceeded in enforce mode to block.
+  # Optional allowed MCP servers, by URL, package or command (docs/mcp-allowlist.md).
+  # mcp_servers: {allow: [{url: "https://mcp.linear.app/*"}, {npm: "@playwright/mcp"}]}
+  # Select mcp-server-not-allowed in enforce mode to block every other server.
   # Categories that trigger a blocking verdict in enforce mode.
   # Override in .prismor/policy.yaml to add or remove categories.
   block_categories:
@@ -561,7 +564,7 @@ rules:
     when: "rate.error != null"
     action: block
 
-  # settings.mcp_servers (see docs/prismor-runtime.md#allowed-mcp-servers).
+  # settings.mcp_servers (see docs/mcp-allowlist.md).
   - id: mcp-server-not-allowed
     severity: HIGH
     category: mcp_allowlist

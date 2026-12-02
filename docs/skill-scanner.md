@@ -35,6 +35,8 @@ MCP servers increasingly run over the network (`http`, `sse`, `streamable-http`)
 
 `mcp-hardcoded-secret` only fires on literal values — `${VAR}` references and `@@SECRET:<name>@@` cloaking placeholders are treated as safe — and the secret value is never printed in the finding's evidence.
 
+These checks report risky settings. To refuse every server you have not approved, see [Allowed MCP servers](mcp-allowlist.md).
+
 ### Configuring the action
 
 By default these findings are warnings. Set them to block (they then carry `action: block` in `prismor scan --json`, and block in enforce mode) in your project's `.prismor/policy.yaml`:
