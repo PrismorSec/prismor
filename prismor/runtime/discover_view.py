@@ -1,0 +1,77 @@
+"""What the local dashboard's Discovery page shows.
+
+One read-only payload: the shadow-AI report, recent sessions with no live
+capture, agents running now, and the desktop apps and browser extensions the
+inventory finds. Scans touch many files, so the result is cached briefly and a
+caller asks for a fresh one explicitly.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+#: Seconds a scan is reused. The page re-scans on its own every few minutes.
+CACHE_SECONDS = 60.0
+
+_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def _surface_rows(workspace: Path, name: str) -> list:
+    try:
+        from prismor.runtime.inventory import runner
+        ctx = runner.context_from_env(workspace)
+        return [
+            {
+                "name": r.name,
+                "vendor": r.vendor,
+                "version": r.version,
+                "risk": r.risk.level,
+                "detail": (r.attributes.get("browser") + " · " + r.attributes.get("profile", "")
+                           if r.kind == "browser_extension" else r.location.path or ""),
+                "heuristic": r.attributes.get("confidence") == "heuristic",
+                "notes": [s["evidence"] for s in r.risk.signals],
+            }
+            for r in runner.run([name], ctx) if r.kind != "diagnostic"
+        ]
+    except Exception:
+        return []
+
+
+def discovery_payload(workspace: Path, *, fresh: bool = False,
+                      now: Optional[float] = None) -> Dict[str, Any]:
+    from prismor.runtime import discover
+
+    stamp = time.time() if now is None else now
+    key = str(workspace)
+    hit = _cache.get(key)
+    if hit and not fresh and stamp - hit[0] < CACHE_SECONDS:
+        return hit[1]
+
+    report = discover.build_report(workspace, blind_spots=True)
+    summary = report["summary"]
+    payload = {
+        "scanned_at": stamp,
+        "summary": summary,
+        "enrolled": bool(report.get("context", {}).get("enrolled")),
+        "agents": [
+            {"name": a["name"], "managed": a["managed"], "coverable": a.get("coverable", True),
+             "mode": a.get("mode") or ""}
+            for a in report["agents"]
+        ],
+        "mcp": [
+            {"name": m["name"], "agent": m.get("agent", ""), "managed": m["managed"],
+             "risk": m.get("risk", "none")}
+            for m in report["mcp"] if not m.get("is_gateway")
+        ],
+        "credentials": [
+            {"provider": c["provider"], "where": c["location"], "managed": c["managed"]}
+            for c in report["credentials"]
+        ],
+        "live": [dict(asdict(a), shadow=a.shadow) for a in discover.live_agents(workspace)],
+        "apps": _surface_rows(workspace, "apps"),
+        "extensions": _surface_rows(workspace, "browser"),
+    }
+    _cache[key] = (stamp, payload)
+    return payload

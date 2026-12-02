@@ -1145,6 +1145,15 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"secrets": items, "agents": agents})
             return
 
+        if path == "/api/discover":
+            try:
+                from prismor.runtime.discover_view import discovery_payload
+                self._send_json(discovery_payload(_SERVER_WORKSPACE or Path.cwd(),
+                                                  fresh=qstr("fresh") == "1"))
+            except Exception as exc:
+                self._send_json({"error": f"discovery failed: {type(exc).__name__}"}, status=500)
+            return
+
         if path == "/api/agents":
             try:
                 from prismor.runtime.agents import list_agents
