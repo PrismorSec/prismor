@@ -121,11 +121,6 @@ pattern, and the raw upstream payload is dropped entirely.
   The report says what is missing and when; it does not assert why.
 - **`--coverage` compares against this user's store** (`~/.prismor`). Sessions
   captured by another user account, or before the store was reset, read as gaps.
-- **`--coverage` counts subagent transcripts as sessions.** Claude Code stores
-  them next to the parent's, and they are captured live under the parent's id,
-  so each one reads as a gap. The [unwatched session
-  count](attestation-bundle.md#unwatched-sessions) skips them, so its number
-  can be lower.
 
 ## Flags
 

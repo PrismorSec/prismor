@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from prismor.runtime.transcripts.base import subagent_parent
 from prismor.runtime.transcripts.driver import SweepResult, SessionResult
 
 #: Sessions captured by the live hook dispatcher.
@@ -46,6 +47,9 @@ class CoverageReport:
     on_disk: int = 0
     governed: List[SessionResult] = field(default_factory=list)
     gaps: List[Gap] = field(default_factory=list)
+    #: Subagent transcripts whose parent has no live capture. Not sessions, so
+    #: not counted as gaps, but what they did ran ungoverned too.
+    gap_subagents: List[SessionResult] = field(default_factory=list)
     #: agent -> ISO timestamp of the earliest live capture Prismor holds.
     watermarks: Dict[str, str] = field(default_factory=dict)
 
@@ -60,12 +64,16 @@ class CoverageReport:
         return grouped
 
     @property
+    def _ungoverned_results(self) -> List[SessionResult]:
+        return [g.session for g in self.gaps] + self.gap_subagents
+
+    @property
     def ungoverned_findings(self) -> int:
-        return sum(len(g.session.findings) for g in self.gaps)
+        return sum(len(s.findings) for s in self._ungoverned_results)
 
     @property
     def ungoverned_would_block(self) -> int:
-        return sum(len(g.session.would_block) for g in self.gaps)
+        return sum(len(s.would_block) for s in self._ungoverned_results)
 
 
 def _parse(value: Any) -> Optional[datetime]:
@@ -108,7 +116,7 @@ def load_live_sessions(workspace: Path) -> Dict[str, LiveSession]:
 
 def build_coverage(result: SweepResult, workspace: Path) -> CoverageReport:
     live = load_live_sessions(workspace)
-    report = CoverageReport(on_disk=len(result.sessions))
+    report = CoverageReport()
 
     # Watermark: earliest live capture per agent. Anything before it ran
     # before Prismor was watching that agent at all.
@@ -123,6 +131,12 @@ def build_coverage(result: SweepResult, workspace: Path) -> CoverageReport:
     report.watermarks = {a: t.isoformat() for a, t in watermarks.items()}
 
     for session in result.sessions:
+        parent = subagent_parent(session.path)
+        if parent:
+            if parent not in live:
+                report.gap_subagents.append(session)
+            continue
+        report.on_disk += 1
         if session.original_session_id in live:
             report.governed.append(session)
             continue
@@ -169,7 +183,7 @@ def format_coverage(report: CoverageReport) -> str:
             )
         lines.append("")
 
-    if report.gaps:
+    if report.gaps or report.gap_subagents:
         lines.append("  In ungoverned sessions")
         lines.append(f"    {report.ungoverned_would_block:>4}  would have been blocked")
         lines.append(f"    {report.ungoverned_findings:>4}  findings total")
