@@ -552,6 +552,11 @@ Defaults to **observe**. Tools appear namespaced as `<server>__<tool>`. If a
 tool name suddenly has that shape, the gateway is active. Deep dive:
 [`docs/mcp-gateway.md`](./docs/mcp-gateway.md).
 
+A block by `mcp-server-not-allowed` means the server is not in
+`settings.mcp_servers.allow`. Renaming the server or editing its config to look
+like an allowed one is not the fix: relay the block, and let the user decide
+whether to list it ([`docs/mcp-allowlist.md`](./docs/mcp-allowlist.md)).
+
 ### LLM proxy
 
 The only surface that doesn't need the agent's cooperation — it needs only that
@@ -767,6 +772,7 @@ and `prismor docs <page>` (e.g. `prismor docs llm-proxy`) prints one.
 - [`docs/governance-surfaces.md`](./docs/governance-surfaces.md): every surface compared, and which to use per agent
 - [`docs/llm-proxy.md`](./docs/llm-proxy.md): governing agents that cannot be hooked, on their model traffic; A2A; Bedrock / Vertex / Azure upstreams
 - [`docs/mcp-gateway.md`](./docs/mcp-gateway.md): one MCP connector fronting all MCP servers
+- [`docs/mcp-allowlist.md`](./docs/mcp-allowlist.md): allow MCP servers by URL, package or command, refuse the rest
 - [`docs/network-isolation.md`](./docs/network-isolation.md): policy-driven egress control, allowlists, raw-IP detection, cloud-metadata denies
 - [`docs/tool-tags.md`](./docs/tool-tags.md): tag-rule expression language, capability tiers, MCP `_meta` auto-tagging
 - [`docs/inference-hook.md`](./docs/inference-hook.md): Prismor as a Claude Enterprise AI security server

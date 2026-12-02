@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### Added
+- **Allow MCP servers by what they are, not by their name.** `settings.mcp_servers.allow` takes a URL, an npm or PyPI package, an exact command, or a hosted connector. With `mcp-server-not-allowed` in enforce mode every other server is refused: agent hooks stop its calls, and the MCP gateway does not start it or connect to it. A repository's policy cannot replace a list the user or admin set. Off unless configured. See [Allowed MCP servers](docs/mcp-allowlist.md).
+
+### Changed
+- **`settings.repo_exemptions` is read from the signed org policy only.** In a managed repository whose org policy did not set it, a local policy file could grant itself an exemption. It is now ignored there with a note.
+
 ### Fixed
 - **A session that opens with a prompt is now scanned for project-memory poisoning, and told so.** The scan for agents with no `SessionStart` hook (Codex, Qwen, Copilot and others) runs on a session's first event but skipped a prompt, and a prompt is almost always first, so a poisoned `AGENTS.md` raised nothing and was not recorded. The first prompt is now scanned, and a memory finding never blocks it. The model is told to treat embedded directives as untrusted: on the first prompt for Codex, Qwen, Claude, Gemini, OpenHands and Continue, and on the first tool result for Copilot and Grok, which cannot add prompt context. Kiro, Goose and Crush have no way to add context from these hooks, so they see the finding on stderr and in the audit trail only. (#258)
 - **A changed instruction file is now reported on agents with no `SessionStart` hook.** The check against the approved baseline only ran on a real `SessionStart`, so on Codex and the rest a modified `AGENTS.md` raised nothing and no baseline was recorded. It now runs with the first-event scan, and the agent is told the file changed.

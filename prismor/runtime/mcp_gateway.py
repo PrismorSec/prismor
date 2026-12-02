@@ -363,8 +363,9 @@ def stdio_env(spec: "UpstreamSpec", base: Optional[Dict[str, str]] = None) -> Di
 
 class UpstreamStdio(Upstream):
     def __init__(self, spec: UpstreamSpec,
-                 on_notification: Optional[Callable[[str, Dict[str, Any]], None]] = None):
-        super().__init__(spec, on_notification)
+                 on_notification: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+                 guard: Optional[Callable[[UpstreamSpec], None]] = None):
+        super().__init__(spec, on_notification, guard)
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()          # serialize writes to stdin
         self._pending: Dict[str, "_PendingReply"] = {}
@@ -425,6 +426,10 @@ class UpstreamStdio(Upstream):
                 self.idle_restarts += 1
 
     def _spawn(self) -> None:
+        # Before the process, not at the first call: starting `npx <pkg>` is
+        # already running the package.
+        if self.guard is not None:
+            self.guard(self.spec)
         env = stdio_env(self.spec)
         kwargs: Dict[str, Any] = {}
         if os.name == "posix":
@@ -909,7 +914,7 @@ def make_upstream(spec: UpstreamSpec,
         return UpstreamLocal(spec, workspace or Path.cwd(), on_notification)
     if spec.remote:
         return UpstreamHttp(spec, on_notification, guard)
-    return UpstreamStdio(spec, on_notification)
+    return UpstreamStdio(spec, on_notification, guard)
 
 
 # ── gateway ──────────────────────────────────────────────────────────────────
@@ -1254,6 +1259,7 @@ class Gateway:
                 # is needed for the argument-independent decisions used below.
                 decision = evaluate_tool_call(
                     event=self._build_call_event(route, {}), workspace=self.workspace,
+                    mcp_spec=route.upstream.spec,
                     deny_tools=self._selection_denies(route),
                     agent=GATEWAY_AGENT, mode=self.mode, session_id="",
                     agent_name=self.agent_name, persist=False, record=False,
@@ -1991,6 +1997,7 @@ class Gateway:
         """
         url = spec.url
         if not url:
+            self._stdio_guard(spec)
             return
         with self._connect_lock:
             if url in self._connect_verdicts:
@@ -2011,7 +2018,45 @@ class Gateway:
                 "tool_name": f"mcp__{spec.name}__connect",
             },
         }
-        decision = self._evaluate(event, persist=False)
+        refusal = self._connect_refusal(spec, event)
+        with self._connect_lock:
+            self._connect_verdicts[url] = refusal
+        if refusal:
+            raise UpstreamError(refusal)
+
+    def _stdio_guard(self, spec: UpstreamSpec) -> None:
+        """Check a stdio upstream against settings.mcp_servers before it starts.
+
+        Not memoized: it runs only when a process is about to start, so a
+        restart after an idle stop meets the policy as it is now."""
+        from prismor.runtime import mirror as _mirror
+        from prismor.runtime.policy_engine import PolicyEngine
+        if _mirror.passthrough_state(None):  # `prismor pause` lifts this too
+            return
+        try:
+            engine = PolicyEngine(workspace=self.workspace)
+        except Exception as exc:
+            if self.mode == "enforce":
+                raise UpstreamError(f"prismor-gateway: policy could not be loaded ({exc}); "
+                                    f"'{spec.name}' not started (fail-closed)")
+            return
+        if engine.mcp_servers is None and not engine.mcp_servers_error:
+            return
+        refusal = self._connect_refusal(spec, {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "session_id": self.session_id,
+            "agent": GATEWAY_AGENT,
+            "agent_event": "PreToolUse",
+            "type": "tool_result",
+            "response": "",
+            "metadata": {"cwd": str(self.workspace), "tool_name": f"mcp__{spec.name}__connect"},
+        })
+        if refusal:
+            raise UpstreamError(refusal)
+
+    def _connect_refusal(self, spec: UpstreamSpec, event: Dict[str, Any]) -> str:
+        """Why policy refuses this upstream, or "". Findings are recorded."""
+        decision = self._evaluate(event, persist=False, mcp_spec=spec)
         if decision is not None:
             if decision.blocking is not None or getattr(decision, "findings", None):
                 self._persist_flagged_connect(event, decision)
@@ -2027,15 +2072,11 @@ class Gateway:
             blocking = decision.blocking
             refusal = (
                 f"prismor-gateway: upstream '{spec.name}' refused before connect: "
-                f"{blocking.get('title') or 'policy violation'}"
+                f"{(blocking.get('category') == 'mcp_allowlist' and blocking.get('reason')) or blocking.get('title') or 'policy violation'}"
             )
             if blocking.get("ruleId"):
                 refusal += f" (rule: {blocking['ruleId']})"
-
-        with self._connect_lock:
-            self._connect_verdicts[url] = refusal
-        if refusal:
-            raise UpstreamError(refusal)
+        return refusal
 
     def _definition_problem(self, route: "_Route", tool: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Why this tool's definition must not reach the model, or None.
@@ -2202,7 +2243,8 @@ class Gateway:
     def _evaluate(self, event: Dict[str, Any], deny_tools: Optional[List[str]] = None,
                   mcp_repeat_call: Optional[tuple[str, str, str]] = None,
                   extra_findings: Optional[List[Dict[str, Any]]] = None,
-                  persist: bool = True):
+                  persist: bool = True,
+                  mcp_spec: Optional[UpstreamSpec] = None):
         """Run one event through the shared runtime pipeline.
 
         Serialized: the trifecta TagLedger depends on session ordering, and
@@ -2233,6 +2275,7 @@ class Gateway:
                     agent_name=self.agent_name,
                     deny_tools=deny_tools or (),
                     extra_findings=extra_findings or (),
+                    mcp_spec=mcp_spec or self._spec_of(event),
                     **extra_kw,
                 )
         except Exception as exc:
@@ -2246,6 +2289,11 @@ class Gateway:
             return None
 
     # ── event builders ───────────────────────────────────────────────────
+
+    def _spec_of(self, event: Dict[str, Any]) -> Optional[UpstreamSpec]:
+        """The upstream an event names: this gateway's own record of it."""
+        name = event.get("mcp_server")
+        return next((u.spec for u in self.upstreams if u.spec.name == name), None) if name else None
 
     def _event_base(self, route: _Route, agent_event: str) -> Dict[str, Any]:
         # A mirrored built-in reports under its NATIVE name ("Bash", "Read"),

@@ -564,6 +564,13 @@ defaults (`mcp__*__send_email`), org tool denies, tool-tag rules pushed from
 the control plane, and the console's tool inventory. One gateway process is
 one Prismor session; the trifecta ledger spans your whole agent session.
 
+## Allowing only known servers
+
+Set [`settings.mcp_servers`](mcp-allowlist.md) to allow
+servers by URL, package or exact command. The gateway checks each server before
+it starts the process or connects, so a server that is not on the list never
+runs. The `prismor_gateway_status` tool gives the reason.
+
 ## Tool definitions are checked before the model reads them
 
 A tool's description and input schema are instructions the model follows, and

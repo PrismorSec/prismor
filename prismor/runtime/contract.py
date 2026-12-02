@@ -71,6 +71,7 @@ TYPE_FIELD: Dict[str, str] = {
     "mcp_repeat": "content",
     "spend_budget": "content",
     "model_policy": "content",
+    "mcp_allowlist": "content",
 }
 
 EVENT_TYPES: Tuple[str, ...] = tuple(TYPE_FIELD)
