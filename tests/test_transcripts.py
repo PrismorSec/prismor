@@ -401,7 +401,7 @@ def test_user_prompt_as_content_blocks_is_replayed(tmp_path, monkeypatch):
 def test_registry_rejects_unknown_agent():
     with pytest.raises(KeyError):
         get_adapters(["nope"])
-    assert set(ADAPTERS) == {"claude", "codex", "hermes"}
+    assert set(ADAPTERS) == {"claude", "codex", "copilot", "cursor", "gemini", "hermes"}
 
 
 # --------------------------------------------------------------------------
