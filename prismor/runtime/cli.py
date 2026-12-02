@@ -1014,14 +1014,19 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if args.command == "resume":
         from prismor.runtime import pause as _pause
+        _prev_local = _pause._local_state()
+        _had_local_floor = bool(_prev_local and _prev_local.get("floor") is True)
         existed = _pause.clear_paused()
         # An org pause is not ours to lift — clearing the local marker above is
-        # still right (it stops a stale local pause outliving the org one), but
+        # still right (it stops a stale local pause outliving the org one, and
+        # turns floor rules back on if `pause --hard` was active), but
         # enforcement stays off, so say so rather than printing "resumed" over a
         # machine that is still paused.
         _org = _pause.org_state()
         if _org is not None and _org.get("paused"):
             why = f' Reason: "{_org.get("reason")}".' if _org.get("reason") else ""
+            if _had_local_floor:
+                print(f"  {_color('▶  Floor rules are active again', _GREEN)} — cleared your local `pause --hard` floor lift.")
             print(f"  {_color('⏸  Still paused by your organization', _YELLOW)} — this was pushed from the Prismor console.{why}")
             print(f"  {_color('Ask an admin to resume it there; `prismor resume` cannot lift an org pause.', _DIM)}")
             return
@@ -5709,7 +5714,11 @@ def build_parser() -> argparse.ArgumentParser:
     pause_p.add_argument("--hard", action="store_true",
                          help="Lift the floor rules too (destructive commands, secret exfiltration, ...), "
                               "except Prismor's self-protection. Needs a terminal and the unlock password.")
-    pause_hard_p = subparsers.add_parser("pause-hard", help="Pause local ENFORCEMENT indefinitely, until you run `prismor resume` (observe mode stays on)")
+    pause_hard_p = subparsers.add_parser(
+        "pause-hard",
+        help="Pause local ENFORCEMENT indefinitely until `prismor resume` "
+             "(floor rules stay on; use `prismor pause --hard` to lift floor rules)",
+    )
     pause_hard_p.add_argument("--reason", help="Why you're pausing — shown in the console next to the device")
     subparsers.add_parser("resume", help="Resume enforcement after `prismor pause` / `prismor pause-hard`")
 
@@ -7712,7 +7721,11 @@ def _pause_refusal(command: str, workspace: Path, floor: bool = False) -> Option
     if _sys.is_system_managed():
         if _sys.is_admin():
             return None
-        how = "an Administrator shell" if _sys.IS_WINDOWS else f"sudo prismor {command}"
+        inv = f"{command} --hard" if floor else command
+        how = "an Administrator shell" if _sys.IS_WINDOWS else f"sudo prismor {inv}"
+        if floor:
+            return (f"This machine has a system-wide Prismor install; `prismor {inv}` is "
+                    f"admin-only here ({how}).")
         return (f"This machine has a system-wide Prismor install; `prismor {command}` is "
                 f"admin-only here ({how}), or ask your org admin to pause it from the console.")
     if floor:
