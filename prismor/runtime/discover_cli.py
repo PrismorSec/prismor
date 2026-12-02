@@ -301,7 +301,8 @@ def discover_all(workspace: Path, *, as_json: bool = False,
                  fix: bool = False, assume_yes: bool = False,
                  repo_root: Optional[Path] = None, mode: str = "observe") -> None:
     """Full report: agents, MCP servers, keys, and a coverage score."""
-    report = _discover.build_report(workspace, scan_files=scan_files)
+    report = _discover.build_report(workspace, scan_files=scan_files,
+                                    blind_spots=report_to_console)
     sent: Optional[bool] = None
     if report_to_console:
         sent = _discover.send_report(report)

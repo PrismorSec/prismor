@@ -1308,8 +1308,48 @@ def governed_context() -> Dict[str, Any]:
     return context
 
 
-def build_report(workspace: Path, *, scan_files: bool = True) -> Dict[str, Any]:
-    """Run every inventory and return the full shadow-AI report."""
+#: How far back a transcript's last write may be to count as a recent session.
+BLIND_SPOT_WINDOW_DAYS = 30
+
+
+def blind_spot_counts(workspace: Path, *, window_days: float = BLIND_SPOT_WINDOW_DAYS) -> Optional[Dict[str, int]]:
+    """Recent agent sessions on disk that Prismor holds no live capture of.
+
+    The agent half of discovery says whether an agent is hooked *now*; this says
+    whether anything ran while it was not. Counts only, from file metadata and
+    the session store: no transcript is opened beyond an id header, and nothing
+    is replayed (`prismor analyze-history` does that, and reports what would
+    have been blocked). Returns None when the count could not be made, so the
+    console can tell "not measured" from "no blind spots".
+    """
+    try:
+        import time
+        from prismor.runtime.transcripts.adapters import get_adapters
+        from prismor.runtime.transcripts.driver import _live_session_ids
+
+        cutoff = time.time() - window_days * 86400
+        live = _live_session_ids(workspace)
+        on_disk = ungoverned = 0
+        for adapter in get_adapters():
+            for session in adapter.discover():
+                if session.mtime < cutoff:
+                    continue
+                on_disk += 1
+                if session.session_id not in live:
+                    ungoverned += 1
+        return {"sessions_on_disk": on_disk, "sessions_ungoverned": ungoverned}
+    except Exception:
+        return None
+
+
+def build_report(workspace: Path, *, scan_files: bool = True,
+                 blind_spots: bool = False) -> Dict[str, Any]:
+    """Run every inventory and return the full shadow-AI report.
+
+    ``blind_spots`` adds the transcript session counts. Off by default: it
+    stats every transcript file, which an interactive `prismor discover` has no
+    need to pay for. The reporting paths turn it on.
+    """
     started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     complete = {"agent", "mcp", "credential"}
     if not scan_files:
@@ -1345,6 +1385,9 @@ def build_report(workspace: Path, *, scan_files: bool = True) -> Dict[str, Any]:
                               len(governable_mcp), len(shadow_mcp),
                               len(credentials), len(shadow_creds)),
     }
+
+    if blind_spots:
+        summary.update(blind_spot_counts(workspace) or {})
 
     return {
         "workspace": str(workspace),
