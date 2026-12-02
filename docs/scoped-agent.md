@@ -92,6 +92,18 @@ prismor scope edit <id>          # after a hand edit, Prismor stops auto-widenin
 prismor scope clear <id>
 ```
 
+### Clearing a scope
+
+The scope check is independent of the hook `--mode`. A scope finding is
+hardcoded to `mode: enforce` in `prismor/runtime/scoped_agent.py`, so it applies
+even when hooks are installed with `--mode observe`. Uninstalling hooks or
+switching to observe mode will not lift a scoped denial; `prismor scope clear
+<id>` is the lever.
+
+There is no bulk-clear: each session is cleared by id. If a session was scoped
+before you ran `scope clear`, the cleanest fix is usually to start a fresh
+session rather than chase the existing one's cached state.
+
 Anywhere a session id is accepted you can pass `latest` (the most recently
 updated scoped session) or any unique prefix of the id.
 
