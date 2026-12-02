@@ -3900,6 +3900,7 @@ html,body{max-width:100%;overflow-x:hidden}
   <button class="tab-btn" data-tab="files" data-label="Files"><svg class="icon"><use href="#i-folder"/></svg><span>Files</span></button>
   <button class="tab-btn" data-tab="agents" data-label="Agents"><svg class="icon"><use href="#i-bot"/></svg><span>Agents</span><span class="tab-count" id="navAgents"></span></button>
   <div class="nav-group">Policy</div>
+  <button class="tab-btn" data-tab="discovery" data-label="Discovery" title="AI agents, MCP servers, apps and extensions on this machine, and whether Prismor governs them"><svg class="icon"><use href="#i-search"/></svg><span>Discovery</span><span class="tab-count" id="navDiscovery"></span></button>
   <button class="tab-btn" data-tab="policy" data-label="Policy Control"><svg class="icon"><use href="#i-shield"/></svg><span>Policy Control</span><span class="tab-count" id="navRules"></span></button>
   <button class="tab-btn" data-tab="extensions" data-label="Extensions" title="Skills, MCP servers, plugins, hooks, secrets and packages your agents load"><svg class="icon"><use href="#i-puzzle"/></svg><span class="tab-lbl">Extensions<small class="tab-sub">Skills · MCP · plugins · hooks</small></span></button>
   <button class="tab-btn" data-tab="vault" data-label="Vault" title="Keys your agents can use but never see"><svg class="icon"><use href="#i-lock"/></svg><span>Vault</span><span class="tab-count" id="navVault"></span></button>
@@ -4011,6 +4012,47 @@ html,body{max-width:100%;overflow-x:hidden}
       <div id="extEvents"><div class="empty">No extension events yet.</div></div>
     </div>
   </div>
+</div>
+
+<div id="page-discovery" class="page">
+  <div class="pg-head">
+    <div>
+      <h1 class="ov-h1">Discovery</h1>
+      <p class="ov-sub">What AI is on this machine, and whether Prismor governs it. <span id="discScanned">Not scanned yet.</span></p>
+    </div>
+    <div class="ref-cluster">
+      <button class="ref-cbtn" id="discRescan" onclick="loadDiscovery(true)">Re-scan</button>
+    </div>
+  </div>
+  <div class="stat-grid" id="discStats">
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot blue"></i><span title="Share of the agents, MCP servers and keys found here that Prismor governs">Coverage</span></div><div class="ref-big" id="discCoverage">-</div><div class="ref-delta" id="discCoverageSub">&nbsp;</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot bad"></i><span title="Agents without hooks, MCP servers outside the gateway, and provider keys not in the vault">Ungoverned</span></div><div class="ref-big" id="discShadow">-</div><div class="ref-delta" id="discShadowSub">&nbsp;</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot warn"></i><span title="Agent sessions from the last 30 days that Prismor holds no live record of">Unwatched sessions</span></div><div class="ref-big" id="discUnwatched">-</div><div class="ref-delta" id="discUnwatchedSub">&nbsp;</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot ok"></i><span>Running now</span></div><div class="ref-big" id="discRunning">-</div><div class="ref-delta" id="discRunningSub">&nbsp;</div></div>
+  </div>
+  <div class="ov-toolbar"><div class="ov-title">Agents <span class="ov-chip" id="discAgentsCount"></span></div></div>
+  <div class="ov-table"><table>
+    <thead><tr><th>Agent</th><th>Status</th><th>Mode</th><th>Running</th></tr></thead>
+    <tbody id="discAgentsBody"><tr><td colspan="4" class="empty">Scanning…</td></tr></tbody>
+  </table></div>
+  <div id="discContainers" hidden>
+    <div class="ov-toolbar"><div class="ov-title">Agents in containers <span class="ov-chip" id="discContainersCount"></span></div></div>
+    <div class="ov-table"><table>
+      <thead><tr><th>Agent</th><th>Container</th><th>Image</th><th>Status</th></tr></thead>
+      <tbody id="discContainersBody"></tbody>
+    </table></div>
+  </div>
+  <div class="ov-toolbar"><div class="ov-title">MCP servers <span class="ov-chip" id="discMcpCount"></span></div></div>
+  <div class="ov-table"><table>
+    <thead><tr><th>Server</th><th>Declared by</th><th>Status</th><th>Risk</th></tr></thead>
+    <tbody id="discMcpBody"><tr><td colspan="4" class="empty">Scanning…</td></tr></tbody>
+  </table></div>
+  <div class="ov-toolbar"><div class="ov-title">Apps and browser extensions <span class="ov-chip" id="discAppsCount"></span></div></div>
+  <div class="ov-table"><table>
+    <thead><tr><th>Name</th><th>Kind</th><th>Where</th><th>Notes</th></tr></thead>
+    <tbody id="discAppsBody"><tr><td colspan="4" class="empty">Scanning…</td></tr></tbody>
+  </table></div>
+  <p class="hint" id="discFoot" style="margin-top:14px">Re-scans itself every 5 minutes while this page is open. Apps and extensions have no Prismor hook, so they are listed, not governed.</p>
 </div>
 
 <div id="page-vault" class="page">
@@ -5322,12 +5364,111 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
       if (_extTab === 'mcp') renderExtensions();
       loadExtensions();
     }
+    if (btn.dataset.tab === 'discovery') startDiscovery(); else stopDiscovery();
     if (btn.dataset.tab === 'files') loadFiles();
     if (btn.dataset.tab === 'vault') loadVault(); else if (typeof vselClose === 'function') vselClose();
     if (btn.dataset.tab === 'docs') loadDocs();
     if (btn.dataset.tab === 'logs') { syncLogsHash(); loadLogs(); }
   });
 });
+
+// ── Discovery: what AI is here and whether Prismor governs it ──────────────
+let _discCache = null;
+let _discTimer = null;
+const DISC_REFRESH_MS = 5 * 60 * 1000;
+function startDiscovery() {
+  if (_discCache) renderDiscovery(_discCache);
+  loadDiscovery(false);
+  clearInterval(_discTimer);
+  _discTimer = setInterval(() => loadDiscovery(true), DISC_REFRESH_MS);
+}
+function stopDiscovery() { clearInterval(_discTimer); _discTimer = null; }
+async function loadDiscovery(fresh) {
+  const btn = document.getElementById('discRescan');
+  if (btn && fresh) { btn.disabled = true; btn.textContent = 'Scanning…'; }
+  try {
+    _discCache = await apiFetch('/api/discover' + (fresh ? '?fresh=1' : ''), {timeoutMs: 30000});
+    renderDiscovery(_discCache);
+  } catch (e) {
+    console.error('[prismor] discovery:', e);
+    if (!_discCache) {
+      document.getElementById('discAgentsBody').innerHTML =
+        '<tr><td colspan="4" class="empty">Scan failed: ' + safe(e.message) + '</td></tr>';
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Re-scan'; }
+  }
+}
+function discPill(kind, label, title) {
+  return '<span class="status-pill status-' + kind + '"' + (title ? ' title="' + safeAttr(title) + '"' : '') +
+    '><span class="status-dot"></span>' + safe(label) + '</span>';
+}
+function discAgo(ts) {
+  const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+  return s < 60 ? 'just now' : s < 3600 ? Math.round(s / 60) + ' min ago' : Math.round(s / 3600) + ' h ago';
+}
+function renderDiscovery(d) {
+  const sum = d.summary || {};
+  const set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+  const shadow = (sum.agents_shadow || 0) + (sum.mcp_shadow || 0) + (sum.credentials_shadow || 0);
+  set('discScanned', 'Scanned ' + discAgo(d.scanned_at) + '.');
+  set('discCoverage', sum.coverage == null ? '—' : sum.coverage + '%');
+  set('discCoverageSub', sum.coverage == null ? 'nothing governable found' : 'of what is found here');
+  set('discShadow', fmtNum(shadow));
+  set('discShadowSub', fmtNum(sum.agents_shadow || 0) + ' agents · ' + fmtNum(sum.mcp_shadow || 0) + ' MCP · ' + fmtNum(sum.credentials_shadow || 0) + ' keys');
+  const measured = sum.sessions_on_disk != null;
+  set('discUnwatched', measured ? fmtNum(sum.sessions_ungoverned || 0) : '—');
+  set('discUnwatchedSub', measured ? 'of ' + fmtNum(sum.sessions_on_disk) + ' in the last 30 days' : 'not measured');
+  const live = d.live || [];
+  const liveShadow = live.filter(a => a.shadow);
+  set('discRunning', fmtNum(live.length));
+  set('discRunningSub', liveShadow.length ? liveShadow.length + ' without hooks' : live.length ? 'all hooked' : 'no agent process');
+  set('navDiscovery', shadow ? String(shadow) : '');
+
+  const runningNames = new Set(live.map(a => a.name));
+  // Not hooked first (the finding), then governed, then agents Prismor has no hook for.
+  const agentRank = a => a.managed ? 1 : a.coverable ? 0 : 2;
+  const agents = (d.agents || []).slice().sort((a, b) => (agentRank(a) - agentRank(b)) || a.name.localeCompare(b.name));
+  set('discAgentsCount', fmtNum(agents.length) + ' found');
+  document.getElementById('discAgentsBody').innerHTML = agents.length ? agents.map(a => {
+    const status = a.managed ? discPill('active', 'Governed')
+      : a.coverable ? discPill('blocked', 'Not hooked', 'Installed here with no Prismor hook')
+      : discPill('idle', 'No hook available', 'Prismor has no hook for this agent');
+    return '<tr><td>' + safe(a.name) + '</td><td>' + status + '</td><td>' + safe(a.mode || '—') + '</td><td>' +
+      (runningNames.has(a.name) ? discPill('active', 'Running') : '') + '</td></tr>';
+  }).join('') : '<tr><td colspan="4" class="empty">No AI coding agents found.</td></tr>';
+
+  const mcp = (d.mcp || []).slice().sort((a, b) => (a.managed - b.managed) || a.name.localeCompare(b.name));
+  set('discMcpCount', fmtNum(mcp.length) + ' found');
+  document.getElementById('discMcpBody').innerHTML = mcp.length ? mcp.map(m =>
+    '<tr><td>' + safe(m.name) + '</td><td>' + safe(m.agent) + '</td><td>' +
+    (m.managed ? discPill('active', 'Via gateway') : discPill('blocked', 'Outside gateway')) + '</td><td>' +
+    safe(m.risk && m.risk !== 'none' ? m.risk : '—') + '</td></tr>'
+  ).join('') : '<tr><td colspan="4" class="empty">No MCP servers found.</td></tr>';
+
+  const boxes = d.containers || [];
+  document.getElementById('discContainers').hidden = !boxes.length;
+  set('discContainersCount', fmtNum(boxes.length) + ' running');
+  document.getElementById('discContainersBody').innerHTML = boxes.map(c =>
+    '<tr><td>' + safe(c.agent) + '</td><td>' + safe(c.container) + '</td><td><span class="hint">' + safe(c.image) + '</span></td><td>' +
+    discPill('blocked', 'Not hooked', 'Hooks on this machine do not reach inside a container') + '</td></tr>'
+  ).join('');
+
+  // null = that scan failed, which is not the same as finding nothing.
+  const failed = [d.apps ? '' : 'desktop apps', d.extensions ? '' : 'browser extensions'].filter(Boolean).join(' and ');
+  const rows = (d.apps || []).map(a => ({kind: 'App', ...a}))
+    .concat((d.extensions || []).map(x => ({kind: 'Browser extension', ...x})));
+  set('discAppsCount', fmtNum(rows.length) + ' found');
+  document.getElementById('discAppsBody').innerHTML = rows.length ? rows.map(r =>
+    '<tr><td>' + safe(r.name) + (r.version ? ' <span class="hint">' + safe(r.version) + '</span>' : '') + '</td><td>' + safe(r.kind) +
+    '</td><td><span class="hint">' + safe(r.detail) + '</span></td><td>' +
+    safe([r.heuristic ? 'matched by what it can reach, not by id' : '', ...(r.notes || [])].filter(Boolean).join('; ') || '—') + '</td></tr>'
+  ).join('') : failed ? '' : '<tr><td colspan="4" class="empty">No desktop AI apps or browser extensions found.</td></tr>';
+  if (failed) {
+    document.getElementById('discAppsBody').innerHTML +=
+      '<tr><td colspan="4" class="empty">Could not scan ' + safe(failed) + '. Re-scan to try again.</td></tr>';
+  }
+}
 
 // ── Docs: browse and search the Markdown docs shipped with this install ───
 function toggleDocsPages(force) {

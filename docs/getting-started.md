@@ -110,6 +110,9 @@ The pages are listed in the sidebar on the left.
 - **Agents.** Each coding agent Prismor has seen. You can switch one off
   entirely, or give it its own mode (observe or enforce) instead of the global
   one.
+- **Discovery.** The AI on this machine, and whether Prismor governs it: agents,
+  MCP servers, desktop AI apps and browser extensions. It also counts recent
+  sessions that ran without Prismor.
 - **Policy Control.** The rules, and whether each one blocks or only reports.
   You can turn rules on and off and edit the list of websites agents may
   contact. Some rules are pinned and cannot be turned off.

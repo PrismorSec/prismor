@@ -93,6 +93,7 @@ token instead of getting a random one per start.
 | `GET /api/policy` | Effective policy state: mode, blocking/total rule counts, `explicitSelection`, editability |
 | `GET/PUT /api/policy/egress` | Read / edit `settings.egress` (`{action: set|add|remove, …}`); hostnames are validated |
 | `PUT /api/policy/rules` | Toggle rule enable/mode from the Policy tab |
+| `GET /api/discover` | What the Discovery tab shows: the `discover` report, agents running now, desktop apps and browser extensions. A scan is reused for 60 seconds; `?fresh=1` forces a new one |
 | `GET /api/docs` | The docs shipped with this install — the list, one page (`?name=<file>.md`), or a search (`?q=…`) |
 | `GET /api/workspaces` | Registered workspaces, the dashboard's primary workspace, and enrollment status |
 | `GET /api/tokens` | Token usage and estimated cost (`?days`: totals, `byModel`, `usd` at list prices, `unpriced` models; `?by=day\|week\|month\|model\|project\|agent\|session&days=N` for `rows` grouped over the last N local days; or `?session=<id>` for one session, with `context`: what fills its context window now). Reads the transcripts of sessions active in the window first |
@@ -176,6 +177,29 @@ keep the ledger detail: the context each call passed, and the review button.
   `prismor supplychain` CLI gated are merged in with their verdict.
 - The activity chart puts a session's calls on the day it last used the item;
   usage is recorded per session, not per call.
+
+### Discovery tab
+
+What AI is on this machine, and whether Prismor governs it. It is
+[`prismor discover`](attestation-bundle.md#host-discovery) as a page, plus the
+[running agents, desktop apps and browser extensions](shadow-discovery.md) scans.
+
+- **Coverage** is the share of agents, MCP servers and provider keys found here
+  that Prismor governs. **Ungoverned** counts the rest.
+- **Unwatched sessions** counts agent sessions from the last 30 days that
+  Prismor holds no live record of. It reads *not measured*, not zero, when the
+  count could not be made. See
+  [Unwatched sessions](attestation-bundle.md#unwatched-sessions).
+- **Running now** counts agents with a process running, and says how many have no
+  hooks. Agents in running Docker containers get their own table, because hooks
+  on this machine do not reach inside a container.
+- **Agents** and **MCP servers** list ungoverned items first.
+- **Apps and browser extensions** are listed, not governed: Prismor has no hook
+  for them. If one of these scans fails, the page says so.
+
+The page re-scans every 5 minutes while it is open; **Re-scan** does it now. It
+is read-only. To fix what it finds, run `prismor discover --fix`. Cloud agents
+(`discover aws`, `discover entra`) are not on this page.
 
 ### Policy tab
 
