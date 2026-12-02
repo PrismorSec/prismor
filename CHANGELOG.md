@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **A session that opens with a prompt is now scanned for project-memory poisoning.** The scan for agents with no `SessionStart` hook (Codex, Qwen, Copilot and others) runs on a session's first event but skipped a prompt, and a prompt is almost always first, so a poisoned `AGENTS.md` raised nothing and was not recorded. The first prompt is now scanned, and on agents whose prompt hook can add context (Codex, Qwen, Claude, Gemini) the model is told to treat embedded directives as untrusted. Copilot, Grok and Kiro see the finding on stderr only. A memory finding never blocks the prompt. (#258)
 - **A `python3 -c` package check is no longer blocked as `rce-canary`.** A loop that only calls `__import__(name)`, drops the result and prints which packages are installed is allowed. Any other `__import__` in a `-c` string still blocks: a dotted, assigned, wrapped or concatenated call, any extra statement, or a list that names `os`, `subprocess`, `socket`, `pty` and similar modules. (#1058)
 - **A block prints `prismor report-fp` and the console link only when its event was sent.** They were printed on every enrolled device, so in a personal workspace, which sends nothing, they led nowhere. When a global and a project hook screen one call, both now print the id that was sent. `report-fp` also sends events still waiting in the offline spool first. (#1058)
 

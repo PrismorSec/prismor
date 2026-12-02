@@ -906,6 +906,8 @@ def evaluate_tool_call(
     #    project-memory scanning at all. Piggy-backing the scan on the first
     #    event of a session keeps it a pre-action check without needing a
     #    session-start surface those agents do not expose.
+    #    The first event is usually the prompt, so a prompt is scanned too:
+    #    skipping it left every prompt-first session unscanned (#258).
     try:
         from prismor.runtime.hooks import _read_project_memory
         from prismor.runtime.scanner import check_memory_drift
@@ -913,7 +915,7 @@ def evaluate_tool_call(
             # Claude's real SessionStart event — engine.evaluate already ran the
             # content rules above; add the drift check on top.
             findings.extend(check_memory_drift(meta.get("memory_digests") or {}))
-        elif (_session_seq == 0 and event.get("type") != "prompt"
+        elif (_session_seq == 0
               and agent not in _NO_PROJECT_AGENTS and not meta.get("framework")):
             _mem = _read_project_memory(Path(meta.get("cwd") or workspace))
             if _mem["content"]:
