@@ -275,8 +275,12 @@ def sweep(options: SweepOptions) -> SweepResult:
     return result
 
 
-def _live_session_ids(workspace: Path) -> set:
-    """Session ids the hooks (or proxy, SDK adapters) recorded live."""
+def _live_session_ids(workspace: Path, *, strict: bool = False) -> set:
+    """Session ids the hooks (or proxy, SDK adapters) recorded live.
+
+    An unreadable store reads as empty unless ``strict``, which raises: a caller
+    that counts what is missing must not mistake a locked database for no captures.
+    """
     import sqlite3
     from prismor.runtime.store import get_db_path
     db = get_db_path(workspace)
@@ -290,6 +294,8 @@ def _live_session_ids(workspace: Path) -> set:
         finally:
             conn.close()
     except sqlite3.Error:
+        if strict:
+            raise
         return set()
 
 

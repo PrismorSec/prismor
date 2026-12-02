@@ -1,18 +1,17 @@
 """Gemini CLI transcript adapter.
 
 Gemini CLI records ``~/.gemini/tmp/<project>/chats/session-*.jsonl``. The first
-line is a header (``sessionId``, ``startTime``); later lines are patches of the
-form ``{"$set": {"messages": [...]}}``. A message is ``{id, timestamp, type,
-content, toolCalls?}`` where ``type`` is ``user`` or ``gemini``, and
-``toolCalls`` entries carry ``{id, name, args}``.
+line is a header (``sessionId``, ``startTime``). Each message is then appended as
+its own line: ``{id, timestamp, type, content, toolCalls?}`` where ``type`` is
+``user`` or ``gemini`` and ``toolCalls`` entries carry ``{id, name, args}``. The
+whole list can also be rewritten as ``{"$set": {"messages": [...]}}``.
 
-Verified against real session files only for the header and user messages. The
-``toolCalls`` shape follows Gemini CLI's chat-recording schema but has not been
-checked against a recorded tool call, so a format mismatch will show up as a
-silent adapter (see ``ParseStats``) rather than as wrong events.
+The format was read from Gemini CLI's ``chatRecordingService.ts`` (2026-12-02).
+Real session files confirmed only the header and user messages; no recorded tool
+call was available to check.
 
-A patch can re-send a message once its tool results arrive, so message and call
-ids are de-duplicated per session. Tool names are Gemini's own
+A message is written again when its tool calls or results change, so message and
+call ids are de-duplicated per session. Tool names are Gemini's own
 (``run_shell_command``, ``read_file``, ...), which the live normalizer expects.
 """
 
@@ -40,6 +39,21 @@ def _text(content: Any) -> str:
     ).strip()
 
 
+def _messages(record: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The messages a line carries: itself, or a rewritten ``messages`` list."""
+    if record.get("type") in ("user", "gemini"):
+        return [record]
+    patch = record.get("$set")
+    found = (patch if isinstance(patch, dict) else record).get("messages")
+    return [m for m in found if isinstance(m, dict)] if isinstance(found, list) else []
+
+
+def _prompt(msg: Dict[str, Any]) -> str:
+    """What the user typed, or "" for a reply or the seeded context message."""
+    text = _text(msg.get("content")) if msg.get("type") == "user" else ""
+    return "" if text.startswith(_CONTEXT_PREFIX) else text
+
+
 class GeminiAdapter(JsonlAdapter):
     agent = "gemini"
     label = "Gemini CLI"
@@ -49,7 +63,8 @@ class GeminiAdapter(JsonlAdapter):
         self._seen: Set[Tuple[str, str]] = set()
 
     def roots(self) -> List[Path]:
-        return [env_root("GEMINI_CLI_HOME", home() / ".gemini") / "tmp"]
+        # GEMINI_CLI_HOME replaces the home directory, not ~/.gemini itself.
+        return [env_root("GEMINI_CLI_HOME", home()) / ".gemini" / "tmp"]
 
     def session_id_for(self, path: Path) -> str:
         """The ``sessionId`` in the header line, not the filename.
@@ -68,13 +83,12 @@ class GeminiAdapter(JsonlAdapter):
         return found if isinstance(found, str) and found else path.stem
 
     def handles(self, record: Dict[str, Any]) -> bool:
-        patch = record.get("$set")
-        return isinstance(patch, dict) and isinstance(patch.get("messages"), list)
+        return any(m.get("toolCalls") or _prompt(m) for m in _messages(record))
 
-    def _fresh(self, session: DiscoveredSession, ident: Any) -> bool:
+    def _fresh(self, session: DiscoveredSession, kind: str, ident: Any) -> bool:
         if not ident:
             return True
-        key = (session.session_id, str(ident))
+        key = (session.session_id, f"{kind}:{ident}")
         if key in self._seen:
             return False
         self._seen.add(key)
@@ -83,13 +97,7 @@ class GeminiAdapter(JsonlAdapter):
     def record_to_payloads(
         self, record: Dict[str, Any], session: DiscoveredSession
     ) -> Iterator[Dict[str, Any]]:
-        patch = record.get("$set")
-        messages = patch.get("messages") if isinstance(patch, dict) else None
-        if not isinstance(messages, list):
-            return
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
+        for msg in _messages(record):
             base: Dict[str, Any] = {
                 "session_id": session.session_id,
                 "timestamp": msg.get("timestamp"),
@@ -98,16 +106,15 @@ class GeminiAdapter(JsonlAdapter):
                 base["cwd"] = str(session.workspace)
 
             if msg.get("type") == "user":
-                prompt = _text(msg.get("content"))
-                if (prompt and not prompt.startswith(_CONTEXT_PREFIX)
-                        and self._fresh(session, "msg:" + str(msg.get("id") or ""))):
+                prompt = _prompt(msg)
+                if prompt and self._fresh(session, "msg", msg.get("id")):
                     yield {**base, "hook_event_name": "BeforeAgent", "prompt": prompt}
                 continue
 
             for call in msg.get("toolCalls") or []:
                 if not isinstance(call, dict) or not call.get("name"):
                     continue
-                if not self._fresh(session, "call:" + str(call.get("id") or "")):
+                if not self._fresh(session, "call", call.get("id")):
                     continue
                 args = call.get("args")
                 yield {**base, "hook_event_name": "BeforeTool",

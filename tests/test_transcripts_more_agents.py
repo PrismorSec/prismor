@@ -92,7 +92,7 @@ def test_gemini_replays_calls_once_even_when_patches_resend_them(tmp_path, monke
     monkeypatch.setenv("GEMINI_CLI_HOME", str(tmp_path))
     call = {"id": "c1", "name": "run_shell_command", "args": {"command": "ls"}}
     read = {"id": "c2", "name": "read_file", "args": {"absolute_path": "/etc/passwd"}}
-    _jsonl(tmp_path / "tmp/proj/chats/session-2026-08-19T22-00-da18ac43.jsonl", [
+    _jsonl(tmp_path / ".gemini/tmp/proj/chats/session-2026-08-19T22-00-da18ac43.jsonl", [
         {"sessionId": "s1", "kind": "main"},
         {"$set": {"messages": [
             {"id": "m0", "type": "user", "content": [{"text": "<session_context>\nenv"}]},
@@ -112,8 +112,35 @@ def test_gemini_replays_calls_once_even_when_patches_resend_them(tmp_path, monke
 
 def test_header_only_gemini_session_is_not_claimed(tmp_path, monkeypatch):
     monkeypatch.setenv("GEMINI_CLI_HOME", str(tmp_path))
-    _jsonl(tmp_path / "tmp/proj/chats/session-a.jsonl", [{"sessionId": "s", "kind": "main"}])
+    _jsonl(tmp_path / ".gemini/tmp/proj/chats/session-a.jsonl", [{"sessionId": "s", "kind": "main"}])
     adapter = GeminiAdapter()
     (session,) = list(adapter.discover())
     assert list(adapter.payloads(session)) == []
     assert not adapter.handles({"sessionId": "s"})
+
+
+def test_gemini_reads_messages_appended_one_per_line(tmp_path, monkeypatch):
+    """How Gemini CLI records a normal session: no ``$set.messages`` at all."""
+    monkeypatch.setenv("GEMINI_CLI_HOME", str(tmp_path))
+    one = {"id": "c1", "name": "run_shell_command", "args": {"command": "ls"}}
+    two = {"id": "c2", "name": "run_shell_command", "args": {"command": "pwd"}}
+    _jsonl(tmp_path / ".gemini/tmp/proj/chats/session-b.jsonl", [
+        {"sessionId": "s2", "kind": "main"},
+        {"id": "m1", "type": "user", "content": [{"text": "look around"}]},
+        {"id": "m2", "type": "gemini", "content": "", "toolCalls": [one]},
+        {"$set": {"lastUpdated": "t"}},
+        {"id": "m2", "type": "gemini", "content": "", "toolCalls": [one, two]},  # re-sent, one call added
+        {"id": "m3", "type": "gemini", "content": "done"},
+    ])
+    _, _, events = _events("gemini", GeminiAdapter(), tmp_path)
+    assert [e["type"] for e in events] == ["prompt", "shell", "shell"]
+    assert [e["command"] for e in events[1:]] == ["ls", "pwd"]
+
+
+def test_gemini_calls_without_an_id_are_all_kept(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_CLI_HOME", str(tmp_path))
+    calls = [{"name": "run_shell_command", "args": {"command": c}} for c in ("ls", "pwd")]
+    _jsonl(tmp_path / ".gemini/tmp/p/chats/session-c.jsonl", [
+        {"sessionId": "s3"}, {"id": "m", "type": "gemini", "toolCalls": calls}])
+    _, payloads, _ = _events("gemini", GeminiAdapter(), tmp_path)
+    assert len(payloads) == 2
