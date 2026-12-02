@@ -1399,10 +1399,18 @@ def _session_from_row(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
-def _truncate(value: str, max_length: int = 4000) -> str:
-    if len(value) <= max_length:
-        return value
-    return f"{value[: max_length - 3]}..."
+def _truncate(value: Any, max_length: int = 4000) -> str:
+    if value is None:
+        text = ""
+    elif isinstance(value, str):
+        text = value
+    elif isinstance(value, (dict, list)):
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    else:
+        text = str(value)
+    if len(text) <= max_length:
+        return text
+    return f"{text[: max_length - 3]}..."
 
 
 # ── Dashboard aggregate stats ─────────────────────────────────────────────────
