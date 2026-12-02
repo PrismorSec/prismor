@@ -32,6 +32,7 @@ WEIGHTS: Dict[str, int] = {
     "UNPUBLISHED_DRAFT": -5,
     "CI_WRITE_PERMS": 20,
     "BROAD_PAGE_ACCESS": 15,
+    "NO_GUARDRAIL": 10,
 }
 
 _SCHEMA_WEIGHT = {"critical": 30, "high": 30, "medium": 20, "low": 10, "info": 10}
@@ -124,6 +125,8 @@ def derive_signals(record: InventoryRecord) -> List[Dict[str, Any]]:
         add("AUTONOMOUS_TRIGGER", "event-triggered or autonomous agent")
     if attrs.get("unpublished"):
         add("UNPUBLISHED_DRAFT", "never published")
+    if attrs.get("no_guardrail"):
+        add("NO_GUARDRAIL", "Bedrock agent with no guardrail attached")
     if attrs.get("all_urls"):
         add("BROAD_PAGE_ACCESS", "can read and change every site the browser opens")
     if attrs.get("ci_write_perms"):
