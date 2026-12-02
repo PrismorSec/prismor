@@ -102,7 +102,9 @@ def test_gemini_replays_calls_once_even_when_patches_resend_them(tmp_path, monke
         # Same message re-sent with results attached: must not double-count.
         {"$set": {"messages": [{"id": "m2", "type": "gemini", "toolCalls": [call, read]}]}},
     ])
-    _, _, events = _events("gemini", GeminiAdapter(), tmp_path)
+    session, _, events = _events("gemini", GeminiAdapter(), tmp_path)
+    # Live hooks report the header's sessionId, not the filename; coverage joins on it.
+    assert session.session_id == "s1"
     assert [e["type"] for e in events] == ["prompt", "shell", "file_read"]
     assert events[0]["prompt"] == "list files"
     assert events[2]["path"] == "/etc/passwd"

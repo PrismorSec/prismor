@@ -18,6 +18,7 @@ ids are de-duplicated per session. Tool names are Gemini's own
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Set, Tuple
 
@@ -49,6 +50,22 @@ class GeminiAdapter(JsonlAdapter):
 
     def roots(self) -> List[Path]:
         return [env_root("GEMINI_CLI_HOME", home() / ".gemini") / "tmp"]
+
+    def session_id_for(self, path: Path) -> str:
+        """The ``sessionId`` in the header line, not the filename.
+
+        Gemini's live hooks report that id, and the coverage audit matches
+        transcripts to live captures by it. The filename
+        (``session-<timestamp>-<short>``) never matches, so using it would flag
+        every Gemini session as ungoverned.
+        """
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                header = json.loads(handle.readline())
+        except (OSError, ValueError):
+            return path.stem
+        found = header.get("sessionId") if isinstance(header, dict) else None
+        return found if isinstance(found, str) and found else path.stem
 
     def handles(self, record: Dict[str, Any]) -> bool:
         patch = record.get("$set")
