@@ -5,6 +5,7 @@ still blocked) only showed up there.
 """
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -357,20 +358,47 @@ class TestHookApprovals(unittest.TestCase):
             with self.subTest(finding=finding):
                 self.assertTrue(approvals_local.supports_finding(finding))
 
-    def test_approve_command_surfaces_relocated_prismor_home(self):
-        # self.home is a temp dir (relocated), so approve_command includes PRISMOR_HOME.
-        relocated_cmd = approvals_local.approve_command("abc123")
-        self.assertIn(f"PRISMOR_HOME={self.home}", relocated_cmd)
-        self.assertTrue(relocated_cmd.endswith("prismor approvals approve abc123"))
+    @unittest.skipIf(os.name == "nt", "POSIX command form")
+    def test_printed_command_names_the_store_that_holds_the_request(self):
+        # #1062: the terminal has its own $PRISMOR_HOME, $HOME and cwd, so the
+        # command must resolve on its own, whatever the hook's environment was.
+        other = tempfile.mkdtemp()
+        base_env = self.env
+        for env in ({"PRISMOR_HOME": "", "HOME": other}, {"PRISMOR_HOME": "state"},
+                    {"PRISMOR_HOME": "~/.prismor"}, {"PRISMOR_HOME": str(Path(other) / "a b")}):
+            with self.subTest(env=env):
+                self.env = {**base_env, **env}
+                err = self._hook("echo approval-canary").stderr
+                line = next(ln for ln in err.splitlines() if "approvals approve" in ln)
+                var, *_, rid = shlex.split(line)
+                home = Path(var.split("=", 1)[1])
+                self.assertTrue(home.is_absolute(), line)
+                self.assertIn(rid, json.loads((home / "approvals.json").read_text())["requests"])
 
-        # Default ~/.prismor keeps the clean form.
-        with patch.dict(os.environ, {"PRISMOR_HOME": str(Path.home() / ".prismor")}):
+    @unittest.skipUnless(os.name == "nt", "cmd and PowerShell cannot run a VAR=value prefix")
+    def test_windows_default_home_keeps_the_bare_command(self):
+        with patch.dict(os.environ, {"PRISMOR_HOME": ""}):
             self.assertEqual(approvals_local.approve_command("abc123"), "prismor approvals approve abc123")
-        with patch.dict(os.environ, {}, clear=False):
-            env_copy = os.environ.copy()
-            env_copy.pop("PRISMOR_HOME", None)
-            with patch.dict(os.environ, env_copy, clear=True):
-                self.assertEqual(approvals_local.approve_command("abc123"), "prismor approvals approve abc123")
+
+    def test_approval_survives_a_full_queue(self):
+        # With _KEEP requests waiting, approving one used to prune it at once:
+        # the CLI said "Approved once" and the retry was blocked again.
+        for i in range(approvals_local._KEEP + 1):
+            req = approvals_local.request(f"fp{i}", agent="codex", session_id="s", finding={}, summary="x")
+        approvals_local.decide(req["id"], approve=True)
+        fp = f"fp{approvals_local._KEEP}"
+        self.assertIsNotNone(approvals_local.consume(fp, "t1"))
+        self.assertIsNotNone(approvals_local.consume(fp, "t1"), "sibling hook on the same call")
+        self.assertIsNone(approvals_local.consume(fp, "t2"), "still once only")
+        self.assertEqual(approvals_local.decide(req["id"], approve=True)["status"], "used")
+
+    def test_finished_records_are_still_pruned(self):
+        reqs = {str(i): {"id": str(i), "status": "used", "created": float(i)}
+                for i in range(approvals_local._KEEP + 5)}
+        approvals_local._expire(reqs)
+        self.assertEqual(len(reqs), approvals_local._KEEP)
+        self.assertNotIn("4", reqs)
+        self.assertIn("5", reqs)
 
     def test_list_requests_surfaces_permission_error_in_cli(self):
         from prismor.runtime import cli as runtime_cli
