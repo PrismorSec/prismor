@@ -12,8 +12,8 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 from prismor.runtime.inventory import correlate, risk
 from prismor.runtime.inventory.collectors import (
-    cloud_aws, cloud_entra, endpoint_apps, endpoint_browser, endpoint_core, endpoint_jetbrains, endpoint_wsl,
-    ide_extensions,
+    cloud_aws, cloud_entra, cloud_m365, endpoint_apps, endpoint_browser, endpoint_core, endpoint_jetbrains,
+    endpoint_wsl, ide_extensions,
 )
 from prismor.runtime.inventory.context import ScanContext, machine_id_default, os_name_default
 from prismor.runtime.inventory.ids import record_id, scope_key_endpoint
@@ -30,6 +30,7 @@ _COLLECTORS: Dict[str, Collector] = {
     endpoint_browser.SURFACE: endpoint_browser.collect,
     cloud_aws.SURFACE: cloud_aws.collect,
     cloud_entra.SURFACE: cloud_entra.collect,
+    cloud_m365.SURFACE: cloud_m365.collect,
 }
 
 SURFACES = {
@@ -46,7 +47,8 @@ SURFACES = {
     # Credentialed and opt-in: never part of `endpoint`.
     "aws": [cloud_aws.SURFACE],
     "entra": [cloud_entra.SURFACE],
-    "cloud": [cloud_aws.SURFACE, cloud_entra.SURFACE],
+    "m365": [cloud_m365.SURFACE],
+    "cloud": [cloud_aws.SURFACE, cloud_entra.SURFACE, cloud_m365.SURFACE],
 }
 
 #: Entry-point group for collectors shipped outside this package. Each entry
