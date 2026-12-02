@@ -170,6 +170,131 @@ class TestHookApprovals(unittest.TestCase):
         finally:
             os.environ.pop("PRISMOR_APPROVAL_WAIT")
 
+    def _raw_hook(self, payload, agent="claude", mode="enforce", workspace_flag=False):
+        ws_args = ["--workspace", str(self.ws)] if workspace_flag else []
+        return subprocess.run(
+            [sys.executable, "-m", "prismor.runtime.immunity_cli", "hook-dispatch",
+             "--agent", agent, "--mode", mode, *ws_args],
+            input=json.dumps(payload), capture_output=True, text=True, cwd=self.ws,
+            env=self.env, timeout=120)
+
+    def test_sibling_observe_hook_does_not_resolve_pending_approval(self):
+        # Global enforce + project observe on the same call: the observe hook
+        # must never mark the pending request as resolved before the human can
+        # run `prismor approvals approve <id>`.
+        payload = {"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": str(self.ws),
+                   "tool_name": "Bash", "tool_use_id": "t1",
+                   "tool_input": {"command": "echo approval-canary"}}
+        self.assertEqual(self._raw_hook(payload, agent="codex", mode="enforce", workspace_flag=False).returncode, 2)
+        self.assertEqual(self._raw_hook(payload, agent="codex", mode="observe", workspace_flag=True).returncode, 0)
+        (req,) = self._pending()
+        decided = approvals_local.decide(req["id"], approve=True)
+        self.assertEqual(decided["status"], "approved")
+
+        retry = {**payload, "tool_use_id": "t2"}
+        self.assertEqual(self._raw_hook(retry, agent="codex", mode="enforce", workspace_flag=False).returncode, 0)
+        self.assertEqual(self._raw_hook(retry, agent="codex", mode="observe", workspace_flag=True).returncode, 0)
+
+    def test_claude_retry_with_reworded_description_or_timeout_uses_approval(self):
+        first_payload = {
+            "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": str(self.ws),
+            "tool_name": "Bash", "tool_use_id": "t1",
+            "tool_input": {"command": "echo approval-canary", "description": "Print canary"},
+        }
+        self.assertEqual(self._raw_hook(first_payload, agent="claude").returncode, 2)
+        (req,) = self._pending()
+        approvals_local.decide(req["id"], approve=True)
+
+        retry_payload = {
+            "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": str(self.ws),
+            "tool_name": "Bash", "tool_use_id": "t2",
+            "tool_input": {
+                "command": "echo approval-canary",
+                "description": "Retry printing canary after approval",
+                "timeout": 30000,
+            },
+        }
+        self.assertEqual(self._raw_hook(retry_payload, agent="claude").returncode, 0)
+        # Still one-shot: a subsequent call with the same command blocks again.
+        third_payload = {**retry_payload, "tool_use_id": "t3"}
+        self.assertEqual(self._raw_hook(third_payload, agent="claude").returncode, 2)
+
+    def test_antigravity_dual_hooks_without_call_id_share_one_approval(self):
+        # Antigravity sends camelCase toolCall/conversationId/workspacePaths and
+        # no tool_use_id. Dual global+project hooks must share one pending id,
+        # record the real tool name, and let both hooks allow the approved retry
+        # even when toolSummary/WaitMsBeforeAsync change, while still blocking
+        # the next call.
+        (self.ws / ".git").mkdir()
+        sub = self.ws / "sub"
+        (sub / ".prismor").mkdir(parents=True)
+        (sub / ".prismor" / "policy.yaml").write_text(_CANARY_POLICY)
+        self.ws = sub
+
+        def ag_payload(summary, wait_ms=5000):
+            return {
+                "conversationId": "conv-ag-1",
+                "workspacePaths": [str(self.ws)],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": "echo approval-canary",
+                        "Cwd": str(self.ws),
+                        "toolSummary": summary,
+                        "WaitMsBeforeAsync": wait_ms,
+                    },
+                },
+            }
+
+        def is_denied(proc):
+            if not proc.stdout.strip():
+                return False
+            return json.loads(proc.stdout).get("decision") == "deny"
+
+        for ws_flag in (False, True):
+            res = self._raw_hook(ag_payload("Run canary"), agent="antigravity", workspace_flag=ws_flag)
+            self.assertTrue(is_denied(res), f"expected deny (ws_flag={ws_flag}): {res.stdout!r}")
+        (req,) = self._pending()
+        self.assertEqual(req["tool"], "run_command")
+
+        approvals_local.decide(req["id"], approve=True)
+        for ws_flag in (False, True):
+            res = self._raw_hook(ag_payload("Retry canary", wait_ms=10000), agent="antigravity", workspace_flag=ws_flag)
+            self.assertFalse(is_denied(res), f"expected allow on retry (ws_flag={ws_flag}): {res.stdout!r}")
+
+        # Next call must be blocked again at both scopes.
+        for ws_flag in (False, True):
+            res = self._raw_hook(ag_payload("Run canary again"), agent="antigravity", workspace_flag=ws_flag)
+            self.assertTrue(is_denied(res), f"expected second call to block (ws_flag={ws_flag})")
+
+    def test_codex_permission_request_honors_approval_from_pre_tool_use(self):
+        pre = {
+            "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": str(self.ws),
+            "tool_name": "Bash", "call_id": "exec-1",
+            "tool_input": {"command": "echo approval-canary"},
+        }
+        self.assertEqual(self._raw_hook(pre, agent="codex").returncode, 2)
+        (req,) = self._pending()
+        approvals_local.decide(req["id"], approve=True)
+
+        pre_retry = {**pre, "call_id": "exec-2"}
+        perm_retry = {**pre_retry, "hook_event_name": "PermissionRequest"}
+        self.assertEqual(self._raw_hook(pre_retry, agent="codex").returncode, 0)
+        self.assertEqual(self._raw_hook(perm_retry, agent="codex").returncode, 0)
+
+    def test_cursor_pre_tool_event_supports_local_approval(self):
+        payload = {
+            "hook_event_name": "beforeShellExecution",
+            "conversation_id": "cur-1",
+            "cwd": str(self.ws),
+            "command": "echo approval-canary",
+        }
+        self.assertEqual(self._raw_hook(payload, agent="cursor").returncode, 2)
+        (req,) = self._pending()
+        approvals_local.decide(req["id"], approve=True)
+        self.assertEqual(self._raw_hook(payload, agent="cursor").returncode, 0)
+        self.assertEqual(self._raw_hook(payload, agent="cursor").returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
