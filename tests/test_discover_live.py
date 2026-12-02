@@ -21,6 +21,7 @@ def known(monkeypatch, tmp_path):
         SimpleNamespace(id="gemini", name="Gemini CLI", managed=False, coverable=True),
     ]
     monkeypatch.setattr(discover, "discover_agents", lambda ws, **kw: agents)
+    monkeypatch.setattr(discover, "_ps_exes", lambda: {})
     return tmp_path
 
 
@@ -37,6 +38,24 @@ def test_matches_program_names_including_behind_an_interpreter(monkeypatch, know
     assert set(found) == {"claude", "gemini"}
     assert found["claude"].processes == 1 and found["claude"].managed
     assert found["gemini"].processes == 2 and found["gemini"].shadow
+
+
+def test_executable_paths_with_spaces(monkeypatch, known):
+    code = "/Users/a/Library/Application Support/Claude/claude-code/2.1/claude.app/Contents/MacOS/claude"
+    helper = "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper"
+    bot = "/Applications/Gemini Bot.app/Contents/MacOS/Gemini Bot"
+    monkeypatch.setattr(discover, "_ps_rows", lambda: _rows(
+        code + " --output-format stream-json", helper + " --type=gpu",
+        "/Applications/Claude.app/Contents/MacOS/Claude", bot))
+    monkeypatch.setattr(discover, "_ps_exes", lambda: {
+        "100": code, "101": helper, "102": "/Applications/Claude.app/Contents/MacOS/Claude", "103": bot})
+    # Claude Code run by the desktop app counts; the chat app, its helpers and a lookalike do not.
+    assert [(a.id, a.processes) for a in discover.live_agents(known)] == [("claude", 1)]
+
+
+def test_an_interpreter_under_a_path_with_spaces_still_names_its_script():
+    node = "/Users/a/Library/Application Support/x/node"
+    assert discover._program(node + " /opt/bin/gemini", node) == "gemini"
 
 
 def test_nothing_running_is_empty(monkeypatch, known):
@@ -58,9 +77,11 @@ def _docker(monkeypatch, stdout=None, error=None):
 def test_containers_match_whole_words_only(monkeypatch):
     _docker(monkeypatch, "dev\tghcr.io/acme/aider:latest\t\"aider --model x\"\n"
                          "scan\talpine:3\t\"/bin/scan --all\"\n"      # `cn` must not match `scan`
+                         "pg\tpostgres:16\t\"postgres -c cursor_tuple_fraction=1\"\n"
+                         "reg\tlocalhost:5000/claude-code:1\t\"sh\"\n"
                          "web\tnginx\t\"nginx -g daemon\"\n")
     found = discover.container_agents()
-    assert [(c.container, c.agent) for c in found] == [("dev", "aider")]
+    assert [(c.container, c.agent) for c in found] == [("dev", "aider"), ("reg", "claude")]
 
 
 def test_docker_missing_or_failing_is_quiet(monkeypatch):

@@ -1658,9 +1658,28 @@ class ContainerAgentRecord:
     agent: str
 
 
-def _program(command: str) -> str:
+def _ps_exes() -> Dict[str, str]:
+    """pid -> executable as ``ps`` names it: the full path on macOS, where it can
+    hold spaces (``.../Application Support/Claude/.../claude``); {} without ps."""
+    import subprocess
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    pairs = (line.split(None, 1) for line in out.splitlines())
+    return {p[0]: p[1].strip() for p in pairs if len(p) == 2}
+
+
+def _program(command: str, exe: str = "") -> str:
     """Lowercase program name of a ``ps`` command line, looking past an
-    interpreter (``node /x/bin/gemini`` is gemini)."""
+    interpreter (``node /x/bin/gemini`` is gemini). ``exe`` is the executable's
+    own path when known, without which a path holding a space cannot be split."""
+    if " " in exe and command.startswith(exe):
+        base = os.path.basename(exe).lower()
+        if base not in _INTERPRETERS:
+            return base
+        command = base + command[len(exe):]
     tokens = command.split()
     for i, token in enumerate(tokens[:4]):
         base = os.path.basename(token).lower().removesuffix(".exe")
@@ -1683,8 +1702,12 @@ def live_agents(workspace: Path) -> List[LiveAgentRecord]:
     by_binary = {b: agent_id for agent_id, bins in _AGENT_BINARIES.items() for b in bins}
     counts: Dict[str, int] = {}
     me = str(os.getpid())
+    exes = _ps_exes()
     for pid, _ppid, _rss, command in _ps_rows():
-        agent_id = by_binary.get(_program(command))
+        # The Claude chat app's own process; the Claude Code it runs is a separate one.
+        if command.startswith("/Applications/Claude.app/"):
+            continue
+        agent_id = by_binary.get(_program(command, exes.get(pid, "")))
         if agent_id and pid != me:
             counts[agent_id] = counts.get(agent_id, 0) + 1
     if not counts:
@@ -1725,8 +1748,11 @@ def container_agents() -> List[ContainerAgentRecord]:
         if len(parts) < 3:
             continue
         name, image, command = parts[0], parts[1], parts[2].strip('"')
-        # Whole words only: `cn` (continue) must not match `scan` or `cnn`.
-        words = set(re.split(r"[^a-z0-9]+", f"{image.split(':')[0]} {command}".lower()))
+        # Whole words only: `cn` (continue) must not match `scan` or `cnn`, and
+        # `cursor` must not match the Postgres option `cursor_tuple_fraction=1`.
+        # The tag goes, a registry port (`localhost:5000/x`) stays.
+        repository = re.sub(r"(:[^/:@]*)?(@.*)?$", "", image)
+        words = set(re.split(r"[^a-z0-9_=]+", f"{repository} {command}".lower()))
         for binary, agent_id in by_binary.items():
             if binary in words:
                 found.append(ContainerAgentRecord(container=name, image=image, agent=agent_id))
