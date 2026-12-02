@@ -1334,6 +1334,12 @@ def blind_spot_counts(workspace: Path, *, window_days: float = BLIND_SPOT_WINDOW
             for session in adapter.discover():
                 if session.mtime < cutoff:
                     continue
+                # A subagent's transcript is stored beside its parent's and is
+                # captured live under the parent's session id, so it is not a
+                # session of its own. Counting it made every spawned subagent
+                # read as an unwatched session.
+                if "subagents" in session.path.parts:
+                    continue
                 on_disk += 1
                 if session.session_id not in live:
                     ungoverned += 1

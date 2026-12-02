@@ -39,6 +39,16 @@ def test_counts_recent_sessions_without_a_live_capture(host, monkeypatch):
     assert discover.blind_spot_counts(ws) == {"sessions_on_disk": 2, "sessions_ungoverned": 1}
 
 
+def test_subagent_transcripts_are_not_sessions_of_their_own(host, monkeypatch):
+    root, ws = host
+    _session(root, "parent")
+    sub = root / ".claude" / "projects" / "-proj" / "parent" / "subagents" / "agent-1.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(driver, "_live_session_ids", lambda _w: {"parent"})
+    assert discover.blind_spot_counts(ws) == {"sessions_on_disk": 1, "sessions_ungoverned": 0}
+
+
 def test_no_transcripts_is_zero_not_unknown(host, monkeypatch):
     _, ws = host
     monkeypatch.setattr(driver, "_live_session_ids", lambda _w: set())
