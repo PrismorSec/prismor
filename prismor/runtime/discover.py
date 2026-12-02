@@ -1308,17 +1308,40 @@ def governed_context() -> Dict[str, Any]:
     return context
 
 
-#: How far back a transcript's last write may be to count as a recent session.
+#: How far back a transcript's last record may be to count as a recent session.
 BLIND_SPOT_WINDOW_DAYS = 30
+
+
+_TIMESTAMP_RE = re.compile(rb'"timestamp"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)')
+_TAIL_BYTES = 64 * 1024
+
+
+def _last_active(path: Path, mtime: float) -> float:
+    """When a transcript last recorded something, in epoch seconds.
+
+    A file's mtime moves when it is copied, restored or has a title line added,
+    so the last record's own timestamp wins. Formats without one (Cursor) keep
+    the mtime. Only the end of the file is read.
+    """
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - _TAIL_BYTES))
+            stamps = _TIMESTAMP_RE.findall(handle.read())
+        if not stamps:
+            return mtime
+        last = datetime.strptime(stamps[-1].decode("ascii"), "%Y-%m-%dT%H:%M:%S")
+        return min(mtime, last.replace(tzinfo=timezone.utc).timestamp())
+    except (OSError, ValueError):
+        return mtime
 
 
 def blind_spot_counts(workspace: Path, *, window_days: float = BLIND_SPOT_WINDOW_DAYS) -> Optional[Dict[str, int]]:
     """Recent agent sessions on disk that Prismor holds no live capture of.
 
     The agent half of discovery says whether an agent is hooked *now*; this says
-    whether anything ran while it was not. Counts only, from file metadata and
-    the session store: no transcript is opened beyond an id header, and nothing
-    is replayed (`prismor analyze-history` does that, and reports what would
+    whether anything ran while it was not. Counts only, from each transcript's id
+    and last timestamp and the session store: nothing is replayed (`prismor analyze-history` does that, and reports what would
     have been blocked). Returns None when the count could not be made, so the
     console can tell "not measured" from "no blind spots".
     """
@@ -1328,7 +1351,7 @@ def blind_spot_counts(workspace: Path, *, window_days: float = BLIND_SPOT_WINDOW
         from prismor.runtime.transcripts.driver import _live_session_ids
 
         cutoff = time.time() - window_days * 86400
-        live = _live_session_ids(workspace)
+        live = _live_session_ids(workspace, strict=True)
         on_disk = ungoverned = 0
         for adapter in get_adapters():
             for session in adapter.discover():
@@ -1339,6 +1362,8 @@ def blind_spot_counts(workspace: Path, *, window_days: float = BLIND_SPOT_WINDOW
                 # session of its own. Counting it made every spawned subagent
                 # read as an unwatched session.
                 if "subagents" in session.path.parts:
+                    continue
+                if _last_active(session.path, session.mtime) < cutoff:
                     continue
                 on_disk += 1
                 if session.session_id not in live:
