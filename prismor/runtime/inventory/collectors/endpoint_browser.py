@@ -11,6 +11,7 @@ Only the manifest is read, plus the default-locale messages file to resolve a
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -80,7 +81,7 @@ def _title(manifest: Dict[str, Any], version_dir: Path, fallback: str) -> str:
 
 
 def _reach(manifest: Dict[str, Any]) -> List[str]:
-    """Every match pattern the manifest asks for."""
+    """Every match pattern the manifest asks page access to."""
     patterns: List[str] = []
     for key in ("host_permissions", "optional_host_permissions"):
         value = manifest.get(key)
@@ -93,15 +94,31 @@ def _reach(manifest: Dict[str, Any]) -> List[str]:
     for script in manifest.get("content_scripts") or []:
         if isinstance(script, dict) and isinstance(script.get("matches"), list):
             patterns += [p for p in script["matches"] if isinstance(p, str)]
-    external = (manifest.get("externally_connectable") or {})
-    if isinstance(external, dict) and isinstance(external.get("matches"), list):
-        patterns += [p for p in external["matches"] if isinstance(p, str)]
     return patterns
+
+
+def _connectable(manifest: Dict[str, Any]) -> List[str]:
+    """Sites allowed to message the extension. A hint of what it is for, but no
+    access to those pages, so it never counts towards ``all_urls``."""
+    external = manifest.get("externally_connectable")
+    matches = external.get("matches") if isinstance(external, dict) else None
+    return [p for p in matches if isinstance(p, str)] if isinstance(matches, list) else []
+
+
+def _names_site(pattern: str, site: str) -> bool:
+    """Does a match pattern name this site or a subdomain? (``ngrok.com`` is not ``grok.com``.)"""
+    host = pattern.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0].lower()
+    return host == site or host.endswith("." + site)
+
+
+def _version_key(path: Path) -> List[int]:
+    """``1.0.109_0`` sorts after ``1.0.9_0``."""
+    return [int(n) for n in re.findall(r"\d+", path.name)]
 
 
 def _latest_version_dir(ext_dir: Path) -> Optional[Path]:
     try:
-        versions = sorted(p for p in ext_dir.iterdir() if p.is_dir())
+        versions = sorted((p for p in ext_dir.iterdir() if p.is_dir()), key=_version_key)
     except OSError:
         return None
     return versions[-1] if versions else None
@@ -143,7 +160,8 @@ def scan_home(ctx: ScanContext, home: Home, *, source: str = SURFACE) -> Iterabl
                 ext_id = ext_dir.name
                 entry = catalog.match_browser_extension(ext_id)
                 patterns = _reach(manifest)
-                ai_hosts = sorted({site for site in AI_SITES for p in patterns if site in p})
+                ai_hosts = sorted({site for site in AI_SITES
+                                   for p in patterns + _connectable(manifest) if _names_site(p, site)})
                 if entry is None and not ai_hosts:
                     continue
                 everywhere = any(p in _EVERYWHERE for p in patterns)

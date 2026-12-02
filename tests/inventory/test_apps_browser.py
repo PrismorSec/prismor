@@ -85,11 +85,21 @@ def test_browser_extension_found_by_catalog_id_and_by_ai_site_reach(tmp_path):
 def test_latest_version_directory_wins(tmp_path):
     home = _home(tmp_path)
     ext = "d" * 32
-    for version in ("1.0_0", "2.0_0"):
+    for version in ("1.0.109_0", "1.0.9_0"):
         _extension(home, "Default", ext, {"name": "AI", "version": version.split("_")[0],
                                           "host_permissions": ["https://claude.ai/*"]}, version=version)
     (row,) = [r for r in runner.run(["browser"], _ctx(tmp_path)) if r.kind == "browser_extension"]
-    assert row.version == "2.0"
+    assert row.version == "1.0.109"
+
+
+def test_lookalike_hosts_and_message_only_sites_are_not_overstated(tmp_path):
+    home = _home(tmp_path)
+    _extension(home, "Default", "e" * 32, {"name": "Tunnel", "host_permissions": ["https://*.ngrok.com/*"]})
+    _extension(home, "Default", "f" * 32, {"name": "Helper", "host_permissions": ["https://*.claude.ai/*"],
+                                           "externally_connectable": {"matches": ["*://*/*"]}})
+    (row,) = [r for r in runner.run(["browser"], _ctx(tmp_path)) if r.kind == "browser_extension"]
+    assert row.name == "Helper"                           # ngrok.com is not grok.com
+    assert row.attributes["all_urls"] is False            # being messageable is not page access
 
 
 def test_new_surfaces_are_part_of_endpoint_and_have_aliases():
