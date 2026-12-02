@@ -71,6 +71,34 @@ class TestOrgPause(OrgPauseBase):
         pause.set_paused(reason="local")
         self.remote_pause.return_value = org("paused", time.time() - 10, reason="org")
         self.assertEqual(pause.active_state()["source"], "org")
+        self.assertFalse(pause.lifts_floor(pause.active_state()))
+
+    def test_local_hard_pause_lifts_floor_during_org_pause(self):
+        # A password-verified local `prismor pause --hard` must still lift floor
+        # rules even while an org pause is active, while keeping source="org"
+        # so `prismor resume` still cannot lift the org pause itself.
+        self.remote_pause.return_value = org("paused", time.time() - 60, reason="org")
+        pause.set_paused(duration_seconds=600, reason="hard", floor=True)
+        state = pause.active_state()
+        self.assertIsNotNone(state)
+        self.assertEqual(state["source"], "org")
+        self.assertTrue(pause.lifts_floor(state))
+        # Clearing local pause restores floor rules while keeping the org pause.
+        pause.clear_paused()
+        state2 = pause.active_state()
+        self.assertIsNotNone(state2)
+        self.assertEqual(state2["source"], "org")
+        self.assertFalse(pause.lifts_floor(state2))
+
+    def test_expired_local_hard_pause_heals_floor_during_org_pause(self):
+        self.remote_pause.return_value = org("paused", time.time() - 60, reason="org")
+        pause.set_paused(duration_seconds=60, reason="hard", floor=True)
+        with patch.object(pause, "_now", return_value=time.time() + 120):
+            state = pause.active_state()
+        self.assertIsNotNone(state)
+        self.assertEqual(state["source"], "org")
+        self.assertFalse(pause.lifts_floor(state))
+        self.assertFalse(pause.pause_path().exists())
 
     def test_expired_org_pause_heals_itself(self):
         now = time.time()

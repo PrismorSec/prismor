@@ -27,18 +27,31 @@ getting work past a rule that is in your way, not for running `rm -rf /`.
 `prismor pause --hard` lifts the floor too, for when you really need it (for
 example, generating a dataset of attack commands). Prismor's self-protection
 rules stay on, so an agent still cannot rewrite its hooks, policy, pause marker
-or audit trail while you are paused. It needs:
+or audit trail while you are paused (use `prismor unlock` for a 3-minute
+self-edit window). It needs:
 
 - a real terminal: an agent cannot run it, even inside a `prismor unlock` window;
-- the unlock password, typed each time (set one with `prismor unlock --set-password`).
+- the unlock password, typed each time (set one with
+  `prismor unlock --set-password`, or `--system-password` to verify against your
+  OS login password; reset a forgotten one with `prismor unlock --forget`
+  followed by `prismor unlock --set-password`).
+
+On a system-managed machine, run it as an admin (`sudo prismor pause --hard` on
+macOS/Linux, or an elevated Administrator shell on Windows).
 
 It expires like `pause` (24 hours, or `--for`), the console shows the device as
-paused with the floor off, and an org pause never lifts the floor.
+paused with the floor off, and an org pause never lifts the floor on its own.
+If your device is already org-paused and you run `prismor pause --hard` locally,
+floor rules lift for that local `--for` window while the org pause stays active;
+`prismor resume` clears your local floor lift immediately (bringing floor rules
+back on) while leaving the org pause intact.
 
 - `pause` auto-resumes after 24 hours, or after `--for` (`30m`, `2h`, `1d`). The
   expiry is checked on every hook call, so protection comes back even if nobody
   runs `prismor resume`.
-- `pause-hard` has no expiry; it lasts until `prismor resume`.
+- `pause-hard` (with a hyphen) has no expiry — it lasts until `prismor resume`,
+  and **floor rules stay on**. To lift floor rules, use `prismor pause --hard`
+  (flag, always timed).
 - `--reason` is shown in the console next to the device.
 - `prismor status` shows `Paused: yes` while a pause is active.
 - State lives in `~/.prismor/pause.json` (or `$PRISMOR_HOME/pause.json`).

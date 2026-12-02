@@ -131,10 +131,20 @@ HARD_NOTE = ("Floor rules are off too, except the rules that protect Prismor its
 
 
 def lifts_floor(state: Optional[Dict[str, Any]]) -> bool:
-    """True when ``state`` is a local `prismor pause --hard`, which lifts the
-    floor rules too. Only a signed local marker carries ``floor``; an org pause
-    never does, and self-protection rules stay on either way (the caller checks)."""
-    return bool(state) and state.get("source", "local") == "local" and state.get("floor") is True
+    """True when a signed local `prismor pause --hard` is lifting floor rules.
+
+    Only a signed local marker carries ``floor: True``; an org pause never lifts
+    the floor on its own (``{"source": "org", "floor": True}`` is ignored).
+    When a human runs `prismor pause --hard` on top of an active org pause,
+    :func:`active_state` attaches ``local_floor: True`` from the verified local
+    marker while keeping ``source == "org"``. Self-protection rules stay on
+    either way (checked by the caller).
+    """
+    if not state:
+        return False
+    if state.get("source", "local") == "local":
+        return state.get("floor") is True
+    return state.get("local_floor") is True
 
 
 # Shown wherever a pause is reported, so nobody reads "paused" as "all off".
@@ -288,27 +298,8 @@ def org_state() -> Optional[Dict[str, Any]]:
     }
 
 
-def active_state() -> Optional[Dict[str, Any]]:
-    """The pause record if enforcement is currently paused on this machine,
-    else None. Never raises.
-
-    Two sources, resolved by timestamp:
-
-    * An ORG pause (pushed from the console) wins outright. ``prismor resume``
-      cannot lift it — same precedence as the org agent kill switch, where a
-      local re-enable can't override a fleet-wide disable.
-    * An ORG resume clears a local pause marker OLDER than it, so an admin can
-      bring back a machine they have no shell access to. A later local
-      ``prismor pause`` still wins, so developers keep the ability to pause
-      their own box.
-
-    A local ``--for`` window that has elapsed clears the marker (auto-resume)
-    and returns None, so the caller falls through to normal screening.
-    """
-    org = org_state()
-    if org is not None and org.get("paused"):
-        return org
-
+def _local_state() -> Optional[Dict[str, Any]]:
+    """Verified, unexpired local pause marker, or None (clearing expired ones)."""
     rec = _read_raw()
     if rec is None:
         return None
@@ -320,6 +311,42 @@ def active_state() -> Optional[Dict[str, Any]]:
                 return None
         except (TypeError, ValueError):
             pass
+    return rec
+
+
+def active_state() -> Optional[Dict[str, Any]]:
+    """The pause record if enforcement is currently paused on this machine,
+    else None. Never raises.
+
+    Two sources, resolved by timestamp:
+
+    * An ORG pause (pushed from the console) wins outright. ``prismor resume``
+      cannot lift it — same precedence as the org agent kill switch, where a
+      local re-enable can't override a fleet-wide disable. If the user also ran
+      ``prismor pause --hard`` locally (verified HMAC + unexpired window), its
+      floor lift is preserved via ``local_floor: True`` without changing
+      ``source`` from ``"org"``.
+    * An ORG resume clears a local pause marker OLDER than it, so an admin can
+      bring back a machine they have no shell access to. A later local
+      ``prismor pause`` still wins, so developers keep the ability to pause
+      their own box.
+
+    A local ``--for`` window that has elapsed clears the marker (auto-resume)
+    and returns None, so the caller falls through to normal screening.
+    """
+    org = org_state()
+    rec = _local_state()
+    if org is not None and org.get("paused"):
+        if rec is not None and rec.get("floor") is True:
+            merged = dict(org)
+            merged["local_floor"] = True
+            if rec.get("until") is not None:
+                merged["local_floor_until"] = rec.get("until")
+            return merged
+        return org
+
+    if rec is None:
+        return None
 
     # An org resume issued after this marker was written overrides it. Clear the
     # marker rather than just ignoring it, so the machine converges on one
