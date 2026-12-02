@@ -725,26 +725,38 @@ def _parse_verdicts(raw: str, count: int, t0: int) -> List[SemanticRisk]:
     return out
 
 
-def _batch_analyze(windows: List[str], heuristic_score: float, signals: List[str],
-                   cli: str, model: str, provider: str) -> List[SemanticRisk]:
+def _batch_analyze_ex(windows: List[str], heuristic_score: float, signals: List[str],
+                      cli: str, model: str, provider: str) -> Tuple[List[SemanticRisk], bool]:
     """Judge every window of a long text in ONE CLI call.
 
-    A CLI judge pays for the process, not the tokens: measured on one host, six texts cost
-    33.4s each one at a time and 7.3s each in a single call (Codex: 7.1s against 2.3s). A text
-    long enough to need windows would otherwise pay that start-up once per window. Returns []
-    on any failure, and the caller falls back to judging window by window.
+    Returns ``(verdicts, timed_out)``. A CLI judge pays for the process, not the
+    tokens: measured on one host, six texts cost 33.4s each one at a time and
+    7.3s each in a single call (Codex: 7.1s against 2.3s). On an incomplete
+    reply, ``timed_out`` is False and the caller may fall back to judging window
+    by window; on a timeout, ``timed_out`` is True so the caller skips further
+    CLI spawns instead of stacking another 20s timeout per window.
     """
     t0 = time.perf_counter_ns()
     prompt = _batch_prompt(windows, heuristic_score, signals)
     try:
         raw, rc = (_codex_stdout(prompt, cli, model) if provider == "codex"
                    else _claude_stdout(prompt, cli, model))
+    except subprocess.TimeoutExpired as exc:
+        _judge_note(provider, f"batch failed: {exc!r}")
+        return [], True
     except Exception as exc:
         _judge_note(provider, f"batch failed: {exc!r}")
-        return []
+        return [], False
     verdicts = _parse_verdicts(raw, len(windows), t0)
     if len(verdicts) < len(windows):
         _judge_note(provider, f"batch returned {len(verdicts)} of {len(windows)} verdicts (rc={rc})")
+    return verdicts, False
+
+
+def _batch_analyze(windows: List[str], heuristic_score: float, signals: List[str],
+                   cli: str, model: str, provider: str) -> List[SemanticRisk]:
+    """Judge every window of a long text in ONE CLI call."""
+    verdicts, _ = _batch_analyze_ex(windows, heuristic_score, signals, cli, model, provider)
     return verdicts
 
 
@@ -920,10 +932,10 @@ class SemanticGuardV2:
         # A CLI judge pays per process, so the windows the cache cannot answer
         # travel together. Nothing missing means no process at all.
         batched: Dict[int, SemanticRisk] = {}
+        batch_timed_out = False
         # Out of time (a spent hook deadline, or backlog replayed under
         # judge_deadline(0)): cached verdicts still answer, nothing is called.
-        no_time = judge_time_left() == 0
-        if no_time:
+        if judge_time_left() == 0:
             pass
         elif self._provider == "typesafe":
             # One request for every uncached window, one question pair each.
@@ -936,8 +948,10 @@ class SemanticGuardV2:
         elif self._provider in ("claude", "codex"):
             missing = [i for i, k in enumerate(keys) if k not in cache]
             if len(missing) > 1:
-                answered = _batch_analyze([wins[i] for i in missing], effective_score, h.signals,
-                                          cli=self._cli, model=self._model, provider=self._provider)
+                answered, batch_timed_out = _batch_analyze_ex(
+                    [wins[i] for i in missing], effective_score, h.signals,
+                    cli=self._cli, model=self._model, provider=self._provider,
+                )
                 # A short reply is not a prefix: a dropped object shifts every
                 # later verdict onto an earlier window, and that verdict is
                 # then cached under the wrong payload.
@@ -951,9 +965,12 @@ class SemanticGuardV2:
                                        str(hit["recommended_action"]), signals=[], mode=str(hit["mode"]))
             elif index in batched:
                 verdict = batched[index]
-            elif no_time:
+            elif judge_time_left() == 0:
                 verdict = _heuristic_analyze(window)
                 verdict.reason = "[LLM skipped] no time left for the judge; " + verdict.reason
+            elif batch_timed_out:
+                verdict = _heuristic_analyze(window)
+                verdict.reason = "[LLM fallback] batch timed out; " + verdict.reason
             else:
                 verdict = _llm_analyze(
                     window, effective_score, h.signals,
