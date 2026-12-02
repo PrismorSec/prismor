@@ -64,7 +64,7 @@ run against real transcripts.
 | Codex | `$CODEX_HOME/sessions/**/rollout-*.jsonl` | Verified — envelope and non-JSON tool arguments |
 | Cursor | `~/.cursor/projects/*/agent-transcripts/*/*.jsonl` | Verified: 16 sessions. Records carry no timestamps or workspace, so file times are used |
 | Copilot CLI | `$COPILOT_HOME/session-state/*/events.jsonl` | Verified: 15 sessions |
-| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.jsonl` (under `$GEMINI_CLI_HOME` when set) | **Partly verified**: real files confirmed the header and prompts. The tool-call format was read from Gemini CLI's source; no recorded call was available |
+| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.jsonl` (under `$GEMINI_CLI_HOME` when set) | Verified against a real Gemini CLI 0.72.0 session with a file read and a shell command. MCP calls and file edits were not in it |
 | Hermes | `$HERMES_HOME/sessions/**/*.jsonl` | **Unverified** — contract-tested only; no Hermes transcripts were available |
 | Everything else | — | Not yet implemented; see below |
 

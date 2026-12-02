@@ -7,7 +7,7 @@
 - **`prismor discover apps` and `prismor discover browser`.** Desktop AI apps, and AI extensions in Chrome, Edge, Brave, Arc and Chromium. Both are part of `discover endpoint`. An extension that asks for every site gets a `BROAD_PAGE_ACCESS` risk signal. (#1085)
 - **`prismor discover aws`, `entra` and `cloud`.** Bedrock Agents, AgentCore runtimes and harnesses, and Microsoft Entra agent identities, read with your own credentials. Nothing runs until you configure it. See [Shadow-agent discovery](docs/shadow-discovery.md). (#1086)
 - **Reports to the console count unwatched sessions.** An enrolled device sends how many agent sessions from the last 30 days are on disk, and how many of them Prismor has no live record of. Two numbers only. See [Unwatched sessions](docs/attestation-bundle.md#unwatched-sessions). (#1082)
-- **`analyze-history` reads Cursor, Copilot CLI and Gemini CLI sessions.** Gemini tool calls follow its source code and were not checked against a real recording. See [Transcript Ingest](docs/transcript-ingest.md#agent-coverage). (#1081)
+- **`analyze-history` reads Cursor, Copilot CLI and Gemini CLI sessions.** Gemini was checked against a real session with a file read and a shell command. See [Transcript Ingest](docs/transcript-ingest.md#agent-coverage). (#1081)
 
 ### Changed
 - **The local dashboard is redesigned.** Overview has metric cards, a chart of allowed, flagged, asked and blocked calls, and a sessions table where you can approve or deny a waiting call. Agents, Logs, Policy and Extensions share the same cards and tables, and the layout works on a phone. (#1079)

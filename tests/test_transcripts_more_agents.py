@@ -144,3 +144,19 @@ def test_gemini_calls_without_an_id_are_all_kept(tmp_path, monkeypatch):
         {"sessionId": "s3"}, {"id": "m", "type": "gemini", "toolCalls": calls}])
     _, payloads, _ = _events("gemini", GeminiAdapter(), tmp_path)
     assert len(payloads) == 2
+
+
+def test_gemini_real_recording_matches_what_the_live_hooks_saw(monkeypatch, tmp_path):
+    """Recorded by Gemini CLI 0.72.0 (2026-12-02); ids, names and paths replaced.
+
+    The tool calls are written twice, as scheduled and as finished, and their
+    results come back as a ``user`` message. Live hooks saw one prompt and two calls.
+    """
+    fixture = Path(__file__).parent / "fixtures" / "transcripts" / "gemini"
+    monkeypatch.setattr(GeminiAdapter, "roots", lambda self: [fixture])
+    session, payloads, events = _events("gemini", GeminiAdapter(), tmp_path)
+    assert session.session_id == "00000000-0000-4000-8000-000000000001"
+    assert [e["type"] for e in events] == ["prompt", "file_read", "shell"]
+    assert events[1]["path"] == "note.txt"
+    assert events[2]["command"] == "ls -la ."
+    assert {p["cwd"] for p in payloads} == {str(Path("/work/demo"))}
