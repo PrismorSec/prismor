@@ -220,6 +220,73 @@ def _split_env_assignments(args: List[str]) -> tuple[Dict[str, str], List[str]]:
     return env_updates, args[index:]
 
 
+def _is_cloak_run_command(command: str) -> bool:
+    """True iff ``command`` is a single ``prismor cloak run`` invocation.
+
+    Rejects any unquoted shell chaining (``;``, ``&&``, ``||``, ``|``, newlines,
+    command substitution) so a second command carrying a raw placeholder cannot
+    piggyback on a leading ``prismor cloak run``.
+    """
+    import shlex
+
+    # Quick check for unquoted shell separators/substitutions by tokenizing with
+    # punctuation_chars=True so unquoted `;`, `|`, `&`, `\n` split out as tokens.
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        raw_tokens = list(lex)
+    except ValueError:
+        return False
+    if not raw_tokens:
+        return False
+    for tok in raw_tokens:
+        if tok in (";", "&", "&&", "|", "||", "\n"):
+            return False
+    # Also reject unquoted command substitution (`$(` or backticks) outside single quotes.
+    in_sq = False
+    in_dq = False
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if ch == "\\" and not in_sq:
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif not in_sq:
+            if ch == "`" or (ch == "$" and i + 1 < len(command) and command[i + 1] == "("):
+                return False
+        i += 1
+
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        return False
+    idx = 0
+    # Allow leading env assignments only if they don't carry placeholders themselves.
+    while idx < len(tokens) and _ENV_ASSIGNMENT_RE.fullmatch(tokens[idx]):
+        if placeholder_names(tokens[idx]):
+            return False
+        idx += 1
+    if idx >= len(tokens):
+        return False
+    exe = Path(tokens[idx]).name.lower()
+    if exe in ("prismor", "prismor.exe", "immunity", "immunity.exe", "immunity-agent"):
+        rest = tokens[idx + 1:]
+    elif exe.startswith("python") and idx + 2 < len(tokens) and tokens[idx + 1] == "-m" and tokens[idx + 2] in (
+        "prismor.runtime.immunity_cli",
+        "prismor.runtime.cli",
+    ):
+        rest = tokens[idx + 3:]
+    else:
+        return False
+    if len(rest) < 3 or rest[0] != "cloak" or rest[1] != "run":
+        return False
+    return True
+
+
 def codex_cloak_finding(event: Dict[str, Any], session_id: str) -> Optional[Dict[str, Any]]:
     """Return a blocking finding for Codex cloak limitations, if applicable."""
     if event.get("type") != "shell":
@@ -238,14 +305,18 @@ def codex_cloak_finding(event: Dict[str, Any], session_id: str) -> Optional[Dict
                 "is not registered."
             )
             remediation = f"Register it first with: prismor cloak add {missing[0]}"
-        else:
-            reason = (
-                "Codex hooks cannot rewrite Bash commands or scrub Bash output. "
-                "Executing this command would send the literal placeholder "
-                f"{', '.join('@@SECRET:' + name + '@@' for name in names)} "
-                "to the downstream process."
-            )
-            remediation = "Run it through Prismor instead: prismor cloak run -- <command>"
+            return _finding(session_id, reason, remediation, "codex-cloak-placeholder")
+        # `prismor cloak run -- <cmd>` is the exact remediation we instruct Codex
+        # to use: it decloaks placeholders and scrubs stdout/stderr itself (#1068).
+        if _is_cloak_run_command(command):
+            return None
+        reason = (
+            "Codex hooks cannot rewrite Bash commands or scrub Bash output. "
+            "Executing this command would send the literal placeholder "
+            f"{', '.join('@@SECRET:' + name + '@@' for name in names)} "
+            "to the downstream process."
+        )
+        remediation = "Run it through Prismor instead: prismor cloak run -- <command>"
         return _finding(session_id, reason, remediation, "codex-cloak-placeholder")
 
     read_reason = _codex_secret_read_reason(event)
