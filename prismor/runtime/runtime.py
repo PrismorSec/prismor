@@ -884,15 +884,14 @@ def evaluate_tool_call(
     # title/severity/evidence already populated.  The integrity_warning field
     # route in default_policy.yaml never worked (field never produced by
     # _extract_fields) — integrity is now wired directly here.
+    def _add_integrity(integrity: List[Dict[str, Any]]) -> None:
+        for _f in integrity:
+            _f.setdefault("ruleId", "memory-integrity-mismatch")
+            _f.setdefault("category", "memory_integrity")
+        findings.extend(integrity)
+
     if event.get("integrity_findings"):
-        _if_defaults: Dict[str, str] = {
-            "ruleId": "memory-integrity-mismatch",
-            "category": "memory_integrity",
-        }
-        for _f in event["integrity_findings"]:
-            for _k, _v in _if_defaults.items():
-                _f.setdefault(_k, _v)
-        findings.extend(event["integrity_findings"])
+        _add_integrity(event["integrity_findings"])
 
     # ── Project-memory integrity ────────────────────────────────────────────
     # Two things happen here that the regex rules alone cannot cover.
@@ -906,6 +905,8 @@ def evaluate_tool_call(
     #    project-memory scanning at all. Piggy-backing the scan on the first
     #    event of a session keeps it a pre-action check without needing a
     #    session-start surface those agents do not expose.
+    #    The first event is usually the prompt, so a prompt is scanned too:
+    #    skipping it left every prompt-first session unscanned (#258).
     try:
         from prismor.runtime.hooks import _read_project_memory
         from prismor.runtime.scanner import check_memory_drift
@@ -913,7 +914,7 @@ def evaluate_tool_call(
             # Claude's real SessionStart event — engine.evaluate already ran the
             # content rules above; add the drift check on top.
             findings.extend(check_memory_drift(meta.get("memory_digests") or {}))
-        elif (_session_seq == 0 and event.get("type") != "prompt"
+        elif (_session_seq == 0
               and agent not in _NO_PROJECT_AGENTS and not meta.get("framework")):
             _mem = _read_project_memory(Path(meta.get("cwd") or workspace))
             if _mem["content"]:
@@ -922,9 +923,21 @@ def evaluate_tool_call(
                     "content": _mem["content"],
                     "metadata": {"memory_files": _mem["files"], "cwd": meta.get("cwd")},
                 }
+                _scan_start = len(findings)
                 findings.extend(engine.evaluate(
                     _mem_event, _session_seq, session_id=session_id, subject=subject))
                 findings.extend(check_memory_drift(_mem["digests"]))
+                # The SessionStart path checks each instruction file against its
+                # approved baseline; a session with no such hook never did, so
+                # a changed file was not reported and no baseline was recorded.
+                if _mem["files"]:
+                    from prismor.runtime.memory_guard import verify_memory_files
+                    _add_integrity(verify_memory_files(
+                        [{"path": p} for p in _mem["files"]], Path(meta.get("cwd") or workspace)))
+                # Mark them so the dispatcher can tell the model about THIS scan,
+                # not about an unrelated finding on the same event.
+                for _f in findings[_scan_start:]:
+                    _f.setdefault("source", "project_memory")
     except Exception as exc:  # best-effort; never block a tool call on this
         sys.stderr.write(f"[prismor] project-memory scan error: {exc}\n")
 
