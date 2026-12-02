@@ -23,7 +23,7 @@ _INTERPRETERS = frozenset({
     "bash", "sh", "zsh", "ksh", "dash", "csh", "tcsh", "fish",
     "python", "python2", "python3", "node", "deno", "bun", "ruby", "perl", "php",
     "psql", "mysql", "mariadb", "sqlite3", "mongosh", "redis-cli",
-    "eval", "exec", "source", "xargs", "env", "sudo", "doas", "timeout", "nohup",
+    "eval", "exec", "source", "alias", "xargs", "env", "sudo", "doas", "timeout", "nohup",
     "ssh", "docker", "kubectl", "awk", "sed",
 })
 
@@ -303,31 +303,6 @@ def _redirects_to_text(segment: str, command: str) -> bool:
     return True
 
 
-# `sudo`/`doas` run argv, not a shell, unless told to start one (-s, -i) or
-# given no command. Their flags that take a value, so the value is not read as
-# the command word.
-_PRIV_WRAPPERS = frozenset({"sudo", "doas"})
-_PRIV_SHELL_FLAGS = frozenset({"-s", "-i", "--shell", "--login"})
-_PRIV_VALUE_FLAGS = frozenset({"-u", "-g", "-h", "-p", "-C", "-U", "-r", "-t", "-T", "-D",
-                               "--user", "--group", "--host", "--prompt", "--close-from",
-                               "--other-user", "--role", "--type", "--command-timeout", "--chdir"})
-
-
-def _priv_command(tokens: List[str], i: int) -> Optional[int]:
-    """Index of the command a sudo/doas at ``tokens[i]`` runs, or None when it
-    starts a shell (a flag such as -s/-i, or no command at all)."""
-    j = i + 1
-    while j < len(tokens) and tokens[j].startswith("-"):
-        flag = tokens[j]
-        if flag in _PRIV_SHELL_FLAGS or (not flag.startswith("--") and len(flag) > 2 and any(c in "si" for c in flag[1:])):
-            return None
-        if flag == "--":
-            j += 1
-            break
-        j += 2 if flag in _PRIV_VALUE_FLAGS else 1
-    return j if j < len(tokens) else None
-
-
 def _is_separator(bare: str, k: int) -> bool:
     """``bare[k]`` ends a pipeline segment. The ``&`` of a redirect (``2>&1``,
     ``&>file``, ``>&2``) does not: splitting there cut ``echo "..." 2>&1`` into
@@ -338,6 +313,71 @@ def _is_separator(bare: str, k: int) -> bool:
     if ch == "&" and ((k > 0 and bare[k - 1] in "<>") or bare[k + 1:k + 2] == ">"):
         return False
     return True
+
+
+# A wrapper runs the argv after it: `timeout 5 grep "a|b" log` searches text
+# exactly like the bare grep (#1048). An allowlist: past a flag or assignment
+# not named here (sudo -s, env -S, PATH=) the wrapper may start a shell or
+# change what runs, so it stays in place and counts as an interpreter.
+# exec_targets._strip_prefixes cannot do this job. It looks for scripts to scan,
+# so it drops every flag and assignment, dangerous ones included.
+_WRAPPER_ARG = r"[^\s;|&<>()$`\\-][^\s;|&<>()$`\\]*"
+_WRAPPERS = re.compile(
+    r"(?<![^\s;|&(])(?:(?:"
+    r"(?:[\w./-]*/)?(?:"
+    r"(?P<priv>sudo|doas)(?:[ \t]+(?:-[nEHkSPb]+|-[nEHkSPb]*[ugpCDrtT][ \t]*" + _WRAPPER_ARG
+    + r"|--(?:non-interactive|preserve-env(?:=[\w,]+)?|(?:user|group)[= ]" + _WRAPPER_ARG + r")))*(?:[ \t]+--)?"
+    r"|g?timeout(?:[ \t]+(?:-[ks][ \t]*[\w.+]+|--(?:kill-after|signal)=[\w.+]+"
+    r"|--foreground|--preserve-status|-v))*[ \t]+[\d.]+[smhd]?"
+    r"|nice(?:[ \t]+(?:-n[ \t]*-?\d+|--adjustment=-?\d+|-\d+))?"
+    r"|env|nohup)"
+    r"|(?:LANG|LC_[A-Z]+)=[\w.@\"-]*"
+    r")[ \t]+){1,8}(?=(?P<cmd>[\w./][\w./+-]*)(?:[\s;|&)]|$))"
+)
+
+
+def _unwrap(bare: str, spans) -> str:
+    """``bare`` with harmless wrappers blanked and every offset kept. Quoted
+    words are marked first: `timeout 5 "sh" "-c" "..." grep` runs sh, not grep."""
+    marked = list(bare)
+    for start, end, *_ in spans:
+        marked[start:end + 1] = '"' * len(marked[start:end + 1])
+    text = "".join(marked)
+    harmless = []
+    for m in _WRAPPERS.finditer(text):
+        # Before anything but a text command only sudo/doas are dropped, and not
+        # on the reading end of a pipe: `echo "..." | sudo tee /etc/cron.d/x`
+        # installs the text as root.
+        before = text[:m.start()].rstrip(" \t\n({")
+        piped = before.endswith(("|", "|&")) and not before.endswith("||")
+        if m["cmd"].rsplit("/", 1)[-1] in _INERT_SINKS or (m["priv"] and not piped):
+            harmless.append(m.span())
+    return _blank(bare, harmless)
+
+
+# Options of rg, ag and ack that name a program to start (GNU-style prefixes).
+_SINK_EXEC_OPTION = re.compile(r"--(?:pag|pre\b|hostname-bin)")
+# A shell function that replaces a text command for the rest of the call.
+_SINK_NAMES = "|".join(sorted(_INERT_SINKS | {"git"}))
+_SINK_REDEFINED = re.compile(rf"\bfunction\s+(?:{_SINK_NAMES})\b|\b(?:{_SINK_NAMES})\s*\(\s*\)")
+
+
+def _emits_text(tokens: List[str], raw: str) -> bool:
+    """True when the simple command ``tokens`` only prints or searches for its
+    quoted argument. ``raw`` is the same text with its quoted words in place."""
+    if not tokens or raw.lstrip()[:1] in _QUOTES:  # a quoted command word is unknown
+        return False
+    argv0 = tokens[0].rsplit("/", 1)[-1]
+    if argv0 == "gh":
+        return len(tokens) > 1 and tokens[1] in _GH_TEXT_SUBCOMMANDS
+    if argv0 == "git":
+        return len(tokens) > 1 and tokens[1] in _GIT_MESSAGE_SUBCOMMANDS
+    if argv0 in ("prismor", "immunity"):
+        # `prismor check "<cmd>"` evaluates the text; it never runs it.
+        return len(tokens) > 1 and tokens[1] in ("check", "semantic-check")
+    if argv0 in ("rg", "ag", "ack") and _SINK_EXEC_OPTION.search(raw):
+        return False
+    return argv0 in _INERT_SINKS
 
 
 def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
@@ -372,7 +412,7 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
     # script body would otherwise open a span that swallows the rest of the
     # command, hiding a trailing ``; python3 x.py`` from the interpreter check.
     spans = quoted_spans(_blank(command, hspans))
-    bare = _blank(_outside_quotes(command, spans), hspans)
+    bare = _unwrap(_blank(_outside_quotes(command, spans), hspans), spans)
 
     lead, trimmed = match_start, match_end
     while lead < trimmed and command[lead].isspace():
@@ -389,17 +429,11 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
                 for a, b in command_substitution_spans(body)
             ))
 
-    words = bare.replace(_SEPARATORS[0], " ").replace(_SEPARATORS[1], " ").replace(_SEPARATORS[2], " ").split()
-    for k, word in enumerate(words):
-        name = word.rsplit("/", 1)[-1]
-        if name in _PRIV_WRAPPERS:
-            # The command it runs is scanned as the next word; only a shell it
-            # starts itself (`echo ... | sudo -s`) makes it an interpreter.
-            if _priv_command(words, k) is None:
-                return False
-            continue
-        if name in _INTERPRETERS:
+    for word in bare.replace(_SEPARATORS[0], " ").replace(_SEPARATORS[1], " ").replace(_SEPARATORS[2], " ").split():
+        if word.rsplit("/", 1)[-1] in _INTERPRETERS:
             return False
+    if _SINK_REDEFINED.search(bare):
+        return False
 
     for h in hdocs:
         effective_start = match_start
@@ -452,21 +486,10 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
         segment = bare[seg_start:seg_end]
         if "<" in segment or (">" in segment and not _redirects_to_text(segment, command)):
             return False
-        tokens = segment.split()
-        if tokens and tokens[0].rsplit("/", 1)[-1] in _PRIV_WRAPPERS:
-            at = _priv_command(tokens, 0)
-            tokens = tokens[at:] if at is not None else []
-        if not tokens:
-            return False
-        argv0 = tokens[0].rsplit("/", 1)[-1]
-        if argv0 == "gh":
-            return len(tokens) > 1 and tokens[1] in _GH_TEXT_SUBCOMMANDS
-        if argv0 == "git":
-            return len(tokens) > 1 and tokens[1] in _GIT_MESSAGE_SUBCOMMANDS
-        if argv0 in ("prismor", "immunity"):
-            # `prismor check "<cmd>"` evaluates the text; it never runs it.
-            return len(tokens) > 1 and tokens[1] in ("check", "semantic-check")
-        return argv0 in _INERT_SINKS
+        # A segment can hold several lines. The line with the quote has its own
+        # command: `grep x f`, newline, `watch "a;b"` runs the text.
+        line_start = max([seg_start, *(m.end() for m in re.finditer(r"(?<!\\)\n", bare[:start]))])
+        return all(_emits_text(bare[k:seg_end].split(), command[k:seg_end]) for k in (seg_start, line_start))
     return False
 
 
