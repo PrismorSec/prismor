@@ -278,7 +278,7 @@ evaluate_tool_call(event=event, workspace=ws, agent="sdk",
                    resource={"kind": "order", "id": "o-1", "attr": {"owner": "alice"}})
 ```
 
-Hook-based agents (Claude Code, Codex, Cursor) need nothing extra: their
+Hook-based agents (Claude Code, Codex, Grok Build (Cursor)) need nothing extra: their
 `tool_input` is available as `args`.
 
 ## Testing

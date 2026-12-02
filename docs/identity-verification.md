@@ -122,7 +122,7 @@ service account.
 
 `principal.verified` tells rules which case they are in. It is true for a
 verified token. It is also true for an enrolled device acting through its own
-coding-agent hook (Claude Code, Codex, Cursor), because enrollment already
+coding-agent hook (Claude Code, Codex, Grok Build (Cursor)), because enrollment already
 proves that machine's identity, so turning on `require` never breaks developers'
 agents. An SDK adapter or eval-server running on an enrolled host does **not**
 inherit the device's identity: it serves other people, and needs their token.

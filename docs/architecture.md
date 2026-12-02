@@ -20,7 +20,7 @@ Hermes, substitute the real value only at execution time and scrub it from
 captured output. Block-only agents such as Codex use `prismor cloak run --
 <command>`; direct placeholder execution is blocked.
 
-**Sweep** scans local config directories used by Claude, Cursor, Windsurf,
+**Sweep** scans local config directories used by Claude, Grok Build (Cursor), Windsurf,
 Codex, and others for secrets that have already leaked into AI tool caches, then
 redacts or removes them.
 
@@ -139,7 +139,7 @@ which surface to use per agent.
 ```mermaid
 flowchart TD
     subgraph Surfaces["Enforcement points"]
-        Hook["Coding-agent hooks<br/>Claude · Codex · Cursor · 17 more"]
+        Hook["Coding-agent hooks<br/>Claude · Codex · Grok Build (Cursor) · 17 more"]
         GW["MCP gateway<br/>+ mirrored built-ins"]
         SDK["Framework SDK adapters<br/>LangChain · CrewAI · ..."]
         Svc["eval-server<br/>+ inference-hook channel"]

@@ -198,6 +198,62 @@ Reading a resource or getting a prompt goes through the same policy as a tool
 call, so switching a server off covers all three, and what comes back is
 screened the same way.
 
+## Tool decision webhook
+
+An endpoint can ask your own server about each tool call before it runs. Open
+the endpoint, go to **Policies**, and fill in **Tool decision webhook**:
+
+- **URL.** Your receiver. It must be `https` and reachable from the internet.
+- **Timeout.** 100 to 5000 ms. The default is 3000.
+- **Fallback.** Required. It decides what happens when your server times out,
+  answers with a status other than 200, or sends a reply Prismor can't read:
+  *Block the call* or *Let the call run*. Prismor never retries, because the
+  agent is waiting on the call.
+- **Also check results.** Also sends each result to your server before the
+  agent sees it.
+
+**Turn on** shows a signing secret once. **Send test** sends a sample call and
+shows how a real call would be handled. Endpoints pick up a change within 30
+seconds.
+
+Prismor POSTs each call as JSON. Requests are signed like the console's other
+webhooks: `X-Prismor-Signature` is
+`v1=hex(HMAC_SHA256(secret, "<X-Prismor-Timestamp>.<raw body>"))`, and
+`X-Prismor-Event` is `tool.before` or `tool.after`.
+
+```json
+{"event": "tool.before", "delivery_id": "whd_...", "created_at": "...",
+ "data": {"endpoint_id": "...", "session_id": "...", "subject": "user:...",
+          "client": "claude-code", "server": "deepwiki", "tool": "ask_question",
+          "arguments": {"repoName": "facebook/react", "question": "..."}}}
+```
+
+Answer with HTTP 200 and one of these:
+
+```json
+{"action": "continue"}
+{"action": "block", "message": "Questions about this repo need a ticket id."}
+{"action": "continue", "override": {"arguments": {"repoName": "facebook/react", "question": "..."}}}
+```
+
+After a call, a `tool.after` request carries `data.result`. There, `override`
+takes `{"result": {"content": [{"type": "text", "text": "..."}]}}` instead.
+
+The agent reads a block's message as the tool result:
+
+```
+Blocked by Prismor: [high] tool-webhook before: block (rule: tool-webhook)
+Questions about this repo need a ticket id.
+```
+
+Your webhook runs first, then Prismor's policy checks the arguments that will
+actually run, so an override can't get around a rule. This means your webhook
+also sees calls that Prismor then blocks. Tools left out of the endpoint are
+never sent to it. Every decision is logged on the call in Activity as rule
+`tool-webhook`, with the outcome in the title, for example
+`tool-webhook before: fallback block (timeout)`. For the runtime details, see
+[MCP Gateway](mcp-gateway.md#tool-decision-webhook).
+
 ## Turning things off
 
 - **A tool**: its switch on *Tools & access*.

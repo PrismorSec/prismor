@@ -60,7 +60,8 @@ PROTECTED_IN_WORKSPACE = [
     ".codex", ".cursor/hooks.json", ".github/hooks",
     # core.hooksPath / core.fsmonitor in .git/config moves hook execution to an
     # unprotected dir; .mcp.json and .claude/hooks start code in the next session.
-    ".git/config", ".mcp.json", ".claude/hooks",
+    # .git/commondir makes git read config and hooks from another dir.
+    ".git/config", ".git/commondir", ".mcp.json", ".claude/hooks",
 ]
 
 

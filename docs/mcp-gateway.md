@@ -1,7 +1,7 @@
 # MCP Gateway
 
 `prismor mcp-gateway` is a single MCP connector that fronts **all** of your MCP
-servers. Your agent (Claude Code, Cursor, Claude Desktop — any MCP client) is
+servers. Your agent (Claude Code, Grok Build (Cursor), Claude Desktop or any other MCP client) is
 configured with one MCP server: Prismor. The gateway aggregates your real
 servers behind it and becomes the enforcement point for every tool call:
 
@@ -96,7 +96,7 @@ prismor mcp-gateway uninstall     # restores the original .mcp.json
 ```
 
 `--all` migrates every config `prismor discover` can find — Claude Desktop,
-Cursor, Windsurf, VS Code, Cline — not just the workspace's own `.mcp.json`.
+Grok Build (Cursor), Windsurf, VS Code, Cline — not just the workspace's own `.mcp.json`.
 It handles any JSON config declaring servers under `mcpServers` or `servers`
 (VS Code's spelling), preserves everything outside that block verbatim, and
 writes a `.bak` alongside each file before changing it.

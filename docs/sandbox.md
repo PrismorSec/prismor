@@ -143,7 +143,7 @@ The built-in lists:
 | List | Paths |
 |---|---|
 | Writable | the project root (the git root above the agent's cwd), temp dirs, package caches (`~/.cache`, `~/Library/Caches`, `~/.npm`, `~/.yarn`, pnpm, bun, `~/.cargo/registry`, `~/go/pkg/mod`, Gradle, Maven) |
-| Locked (read-only, even inside the project) | `.prismor`, `.git/hooks`, `.claude`, `.codex`, `.cursor`, `.gemini`, `.vscode`, `.github/hooks`, `.mcp.json`; in home: `~/.prismor`, `~/.ssh`, `~/.gnupg`, shell startup files, `~/.gitconfig`, LaunchAgents, autostart |
+| Locked (read-only, even inside the project) | `.prismor`, `.git/hooks`, `.git/config`, `.git/commondir`, `.claude`, `.codex`, `.cursor`, `.gemini`, `.vscode`, `.github/hooks`, `.mcp.json`; in home: `~/.prismor`, `~/.ssh`, `~/.gnupg`, shell startup files, `~/.gitconfig`, LaunchAgents, autostart |
 | Hidden (not readable) | `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.pypirc`, the cloak vault, Prismor's signing and pause keys |
 | Unreachable sockets | Docker, Colima and OrbStack daemon sockets |
 

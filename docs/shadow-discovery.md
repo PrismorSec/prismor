@@ -28,7 +28,7 @@ The surfaces below add a unified inventory
 |---|---|
 | `prismor discover endpoint --all-users` | Local profiles: agents, MCP configs, JetBrains, VS Code-family extensions, WSL homes, desktop AI apps, AI browser extensions |
 | `prismor discover jetbrains` | JetBrains IDEs, AI Assistant, Junie, Copilot for JetBrains |
-| `prismor discover extensions` | VS Code, Insiders, vscode-server, Cursor, Windsurf extension directories |
+| `prismor discover extensions` | VS Code, Insiders, vscode-server, Grok Build (Cursor), Windsurf extension directories |
 | `prismor discover apps` | Desktop AI apps by install path (ChatGPT, Claude, Cursor, Windsurf, LM Studio, Ollama and others in `catalog/desktop_apps.yaml`), with the macOS bundle version. Presence only. The machine's own `/Applications` is read on a live scan, never in a fleet or fixture scan |
 | `prismor discover browser` | Chrome, Edge, Brave, Arc and Chromium extensions, per profile. Reported when the id is in `catalog/browser_extensions.yaml` or the manifest reaches an AI chat site (ChatGPT, Claude, Gemini, Perplexity, Copilot, Grok, DeepSeek, Poe). Manifests only; no page, cookie or history is opened. The heuristic matches are marked `confidence: heuristic` |
 | `prismor discover wsl` | Running WSL distros only (`wsl.exe -l --running -q`) |
@@ -91,5 +91,5 @@ Items marked `verified: false` in `prismor/runtime/inventory/catalog/` still
 match, with `confidence: unverified`. See the catalog NOTICE and the pull
 request for the list. JetBrains `llm.mcpServers.xml` element names come from
 published user configs; the official help page documents the JSON shape only.
-Cursor and Windsurf extension directories were not confirmed
+Grok Build (Cursor) and Windsurf extension directories were not confirmed
 against a current vendor doc.

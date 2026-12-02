@@ -6,7 +6,7 @@ a security expert.
 
 ## What Prismor does
 
-AI coding agents such as Claude Code, Codex, Cursor and Copilot run commands,
+AI coding agents such as Claude Code, Codex, Grok Build (Cursor) and Copilot run commands,
 read and write files, and reach out to the internet for you. Prismor sits
 between the agent and your computer. It checks each of those actions against a
 set of rules before it runs, and keeps a record of everything the agent did.

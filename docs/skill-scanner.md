@@ -3,7 +3,7 @@
 MCP servers and skills extend what your agent can do, but they also extend the attack surface. Studies have found that a significant percentage of community skills contain malicious patterns. Prismor's skill scanner checks every MCP server and skill config installed on your machine before you use them.
 
 ```bash
-prismor scan                    # scan all agents (Claude, Cursor, Windsurf, OpenClaw, Hermes)
+prismor scan                    # scan all agents (Claude, Grok Build (Cursor), Windsurf, OpenClaw, Hermes)
 prismor scan --agent claude     # only Claude Code configs
 prismor scan --json             # machine-readable output
 ```
@@ -15,7 +15,7 @@ The scanner automatically discovers configs from:
 | Agent       | Config locations checked                                           |
 | ----------- | ------------------------------------------------------------------ |
 | Claude Code | `~/.claude/settings.json`, `.claude/settings.json`                 |
-| Cursor      | `~/.cursor/mcp.json`, `.cursor/mcp.json`                           |
+| Grok Build (Cursor) | `~/.cursor/mcp.json`, `.cursor/mcp.json`                           |
 | Windsurf    | `~/.codeium/windsurf/mcp_config.json`, `.windsurf/mcp.json`        |
 | OpenClaw    | `~/.openclaw/config.json`, `~/.openclaw/skills.json`               |
 | Hermes      | `~/.hermes/config.json`, `~/.hermes/skills.json`, `~/.hermes/plugins.json` |
