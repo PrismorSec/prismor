@@ -29,8 +29,10 @@ class TestCodexCloakRuntime(unittest.TestCase):
         self.workspace.mkdir()
         self._old_home = os.environ.get("HOME")
         self._old_prismor_home = os.environ.get("PRISMOR_HOME")
+        self._old_secrets_dir = os.environ.get("PRISMOR_SECRETS_DIR")
         os.environ["HOME"] = str(self.home)
         os.environ["PRISMOR_HOME"] = str(self.home / ".prismor")
+        os.environ.pop("PRISMOR_SECRETS_DIR", None)
         add_secret("OPENAI_API_KEY", "sk-test-1234567890")
 
     def tearDown(self):
@@ -42,6 +44,10 @@ class TestCodexCloakRuntime(unittest.TestCase):
             os.environ.pop("PRISMOR_HOME", None)
         else:
             os.environ["PRISMOR_HOME"] = self._old_prismor_home
+        if self._old_secrets_dir is None:
+            os.environ.pop("PRISMOR_SECRETS_DIR", None)
+        else:
+            os.environ["PRISMOR_SECRETS_DIR"] = self._old_secrets_dir
         self.tmp.cleanup()
 
     def test_codex_placeholder_command_blocks_with_runner_remediation(self):
@@ -75,6 +81,75 @@ class TestCodexCloakRuntime(unittest.TestCase):
         combined = stdout.getvalue() + stderr.getvalue()
         self.assertIn("@@SECRET:OPENAI_API_KEY@@", combined)
         self.assertNotIn("sk-test-1234567890", combined)
+
+    def test_codex_guard_recognizes_wrapped_reader_in_pipeline(self):
+        (self.workspace / "report.py").write_text("sk-test-1234567890\n", encoding="utf-8")
+        wrapper = "prismor cloak run -- rg -n -C 9 'report|discover' report.py"
+        cases = {
+            wrapper: False,
+            wrapper + "\n": False,
+            wrapper + " | tail -180": False,
+            wrapper + " 2>&1 | tail -180": False,
+            "prismor cloak run -- rg -n --glob='*.py' 'report|discover' report.py | tail -180": False,
+            wrapper + " | cat report.py": True,
+            wrapper + " | tail -180 | cat report.py": True,
+            wrapper + " 2>&1 | cat report.py": True,
+            wrapper + "; cat report.py": True,
+            wrapper + " && cat report.py": True,
+            wrapper + " || cat report.py": True,
+            wrapper + " |& cat report.py": True,
+            wrapper + "\ncat report.py": True,
+            "prismor cloak run -- cat report.py \"$(cat report.py)\"": True,
+            "prismor cloak run -- cat report.py $(cat report.py)": True,
+            "prismor cloak run -- cat report.py > /tmp/out": True,
+            "./prismor cloak run -- cat report.py": True,
+            "PRISMOR_SECRETS_DIR=/tmp/empty prismor cloak run -- cat report.py": True,
+            "rg -n -C 9 'report|discover' report.py | tail -180": True,
+            "cat report.py": True,
+        }
+        for command, blocked in cases.items():
+            with self.subTest(command=command):
+                finding = codex_cloak_finding(
+                    {
+                        "type": "shell",
+                        "command": command,
+                        "metadata": {"cwd": str(self.workspace)},
+                    },
+                    "s1",
+                )
+                self.assertEqual(finding is not None, blocked)
+                if blocked:
+                    self.assertEqual(finding["ruleId"], "codex-cloak-read-guard")
+
+    def test_wrapped_reader_still_blocks_values_the_runner_does_not_mask(self):
+        add_secret("UNMASKED", "ordinary")
+        (self.workspace / "report.py").write_text("ordinary\n", encoding="utf-8")
+        finding = codex_cloak_finding(
+            {
+                "type": "shell",
+                "command": "prismor cloak run -- cat report.py",
+                "metadata": {"cwd": str(self.workspace)},
+            },
+            "s1",
+        )
+        self.assertIsNotNone(finding)
+        self.assertEqual(finding["ruleId"], "codex-cloak-read-guard")
+
+    def test_wrapped_reader_still_blocks_whitespace_padded_secret(self):
+        add_secret("PADDED_SECRET", "sk-padded-1234567890\n")
+        (self.workspace / "padded.py").write_text(
+            "token = 'sk-padded-1234567890'\n", encoding="utf-8"
+        )
+        finding = codex_cloak_finding(
+            {
+                "type": "shell",
+                "command": "prismor cloak run -- cat padded.py",
+                "metadata": {"cwd": str(self.workspace)},
+            },
+            "s1",
+        )
+        self.assertIsNotNone(finding)
+        self.assertEqual(finding["ruleId"], "codex-cloak-read-guard")
 
     def test_escaped_placeholder_skipped_by_regex_and_decloak(self):
         # The escaped form @@SECRET\:NAME@@ is not a placeholder: the regex skips
@@ -162,6 +237,7 @@ class TestCodexCloakRuntime(unittest.TestCase):
         env = os.environ.copy()
         env["HOME"] = str(self.home)
         env["PRISMOR_HOME"] = str(self.home / ".prismor")
+        env.pop("PRISMOR_SECRETS_DIR", None)
         proc = subprocess.run(
             [
                 sys.executable,
