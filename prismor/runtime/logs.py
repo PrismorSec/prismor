@@ -164,8 +164,9 @@ _FACETS = {
 }
 
 
-def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: int = 7) -> Dict[str, Any]:
+def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: int = 7, bucket_hours: int = 0) -> Dict[str, Any]:
     days = max(1, min(days or 7, MAX_DAYS))
+    bucket_hours = max(0, min(bucket_hours or 0, 24))
     limit = max(1, min(limit, 200))
     rows = _all_rows(days)
     want = {k: set(v for v in (filters.get(k) or "").split(",") if v) for k in _FACETS}
@@ -201,11 +202,18 @@ def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: in
 
     # Chart: hourly for one day, daily otherwise, stacked by outcome.
     now = datetime.now(timezone.utc)
-    hourly = days == 1
-    n = 24 if hourly else days
-    step = timedelta(hours=1) if hourly else timedelta(days=1)
-    start = (now.replace(minute=0, second=0, microsecond=0) if hourly
-             else now.replace(hour=0, minute=0, second=0, microsecond=0)) - step * (n - 1)
+    hourly = days == 1 and not bucket_hours
+    if bucket_hours:
+        # Finer bars for the Overview chart: every `bucket_hours` hours, aligned to the clock.
+        n = max(1, days * 24 // bucket_hours)
+        step = timedelta(hours=bucket_hours)
+        floor = now.replace(minute=0, second=0, microsecond=0)
+        start = floor.replace(hour=floor.hour - floor.hour % bucket_hours) - step * (n - 1)
+    else:
+        n = 24 if hourly else days
+        step = timedelta(hours=1) if hourly else timedelta(days=1)
+        start = (now.replace(minute=0, second=0, microsecond=0) if hourly
+                 else now.replace(hour=0, minute=0, second=0, microsecond=0)) - step * (n - 1)
     buckets = [{"t": (start + step * i).isoformat(), **{s: 0 for s in STATUSES}} for i in range(n)]
     for x in hits:
         try:
@@ -230,7 +238,7 @@ def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: in
             "findings": [{"severity": f[0], "category": f[1], "title": f[2], "action": f[3], "mode": f[4]} for f in fs[:3]],
         })
     return {"items": items, "total": len(hits), "page": page, "pages": pages, "limit": limit,
-            "days": days, "hourly": hourly, "stats": stats, "histogram": buckets, "facets": facets}
+            "days": days, "hourly": hourly, "bucketHours": bucket_hours, "stats": stats, "histogram": buckets, "facets": facets}
 
 
 def _ms(a: str, b: str):
