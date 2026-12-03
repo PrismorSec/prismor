@@ -35,6 +35,7 @@ they all go through one [decision contract](decision-contract.md).
 | `args.*` | the tool call's arguments | adapter / eval-server `arguments`, or a hook's `tool_input` |
 | `resource.kind`, `resource.id`, `resource.attr.*` | the call's target | `resource` on the eval-server body or `evaluate_tool_call(resource=...)` |
 | `tool.name` | tool name | `metadata.tool_name` |
+| `agent.name` | the agent the call came from, e.g. `claude`, `codex` | the hook or adapter |
 | `subagent.active` | `true` when a subagent made the call, `false` for the main agent | the agent host's hook payload, or the SDK adapter |
 | `subagent.id` | the subagent's runtime id (`null` on the main agent) | same |
 | `subagent.type` | the subagent's type, e.g. `general-purpose` (`null` on the main agent) | same |

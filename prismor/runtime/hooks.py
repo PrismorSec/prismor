@@ -4516,6 +4516,12 @@ def _normalize_antigravity(payload: Dict[str, Any], session_id: str, workspace: 
         # to the unmapped scan, so no charter goes unread.
         return {**base, "type": "subagent_spawn", "subagent_type": _ag_pick(args, "TypeName"),
                 "description": _ag_pick(args, "Role"), "prompt": _ag_pick(args, "Prompt")}
+    searched = _ag_pick(args, "SearchPath", "SearchDirectory", "DirectoryPath", "Path")
+    if tool_name in {"grep_search", "find_by_name", "list_dir"} and searched:
+        # Same typing as Claude's Grep/Glob: the searched folder is what gets
+        # screened. Key names are not verified live (agy 1.5.23 offers none of
+        # these); without a path the call falls through to the unmapped scan.
+        return {**base, "type": "file_read", "path": searched}
     if tool_name == "run_workflow":
         script = _ag_pick(args, "ScriptPath")
         script = shlex.quote(script) if script else "-c " + shlex.quote(_ag_pick(args, "Script"))
