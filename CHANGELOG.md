@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Added
+- **Local policy changes are recorded in the signed audit trail.** `prismor allow` (add, undo, `--observe`, `--off`) and allow, ask and deny decisions in the local dashboard each append a `policy` record with the old and new value and the OS user. See [Audit trail](docs/audit-trail.md). (#826)
+
 ## [1.81.1] — 2026-12-02
 
 ### Changed
