@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+## [1.81.1] — 2026-12-02
+
+### Changed
+- **The local dashboard sidebar no longer shows the placeholder "P" avatar** next to "This device". (#1096)
+
 ## [1.81.0] — 2026-12-02
 
 ### Added
