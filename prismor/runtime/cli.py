@@ -2922,7 +2922,14 @@ def main(argv: Optional[List[str]] = None) -> None:
                     return
                 if args.agent == "antigravity":
                     # force_ask ignores Antigravity's "Always Allow" cache, so a
-                    # step-up rule always reaches a human.
+                    # step-up rule always reaches a human -- except in an
+                    # unattended run, where the call just runs: deny there.
+                    from prismor.runtime.agy_run import unattended
+                    if unattended():
+                        sys.stdout.write(json.dumps({"decision": "deny", "reason": (
+                            "Prismor: this needs the user's OK, and an unattended agy run "
+                            "cannot ask for it. Report back to the user.\n\n" + reason)}) + "\n")
+                        return
                     sys.stdout.write(json.dumps({"decision": "force_ask", "reason": reason}) + "\n")
                     return
                 if args.agent == "cursor":

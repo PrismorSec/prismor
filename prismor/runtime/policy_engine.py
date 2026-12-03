@@ -836,7 +836,7 @@ class RuleCondition:
         return hits >= need
 
 
-_WHEN_ROOTS = frozenset({"principal", "resource", "args", "tool", "subagent", "rate"})
+_WHEN_ROOTS = frozenset({"principal", "resource", "args", "tool", "subagent", "rate", "agent"})
 _WHEN_CMP_OPS = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn)
 
 
@@ -1079,6 +1079,7 @@ def _when_context(event: Dict[str, Any], subject: Optional[Any],
         "resource": resource,
         "args": args,
         "tool": {"name": str(meta.get("tool_name") or "")},
+        "agent": {"name": str(event.get("agent") or "")},
         "subagent": {"id": sub_id, "type": meta.get("subagent_type"), "active": bool(sub_id),
                      "depth": depth, "chain": [str(c) for c in chain],
                      "number": _int(meta.get("subagent_number")), "age": _int(meta.get("subagent_age"))},

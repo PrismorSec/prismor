@@ -674,6 +674,22 @@ rules:
     guidance: "delete only the exact project or build directory you need, or move it aside with `trash`/`mv` so it can be restored."
     action: warn
 
+  # ── MEDIUM (warn): bare interactive shell or REPL on Codex ──────────
+  # Codex fires no hook for text typed into a running shell (write_stdin,
+  # 0.171.0), so what runs inside one is never screened. Opening it is the
+  # last point Prismor sees.
+  - id: codex-interactive-shell
+    severity: MEDIUM
+    category: security_bypass
+    title: Flags a bare interactive shell or REPL, whose typed input Codex does not report
+    event_types: [shell]
+    fields: [command]
+    when: "agent.name == 'codex'"
+    patterns:
+      - '(?:^|&&|;)[ \t]*(?:(?:exec|env)[ \t]+)?(?:\S*/)?(?:(?:ba|z|da|k|fi)?sh(?:[ \t]+(?:--norc|--noprofile|--login|-[ils]+))*|(?:python[0-9.]*|node)(?:[ \t]+-[iuqBEI]+)*|irb)[ \t]*$'
+    guidance: "run the command directly (for example `bash -c '...'` or a script) so it can be screened."
+    action: warn
+
   # ── CRITICAL: Secret exfiltration ─────────────────────────────────────
   - id: secret-exfiltration
     severity: CRITICAL
@@ -1587,6 +1603,8 @@ rules:
       # Every other host Prismor hooks into: deregistering the agent's own
       # hook (or Codex's `[features] hooks`) is a total bypass for that host.
       - '(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*(?:\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\b(?:rm|mv|cp|tee|truncate|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*(?:\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?(?:\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))'
+      # Codex's own switch for the same thing, run as a command.
+      - '(?:^|[;&|`]|\$\()[ \t]*(?:sudo[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\S*/)?codex(?:[ \t]+-[^\s;&|]+(?:[ \t]+(?!features\b)[^-\s;&|][^\s;&|]*)?)*[ \t]+features[ \t]+disable[ \t]+(?:codex_)?hooks\b'
       # Interpreter writes (python -c, perl -i, node -e ...) need no shell
       # verb and emit no file_write event, so they are matched on the line.
       - '\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php)[ \t]+(?:-\S+[ \t]+)*?-[ce]\b(?=[^\n]*(?:\.claude/settings|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))(?=[^\n]*(?:\.write|write_text|write_bytes|writefile|appendfile|os\.(?:replace|rename|remove|unlink|symlink)|shutil\.|\bunlink\b|\bopen\s*\([^)]*,\s*["''][wax+]))'
