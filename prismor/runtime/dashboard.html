@@ -3779,7 +3779,7 @@ html[data-theme="dark"] .aui-menu{background:var(--sui-elevated);box-shadow:0 12
 #rulesList>*+*{border-top:1px solid var(--sui-border-muted)}
 
 /* ═══ Responsive (last, so it wins) ═══════════════════════════════════════ */
-html,body{max-width:100%;overflow-x:hidden}
+html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body a scroll box and the sticky topbar scrolls away */
 .ov-table,.logs-spend,.card>div[style*="overflow-x"]{overflow-x:auto;-webkit-overflow-scrolling:touch}
 @media (max-width:1100px){
   .ref-grid{grid-template-columns:minmax(0,1fr)}
