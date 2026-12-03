@@ -81,7 +81,8 @@ def add(decision: Dict[str, Any]) -> Dict[str, Any]:
         items = [d for d in items if any(d.get(k) != rec.get(k) for k in same)]
         items.append(rec)
         data["decisions"] = items
-    _audit("decision_added", rec, before=replaced[0] if replaced else None, after=rec)
+    _audit("decision_added", rec, reason=str(rec.get("reason") or ""),
+           before=replaced[0] if replaced else None, after=rec)
     return rec
 
 
@@ -97,15 +98,15 @@ def remove(decision_id: str) -> bool:
     return len(kept) != len(items)
 
 
-def _audit(event: str, decision: Dict[str, Any], **detail: Any) -> None:
+def _audit(event: str, decision: Dict[str, Any], reason: str = "", **detail: Any) -> None:
     from prismor.runtime.allow import audit_policy_change
     ws = decision.get("workspace")
     audit_policy_change(
         event, Path(ws) if ws else None, rule_id=decision.get("ruleId"),
-        source="dashboard", reason=str(decision.get("reason") or ""), **detail,
+        source="dashboard", reason=reason, **detail,
     )
 
-    
+
 def _is_floor(rule_id: str) -> bool:
     from prismor.runtime.allow import is_floor_rule
     return is_floor_rule(rule_id)

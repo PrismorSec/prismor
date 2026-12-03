@@ -252,3 +252,28 @@ def test_large_before_and_after_are_capped(env):
     assert len(pats) == 11 and pats[-1] == "... +40 more"
     assert all(len(p) <= 400 for p in pats)
     assert rec["before"]["id"] == "allow-x"
+
+def test_secret_straddling_the_cap_is_scrubbed_before_the_cut(env, tmp_path, monkeypatch):
+    trail, ws = env
+    secret = "s3cr3t-value-123"
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    (secrets / "demo_key").write_text(secret, encoding="utf-8")
+    monkeypatch.setenv("PRISMOR_SECRETS_DIR", str(secrets))
+    pattern = "x" * (trail._SUMMARY_CAP - 8) + secret
+
+    trail.append_policy_record(event="allowlist_added", before=pattern, after={"patterns": [pattern]})
+
+    assert secret[:8] not in trail.trail_path().read_text(encoding="utf-8")
+
+
+def test_removing_a_decision_does_not_reuse_the_reason_it_was_added_with(env):
+    trail, ws = env
+    from prismor.runtime import decisions
+    rec = decisions.add({"target": "rule", "ruleId": "risky-write", "action": "deny",
+                         "scope": "device", "reason": "why it was added"})
+    decisions.remove(rec["id"])
+
+    removed = _policy_records(trail)[-1]
+    assert removed["reason"] == "decision removed: risky-write"
+    assert removed["before"]["reason"] == "why it was added"

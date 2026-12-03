@@ -262,6 +262,7 @@ def check_allowed(
         )
     return None
 
+
 def audit_policy_change(event: str, workspace: Optional[Path] = None, **detail: Any) -> None:
     """Record a policy change in the signed audit trail. Best-effort: a failed
     append must never undo or block the edit the person just made."""
@@ -271,7 +272,9 @@ def audit_policy_change(event: str, workspace: Optional[Path] = None, **detail: 
             audit_trail.append_policy_record(event=event, workspace=workspace, **detail)
     except Exception as exc:
         sys.stderr.write(f"[prismor] policy audit error: {exc}\n")
-        # ── the ladder ───────────────────────────────────────────────────────────────
+
+
+# ── the ladder ───────────────────────────────────────────────────────────────
 
 def _next_allow_id(data: Dict[str, Any], rule_id: str) -> str:
     existing = {str(e.get("id")) for e in (data.get("allowlists") or []) if isinstance(e, dict)}
@@ -346,7 +349,7 @@ def add_allowlist(
         "allowlist_added", workspace, rule_id=rule_id, after=entry, reason=entry["reason"],
     )
     return entry
-    
+
 
 def set_rule_mode(workspace: Path, rule_id: str, mode: str) -> None:
     """Set (or clear) a rule's mode without disturbing the rest of its entry."""
@@ -388,6 +391,7 @@ def set_rule_enabled(workspace: Path, rule_id: str, enabled: bool) -> None:
             "rule_enabled_changed", workspace, rule_id=rule_id, before=before, after=enabled,
         )
 
+
 def list_allows(workspace: Path) -> List[Dict[str, Any]]:
     _, data = _load(policy_path(workspace))
     out = []
@@ -409,18 +413,18 @@ def undo(workspace: Path, target: str) -> bool:
 
     kept = [e for e in entries if not (isinstance(e, dict) and str(e.get("id")) == target)]
     if len(kept) != len(entries):
-        removed = [e for e in entries if isinstance(e,dict) and str(e.get("id"))==target]
+        removed = [e for e in entries if isinstance(e, dict) and str(e.get("id")) == target]
         data["allowlists"] = kept
         _save(policy_path(workspace), header, data)
-        rule_ids = list(removed[0].get("rule_ids")or[])
+        rule_ids = list(removed[0].get("rule_ids") or [])
         audit_policy_change(
-            "allowlist_removed",workspace,
-            rule_id=rule_ids[0]if len(rule_ids)==1 else None,before=removed[0],
+            "allowlist_removed", workspace,
+            rule_id=rule_ids[0] if len(rule_ids) == 1 else None, before=removed[0],
         )
         return True
 
     changed = False
-    removed_patterns:List[Dict[str,Any]]=[]
+    removed_patterns: List[Dict[str, Any]] = []
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -440,9 +444,9 @@ def undo(workspace: Path, target: str) -> bool:
     for entry in removed_patterns:
         rule_ids = list(entry.get("rule_ids") or [])
         audit_policy_change(
-            "allowlist_removed",workspace,
+            "allowlist_removed", workspace,
             rule_id=rule_ids[0] if len(rule_ids) == 1 else None,
-            before={"id":entry.get("id"),"pattern":target},
+            before={"id": entry.get("id"), "pattern": target},
         )
     return True
 

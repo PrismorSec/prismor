@@ -486,8 +486,9 @@ def append_policy_record(
         "subject": subject,
         "workspace": str(workspace) if workspace else None,
         "rules": [rule_id] if rule_id else [],
-        "before": _cap_policy_value(before),
-        "after": _cap_policy_value(after),
+        # Scrub before the cap: a secret cut at the cap no longer matches.
+        "before": _cap_policy_value(_scrub(before)),
+        "after": _cap_policy_value(_scrub(after)),
         "reason": reason or (event.replace("_", " ") + (f": {rule_id}" if rule_id else "")),
     }
     return _append(record)
