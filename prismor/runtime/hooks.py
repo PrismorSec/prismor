@@ -2284,7 +2284,7 @@ def _merge_codex(config: Dict[str, Any], command: str) -> Dict[str, Any]:
         hooks[event_name] = _merge_claude_entries(
             hooks.get(event_name, []),
             {
-                "matcher": "Bash|apply_patch|spawn_agent|mcp__.*",
+                "matcher": "Bash|apply_patch|spawn_agent|collaborationspawn_agent|webrun|mcp__.*",
                 "hooks": [{"type": "command", "command": command}],
             },
         )
@@ -2751,16 +2751,22 @@ def _normalize_codex(payload: Dict[str, Any], session_id: str, workspace: Path) 
     }
     if hook_event == "UserPromptSubmit":
         return {**base, "type": "prompt", "prompt": payload.get("prompt", "")}
-    if tool_name == "spawn_agent":
+    if tool_name in {"spawn_agent", "collaborationspawn_agent"}:
         # codex-rs tools/handlers/multi_agents{,_v2}/spawn.rs: the charter is
         # `message` (v1 may send `items` instead), the persona `agent_type`.
+        # 0.163+ names the call collaborationspawn_agent and encrypts the
+        # charter (a Fernet token): nothing to read, and the ciphertext would
+        # only feed the secret rules noise.
+        message = str(tool_input.get("message") or "")
+        if message.startswith("gAAAAA") and not any(c.isspace() for c in message):
+            message = ""
         items = tool_input.get("items") if isinstance(tool_input.get("items"), list) else []
         return {
             **base,
             "type": "subagent_spawn",
             "subagent_type": tool_input.get("agent_type") or "",
             "description": tool_input.get("task_name") or "",
-            "prompt": tool_input.get("message") or "\n".join(
+            "prompt": message or "\n".join(
                 str(i.get("text", "")) for i in items if isinstance(i, dict)),
         }
     if tool_name == "Bash":
@@ -2796,6 +2802,14 @@ def _normalize_codex(payload: Dict[str, Any], session_id: str, workspace: Path) 
         }
     if tool_name in {"WebFetch", "WebSearch"}:
         return {**base, "type": "network", "url": tool_input.get("url", ""), "query": tool_input.get("query", ""), "response": payload.get("response", "")}
+    if tool_name == "webrun":
+        # Codex's web tool (0.171): one call carries several operations, e.g.
+        # {"open": [{"ref_id": url}], "search_query": [{"q": terms}]}. A
+        # ref_id may also be an opaque id for an earlier result: not a URL.
+        entries = [e for v in tool_input.values() if isinstance(v, list) for e in v if isinstance(e, dict)]
+        urls = [str(e["ref_id"]) for e in entries if "://" in str(e.get("ref_id") or "")]
+        return {**base, "type": "network", "url": "\n".join(urls),
+                "query": "\n".join(str(e["q"]) for e in entries if e.get("q"))}
     mcp_event = _classify_mcp_event(
         base=base,
         tool_name=tool_name,
@@ -4493,8 +4507,15 @@ def _normalize_antigravity(payload: Dict[str, Any], session_id: str, workspace: 
         },
     }
     path = _ag_pick(args, "AbsolutePath", "TargetFile", "FilePath", "File", "Path", "DirectoryPath")
-    if tool_name in {"run_command", "shell_exec", "send_command_input"}:
+    if tool_name in {"run_command", "shell_exec", "send_command_input"} or (
+            tool_name == "manage_task" and args.get("Action") == "send_input"):
+        # manage_task send_input types into a running command: it is a command.
         return {**base, "type": "shell", "command": _ag_pick(args, "CommandLine", "Command", "Input")}
+    if tool_name == "invoke_subagent" and _ag_pick(args, "Prompt"):
+        # {Prompt, Role, TypeName} (agy 1.5.23). Any other shape falls through
+        # to the unmapped scan, so no charter goes unread.
+        return {**base, "type": "subagent_spawn", "subagent_type": _ag_pick(args, "TypeName"),
+                "description": _ag_pick(args, "Role"), "prompt": _ag_pick(args, "Prompt")}
     if tool_name == "run_workflow":
         script = _ag_pick(args, "ScriptPath")
         script = shlex.quote(script) if script else "-c " + shlex.quote(_ag_pick(args, "Script"))
