@@ -1,7 +1,17 @@
 ## [Unreleased]
 
+## [1.82.0] — 2026-12-03
+
 ### Added
 - **Local policy changes are recorded in the signed audit trail.** `prismor allow` (add, undo, `--observe`, `--off`) and allow, ask and deny decisions in the local dashboard each append a `policy` record with the old and new value and the OS user. See [Audit trail](docs/audit-trail.md). (#826)
+- **Codex web calls, newer spawn tool names and Antigravity typed input are screened.** Codex `webrun` is judged as a network call and its output scanned like other fetches; Codex `collaborationspawn_agent` and Antigravity `invoke_subagent` count as subagent spawns; text Antigravity sends to a running task is screened as a shell command. Existing Codex installs need `prismor install-hooks --agent codex` again to pick up the new matcher. (#1098)
+- **Antigravity search tools are screened as reads** of the searched folder (`grep_search`, `find_by_name`, `list_dir`). Their argument names are not verified against a live release. (#1099)
+- **A `codex-interactive-shell` rule warns when Codex opens a bare shell or REPL**, whose typed input Codex does not report to hooks. Rule conditions gain `agent.name`. (#1099)
+
+### Fixed
+- **An Antigravity step-up in an unattended run now denies.** Under `agy -p --dangerously-skip-permissions` the `force_ask` reply still ran the call. POSIX only, and not under the opt-in hook daemon. (#1099)
+- **Turning Codex hooks off from a command** (`codex features disable hooks`) is flagged as `agent-config-tampering`. (#1099)
+- **The local dashboard's top bar stays in place while scrolling.**
 
 ## [1.81.1] — 2026-12-02
 
