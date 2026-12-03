@@ -33,6 +33,64 @@
       "type": "object",
       "description": "Policy-level settings that control enforcement behaviour",
       "properties": {
+        "mcp_tool_repeat_limits": {
+          "type": "object",
+          "propertyNames": {"type": "string", "pattern": "\\S"},
+          "additionalProperties": {
+            "type": "object",
+            "propertyNames": {"type": "string", "pattern": "\\S"},
+            "additionalProperties": {"type": "integer", "minimum": 1}
+          },
+          "description": "Optional exact server -> tool -> identical calls allowed per session in a rolling 60 seconds. Enforcement follows mcp-repeat-limit-exceeded and mcp-repeat-limit-unavailable."
+        },
+        "models": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allow": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "deny": {"type": "array", "items": {"type": "string", "minLength": 1}}
+          },
+          "description": "Allowed models. Globs match the model id as sent and its normalized name. Deny wins; with no allow list, every model that is not denied is allowed. Enforcement follows the model-not-allowed rule's mode."
+        },
+        "mcp_servers": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["allow"],
+          "properties": {
+            "allow": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1,
+                "properties": {
+                  "url": {"type": "string", "minLength": 1, "description": "Server URL. A final /* allows every path below it."},
+                  "npm": {"type": "string", "minLength": 1, "description": "npm package run with npx, optionally @version."},
+                  "pypi": {"type": "string", "minLength": 1, "description": "PyPI package run with uvx, optionally @version."},
+                  "command": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "The exact program and arguments."},
+                  "connector": {"type": "string", "minLength": 1, "description": "Name of a server with no config on this machine (hosted connectors, servers built into the agent's app)."}
+                }
+              }
+            }
+          },
+          "description": "Allowed MCP servers, matched on their URL, package or command. Absent = any server; an empty list = none. Enforcement follows the mcp-server-not-allowed rule's mode."
+        },
+        "spend_budgets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["scope", "usd"],
+            "properties": {
+              "scope": {"enum": ["session", "agent", "user", "device"]},
+              "usd": {"type": "number", "minimum": 0},
+              "period": {"enum": ["daily", "weekly", "monthly"], "default": "monthly"},
+              "match": {"type": "string", "minLength": 1, "description": "One agent or user (scope agent or user only); absent = each one."}
+            }
+          },
+          "description": "Per-seat USD caps. Periods reset on UTC calendar boundaries; a session budget covers the whole session. Enforcement follows the spend-budget-exceeded rule's mode."
+        },
         "rate_limit": {
           "type": "object",
           "additionalProperties": false,
@@ -158,18 +216,11 @@
         },
         "sandbox": {
           "type": "object",
-          "description": "Docker-backed shell sandbox settings for constraining allowed Bash commands.",
+          "description": "Prismor sandbox: run allowed shell commands under the OS sandbox (Seatbelt on macOS, bubblewrap on Linux). See docs/sandbox.md.",
           "properties": {
             "enabled": {
               "type": "boolean",
-              "description": "Whether hook-dispatch rewrites supported Bash tool calls through the sandbox runner."
-            },
-            "backend": {
-              "type": "string",
-              "enum": [
-                "docker"
-              ],
-              "description": "Sandbox backend. Docker is the v1 backend."
+              "description": "Whether hook-dispatch runs allowed shell calls through the sandbox."
             },
             "mode": {
               "type": "string",
@@ -177,25 +228,36 @@
                 "observe",
                 "enforce"
               ],
-              "description": "observe logs unavailable sandbox state; enforce fails closed when the sandbox is unavailable."
+              "description": "enforce confines commands; observe leaves them unconfined."
             },
-            "image": {
-              "type": "string",
-              "description": "Container image used for sandboxed shell execution."
-            },
-            "workdir": {
-              "type": "string",
-              "description": "Container working directory for the workspace mount."
+            "ring": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "enum": [
+                "0",
+                "1",
+                "2",
+                "3",
+                0,
+                1,
+                2,
+                3
+              ],
+              "description": "Preset: 0 read-only, no network; 1 workspace-write, no network; 2 workspace-write, network through the egress allowlist; 3 workspace-write, open network. Explicit fields win."
             },
             "network": {
               "type": "string",
               "enum": [
                 "none",
+                "proxy",
+                "open",
+                "allowlist",
                 "bridge",
-                "host",
-                "allowlist"
+                "host"
               ],
-              "description": "Docker network mode. allowlist currently fails closed to none because Docker cannot enforce domain allowlists by itself."
+              "description": "none: no network. proxy: HTTP(S) through a loopback proxy that applies settings.egress. open: not restricted. allowlist/bridge/host are older names for proxy/open/open."
             },
             "workspace_mount": {
               "type": "string",
@@ -203,44 +265,59 @@
                 "ro",
                 "rw"
               ],
-              "description": "Whether the workspace bind mount is read-only or read-write."
+              "description": "Whether commands may write the project directory."
+            },
+            "writable": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Extra paths commands may write (relative paths are from the project root)."
+            },
+            "hide": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Extra paths commands may not read, such as .env or ~/.ssh."
+            },
+            "outer": {
+              "type": "string",
+              "enum": [
+                "refuse",
+                "trust"
+              ],
+              "description": "When already inside another sandbox (macOS): refuse blocks commands in enforce mode; trust runs them without Prismor confinement. Ignored in a project policy."
+            },
+            "direct_ports": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "description": "TCP ports reachable directly in proxy mode (default [22], for git over SSH)."
+            },
+            "backend": {
+              "description": "Docker-era setting, accepted so older policies load; ignored by the native sandbox."
+            },
+            "image": {
+              "description": "Docker-era setting, accepted so older policies load; ignored by the native sandbox."
+            },
+            "workdir": {
+              "description": "Docker-era setting, accepted so older policies load; ignored by the native sandbox."
             },
             "read_only_root": {
-              "type": "boolean",
-              "description": "Run the container with a read-only root filesystem."
+              "description": "Docker-era setting, accepted so older policies load; ignored by the native sandbox."
             },
             "tmpfs": {
-              "type": "array",
-              "description": "Docker --tmpfs entries for controlled writable scratch space.",
-              "items": {
-                "type": "string"
-              }
+              "description": "Docker-era setting, accepted so older policies load; ignored by the native sandbox."
             },
             "env_allowlist": {
-              "type": "array",
-              "description": "Host environment variable names allowed into the sandbox.",
-              "items": {
-                "type": "string"
-              }
+              "description": "Docker-era setting, accepted so older policies load; ignored by the native sandbox."
             },
             "resource_limits": {
-              "type": "object",
-              "description": "Docker resource limits.",
-              "properties": {
-                "cpus": {
-                  "type": "string"
-                },
-                "memory": {
-                  "type": "string"
-                },
-                "pids_limit": {
-                  "type": "integer"
-                },
-                "timeout_seconds": {
-                  "type": "integer"
-                }
-              },
-              "additionalProperties": false
+              "description": "Docker-era setting, accepted so older policies load; ignored by the native sandbox."
             }
           },
           "additionalProperties": false
@@ -467,6 +544,185 @@
                   "pattern": "^[a-z0-9][a-z0-9_.\\-]*$"
                 },
                 "minItems": 2
+              }
+            },
+            "contracts_enabled": {
+              "type": "boolean"
+            },
+            "contract_defaults_enabled": {
+              "type": "boolean",
+              "description": "Apply the built-in contract packs (GitHub, Slack) to tools no policy or server contract names."
+            },
+            "meta_contracts_enabled": {
+              "type": "boolean",
+              "description": "Honor contracts MCP servers self-declare in _meta.prismor.contract."
+            },
+            "contracts": {
+              "type": "array",
+              "description": "Per-tool contracts: what a tool's result does to the session label (delta, effects) and what a call requires of it (requires).",
+              "items": {
+                "type": "object",
+                "required": [
+                  "tool"
+                ],
+                "additionalProperties": false,
+                "anyOf": [
+                  {
+                    "required": [
+                      "delta"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "requires"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "effects"
+                    ]
+                  }
+                ],
+                "properties": {
+                  "tool": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Tool name or glob, optionally narrowed by argument selectors: name(arg:glob, arg:glob)."
+                  },
+                  "args": {
+                    "type": "object",
+                    "description": "Argument selectors as a map, for patterns the inline form cannot hold (commas, parentheses).",
+                    "additionalProperties": {
+                      "type": [
+                        "string",
+                        "number",
+                        "boolean"
+                      ]
+                    }
+                  },
+                  "delta": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "minProperties": 1,
+                    "properties": {
+                      "audience": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[^\\s\\x00-\\x1f\\x7f]{1,200}$"
+                        }
+                      },
+                      "trust": {
+                        "type": "string",
+                        "enum": [
+                          "internal",
+                          "untrusted"
+                        ]
+                      }
+                    }
+                  },
+                  "requires": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "minProperties": 1,
+                    "properties": {
+                      "audience_contains": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[^\\s\\x00-\\x1f\\x7f]{1,200}$"
+                        }
+                      },
+                      "trust": {
+                        "type": "string",
+                        "enum": [
+                          "trusted",
+                          "internal",
+                          "untrusted"
+                        ]
+                      },
+                      "effects": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[a-z0-9][a-z0-9_.\\-]*$"
+                        }
+                      },
+                      "no_effects": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[a-z0-9][a-z0-9_.\\-]*$"
+                        }
+                      }
+                    }
+                  },
+                  "effects": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9_.\\-]*$"
+                    }
+                  }
+                }
+              }
+            },
+            "principals": {
+              "type": "object",
+              "description": "Static principal map: principal -> the principals (or address globs) inside it.",
+              "additionalProperties": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[^\\s\\x00-\\x1f\\x7f]{1,200}$"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[^\\s\\x00-\\x1f\\x7f]{1,200}$"
+                    }
+                  }
+                ]
+              }
+            },
+            "contract_packs": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "github": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "private": {
+                      "description": "owner/repo globs that are private: a list, or a map of glob -> audience.",
+                      "type": [
+                        "array",
+                        "object"
+                      ]
+                    }
+                  }
+                },
+                "slack": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "connect_channels": {
+                      "description": "Channel ids or names (globs) that are Slack Connect channels.",
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -871,6 +1127,10 @@
               "skill_manifest",
               "ui_action",
               "rate_limit",
+              "mcp_repeat",
+              "spend_budget",
+              "model_policy",
+              "mcp_allowlist",
               "mcp"
             ]
           },
@@ -924,9 +1184,15 @@
             "log",
             "step_up",
             "modify",
-            "defer"
+            "defer",
+            "instruct"
           ],
-          "description": "Authorization verdict when this rule fires as an enforce finding on a pre-action event. block = deny; step_up = require inline human approval (maps to an 'ask' prompt on Claude/Copilot; other surfaces fail closed); modify = rewrite the tool input via `transform`; defer = escalate to the semantic evaluator. warn/log are non-blocking (observe). Whether a rule blocks at all is still gated by `mode`/`default_mode`."
+          "description": "Authorization verdict when this rule fires as an enforce finding on a pre-action event. block = deny; step_up = require inline human approval (maps to an 'ask' prompt on Claude/Copilot; other surfaces fail closed); modify = rewrite the tool input via `transform`; defer = escalate to the semantic evaluator. warn/log are non-blocking (observe). instruct = allow the call and send `guidance` to the agent as context; never blocks. Whether a rule blocks at all is still gated by `mode`/`default_mode`."
+        },
+        "guidance": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What the agent should do instead. Appended to the reason of a block; the message an `instruct` rule sends."
         },
         "transform": {
           "type": "string",

@@ -22,6 +22,8 @@ raise into the hook path.
 """
 from __future__ import annotations
 
+import functools
+
 import atexit
 import json
 import sys
@@ -37,6 +39,15 @@ FLUSH_INTERVAL = 60.0
 # coverage) rides along with a flush. The console's coverage view and
 # version-drift tile read it; hourly is plenty for both.
 STATUS_INTERVAL = 3600.0
+
+
+def _unsupported_agents():
+    """Installed agents no Prismor surface can reach (see surfaces.unsupported_present)."""
+    try:
+        from prismor.runtime.surfaces import unsupported_present
+        return unsupported_present()
+    except Exception:
+        return []
 
 
 def device_status_record(workspace: Optional[Path] = None) -> Dict[str, Any]:
@@ -91,13 +102,37 @@ def device_status_record(workspace: Optional[Path] = None) -> Dict[str, Any]:
             "prismor_version": __version__,
             "install": "system" if system_install.is_system_managed() else "user",
             "platform": platform.system().lower(),
+            # The shell hooks run under. bash 3.2 + a UTF-8 locale mangled
+            # cloaked commands (#1041); this makes that visible per device.
+            "shell": shell_info(),
             **({"agents": agents,
-                "unguarded": sorted(a for a, v in agents.items() if not v["covered"])} if scan else {}),
+                "unguarded": sorted(a for a, v in agents.items() if not v["covered"]),
+                "unsupported": _unsupported_agents()} if scan else {}),
             # observe | enforce | mixed: what the hooks above were installed
             # with, so the console has a mode before the first finding arrives.
             **({"mode": mode} if mode else {}),
         },
     }
+
+
+@functools.lru_cache(maxsize=1)
+def _bash_version() -> Optional[str]:
+    import subprocess
+    try:
+        out = subprocess.run(["bash", "-c", 'printf %s "$BASH_VERSION"'], capture_output=True,
+                             text=True, timeout=3).stdout.strip()
+    except Exception:
+        return None
+    return out[:40] or None
+
+
+def shell_info() -> Dict[str, Any]:
+    """bash version and the character locale this process (a hook) sees.
+
+    Only the locale name, never other environment values."""
+    import os
+    loc = next((os.environ[k] for k in ("LC_ALL", "LC_CTYPE", "LANG") if os.environ.get(k)), "")
+    return {"bash": _bash_version(), "locale": loc[:40] or "C (unset)"}
 
 
 def _hook_mode(agents: Dict[str, Any], workspace: Path) -> Optional[str]:

@@ -52,6 +52,13 @@ agent may edit policy (fully logged) but still cannot touch the self-protection
 rules or the unlock credential. Org admins can disable or cap that window per
 device from the console; the setting rides the signed bundle.
 
+Shared [policy packs](policy-packs.md) sit between the built-in defaults and
+the local layers. They can only add rules or tighten them.
+
+Overrides preserve each floor rule's category, so rules protected by a core
+category keep their protection against narrowing conditions and later overrides.
+Non-floor rules can still change category.
+
 ## Seeing which layer won
 
 Four layers merge into one rule table, so the useful question is not "what does
@@ -149,7 +156,7 @@ event type can arrive pre-action on one surface and post-action on another.
 
 | Guarantee | Mechanism |
 |---|---|
-| Dev can't forge a relaxation | Exemptions are server-authored + **Ed25519-signed**; the runtime applies only signed exemptions, and the managed-repo gate ignores local relaxation of a company repo. |
+| Dev can't forge a relaxation | Exemptions are server-authored + **Ed25519-signed**; the runtime applies only signed exemptions (`settings.repo_exemptions` in a local policy file is ignored), and the managed-repo gate ignores local relaxation of a company repo. |
 | Relaxation can never weaken core | The exemption overlay goes through the **same `_apply_override`** that enforces `_NON_OVERRIDABLE_RULE_IDS` + the core block-category clamp. Proven in `tests/test_exemptions.py::test_exemption_cannot_disable_core_floor`. |
 | Relaxations don't linger | Exemptions are **time-boxed**; after `expires` the repo snaps back to full org policy. The device and server both drop expired ones. |
 | **An exempted repo stays visible** | Every telemetry event from the repo is **tagged** `policy_scope = repo_exemption:<id>` + `repo = host/owner/repo`. The dashboard shows which repos run relaxed, by whom, until when — and a "N repos under exemption" surface so they're never forgotten. |

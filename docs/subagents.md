@@ -8,7 +8,8 @@ about it: a subagent's blocks go to the subagent, and a background subagent's
 work never shows in the main chat. From the release after 1.61.0 (#628),
 Prismor tells the person what happened inside each subagent.
 
-Codex (0.16x, `spawn_agent`) works the same way at the hook level: a
+Codex (`spawn_agent`, or `collaborationspawn_agent` from 0.163, whose charter is
+encrypted and so cannot be screened) works the same way at the hook level: a
 subagent's calls arrive under the parent's session with the subagent's own
 thread id in `agent_id`, and Codex sends `SubagentStop` with the subagent's
 last message. Prismor attributes those calls to the subagent and enforces the

@@ -86,13 +86,23 @@ _VALUE_FLAGS = {
     "--config-file",
 }
 
+# pip / uv / poetry flags whose value is a path or version, never a package:
+# `uv pip install --python .venv/bin/python X` must not score the interpreter path.
+# Long forms only (plus uv's `-p`): short flags like `-f`/`-c` mean other things
+# under npm and friends, which share _VALUE_FLAGS.
+_PIP_VALUE_FLAGS = frozenset({
+    "--python", "-p", "--python-version", "--python-platform",
+    "--constraint", "--override", "--cache-dir", "--root", "--src",
+    "--platform", "--abi", "--implementation", "--target", "--prefix",
+})
+
 
 def _classify_source(raw: str) -> str:
     if raw.startswith(("git+", "git://", "github:", "gitlab:", "bitbucket:")):
         return "git"
     if raw.startswith(("http://", "https://")) and re.search(r"\.(tgz|tar\.gz|zip)($|\?)", raw):
         return "tarball"
-    if raw.startswith(("./", "../", "/")) or raw.startswith("file:"):
+    if raw in (".", "..") or raw.startswith(("./", "../", "/")) or raw.startswith("file:"):
         return "local"
     return "registry"
 
@@ -119,8 +129,8 @@ def _normalize_name(raw: str, ecosystem: str) -> str:
     elif ecosystem == "maven":
         # groupId:artifactId[:version[:packaging[:classifier]]] → groupId:artifactId
         return ":".join(raw.split(":")[:2])
-    # go: full module path is the name
-    return raw
+    # go: module path, without the @version / @latest query
+    return raw.split("@")[0]
 
 
 def _extract_version(raw: str, ecosystem: str) -> str:
@@ -141,6 +151,11 @@ def _extract_version(raw: str, ecosystem: str) -> str:
         # @scope/pkg@1.2.3  pkg@1.2.3  crate@1.2.3
         parts = raw.lstrip("@").split("@")
         version = parts[1] if len(parts) > 1 else ""
+        return version if re.fullmatch(r'\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?', version) else ""
+    if ecosystem == "go":
+        # module@v1.2.3 → 1.2.3 (OSV and the go proxy take it without the v)
+        version = raw.partition("@")[2]
+        version = version[1:] if version[:1] == "v" else version
         return version if re.fullmatch(r'\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?', version) else ""
     if ecosystem in ("gem", "composer", "maven"):
         if ecosystem == "gem":
@@ -178,6 +193,20 @@ def _canonical_argv(argv: List[str]) -> List[str]:
     return [binary, *argv[1:]]
 
 
+_PASSTHROUGH_TOOLS = {"npx", "pnpx", "bunx", "pipx", "node", "deno", "corepack", "python", "python3", "py",
+                      "gradle", "gradlew", "rustc", "rustup", "pdm", "pipenv", "conda", "mamba"}
+
+
+def is_known_manager(argv: List[str]) -> bool:
+    """True when argv[0] is a package manager (or its runner) this wrapper handles."""
+    if not argv:
+        return False
+    first = _canonical_argv(argv)[0]
+    first = re.sub(r"\.(exe|cmd|bat)$", "", first)
+    managers = {b for b, _ in _INSTALL_MAP} | {re.sub(r"\.(exe|cmd|bat)$", "", b) for b in _MAVEN_BINARIES}
+    return first in managers or first in _PASSTHROUGH_TOOLS or bool(_PY_RE.match(first))
+
+
 def detect_install(argv: List[str]) -> Optional[InstallEvent]:
     """Parse argv (e.g. ['npm', 'install', 'express']) → InstallEvent or None.
 
@@ -213,6 +242,8 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
     # The newer ecosystems get only their own value flags: pip's `-r`/`-i`
     # mean something else to gem (`-r` is --remote and takes no value).
     value_flags = _ECO_VALUE_FLAGS.get(eco, _VALUE_FLAGS)
+    if eco in ("pip", "uv"):
+        value_flags = value_flags | _PIP_VALUE_FLAGS
     source_flags = _SOURCE_FLAGS if eco in _ECO_VALUE_FLAGS else {"--registry"}
 
     packages: List[PackageSpec] = []
@@ -265,8 +296,10 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
             packages = [PackageSpec(raw=p.raw, name=p.name, source="git") for p in packages]
         elif flag_version and len(packages) == 1 and not packages[0].version:
             p = packages[0]
-            packages = [PackageSpec(raw=p.raw, name=p.name, source=p.source,
-                                    version=_extract_version(f"{p.name}:{flag_version}", eco))]
+            version = _extract_version(f"{p.name}:{flag_version}", eco)
+            # An inexact -v (`~> 7.1`) stays on raw, so it reads as a range, not a bare name.
+            packages = [PackageSpec(raw=p.raw if version else f"{p.raw}:{flag_version}",
+                                    name=p.name, source=p.source, version=version)]
 
     return InstallEvent(
         ecosystem=eco,

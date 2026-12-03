@@ -107,6 +107,37 @@ def _print_mcp(servers: List[Dict[str, Any]]) -> None:
     print()
 
 
+def _mb(mb: int) -> str:
+    return f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{mb} MB"
+
+
+def _print_footprint(servers: List[Dict[str, Any]]) -> None:
+    """One table: what each local MCP server costs right now, and whether
+    anyone used it this week."""
+    rows = [s for s in servers if s.get("running")]
+    if not rows:
+        return
+    rows.sort(key=lambda s: -(s.get("rss_mb") or 0))
+    width = max(len(s["name"]) for s in rows) + 2
+    print(f"  {_c('RUNNING NOW', _BOLD)}  {_c('copies and memory from ps · use from the last 7 days of sessions', _DIM)}")
+    print(_c(f"    {'SERVER':<{width}}{'COPIES':>7}{'MEMORY':>10}   {'USED IN':<15}CONFIG", _DIM))
+    for s in rows:
+        used = (f"{s['sessions_used']} of {s['sessions_total']}" if s.get("sessions_total") else "-")
+        mark = _c("● ", _YELLOW) if s.get("rarely_used") else "  "
+        print(f"  {mark}{s['name']:<{width}}{s['running']:>7}{_mb(s.get('rss_mb') or 0):>10}   "
+              f"{used:<15}{_c(_home_relative(s['source']), _DIM)}")
+    idle = [s for s in rows if s.get("rarely_used")]
+    if idle:
+        copies = sum(s["running"] for s in idle)
+        mem = sum(s.get("rss_mb") or 0 for s in idle)
+        print()
+        print(f"    {_c('●', _YELLOW)} {len(idle)} servers start in every session but are rarely used: "
+              f"{copies} copies, {_mb(mem)}.")
+        print(_c("      Fix: prismor discover mcp --prune --stop  (removes them from the "
+                 "user-level config with a backup, then ends the running copies)", _DIM))
+    print()
+
+
 def _print_credentials(creds: List[Dict[str, Any]]) -> None:
     print(f"  {_c('PROVIDER KEYS', _BOLD)}")
     if not creds:
@@ -270,7 +301,8 @@ def discover_all(workspace: Path, *, as_json: bool = False,
                  fix: bool = False, assume_yes: bool = False,
                  repo_root: Optional[Path] = None, mode: str = "observe") -> None:
     """Full report: agents, MCP servers, keys, and a coverage score."""
-    report = _discover.build_report(workspace, scan_files=scan_files)
+    report = _discover.build_report(workspace, scan_files=scan_files,
+                                    blind_spots=report_to_console)
     sent: Optional[bool] = None
     if report_to_console:
         sent = _discover.send_report(report)
@@ -332,18 +364,52 @@ def discover_agents(workspace: Path, *, as_json: bool = False,
 
 def discover_mcp(workspace: Path, *, as_json: bool = False,
                  fix: bool = False, assume_yes: bool = False,
-                 repo_root: Optional[Path] = None, mode: str = "observe") -> None:
+                 repo_root: Optional[Path] = None, mode: str = "observe",
+                 stop: bool = False, prune: bool = False) -> None:
     """MCP servers declared anywhere, and whether they route through the gateway."""
-    records = [asdict(m) for m in _discover.discover_mcp(workspace)]
+    found = _discover.discover_mcp(workspace)
+    _discover.add_footprint(found)
+    records = [asdict(m) for m in found]
     if as_json:
         print(json.dumps({"mcp": records}, indent=2))
         return
     print()
     _print_mcp(records)
-    if fix:
+    _print_footprint(records)
+    # One run: removals must happen before a gateway migration of the same file.
+    kinds = (("mcp",) if fix else ()) + (("mcp_unused",) if prune else ())
+    if kinds:
         run_fix({"mcp": records}, workspace=workspace,
                 repo_root=repo_root or Path(__file__).resolve().parent.parent.parent,
-                mode=mode, kinds=("mcp",), assume_yes=assume_yes)
+                mode=mode, kinds=kinds, assume_yes=assume_yes)
+    if stop:
+        run_stop(records, assume_yes=assume_yes)
+
+
+def run_stop(records: List[Dict[str, Any]], *, assume_yes: bool = False) -> int:
+    """End the running copies of rarely used servers. Returns copies ended."""
+    idle = [r for r in records if r.get("rarely_used") and r.get("pids")]
+    if not idle:
+        print(f"  {_c('No rarely used MCP servers are running.', _GREEN)}")
+        print()
+        return 0
+    copies = sum(len(r["pids"]) for r in idle)
+    mem = sum(r.get("rss_mb") or 0 for r in idle)
+    print(f"  {_c('WILL STOP', _BOLD)}  {copies} copies of {len(idle)} servers, {_mb(mem)}")
+    for r in idle:
+        print(f"    {r['name']:<20}{len(r['pids']):>5} copies")
+    print(_c("    Open sessions lose these servers' tools until they restart.", _DIM))
+    if not assume_yes and not _confirm("Stop them?"):
+        print(f"  {_c('Nothing stopped.', _DIM)}")
+        print()
+        return 0
+    needles = {p: _discover._process_needle(r.get("command") or []) for r in idle for p in r["pids"]}
+    ended, freed = _discover.stop_copies(list(needles), needles=needles)
+    print(f"  {_c('STOPPED', _GREEN)}  {ended} copies, {_mb(freed)} resident memory freed")
+    print(_c("    New sessions start them again until they leave the user-level config "
+             "(`prismor discover mcp --prune`).", _DIM))
+    print()
+    return ended
 
 
 def discover_keys(workspace: Path, *, as_json: bool = False,
@@ -363,3 +429,31 @@ def discover_keys(workspace: Path, *, as_json: bool = False,
         run_fix({"credentials": records}, workspace=workspace,
                 repo_root=repo_root or Path(__file__).resolve().parent.parent.parent,
                 mode=mode, kinds=("credential",), assume_yes=assume_yes)
+
+
+def discover_live(workspace: Path, *, as_json: bool = False) -> None:
+    """Agents running right now, and whether Prismor hooks them.
+
+    Not part of `all` or the console report: what is running changes by the
+    second, and the signed bundle has to stay reproducible.
+    """
+    agents = _discover.live_agents(workspace)
+    containers = _discover.container_agents()
+    if as_json:
+        print(json.dumps({"live_agents": [asdict(a) | {"shadow": a.shadow} for a in agents],
+                          "containers": [asdict(c) for c in containers]}, indent=2))
+        return
+    print()
+    print(f"  {_c('RUNNING NOW', _BOLD)}")
+    if not agents:
+        print(f"    {_c('no AI coding agent processes found', _DIM)}")
+    for a in agents:
+        badge = _badge(True) if a.managed else (_badge(False) if a.coverable
+                                                else _c("no coverage", _YELLOW))
+        print(f"    {badge:<22} {a.name}{_c(f'  ({a.processes} process' + ('es' if a.processes != 1 else '') + ')', _DIM)}")
+    if containers:
+        print()
+        print(f"  {_c('IN CONTAINERS', _BOLD)}  {_c('host hooks do not reach inside a container', _DIM)}")
+        for c in containers:
+            print(f"    {_c('not hooked', _RED):<22} {c.agent}  {_c(c.container + ' · ' + c.image, _DIM)}")
+    print()

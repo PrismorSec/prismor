@@ -45,9 +45,90 @@ Commit the policy file to share rules across your team. CI picks it up automatic
 | `block`        | Deny the action — the default enforcement outcome.                                                                                                  |
 | `warn` / `log` | Surface the finding; the action still proceeds.                                                                                                     |
 | `step_up`      | Require inline human approval — Claude and Copilot emit an "ask" prompt. Surfaces without an approval prompt fail closed to `block`.                 |
-| `modify`       | Rewrite the tool input via a named `transform:` (e.g. `transform: sandbox` runs the command in the Docker sandbox). Surfaces that can't rewrite input fail closed to `block`. |
+| `modify`       | Rewrite the tool input via a named `transform:` (e.g. `transform: sandbox` runs the command under the [Prismor sandbox](sandbox.md)). Surfaces that can't rewrite input fail closed to `block`. |
+
+| `instruct`     | Allow the action and send the rule's `guidance:` to the agent before the tool runs. Never blocks. |
 
 Any verdict a surface cannot honor fails closed to a block, never a silent allow. `defer` is reserved (accepted by the validator, not yet emitted).
+
+### Telling the agent what to do instead
+
+`guidance:` is optional text on any rule. When the rule blocks, it is added to the reason the agent sees as `Instead: <guidance>`, so the agent can retry the safe way. The retry is checked against your policy like any other call.
+
+```yaml
+rules:
+  - id: no-force-push
+    severity: HIGH
+    category: change_control
+    title: Force push
+    event_types: [shell]
+    fields: [command]
+    patterns: ['\bgit\s+push\b.*\s--force\b(?!-with-lease)']
+    action: block
+    guidance: "use `git push --force-with-lease` so you cannot overwrite work you have not seen"
+
+  - id: prefer-trash
+    severity: LOW
+    category: hygiene
+    title: rm -r in the project
+    event_types: [shell]
+    fields: [command]
+    patterns: ['\brm\s+-[a-zA-Z]*r']
+    action: instruct
+    guidance: "next time, use `trash <path>` so the files can be restored"
+```
+
+An `instruct` rule needs `guidance:`. Its findings always resolve to observe, so it never blocks, and it cannot soften a block: if another rule blocks or asks for approval on the same call, that verdict wins and no guidance is sent. Telemetry records the finding as observed, with the text in a `guidance` field.
+
+Where the guidance goes:
+
+- Claude Code: `hookSpecificOutput.additionalContext` on PreToolUse. The call still goes through the normal permission prompt.
+- Other agents: their PreToolUse hook output has no verified way to add context. The call is allowed and the guidance is written to the hook's stderr log line.
+- SDK adapters, the MCP gateway and the proxy: the call is allowed; the guidance is on the finding only.
+
+Several default rules carry `guidance:` (for example `destructive-command`, `remote-execution`, `lockfile-deletion`). Overriding a rule by id in your project policy can replace that text.
+
+A rule cannot rewrite the command into a safer one by itself. Use `action: modify` with a named `transform:` for that.
+
+### Approval before deleting untracked files, stashes or local branches
+
+`git-clean-force` reports forced `git clean` calls, including combined flags
+such as `-fdx`. `git-stash-delete` reports `git stash drop` and `git stash clear`.
+`git-branch-force-delete` reports `git branch -D` and explicit delete-plus-force
+forms such as `git branch --delete --force`. It detects the request to skip
+Git's merge check without inspecting whether the branch is merged. It recognizes
+short and long deletion flags, including quiet and verbose forms. Other branch
+options and remote-tracking branches are outside this rule.
+These rules follow the existing change-control policy: they report by default and
+are not safety-floor rules. To require approval, a human can add:
+
+```yaml
+rules:
+  - id: git-clean-force
+    mode: enforce
+    action: step_up
+  - id: git-branch-force-delete
+    mode: enforce
+    action: step_up
+  - id: git-stash-delete
+    mode: enforce
+    action: step_up
+```
+
+Dry runs (`git clean -n` / `--dry-run`), help, and normal Git calls such as
+`status`, `diff`, `stash list`, `show`, `push`, `apply` and `pop` do not trigger
+these rules. A dry run exempts only that command, not a later forced cleanup.
+These rules inspect command text; they do not resolve Git aliases or read
+`clean.requireForce`, so cleanup without an explicit force flag is outside
+their scope. Approval uses the same surface support and fail-closed behavior
+described below.
+
+### Approval before publishing an npm package
+
+`npm-publish` reports explicit publish commands by default. Set `mode: enforce`
+and `action: step_up` on the rule to require approval. `npm pack`, help and
+explicit dry runs stay quiet. In `npm publish --dry-run && npm publish`, the
+second command requires approval. The rule reads options from the command line.
 
 ### Custom guardrails for MCP tools
 
@@ -94,9 +175,11 @@ With no `fields:`, a rule matches the full `mcp__server__tool` tag, which is wha
 
 #### What it doesn't cover yet
 
-Two limits to know before you lean on this.
+Three limits to know before you lean on this.
 
-**Agent coverage.** Prismor tags MCP calls for Claude, Copilot, Codex, Grok, Kiro, Windsurf, Qwen Code, Continue CLI, and Antigravity. Cursor, Hermes, OpenClaw, Crush, OpenHands, and Goose don't tag them yet, so an `mcp` rule stays silent on those six. If your team runs one of them, the rule won't fire and nothing tells you it didn't.
+**Names.** These rules match the name a server was given, not what it runs. To allow only servers you know, use [Allowed MCP servers](mcp-allowlist.md).
+
+**Agent coverage.** Prismor tags MCP calls for Claude, Copilot, Codex, Grok, Windsurf, Cursor, Gemini CLI, OpenCode, Qwen Code, Continue CLI, and Antigravity. Kiro, Hermes, OpenClaw, Crush, OpenHands, and Goose don't tag them yet, so an `mcp` rule stays silent on those six. If your team runs one of them, the rule won't fire and nothing tells you it didn't. Grok, Windsurf, Cursor, Gemini CLI, OpenCode and Antigravity keep their own tool names, so a `^mcp__` pattern misses there: match on `fields: [mcp_server]` or `[mcp_tool]`.
 
 **Where approval actually prompts.** Only Claude, Copilot, Qwen Code, and Antigravity have an inline approval surface (Qwen's hooks are Claude-Code-shaped and its `hookSpecificOutput.permissionDecision` also documents an `"ask"` value; Antigravity gets `"force_ask"`, which prompts even when the user chose "Always Allow"), so `step_up` shows a real "ask" prompt there. On Codex, Grok, Kiro, Windsurf, Crush, OpenHands, Continue CLI, and Goose there's nowhere to draw the prompt, so the open-source runtime fails the call closed: it blocks instead of asking, which is the safe direction, but the human never sees the question. The enterprise build adds an async approval queue for exactly this case: the held action is posted to the control plane, an admin approves or denies it from the console (Approvals tab), and the agent blocks on that decision — failing closed on timeout, denial, or a network error. The runtime primitive is `await_step_up` (see [audit-trail.md](audit-trail.md)). The LangChain, CrewAI, browser-use, and OpenAI Agents adapters route a headless `step_up` through it automatically; the async surfaces use `await_step_up_async`, which runs the wait in a worker thread so a pending approval never stalls the event loop the agent is running on. The other framework adapters treat `step_up` as a deny.
 
@@ -206,6 +289,80 @@ capacity or ask the operator to review policy; changing session ids does not
 reset quota. The internal `rate_limit` policy event and `rate.*` conditions are
 populated by the live gate; supplied event metadata cannot manufacture them.
 
+## Allowed models and spend budgets
+
+Two optional settings cap what agents may use and spend. Configure a workspace
+policy:
+
+```yaml
+version: "1.0"
+settings:
+  models:
+    allow: ["claude-sonnet-*", "gpt-5*"]   # absent = every model
+    deny: ["*opus*"]                       # deny wins over allow
+  spend_budgets:
+    - {scope: session, usd: 5}                               # each session
+    - {scope: agent, usd: 50, period: daily}                 # each agent
+    - {scope: agent, usd: 10, period: daily, match: ci-bot}  # one agent
+    - {scope: user, usd: 200, period: monthly}               # each user
+    - {scope: device, usd: 500, period: monthly}             # this machine
+rules:
+  - id: model-not-allowed
+    mode: enforce
+  - id: spend-budget-exceeded
+    mode: enforce
+  - id: spend-budget-unavailable
+    mode: enforce
+```
+
+Model globs match the model id as sent and its normalized name
+(`anthropic/claude-sonnet-4-5` and `claude-sonnet-4-5[1m]` both match
+`claude-sonnet-*`).
+
+A budget is per seat, not a shared pool: `scope: user` gives every user their
+own cap. `period` is `daily`, `weekly` (from Monday) or `monthly` (the default).
+Periods reset at 00:00 UTC. A session budget covers the whole session. `usd: 0`
+blocks every call. When several budgets apply, the one closest to its cap is
+reported.
+
+| Scope | Counts the spend of |
+| --- | --- |
+| `session` | The current session. |
+| `agent` | The agent name (for example `claude-code`, or the proxy's `--agent-name`). |
+| `user` | The verified user, or the proxy virtual key's `subject`. With neither, the device's spend. |
+| `device` | Every agent on this machine (`$PRISMOR_HOME/prismor.db`). |
+
+Spend comes from the same token store as `prismor sessions` cost. A
+provider-reported cost is used first, then the list price. A model with no
+known price is counted at $5 / $25 per million input/output tokens, so it is
+never free.
+
+Where each check runs:
+
+- **LLM proxy.** It checks each request before the request goes to the
+  provider. In enforce mode the proxy refuses the request (403) with the reason.
+- **Hooks.** They check before each tool call and each prompt. A turn is priced
+  only when it ends, so a budget that a turn crosses blocks the next call, not
+  the turn itself. Hooks do not see the model on each call, so the model check
+  uses the model that the session's last turn used.
+
+```bash
+prismor spend status
+prismor spend status --workspace /path/to/project --agent ci-bot --json
+```
+
+Status lists each budget with this device's spend and the rule modes. The
+dashboard Logs page shows spend today and this month, each budget's use, and
+per model the requests, tokens, cost and median latency (proxy calls only).
+An invalid `models` or `spend_budgets` value is dropped. It then reports
+`spend-budget-unavailable` and does not pass calls without a check.
+
+## Allowed MCP servers
+
+`settings.mcp_servers` allows MCP servers by URL, package or exact command, and
+refuses every other one. A server cannot get in by taking an allowed name. See
+[Allowed MCP servers](mcp-allowlist.md).
+
 ## Semantic Guard
 
 The regex rules above catch injection attempts that match known patterns. The semantic guard adds a second layer for paraphrased, social-engineered, and in-content injections.
@@ -305,7 +462,6 @@ prismor audit --json                            # machine-readable output
 
 # View session findings
 prismor analyze                                 # analyze most recent session
-prismor status                                  # most recent session summary
 prismor sessions --findings-only                # flagged sessions, sorted by risk
 prismor sessions --findings-only --global       # across all projects
 prismor session --session-id <id>               # specific session

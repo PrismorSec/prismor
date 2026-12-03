@@ -8,7 +8,7 @@ Performs a single-shot check across all Prismor subsystems:
   5. Feed signature        — Ed25519 signature verification
   6. Egress allowlist      — is network lockdown configured?
   7. Network isolation     — are network rules enabled?
-  8. Sandbox readiness     — is Docker sandboxing configured and available?
+  8. Sandbox readiness     — is the OS sandbox on, and can it start here?
 
 Each check returns findings with a severity, a human-readable message,
 and an optional auto-fix function for ``prismor audit --fix``.
@@ -103,6 +103,38 @@ def apply_fixes(findings: List[AuditFinding]) -> List[str]:
 
 # ── Individual checks ───────────────────────────────────────────────────────
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _json_has_hook(node: Any, key: str = "") -> bool:
+    """True if a string naming the dispatcher sits outside an MCP server block."""
+    if key in ("mcpServers", "mcp_servers", "servers", "mcp"):
+        return False
+    if isinstance(node, str):
+        return "hook-dispatch" in node
+    if isinstance(node, dict):
+        return any(_json_has_hook(v, k) for k, v in node.items())
+    if isinstance(node, list):
+        return any(_json_has_hook(v) for v in node)
+    return False
+
+
+def _has_hook_entry(agent: str, scope: str, workspace: Path) -> bool:
+    from prismor.runtime.hooks import _config_path
+    try:
+        path = _config_path(agent, scope, workspace)
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
+        return False
+    if path.suffix != ".json":
+        return True  # plugin-style installs (js/py/toml): the text check stands
+    try:
+        return _json_has_hook(json.loads(text))
+    except ValueError:
+        return "hook-dispatch" in text
+
+
 def _check_hooks(workspace: Path, repo_root: Path) -> List[AuditFinding]:
     """Check hook installation across agents, in both project and global scope."""
     from prismor.runtime.hooks import coverage, _config_path
@@ -112,7 +144,9 @@ def _check_hooks(workspace: Path, repo_root: Path) -> List[AuditFinding]:
     installed: List[str] = []
     mode_found: Optional[str] = None
     for agent, scopes in coverage(workspace).items():
-        hit = [sc for sc, ok in scopes.items() if ok]
+        # Only the scopes (not the "foreign" flag), and only when the config
+        # holds a real hook entry rather than a stray mention of the dispatcher.
+        hit = [sc for sc in ("project", "global") if scopes.get(sc) and _has_hook_entry(agent, sc, workspace)]
         if not hit:
             continue
         installed.append(agent if "project" in hit else f"{agent} (global)")
@@ -234,7 +268,19 @@ def _check_cloaking(workspace: Path) -> List[AuditFinding]:
         if result["installed"]:
             break
 
-    if not result["installed"]:
+    # The cloak hooks are shell scripts: Claude Code runs them through sh. On
+    # Windows without Git Bash/sh they cannot run, so do not write them.
+    import shutil
+    shell_ok = not _is_windows() or bool(shutil.which("bash") or shutil.which("sh"))
+
+    if not result["installed"] and not shell_ok:
+        findings.append(AuditFinding(
+            severity="HIGH",
+            category="cloaking",
+            message="Cloaking hooks not installed — they are shell scripts and need Git Bash or sh on PATH "
+                    "(not found), so `audit --fix` does not write them on this machine",
+        ))
+    elif not result["installed"]:
         def _fix_install_cloak() -> str:
             from prismor.runtime.cloaking import install as cloak_install
             cloak_install(workspace=workspace, scope="project")
@@ -501,7 +547,7 @@ def _check_network_rules(workspace: Path) -> List[AuditFinding]:
 
 
 def _check_sandbox(workspace: Path) -> List[AuditFinding]:
-    """Check Docker sandbox configuration and backend readiness."""
+    """Check the Prismor sandbox's configuration and whether its OS engine can start."""
     findings: List[AuditFinding] = []
 
     try:
@@ -517,69 +563,30 @@ def _check_sandbox(workspace: Path) -> List[AuditFinding]:
     engine = PolicyEngine(workspace=workspace)
     cfg = sandbox_mod.effective_config(getattr(engine, "sandbox_config", {}))
 
+    def _add(severity: str, message: str) -> None:
+        findings.append(AuditFinding(severity=severity, category="sandbox", message=message))
+
     if not cfg.get("enabled"):
-        findings.append(AuditFinding(
-            severity="LOW",
-            category="sandbox",
-            message="Docker sandboxing is disabled — Bash commands run on the host after policy checks",
-        ))
+        _add("LOW", "Prismor sandbox is off — allowed shell commands run unconfined (prismor sandbox on)")
         return findings
 
-    status = sandbox_mod.docker_status()
-    if not status.get("cli_found"):
-        findings.append(AuditFinding(
-            severity="HIGH" if cfg.get("mode") == "enforce" else "MEDIUM",
-            category="sandbox",
-            message="Docker sandboxing is enabled but the docker CLI was not found",
-        ))
-    elif not status.get("server_reachable"):
-        findings.append(AuditFinding(
-            severity="HIGH" if cfg.get("mode") == "enforce" else "MEDIUM",
-            category="sandbox",
-            message=f"Docker sandboxing is enabled but Docker is not reachable: {status.get('error') or 'unknown error'}",
-        ))
+    status = sandbox_mod.backend_status()
+    if not status.get("available"):
+        _add("HIGH" if cfg.get("mode") == "enforce" else "MEDIUM",
+             f"Prismor sandbox is on but cannot start here: {status.get('error') or 'unknown error'}")
+    elif cfg.get("mode") != "enforce":
+        _add("MEDIUM", "Prismor sandbox is in observe mode — commands are not confined")
     else:
-        findings.append(AuditFinding(
-            severity="PASS",
-            category="sandbox",
-            message=f"Docker sandbox backend available (image: {cfg.get('image')})",
-        ))
+        _add("PASS", f"Prismor sandbox enforcing ({status.get('engine')})")
 
-    if cfg.get("network") in {"host", "bridge"}:
-        findings.append(AuditFinding(
-            severity="MEDIUM",
-            category="sandbox",
-            message=f"Sandbox network mode is {cfg.get('network')} — use 'none' for strongest exfiltration protection",
-        ))
+    network = cfg.get("network")
+    if network == "open":
+        _add("MEDIUM", "Sandbox network is open — use ring 2 to hold commands to the egress allowlist")
+    elif network == "proxy" and not getattr(engine.egress, "enabled", False):
+        _add("LOW", "Sandbox network goes through the proxy, but the egress allowlist is off "
+                    "(prismor egress enable)")
     else:
-        findings.append(AuditFinding(
-            severity="PASS",
-            category="sandbox",
-            message="Sandbox network is disabled by default",
-        ))
-
-    if not cfg.get("read_only_root", True):
-        findings.append(AuditFinding(
-            severity="MEDIUM",
-            category="sandbox",
-            message="Sandbox read_only_root is disabled",
-        ))
-
-    limits = cfg.get("resource_limits") or {}
-    missing_limits = [name for name in ("cpus", "memory", "pids_limit", "timeout_seconds") if not limits.get(name)]
-    if missing_limits:
-        findings.append(AuditFinding(
-            severity="MEDIUM",
-            category="sandbox",
-            message=f"Sandbox resource limits missing: {', '.join(missing_limits)}",
-        ))
-    else:
-        findings.append(AuditFinding(
-            severity="PASS",
-            category="sandbox",
-            message="Sandbox resource limits configured",
-        ))
-
+        _add("PASS", f"Sandbox network: {network}")
     return findings
 
 

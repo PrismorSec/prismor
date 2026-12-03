@@ -14,6 +14,7 @@ fields.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -49,8 +50,13 @@ _LEGACY_MARKERS = (
 # decloak because it skips any value already present in the vault.
 _SECRET_GUARD_MATCHER = "Bash|Write|Edit|MultiEdit|mcp__.*"
 
-# The env-guard covers both the built-in Read tool and Bash reader commands.
-_ENV_GUARD_MATCHER = "Read|Bash"
+# The env-guard covers the built-in Read and Grep tools and Bash commands.
+_ENV_GUARD_MATCHER = "Read|Bash|Grep"
+
+# Built-in tools whose output can carry file content but cannot be rewritten
+# after the fact (PostToolUse only replaces MCP output): Read, a content-mode
+# Grep, and the snippet an Edit/MultiEdit result echoes back.
+_READ_GUARD_MATCHER = "Read|Grep|Edit|MultiEdit"
 
 # All cloaking hook commands share this marker so uninstall can find them.
 _MARKER = "prismor/runtime/cloaking/hooks/"
@@ -87,7 +93,7 @@ def _claude_settings_path(workspace: Path, scope: str) -> Path:
 def _read_json(path: Path) -> Dict[str, Any]:
     if not path.exists():
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
 def _write_json(path: Path, data: Dict[str, Any]) -> None:
@@ -124,6 +130,21 @@ def _merge_claude_entries(
         existing_hooks.append(hook)
     existing["hooks"] = _dedupe_hook_list(existing_hooks)
     return next_entries
+
+
+def _drop_managed(entries: List[Dict[str, Any]], script: Path, keep_matcher: str) -> List[Dict[str, Any]]:
+    """``entries`` without ``script``'s hook under any other matcher, so a
+    widened matcher replaces the old one on re-install instead of running the
+    hook twice. Blocks left with no hooks are dropped."""
+    out = []
+    for e in entries:
+        if e.get("matcher") != keep_matcher:
+            hooks = [h for h in e.get("hooks", []) if _managed_hook_name(h.get("command")) != script.name]
+            if not hooks and e.get("hooks"):
+                continue
+            e = {**e, "hooks": hooks}
+        out.append(e)
+    return out
 
 
 def _hook_entry(script: Path) -> Dict[str, Any]:
@@ -225,10 +246,10 @@ def install(
     # Read has no post-hoc output scrub, so containment means blocking the read.
     if enable_read_guard:
         hooks["PreToolUse"] = _merge_claude_entries(
-            hooks.get("PreToolUse", []),
-            {"matcher": "Read", "hooks": [_hook_entry(_READ_GUARD)]},
+            _drop_managed(hooks.get("PreToolUse", []), _READ_GUARD, _READ_GUARD_MATCHER),
+            {"matcher": _READ_GUARD_MATCHER, "hooks": [_hook_entry(_READ_GUARD)]},
         )
-        installed.append("PreToolUse:Read (read-guard)")
+        installed.append(f"PreToolUse:{_READ_GUARD_MATCHER} (read-guard)")
 
     # PreToolUse: deny content access to env files with unimported entries.
     # The deny reason routes the model to `prismor cloak add --env-file`, which
@@ -236,7 +257,7 @@ def install(
     # read-guard and the decloak output scrub take over and this hook no-ops.
     if enable_env_guard:
         hooks["PreToolUse"] = _merge_claude_entries(
-            hooks.get("PreToolUse", []),
+            _drop_managed(hooks.get("PreToolUse", []), _ENV_GUARD, _ENV_GUARD_MATCHER),
             {"matcher": _ENV_GUARD_MATCHER, "hooks": [_hook_entry(_ENV_GUARD)]},
         )
         installed.append(f"PreToolUse:{_ENV_GUARD_MATCHER} (env-guard)")
@@ -357,6 +378,49 @@ def uninstall(*, workspace: Path, scope: str = "project") -> Dict[str, Any]:
         except Exception:
             pass
     return {"configPath": str(path), "removed": removed_any}
+
+
+# The installed cloak hooks that only allow or deny. decloak is left out: it
+# rewrites and runs the call.
+_DENY_GUARDS = (_SECRET_GUARD.name, _READ_GUARD.name, _ENV_GUARD.name)
+
+
+def precheck(tool: str, tool_input: Dict[str, Any], *, workspace: Path, cwd: str) -> str:
+    """Deny reason of the first installed cloak guard that would block this
+    call, else "". For `prismor check`: policy (and pausing it) never reaches
+    these hooks, so the policy verdict alone said PASS for calls they block.
+    Runs the hook scripts themselves, so the verdict cannot drift from them."""
+    import re
+    import subprocess
+    payload = json.dumps({"tool_name": tool, "tool_input": tool_input, "cwd": cwd})
+    done: set = set()
+    for scope in ("project", "global"):
+        try:
+            entries = _read_json(_claude_settings_path(workspace, scope)).get("hooks", {}).get("PreToolUse", [])
+        except (OSError, ValueError, AttributeError):
+            continue
+        for entry in entries if isinstance(entries, list) else []:
+            try:
+                if not re.fullmatch(entry.get("matcher") or ".*", tool):
+                    continue
+            except (re.error, TypeError):
+                continue
+            for h in entry.get("hooks", []):
+                name = _managed_hook_name(h.get("command"))
+                if name not in _DENY_GUARDS or name in done:
+                    continue
+                done.add(name)
+                try:
+                    out = subprocess.run(["bash", str(_HOOKS_SUBDIR / name)], input=payload, capture_output=True,
+                                         text=True, timeout=60,
+                                         # a dry run blocks nothing, so it records nothing
+                                         env={**os.environ, "PRISMOR_CLOAK_LEDGER": os.devnull}).stdout
+                    hso = json.loads(out)["hookSpecificOutput"] if out.strip() else {}
+                except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+                    continue   # no bash (or a hook crash): nothing to report, the hook itself decides at run time
+                if hso.get("permissionDecision") == "deny":
+                    return str(hso.get("permissionDecisionReason") or name)
+    return ""
 
 
 def status(*, workspace: Path, scope: str = "project") -> Dict[str, Any]:

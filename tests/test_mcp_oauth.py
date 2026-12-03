@@ -11,6 +11,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import stat
 import sys
 import threading
@@ -425,6 +426,31 @@ def test_static_authorization_header_disables_oauth(home, server):
         _init(UpstreamHttp(spec))
     assert not _spec_from_entry("x", {"url": server.url, "oauth": False}).uses_oauth
     assert _spec_from_entry("x", {"url": server.url, "oauth": {"client_id": "c"}}).oauth == {"client_id": "c"}
+
+
+SIGN_IN = "https://console.example/admin/mcp/srv1?orgId=o1"
+
+
+def test_hosted_not_signed_in_names_the_sign_in_page(home, server):
+    # A hosted endpoint: the console sends the page, and no CLI login can run there.
+    spec = _spec_from_entry("linear", {"url": server.url, "signInUrl": SIGN_IN})
+    with pytest.raises(UpstreamError, match="open " + re.escape(SIGN_IN)) as err:
+        _init(UpstreamHttp(spec))
+    assert "mcp-gateway login" not in str(err.value)
+
+
+def test_hosted_rejected_token_names_the_sign_in_page(home, server):
+    # The console's token rides as a static header; a revoked one is a 401
+    # the gateway can't refresh, so the person signs in again on the page.
+    spec = _spec_from_entry("linear", {"url": server.url, "headers": {"Authorization": "Bearer stale"},
+                                       "signInUrl": SIGN_IN})
+    with pytest.raises(UpstreamError, match="needs sign-in.*" + re.escape(SIGN_IN)):
+        _init(UpstreamHttp(spec))
+
+
+def test_sign_in_url_must_be_https(home, server):
+    assert _spec_from_entry("x", {"url": server.url, "signInUrl": "javascript:alert(1)"}).sign_in_url is None
+    assert _spec_from_entry("x", {"url": server.url, "signInUrl": SIGN_IN}).sign_in_url == SIGN_IN
 
 
 def _gateway(server, tmp_path, monkeypatch):

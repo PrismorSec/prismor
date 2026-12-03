@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import functools
 import re
 import shutil
 import sqlite3
@@ -14,6 +15,10 @@ try:  # POSIX advisory locks; absent on Windows.
     import fcntl
 except ImportError:  # pragma: no cover - platform dependent
     fcntl = None  # type: ignore[assignment]
+try:  # Windows byte-range locks.
+    import msvcrt
+except ImportError:  # pragma: no cover - platform dependent
+    msvcrt = None  # type: ignore[assignment]
 
 
 @contextmanager
@@ -25,6 +30,30 @@ def _locked(handle) -> Iterator[None]:
     than failing the caller. Logging an event must never break the tool call it
     is recording.
     """
+    if fcntl is None and msvcrt is not None:
+        import time
+        handle.seek(0)
+        deadline = time.monotonic() + 30
+        got = False
+        while True:
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                got = True
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    break  # best effort: proceed unserialized
+                time.sleep(0.005)
+        try:
+            yield
+        finally:
+            if got:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        return
     if fcntl is None:
         yield
         return
@@ -106,7 +135,8 @@ def locked_json_update(path: Path) -> Iterator[Dict[str, Any]]:
             tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
             try:
                 tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-                os.replace(tmp, path)
+                from prismor.runtime.winutil import replace_retry
+                replace_retry(tmp, path)
             except OSError:
                 try:
                     tmp.unlink()
@@ -183,13 +213,78 @@ def _load_secret_map() -> List[tuple[str, str]]:
     return pairs
 
 
+@functools.lru_cache(maxsize=4)
+def _compile_secret_patterns(patterns: Tuple[str, ...]) -> Optional["re.Pattern[str]"]:
+    ok = []
+    for pat in patterns:
+        try:
+            re.compile(pat)
+            ok.append(f"(?:{pat})")
+        except re.error:
+            continue
+    return re.compile("|".join(ok)) if ok else None
+
+
+_URL_IN_TEXT = re.compile(r"(?:https?|wss?)://[^\s\"'<>`]+")
+_URL_PARAM = re.compile(r"[?&;]([A-Za-z0-9_.\-]+)=([^&;#\s\"'<>`]+)")
+
+
+def mask_secret_patterns(text: str) -> str:
+    """Mask credentials that match a cloak detection pattern but were never
+    registered in the vault: a key pasted straight into a prompt otherwise
+    reaches the store, and the session title, in plaintext."""
+    if not isinstance(text, str) or not text:
+        return text
+    try:
+        from prismor.runtime.cloaking.patterns import all_patterns
+        rx = _compile_secret_patterns(tuple(all_patterns()))
+    except Exception:
+        rx = None
+    # Spans from both pattern sets are taken on the original text, then merged:
+    # masking in sequence would hide the key id the AWS id+secret pattern
+    # anchors on. The data_boundary set is what the proxy uses toward the
+    # upstream (URL passwords, AWS secret keys, PEM bodies) and goes beyond the
+    # cloak set, so the log never keeps what the upstream was spared.
+    spans = [m.span() for m in rx.finditer(text)] if rx else []
+    # A key in a URL parameter (``?exaApiKey=<uuid>``) has no recognisable
+    # shape, only a recognisable name. MCP servers put keys there routinely.
+    if "://" in text:
+        try:
+            from prismor.runtime.discover import _query_key_is_secret
+            for u in _URL_IN_TEXT.finditer(text):
+                for m in _URL_PARAM.finditer(u.group(0)):
+                    if _query_key_is_secret(m.group(1)):
+                        spans.append((u.start() + m.start(2), u.start() + m.end(2)))
+        except Exception:
+            pass
+    try:
+        from prismor.runtime.data_boundary import _SECRET_PATTERNS
+        from prismor.runtime.redaction import _URL_PASSWORD
+        spans += [m.span(2) for m in _URL_PASSWORD.finditer(text)]
+        for pat, _kind in _SECRET_PATTERNS:
+            grp = "secret" if "secret" in pat.groupindex else 0
+            spans += [m.span(grp) for m in pat.finditer(text) if m.group(grp)]
+    except Exception:
+        pass
+    if not spans:
+        return text
+    out, pos = [], 0
+    for start, end in sorted(spans):
+        if end <= pos:
+            continue
+        if start >= pos:
+            out.append(text[pos:start])
+            out.append("[REDACTED:secret]")
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _recloak_event(event: Dict[str, Any]) -> Dict[str, Any]:
     """Replace any raw secret value with its placeholder across all string
-    fields of an event (recursively). Returns a scrubbed copy; the input is not
-    mutated. A no-op when the vault is empty or no value appears in the event."""
+    fields of an event (recursively), then mask anything else shaped like a
+    credential. Returns a scrubbed copy; the input is not mutated."""
     secret_map = _load_secret_map()
-    if not secret_map:
-        return event
 
     def scrub(obj: Any) -> Any:
         if isinstance(obj, str):
@@ -197,7 +292,7 @@ def _recloak_event(event: Dict[str, Any]) -> Dict[str, Any]:
             for real, placeholder in secret_map:
                 if real in s:
                     s = s.replace(real, placeholder)
-            return s
+            return mask_secret_patterns(s)
         if isinstance(obj, list):
             return [scrub(x) for x in obj]
         if isinstance(obj, dict):
@@ -281,10 +376,16 @@ def list_registered_workspaces() -> List[Path]:
 
 def infer_default_workspace(cwd: Path) -> Path:
     resolved = cwd.resolve()
-    # Standing inside the runtime package checkout (prismor/runtime): the
-    # workspace is the repo root two levels up.
-    if resolved.name == "runtime" and resolved.parent.name == "prismor":
-        return resolved.parent.parent
+    # Run from a subdirectory, the workspace is the nearest ancestor that holds
+    # a project policy (.prismor/policy.yaml) or a git checkout (.git): the
+    # closest one wins. $HOME is never a workspace just because ~/.prismor
+    # (Prismor's own state) lives there.
+    home = Path.home().resolve()
+    for cand in (resolved, *resolved.parents):
+        if cand == home:
+            break
+        if (cand / ".prismor" / "policy.yaml").is_file() or (cand / ".git").exists():
+            return cand
     return resolved
 
 
@@ -594,7 +695,8 @@ def read_session_events(workspace: Path, session_id: str) -> List[Dict[str, Any]
 # SQLite can't ADD COLUMN NOT NULL without a default, and fresh DBs already get
 # the constraint via CREATE TABLE.
 _EXPECTED_COLUMNS: Dict[str, List[tuple]] = {
-    "token_usage": [("cache_1h_tokens", "INTEGER DEFAULT 0")],
+    "token_usage": [("cache_1h_tokens", "INTEGER DEFAULT 0"), ("reported_cost_usd", "REAL"),
+                    ("agent", "TEXT"), ("subject", "TEXT"), ("latency_ms", "INTEGER")],
     "sessions": [
         ("session_id", "TEXT"), ("agent", "TEXT"), ("agent_name", "TEXT"),
         ("source", "TEXT"), ("workspace_path", "TEXT"), ("repo_url", "TEXT"),
@@ -821,7 +923,11 @@ def initialize_database(workspace: Path) -> Path:
                 output_tokens INTEGER,
                 cache_read_tokens INTEGER,
                 cache_creation_tokens INTEGER,
-                cache_1h_tokens INTEGER DEFAULT 0
+                cache_1h_tokens INTEGER DEFAULT 0,
+                reported_cost_usd REAL,
+                agent TEXT,
+                subject TEXT,
+                latency_ms INTEGER
             );
             CREATE TABLE IF NOT EXISTS tool_output_size (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1102,7 +1208,8 @@ def persist_runtime_findings(
                 finding.get("severity"),
                 finding.get("category"),
                 finding.get("title"),
-                _truncate(finding.get("evidence", "")),
+                # Evidence quotes the event, and so any secret in it.
+                _truncate(_recloak_event({"e": finding.get("evidence", "")})["e"]),
                 json.dumps({
                     "ruleId": finding.get("ruleId") or finding.get("rule_id"),
                     "action": finding.get("action"),
@@ -1113,6 +1220,8 @@ def persist_runtime_findings(
                     # blocked row saying only that some rule said no.
                     "pattern": finding.get("pattern"),
                     "when": finding.get("when"),
+                    # Same id as the console's event row (see runtime.py).
+                    "eventId": finding.get("eventId"),
                     "source": "runtime",
                 }),
             ))
@@ -1290,10 +1399,18 @@ def _session_from_row(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
-def _truncate(value: str, max_length: int = 4000) -> str:
-    if len(value) <= max_length:
-        return value
-    return f"{value[: max_length - 3]}..."
+def _truncate(value: Any, max_length: int = 4000) -> str:
+    if value is None:
+        text = ""
+    elif isinstance(value, str):
+        text = value
+    elif isinstance(value, (dict, list)):
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    else:
+        text = str(value)
+    if len(text) <= max_length:
+        return text
+    return f"{text[: max_length - 3]}..."
 
 
 # ── Dashboard aggregate stats ─────────────────────────────────────────────────
@@ -1390,6 +1507,15 @@ def event_artifacts(raw: Dict[str, Any]) -> Dict[str, Any]:
         value = raw.get(key)
         if value not in (None, "", [], {}):
             out[key] = _clip(value)
+    # An unmapped tool's `response` is the whole hook envelope (policy screens
+    # all of it); the view shows the tool's own output, else its input.
+    hook = meta.get("raw") if isinstance(meta.get("raw"), dict) else {}
+    if meta.get("unmapped_tool") and hook:
+        body = hook.get("tool_response")
+        if body in (None, "", {}, []):
+            body = hook.get("tool_input")
+        if body not in (None, "", {}, []):
+            out["response"] = _clip(body if isinstance(body, str) else json.dumps(body, default=str))
     # A reply's `response` is what the model said, not what a tool returned.
     if raw.get("type") == "assistant_response" and "response" in out:
         out["reply"] = out.pop("response")
@@ -1424,8 +1550,10 @@ def event_artifacts(raw: Dict[str, Any]) -> Dict[str, Any]:
         ]
     # Who started the turn: a person, a parent session's brief, an app wrapper,
     # or a Stop hook that sent the agent back to work (attribution.py). Prompts
-    # recorded before the hook tagged them are worked out here.
-    if raw.get("type") == "prompt" and not meta.get("origin") and isinstance(raw.get("prompt"), str):
+    # recorded before the hook tagged them are worked out here, and so is a
+    # stored "user": older releases tagged peer messages and "Background (from
+    # the session …)" briefs that way.
+    if raw.get("type") == "prompt" and meta.get("origin") in (None, "", "user") and isinstance(raw.get("prompt"), str):
         from prismor.runtime.attribution import prompt_origin
         origin, said = prompt_origin(raw["prompt"])
         meta = {**meta, "origin": origin}
@@ -1433,6 +1561,15 @@ def event_artifacts(raw: Dict[str, Any]) -> Dict[str, Any]:
             out["user_message"] = _clip(said)
     if meta.get("origin"):
         out["origin"] = str(meta["origin"])[:20]
+    # A message another desktop session sent: who sent it, linked when the app
+    # still knows which Claude session that was. Older rows are read from the text.
+    if out.get("origin") == "peer":
+        from prismor.runtime.attribution import claude_session_for, peer_sender
+        sender = ({"session": meta.get("from_session") or "", "name": meta.get("from_session_name") or ""}
+                  if meta.get("from_session") else peer_sender(str(raw.get("prompt") or "")) or {})
+        if sender.get("session"):
+            out["from_session"] = {"app_id": str(sender["session"])[:80], "name": str(sender.get("name") or "")[:200],
+                                   "session": claude_session_for(str(sender["session"]))}
     if isinstance(meta.get("triggered_by"), dict):
         out["triggered_by"] = {k: str(v)[:500] for k, v in meta["triggered_by"].items()}
     if meta.get("has_invisible_controls"):
@@ -1650,14 +1787,18 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
         try:
             # ── KPIs ──────────────────────────────────────────────────────
             row = conn.execute(
-                "SELECT COUNT(*) FROM sessions WHERE updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)",
+                f"SELECT COUNT(*) FROM sessions s "  # nosec B608
+                f"WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
+                f"AND NOT ({_MCP_HANDSHAKE_SESSION_SQL})",
                 (f"-{hours} hours",),
             ).fetchone()
             active_sessions += (row[0] or 0)
 
             row = conn.execute(
-                "SELECT COUNT(*) FROM sessions WHERE updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
-                "AND updated_at < datetime('now', ?)",
+                f"SELECT COUNT(*) FROM sessions s "  # nosec B608
+                f"WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
+                f"AND s.updated_at < datetime('now', ?) "
+                f"AND NOT ({_MCP_HANDSHAKE_SESSION_SQL})",
                 (f"-{hours * 2} hours", f"-{hours} hours"),
             ).fetchone()
             active_prev += (row[0] or 0)
@@ -2047,6 +2188,19 @@ _VALID_SESSION_SORTS: Dict[str, str] = {
     "updatedAt": "updated_at",
 }
 
+# An idle MCP gateway startup handshake: an ``mcp-gateway`` session with zero
+# findings whose recorded events are *only* ``mcp__*__connect`` network checks
+# (or no events at all). Historically written on every IDE reconnect/health-check
+# even when no MCP tool was ever invoked.
+_MCP_HANDSHAKE_SESSION_SQL = (
+    "s.agent = 'mcp-gateway' AND COALESCE(s.findings_count, 0) = 0 "
+    "AND NOT EXISTS ("
+    "  SELECT 1 FROM events e "
+    "  WHERE e.session_id = s.session_id "
+    "    AND (e.type != 'network' OR COALESCE(e.raw_json, '') NOT LIKE '%__connect\"%')"
+    ")"
+)
+
 
 def _since_filter(since_hours: int):
     """A predicate keeping ISO timestamps from the last ``since_hours`` (all when 0)."""
@@ -2077,14 +2231,18 @@ def get_sessions_page(
     findings: str = "",
     min_risk: int = 0,
     since_hours: int = 0,
+    include_mcp_handshakes: bool = False,
 ) -> Dict[str, Any]:
     """Return a paginated list of sessions across all registered workspaces.
 
     Filters apply before paging: ``agent`` and ``workspace`` match exactly,
     ``search`` is a substring of the session id or of any prompt in it,
     ``findings`` is ``with`` or ``clean``, ``min_risk`` is a floor on the risk score and ``since_hours``
-    keeps sessions active within that window. ``facets`` lists the agents and
-    workspaces of the unfiltered set so a picker can offer every value.
+    keeps sessions active within that window. Idle MCP gateway connect-only
+    handshakes are excluded unless ``include_mcp_handshakes`` is True; their
+    count is returned as ``hiddenMcpHandshakes`` so the UI can offer a toggle.
+    ``facets`` lists the agents and workspaces of the unfiltered set so a
+    picker can offer every value.
     """
     sort_col = _VALID_SESSION_SORTS.get(sort, "updated_at")
     reverse = direction.lower() != "asc"
@@ -2098,10 +2256,12 @@ def get_sessions_page(
             continue
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
-            name_col = "agent_name" if "agent_name" in cols else "agent"
+            name_col = "s.agent_name" if "agent_name" in cols else "s.agent"
             for row in conn.execute(
-                f"SELECT session_id, agent, {name_col} as agent_name, source, risk_score, findings_count, "  # nosec B608
-                "started_at, updated_at, workspace_path FROM sessions"
+                f"SELECT s.session_id, s.agent, {name_col} as agent_name, s.source, s.risk_score, s.findings_count, "  # nosec B608
+                f"s.started_at, s.updated_at, s.workspace_path, "
+                f"CASE WHEN {_MCP_HANDSHAKE_SESSION_SQL} THEN 1 ELSE 0 END AS is_mcp_handshake "
+                f"FROM sessions s"
             ):
                 workspace_path = row["workspace_path"] or str(ws)
                 rows.append({
@@ -2117,6 +2277,7 @@ def get_sessions_page(
                     "updatedAtAbs": _absolute_time_store(row["updated_at"] or ""),
                     "_sortRaw": row[sort_col] or "",
                     "_updatedRaw": row["updated_at"] or "",
+                    "isMcpHandshake": bool(row["is_mcp_handshake"]),
                     "workspace": workspace_path,
                     "workspaceName": Path(workspace_path).name if workspace_path else "",
                 })
@@ -2152,6 +2313,10 @@ def get_sessions_page(
         hits = _sessions_with_prompt(needle, workspaces)
         rows = [r for r in rows if needle in r["sessionId"].lower() or r["sessionId"] in hits]
 
+    hidden_mcp_handshakes = sum(1 for r in rows if r["isMcpHandshake"])
+    if not include_mcp_handshakes:
+        rows = [r for r in rows if not r["isMcpHandshake"]]
+
     rows.sort(key=lambda x: x["_sortRaw"] or "", reverse=reverse)
     total = len(rows)
     limit = max(1, min(limit, 200))
@@ -2166,7 +2331,15 @@ def get_sessions_page(
     for r in items:
         r["title"] = titles.get(r["sessionId"], "")
 
-    return {"items": items, "total": total, "page": page, "pages": pages, "limit": limit, "facets": facets}
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "pages": pages,
+        "limit": limit,
+        "facets": facets,
+        "hiddenMcpHandshakes": hidden_mcp_handshakes,
+    }
 
 
 def _sessions_with_prompt(needle: str, workspaces: List[Path]) -> set:
@@ -2206,13 +2379,18 @@ def _first_prompts(session_ids: List[str], workspaces: List[Path]) -> Dict[str, 
             for sid in list(want):
                 for (text,) in conn.execute(
                     "SELECT substr(content_text, 1, 20000) FROM events WHERE session_id = ? "
-                    "AND type = 'prompt' ORDER BY id LIMIT 5",
+                    "AND type = 'prompt' ORDER BY id LIMIT 20",
                     (sid,),
                 ):
+                    # A finished background task or a subagent's hand-back is
+                    # a prompt row too; nobody typed it.
+                    if (text or "").lstrip().startswith(("<task-notification", "<agent-message")):
+                        continue
                     # An app wrapper (<system-reminder>…) can fill the first KBs;
                     # the title is what the person typed after it.
                     line = re.sub(r"<[^>]+>", " ", prompt_origin(text or "")[1])
-                    line = " ".join(line.split())
+                    # Rows stored before patterned masking still hold raw keys.
+                    line = " ".join(mask_secret_patterns(line).split())
                     if line and not line.startswith("/") and not line.lower().startswith(("caveat:", "clear")):
                         out[sid] = line[:140]
                         want.discard(sid)
@@ -3448,40 +3626,65 @@ def _insert_fail_open(workspace: Path, sql: str, params: tuple) -> int:
         return 0
 
 
-def record_token_usage(
-    *,
-    workspace: Path,
-    session_id: str,
-    ts: str,
-    message_id: str,
-    model: str,
-    input_tokens: int,
-    output_tokens: int,
-    cache_read_tokens: int,
-    cache_creation_tokens: int,
-    cache_1h_tokens: int = 0,
-) -> bool:
-    """Record one assistant turn's real Anthropic token usage. Fail-open.
+_TOKEN_UPSERT = """
+    INSERT INTO token_usage (
+        message_id, session_id, workspace_path, ts, model,
+        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_1h_tokens,
+        reported_cost_usd, agent, subject, latency_ms
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(message_id) DO UPDATE SET
+        reported_cost_usd = COALESCE(excluded.reported_cost_usd, reported_cost_usd),
+        agent = COALESCE(agent, excluded.agent),
+        subject = COALESCE(subject, excluded.subject),
+        latency_ms = COALESCE(latency_ms, excluded.latency_ms),
+        input_tokens = MAX(COALESCE(input_tokens, 0), excluded.input_tokens),
+        output_tokens = MAX(COALESCE(output_tokens, 0), excluded.output_tokens),
+        cache_read_tokens = MAX(COALESCE(cache_read_tokens, 0), excluded.cache_read_tokens),
+        cache_creation_tokens = MAX(COALESCE(cache_creation_tokens, 0), excluded.cache_creation_tokens),
+        cache_1h_tokens = MAX(COALESCE(cache_1h_tokens, 0), excluded.cache_1h_tokens)
+    WHERE excluded.input_tokens > COALESCE(input_tokens, 0) OR excluded.output_tokens > COALESCE(output_tokens, 0)
+       OR excluded.cache_read_tokens > COALESCE(cache_read_tokens, 0)
+       OR excluded.cache_creation_tokens > COALESCE(cache_creation_tokens, 0)
+       OR excluded.cache_1h_tokens > COALESCE(cache_1h_tokens, 0)
+       OR (excluded.reported_cost_usd IS NOT NULL AND reported_cost_usd IS NOT excluded.reported_cost_usd)
+"""
 
-    Deduped on ``message_id`` — a single assistant turn can trigger several
+
+def record_token_usages(workspace: Path, session_id: str, rows: List[Dict[str, Any]]) -> List[bool]:
+    """Record assistant turns' token usage in one connection. Fail-open.
+
+    Deduped on ``message_id`` -- a single assistant turn can trigger several
     PostToolUse hooks (parallel tool calls), which would otherwise count the
-    same turn's usage multiple times. Returns True only for a new row.
+    same turn's usage multiple times. A repeat keeps the larger count per
+    bucket: subagent transcripts write one line per content block with
+    output_tokens still growing, so the first line seen undercounts.
+    Returns, per row, True for a new row or one whose counts grew.
     """
-    if not message_id:
-        return False
-    return bool(_insert_fail_open(
-        workspace,
-        """
-        INSERT OR IGNORE INTO token_usage (
-            message_id, session_id, workspace_path, ts, model,
-            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_1h_tokens
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            message_id, session_id, canonical_workspace_path(workspace), ts, model,
-            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_1h_tokens,
-        ),
-    ))
+    rows = [r for r in rows if r.get("message_id")]
+    if not rows:
+        return []
+    ws = canonical_workspace_path(workspace)
+    try:
+        connection = sqlite3.connect(initialize_database(workspace))
+        try:
+            changed = [connection.execute(_TOKEN_UPSERT, (
+                r["message_id"], session_id, ws, r.get("ts") or "", r.get("model") or "",
+                r.get("input_tokens") or 0, r.get("output_tokens") or 0, r.get("cache_read_tokens") or 0,
+                r.get("cache_creation_tokens") or 0, r.get("cache_1h_tokens") or 0,
+                r.get("reported_cost_usd"), r.get("agent") or None, r.get("subject") or None,
+                r.get("latency_ms"),
+            )).rowcount > 0 for r in rows]
+            connection.commit()
+            return changed
+        finally:
+            connection.close()
+    except Exception:
+        return [False] * len(rows)
+
+
+def record_token_usage(*, workspace: Path, session_id: str, **row: Any) -> bool:
+    """One turn; see :func:`record_token_usages`."""
+    return any(record_token_usages(workspace, session_id, [row]))
 
 
 def record_tool_output_size(
@@ -3531,7 +3734,7 @@ def get_sessions_token_usage(session_ids: List[str]) -> Dict[str, Dict[str, Any]
             "SELECT session_id, model, COALESCE(input_tokens,0) as input,"  # nosec B608 - only placeholders are interpolated
             "       COALESCE(output_tokens,0) as output, COALESCE(cache_read_tokens,0) as cache_read,"
             "       COALESCE(cache_creation_tokens,0) - COALESCE(cache_1h_tokens,0) as cache_5m,"
-            "       COALESCE(cache_1h_tokens,0) as cache_1h"
+            "       COALESCE(cache_1h_tokens,0) as cache_1h, reported_cost_usd as reported"
             f"  FROM token_usage WHERE session_id IN ({marks})"
             "   AND COALESCE(input_tokens,0) + COALESCE(output_tokens,0) + COALESCE(cache_read_tokens,0)"
             "       + COALESCE(cache_creation_tokens,0) > 0",  # older rows from zero-usage placeholder turns
@@ -3541,13 +3744,88 @@ def get_sessions_token_usage(session_ids: List[str]) -> Dict[str, Dict[str, Any]
             model = r["model"] or "unknown"
             req = {k: r[k] for k in ("input", "output", "cache_read", "cache_5m", "cache_1h")}
             entry["turns"] += 1
-            entry["requests"].setdefault(model, []).append(req)
+            # provider-reported USD, when the response carried one
+            entry["requests"].setdefault(model, []).append({**req, "reported": r["reported"]})
             totals = entry["by_model"].setdefault(model, dict.fromkeys(req, 0))
             for k, v in req.items():
                 totals[k] += v
     finally:
         conn.close()
     return out
+
+
+def get_window_token_requests(hours: int, workspace: Optional[Path] = None) -> Dict[str, List[Dict[str, int]]]:
+    """{model: [per-request buckets]} for turns in the last ``hours``, so each
+    request can be priced at its own long-context tier."""
+    conn = _connect_ro(prismor_home() / "prismor.db")
+    if conn is None:
+        return {}
+    sql = ("SELECT model, COALESCE(input_tokens,0) as input, COALESCE(output_tokens,0) as output,"
+           "       COALESCE(cache_read_tokens,0) as cache_read,"
+           "       COALESCE(cache_creation_tokens,0) - COALESCE(cache_1h_tokens,0) as cache_5m,"
+           "       COALESCE(cache_1h_tokens,0) as cache_1h, reported_cost_usd as reported"
+           "  FROM token_usage WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)")
+    args: List[Any] = [f"-{hours} hours"]
+    if workspace:
+        sql += " AND workspace_path IN (?, ?)"
+        args += [canonical_workspace_path(workspace), str(workspace)]
+    out: Dict[str, List[Dict[str, int]]] = {}
+    try:
+        for r in conn.execute(sql, args):
+            req = {k: r[k] for k in ("input", "output", "cache_read", "cache_5m", "cache_1h")}
+            if any(req.values()):
+                out.setdefault(r["model"] or "unknown", []).append({**req, "reported": r["reported"]})
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+    return out
+
+
+def get_token_rows(since: str, until: str, workspace: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Every recorded turn with ``since <= ts < until`` (UTC, ISO seconds),
+    with the columns ``token_usage.token_breakdown`` groups on."""
+    conn = _connect_ro(prismor_home() / "prismor.db")
+    if conn is None:
+        return []
+    # Rows stored before the agent column existed have none: take the session's.
+    sql = ("SELECT ts, model, workspace_path, session_id,"
+           "       COALESCE(agent, (SELECT s.agent FROM sessions s WHERE s.session_id = token_usage.session_id LIMIT 1)) as agent,"
+           "       COALESCE(input_tokens,0) as input, COALESCE(output_tokens,0) as output,"
+           "       COALESCE(cache_read_tokens,0) as cache_read,"
+           "       COALESCE(cache_creation_tokens,0) - COALESCE(cache_1h_tokens,0) as cache_5m,"
+           "       COALESCE(cache_1h_tokens,0) as cache_1h, reported_cost_usd as reported"
+           "  FROM token_usage WHERE ts >= ? AND ts < ?")
+    args: List[Any] = [since, until]
+    if workspace:
+        sql += " AND workspace_path IN (?, ?)"
+        args += [canonical_workspace_path(workspace), str(workspace)]
+    try:
+        return [{"ts": r["ts"], "model": r["model"], "workspace": r["workspace_path"], "agent": r["agent"],
+                 "session": r["session_id"], "input": r["input"], "output": r["output"],
+                 "cache_read": r["cache_read"], "cache_5m": r["cache_5m"], "cache_1h": r["cache_1h"],
+                 "reported": r["reported"]} for r in conn.execute(sql, args)]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def get_active_sessions(hours: int) -> List[tuple]:
+    """(session_id, workspace_path) for sessions updated in the last ``hours``."""
+    conn = _connect_ro(prismor_home() / "prismor.db")
+    if conn is None:
+        return []
+    try:
+        return [(r[0], r[1]) for r in conn.execute(
+            "SELECT session_id, workspace_path FROM sessions"
+            " WHERE updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)",
+            (f"-{hours} hours",),
+        )]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
 
 
 def get_token_stats(workspace: Optional[Path] = None, hours: int = 24, limit: int = 8) -> Dict[str, Any]:
@@ -3833,7 +4111,7 @@ def _session_scope_summary(scoped: Dict[str, Any]) -> str:
     if not scoped:
         return "No session scope. This session follows the base policy chain below."
     if scoped.get("paused"):
-        return "Prismor is paused for this session. No tool calls are blocked or flagged until resumed."
+        return "Scoped rules are paused for this session. Policy and floor rules still apply."
     parts: List[str] = []
     allowed = scoped.get("allowed_tools") or []
     denied = scoped.get("deny_tools") or []

@@ -175,6 +175,31 @@ class RecommendedAsks(unittest.TestCase):
             self.assertEqual(decision(tool, tool_input), "ask", tool_input)
         self.assertEqual(decision("Bash", {"command": "terraform apply -auto-approve"}), "allow")
 
+    @unittest.skipIf(os.name != "posix", "needs ps and sh")
+    def test_antigravity_step_up_denies_when_unattended(self):
+        home = Path(tempfile.mkdtemp(prefix="ag-home-"))
+        ws = Path(tempfile.mkdtemp(prefix="ag-ws-"))
+        (ws / ".prismor").mkdir()
+        (ws / ".prismor" / "policy.yaml").write_text(
+            setup_wizard._render_selection_policy(["datastore-destroy"]))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PRISMOR_")}
+        env.update(PRISMOR_HOME=str(home), PRISMOR_SECRETS_DIR=str(home / "s"), PYTHONPATH=str(_REPO))
+        # A shell named `agy` stands in for the CLI in the hook's process tree.
+        agy = home / "agy"
+        agy.symlink_to("/bin/sh")
+        payload = {"conversationId": "c", "workspacePaths": [str(ws)], "toolCall": {
+            "name": "run_command", "args": {"CommandLine": "drop" + "db prod"}}}
+        hook = [sys.executable, "-m", "prismor.runtime.immunity_cli", "hook-dispatch",
+                "--agent", "antigravity", "--workspace", str(ws), "--mode", "enforce"]
+
+        for flags, want in ((["-p", "--dangerously-skip-permissions"], "deny"), (["-p"], "force_ask")):
+            argv = [str(agy), "-c", 'while [ "$1" != -- ]; do shift; done; shift; "$@"; exit $?',
+                    "x", *flags, "--", *hook]
+            proc = subprocess.run(argv, input=json.dumps(payload), capture_output=True, text=True,
+                                  env=env, cwd=ws)
+            self.assertEqual(json.loads(proc.stdout.strip().splitlines()[-1])["decision"], want,
+                             proc.stdout + proc.stderr)
+
 
 class HookDrift(unittest.TestCase):
     def setUp(self):

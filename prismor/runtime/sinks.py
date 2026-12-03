@@ -703,12 +703,20 @@ def _dispatch_prismor(
     from prismor.runtime.enterprise import telemetry_spool as _spool
 
     timeout = float(cfg.get("timeout_seconds", 6))
-    if any(r.get("verdict") == "blocked" for r in records):
-        upload_telemetry(records, timeout=timeout)
-        return
-    _spool.append(records)
-    if _spool.pending_count() >= FLUSH_BATCH:
-        upload_telemetry([], timeout=timeout)
+    try:
+        if any(r.get("verdict") == "blocked" for r in records):
+            upload_telemetry(records, timeout=timeout)
+        else:
+            _spool.append(records)
+            if _spool.pending_count() >= FLUSH_BATCH:
+                upload_telemetry([], timeout=timeout)
+    finally:
+        # Uploaded, or spooled for the next upload: the console has (or will
+        # have) this exact event id, so a block message may link to it. A key
+        # the server just rejected delivered nothing.
+        if not _identity.revoked_backoff_active():
+            for finding in findings:
+                finding["onConsole"] = True
 
 
 #: Set by upload_in_background(): the daemon thread that does the uploading.
@@ -822,7 +830,12 @@ def upload_telemetry(
             )
             return
         _spool.append(batch)
-        if exc.code >= 500:
+        # Over quota (402), too large (413) and rate-limited (429) fail the same
+        # way on the next call: back off like a 5xx instead of re-posting the
+        # spool on every tool call.
+        # ponytail: a 413 batch re-sends whole after backoff; split it if a
+        # proxy body limit (not the 500-event cap) ever triggers this.
+        if exc.code >= 500 or exc.code in (402, 413, 429):
             _spool.note_upload_failure(now)
         raise
     except (urllib.error.URLError, OSError):

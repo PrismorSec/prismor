@@ -44,7 +44,7 @@ plainly needs (a research prompt without `WebFetch`), denying it refuses the
 user's own request as surely as an injected one (#257). So a call outside a
 synthesised scope is a `step_up`, not a `block`:
 
-- Claude, Qwen, Copilot, Antigravity and Cursor (on events that can ask) show
+- Claude, Qwen, Copilot, Antigravity and Grok Build (Cursor), on events that can ask, show
   the person an inline approval prompt with the reason.
 - Surfaces that cannot ask (Codex, Windsurf, a Claude subagent, ...) fail
   closed: the call is refused, as before.
@@ -91,6 +91,18 @@ prismor scope edit <id>          # after a hand edit, Prismor stops auto-widenin
 # Drop a session's scoped rules
 prismor scope clear <id>
 ```
+
+### Clearing a scope
+
+The scope check is independent of the hook `--mode`. A scope finding is
+hardcoded to `mode: enforce` in `prismor/runtime/scoped_agent.py`, so it applies
+even when hooks are installed with `--mode observe`. Uninstalling hooks or
+switching to observe mode will not lift a scoped denial; `prismor scope clear
+<id>` is the lever.
+
+There is no bulk-clear: each session is cleared by id. If a session was scoped
+before you ran `scope clear`, the cleanest fix is usually to start a fresh
+session rather than chase the existing one's cached state.
 
 Anywhere a session id is accepted you can pass `latest` (the most recently
 updated scoped session) or any unique prefix of the id.

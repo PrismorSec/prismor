@@ -87,6 +87,9 @@ class Line(NamedTuple):
 
     text: str
     origin: str  # "<path>:<lineno>"
+    # This line and the lines after it, so a lookahead in a rule (a `while
+    # true` loop's `sleep`) can see past the line. Empty: only ``text``.
+    tail: str = ""
 
 
 _WRAPPER_ARG = re.compile(r"^\d+(\.\d+)?[smhd]?$")
@@ -154,6 +157,12 @@ def resolve_targets(command: str, cwd: Path) -> List[Target]:
         elif argv0 in _NODE_MANAGERS and rest and rest[0] in ("run", "run-script"):
             if len(rest) > 1:
                 targets.append(Target(cwd / "package.json", f"npm-script:{rest[1]}"))
+        elif argv0 in _NODE_MANAGERS and rest and rest[0] in ("install", "i", "add", "ci"):
+            # Installing a local package runs its lifecycle scripts.
+            for arg in rest[1:]:
+                if arg.startswith((".", "/", "file:")) and not arg.startswith("-"):
+                    pkg = cwd / arg.removeprefix("file:") / "package.json"
+                    targets.append(Target(pkg, "npm-script:preinstall,install,postinstall,prepare"))
         elif argv0 == "make":
             makefile = "Makefile"
             for i, tok in enumerate(rest):
@@ -178,14 +187,18 @@ def _read(path: Path) -> Optional[str]:
             return None
         if path.stat().st_size > _MAX_BYTES:
             return None
-        return path.read_text(errors="replace", encoding="utf-8")
+        data = path.read_bytes()
+        if b"\0" in data[:8192]:
+            return None  # a compiled program: its strings are data, not shell (pg_ctl's "Shutdown modes")
+        return data.decode("utf-8", errors="replace")
     except (OSError, ValueError):
         return None
 
 
 def _shell_lines(text: str, label: str) -> List[Line]:
     out: List[Line] = []
-    for n, raw in enumerate(text.splitlines(), 1):
+    rows = text.splitlines()
+    for n, raw in enumerate(rows, 1):
         line = raw.strip()
         if not line or _SHELL_COMMENT.match(raw):
             continue
@@ -195,7 +208,7 @@ def _shell_lines(text: str, label: str) -> List[Line]:
             line = m.group("body").strip()
             if not line:
                 continue
-        out.append(Line(line, f"{label}:{n}"))
+        out.append(Line(line, f"{label}:{n}", "\n".join(x.strip() for x in rows[n - 1:n + 200])))
     return out
 
 
@@ -245,7 +258,7 @@ def _npm_script_lines(text: str, label: str, wanted: str) -> List[Line]:
         return []
     out: List[Line] = []
     for name, body in scripts.items():
-        if wanted not in ("", "*") and name != wanted:
+        if wanted not in ("", "*") and name not in wanted.split(","):
             continue
         if isinstance(body, str) and body.strip():
             out.append(Line(body.strip(), f"{label}:scripts.{name}"))

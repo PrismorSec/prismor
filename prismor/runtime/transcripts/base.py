@@ -30,6 +30,16 @@ from typing import (
 )
 
 
+def subagent_parent(path: Path) -> Optional[str]:
+    """The parent session id when ``path`` is a subagent's transcript, else None.
+
+    Claude Code writes ``<session>/subagents/agent-*.jsonl`` beside the parent's
+    transcript, and the hooks capture that activity live under the parent's id.
+    Such a file is not a session of its own.
+    """
+    return path.parent.parent.name if path.parent.name == "subagents" else None
+
+
 @dataclass
 class DiscoveredSession:
     """One transcript file found on disk, before it has been parsed."""

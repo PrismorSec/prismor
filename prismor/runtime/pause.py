@@ -98,6 +98,9 @@ def _ensure_key() -> bytes:
 
 def _mac(record: Dict[str, Any], key: bytes) -> str:
     body = {k: record.get(k) for k in _MAC_FIELDS}
+    # Signed only when present, so markers written before `--hard` still verify.
+    if "floor" in record:
+        body["floor"] = record.get("floor")
     blob = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hmac.new(key, blob, hashlib.sha256).hexdigest()
 
@@ -123,10 +126,36 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+HARD_NOTE = ("Floor rules are off too, except the rules that protect Prismor itself "
+             "(its hooks, policy, pause marker and audit trail).")
+
+
+def lifts_floor(state: Optional[Dict[str, Any]]) -> bool:
+    """True when a signed local `prismor pause --hard` is lifting floor rules.
+
+    Only a signed local marker carries ``floor: True``; an org pause never lifts
+    the floor on its own (``{"source": "org", "floor": True}`` is ignored).
+    When a human runs `prismor pause --hard` on top of an active org pause,
+    :func:`active_state` attaches ``local_floor: True`` from the verified local
+    marker while keeping ``source == "org"``. Self-protection rules stay on
+    either way (checked by the caller).
+    """
+    if not state:
+        return False
+    if state.get("source", "local") == "local":
+        return state.get("floor") is True
+    return state.get("local_floor") is True
+
+
+# Shown wherever a pause is reported, so nobody reads "paused" as "all off".
+FLOOR_NOTE = ("Floor rules still block (destructive commands, secret exfiltration, "
+              "reverse shells, Prismor self-protection).")
+
 _DEFAULT_DURATION_SECONDS = 86400  # `prismor pause` auto-resumes after 24h unless --for overrides it
 
 
-def set_paused(duration_seconds: Optional[int] = None, reason: str = "", by: str = "", hard: bool = False) -> Dict[str, Any]:
+def set_paused(duration_seconds: Optional[int] = None, reason: str = "", by: str = "", hard: bool = False,
+               floor: bool = False) -> Dict[str, Any]:
     """Write the pause marker. ``hard=True`` (from `prismor pause-hard`) pauses
     indefinitely; otherwise defaults to 24h unless ``duration_seconds`` overrides
     it. Enforcement only — observe-mode screening/telemetry stays on regardless.
@@ -146,6 +175,9 @@ def set_paused(duration_seconds: Optional[int] = None, reason: str = "", by: str
         "by": (by or "")[:120],
         "last_beat": 0.0,
     }
+    if floor:
+        # `prismor pause --hard`: floor rules are lifted too (see lifts_floor).
+        record["floor"] = True
     record["mac"] = _mac(record, _ensure_key())
     from prismor.runtime import system_install
     system_install.write_shared(pause_path(), json.dumps(record, indent=2))
@@ -266,27 +298,8 @@ def org_state() -> Optional[Dict[str, Any]]:
     }
 
 
-def active_state() -> Optional[Dict[str, Any]]:
-    """The pause record if enforcement is currently paused on this machine,
-    else None. Never raises.
-
-    Two sources, resolved by timestamp:
-
-    * An ORG pause (pushed from the console) wins outright. ``prismor resume``
-      cannot lift it — same precedence as the org agent kill switch, where a
-      local re-enable can't override a fleet-wide disable.
-    * An ORG resume clears a local pause marker OLDER than it, so an admin can
-      bring back a machine they have no shell access to. A later local
-      ``prismor pause`` still wins, so developers keep the ability to pause
-      their own box.
-
-    A local ``--for`` window that has elapsed clears the marker (auto-resume)
-    and returns None, so the caller falls through to normal screening.
-    """
-    org = org_state()
-    if org is not None and org.get("paused"):
-        return org
-
+def _local_state() -> Optional[Dict[str, Any]]:
+    """Verified, unexpired local pause marker, or None (clearing expired ones)."""
     rec = _read_raw()
     if rec is None:
         return None
@@ -298,6 +311,42 @@ def active_state() -> Optional[Dict[str, Any]]:
                 return None
         except (TypeError, ValueError):
             pass
+    return rec
+
+
+def active_state() -> Optional[Dict[str, Any]]:
+    """The pause record if enforcement is currently paused on this machine,
+    else None. Never raises.
+
+    Two sources, resolved by timestamp:
+
+    * An ORG pause (pushed from the console) wins outright. ``prismor resume``
+      cannot lift it — same precedence as the org agent kill switch, where a
+      local re-enable can't override a fleet-wide disable. If the user also ran
+      ``prismor pause --hard`` locally (verified HMAC + unexpired window), its
+      floor lift is preserved via ``local_floor: True`` without changing
+      ``source`` from ``"org"``.
+    * An ORG resume clears a local pause marker OLDER than it, so an admin can
+      bring back a machine they have no shell access to. A later local
+      ``prismor pause`` still wins, so developers keep the ability to pause
+      their own box.
+
+    A local ``--for`` window that has elapsed clears the marker (auto-resume)
+    and returns None, so the caller falls through to normal screening.
+    """
+    org = org_state()
+    rec = _local_state()
+    if org is not None and org.get("paused"):
+        if rec is not None and rec.get("floor") is True:
+            merged = dict(org)
+            merged["local_floor"] = True
+            if rec.get("until") is not None:
+                merged["local_floor_until"] = rec.get("until")
+            return merged
+        return org
+
+    if rec is None:
+        return None
 
     # An org resume issued after this marker was written overrides it. Clear the
     # marker rather than just ignoring it, so the machine converges on one
@@ -367,6 +416,7 @@ def beat(agent: Optional[str] = None, state: Optional[Dict[str, Any]] = None) ->
             "pausedAt": _iso(float(rec.get("at") or now)),
             "pausedUntil": _iso(float(until)) if until else None,
             "reason": rec.get("reason") or None,
+            "floorOff": rec.get("floor") is True,
         },
     }
     try:

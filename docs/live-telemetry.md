@@ -1,10 +1,15 @@
 # Live telemetry — goal, why it wasn't automatic, and the fix
 
+> **Prismor console feature.** This page needs a Prismor console account; the
+> open-source runtime on its own does not include it.
+> [Sign in to the console](https://prismor.dev/sign-in), then connect this
+> machine as described in [Connecting to the platform](connecting-to-the-platform.md).
+
 ## The goal
 
 An org admin opens **Admin → Activity** and sees their developers' AI-agent
 security activity **stream in live, automatically** — no per-developer manual
-steps, no refreshing. When a developer's Claude/Cursor/etc. session triggers a
+steps, no refreshing. When a developer's Claude/Grok Build (Cursor)/etc. session triggers a
 Prismor finding (a blocked `rm -rf`, a secret-exfil attempt, a risky MCP call),
 it should appear in the dashboard within seconds, **redacted** (metadata +
 hashes, never raw commands or secrets).

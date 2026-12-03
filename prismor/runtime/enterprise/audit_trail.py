@@ -66,6 +66,11 @@ _SUMMARY_CAP = 400
 CHECKPOINT_SCHEMA = "prismor.audit.checkpoint.v1"
 
 
+# ponytail: per-process map, so an approval recorded by another process has no
+# authority_hash; carry it on the Decision if that path ever matters.
+_LAST_AUTHORITY: Dict[str, str] = {}
+
+
 def enabled() -> bool:
     return os.environ.get("PRISMOR_AUDIT_TRAIL", "1").lower() not in (
         "0", "false", "no", "off",
@@ -142,20 +147,26 @@ def _append(record: Dict[str, Any]) -> Dict[str, Any]:
         record["seq"] = int(state["seq"]) + 1
         record["prev_hash"] = str(state.get("last_hash") or GENESIS)
         record["hash"] = compute_hash(record)
-        tmp = state_file.with_suffix(".tmp")
+        tmp = state_file.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(
             json.dumps({"seq": record["seq"], "last_hash": record["hash"]}),
             encoding="utf-8",
         )
-        tmp.replace(state_file)
+        from prismor.runtime.winutil import replace_retry
+        replace_retry(tmp, state_file)
         _signing.sign_record(record)  # no-op without `cryptography`
         line = json.dumps(
             record, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         )
+        first = not trail_path().exists()
         with open(trail_path(), "a", encoding="utf-8") as f:
             f.write(line + "\n")
             f.flush()
             os.fsync(f.fileno())
+        if first:  # Windows: drop inherited ACLs once, when the files appear
+            from prismor.runtime.winutil import restrict_to_current_user
+            restrict_to_current_user(trail_path())
+            restrict_to_current_user(state_file)
     return record
 
 
@@ -229,6 +240,17 @@ def _stated_intent(event: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _policy_ref() -> Dict[str, Any]:
+    """The signed org policy this decision was made under (None when the
+    device runs on local policy only)."""
+    try:
+        from prismor.runtime.enterprise import remote_policy as _rp
+        return {"policy_version": _rp.current_version(),
+                "policy_profile_id": _rp.current_profile_id()}
+    except Exception:
+        return {"policy_version": None, "policy_profile_id": None}
+
+
 def _verdict(findings: List[Dict[str, Any]], blocking: Optional[Dict[str, Any]]) -> str:
     if blocking is not None:
         action = str(blocking.get("action") or "").lower()
@@ -266,6 +288,7 @@ def append_action_record(
     subject: Optional[Dict[str, Any]] = None,
     mode: str = "",
     eval_ms: Optional[int] = None,
+    authority_hash: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Append one signed record for an evaluated tool call (any verdict).
 
@@ -292,6 +315,9 @@ def append_action_record(
         "event_type": event.get("type"),
         "tool_name": _tool_name(event),
         "workspace": str(workspace),
+        # The resource the call acts on, as passed to evaluate_tool_call
+        # (kind/id/attr) — what `when: resource.*` rules were judged against.
+        "resource": _scrub(meta.get("resource")) if isinstance(meta, dict) else None,
         "input_summary": _input_summary(view),
         "evidence_hash": hashlib.sha256(_canonical(view)).hexdigest(),
         "agent_stated_intent": _stated_intent(event),
@@ -302,12 +328,17 @@ def append_action_record(
         "suppressed_by": next((f["suppressedBy"] for f in findings if f.get("suppressedBy")), None),
         "mode": mode,
         "eval_ms": eval_ms,
+        **_policy_ref(),
         "rules": sorted(
             {str(f.get("ruleId") or f.get("rule_id")) for f in findings
              if f.get("ruleId") or f.get("rule_id")}
         ),
         "reason": _reason(findings, blocking),
+        # The scope the agent held when it acted (enterprise/authority.py).
+        "authority_hash": authority_hash,
     }
+    if authority_hash and session_id:
+        _LAST_AUTHORITY[session_id] = authority_hash
     return _append(record)
 
 
@@ -322,6 +353,10 @@ def append_approval_record(
     fingerprint: str = "",
     agent: str = "",
     session_id: str = "",
+    approver: Optional[Dict[str, Any]] = None,
+    agent_name: str = "",
+    resource: Optional[Dict[str, Any]] = None,
+    rules: Optional[list] = None,
 ) -> Dict[str, Any]:
     """Append one signed record for a human-approval outcome
     (``approved | denied | expired | timeout | request_failed``)."""
@@ -330,18 +365,26 @@ def append_approval_record(
         "ts": datetime.now(timezone.utc).isoformat(),
         "device_id": _device_id(),
         "agent": agent,
-        "agent_name": agent,
+        "agent_name": agent_name or agent,
         "subagent_id": None,
         "subject": {},
         "prismor_version": _prismor_version(),
         "session_id": session_id,
         "tool_name": tool or None,
+        # The resource as it stood when this outcome was recorded, so a
+        # refusal on re-check shows the state that caused it.
+        "resource": _scrub(resource),
         "approval_id": approval_id,
         "status": status,
+        # Who decided, as the console reports it ({"id", "email", "via"}).
+        "approver": approver,
         "fingerprint": fingerprint or None,
-        "rules": [rule_id] if rule_id else [],
+        "rules": rules if rules is not None else ([rule_id] if rule_id else []),
         "severity": severity,
         "reason": reason or f"human approval {status}",
+        **_policy_ref(),
+        # Same scope as the action it resolves: the session's last decision.
+        "authority_hash": _LAST_AUTHORITY.get(session_id) if session_id else None,
     }
     return _append(record)
 
@@ -491,6 +534,14 @@ def verify_trail(
     can_verify = bool(getattr(_signing, "_HAVE_CRYPTO", False))
 
     if not trail.exists():
+        if report["state"]["seq"] >= 0:
+            report["errors"].append({
+                "line": None, "seq": None, "kind": "trail_missing",
+                "detail": f"trail missing, state says {report['state']['seq'] + 1} records",
+            })
+            report["status"] = "tampered"
+            report["ok"] = False
+            return report
         report["status"] = "empty"
         report["ok"] = True
         return report
@@ -500,7 +551,8 @@ def verify_trail(
     expected_prev: Optional[str] = GENESIS
     last: Optional[Dict[str, Any]] = None
 
-    with open(trail, "r", encoding="utf-8") as f:
+    # utf-8-sig: a BOM (PowerShell redirects, editors) is not tampering.
+    with open(trail, "r", encoding="utf-8-sig") as f:
         for line_no, line in enumerate(f, start=1):
             line = line.strip()
             if not line:

@@ -204,6 +204,13 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
         _spool.note_upload_failure(now)
         return False
 
+    # Org vault: its own signed endpoint, synced only when its signal moves.
+    # Runs before the policy pull so a slow vault never delays a policy change
+    # by more than its own short timeout.
+    if "secretsSig" in body:
+        from prismor.runtime.cloaking import managed as _managed
+        _managed.maybe_sync(body.get("secretsSig"))
+
     latest = body.get("version")
     version_changed = latest is not None and latest != cur
     # A different profile can become effective without bumping the version number
@@ -501,7 +508,7 @@ def _current_pause_sig() -> str:
         if not isinstance(pause, dict) or not pause:
             return ""
         import hashlib
-        blob = json.dumps(pause, sort_keys=True, separators=(",", ":"))
+        blob = json.dumps(pause, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
     except Exception:
         return ""
@@ -560,7 +567,7 @@ def _current_self_edit_sig() -> str:
         if not isinstance(rec, dict) or not rec:
             return ""
         import hashlib
-        blob = json.dumps(rec, sort_keys=True, separators=(",", ":"))
+        blob = json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
     except Exception:
         return ""
@@ -587,7 +594,7 @@ def _current_egress_sig() -> str:
                 return ""
             egress = {"egress_allowlist": sorted(str(x) for x in legacy)}
         import hashlib
-        blob = json.dumps(egress, sort_keys=True, separators=(",", ":"))
+        blob = json.dumps(egress, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
     except Exception:
         return ""
@@ -657,7 +664,7 @@ def _current_tool_tags_sig() -> str:
         if not isinstance(tags, dict) or not tags:
             return ""
         import hashlib
-        blob = json.dumps(tags, sort_keys=True, separators=(",", ":"))
+        blob = json.dumps(tags, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
     except Exception:
         return ""
@@ -692,6 +699,84 @@ def _verify_signature(payload: bytes, sig_b64: str) -> bool:
     if not result.ok and result.status != "mismatch":
         sys.stderr.write(f"[prismor] could not verify remote policy signature: {result.detail}\n")
     return result.ok
+
+
+_HWM_SKEW_SECONDS = 300
+
+
+def _hwm_path() -> Path:
+    return _policy_home() / "remote-policy.hwm.json"
+
+
+def _as_epoch(v: Any) -> Optional[float]:
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _signed_binding_ok(parsed: Dict[str, Any]) -> bool:
+    """Freshness and binding checks on fields INSIDE the signed bytes.
+
+    A signature alone says "the org signed this once", so any older signed
+    policy (one that paused enforcement, or predates a block rule) could be
+    written back over the cache. When the console includes a ``_signed`` block
+    it is enforced: device/org must match this device, ``expires_at`` must be
+    in the future, and ``issued_at`` may never go backwards (high-water mark).
+    The unsigned meta.json is never consulted. Absent block = legacy console:
+    accepted, so existing deployments keep working.
+    """
+    signed = parsed.get("_signed")
+    if signed is None:
+        # Once this device has applied a bound policy, an unbound one can only
+        # be an older replay (the console always binds now): refuse it.
+        if _hwm_path().exists():
+            sys.stderr.write("[prismor] remote policy carries no device binding but a bound one was applied — ignoring\n")
+            return False
+        return True
+    if not isinstance(signed, dict):
+        return False
+    # A system install's non-admin users see only the public identity, and a
+    # $PRISMOR_AGENT_KEY identity carries no ids at all (the console binds them
+    # server-side from the key). Compare only ids this side actually knows; the
+    # issued_at high-water mark below still blocks replays of older policy.
+    ident = _identity.load_identity() or _identity.keyless_identity() or {}
+    for field in ("device_id", "org_id"):
+        want = signed.get(field)
+        have = ident.get(field)
+        if want is not None and have is not None and str(want) != str(have):
+            sys.stderr.write(f"[prismor] remote policy is bound to another {field} — ignoring\n")
+            return False
+    now = time.time()
+    exp = _as_epoch(signed.get("expires_at"))
+    if signed.get("expires_at") is not None and (exp is None or exp <= now):
+        sys.stderr.write("[prismor] remote policy has expired — ignoring\n")
+        return False
+    issued = _as_epoch(signed.get("issued_at"))
+    if signed.get("issued_at") is not None and issued is None:
+        return False
+    if issued is not None:
+        try:
+            hwm = float(json.loads(_hwm_path().read_text(encoding="utf-8")).get("issued_at", 0))
+        except (OSError, ValueError, TypeError, AttributeError):
+            hwm = 0.0
+        # Several console instances sign; tolerate small clock skew between them.
+        if issued < hwm - _HWM_SKEW_SECONDS:
+            sys.stderr.write("[prismor] remote policy is older than one already applied — ignoring\n")
+            return False
+        if issued > hwm:
+            try:
+                tmp = _hwm_path().with_suffix(".tmp")
+                tmp.write_text(json.dumps({"issued_at": issued}), encoding="utf-8")
+                os.replace(tmp, _hwm_path())
+            except OSError:
+                pass
+    return True
 
 
 def verify_and_load() -> Optional[Dict[str, Any]]:
@@ -736,6 +821,8 @@ def verify_and_load() -> Optional[Dict[str, Any]]:
         except Exception:
             return None
         if not isinstance(parsed, dict):
+            return None
+        if not _signed_binding_ok(parsed):
             return None
         _VERIFIED.clear()
         _VERIFIED[key] = parsed
@@ -820,8 +907,12 @@ def fetch(ttl: float = DEFAULT_TTL_SECONDS, force: bool = False) -> bool:
     # limit on the next process. Validate before touching either cache file.
     try:
         import yaml
-        from prismor.runtime.ratelimit import validate_settings
+        from prismor.runtime.ratelimit import validate_settings, validate_repeat_limits
         _settings = (yaml.safe_load(policy_yaml) or {}).get("settings") or {}
+        if ("mcp_tool_repeat_limits" in _settings
+                and validate_repeat_limits(_settings["mcp_tool_repeat_limits"])):
+            sys.stderr.write("[prismor] fetched remote policy has invalid mcp_tool_repeat_limits settings — discarding\n")
+            return False
         if "rate_limit" in _settings and validate_settings(_settings["rate_limit"]):
             sys.stderr.write("[prismor] fetched remote policy has invalid rate_limit settings — discarding\n")
             return False

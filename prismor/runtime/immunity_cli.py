@@ -153,14 +153,54 @@ def _force_utf8_streams() -> None:
             pass
 
 
+def _hook_dispatch_fail_closed(rest: List[str]) -> None:
+    """Run hook-dispatch; turn a crash into a deny when the hook enforces.
+
+    Reading stdin and importing the CLI sit inside the guard on purpose: an
+    ImportError there is the likeliest crash (a broken or half-upgraded
+    install), and outside the guard it exited 1, which exit-code hosts treat
+    as "hook errored" and run the tool.
+    """
+    import io
+    data = None
+    try:
+        # Inline (no package import): a broken install must still read the payload.
+        raw = getattr(sys.stdin, "buffer", None)
+        data = raw.read().decode("utf-8-sig", errors="replace") if raw else sys.stdin.read()
+        sys.stdin = io.StringIO(data)
+        from prismor.runtime.hook_failclosed import arm_watchdog
+        disarm = arm_watchdog(rest, data)  # answer inside the time budget, whatever the payload
+        try:
+            from prismor.runtime.cli import main as prismor_main
+            from prismor.runtime.hooks import refresh_dispatch_shim
+            refresh_dispatch_shim(sys.argv[0])  # an upgrade replaces an old fail-open launcher
+            prismor_main(["hook-dispatch", *rest])
+        finally:
+            disarm()
+        return
+    except SystemExit:
+        raise
+    except Exception as exc:
+        crash = exc
+    from prismor.runtime.hook_failclosed import handle_crash
+    handle_crash(rest, crash, data)
+
+
 def main(argv: Optional[List[str]] = None) -> None:
-    _force_utf8_streams()
-    from prismor.runtime.happy_eyeballs import install as _race_ip_families
-    _race_ip_families()
     if argv is None:
         argv = sys.argv[1:]
-
-    _deprecation_notice()
+    try:
+        _force_utf8_streams()
+        from prismor.runtime.happy_eyeballs import install as _race_ip_families
+        _race_ip_families()
+        _deprecation_notice()
+    except Exception as exc:
+        if argv[:1] != ["hook-dispatch"]:
+            raise
+        # Same rule as a crash inside the dispatch: an enforcing hook must not
+        # let the call through because start-up work failed.
+        from prismor.runtime.hook_failclosed import handle_crash
+        handle_crash(argv[1:], exc)
     if argv and argv[0] != "hook-dispatch":
         _update_notice()
 
@@ -196,7 +236,10 @@ def main(argv: Optional[List[str]] = None) -> None:
     # prismor subcommand) forwards straight through: `prismor <cmd> ...`.
     # hook-dispatch runs on every tool call: skip building the full parser
     # just to learn it is a command.
-    if cmd == "hook-dispatch" or cmd in _prismor_commands():
+    if cmd == "hook-dispatch":
+        _hook_dispatch_fail_closed(rest)
+        return
+    if cmd in _prismor_commands():
         from prismor.runtime.cli import main as prismor_main
         try:
             prismor_main([cmd, *rest])

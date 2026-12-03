@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from prismor.runtime.cloaking.encoded import variants
 from prismor.runtime.cloaking.secrets_store import secrets_dir
 
 # Escape form: a backslash before the colon (``@@SECRET\:name@@``) is not a
@@ -23,6 +24,16 @@ from prismor.runtime.cloaking.secrets_store import secrets_dir
 # fixtures write the literal placeholder syntax without tripping the guard.
 _PLACEHOLDER_RE = re.compile(r"@@SECRET:([a-zA-Z0-9_-]{1,64})@@")
 _ENV_ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+# Recognize a literal `prismor cloak run -- ...` invocation with static
+# arguments (and optional `2>&1`). Leave shell expansions, redirections, and
+# compound commands to the regular guard.
+_STATIC_CLOAK_ARG = r"""(?:[-\w./,:+@=%]|'[^'\r\n]*'|"[^"\\$`\r\n!]*")+"""
+_STATIC_CLOAK_RUN_RE = re.compile(
+    rf"""\A[ \t]*prismor[ \t]+cloak[ \t]+run[ \t]+--"""
+    rf"""(?:[ \t]+{_STATIC_CLOAK_ARG})+"""
+    rf"""(?:[ \t]+2>&1)?"""
+    rf"""[ \t]*(?=\Z|\|(?![|&]))"""
+)
 
 _READER_UTILS = frozenset({
     "cat", "bat", "less", "more", "head", "tail", "grep", "egrep", "fgrep",
@@ -32,13 +43,29 @@ _READER_UTILS = frozenset({
 
 
 # The two shapes decloak.sh rewrites a Bash command into (see `wrapped=` there).
-# A quoted word from `printf %q` is backslash escapes or a $'...' string.
-_Q = r"(?:\$'(?:\\.|[^'\\])*'|(?:\\.|[^\s\\])+)"
+# The scrubber tail carries PRISMOR_CLOAK_SESSION since #849; older hooks omit it.
+# A `printf %q` word cannot contain bare shell syntax: stripping a wrapper
+# with a substitution or another command in its paths would hide that action.
+_BARE = r"(?:[A-Za-z0-9_%+./:=@~,#-]|[^\x00-\x7f]|\\[^\n])"
+_ANSI = r"(?:\\.|[^'\\])*"
+_Q = rf"(?:''|\$'{_ANSI}'|{_BARE}+)"
+
+
+def _script_path(name: str) -> str:
+    # With a control character in the install path, bash quotes the entire path.
+    suffix = "/" + re.escape(name)
+    return rf"(?:{_BARE}*{suffix}|\$'{_ANSI}{suffix}')"
+
+
 _DECLOAK_TAIL_RE = re.compile(
-    r" 2>&1 \| PRISMOR_SECRETS_DIR=" + _Q + r" " + _Q + r"scrub-stream\.sh; exit \$\{PIPESTATUS\[0\]\}\s*\Z")
-_DECLOAK_GROUP_RE = re.compile(r"\A\{\n:\n(.*)\n\n\}\Z", re.DOTALL)
+    r" 2>&1 \| PRISMOR_SECRETS_DIR=" + _Q + r"(?: PRISMOR_CLOAK_SESSION=" + _Q + r")? "
+    + _script_path("scrub-stream.sh") + r"; exit \$\{PIPESTATUS\[0\]\}\s*\Z")
+_DECLOAK_GROUP_RE = re.compile(r"\A\{\n:\n(.*)\n\n\}\Z", re.DOTALL)  # before the eval form
+_DECLOAK_INLINE_GROUP_RE = re.compile(r"\A\{ (.*); \}\Z", re.DOTALL)  # earliest hooks
+_DECLOAK_EVAL_RE = re.compile(
+    r"\A\{ __prismor_cmd=(" + _Q + r"); eval \"\$__prismor_cmd\"\$'\\n'; \}\Z", re.DOTALL)
 _DECLOAK_RESOLVE_RE = re.compile(
-    r"\APRISMOR_SECRETS_DIR=" + _Q + r" PRISMOR_CLOAK_CMD=(" + _Q + r") bash " + _Q + r"decloak-exec\.sh\Z",
+    r"\APRISMOR_SECRETS_DIR=" + _Q + r" PRISMOR_CLOAK_CMD=(" + _Q + r") bash " + _script_path("decloak-exec.sh") + r"\Z",
     re.DOTALL)
 
 
@@ -59,8 +86,11 @@ def unwrap_decloak(command: str) -> str:
     group = _DECLOAK_GROUP_RE.match(runner)
     if group:
         return group.group(1)
-    resolve = _DECLOAK_RESOLVE_RE.match(runner)
+    resolve = _DECLOAK_RESOLVE_RE.match(runner) or _DECLOAK_EVAL_RE.match(runner)
     if not resolve:
+        inline = _DECLOAK_INLINE_GROUP_RE.match(runner)
+        if inline:
+            return inline.group(1).strip()
         return command
     word = resolve.group(1)
     try:
@@ -140,6 +170,13 @@ def decloak_text(text: str, *, secrets: Optional[Dict[str, str]] = None) -> str:
 # output. Keep this in sync with the Bash `_prismor_scrubbable` helper in
 # cloaking/hooks/*.sh.
 _MIN_SCRUB_LEN = 8
+# A value this large is not a credential; matching it stalls every hook.
+_MAX_SCRUB_LEN = 64 * 1024
+# A bare origin (`http://localhost:3000`, `https://app.example.com/`) is config,
+# not a credential: no userinfo, path or query that could carry a token. Masking
+# it blocked reads of every test and doc that used the same base URL (#930).
+# A URL with a path stays eligible: webhook URLs hold their token there.
+_BARE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9.-]+(?::[0-9]+)?/?")
 
 
 def is_scrubbable_secret(value: str) -> bool:
@@ -155,7 +192,7 @@ def is_scrubbable_secret(value: str) -> bool:
     """
     v = value or ""
     n = len(v)
-    if n < _MIN_SCRUB_LEN:
+    if n < _MIN_SCRUB_LEN or n > _MAX_SCRUB_LEN or _BARE_URL.fullmatch(v):
         return False
     if n >= 16:
         return True
@@ -169,9 +206,14 @@ def scrub_text(text: str, *, secrets: Optional[Dict[str, str]] = None) -> str:
     """Replace registered raw secret values with placeholders."""
     secrets = _read_secret_map() if secrets is None else secrets
     out = text
-    for name, value in sorted(secrets.items(), key=lambda item: len(item[1]), reverse=True):
-        if is_scrubbable_secret(value):
-            out = out.replace(value, f"@@SECRET:{name}@@")
+    eligible = [(n, v) for n, v in secrets.items() if is_scrubbable_secret(v)]
+    for name, value in sorted(eligible, key=lambda item: len(item[1]), reverse=True):
+        out = out.replace(value, f"@@SECRET:{name}@@")
+    # Then its base64 / hex / URL-encoded / reversed forms (encoded.py).
+    encoded = [(v, n) for n, value in eligible for v in variants(value)]
+    for variant, name in sorted(encoded, key=lambda item: len(item[0]), reverse=True):
+        if variant in out:
+            out = out.replace(variant, f"@@SECRET:{name}@@")
     return out
 
 
@@ -186,6 +228,73 @@ def _split_env_assignments(args: List[str]) -> tuple[Dict[str, str], List[str]]:
         env_updates[match.group(1)] = match.group(2)
         index += 1
     return env_updates, args[index:]
+
+
+def _is_cloak_run_command(command: str) -> bool:
+    """True iff ``command`` is a single ``prismor cloak run`` invocation.
+
+    Rejects any unquoted shell chaining (``;``, ``&&``, ``||``, ``|``, newlines,
+    command substitution) so a second command carrying a raw placeholder cannot
+    piggyback on a leading ``prismor cloak run``.
+    """
+    import shlex
+
+    # Quick check for unquoted shell separators/substitutions by tokenizing with
+    # punctuation_chars=True so unquoted `;`, `|`, `&`, `\n` split out as tokens.
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        raw_tokens = list(lex)
+    except ValueError:
+        return False
+    if not raw_tokens:
+        return False
+    for tok in raw_tokens:
+        if tok in (";", "&", "&&", "|", "||", "\n"):
+            return False
+    # Also reject unquoted command substitution (`$(` or backticks) outside single quotes.
+    in_sq = False
+    in_dq = False
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if ch == "\\" and not in_sq:
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif not in_sq:
+            if ch == "`" or (ch == "$" and i + 1 < len(command) and command[i + 1] == "("):
+                return False
+        i += 1
+
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        return False
+    idx = 0
+    # Allow leading env assignments only if they don't carry placeholders themselves.
+    while idx < len(tokens) and _ENV_ASSIGNMENT_RE.fullmatch(tokens[idx]):
+        if placeholder_names(tokens[idx]):
+            return False
+        idx += 1
+    if idx >= len(tokens):
+        return False
+    exe = Path(tokens[idx]).name.lower()
+    if exe in ("prismor", "prismor.exe", "immunity", "immunity.exe", "immunity-agent"):
+        rest = tokens[idx + 1:]
+    elif exe.startswith("python") and idx + 2 < len(tokens) and tokens[idx + 1] == "-m" and tokens[idx + 2] in (
+        "prismor.runtime.immunity_cli",
+        "prismor.runtime.cli",
+    ):
+        rest = tokens[idx + 3:]
+    else:
+        return False
+    if len(rest) < 3 or rest[0] != "cloak" or rest[1] != "run":
+        return False
+    return True
 
 
 def codex_cloak_finding(event: Dict[str, Any], session_id: str) -> Optional[Dict[str, Any]]:
@@ -206,14 +315,18 @@ def codex_cloak_finding(event: Dict[str, Any], session_id: str) -> Optional[Dict
                 "is not registered."
             )
             remediation = f"Register it first with: prismor cloak add {missing[0]}"
-        else:
-            reason = (
-                "Codex hooks cannot rewrite Bash commands or scrub Bash output. "
-                "Executing this command would send the literal placeholder "
-                f"{', '.join('@@SECRET:' + name + '@@' for name in names)} "
-                "to the downstream process."
-            )
-            remediation = "Run it through Prismor instead: prismor cloak run -- <command>"
+            return _finding(session_id, reason, remediation, "codex-cloak-placeholder")
+        # `prismor cloak run -- <cmd>` is the exact remediation we instruct Codex
+        # to use: it decloaks placeholders and scrubs stdout/stderr itself (#1068).
+        if _is_cloak_run_command(command):
+            return None
+        reason = (
+            "Codex hooks cannot rewrite Bash commands or scrub Bash output. "
+            "Executing this command would send the literal placeholder "
+            f"{', '.join('@@SECRET:' + name + '@@' for name in names)} "
+            "to the downstream process."
+        )
+        remediation = "Run it through Prismor instead: prismor cloak run -- <command>"
         return _finding(session_id, reason, remediation, "codex-cloak-placeholder")
 
     read_reason = _codex_secret_read_reason(event)
@@ -244,40 +357,67 @@ def _finding(session_id: str, evidence: str, remediation: str, suffix: str) -> D
 def _codex_secret_read_reason(event: Dict[str, Any]) -> Optional[str]:
     """Deny reason if a Codex Bash command would print a registered secret."""
     try:
-        secrets = {k: v.strip() for k, v in _read_secret_map().items() if len(v.strip()) >= 8}
+        registered = _read_secret_map()
+        secrets = {
+            k: v.strip()
+            for k, v in registered.items()
+            if len(v.strip()) >= _MIN_SCRUB_LEN
+        }
         if not secrets:
             return None
-        command = str(event.get("command") or "")
-        try:
-            tokens = shlex.split(command, comments=False, posix=True)
-        except ValueError:
-            tokens = command.split()
-        cleaned = [t.strip(";|&<>()`'\" ") for t in tokens]
-        uses_reader = any(
-            os.path.basename(t) in _READER_UTILS for t in cleaned if t and not t.startswith("-")
-        )
-        if not uses_reader and "<" not in tokens:
-            return None
+        command = str(event.get("command") or "").rstrip(" \t\r\n")
         cwd = (event.get("metadata") or {}).get("cwd") or os.getcwd()
-        for tok in cleaned:
-            if not tok:
-                continue
-            cand = Path(tok) if os.path.isabs(tok) else Path(cwd) / tok
-            if not cand.is_file():
-                continue
-            try:
-                content = cand.read_text(encoding="utf-8", errors="ignore")[:1_000_000]
-            except OSError:
-                continue
-            for name, value in secrets.items():
-                if value in content:
-                    return (
-                        f"'{tok}' contains the registered secret '{name}'. Codex cannot "
-                        "scrub shell output, so reading it would place the raw value in "
-                        "model context."
-                    )
+        wrapped = _STATIC_CLOAK_RUN_RE.match(command)
+        if wrapped:
+            # The runner only masks eligible exact values. Keep checking for
+            # everything else, including values the guard sees after stripping.
+            unmasked = {
+                name: value
+                for name, value in secrets.items()
+                if registered[name] != value or not is_scrubbable_secret(value)
+            }
+            reason = _secret_read_reason(wrapped.group(), cwd, unmasked)
+            if reason:
+                return reason
+            remainder = command[wrapped.end():]
+            if remainder.startswith("|"):
+                remainder = remainder[1:]
+            command = remainder
+        return _secret_read_reason(command, cwd, secrets)
     except Exception:
         return None
+
+
+def _secret_read_reason(command: str, cwd: str, secrets: Dict[str, str]) -> Optional[str]:
+    if not secrets or not command.strip():
+        return None
+    try:
+        tokens = shlex.split(command, comments=False, posix=True)
+    except ValueError:
+        tokens = command.split()
+    cleaned = [t.strip(";|&<>()`'\" ") for t in tokens]
+    uses_reader = any(
+        os.path.basename(t) in _READER_UTILS for t in cleaned if t and not t.startswith("-")
+    )
+    if not uses_reader and "<" not in tokens:
+        return None
+    for tok in cleaned:
+        if not tok:
+            continue
+        cand = Path(tok) if os.path.isabs(tok) else Path(cwd) / tok
+        if not cand.is_file():
+            continue
+        try:
+            content = cand.read_text(encoding="utf-8", errors="ignore")[:1_000_000]
+        except OSError:
+            continue
+        for name, value in secrets.items():
+            if value in content:
+                return (
+                    f"'{tok}' contains the registered secret '{name}'. Codex cannot "
+                    "scrub shell output, so reading it would place the raw value in "
+                    "model context."
+                )
     return None
 
 
@@ -329,22 +469,71 @@ def run_decloaked_command(argv: Iterable[str]) -> int:
             f"escape the colon: @@SECRET\\:{name}@@"
         ) from exc
 
+    from prismor.runtime.agent_env import caller_agents
+    from prismor.runtime.cloaking.secrets_store import agent_allowed
+    me = caller_agents()
+    names = {n for a in args for n in placeholder_names(a)}
+    denied = sorted(n for n in names if not agent_allowed(n, me))
+    if denied:
+        sys.stderr.write(f"error: prismor cloak run refused: {', '.join(denied)} is not shared with "
+                         f"{' / '.join(me) or 'this agent'} (Vault in the dashboard)\n")
+        return 2
+
+    from prismor.runtime.cloaking import bindings
+    bound = bindings.load(secrets_dir())
+    if bound:
+        names_in_env = {n for v in env_updates.values() for n in placeholder_names(v)}
+        if names_in_env & bound.keys():
+            sys.stderr.write("error: prismor cloak run refused: a secret bound to its hosts "
+                             "can't go into an environment variable\n")
+            return 2
+        why = bindings.check_argv(command_args, bound, {**os.environ, **env_updates})
+        if why:
+            sys.stderr.write(f"error: prismor cloak run refused: {why}\n")
+            return 2
+
     env = os.environ.copy()
     env.update(resolved_env)
     blocked = _resolved_command_block(resolved)
     if blocked is not None:
         sys.stderr.write(f"error: prismor cloak run refused: {blocked}\n")
         return 2
-    proc = subprocess.run(
-        resolved,
-        capture_output=True,
-        text=True,
-        errors="replace",
-        check=False,
-        env=env,
-    )
+    proc = subprocess.run(resolved, capture_output=True, check=False, env=env)
     if proc.stdout:
-        sys.stdout.write(scrub_text(proc.stdout, secrets=secrets))
+        sys.stdout.write(scrub_bytes(proc.stdout, secrets))
     if proc.stderr:
-        sys.stderr.write(scrub_text(proc.stderr, secrets=secrets))
+        sys.stderr.write(scrub_bytes(proc.stderr, secrets))
     return int(proc.returncode)
+
+
+def scrub_bytes(raw: bytes, secrets: Dict[str, str]) -> str:
+    """Decode command output and scrub it, including UTF-16 (PowerShell, Windows
+    tools) forms of each secret, which a utf-8 decode would turn into NUL-laced text."""
+    import locale
+    # Windows console tools often print in the ANSI or OEM code page (cp1252,
+    # cp437), where a non-ASCII secret has other bytes than in UTF-8: scrub
+    # those byte forms too, before any decode can turn them into U+FFFD.
+    local = [locale.getpreferredencoding(False)]
+    if os.name == "nt":
+        try:
+            import ctypes
+            local.append(f"cp{ctypes.windll.kernel32.GetOEMCP()}")
+        except Exception:
+            pass
+    codecs_ = ["utf-16-le", "utf-16-be", *dict.fromkeys(c for c in local if c)]
+    for name, value in secrets.items():
+        if is_scrubbable_secret(value):
+            for codec in codecs_:
+                try:
+                    form = value.encode(codec)
+                except (UnicodeError, LookupError):
+                    continue
+                raw = raw.replace(form, f"@@SECRET:{name}@@".encode(codec, errors="replace"))
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = raw.decode("utf-16", errors="replace")
+    else:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:  # not UTF-8: the tool wrote the local code page
+            text = raw.decode(local[0] or "utf-8", errors="replace")
+    return scrub_text(text, secrets=secrets)

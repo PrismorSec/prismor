@@ -1,14 +1,40 @@
 # Shadow-agent discovery
 
 `prismor discover` still inventories agents, MCP servers, and provider keys
-and prints the legacy report. The surfaces below add a unified inventory
+and prints the legacy report.
+
+`prismor discover mcp` also shows, for each server, how many copies are
+running and their resident memory (stdio servers, from `ps`), and for Claude
+Code servers how many sessions in the last 7 days called one of its tools
+(from the local store). An agent starts its own copy of every server in its
+user-level config for each session, so a server that runs in 3 or more
+copies but was called in fewer than 1 in 10 of at least 10 sessions is
+flagged: declare it only in the projects that use it.
+
+Two flags act on the flagged servers. Both list what they will do and ask
+first (`-y` skips the question):
+
+- `--prune` removes them from the user-level config file, after copying it to
+  `<file>.prismor-<time>.bak`. New sessions stop starting them. To use one in a
+  project, copy its entry from the backup into that project's `.mcp.json`.
+- `--stop` ends the copies running now (each copy and everything under it).
+  Sessions that are open lose those servers' tools until they restart. Without
+  `--prune`, new sessions start them again.
+
+The surfaces below add a unified inventory
 (`prismor.inventory.v1`, one JSON object per line).
 
 | Command | What it reads |
 |---|---|
-| `prismor discover endpoint --all-users` | Local profiles: agents, MCP configs, JetBrains, VS Code-family extensions, WSL homes |
+| `prismor discover endpoint --all-users` | Local profiles: agents, MCP configs, JetBrains, VS Code-family extensions, WSL homes, desktop AI apps, AI browser extensions |
 | `prismor discover jetbrains` | JetBrains IDEs, AI Assistant, Junie, Copilot for JetBrains |
-| `prismor discover extensions` | VS Code, Insiders, vscode-server, Cursor, Windsurf extension directories |
+| `prismor discover extensions` | VS Code, Insiders, vscode-server, Grok Build (Cursor), Windsurf extension directories |
+| `prismor discover apps` | Desktop AI apps by install path (ChatGPT, Claude, Cursor, Windsurf, LM Studio, Ollama and others in `catalog/desktop_apps.yaml`), with the macOS bundle version. Presence only. The machine's own `/Applications` is read on a live scan, never in a fleet or fixture scan |
+| `prismor discover browser` | Chrome, Edge, Brave, Arc and Chromium extensions, per profile. Reported when the id is in `catalog/browser_extensions.yaml` or the manifest reaches an AI chat site (ChatGPT, Claude, Gemini, Perplexity, Copilot, Grok, DeepSeek, Poe). Manifests only; no page, cookie or history is opened. The heuristic matches are marked `confidence: heuristic` |
+| `prismor discover aws` | Bedrock Agents, and Bedrock AgentCore runtimes and harnesses, in the regions listed under `cloud.aws.regions` in `inventory.yaml`. Runs the AWS CLI with your existing credentials (read-only list calls; needs `bedrock:ListAgents`, `bedrock-agentcore:ListAgentRuntimes` and `bedrock-agentcore:ListHarnesses`, and an AWS CLI recent enough to have `list-harnesses`); nothing runs until regions are configured. A harness also has a runtime that AWS creates and lists; the two are reported once, as the harness. Checked against a real harness. No real Bedrock agent record has been read. A Bedrock agent with no guardrail gets a `NO_GUARDRAIL` risk signal |
+| `prismor discover entra` | Microsoft Entra agent identities through Microsoft Graph v1.0 (`servicePrincipals/microsoft.graph.agentIdentity`, permission `AgentIdentity.Read.All`). Set `cloud.entra.token_env` to the name of an environment variable holding a Graph token; Prismor does not acquire the token. Agents without an Entra identity are not listed; `discover m365` covers more. Run against one real tenant, which has no agent identities: the call works and the list was empty, so no real record has been read yet |
+| `prismor discover m365` | The agents in the Microsoft 365 admin center's catalog, Copilot Studio ones included, through Microsoft Graph v1.0 (`copilot/admin/catalog/packages`). Needs the permission `CopilotPackages.Read.All` and a Microsoft Agent 365 licence in the tenant. Set `cloud.m365.token_env` to the name of an environment variable holding a Graph token; it can be the same one as for `entra`. Owners are not recorded, and the publisher only for Microsoft and store agents. Written from Microsoft's reference. Run against one real tenant, which has no Agent 365 licence: Microsoft refused the call (403) and Prismor reported it, so no real catalog record has been read yet |
+| `prismor discover cloud` | All three of the above. Credentialed and opt-in: never part of `endpoint` |
 | `prismor discover wsl` | Running WSL distros only (`wsl.exe -l --running -q`) |
 | `prismor discover inventory` | Whatever `inventory.yaml` lists under `surfaces` |
 
@@ -69,5 +95,5 @@ Items marked `verified: false` in `prismor/runtime/inventory/catalog/` still
 match, with `confidence: unverified`. See the catalog NOTICE and the pull
 request for the list. JetBrains `llm.mcpServers.xml` element names come from
 published user configs; the official help page documents the JSON shape only.
-Cursor and Windsurf extension directories were not confirmed
+Grok Build (Cursor) and Windsurf extension directories were not confirmed
 against a current vendor doc.

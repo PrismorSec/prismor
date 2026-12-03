@@ -197,21 +197,38 @@ def session_calls(session_id: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]
     conn = _db()
     if conn is None:
         return [], {}
+    from prismor.runtime.attribution import lineage, spawn_links
     try:
+        # Which session started this one, and which it started (desktop app).
+        spawn = spawn_links(session_id)
         transcript = _transcript_path(conn, session_id)
         if transcript:
-            from prismor.runtime.attribution import lineage
             kin = lineage(transcript)
             calls, meta = _from_transcript(transcript, frozenset(kin.pop("inherited", ())))
+            kin.update(spawn)
             if kin:
                 meta["lineage"] = kin
             if calls or kin.get("from"):
                 calls.sort(key=lambda c: c["ts"])
                 return calls, {**meta, "source": "transcript"}
         calls, meta = _from_events(conn, session_id)
+        if spawn:
+            meta["lineage"] = spawn
         return calls, {**meta, "source": "events"}
     finally:
         conn.close()
+
+
+def default_session_id(sessions: List[Dict[str, Any]]) -> Optional[str]:
+    """The session to act on when none is named: the newest live one with
+    calls; failing that the newest live one, else the newest of any kind (a
+    `replay:` run is a policy test and says nothing about real work)."""
+    ids = [s["sessionId"] for s in sessions]
+    live = [i for i in ids if not i.startswith("replay:")]
+    for sid in live[:20]:
+        if session_calls(sid)[0]:
+            return sid
+    return (live or ids or [None])[0]
 
 
 def _tokens_between(session_id: str, start: str, end: str) -> int:

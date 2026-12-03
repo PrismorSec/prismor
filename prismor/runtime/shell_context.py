@@ -12,6 +12,7 @@ the pipeline) keeps blocking.
 """
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from typing import List, NamedTuple, Optional, Pattern, Tuple
@@ -22,7 +23,7 @@ _INTERPRETERS = frozenset({
     "bash", "sh", "zsh", "ksh", "dash", "csh", "tcsh", "fish",
     "python", "python2", "python3", "node", "deno", "bun", "ruby", "perl", "php",
     "psql", "mysql", "mariadb", "sqlite3", "mongosh", "redis-cli",
-    "eval", "exec", "source", "xargs", "env", "sudo", "doas", "timeout", "nohup",
+    "eval", "exec", "source", "alias", "xargs", "env", "sudo", "doas", "timeout", "nohup",
     "ssh", "docker", "kubectl", "awk", "sed",
 })
 
@@ -314,6 +315,71 @@ def _is_separator(bare: str, k: int) -> bool:
     return True
 
 
+# A wrapper runs the argv after it: `timeout 5 grep "a|b" log` searches text
+# exactly like the bare grep (#1048). An allowlist: past a flag or assignment
+# not named here (sudo -s, env -S, PATH=) the wrapper may start a shell or
+# change what runs, so it stays in place and counts as an interpreter.
+# exec_targets._strip_prefixes cannot do this job. It looks for scripts to scan,
+# so it drops every flag and assignment, dangerous ones included.
+_WRAPPER_ARG = r"[^\s;|&<>()$`\\-][^\s;|&<>()$`\\]*"
+_WRAPPERS = re.compile(
+    r"(?<![^\s;|&(])(?:(?:"
+    r"(?:[\w./-]*/)?(?:"
+    r"(?P<priv>sudo|doas)(?:[ \t]+(?:-[nEHkSPb]+|-[nEHkSPb]*[ugpCDrtT][ \t]*" + _WRAPPER_ARG
+    + r"|--(?:non-interactive|preserve-env(?:=[\w,]+)?|(?:user|group)[= ]" + _WRAPPER_ARG + r")))*(?:[ \t]+--)?"
+    r"|g?timeout(?:[ \t]+(?:-[ks][ \t]*[\w.+]+|--(?:kill-after|signal)=[\w.+]+"
+    r"|--foreground|--preserve-status|-v))*[ \t]+[\d.]+[smhd]?"
+    r"|nice(?:[ \t]+(?:-n[ \t]*-?\d+|--adjustment=-?\d+|-\d+))?"
+    r"|env|nohup)"
+    r"|(?:LANG|LC_[A-Z]+)=[\w.@\"-]*"
+    r")[ \t]+){1,8}(?=(?P<cmd>[\w./][\w./+-]*)(?:[\s;|&)]|$))"
+)
+
+
+def _unwrap(bare: str, spans) -> str:
+    """``bare`` with harmless wrappers blanked and every offset kept. Quoted
+    words are marked first: `timeout 5 "sh" "-c" "..." grep` runs sh, not grep."""
+    marked = list(bare)
+    for start, end, *_ in spans:
+        marked[start:end + 1] = '"' * len(marked[start:end + 1])
+    text = "".join(marked)
+    harmless = []
+    for m in _WRAPPERS.finditer(text):
+        # Before anything but a text command only sudo/doas are dropped, and not
+        # on the reading end of a pipe: `echo "..." | sudo tee /etc/cron.d/x`
+        # installs the text as root.
+        before = text[:m.start()].rstrip(" \t\n({")
+        piped = before.endswith(("|", "|&")) and not before.endswith("||")
+        if m["cmd"].rsplit("/", 1)[-1] in _INERT_SINKS or (m["priv"] and not piped):
+            harmless.append(m.span())
+    return _blank(bare, harmless)
+
+
+# Options of rg, ag and ack that name a program to start (GNU-style prefixes).
+_SINK_EXEC_OPTION = re.compile(r"--(?:pag|pre\b|hostname-bin)")
+# A shell function that replaces a text command for the rest of the call.
+_SINK_NAMES = "|".join(sorted(_INERT_SINKS | {"git"}))
+_SINK_REDEFINED = re.compile(rf"\bfunction\s+(?:{_SINK_NAMES})\b|\b(?:{_SINK_NAMES})\s*\(\s*\)")
+
+
+def _emits_text(tokens: List[str], raw: str) -> bool:
+    """True when the simple command ``tokens`` only prints or searches for its
+    quoted argument. ``raw`` is the same text with its quoted words in place."""
+    if not tokens or raw.lstrip()[:1] in _QUOTES:  # a quoted command word is unknown
+        return False
+    argv0 = tokens[0].rsplit("/", 1)[-1]
+    if argv0 == "gh":
+        return len(tokens) > 1 and tokens[1] in _GH_TEXT_SUBCOMMANDS
+    if argv0 == "git":
+        return len(tokens) > 1 and tokens[1] in _GIT_MESSAGE_SUBCOMMANDS
+    if argv0 in ("prismor", "immunity"):
+        # `prismor check "<cmd>"` evaluates the text; it never runs it.
+        return len(tokens) > 1 and tokens[1] in ("check", "semantic-check")
+    if argv0 in ("rg", "ag", "ack") and _SINK_EXEC_OPTION.search(raw):
+        return False
+    return argv0 in _INERT_SINKS
+
+
 def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
     """True when the match lies wholly inside inert text.
 
@@ -346,11 +412,28 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
     # script body would otherwise open a span that swallows the rest of the
     # command, hiding a trailing ``; python3 x.py`` from the interpreter check.
     spans = quoted_spans(_blank(command, hspans))
-    bare = _blank(_outside_quotes(command, spans), hspans)
+    bare = _unwrap(_blank(_outside_quotes(command, spans), hspans), spans)
+
+    lead, trimmed = match_start, match_end
+    while lead < trimmed and command[lead].isspace():
+        lead += 1  # a `(?:^|\s)` anchor takes the newline before the body
+    while trimmed > lead and command[trimmed - 1].isspace():
+        trimmed -= 1
+    for h in hdocs:
+        if h.body_start <= lead and trimmed <= h.body_end and _is_text_heredoc(command, h):
+            # Still live where the shell expands the body: `$(...)` in an
+            # unquoted-delimiter body runs as the heredoc is read.
+            body = command[h.body_start:h.body_end]
+            return not (h.expands and any(
+                match_start < h.body_start + b and trimmed > h.body_start + a
+                for a, b in command_substitution_spans(body)
+            ))
 
     for word in bare.replace(_SEPARATORS[0], " ").replace(_SEPARATORS[1], " ").replace(_SEPARATORS[2], " ").split():
         if word.rsplit("/", 1)[-1] in _INTERPRETERS:
             return False
+    if _SINK_REDEFINED.search(bare):
+        return False
 
     for h in hdocs:
         effective_start = match_start
@@ -403,18 +486,10 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
         segment = bare[seg_start:seg_end]
         if "<" in segment or (">" in segment and not _redirects_to_text(segment, command)):
             return False
-        tokens = segment.split()
-        if not tokens:
-            return False
-        argv0 = tokens[0].rsplit("/", 1)[-1]
-        if argv0 == "gh":
-            return len(tokens) > 1 and tokens[1] in _GH_TEXT_SUBCOMMANDS
-        if argv0 == "git":
-            return len(tokens) > 1 and tokens[1] in _GIT_MESSAGE_SUBCOMMANDS
-        if argv0 in ("prismor", "immunity"):
-            # `prismor check "<cmd>"` evaluates the text; it never runs it.
-            return len(tokens) > 1 and tokens[1] in ("check", "semantic-check")
-        return argv0 in _INERT_SINKS
+        # A segment can hold several lines. The line with the quote has its own
+        # command: `grep x f`, newline, `watch "a;b"` runs the text.
+        line_start = max([seg_start, *(m.end() for m in re.finditer(r"(?<!\\)\n", bare[:start]))])
+        return all(_emits_text(bare[k:seg_end].split(), command[k:seg_end]) for k in (seg_start, line_start))
     return False
 
 
@@ -475,23 +550,101 @@ def _is_remote_argument(words: List[str]) -> bool:
 # A bind of this machine's home, policy dir, or root, or chroot of `/`,
 # still reaches THIS install. The payload is not someone else's Prismor.
 # `:/` on its own matches every absolute destination (`-v /tmp:/tmp`).
-# Only a source of `/`, a destination of `/`, or a home / policy mount
-# reaches this install.
+# Relative sources can also expose this install: their working directory is
+# unknown here, so they cannot establish that a policy write is remote.
+def _host_source(c: str) -> str:
+    """Bind source that can expose this install: `/`, a home dir or its
+    parent (`/home`, `/home/u`, not `/home/u/proj`), the policy dir, or a
+    path we can't resolve statically (relative paths, `..`, `$VAR`). ``c``
+    is the class of characters allowed by the surrounding flag syntax."""
+    seg = c[:-1] + r"/\\]"  # one path component: c minus separators
+    return (
+        "(?:"
+        r"/"
+        r"|~/?"
+        rf"|/(?:home|Users)(?:/{seg}*)?/?"
+        r"|/(?:var/)?root/?"
+        rf"|{c}*/\.prismor{c}*"
+        rf"|{c}*\.\.{c}*"
+        rf"|{c}*\${c}*"
+        rf"|\.{c}*"
+        rf"|(?![/\\]|[A-Za-z]:){c}*[/\\]{c}*"
+        rf"|[A-Za-z]:[\\/]Users(?:[\\/]{seg}*)?[\\/]?"
+        rf"|//[A-Za-z]/Users(?:/{seg}*)?/?"
+        ")"
+    )
+
+
+# `-v SRC:DST`, also clustered short flags (`-itv`). Sources stop at `:`.
+_VOLUME_FLAG = r"(?:(?<![\w-])-[A-Za-z]*v|--volume)(?:=|\s+)[\"']?"
+# `--mount k=v,...` with `src`/`source` anywhere in the list.
+_MOUNT_FLAG = r"--mount(?:=|\s+)[\"']?"
+_MOUNT_FIELDS = r"(?:[^\s,\"']*,)*"
+_MOUNT_SOURCE = _MOUNT_FLAG + _MOUNT_FIELDS + r"(?:src|source)="
+# A bare name is a relative path only for an explicit bind, not a named volume.
+_BIND_SOURCE = (_MOUNT_FLAG + r"(?=" + _MOUNT_FIELDS + r"type=bind(?:[,\s\"']|$))"
+                + _MOUNT_FIELDS + r"(?:src|source)=")
+
 _HOST_POLICY_MOUNT = re.compile(
     r"\b(?:docker|podman|nerdctl)\b[^\n]*"
     r"(?:"
-    r"(?:-v|--volume)(?:=|\s+)\S*(?:\$\{?HOME\}?|~(?::|/|\s|$)|/\.prismor)"
-    r"|(?:-v|--volume)(?:=|\s+)/(?::|\s|$)"
-    r"|(?:-v|--volume)(?:=|\s+)\S*:/(?:\s|$)"
-    r")"
+    + _VOLUME_FLAG + _host_source(r"[^\s:\"']") + r"(?::|[\s\"']|$)"
+    + r"|" + _VOLUME_FLAG + r"[^\s:\"']*:/(?:[\s\"']|$)"
+    + r"|" + _MOUNT_SOURCE + _host_source(r"[^\s,\"']") + r"(?=[,\s\"']|$)"
+    + r"|" + _BIND_SOURCE + r"(?![/\\]|[A-Za-z]:)[^\s,\"']+(?=[,\s\"']|$)"
+    + r")"
 )
 _CHROOT_HOST_ROOT = re.compile(r"\bchroot\s+/(?:\s|$)")
+# Compose declares its mounts in a file, not on the command line (issue
+# #912), so a compose payload can't prove it is remote. Fail closed.
+# ponytail: no compose-file parse; noisy only when the payload itself touches
+# a policy path. Parse `volumes:` with _host_source if that bites.
+_COMPOSE = re.compile(
+    r"\b(?:docker|podman|nerdctl)\b[^\n]*\scompose\s"
+)
+
+# A pod's hostPath isn't on the command line either (issue #912). When the
+# cluster runs on this machine, that mount can be this install's policy dir.
+_KUBE_EXEC = re.compile(r"\b(?:kubectl|oc)\s(?:[^\n]*\s)?(?:exec|debug|run|attach)\s")
+_KUBE_FLAG = r"--{}(?:=|\s+)[\"']?([^\s\"']+)"
+_LOCAL_KUBE_CONTEXT = re.compile(
+    r"(?:kind|k3d|minikube|docker-desktop|docker-for-desktop|rancher-desktop"
+    r"|orbstack|colima|microk8s|k3s|kubernetes-admin@kubernetes)(?:$|[-@_])"
+)
+
+
+def _kube_context(command: str) -> str:
+    """The context `kubectl` will use: `--context`, else `current-context` from
+    `--kubeconfig` / $KUBECONFIG (first entry) / ~/.kube/config. "" if unknown."""
+    m = re.search(_KUBE_FLAG.format("context"), command)
+    if m:
+        return m.group(1)
+    m = re.search(_KUBE_FLAG.format("kubeconfig"), command)
+    path = m.group(1) if m else (os.environ.get("KUBECONFIG", "").split(os.pathsep)[0]
+                                 or "~/.kube/config")
+    # ponytail: line scan, no YAML parse; cluster-server (127.0.0.1) check if
+    # custom-named local contexts show up.
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("current-context:"):
+                    return line.split(":", 1)[1].strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
+
+def _local_kube_exec(command: str) -> bool:
+    return (_KUBE_EXEC.search(command) is not None
+            and _LOCAL_KUBE_CONTEXT.match(_kube_context(command)) is not None)
 
 
 def _reaches_host_policy(command: str) -> bool:
     return (
         _HOST_POLICY_MOUNT.search(command) is not None
         or _CHROOT_HOST_ROOT.search(command) is not None
+        or _COMPOSE.search(command) is not None
+        or _local_kube_exec(command)
     )
 
 
@@ -529,8 +682,6 @@ def remote_payload_span(command: str, match_start: int, match_end: int) -> Optio
         local too (issue #607).
     """
     if match_start < 0 or match_end > len(command):
-        return None
-    if _reaches_host_policy(command):
         return None
     stdin_payload = _remote_heredoc_payload(command, match_start, match_end)
     if stdin_payload is not None:
@@ -585,6 +736,10 @@ def remote_payload_span(command: str, match_start: int, match_end: int) -> Optio
         except ValueError:
             return None
         if not (words and _is_remote_argument(words)):
+            return None
+        # Mounts in an SSH payload belong to the remote host. Local option
+        # values and substitutions were rejected above before reaching here.
+        if words[0].rsplit("/", 1)[-1] not in ("ssh", "sshpass") and _reaches_host_policy(command):
             return None
         return start + 1, end, _unquote(command[start:end + 1])
     return None
@@ -669,13 +824,20 @@ def is_inert_remote_match(command: str, match_start: int, match_end: int,
 # Python that can start a process or run generated code. A shell-syntax match
 # inside a string literal is only text when nothing in the script could hand
 # that string to a shell (or to exec, which could).
+#
+# Searched against the script's CODE only (string literals and comments
+# blanked, see _python_tokens): a docstring that says "subprocess" runs nothing.
+# The builtins exec/eval/compile match as bare names, called or not (`run =
+# exec` is an alias), but never as an attribute: `re.compile(...)` and
+# `model.eval()` are not the builtin.
 _PY_EXEC = re.compile(
     r"\b(?:subprocess|os\s*\.\s*(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|startfile)"
-    r"|pty\s*\.\s*spawn|commands\s*\.|exec\s*\(|eval\s*\(|compile\s*\(|__import__|importlib"
-    r"|ctypes|pexpect|paramiko|fabric|invoke|plumbum|sh\s*\.|asyncio\s*\.\s*create_subprocess\w*"
+    r"|pty\s*\.\s*spawn|commands\s*\.|__import__|importlib"
+    r"|ctypes|pexpect|paramiko|fabric|invoke|plumbum|asyncio\s*\.\s*create_subprocess\w*"
     # Indirection that reaches the above without naming it.
     r"|getattr\s*\(|globals\s*\(|locals\s*\(|vars\s*\(|builtins|runpy|multiprocessing"
     r"|concurrent|pickle|marshal|shelve|code\s*\.\s*interact|InteractiveConsole|webbrowser)"
+    r"|(?<![\w.])(?:exec|eval|compile|breakpoint)\b|(?<![\w.])sh\s*\."
 )
 _PYTHON_BIN = re.compile(r"^python[0-9.]*$")
 # Shells and runners that would execute what the script prints.
@@ -685,9 +847,12 @@ _STDOUT_EXECUTORS = frozenset({
 })
 
 
-def _python_string_spans(source: str) -> Optional[List[Tuple[int, int]]]:
-    """Character spans of every string literal (f-strings whole). None when
-    the source does not tokenize -- callers must then keep the match live."""
+def _python_tokens(source: str) -> Optional[Tuple[List[Tuple[int, int]], str]]:
+    """``(inert_spans, code)`` for a Python source: the character spans of
+    every string literal (f-strings whole) and comment, and the source with
+    the inert text blanked so :data:`_PY_EXEC` sees only code. An f-string's
+    ``{...}`` stays in ``code`` -- it is evaluated. None when the source does
+    not tokenize; callers must then keep the match live."""
     import io
     import tokenize
     line_starts = [0]
@@ -698,19 +863,28 @@ def _python_string_spans(source: str) -> Optional[List[Tuple[int, int]]]:
         return line_starts[pos[0] - 1] + pos[1]
 
     spans: List[Tuple[int, int]] = []
+    blank: List[Tuple[int, int]] = []
     fstring_start: List[int] = []
     try:
         for tok in tokenize.generate_tokens(io.StringIO(source).readline):
             name = tokenize.tok_name.get(tok.type, "")
-            if name == "STRING":
-                spans.append((at(tok.start), at(tok.end)))
+            if name in ("STRING", "COMMENT"):
+                span = (at(tok.start), at(tok.end))
+                spans.append(span)
+                # Before 3.12 an f-string is one STRING token, expressions
+                # and all: keep it in the code rather than blank a call.
+                prefix = tok.string[:3].lower()
+                if not (name == "STRING" and "f" in prefix.split("'")[0].split('"')[0]):
+                    blank.append(span)
+            elif name == "FSTRING_MIDDLE":
+                blank.append((at(tok.start), at(tok.end)))
             elif name == "FSTRING_START":
                 fstring_start.append(at(tok.start))
             elif name == "FSTRING_END" and fstring_start:
                 spans.append((fstring_start.pop(), at(tok.end)))
     except (tokenize.TokenError, IndentationError, SyntaxError):
         return None
-    return spans
+    return spans, _blank(source, blank)
 
 
 def is_inert_script_literal(command: str, match_start: int, match_end: int) -> bool:
@@ -729,25 +903,10 @@ def is_inert_script_literal(command: str, match_start: int, match_end: int) -> b
     for h in heredocs(command):
         if not (h.body_start <= match_start and match_end <= h.body_end):
             continue
-        segment = command[:h.start].rsplit("\n", 1)[-1]
-        for sep in _SEPARATORS:
-            segment = segment.split(sep)[-1]
-        tokens = segment.split()
-        while tokens and "=" in tokens[0] and not tokens[0].startswith("="):
-            tokens = tokens[1:]  # leading VAR=value assignments
-        if not tokens or not _PYTHON_BIN.match(tokens[0].rsplit("/", 1)[-1]):
+        literals = _python_data_body(command, h)
+        if literals is None:
             return False
-        # Whatever the script prints must not be run: no pipe on the opener
-        # line, and no executor anywhere outside heredoc bodies.
-        if "|" in command[h.start:h.body_start].replace("||", ""):
-            return False
-        outside = _blank(command, [(x.body_start, x.body_end) for x in heredocs(command)])
-        for word in re.split(r"[\s;&|()]+", outside):
-            if word.rsplit("/", 1)[-1] in _STDOUT_EXECUTORS:
-                return False
         body = command[h.body_start:h.body_end]
-        if _PY_EXEC.search(body):
-            return False
         # Patterns anchored on a trailing delimiter consume the whitespace
         # after the closing quote; that is no more code than the quote is.
         while match_end > match_start and command[match_end - 1].isspace():
@@ -755,8 +914,228 @@ def is_inert_script_literal(command: str, match_start: int, match_end: int) -> b
         rel_start, rel_end = match_start - h.body_start, match_end - h.body_start
         if h.expands and any(rel_start < b and rel_end > a for a, b in command_substitution_spans(body)):
             return False
-        literals = _python_string_spans(body)
-        if not literals:
-            return False
         return any(a <= rel_start and rel_end <= b for a, b in literals)
     return False
+
+
+def _python_data_body(command: str, h: Heredoc) -> Optional[List[Tuple[int, int]]]:
+    """The literal/comment spans of heredoc ``h`` when it is a Python script
+    that cannot reach a shell, else None. Python here is ``python3 - <<EOF``,
+    or ``cat > x.py <<EOF`` (whatever runs that file runs Python; a shebang
+    naming anything else means it is not Python). Cannot reach a shell: no
+    process/exec primitive in its code, no pipe on the opener line, and no
+    shell or runner anywhere outside the heredoc bodies that could run what
+    it prints or the file it writes."""
+    tokens = _opener_tokens(command, h)
+    argv0 = tokens[0].rsplit("/", 1)[-1] if tokens else ""
+    body = command[h.body_start:h.body_end]
+    if argv0 in _HEREDOC_SINKS:
+        target = _sink_target(tokens)
+        first = body.lstrip("\n").split("\n", 1)[0]
+        if not (target and target.endswith(".py")) or (
+            first.startswith("#!") and "python" not in first
+        ):
+            return None
+    elif not _PYTHON_BIN.match(argv0):
+        return None
+    if "|" in command[h.start:h.body_start].replace("||", ""):
+        return None
+    outside = _blank(command, [(x.body_start, x.body_end) for x in heredocs(command)])
+    for word in re.split(r"[\s;&|()]+", outside):
+        if word.rsplit("/", 1)[-1] in _STDOUT_EXECUTORS:
+            return None
+    parsed = _python_tokens(body)
+    if parsed is None or (_PY_EXEC.search(parsed[1]) and not _argv_only_subprocess(body, parsed[1])):
+        return None
+    return parsed[0]
+
+
+# argv[0] values that run their arguments (or stdin) as code or as another
+# command, so an argv list starting with one is as live as shell=True.
+_ARGV_RUNNERS = _STDOUT_EXECUTORS | frozenset({
+    "env", "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua", "osascript",
+    "nohup", "timeout", "nice", "time", "script", "su", "chroot", "docker", "podman",
+    "kubectl", "nsenter", "find", "parallel", "watch", "busybox", "expect", "tclsh",
+    "awk", "gawk", "make", "npx", "uvx", "pipx", "py",
+    # Run a command named in an option: git -c core.pager= / --upload-pack=,
+    # rsync -e, tar --to-command, scp/sftp -o ProxyCommand, zip -TT.
+    "git", "rsync", "tar", "scp", "sftp", "zip",
+})
+_SUBPROCESS_CALLS = frozenset({"run", "call", "check_call", "check_output", "Popen"})
+_SUBPROCESS_VALUES = frozenset({
+    "PIPE", "DEVNULL", "STDOUT", "CalledProcessError", "TimeoutExpired",
+    "CompletedProcess", "SubprocessError",
+})
+
+
+def _prismor_module_argv(elts) -> bool:
+    """`[sys.executable, "-m", "prismor.<module>", ...]`: the replay's most
+    common harness shape, feeding a hook payload on stdin. Prismor's own CLI
+    does not run its arguments; any other module or a script path stays live."""
+    import ast
+    if len(elts) < 4:
+        return False
+    a, b, c, d = elts[:4]
+    return (isinstance(a, ast.Attribute) and a.attr == "executable"
+            and isinstance(a.value, ast.Name) and a.value.id == "sys"
+            and isinstance(b, ast.Constant) and b.value == "-m"
+            and isinstance(c, ast.Constant) and c.value in _PRISMOR_CLI_MODULES
+            and isinstance(d, ast.Constant) and d.value in _SCREEN_ONLY_SUBCOMMANDS)
+
+
+# Only subcommands that screen a call and never run one (sandbox, exec-hook,
+# mcp-gateway, proxy do run commands, so they stay live).
+_PRISMOR_CLI_MODULES = frozenset({"prismor.runtime.cli", "prismor.runtime.immunity_cli"})
+_SCREEN_ONLY_SUBCOMMANDS = frozenset({"hook-dispatch", "check", "semantic-check"})
+
+
+def _argv_only_subprocess(body: str, code: str) -> bool:
+    """Issue #931: a test harness that feeds attack strings to a hook as DATA,
+    `subprocess.run(["prismor", "check", c], input=...)`. True only when
+    `subprocess` is the sole exec primitive and every use of it is a direct
+    `subprocess.<run|call|...>([<literal non-runner>, ...])` with no shell=,
+    executable= or **kwargs, and the module is imported plainly (no alias, no
+    `from subprocess import`). Anything else -- shell=True, a bash/ssh/python
+    argv, a non-literal argv, os.system, eval -- keeps the body live."""
+    if _PY_EXEC.search(re.sub(r"\bsubprocess\b", " ", code)):
+        return False
+    import ast
+    try:
+        tree = ast.parse(body)
+    except (SyntaxError, ValueError):
+        return False
+    ok_names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            return False
+        if isinstance(node, ast.Import):
+            if any(a.name == "subprocess" and a.asname for a in node.names):
+                return False
+        if (isinstance(node, ast.Attribute) and node.attr in _SUBPROCESS_VALUES
+                and isinstance(node.value, ast.Name) and node.value.id == "subprocess"):
+            ok_names.add(id(node.value))
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if not (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name)
+                and f.value.id == "subprocess"):
+            continue
+        if f.attr not in _SUBPROCESS_CALLS or not node.args:
+            return False
+        argv = node.args[0]
+        if not (isinstance(argv, (ast.List, ast.Tuple)) and argv.elts):
+            return False
+        if not _prismor_module_argv(argv.elts):
+            first = argv.elts[0]
+            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+                return False
+            prog = first.value.rsplit("/", 1)[-1]
+            if prog in _ARGV_RUNNERS or _PYTHON_BIN.match(prog):
+                return False
+        for kw in node.keywords:
+            if kw.arg is None or kw.arg == "executable":
+                return False
+            if kw.arg == "shell" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                return False
+        ok_names.add(id(f.value))
+    # Every other reference to the module (`f = subprocess.run`) is unchecked.
+    return all(id(n) in ok_names for n in ast.walk(tree)
+               if isinstance(n, ast.Name) and n.id == "subprocess")
+
+
+def data_heredoc_spans(command: str) -> List[Tuple[int, int]]:
+    """``(body_start, body_end)`` of every heredoc whose WHOLE body is data:
+    the delimiter is quoted, so the shell substitutes and dequotes nothing in
+    it, and it goes somewhere that never hands it to a shell -- a text file or
+    commit/PR message (:func:`_is_text_heredoc`), or a Python script that
+    cannot reach one (:func:`_python_data_body`).
+
+    For a match that exists only after a rewrite (``$(...)``/backticks
+    unwrapped, quotes stripped, homoglyphs folded): those rewrites model what
+    a shell would do, and no shell reads these bodies. A rule that no longer
+    matches once they are blanked matched only data. Callers apply this to
+    shell-syntax rules only, as for :func:`is_inert_script_literal`."""
+    return [
+        (h.body_start, h.body_end) for h in heredocs(command)
+        if not h.expands and (_is_text_heredoc(command, h) or _python_data_body(command, h) is not None)
+    ]
+
+
+def blank_keep_lines(text: str, spans) -> str:
+    """``text`` with each span's characters blanked, newlines kept, so line
+    structure (and every heredoc's closing delimiter) survives."""
+    chars = list(text)
+    for start, end in spans:
+        for k in range(start, min(end, len(chars))):
+            if chars[k] != "\n":
+                chars[k] = " "
+    return "".join(chars)
+
+
+def _opener_tokens(command: str, h: Heredoc) -> List[str]:
+    """Words of the simple command that owns heredoc ``h``: its segment of the
+    opener line before ``<<``, plus the rest of that line up to the next
+    separator (``cat <<'EOF' > notes.md``). Leading ``VAR=value`` dropped."""
+    before = command[:h.start].rsplit("\n", 1)[-1]
+    for sep in _SEPARATORS:
+        before = before.split(sep)[-1]
+    after = re.split(r"[;|&]", command[h.op_end:h.body_start], maxsplit=1)[0]
+    tokens = before.split() + after.split()
+    while tokens and "=" in tokens[0] and not tokens[0].startswith("="):
+        tokens = tokens[1:]
+    return tokens
+
+
+def _sink_target(tokens: List[str]) -> Optional[str]:
+    """The file a ``cat``/``tee`` heredoc writes, or None (stdout, or more
+    than one file)."""
+    if not tokens:
+        return None
+    argv0 = tokens[0].rsplit("/", 1)[-1]
+    targets: List[str] = []
+    if argv0 == "cat":
+        for k, tok in enumerate(tokens[1:], 1):
+            m = re.match(r"^\d*>{1,2}\|?(.*)$", tok)
+            if m:
+                name = m.group(1) or (tokens[k + 1] if k + 1 < len(tokens) else "")
+                targets.append(name)
+    elif argv0 == "tee":
+        targets = [t for t in tokens[1:] if not t.startswith(("-", ">", "<"))]
+    targets = [t.strip("\"'") for t in targets if t]
+    return targets[0] if len(targets) == 1 else None
+
+
+def _is_text_heredoc(command: str, h: Heredoc) -> bool:
+    """True when heredoc ``h`` is prose by where it goes, whatever else the
+    command runs: ``cat > notes.md`` / ``tee NOTES.txt`` (a text file the rest
+    of the command never names again, so it is not then sourced or run), or a
+    commit/PR message read from stdin (``git commit -F -``, ``gh pr create
+    --body "$(cat <<'EOF'``). Unlike the general sink rule, an interpreter
+    elsewhere in the command does not make this body live: nothing hands a
+    text file or a commit message to it."""
+    tokens = _opener_tokens(command, h)
+    if not tokens:
+        return False
+    argv0 = tokens[0].rsplit("/", 1)[-1]
+    if argv0 in ("git", "gh"):
+        texty = _GIT_MESSAGE_SUBCOMMANDS if argv0 == "git" else _GH_TEXT_SUBCOMMANDS
+        if len(tokens) < 2 or tokens[1] not in texty:
+            return False
+        # Body is stdin (`-F -`, `--body-file -`) or the `$(cat` of an argument.
+        return tokens[-1].endswith("$(cat") or (
+            "-" in tokens and any(t in ("-F", "--file", "--body-file") for t in tokens)
+        )
+    if argv0 not in _HEREDOC_SINKS:
+        return False
+    target = _sink_target(tokens)
+    if not target:
+        return False
+    if target in _TEXT_DEVICES:
+        return True
+    name = target.rsplit("/", 1)[-1]
+    ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+    if ext not in _TEXT_FILE_EXTS:
+        return False
+    outside = _blank(command, [(x.body_start, x.body_end) for x in heredocs(command)])
+    # Named once (the redirect itself), and no glob that could pick it up.
+    return outside.count(name) == 1 and not re.search(r"\*[^\s;&|]*" + re.escape(ext) + r"\b", outside, re.I)

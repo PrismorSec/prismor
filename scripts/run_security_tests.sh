@@ -41,9 +41,16 @@ done
 pytest_targets=()
 for t in \
   tests/test_policies.py \
+  tests/test_change_control_rules.py \
+  tests/test_enforcement_floor.py \
+  tests/test_self_protection.py \
   tests/test_ratelimit.py \
+  tests/test_mcp_gateway.py \
   tests/test_hosted_eval.py \
   tests/test_cloak_secret_guard.py \
+  tests/test_cloak_hardening_1114.py \
+  tests/test_unwrap_decloak.py \
+  tests/test_transcripts.py \
   tests/test_egress_resolve.py \
   tests/test_mcp_gateway_connect_guard.py \
   tests/test_discover_workspace_mcp.py \

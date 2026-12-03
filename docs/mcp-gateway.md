@@ -1,7 +1,7 @@
 # MCP Gateway
 
 `prismor mcp-gateway` is a single MCP connector that fronts **all** of your MCP
-servers. Your agent (Claude Code, Cursor, Claude Desktop — any MCP client) is
+servers. Your agent (Claude Code, Grok Build (Cursor), Claude Desktop or any other MCP client) is
 configured with one MCP server: Prismor. The gateway aggregates your real
 servers behind it and becomes the enforcement point for every tool call:
 
@@ -19,6 +19,46 @@ servers behind it and becomes the enforcement point for every tool call:
 
 Zero per-framework code: any MCP-speaking agent gets coverage without a hook
 install or SDK adapter.
+
+## Identical-call circuit breaker
+
+Repeated calls can run up costs even when each call is allowed. Operators can
+limit identical calls to selected tools in a rolling 60-second window:
+
+```yaml
+version: "1.0"
+settings:
+  mcp_tool_repeat_limits:
+    jobs:                  # exact server name in the gateway config
+      get_status: 12       # exact upstream tool name; calls per session per minute
+rules:
+  - id: mcp-repeat-limit-exceeded
+    mode: enforce
+  - id: mcp-repeat-limit-unavailable
+    mode: enforce
+```
+
+This is off unless configured. Choose a limit above the tool's expected polling
+rate; unlisted tools are unaffected. `prismor policy show` lists effective limits
+and their policy layer; `prismor policy export` includes the configuration.
+Signed org settings take precedence over local settings, as with other controls.
+
+Calls count after security checks, approvals and argument redaction, immediately
+before forwarding. Upstream errors still count. Discovery, rejected calls and
+coding-agent hooks do not consume these slots. Mirrors use the same gate when
+their exact server/tool pair is configured. Observe mode and pause retain their
+usual behavior.
+
+The key includes the workspace, gateway session, server, tool and a hash of the
+forwarded arguments. Object-key order and JSON-RPC request IDs do not change the
+count. Argument values and array order do. The admission store keeps hashes, not
+raw arguments; ordinary event logging is unchanged. Counts survive a restart
+with the same session and stay local when security evaluation is hosted.
+
+Excess calls are blocked before forwarding, with a retry time. Wait for capacity;
+do not change inputs or sessions to evade the limit. If accounting is unavailable,
+ask the operator to restore the store or fix the configuration. This catches
+exact repetition, not loops that continually change their inputs or sessions.
 
 ## Quick start
 
@@ -56,7 +96,7 @@ prismor mcp-gateway uninstall     # restores the original .mcp.json
 ```
 
 `--all` migrates every config `prismor discover` can find — Claude Desktop,
-Cursor, Windsurf, VS Code, Cline — not just the workspace's own `.mcp.json`.
+Grok Build (Cursor), Windsurf, VS Code, Cline — not just the workspace's own `.mcp.json`.
 It handles any JSON config declaring servers under `mcpServers` or `servers`
 (VS Code's spelling), preserves everything outside that block verbatim, and
 writes a `.bak` alongside each file before changing it.
@@ -168,6 +208,18 @@ reviewed, so a tool the server adds later stays off until you turn it on.
 - `timeout` is how many seconds a tool call to this server may take (default
   300).
 
+### Stopping idle servers
+
+Each agent session starts its own gateway, and the gateway starts every server
+behind it, so servers that are rarely called still hold memory in every open
+session. `"idleTimeout": 900` on a stdio server stops it after 900 seconds
+without a request. While it is stopped, the gateway answers `tools/list` (and
+the other list calls) from the server's last reply. The next call starts the
+server again and repeats the client's handshake, which adds the server's start
+time to that one call. `--idle-timeout SECONDS` sets the same value for every
+server that does not set its own. It is off by default. Leave it off for a
+server that keeps state between calls, such as an open browser.
+
 Five more keys on a server entry:
 
 - `forwardHeaders: ["X-Request-Id"]` copies those headers from the caller's
@@ -190,6 +242,83 @@ Five more keys on a server entry:
   `Mcp-Session-Id`, for servers that reject sessions. By default it keeps the
   session and, when the server says it expired (HTTP 404), opens a new one and
   retries once.
+
+A local (stdio) server does not get the gateway's whole environment. It starts
+with the variables it needs to run (`PATH`, `HOME`, locale, temp dirs, proxy
+and CA-bundle settings, `npm_config_*`, `UV_*`), plus the entry's own `env`.
+Cloud keys and tokens in your shell stay out. Two keys change this:
+
+- `envPassthrough: ["GITHUB_TOKEN"]` also passes those variables from the
+  gateway's environment.
+- `inheritEnv: true` passes the full environment, as before this change.
+
+If a server that worked before now fails to authenticate, it was reading a
+token from your shell: name it in `envPassthrough` or move it into `env`.
+
+Servers named on the command line (`--upstream`, `--server`) keep the full
+environment: the host passes that server's `env` to the gateway process, and
+there is no config entry to set `envPassthrough` in.
+
+## Tool decision webhook
+
+A server entry's `toolWebhook` makes the gateway ask your own server about each
+call before it runs. With `after: true` it also asks after the call, before the
+model sees the result. Hosted endpoints get this from the console (*MCP Hub* →
+endpoint → *Tool decision webhook*), which sends it on every server of the
+endpoint. In a local config it looks like this:
+
+```json
+"toolWebhook": {"url": "https://hooks.example.com/prismor", "secret": "whsec_...",
+                "timeoutMs": 3000, "fallback": "block", "after": false}
+```
+
+The gateway POSTs JSON to the URL:
+
+```json
+{"event": "tool.before", "delivery_id": "whd_...", "created_at": "...",
+ "data": {"endpoint_id": "...", "session_id": "...", "subject": "user:...",
+          "client": "claude-code", "server": "github", "tool": "create_issue",
+          "arguments": {...}}}
+```
+
+A `tool.after` request also carries `data.result`, the MCP result after
+Prismor's redaction. Your server answers with HTTP 200 and one of these:
+
+| Reply | Effect |
+|---|---|
+| `{"action": "continue"}` | The call runs (or the result goes to the model). |
+| `{"action": "block", "message": "..."}` | The call is refused, or the result withheld. The agent reads your message. |
+| `{"action": "continue", "override": {"arguments": {...}}}` | Before only: the server runs with these arguments. |
+| `{"action": "continue", "override": {"result": {"content": [...]}}}` | After only: the model gets this result. |
+
+- **Fallback.** `fallback` (`block` or `continue`) is required. It applies when
+  there is no reply within `timeoutMs` (100 to 5000, default 3000; this is a
+  limit on the whole request), a status other than 200, a reply that is not one
+  of the shapes above or is over 64 KB, a redirect, a network error, or a URL
+  that resolves to a private or internal address. A failed request is never
+  retried, because it holds up the tool call. A config that is broken (for
+  example, one with no URL) fails every call to its fallback.
+- **Signing.** Requests are signed the same way as the console's other
+  webhooks. Each one has the headers `X-Prismor-Event` (`tool.before` or
+  `tool.after`), `X-Prismor-Delivery`, `X-Prismor-Timestamp` and
+  `X-Prismor-Signature: v1=hex(HMAC_SHA256(secret, "<timestamp>.<raw body>"))`.
+  Verify the signature with a timing-safe compare, and reject a timestamp more
+  than 300 seconds old.
+- **Order.** The webhook runs first, then Prismor's own policy judges the
+  arguments that will actually run, so an override cannot get around a rule.
+  The webhook therefore also sees calls that Prismor then blocks. After the
+  call, Prismor screens the result your webhook returned. Tools the endpoint
+  hides are never sent to the webhook.
+- **Activity.** Every decision is logged on the call as rule `tool-webhook`.
+  The title gives the outcome: `continue`, `override arguments`,
+  `override result`, `block`, or `fallback block (timeout)` with the reason.
+  Blocks show as blocked, and every other outcome as allowed.
+- **Pause.** While Prismor is paused, a webhook block is logged but not
+  enforced, the same as Prismor's own denies. Overrides still apply.
+- **Addresses.** The URL must be `https` and resolve to a public address. The
+  gateway connects to the address it checked. For a receiver on your own
+  machine, `PRISMOR_TOOL_WEBHOOK_ALLOW_PRIVATE=1` allows `http` and private
+  addresses. Hosted endpoints never set it.
 
 ## Signing in to OAuth servers
 
@@ -435,6 +564,13 @@ defaults (`mcp__*__send_email`), org tool denies, tool-tag rules pushed from
 the control plane, and the console's tool inventory. One gateway process is
 one Prismor session; the trifecta ledger spans your whole agent session.
 
+## Allowing only known servers
+
+Set [`settings.mcp_servers`](mcp-allowlist.md) to allow
+servers by URL, package or exact command. The gateway checks each server before
+it starts the process or connects, so a server that is not on the list never
+runs. The `prismor_gateway_status` tool gives the reason.
+
 ## Tool definitions are checked before the model reads them
 
 A tool's description and input schema are instructions the model follows, and
@@ -496,6 +632,11 @@ call event. They feed tool-tag classification *below* the explicit org map:
 an admin's tag always wins over a server's self-declaration. See
 [Tool Tags](tool-tags.md).
 
+A server can declare a [contract](tool-contracts.md) the same way, under
+`_meta.prismor.contract`: what the tool's result does to the session label and
+what a call requires of it. It is validated like a policy contract, applies
+only to the tool it is declared on, and ranks below the org's own contracts.
+
 ## Governing tools (admins)
 
 Beyond blocking a whole server, an admin can turn off **individual tools** —
@@ -522,13 +663,17 @@ For a step-by-step walkthrough of the console side, from adding a server to
 an agent calling it, see [MCP Hub](mcp-hub.md).
 
 ```
-<your org's endpoint>/mcp/<key>
+POST <your org's endpoint>/mcp
+Authorization: Bearer <key>
 ```
 
-The console shows the URL once, as a ready-to-run Claude Code command
-(`claude mcp add --transport http prismor <url>`) or as the `.mcp.json` block any
-MCP client reads. The key in the URL *is* the credential: anyone with it can call
-the endpoint's tools, so store it like a secret.
+The console shows the key once, as a ready-to-run Claude Code command
+(`claude mcp add --transport http prismor <endpoint>/mcp --header "Authorization: Bearer <key>"`)
+or as the `.mcp.json` block any MCP client reads. The key *is* the credential:
+anyone with it can call the endpoint's tools, so store it like a secret. It goes
+in a header so it stays out of access logs, shell history and screenshots of
+the URL. Older URLs with the key in the path (`<endpoint>/mcp/<key>`) keep
+working, for clients that can't send headers.
 
 - **Servers.** Remote (HTTPS) servers are called from Prismor's side, and `npx` /
   `uvx` servers run there too, so nothing runs on the laptop. A server that needs

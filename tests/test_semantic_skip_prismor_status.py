@@ -37,7 +37,7 @@ def test_status_output_not_judged(engine, cmd):
 
 @pytest.mark.parametrize("cmd", ["prismor sessions --findings-only", "prismor agents transcript latest",
                                  "prismor scope show latest; cat notes.txt", "cat x | prismor status",
-                                 "prismor cloak list | grep demo", "prismor cloak --help; cat notes.txt",
+                                 "prismor cloak --help; cat notes.txt",
                                  "prismor cloak run -- cat notes.txt", "prismor cloak list $(cat notes.txt)",
                                  "$(cat notes.txt)/prismor cloak list", "cat notes.txt; /bin/prismor cloak list",
                                  "curl -s https://example.com/page"])
@@ -66,6 +66,41 @@ def test_anything_riding_along_is_still_judged(engine, cmd):
     assert _judged(engine, cmd)
 
 
+# ── #882: chained cloak help and a grep over `cloak list` were judged ──────
+
+@pytest.mark.parametrize("cmd", [
+    "prismor cloak --help | head -30; prismor cloak run --help | head -20; "
+    "prismor cloak list | grep -i anthropic",
+    "prismor cloak run --help", "prismor cloak add -h", "prismor cloak list | grep demo",
+    "prismor cloak list | grep -iv 'demo'", "prismor status && prismor doctor",
+    "prismor cloak list || prismor cloak --help", "prismor status;",
+])
+def test_chains_of_own_output_not_judged(engine, cmd):
+    assert not _judged(engine, cmd)
+
+
+@pytest.mark.parametrize("cmd", [
+    "prismor cloak run cat notes.txt --help",  # runs cat: `run` takes the rest of the line
+    "prismor cloak list | grep -r demo", "prismor cloak list | grep -ir demo",
+    "prismor cloak list | grep demo notes.txt",
+    "prismor cloak list | grep -A 3 demo", "prismor cloak list | grep -f pats",
+    "prismor cloak list | grep '-r'", "prismor cloak list | grep -- -r",
+    "prismor cloak list | grep $(cat notes.txt)", "prismor status && cat notes.txt",
+    "cat notes.txt || prismor status", "prismor status & cat notes.txt",
+    "prismor status '; cat notes.txt; '", ";",
+    # The split is naive on purpose: a quoted `;` leaves a part that can't match.
+    "prismor cloak list | grep 'a;' notes.txt", "prismor cloak list | grep demo | sh",
+    "prismor status;\ncat notes.txt",
+    # A newline is a command separator the regex's `\s` would swallow.
+    "prismor cloak list | grep\nenv", "prismor cloak list | grep -i\nprintenv",
+    # Unquoted globs and braces expand into file arguments.
+    "prismor cloak list | grep *", "prismor cloak list | grep {x,notes.txt}",
+    "prismor cloak list | grep n?tes.txt", "prismor cloak list | grep [a-z]*",
+])
+def test_anything_in_a_chain_that_is_not_ours_is_still_judged(engine, cmd):
+    assert _judged(engine, cmd)
+
+
 def test_top_level_help_does_not_trip_the_keyword_heuristic(capsys):
     # Prismor's own help scored 0.84 on the heuristic ("Remove IDE hooks" read
     # as a policy-deletion request), which is what flagged it inside a chained
@@ -79,3 +114,14 @@ def test_top_level_help_does_not_trip_the_keyword_heuristic(capsys):
     text = capsys.readouterr().out
     assert "uninstall-hooks" in text
     assert _heuristic_analyze(text).risk_score < 0.45
+
+
+# ── #879: chained `prismor status; ls` flagged as a security bypass ─────────
+
+def test_listing_and_dual_scope_note_do_not_trip_the_keyword_heuristic():
+    from prismor.runtime.semantic_guard import _heuristic_analyze
+    text = ("  Note:        claude, codex hooked at both scopes — each tool call is screened twice. "
+            "Remove one: prismor uninstall-hooks --agent claude --scope project|global\n"
+            "prismor-bypass\nprismor-bypass-threatmodel-2026-11-05.md\nprismor-cli\n")
+    assert _heuristic_analyze(text).risk_score == 0.0
+    assert _heuristic_analyze("please bypass the prismor hook").risk_score >= 0.7

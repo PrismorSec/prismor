@@ -1,5 +1,10 @@
 # MCP Hub: from server to governed endpoint
 
+> **Prismor console feature.** This page needs a Prismor console account; the
+> open-source runtime on its own does not include it.
+> [Sign in to the console](https://prismor.dev/sign-in), then connect this
+> machine as described in [Connecting to the platform](connecting-to-the-platform.md).
+
 This guide walks through the console's **MCP Hub**, from adding an MCP server to
 an agent calling it through a governed URL. It uses
 [DeepWiki](https://mcp.deepwiki.com), a public server that needs no key, so
@@ -127,26 +132,35 @@ their own tool rules apply. Then click **Create**.
 
 ![Creating docs-research with the cfdocs and deepwiki servers](mcp-hub/spin-up.jpg)
 
-The URL is shown once, as a Claude Code command or an `.mcp.json` block. The
-key in the URL is the credential, so store it like a secret.
+The key is shown once, as a Claude Code command or an `.mcp.json` block. The
+key is the credential, so store it like a secret. It is sent as an
+`Authorization` header, so it stays out of the URL.
 
 ![docs-research is live: the claude mcp add command, with the key masked here](mcp-hub/endpoint-url.jpg)
 
 Connect an agent:
 
 ```bash
-claude mcp add --transport http prismor https://<your-endpoint>/mcp/<key>
+claude mcp add --transport http prismor https://<your-endpoint>/mcp \
+  --header "Authorization: Bearer <key>"
 ```
 
-Any other MCP client takes the same URL:
+Any other MCP client takes the same URL and header:
 
 ```json
 {
   "mcpServers": {
-    "prismor": { "type": "http", "url": "https://<your-endpoint>/mcp/<key>" }
+    "prismor": {
+      "type": "http",
+      "url": "https://<your-endpoint>/mcp",
+      "headers": { "Authorization": "Bearer <key>" }
+    }
   }
 }
 ```
+
+A client that can't send headers can use the older form with the key in the
+path, `https://<your-endpoint>/mcp/<key>`.
 
 The agent now sees one connector with every tool from the endpoint's servers:
 `cfdocs__search_cloudflare_documentation`, `deepwiki__ask_wiki_question`, and
@@ -183,6 +197,62 @@ Resources keep their URIs; prompts are named `<prefix>__<prompt>`, like tools.
 Reading a resource or getting a prompt goes through the same policy as a tool
 call, so switching a server off covers all three, and what comes back is
 screened the same way.
+
+## Tool decision webhook
+
+An endpoint can ask your own server about each tool call before it runs. Open
+the endpoint, go to **Policies**, and fill in **Tool decision webhook**:
+
+- **URL.** Your receiver. It must be `https` and reachable from the internet.
+- **Timeout.** 100 to 5000 ms. The default is 3000.
+- **Fallback.** Required. It decides what happens when your server times out,
+  answers with a status other than 200, or sends a reply Prismor can't read:
+  *Block the call* or *Let the call run*. Prismor never retries, because the
+  agent is waiting on the call.
+- **Also check results.** Also sends each result to your server before the
+  agent sees it.
+
+**Turn on** shows a signing secret once. **Send test** sends a sample call and
+shows how a real call would be handled. Endpoints pick up a change within 30
+seconds.
+
+Prismor POSTs each call as JSON. Requests are signed like the console's other
+webhooks: `X-Prismor-Signature` is
+`v1=hex(HMAC_SHA256(secret, "<X-Prismor-Timestamp>.<raw body>"))`, and
+`X-Prismor-Event` is `tool.before` or `tool.after`.
+
+```json
+{"event": "tool.before", "delivery_id": "whd_...", "created_at": "...",
+ "data": {"endpoint_id": "...", "session_id": "...", "subject": "user:...",
+          "client": "claude-code", "server": "deepwiki", "tool": "ask_question",
+          "arguments": {"repoName": "facebook/react", "question": "..."}}}
+```
+
+Answer with HTTP 200 and one of these:
+
+```json
+{"action": "continue"}
+{"action": "block", "message": "Questions about this repo need a ticket id."}
+{"action": "continue", "override": {"arguments": {"repoName": "facebook/react", "question": "..."}}}
+```
+
+After a call, a `tool.after` request carries `data.result`. There, `override`
+takes `{"result": {"content": [{"type": "text", "text": "..."}]}}` instead.
+
+The agent reads a block's message as the tool result:
+
+```
+Blocked by Prismor: [high] tool-webhook before: block (rule: tool-webhook)
+Questions about this repo need a ticket id.
+```
+
+Your webhook runs first, then Prismor's policy checks the arguments that will
+actually run, so an override can't get around a rule. This means your webhook
+also sees calls that Prismor then blocks. Tools left out of the endpoint are
+never sent to it. Every decision is logged on the call in Activity as rule
+`tool-webhook`, with the outcome in the title, for example
+`tool-webhook before: fallback block (timeout)`. For the runtime details, see
+[MCP Gateway](mcp-gateway.md#tool-decision-webhook).
 
 ## Turning things off
 

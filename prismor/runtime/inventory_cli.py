@@ -151,6 +151,6 @@ def _emit(rows, sink_names, settings, *, report: bool, workspace: Path) -> None:
         # along; an inventory-only report would wipe the device's Shadow AI view.
         # One report per scan; rows past the console's batch cap are dropped.
         from prismor.runtime.discover import build_report, send_report
-        legacy = build_report(workspace)
+        legacy = build_report(workspace, blind_spots=True)
         legacy["inventory"] = rows[:_REPORT_INVENTORY_CAP]
         send_report(legacy)
