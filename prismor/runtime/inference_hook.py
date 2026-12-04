@@ -54,6 +54,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
+from prismor.runtime.canary import agent_view
 from prismor.runtime.policy_engine import InMemoryTaintStore
 from prismor.runtime.principal import resolve_subject
 from prismor.runtime.runtime import evaluate_tool_call
@@ -871,6 +872,7 @@ def _reason_for(finding: Dict[str, Any]) -> str:
     deliberately left out — it is the matched secret or card number, and this
     string is shown to the end user and logged by the provider. The rule id
     rides along in brackets so an admin can find the rule from a screenshot."""
+    finding = agent_view(finding)
     category = str(finding.get("category") or "")
     rule = finding.get("ruleId")
     what, todo = _CATEGORY_TEXT.get(category, ("", ""))

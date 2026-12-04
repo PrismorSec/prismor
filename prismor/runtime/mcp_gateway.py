@@ -51,6 +51,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from prismor.runtime.canary import agent_view
 from prismor.runtime.hooks import _extract_mcp_response_text, _mcp_endpoint_meta
 from prismor.runtime.tui_format import safe_text as _safe_text
 from prismor.runtime import tool_webhook as _tool_webhook
@@ -2545,6 +2546,7 @@ def _fetched_text_slots(method: str, result: Any) -> List[Dict[str, Any]]:
 
 def _blocked_result(prefix: str, blocking: Dict[str, Any],
                     unblock: str = "", include_evidence: bool = True) -> Dict[str, Any]:
+    blocking = agent_view(blocking)
     parts = [f"{prefix}: [{blocking.get('severity', 'high')}] "
              f"{blocking.get('title', 'policy violation')}"]
     if blocking.get("ruleId"):

@@ -47,6 +47,7 @@ See docs/copilot-studio.md.
 """
 from __future__ import annotations
 
+from prismor.runtime.canary import agent_view
 from prismor.runtime.ratelimit import Scope as RateScope
 
 import base64
@@ -426,6 +427,7 @@ def to_events(body: Any, user_messages: str = "user",
 def to_response(blocking: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if blocking is None:
         return {"blockAction": False}
+    blocking = agent_view(blocking)
     category = str(blocking.get("category") or "")
     return {
         "blockAction": True,

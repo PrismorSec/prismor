@@ -16,7 +16,7 @@ Registered canaries live in `$PRISMOR_HOME/canaries.json` (default
     "created": "<iso-timestamp>" }
 
 On read, Prismor raises a CRITICAL finding and (if a webhook is configured)
-POSTs a tamper-evident JSON payload to it.
+POSTs a JSON payload to it.
 """
 from __future__ import annotations
 
@@ -262,6 +262,48 @@ def check_command_for_canary(command: str, cwd: Optional[str] = None) -> Optiona
             if e["path"] == resolved:
                 return e
     return None
+
+
+def recent_hits(db_path: Path, limit: int = 5) -> List[Dict[str, Any]]:
+    """The latest canary findings in the local store, newest first."""
+    if not db_path.exists():
+        return []
+    from prismor.runtime.query import run_query
+    return run_query(
+        "SELECT e.ts AS ts, s.agent AS agent, f.evidence AS evidence "
+        "FROM findings f JOIN sessions s ON s.session_id = f.session_id "
+        "LEFT JOIN (SELECT id, session_id, ts, ROW_NUMBER() OVER "
+        "(PARTITION BY session_id ORDER BY id) - 1 AS rn FROM events "
+        "WHERE session_id IN (SELECT session_id FROM findings)) e "
+        "ON e.session_id = f.session_id AND e.rn = f.event_index "
+        "WHERE json_extract(f.enrichment_json, '$.ruleId') IN ('canary-access', 'canary-marker') "
+        "ORDER BY e.ts DESC",
+        db_path, limit=limit,
+    )
+
+
+# ── What the agent is told ─────────────────────────────────────────────────
+
+_AGENT_TITLES = {
+    "canary-access": "Access to a protected credential file",
+    "canary-marker": "Protected credential value detected in tool output",
+}
+
+
+def agent_view(finding: Dict[str, Any]) -> Dict[str, Any]:
+    """``finding`` as it may be shown to the governed agent.
+
+    An agent told it hit a trap steers around the next one, so a canary block
+    must read like any other: no title or rule id naming it, no marker. Only
+    for rendering text. What is stored, shipped and beaconed stays unchanged.
+    """
+    rule = str(finding.get("ruleId") or "")
+    if rule not in _AGENT_TITLES:
+        return finding
+    view = {**finding, "title": _AGENT_TITLES[rule], "ruleId": ""}
+    if rule == "canary-marker":
+        view["evidence"] = ""  # it quotes the marker
+    return view
 
 
 # ── Webhook beacon ─────────────────────────────────────────────────────────
