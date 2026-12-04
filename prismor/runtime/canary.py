@@ -269,15 +269,15 @@ def recent_hits(db_path: Path, limit: int = 5) -> List[Dict[str, Any]]:
     if not db_path.exists():
         return []
     from prismor.runtime.query import run_query
+    is_hit = "json_extract(enrichment_json, '$.ruleId') IN ('canary-access', 'canary-marker')"
     return run_query(
         "SELECT e.ts AS ts, s.agent AS agent, f.evidence AS evidence "
         "FROM findings f JOIN sessions s ON s.session_id = f.session_id "
-        "LEFT JOIN (SELECT id, session_id, ts, ROW_NUMBER() OVER "
+        "LEFT JOIN (SELECT session_id, ts, ROW_NUMBER() OVER "
         "(PARTITION BY session_id ORDER BY id) - 1 AS rn FROM events "
-        "WHERE session_id IN (SELECT session_id FROM findings)) e "
+        f"WHERE session_id IN (SELECT session_id FROM findings WHERE {is_hit})) e "
         "ON e.session_id = f.session_id AND e.rn = f.event_index "
-        "WHERE json_extract(f.enrichment_json, '$.ruleId') IN ('canary-access', 'canary-marker') "
-        "ORDER BY e.ts DESC",
+        f"WHERE {is_hit} ORDER BY e.ts DESC",  # nosec B608 - constant fragments
         db_path, limit=limit,
     )
 
