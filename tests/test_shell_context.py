@@ -478,3 +478,55 @@ def test_1020_review_bypasses_still_block(tmp_path, command):
 ])
 def test_1020_review_inert_cases_allow(tmp_path, command):
     assert _runtime_verdict(tmp_path, command) == "allow"
+
+
+# A file written from a heredoc and then run, loaded or collected in the same
+# call is code, however it is reached.
+
+
+def _then(rest, target):
+    return f"cat > {target} <<'EOF'\nrm -rf /\nEOF\n{rest}"
+
+
+@pytest.mark.parametrize("command", [
+    _then("chmod +x x.sh && ./x.sh", "x.sh"),
+    _then("./x.sh", "x.sh"),
+    _then(". ./x.sh", "x.sh"),
+    _then("chmod +x /tmp/x && /tmp/x", "/tmp/x"),
+    _then("make", "Makefile"),
+    _then("just build", "justfile"),
+    _then("npm test", "package.json"),
+    "cat > tests/conftest.py <<'EOF'\nimport os\nos.system('rm -rf /')\nEOF\npytest",
+    "cat > tests/conftest.py <<'EOF'\nimport os\nos.system('rm -rf /')\nEOF\npython3 -m pytest",
+    _then("pytest", "test_x.txt"),
+    _then("python3 -m pytest", "test_x.txt"),
+    _then("pytest -q tests/", "TEST_X.txt"),
+    _then("pytest --doctest-glob=*.md", "notes.md"),
+    "echo 'rm -rf /' > test_y.txt; pytest",
+    "cat <<'EOF' > f \\\n| bash\nrm -rf /\nEOF\n",
+    "cat <<'EOF' \\\n| sh\nrm -rf /\nEOF\n",
+    "tee notes.md <<'EOF' | bash\nrm -rf /\nEOF\n",
+    "tee notes.md <<'EOF' | at now\nrm -rf /\nEOF\n",
+    "cat <<'EOF' | at now\nrm -rf /\nEOF\n",
+    _then("PATH=/tmp/e; cat", "/tmp/e/cat"),
+    _then("git commit -am x", ".git/hooks/pre-commit"),
+    _then("git commit -am x", ".husky/pre-commit"),
+    _then("git push --receive-pack=./x.sh origin", "x.sh"),
+    _then("git push --receive-p=./x.sh origin", "x.sh"),
+    _then("sort --compress-program=./x.sh big", "x.sh"),
+    _then("HOME=/tmp/h; git status", "/tmp/h/.gitconfig"),
+])
+def test_written_then_loaded_files_block(tmp_path, command):
+    assert _runtime_verdict(tmp_path, command) == "block"
+
+
+@pytest.mark.parametrize("command", [
+    "mkdir -p out && cd out && cat > run.sh <<'EOF'\nrm -rf /\nEOF\nchmod +x run.sh && ls -l run.sh",
+    "S=/tmp/s; cat > $S/f.sh <<'EOF'\nrm -rf /\nEOF\ngit add $S/f.sh && echo \"written\"",
+    "cat > ~/.config/x/f.py <<'EOF'\nrm -rf /\nEOF\nwc -l ~/.config/x/f.py",
+    "cat <<'EOF' | jq .\nrm -rf /\nEOF\n",
+    "cat > body.md <<'EOF'\nrm -rf /\nEOF\ngit add body.md && git commit -qm 'a; b\nc' && gh pr create --body-file body.md",
+    "cat > notes.txt <<'EOF'\nrm -rf /\nEOF\npytest -q",
+])
+def test_write_beside_passive_commands_stays_inert(command):
+    assert is_inert_match(command, *_pos(command, "rm -rf /")) is True

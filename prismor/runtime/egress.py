@@ -469,6 +469,10 @@ def _strip_heredoc_bodies(command: str) -> str:
         m = _HEREDOC_OPEN_RE.search(lines[i])
         i += 1
         if m:
+            # A backslash-continued opener line is still command, not body.
+            while i < len(lines) and (len(out[-1]) - len(out[-1].rstrip("\\"))) % 2:
+                out.append(lines[i])
+                i += 1
             word = m.group(2)
             while i < len(lines) and lines[i].strip() != word:
                 i += 1
