@@ -235,6 +235,11 @@ class Heredoc(NamedTuple):
     expands: bool  # unquoted delimiter: the shell expands the body
 
 
+def _continues(line: str) -> bool:
+    """``line`` ends in an unescaped backslash, so the shell joins the next one."""
+    return (len(line) - len(line.rstrip("\\"))) % 2 == 1
+
+
 def heredocs(command: str) -> List[Heredoc]:
     """Every closed heredoc, left to right. A ``<<`` inside another's body
     is body text, not an opener. This is the one heredoc grammar; the
@@ -244,13 +249,16 @@ def heredocs(command: str) -> List[Heredoc]:
     for m in _HEREDOC_OPEN.finditer(command):
         if m.start() < pos:
             continue
+        body = m.end()
+        while _continues(command[:body - 1]):
+            body = command.find("\n", body) + 1 or len(command)
         close = re.compile(
             r"^\s*" + re.escape(m.group("d")) + r"\s*$", re.M
-        ).search(command, m.end())
+        ).search(command, body)
         if close is None:
             continue
         out.append(Heredoc(
-            m.start(), m.end("op"), m.end(), close.start(), close.end(),
+            m.start(), m.end("op"), body, close.start(), close.end(),
             not m.group("q"),
         ))
         pos = close.end()
@@ -283,6 +291,21 @@ _TEXT_DEVICES = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"
 _REDIRECT_RE = re.compile(r"\d*(?:&>>?|>>?\|?)\s*(&\s*\d+|&-|[^\s;&|<>]+)")
 
 
+_PYTEST_WORD_RE = re.compile(r"(?<![\w.-])(?:pytest|py\.test)(?![\w.-])([^\n;&|]*)")
+
+
+def _pytest_collects(name: str, command: str) -> bool:
+    """True when ``command`` runs pytest in a way that can execute the text file
+    ``name``: ``test*.txt`` is collected as a doctest by default, and any option
+    beyond ``-qvxs`` (``--doctest-glob``, ``-c``, ``-p``) can widen that."""
+    runs = _PYTEST_WORD_RE.findall(re.sub(r"['\"\\]", "", command))
+    if not runs:
+        return False
+    if re.fullmatch(r"test.*\.txt", name, re.I):
+        return True
+    return any(w.startswith("-") and not re.fullmatch(r"-[qvxs]+", w) for args in runs for w in args.split())
+
+
 def _redirects_to_text(segment: str, command: str) -> bool:
     """True when every output redirect in ``segment`` targets a text sink: a
     file descriptor, /dev/null and friends, or a prose/data file (by extension)
@@ -298,7 +321,7 @@ def _redirects_to_text(segment: str, command: str) -> bool:
         ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
         if ext not in _TEXT_FILE_EXTS:
             return False
-        if command.count(name) != 1:
+        if command.count(name) != 1 or _pytest_collects(name, command):
             return False
     return True
 
@@ -454,6 +477,10 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
                 segment = segment.split(sep)[-1]
             tokens = segment.split()
             if not (bool(tokens) and tokens[0].rsplit("/", 1)[-1] in _HEREDOC_SINKS):
+                return False
+            # No interpreter named is not enough: `./x.sh`, `. x.sh`, `make` and
+            # `pytest` all run what was just written.
+            if not (_only_passive_commands(command, hdocs) or _is_unexecuted_file_heredoc(command, hdocs)):
                 return False
             if h.expands:
                 body = command[h.body_start:h.body_end]
@@ -1138,6 +1165,10 @@ def _is_text_heredoc(command: str, h: Heredoc) -> bool:
         )
     if argv0 not in _HEREDOC_SINKS:
         return False
+    # `tee notes.md <<EOF | bash`: the body also goes down the pipe.
+    after = re.split(r";|&&|\|\|", command[h.op_end:h.body_start], maxsplit=1)[0]
+    if re.search(r"(?<!>)\|", after):
+        return False
     target = _sink_target(tokens)
     if not target:
         return False
@@ -1148,6 +1179,8 @@ def _is_text_heredoc(command: str, h: Heredoc) -> bool:
     if ext not in _TEXT_FILE_EXTS:
         return False
     outside = _blank(command, [(x.body_start, x.body_end) for x in heredocs(command)])
+    if _pytest_collects(name, outside):
+        return False
     # Named once (the redirect itself), and no glob that could pick it up.
     return outside.count(name) == 1 and not re.search(r"\*[^\s;&|]*" + re.escape(ext) + r"\b", outside, re.I)
 
@@ -1202,7 +1235,7 @@ def _is_unexecuted_file_heredoc(command: str, hdocs: List[Heredoc]) -> bool:
         stem, ext = os.path.splitext(name.lower())
         # A `.py` file is only safe as a test module nothing collects here:
         # conftest.py, setup.py and friends load themselves.
-        if ext not in _WRITTEN_EXTS or (
+        if ext not in _WRITTEN_EXTS or _pytest_collects(name, "\n".join(rest)) or (
             ext == ".py" and (not stem.startswith("test_") or any(r.group("py") for r in runs))
         ):
             return False
@@ -1211,6 +1244,73 @@ def _is_unexecuted_file_heredoc(command: str, hdocs: List[Heredoc]) -> bool:
         if any(re.search(named, seg, re.I) for seg in rest):
             return False
     return bool(targets)
+
+
+# One word that substitutes nothing but a plain variable.
+_PASSIVE_WORD = r"""(?:[^\s;&|<>()`$'"\\]|\$\{?[A-Za-z_]\w*\}?|'[^']*'|"(?:[^"$`\\]|\$\{?[A-Za-z_]\w*\}?)*")+"""
+_PASSIVE_REDIRECT = r"(?:\d*>&\d|&>{1,2}[ \t]*" + _PASSIVE_WORD + r"|\d*>{1,2}[ \t]*" + _PASSIVE_WORD + r")"
+# Commands that read, move or list files and never run one. Bare names only:
+# `./cat` is whatever was just written. PATH and friends change what a name means.
+_PASSIVE_COMMAND_RE = re.compile(
+    r"(?:set[ \t]+(?:-e|-u|-eu|-euo[ \t]+pipefail|-o[ \t]+pipefail)"
+    r"|(?!(?:PATH|ENV|BASH_ENV|HOME|SHELL|VISUAL|BROWSER|PS\d|\w*PAGER|\w*EDITOR|(?:LD|DYLD|GIT|GH|XDG)_\w*)=)[A-Za-z_]\w*=(?:" + _PASSIVE_WORD + r")?"
+    r"|(?:(?:cat|tee|mkdir|cd|ls|wc|head|tail|grep|jq|sort(?![^\n;&|]*--com)|echo|chmod|touch|rm|pbcopy|true"
+    r"|git(?:[ \t]+-C[ \t]+" + _PASSIVE_WORD + r")?[ \t]+(?:add|status|diff|log|show|commit|push|fetch|branch|rev-parse)"
+    r"(?![^\n;&|]*--(?:exe|rec|upl|ext))"
+    r"|gh[ \t]+(?:pr|issue)[ \t]+(?:create|edit|comment|view|list|checks)|(?:prismor|immunity)[ \t]+(?:check|semantic-check|hook-dispatch)"
+    r"|printf(?![ \t]+-v))"
+    r"(?:[ \t]+(?:" + _PASSIVE_WORD + r"|" + _PASSIVE_REDIRECT + r")|[ \t]*" + _PASSIVE_REDIRECT + r")*)"
+    r")"
+)
+
+
+def _only_passive_commands(command: str, hdocs: List[Heredoc]) -> bool:
+    """True when nothing in ``command`` outside its heredoc bodies can run a
+    file: it only writes heredocs, or every simple command beside them is a
+    reader or lister that cannot reach what was written."""
+    cuts = [(h.start, h.op_end) for h in hdocs] + [(h.body_start, h.end) for h in hdocs]
+    outside = blank_keep_lines(command, cuts).replace("\\\n", "  ")
+    bare = _outside_quotes(outside, quoted_spans(outside))
+    edges = [0, *(i for m in re.finditer(r"&&|\|\||;|\n|(?<!>)\|", bare) for i in m.span()), len(outside)]
+    spans = [(a, b) for a, b in zip(edges[0::2], edges[1::2]) if outside[a:b].strip()]
+    parts = [outside[a:b].strip() for a, b in spans]
+    if not all(_PASSIVE_COMMAND_RE.fullmatch(p) for p in parts):
+        return False
+    if len(parts) <= len(hdocs) and all(p.split()[0] in _HEREDOC_SINKS for p in parts):
+        return True  # nothing runs beside the writes
+    if any(c in bare[a:b] for a, b in spans for c in "*?["):
+        return False
+    try:
+        argvs = [shlex.split(p) for p in parts]
+    except ValueError:
+        return False
+    git = any(argv[0] == "git" for argv in argvs)
+    runs, files = set(), set()
+    for part, argv in zip(parts, argvs):
+        if "=" in argv[0]:
+            if "$(" in part or "`" in part:
+                return False
+            continue
+        runs.add(argv[0].lower())
+        redirected = False
+        for word in argv[1:]:
+            op = re.match(r"\d*(?:&?>{1,2}&?)", word)
+            target = word[op.end():] if op else word
+            is_file = argv[0] in ("cat", "tee") or redirected or bool(op)
+            redirected = bool(op) and not target
+            if not target or target.startswith("-"):
+                continue
+            files.add(target.rsplit("/", 1)[-1].lower())
+            if is_file and ("$" in target or "~" in target):
+                return False
+            # `git commit` and `git status` run hooks and config programs, so
+            # beside git every file touched must be a plain, non-dot path.
+            if git and argv[0] not in ("git", "gh") and (is_file or argv[0] == "cd") and not (
+                target.isdigit() or target == "/dev/null" or re.fullmatch(_PLAIN_PATH + "/?", target)
+            ):
+                return False
+    # A command named like something written here is that file, found on PATH.
+    return not runs & files
 
 
 def _for_loop_inert(command: str, bare: str, spans, span_start: int, span_end: int) -> Optional[bool]:
