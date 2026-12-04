@@ -40,6 +40,15 @@ settings:
     - iam
     - reconnaissance
 
+  # What telemetry records about each decision (never affects one): how an ask
+  # was answered and by whom, whether a check ran before or after execution,
+  # the matched text (full capture only), the model's messages between tool
+  # calls (full capture only), and the Prismor version and hook that decided.
+  # An org's signed policy wins, then PRISMOR_TELEMETRY_EXTENDED_CAPTURE, then
+  # this. See docs/extended-capture.md.
+  telemetry:
+    extended_capture: true
+
   # ── Network egress control ───────────────────────────────────────────────
   # Where may an agent send data? Every network event (WebFetch/WebSearch,
   # remote MCP tool call) and every shell command is decomposed into concrete

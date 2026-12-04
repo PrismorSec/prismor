@@ -241,6 +241,12 @@ def build_record(
     # Compile scrubbers up front — used to sanitize the title in redacted mode
     # (and the detail in full mode below).
     scrubbers = _compile_scrubbers(scrub_patterns)
+    # Extended capture (capture.py): present only when the flag is on.
+    cap = extra.get("capture")
+    verdict = _verdict(finding)
+    if isinstance(cap, dict):
+        from prismor.runtime.enterprise import capture as _capture
+        verdict = _capture.honest_verdict(verdict, cap)
     # In redacted mode the title is sanitized to its static, non-sensitive form;
     # in full mode the raw title is kept (full capture already ships raw data),
     # but secret-shaped substrings are still scrubbed as defense-in-depth.
@@ -267,7 +273,7 @@ def build_record(
         "agent_name": extra.get("agent_name"),
         "mode": extra.get("mode"),
         "type": event_type,
-        "verdict": _verdict(finding),
+        "verdict": verdict,
         "severity": finding.get("severity"),
         "category": finding.get("category"),
         "rule_id": finding.get("ruleId"),
@@ -397,6 +403,13 @@ def build_record(
             record["risk_score"] = round(float(_judge["riskScore"]), 3)
         record["model"] = str(_judge.get("model") or "")[:80] or None
 
+    if isinstance(cap, dict):
+        record.update(_capture.record_fields(cap))
+        # What the rule matched is the user's text: full capture only. Its own
+        # field, so an oversized detail cannot take it down with it.
+        if full_capture and finding.get("matchedText"):
+            record["matched_text"] = scrub(str(finding["matchedText"]), scrubbers)[:_capture.MATCHED_TEXT_MAX]
+
     if full_capture:
         if finding.get("destHost"):
             record["dest_host"] = scrub(str(finding.get("destHost")), scrubbers)
@@ -501,6 +514,8 @@ def assert_redacted(record: Dict[str, Any]) -> None:
         return
     if "detail" in record:
         raise AssertionError("redacted telemetry record must not contain 'detail'")
+    if "matched_text" in record:
+        raise AssertionError("redacted telemetry record must not contain 'matched_text'")
     # matched_pattern must be policy text, never the captured evidence itself.
     # The evidence is hashed away; if the pattern ever equals what the hash was
     # computed from, the redaction boundary has been miswired upstream.

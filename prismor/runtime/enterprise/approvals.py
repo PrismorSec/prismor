@@ -388,6 +388,21 @@ def await_step_up(
 
     def _record(status: str, approval_id: Optional[str] = None, reason: Optional[str] = None,
                 approver: Optional[Dict[str, Any]] = None, rules: Optional[list] = None) -> None:
+        try:  # the answer, on the same session as the ask (telemetry only)
+            from pathlib import Path
+            from prismor.runtime import hook_trace
+            from prismor.runtime.enterprise.telemetry import _tool_use_id
+            answered = status in ("approved", "approved_redacted", "denied")
+            hook_trace.outcome(
+                getattr(decision, "engine", None),
+                decision="approved" if status.startswith("approved") else "denied" if status == "denied" else "blocked",
+                by="admin" if answered else "policy",
+                basis="approval_queue" if answered else f"approval_{status}"[:40],
+                rule=finding.get("ruleId"),
+                call={"tool_name": tool, "tool_use_id": _tool_use_id(event or {})},
+                workspace=Path.cwd(), agent=agent, session_id=session_id, subject=getattr(decision, "subject", None))
+        except Exception:
+            pass
         if status == "revoked_after_approval":
             _report_outcome(ident, approval_id, status, rules=rules, reason=reason, resource=resource)
         _audit_outcome(

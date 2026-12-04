@@ -154,6 +154,20 @@ FLOOR_NOTE = ("Floor rules still block (destructive commands, secret exfiltratio
 _DEFAULT_DURATION_SECONDS = 86400  # `prismor pause` auto-resumes after 24h unless --for overrides it
 
 
+def lifts_block(state: Optional[Dict[str, Any]], blocking: Dict[str, Any]) -> bool:
+    """Whether an active pause lets this block through. Pause silences policy,
+    not the floor: a forged or stale pause marker must never let an agent run
+    ``rm -rf /`` or rewrite Prismor itself."""
+    if state is None:
+        return False
+    from prismor.runtime.policy_engine import _NON_OVERRIDABLE_RULE_IDS, _SELF_PROTECTION_RULE_IDS
+    rid = str(blocking.get("ruleId") or "")
+    if rid in _NON_OVERRIDABLE_RULE_IDS:
+        # `pause --hard` lifts the floor, never the rules guarding Prismor.
+        return lifts_floor(state) and rid not in _SELF_PROTECTION_RULE_IDS
+    return True
+
+
 def set_paused(duration_seconds: Optional[int] = None, reason: str = "", by: str = "", hard: bool = False,
                floor: bool = False) -> Dict[str, Any]:
     """Write the pause marker. ``hard=True`` (from `prismor pause-hard`) pauses
