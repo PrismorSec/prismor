@@ -1252,12 +1252,13 @@ _PASSIVE_REDIRECT = r"(?:\d*>&\d|&>{1,2}[ \t]*" + _PASSIVE_WORD + r"|\d*>{1,2}[ 
 # Commands that read, move or list files and never run one. Bare names only:
 # `./cat` is whatever was just written. PATH and friends change what a name means.
 _PASSIVE_COMMAND_RE = re.compile(
-    r"(?:(?!(?:PATH|ENV|BASH_ENV|HOME|SHELL|VISUAL|BROWSER|\w*PAGER|\w*EDITOR|(?:LD|DYLD|GIT|GH|XDG)_\w*)=)[A-Za-z_]\w*=(?:" + _PASSIVE_WORD + r")?"
-    r"|(?:(?:cat|tee|mkdir|cd|ls|wc|head|tail|grep|jq|sort(?![^\n;&|]*--com)|echo|chmod|touch|rm|cp|mv|pbcopy|true"
+    r"(?:set[ \t]+(?:-e|-u|-eu|-euo[ \t]+pipefail|-o[ \t]+pipefail)"
+    r"|(?!(?:PATH|ENV|BASH_ENV|HOME|SHELL|VISUAL|BROWSER|PS\d|\w*PAGER|\w*EDITOR|(?:LD|DYLD|GIT|GH|XDG)_\w*)=)[A-Za-z_]\w*=(?:" + _PASSIVE_WORD + r")?"
+    r"|(?:(?:cat|tee|mkdir|cd|ls|wc|head|tail|grep|jq|sort(?![^\n;&|]*--com)|echo|chmod|touch|rm|pbcopy|true"
     r"|git(?:[ \t]+-C[ \t]+" + _PASSIVE_WORD + r")?[ \t]+(?:add|status|diff|log|show|commit|push|fetch|branch|rev-parse)"
     r"(?![^\n;&|]*--(?:exe|rec|upl|ext))"
     r"|gh[ \t]+(?:pr|issue)[ \t]+(?:create|edit|comment|view|list|checks)|(?:prismor|immunity)[ \t]+(?:check|semantic-check|hook-dispatch)"
-    r"|set[ \t]+-[euo]+(?:[ \t]+pipefail)?|printf(?![ \t]+-v))"
+    r"|printf(?![ \t]+-v))"
     r"(?:[ \t]+(?:" + _PASSIVE_WORD + r"|" + _PASSIVE_REDIRECT + r")|[ \t]*" + _PASSIVE_REDIRECT + r")*)"
     r")"
 )
@@ -1265,18 +1266,51 @@ _PASSIVE_COMMAND_RE = re.compile(
 
 def _only_passive_commands(command: str, hdocs: List[Heredoc]) -> bool:
     """True when nothing in ``command`` outside its heredoc bodies can run a
-    file: every simple command is a reader, writer or lister."""
+    file: it only writes heredocs, or every simple command beside them is a
+    reader or lister that cannot reach what was written."""
     cuts = [(h.start, h.op_end) for h in hdocs] + [(h.body_start, h.end) for h in hdocs]
     outside = blank_keep_lines(command, cuts).replace("\\\n", "  ")
-    # `git commit` and `git push` run hooks, so a hook written here is code.
-    if re.search(r"\bgit\b", outside) and any(
-        re.search(r"hooks|\.husky|\.git/", command[h.start - 200 if h.start > 200 else 0:h.body_start]) for h in hdocs
-    ):
-        return False
     bare = _outside_quotes(outside, quoted_spans(outside))
     edges = [0, *(i for m in re.finditer(r"&&|\|\||;|\n|(?<!>)\|", bare) for i in m.span()), len(outside)]
-    parts = (outside[a:b].strip() for a, b in zip(edges[0::2], edges[1::2]))
-    return all(_PASSIVE_COMMAND_RE.fullmatch(p) for p in parts if p)
+    spans = [(a, b) for a, b in zip(edges[0::2], edges[1::2]) if outside[a:b].strip()]
+    parts = [outside[a:b].strip() for a, b in spans]
+    if not all(_PASSIVE_COMMAND_RE.fullmatch(p) for p in parts):
+        return False
+    if len(parts) <= len(hdocs) and all(p.split()[0] in _HEREDOC_SINKS for p in parts):
+        return True  # nothing runs beside the writes
+    if any(c in bare[a:b] for a, b in spans for c in "*?["):
+        return False
+    try:
+        argvs = [shlex.split(p) for p in parts]
+    except ValueError:
+        return False
+    git = any(argv[0] == "git" for argv in argvs)
+    runs, files = set(), set()
+    for part, argv in zip(parts, argvs):
+        if "=" in argv[0]:
+            if "$(" in part or "`" in part:
+                return False
+            continue
+        runs.add(argv[0].lower())
+        redirected = False
+        for word in argv[1:]:
+            op = re.match(r"\d*(?:&?>{1,2}&?)", word)
+            target = word[op.end():] if op else word
+            is_file = argv[0] in ("cat", "tee") or redirected or bool(op)
+            redirected = bool(op) and not target
+            if not target or target.startswith("-"):
+                continue
+            files.add(target.rsplit("/", 1)[-1].lower())
+            if is_file and ("$" in target or "~" in target):
+                return False
+            # `git commit` and `git status` run hooks and config programs, so
+            # beside git every file touched must be a plain, non-dot path.
+            if git and argv[0] not in ("git", "gh") and (is_file or argv[0] == "cd") and not (
+                target.isdigit() or target == "/dev/null" or re.fullmatch(_PLAIN_PATH + "/?", target)
+            ):
+                return False
+    # A command named like something written here is that file, found on PATH.
+    return not runs & files
 
 
 def _for_loop_inert(command: str, bare: str, spans, span_start: int, span_end: int) -> Optional[bool]:

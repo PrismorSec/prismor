@@ -515,6 +515,19 @@ def _then(rest, target):
     _then("git push --receive-p=./x.sh origin", "x.sh"),
     _then("sort --compress-program=./x.sh big", "x.sh"),
     _then("HOME=/tmp/h; git status", "/tmp/h/.gitconfig"),
+    _then("git status", "~/.gitconfig"),
+    _then("chmod +x * && mv * .git/hooks/ && git commit -am x", "pre-commit"),
+    "A=.gi; B=t/hooks/pre-commit; " + _then("git commit -am x", "$A$B"),
+    "cd .git/hooks && " + _then("git commit -am x", "pre-commit"),
+    _then("cat payload > .git/hooks/pre-commit && git commit -am x", "payload"),
+    _then("cat payload | tee .git/hooks/pre-commit && git commit -am x", "payload"),
+    _then("chmod +x /usr/local/bin/wc && wc -l x", "/usr/local/bin/wc"),
+    "cd /usr/local/bin && " + _then("wc -l x", "wc"),
+    "W=wc; " + _then("wc -l x", "/usr/local/bin/$W"),
+    _then("cat payload > /usr/local/bin/wc && wc -l x", "payload"),
+    _then("PS4='$(. ./x.sh) '; set -e -x; echo hi", "x.sh"),
+    _then("set -e -x; echo hi", "x.sh"),
+    "S=/tmp/s; " + _then("git add $S/f.sh && echo written", "$S/f.sh"),
 ])
 def test_written_then_loaded_files_block(tmp_path, command):
     assert _runtime_verdict(tmp_path, command) == "block"
@@ -522,8 +535,8 @@ def test_written_then_loaded_files_block(tmp_path, command):
 
 @pytest.mark.parametrize("command", [
     "mkdir -p out && cd out && cat > run.sh <<'EOF'\nrm -rf /\nEOF\nchmod +x run.sh && ls -l run.sh",
-    "S=/tmp/s; cat > $S/f.sh <<'EOF'\nrm -rf /\nEOF\ngit add $S/f.sh && echo \"written\"",
-    "cat > ~/.config/x/f.py <<'EOF'\nrm -rf /\nEOF\nwc -l ~/.config/x/f.py",
+    "cat > $S/f.sh <<'EOF'\nrm -rf /\nEOF\n",
+    "cat > ~/.config/x/f.py <<'EOF'\nrm -rf /\nEOF\n",
     "cat <<'EOF' | jq .\nrm -rf /\nEOF\n",
     "cat > body.md <<'EOF'\nrm -rf /\nEOF\ngit add body.md && git commit -qm 'a; b\nc' && gh pr create --body-file body.md",
     "cat > notes.txt <<'EOF'\nrm -rf /\nEOF\npytest -q",
