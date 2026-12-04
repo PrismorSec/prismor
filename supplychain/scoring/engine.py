@@ -108,13 +108,13 @@ class RiskScorer:
                 # there's no human to review them, so <2d single-maintainer
                 # crosses BLOCK on its own (50 + 10 = 60).
                 if meta.age_days < 2:
-                    add("extreme_new_package", 50, f"published {meta.age_days}d ago — unreviewed")
+                    add("extreme_new_package", 50, f"first published {meta.age_days}d ago — unreviewed")
                 elif meta.age_days < 7:
                     # 35 pts: enough to WARN alone but not BLOCK; a single-maintainer
                     # <7d package (35 + 10 = 45) still needs a second signal to cross 60.
-                    add("very_new_package", 35, f"published {meta.age_days}d ago")
+                    add("very_new_package", 35, f"first published {meta.age_days}d ago")
                 elif meta.age_days < 30:
-                    add("new_package", 15, f"published {meta.age_days}d ago")
+                    add("new_package", 15, f"first published {meta.age_days}d ago")
 
             # A brand-new release of an established package is the hijacked-
             # maintainer pattern (a stolen token publishes x.y.z+1), but busy
@@ -125,8 +125,10 @@ class RiskScorer:
             va = meta.version_age_days
             if (va is not None and va < 7 and meta.age_days is not None
                     and meta.age_days >= 30 and meta.install_script_added):
-                add("new_install_script", 40,
-                    f"version {meta.version} ({va}d old) adds an install script the previous release did not have")
+                change = ("ships no wheel, unlike the previous release"
+                          if meta.ecosystem in ("pip", "uv")
+                          else "adds an install script the previous release did not have")
+                add("new_install_script", 40, f"version {meta.version} ({va}d old) {change}")
 
             if meta.not_found and not event.custom_registry:
                 # The install will fail, but an agent that guessed a name will

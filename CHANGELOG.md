@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **A fresh PyPI or uv release that drops its wheel now blocks.** A version under 7 days old of an established package, sdist only where the release before it shipped a wheel, gets the signal npm already had for a new install script. The install report also shows the version's age beside the package age, and the new-package signals say "first published".
 - **A canary block no longer tells the agent it hit a canary.** The agent sees an ordinary "Access to a protected credential file" block with no rule id, marker or `prismor allow` steps (which never worked for canaries). Stored findings, the dashboard, telemetry and the webhook are unchanged.
 - **`prismor canary status` lists the last five hits**, as its help text said it did.
 - **The canary docs name the webhook events actually sent** (`canary-file_read`, `canary-file_write` and `canary-shell`, not `canary_read`).
