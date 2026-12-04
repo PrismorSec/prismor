@@ -124,6 +124,23 @@ def test_pypi_fetch_uses_requested_version():
     assert pinned.version == "1.0" and pinned.version_age_days >= 899
 
 
+def test_pypi_fetch_detects_wheel_dropped():
+    def release(days_ago, *types):
+        return [{"upload_time_iso_8601": _iso(days_ago), "packagetype": t} for t in types]
+
+    doc = {"info": {"version": "2.0", "author": "x"},
+           "releases": {"1.0": release(900, "bdist_wheel", "sdist"), "1.5": [],
+                        "2.0": release(0.2, "sdist")}}
+    kept = {**doc, "releases": {"1.0": release(900, "sdist"), "2.0": release(0.2, "sdist")}}
+    with patch.object(md, "_http_get", return_value=doc):
+        dropped = md._fetch_pypi("pkg", "uv")
+        assert not md._fetch_pypi("pkg", "uv", "1.0").install_script_added
+    assert dropped.install_script_added
+    assert _score(dropped).verdict == "block"
+    with patch.object(md, "_http_get", return_value=kept):
+        assert not md._fetch_pypi("pkg", "pip").install_script_added
+
+
 def test_http_404_is_distinguished_from_unreachable():
     err404 = urllib.error.HTTPError("u", 404, "nf", {}, io.BytesIO(b""))
     err500 = urllib.error.HTTPError("u", 500, "x", {}, io.BytesIO(b""))

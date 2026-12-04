@@ -141,6 +141,9 @@ def _print_report(event, verdicts, feed_hits: list, recommendations=None) -> Non
         meta_parts: List[str] = []
         if v.meta.age_days is not None:
             meta_parts.append(f"age {v.meta.age_days}d")
+        va = v.meta.version_age_days
+        if va is not None and va != v.meta.age_days:
+            meta_parts.append(f"version {v.meta.version} age {va}d")
         if v.meta.maintainer_count is not None:
             n = v.meta.maintainer_count
             meta_parts.append(f"{n} maintainer{'s' if n != 1 else ''}")
