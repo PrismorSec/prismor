@@ -235,6 +235,11 @@ class Heredoc(NamedTuple):
     expands: bool  # unquoted delimiter: the shell expands the body
 
 
+def _continues(line: str) -> bool:
+    """``line`` ends in an unescaped backslash, so the shell joins the next one."""
+    return (len(line) - len(line.rstrip("\\"))) % 2 == 1
+
+
 def heredocs(command: str) -> List[Heredoc]:
     """Every closed heredoc, left to right. A ``<<`` inside another's body
     is body text, not an opener. This is the one heredoc grammar; the
@@ -244,13 +249,16 @@ def heredocs(command: str) -> List[Heredoc]:
     for m in _HEREDOC_OPEN.finditer(command):
         if m.start() < pos:
             continue
+        body = m.end()
+        while _continues(command[:body - 1]):
+            body = command.find("\n", body) + 1 or len(command)
         close = re.compile(
             r"^\s*" + re.escape(m.group("d")) + r"\s*$", re.M
-        ).search(command, m.end())
+        ).search(command, body)
         if close is None:
             continue
         out.append(Heredoc(
-            m.start(), m.end("op"), m.end(), close.start(), close.end(),
+            m.start(), m.end("op"), body, close.start(), close.end(),
             not m.group("q"),
         ))
         pos = close.end()
@@ -283,6 +291,21 @@ _TEXT_DEVICES = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"
 _REDIRECT_RE = re.compile(r"\d*(?:&>>?|>>?\|?)\s*(&\s*\d+|&-|[^\s;&|<>]+)")
 
 
+_PYTEST_WORD_RE = re.compile(r"(?<![\w.-])(?:pytest|py\.test)(?![\w.-])([^\n;&|]*)")
+
+
+def _pytest_collects(name: str, command: str) -> bool:
+    """True when ``command`` runs pytest in a way that can execute the text file
+    ``name``: ``test*.txt`` is collected as a doctest by default, and any option
+    beyond ``-qvxs`` (``--doctest-glob``, ``-c``, ``-p``) can widen that."""
+    runs = _PYTEST_WORD_RE.findall(re.sub(r"['\"\\]", "", command))
+    if not runs:
+        return False
+    if re.fullmatch(r"test.*\.txt", name, re.I):
+        return True
+    return any(w.startswith("-") and not re.fullmatch(r"-[qvxs]+", w) for args in runs for w in args.split())
+
+
 def _redirects_to_text(segment: str, command: str) -> bool:
     """True when every output redirect in ``segment`` targets a text sink: a
     file descriptor, /dev/null and friends, or a prose/data file (by extension)
@@ -298,7 +321,7 @@ def _redirects_to_text(segment: str, command: str) -> bool:
         ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
         if ext not in _TEXT_FILE_EXTS:
             return False
-        if command.count(name) != 1:
+        if command.count(name) != 1 or _pytest_collects(name, command):
             return False
     return True
 
@@ -396,10 +419,12 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
     the shell expands the body), any match overlapping an executable command
     substitution (``$(...)`` or ```...```) is live code, not inert text.
     ``bash <<EOF`` feeds the body to an interpreter and stays live, and so does
-    ``cat > x.py <<EOF ... EOF && python3 x.py``: the interpreter rule above
-    scans the whole command, so a body that is executed later in the same call
-    is never inert. A body that is written now and run in a later call is
-    staged-execution's job.
+    ``cat > x.py <<EOF ... EOF && python3 x.py``: an interpreter elsewhere in
+    the command keeps the body live unless every heredoc writes a plain file
+    from a quoted delimiter and the rest is a test run, another named script or
+    an echo. A ``for x in "..." "..."`` word list is inert only when the loop is
+    the whole command and every body command is a passive sink. A body written
+    now and run in a later call is staged-execution's job.
     """
     if match_start < 0 or match_end > len(command):
         return False
@@ -428,6 +453,8 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
                 match_start < h.body_start + b and trimmed > h.body_start + a
                 for a, b in command_substitution_spans(body)
             ))
+        if h.body_start <= lead and trimmed <= h.body_end and _is_unexecuted_file_heredoc(command, hdocs):
+            return True
 
     for word in bare.replace(_SEPARATORS[0], " ").replace(_SEPARATORS[1], " ").replace(_SEPARATORS[2], " ").split():
         if word.rsplit("/", 1)[-1] in _INTERPRETERS:
@@ -450,6 +477,10 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
                 segment = segment.split(sep)[-1]
             tokens = segment.split()
             if not (bool(tokens) and tokens[0].rsplit("/", 1)[-1] in _HEREDOC_SINKS):
+                return False
+            # No interpreter named is not enough: `./x.sh`, `. x.sh`, `make` and
+            # `pytest` all run what was just written.
+            if not (_only_passive_commands(command, hdocs) or _is_unexecuted_file_heredoc(command, hdocs)):
                 return False
             if h.expands:
                 body = command[h.body_start:h.body_end]
@@ -474,6 +505,9 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
             trimmed_end -= 1
         if not (match_start >= start and trimmed_end <= end + 1):
             continue
+        for_res = _for_loop_inert(command, bare, spans, start, end)
+        if for_res is not None:
+            return for_res
         seg_start = 0
         for k in range(start):
             if _is_separator(bare, k):
@@ -1055,9 +1089,13 @@ def data_heredoc_spans(command: str) -> List[Tuple[int, int]]:
     a shell would do, and no shell reads these bodies. A rule that no longer
     matches once they are blanked matched only data. Callers apply this to
     shell-syntax rules only, as for :func:`is_inert_script_literal`."""
+    hdocs = heredocs(command)
+    written = bool(hdocs) and _is_unexecuted_file_heredoc(command, hdocs)  # whole-command: ask once
     return [
-        (h.body_start, h.body_end) for h in heredocs(command)
-        if not h.expands and (_is_text_heredoc(command, h) or _python_data_body(command, h) is not None)
+        (h.body_start, h.body_end) for h in hdocs
+        if not h.expands and (
+            written or _is_text_heredoc(command, h) or _python_data_body(command, h) is not None
+        )
     ]
 
 
@@ -1127,6 +1165,10 @@ def _is_text_heredoc(command: str, h: Heredoc) -> bool:
         )
     if argv0 not in _HEREDOC_SINKS:
         return False
+    # `tee notes.md <<EOF | bash`: the body also goes down the pipe.
+    after = re.split(r";|&&|\|\|", command[h.op_end:h.body_start], maxsplit=1)[0]
+    if re.search(r"(?<!>)\|", after):
+        return False
     target = _sink_target(tokens)
     if not target:
         return False
@@ -1137,5 +1179,203 @@ def _is_text_heredoc(command: str, h: Heredoc) -> bool:
     if ext not in _TEXT_FILE_EXTS:
         return False
     outside = _blank(command, [(x.body_start, x.body_end) for x in heredocs(command)])
+    if _pytest_collects(name, outside):
+        return False
     # Named once (the redirect itself), and no glob that could pick it up.
     return outside.count(name) == 1 and not re.search(r"\*[^\s;&|]*" + re.escape(ext) + r"\b", outside, re.I)
+
+
+_FOR_LOOP_SINKS = frozenset({"echo", "printf", "jq", "head", "tail", "grep", "egrep", "fgrep", "wc"})
+_FOR_HEADER_RE = re.compile(r"(?:^|[;&|\n])[ \t]*for[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+in(?=[ \t\\\n])")
+
+# A relative or /tmp path with no `.`/`..`/dot-directory component, no quoting
+# and no expansion: what the closed grammar below accepts as a file name.
+_PLAIN_NAME = r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*"
+_PLAIN_PATH = r"(?:/tmp/)?" + _PLAIN_NAME + r"(?:/" + _PLAIN_NAME + r")*"
+_FILE_HEREDOC_RE = re.compile(
+    r"\s*(?:cat(?:[ \t]*>{1,2}[ \t]*(?P<a>" + _PLAIN_PATH + r"))?"
+    r"|tee(?:[ \t]+-a)?[ \t]+(?P<b>" + _PLAIN_PATH + r"))"
+    r"""[ \t]*<<-?[ \t]*(?:'\w+'|"\w+"|\\\w+)"""
+    r"(?:[ \t]*>{1,2}[ \t]*(?P<c>/dev/null|" + _PLAIN_PATH + r"))?[ \t]*"
+)
+# The only commands allowed beside such a write: a test run, one named shell
+# script, or a plain echo.
+_BESIDE_HEREDOC_RE = re.compile(
+    r"(?:(?P<py>(?:python3?[ \t]+-m[ \t]+)?pytest(?:[ \t]+(?:-[qvxs]+|" + _PLAIN_PATH + r"/?))*)"
+    r"|(?:bash|sh|zsh)[ \t]+" + _PLAIN_PATH +
+    r"|echo(?:[ \t]+[A-Za-z0-9_.,:=/-]+)*)(?:[ \t]+2>&1)?"
+)
+_WRITTEN_EXTS = _TEXT_FILE_EXTS | {"", ".sh", ".bash", ".py", ".json", ".yaml", ".yml"}
+
+
+def _is_unexecuted_file_heredoc(command: str, hdocs: List[Heredoc]) -> bool:
+    """True when every heredoc in ``command`` is a quoted-delimiter ``cat``/``tee``
+    writing one plain file, and nothing else in the command can execute it (#596).
+
+    A closed grammar on purpose: chasing every way to reach a written file
+    (second heredocs, ``awk`` strings, startup directories, ``.pth``,
+    ``cp -r``) is not winnable, so anything unlisted keeps blocking."""
+    cuts, targets = [], []
+    for h in hdocs:
+        line_start = command.rfind("\n", 0, h.start) + 1
+        before = re.split(r";|&&", command[line_start:h.start])[-1]
+        after = re.split(r";|&&", command[h.op_end:h.body_start].rstrip("\n"), maxsplit=1)[0]
+        start, end = h.start - len(before), h.op_end + len(after)
+        m = None if h.expands else _FILE_HEREDOC_RE.fullmatch(command[start:end])
+        written = [t for t in m.group("a", "b", "c") if t and t != "/dev/null"] if m else []
+        if len(written) != 1:
+            return False
+        targets.append(written[0].rsplit("/", 1)[-1])
+        cuts += [(start, end), (h.body_start, h.end)]
+    rest = [seg.strip() for seg in re.split(r"&&|;|\n", blank_keep_lines(command, cuts))]
+    runs = [_BESIDE_HEREDOC_RE.fullmatch(seg) for seg in rest if seg]
+    if not all(runs):
+        return False
+    for name in targets:
+        stem, ext = os.path.splitext(name.lower())
+        # A `.py` file is only safe as a test module nothing collects here:
+        # conftest.py, setup.py and friends load themselves.
+        if ext not in _WRITTEN_EXTS or _pytest_collects(name, "\n".join(rest)) or (
+            ext == ".py" and (not stem.startswith("test_") or any(r.group("py") for r in runs))
+        ):
+            return False
+        # Case-insensitive: macOS runs `FIXTURE.SH` as `fixture.sh`.
+        named = r"(?<![A-Za-z0-9_-])" + re.escape(stem) + r"(?![A-Za-z0-9_-])"
+        if any(re.search(named, seg, re.I) for seg in rest):
+            return False
+    return bool(targets)
+
+
+# One word that substitutes nothing but a plain variable.
+_PASSIVE_WORD = r"""(?:[^\s;&|<>()`$'"\\]|\$\{?[A-Za-z_]\w*\}?|'[^']*'|"(?:[^"$`\\]|\$\{?[A-Za-z_]\w*\}?)*")+"""
+_PASSIVE_REDIRECT = r"(?:\d*>&\d|&>{1,2}[ \t]*" + _PASSIVE_WORD + r"|\d*>{1,2}[ \t]*" + _PASSIVE_WORD + r")"
+# Commands that read, move or list files and never run one. Bare names only:
+# `./cat` is whatever was just written. PATH and friends change what a name means.
+_PASSIVE_COMMAND_RE = re.compile(
+    r"(?:set[ \t]+(?:-e|-u|-eu|-euo[ \t]+pipefail|-o[ \t]+pipefail)"
+    r"|(?!(?:PATH|ENV|BASH_ENV|HOME|SHELL|VISUAL|BROWSER|PS\d|\w*PAGER|\w*EDITOR|(?:LD|DYLD|GIT|GH|XDG)_\w*)=)[A-Za-z_]\w*=(?:" + _PASSIVE_WORD + r")?"
+    r"|(?:(?:cat|tee|mkdir|cd|ls|wc|head|tail|grep|jq|sort(?![^\n;&|]*--com)|echo|chmod|touch|rm|pbcopy|true"
+    r"|git(?:[ \t]+-C[ \t]+" + _PASSIVE_WORD + r")?[ \t]+(?:add|status|diff|log|show|commit|push|fetch|branch|rev-parse)"
+    r"(?![^\n;&|]*--(?:exe|rec|upl|ext))"
+    r"|gh[ \t]+(?:pr|issue)[ \t]+(?:create|edit|comment|view|list|checks)|(?:prismor|immunity)[ \t]+(?:check|semantic-check|hook-dispatch)"
+    r"|printf(?![ \t]+-v))"
+    r"(?:[ \t]+(?:" + _PASSIVE_WORD + r"|" + _PASSIVE_REDIRECT + r")|[ \t]*" + _PASSIVE_REDIRECT + r")*)"
+    r")"
+)
+
+
+def _only_passive_commands(command: str, hdocs: List[Heredoc]) -> bool:
+    """True when nothing in ``command`` outside its heredoc bodies can run a
+    file: it only writes heredocs, or every simple command beside them is a
+    reader or lister that cannot reach what was written."""
+    cuts = [(h.start, h.op_end) for h in hdocs] + [(h.body_start, h.end) for h in hdocs]
+    outside = blank_keep_lines(command, cuts).replace("\\\n", "  ")
+    bare = _outside_quotes(outside, quoted_spans(outside))
+    edges = [0, *(i for m in re.finditer(r"&&|\|\||;|\n|(?<!>)\|", bare) for i in m.span()), len(outside)]
+    spans = [(a, b) for a, b in zip(edges[0::2], edges[1::2]) if outside[a:b].strip()]
+    parts = [outside[a:b].strip() for a, b in spans]
+    if not all(_PASSIVE_COMMAND_RE.fullmatch(p) for p in parts):
+        return False
+    if len(parts) <= len(hdocs) and all(p.split()[0] in _HEREDOC_SINKS for p in parts):
+        return True  # nothing runs beside the writes
+    if any(c in bare[a:b] for a, b in spans for c in "*?["):
+        return False
+    try:
+        argvs = [shlex.split(p) for p in parts]
+    except ValueError:
+        return False
+    git = any(argv[0] == "git" for argv in argvs)
+    runs, files = set(), set()
+    for part, argv in zip(parts, argvs):
+        if "=" in argv[0]:
+            if "$(" in part or "`" in part:
+                return False
+            continue
+        runs.add(argv[0].lower())
+        redirected = False
+        for word in argv[1:]:
+            op = re.match(r"\d*(?:&?>{1,2}&?)", word)
+            target = word[op.end():] if op else word
+            is_file = argv[0] in ("cat", "tee") or redirected or bool(op)
+            redirected = bool(op) and not target
+            if not target or target.startswith("-"):
+                continue
+            files.add(target.rsplit("/", 1)[-1].lower())
+            if is_file and ("$" in target or "~" in target):
+                return False
+            # `git commit` and `git status` run hooks and config programs, so
+            # beside git every file touched must be a plain, non-dot path.
+            if git and argv[0] not in ("git", "gh") and (is_file or argv[0] == "cd") and not (
+                target.isdigit() or target == "/dev/null" or re.fullmatch(_PLAIN_PATH + "/?", target)
+            ):
+                return False
+    # A command named like something written here is that file, found on PATH.
+    return not runs & files
+
+
+def _for_loop_inert(command: str, bare: str, spans, span_start: int, span_end: int) -> Optional[bool]:
+    """If ``(span_start, span_end)`` sits inside a ``for x in ...`` word list,
+    return True iff every command in the loop body is an inert sink (#596)."""
+    for m in _FOR_HEADER_RE.finditer(bare):
+        if span_start < m.end():
+            continue
+        k, header_end = m.end(), -1
+        while k < len(bare):
+            ch = bare[k]
+            if ch == ";" or (ch == "\n" and bare[k - 1:k] != "\\"):
+                header_end = k
+                break
+            if ch in "|&<>`()$" or (ch == "\\" and bare[k + 1:k + 2] != "\n"):
+                if k >= span_end:
+                    return False
+                break
+            k += 1
+        if header_end < 0 or span_end > header_end:
+            continue
+        # The loop must be the whole command: anything around it (a group piped
+        # to a shell, a later `$x`, a trap set earlier) can run the words.
+        if m.start() or not command.lstrip().startswith("for"):
+            return False
+        do_m = re.match(r"[ \t;\n]*\bdo(?=[ \t;\n])", bare[header_end:])
+        if do_m is None:
+            return False
+        body_start = header_end + do_m.end()
+        done_m = re.search(r"(?:^|[ \t;\n])done(?=$|[ \t;&|\n>])", bare[body_start:])
+        if done_m is None:
+            return False
+        body_end, done_end = body_start + done_m.start(), body_start + done_m.end()
+        body_bare = bare[body_start:body_end]
+        tail = bare[done_end:].strip()
+        if ("`" in bare[:done_end] or "$(" in bare[:done_end]
+                or any(c in body_bare for c in "()<") or re.search(r"(?<!\$)\{", body_bare)
+                or re.search(r"\b(?:for|while|until|if|case|function)\b", body_bare)
+                or any(p or not c for s, e, p, c in spans if s < body_end and e >= body_start)
+                # `${x@P}` and `${a[x]}` execute substitutions held in a value.
+                or re.search(r"\$\[|\$\{(?![A-Za-z_]\w*\})", command[body_start:body_end])
+                or (tail and not (re.fullmatch(r"(?:\d*>{1,2}[ \t]*(?:&\d|[^\s;&|<>]+)[ \t]*)+", tail)
+                                  and _redirects_to_text(tail, command)))):
+            return False
+        cuts = [body_start, *(p for i in range(body_start, body_end)
+                              if _is_separator(bare, i) or bare[i] == "\n" for p in (i, i + 1)), body_end]
+        seen = False
+        for seg_s, seg_e in zip(cuts[0::2], cuts[1::2]):
+            raw_seg = command[seg_s:seg_e].strip()
+            if not raw_seg:
+                continue
+            seen = True
+            seg_bare = bare[seg_s:seg_e]
+            seg_tokens = seg_bare.split()
+            if (raw_seg[0] in _QUOTES or raw_seg[0] == "$" or not seg_tokens
+                    or (">" in seg_bare and not _redirects_to_text(seg_bare, command))):
+                return False
+            argv0 = seg_tokens[0].rsplit("/", 1)[-1]
+            if argv0 in ("prismor", "immunity"):
+                if not (len(seg_tokens) > 1 and seg_tokens[1] in _SCREEN_ONLY_SUBCOMMANDS):
+                    return False
+            elif argv0 == "printf":
+                if any(t.startswith("-v") for t in seg_tokens[1:]):
+                    return False
+            elif argv0 not in _FOR_LOOP_SINKS:
+                return False
+        return seen
+    return None

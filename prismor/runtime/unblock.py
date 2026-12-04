@@ -16,6 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from prismor.runtime.canary import agent_view
 from prismor.runtime.allow import literal_pattern, yaml_single_quoted
 from prismor.runtime.policy_engine import (
     _CORE_BLOCK_CATEGORIES,
@@ -519,6 +520,9 @@ def format_unblock(
     unlock_workspace: Optional[Path] = None,
 ) -> str:
     """Render the steps as a block of text, or "" when there is nothing to say."""
+    # A canary drops its rule id here, so no steps name it (they never worked:
+    # `prismor allow` has no such rule).
+    finding = agent_view(finding)
     from prismor.runtime import system_install as _si
     if _si.is_system_managed() and not _si.is_elevated():
         # Every local way out (allow, unlock, policy edits, approvals) is the
@@ -526,7 +530,8 @@ def format_unblock(
         # permission errors.
         rule_id = str(finding.get("ruleId") or "").strip()
         lines = ["To unblock (tell the user — Prismor on this machine is managed by an administrator):",
-                 f"  Ask an administrator to allow it (rule: {rule_id})."]
+                 "  Ask an administrator to allow it"
+                 + (f" (rule: {rule_id})." if rule_id else ".")]
         from prismor.runtime.enterprise import identity as _ident
         if enrolled and _ident.load_identity() is not None:
             lines.append('  Or ask your org for an exception: prismor exempt request --reason "<why>"')

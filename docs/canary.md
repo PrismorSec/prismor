@@ -73,7 +73,7 @@ prismor canary plant ~/.aws/credentials.canary --type aws \
 # List what's planted (markers are redacted)
 prismor canary list
 
-# Summary by type
+# Counts by type, plus the last five hits in the local store
 prismor canary status
 
 # Remove one (by id or path)
@@ -125,25 +125,47 @@ anyone who reads it learns which strings to avoid.
 
 ## The webhook beacon
 
-If you pass `--webhook`, a read fires a best-effort `POST` with a
-tamper-evident JSON payload:
+If you pass `--webhook`, touching the canary fires a best-effort `POST` with a
+JSON payload:
 
 ```json
 {
-  "event": "canary_read",
+  "event": "canary-file_read",
   "canary_id": "a1b2c3d4",
   "canary_path": "/Users/you/.aws/credentials.canary",
   "canary_type": "aws",
   "timestamp": "2026-06-03T10:42:31Z",
   "hostname": "your-host",
-  "context": {}
+  "context": { "session": "<session-id>" }
 }
 ```
+
+`event` names how the canary was touched:
+
+| `event` | Trigger |
+|---|---|
+| `canary-file_read` | A file read of the canary path |
+| `canary-file_write` | A file write to the canary path |
+| `canary-shell` | A shell command that names the canary path |
+
+Match on the `canary-` prefix to catch all of them. A marker found in tool
+output (the post-read check) raises a finding but sends no beacon.
 
 Point it at a SIEM webhook, a Slack/PagerDuty bridge, or your own collector.
 Delivery is best-effort with a short timeout so it never blocks the hook path.
 To route *every* finding the same way, not just canary trips, see
 [Telemetry sinks](telemetry-sinks.md).
+
+---
+
+## What the agent sees
+
+The block the agent receives does not say it hit a canary: it reads as an
+ordinary "Access to a protected credential file" block, with no rule id, no
+marker and no `prismor allow` steps. The stored finding (`canary-access` /
+`canary-marker`), the dashboard, telemetry and the webhook still name the
+canary. To stop a canary blocking, remove it yourself with
+`prismor canary remove <id-or-path>`.
 
 ---
 

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from prismor.runtime import perf
+from prismor.runtime.canary import agent_view
 from prismor.runtime import ratelimit
 from prismor.runtime.contract import CONTRACT_VERSION, Decision
 from prismor.runtime.hooks import legacy_should_block, should_block
@@ -190,6 +191,7 @@ def _warn_observe_adapter(framework: str, findings: List[Dict[str, Any]]) -> Non
 
 
 def _block_reason(finding: Dict[str, Any]) -> str:
+    finding = agent_view(finding)
     parts = [f"[{finding.get('severity', 'high')}] {finding.get('title', 'blocked')}"]
     # Scoped-agent and IAM findings carry the title sentence again as their
     # evidence; printing both showed every deny reason twice.
@@ -1603,7 +1605,7 @@ def log_observe_findings(decision: Decision, *, mode: str, tool_name: str = "") 
     if not would_block:
         return
     label = f" ({tool_name})" if tool_name else ""
-    for f in would_block:
+    for f in map(agent_view, would_block):
         title = f.get("title", "policy violation")
         severity = f.get("severity", "high")
         sys.stderr.write(f"[prismor] observe{label}: would block in enforce mode - [{severity}] {title}\n")

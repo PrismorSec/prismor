@@ -816,6 +816,30 @@ def test_call_step_up_approved_redacted(tmp_path, monkeypatch):
     assert forwarded and forwarded[0]["arguments"] == {"email": "[REDACTED:email]"}
 
 
+@pytest.mark.parametrize("meta", [{"claudecode/toolUseId": "toolu_9"}, None])
+def test_one_call_id_on_both_events_and_the_approval(tmp_path, monkeypatch, meta):
+    from prismor.runtime.enterprise import approvals as _approvals
+
+    gateway, sent = make_gateway(tmp_path, monkeypatch, [stub("crm")])
+    list_tools(gateway, sent)
+    events, asked = [], []
+
+    def evaluate(**k):
+        events.append(k["event"])
+        return Decision(allow=True) if len(events) > 1 else Decision(allow=False, blocking={
+            "severity": "HIGH", "title": "t", "ruleId": "r", "category": "c", "action": "step_up"})
+
+    monkeypatch.setattr("prismor.runtime.runtime.evaluate_tool_call", evaluate)
+    monkeypatch.setattr(_approvals, "await_step_up",
+                        lambda decision, **kw: asked.append(kw["event"]) or _approvals.ApprovalOutcome(True))
+    gateway._handle_tools_call_safe("C12", {"name": "crm__echo", "arguments": {"q": "x"},
+                                            **({"_meta": meta} if meta else {})})
+    ids = [e["metadata"]["tool_use_id"] for e in [*events, *asked]]
+    assert len(ids) == 3 and len(set(ids)) == 1
+    assert ids[0] == "toolu_9" if meta else ids[0].startswith("gw_")
+    assert asked[0]["metadata"]["kwargs"] == {"q": "x"}
+
+
 def test_call_step_up_approved_redacted_blocks_when_redaction_fails(tmp_path, monkeypatch):
     from prismor.runtime import data_boundary
     from prismor.runtime.enterprise import approvals as _approvals
@@ -850,9 +874,12 @@ def test_call_step_up_denied_blocks(tmp_path, monkeypatch):
                             "severity": "HIGH", "title": "held", "ruleId": "pii-to-external",
                             "action": "step_up"}))
     monkeypatch.setattr(_approvals, "await_step_up",
-                        lambda decision, **kw: _approvals.ApprovalOutcome(False, status="denied"))
+                        lambda decision, **kw: _approvals.ApprovalOutcome(False, status="denied", message="A person said no."))
     gateway._handle_tools_call_safe("C11", {"name": "crm__echo", "arguments": {"x": 1}})
     assert sent[-1]["result"]["isError"] is True
+    text = sent[-1]["result"]["content"][0]["text"]
+    assert "A person said no." in text
+    assert "prismor allow" not in text and "prismor unlock" not in text  # no way around the person
     assert not any(m == "tools/call" for m, _ in a.requests)
 
 

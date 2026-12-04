@@ -106,6 +106,80 @@ def _fingerprint(session_id: str, tool: str, evidence_hash: str, key: str = "") 
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
+# The console replaces params over 4096 characters with a flat preview, which
+# would lose the data-boundary labels, so the call text is cut to fit instead.
+_PARAMS_MAX = 3800
+
+
+def _clip(text: str, limit: int) -> str:
+    """Cut the middle, not the end: a long harmless start must not push the part
+    that matters out of the approver's sight."""
+    if len(text) <= limit:
+        return text
+    tail = limit // 3
+    return f"{text[:limit - tail]} …[{len(text) - limit} characters not shown]… {text[-tail:]}"
+
+
+def _call_text(event: Optional[Dict[str, Any]], engine: Any = None) -> Dict[str, str]:
+    """The call itself (``command`` and/or ``arguments``), masked, so the approver
+    sees what runs and not only the tool name.
+
+    It leaves the device only where telemetry already sends the same text: the
+    org turned on full capture, or this MCP server sets ``logPayloads``. Under
+    redacted capture the approver gets the labels alone, as before. Any error
+    sends nothing."""
+    if not isinstance(event, dict):
+        return {}
+    try:
+        from prismor.runtime.cloaking.patterns import all_patterns
+        from prismor.runtime.enterprise import remote_policy
+        from prismor.runtime.enterprise.telemetry import _compile_scrubbers, scrub
+        from prismor.runtime.redaction import redact_text
+
+        out: Dict[str, str] = {}
+        if remote_policy.current_full_capture():
+            meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+            args = meta.get("kwargs") if isinstance(meta.get("kwargs"), dict) else {}
+            command = event.get("command")
+            if isinstance(command, str) and command:
+                out["command"] = command
+                # What else the call carries (cwd, env, flags) is part of what runs.
+                args = {k: v for k, v in args.items() if v != command}
+            if args:
+                out["arguments"] = json.dumps(args, default=str, ensure_ascii=False)
+            if not out:
+                out = {k: event[k] for k in ("url", "path") if isinstance(event.get(k), str) and event[k]}
+        else:
+            logged = event.get("log_payloads")
+            if isinstance(logged, dict) and isinstance(logged.get("arguments"), str):
+                out["arguments"] = logged["arguments"]
+        scrubbers = _compile_scrubbers(all_patterns()) if out else []
+        return {k: scrub(redact_text(v, engine=engine)[0], scrubbers) for k, v in out.items()}
+    except Exception:
+        return {}
+
+
+def _add_call(body: Dict[str, Any], event: Optional[Dict[str, Any]], engine: Any = None) -> None:
+    """Put the call's id and masked text on an approval request."""
+    if not isinstance(event, dict):
+        return
+    from prismor.runtime.enterprise.telemetry import _tool_use_id
+    call_id = _tool_use_id(event)
+    if call_id:
+        body["tool_use_id"] = call_id  # the id telemetry sends, so the console pairs them exactly
+    text = _call_text(event, engine)
+    if not text:
+        return
+    labels = body.get("params") or {}
+    limit = 2400
+    while limit >= 100:
+        params = {**labels, **{k: _clip(v, limit) for k, v in text.items()}}
+        if len(json.dumps(params, default=str, ensure_ascii=False)) <= _PARAMS_MAX:
+            body["params"] = params
+            return
+        limit //= 2
+
+
 def _headers(ident: Dict[str, Any]) -> Dict[str, str]:
     from prismor.runtime.http_ua import user_agent
     return {
@@ -164,8 +238,9 @@ def _decision_mode(data: Dict[str, Any]) -> str:
 
 
 def _get_status_ex(ident: Dict[str, Any], approval_id: str, timeout: float) -> Tuple[Any, ...]:
-    """``(status, decision_mode, approver)``. ``approver`` is the console's
-    ``decided_by`` (``{"id", "email"}``) and ``decided_via``, or None. ``decision_mode`` is ``"redacted"`` when the
+    """``(status, decision_mode, approver, note)``. ``approver`` is the console's
+    ``decided_by`` (``{"id", "email"}``) and ``decided_via``, or None. ``note``
+    is what the approver wrote when denying, for the agent to read. ``decision_mode`` is ``"redacted"`` when the
     approver chose "approve with sensitive values stripped" — the runtime then
     redacts locally before the call runs (see :func:`redact_approved_payload`).
     Status and mode come from the same response; callers must not re-fetch one
@@ -183,9 +258,9 @@ def _get_status_ex(ident: Dict[str, Any], approval_id: str, timeout: float) -> T
         status = str(data.get("status") or "").lower() or None
         who = data.get("decided_by") if isinstance(data.get("decided_by"), dict) else None
         approver = {**who, "via": data.get("decided_via")} if who else None
-        return status, _decision_mode(data), approver
+        return status, _decision_mode(data), approver, str(data.get("decision_reason") or "")
     except (urllib.error.URLError, OSError, ValueError, AttributeError):
-        return None, "redacted", None
+        return None, "redacted", None, ""
 
 
 def _audit_outcome(
@@ -229,17 +304,47 @@ class ApprovalOutcome:
     """Result of a headless step-up: ``approved`` plus whether the approver
     asked for the sensitive values to be stripped first (``redacted``)."""
 
-    __slots__ = ("approved", "redacted", "approval_id", "status")
+    __slots__ = ("approved", "redacted", "approval_id", "status", "message")
 
     def __init__(self, approved: bool, redacted: bool = False, approval_id: Optional[str] = None,
-                 status: str = "") -> None:
+                 status: str = "", message: str = "") -> None:
         self.approved = approved
         self.redacted = redacted
         self.approval_id = approval_id
         self.status = status
+        self.message = message  # what to tell the agent when not approved; "" = nothing to add
 
     def __bool__(self) -> bool:  # backwards compatible with the old bool return
         return self.approved
+
+
+def _answer(status: str, note: str = "") -> str:
+    """What the agent is told about a request that ended without a go-ahead.
+    Without it the agent reads only the rule, and looks for a way to lift it."""
+    if status == "denied":
+        note = " ".join(note.split())[:500]
+        return ("A person reviewed this call and denied it."
+                + (f' Their reason: "{note}"' if note else "")
+                + " Do not retry it or look for another way to do it.")
+    if status in ("expired", "timeout"):
+        return ("This call needs a person's approval and no one answered in time, so it did not run. "
+                "Do not work around it. Tell the user it still needs approval.")
+    if status == "revoked_after_approval":
+        return ("A person approved this call, but policy was checked again before it ran and refused it. "
+                "Do not work around it.")
+    return ""
+
+
+def _refused(decision: Any, approval_id: Optional[str], status: str, note: str = "") -> ApprovalOutcome:
+    """Not approved. Also sets ``decision.reason``, which every adapter repeats
+    to its agent, so none of them has to know about approvals to say why."""
+    message = _answer(status, note)
+    try:
+        title = str(getattr(decision, "reason", None) or (step_up_finding(decision) or {}).get("title") or "")
+        decision.reason = f"{message} It was held by policy: {title}" if title else message
+    except Exception:
+        pass
+    return ApprovalOutcome(False, approval_id=approval_id, status=status, message=message)
 
 
 def redact_approved_payload(payload: Any, *, workspace: Any = None) -> Any:
@@ -382,6 +487,8 @@ def await_step_up(
         body.setdefault("params", {})["resource"] = {
             "kind": resource.get("kind"), "id": resource.get("id")}
 
+    _add_call(body, event, getattr(decision, "engine", None))
+
     # How long this agent will poll before failing closed, so the console stops
     # offering an approve that can no longer change anything.
     body["wait_seconds"] = round(_timeout())
@@ -422,7 +529,7 @@ def await_step_up(
         _mode = _decision_mode(created)
         _record("approved" if _mode != "redacted" else "approved_redacted", approval_id)
         if _revoked_since(decision, finding, resource, _record, approval_id):
-            return ApprovalOutcome(False, approval_id=approval_id, status="revoked_after_approval")
+            return _refused(decision, approval_id, "revoked_after_approval")
         _report_outcome(ident, approval_id, "executed")
         return ApprovalOutcome(True, redacted=_mode == "redacted", approval_id=approval_id, status="approved")
 
@@ -437,14 +544,14 @@ def await_step_up(
         if status == _APPROVED:
             _record("approved" if mode != "redacted" else "approved_redacted", approval_id, approver=approver)
             if _revoked_since(decision, finding, resource, _record, approval_id):
-                return ApprovalOutcome(False, approval_id=approval_id, status="revoked_after_approval")
+                return _refused(decision, approval_id, "revoked_after_approval")
             _report_outcome(ident, approval_id, "executed")
             return ApprovalOutcome(True, redacted=mode == "redacted", approval_id=approval_id, status="approved")
         if status in _DECIDED:  # denied / expired
             _record(status, approval_id, approver=approver)
-            return ApprovalOutcome(False, approval_id=approval_id, status=status)
+            return _refused(decision, approval_id, status, res[3] if len(res) > 3 else "")
     _record("timeout", approval_id)
-    return ApprovalOutcome(False, approval_id=approval_id, status="timeout")  # timed out → fail closed
+    return _refused(decision, approval_id, "timeout")  # timed out → fail closed
 
 
 def _revoked_since(
