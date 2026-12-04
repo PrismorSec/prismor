@@ -107,6 +107,16 @@ def current_full_capture() -> Optional[bool]:
         return None
 
 
+def current_extended_capture() -> Optional[bool]:
+    """The org's ``settings.telemetry.extended_capture`` from the cached policy,
+    or None when the org policy does not say (older control plane, no policy)."""
+    try:
+        val = json.loads(_meta_path().read_text(encoding="utf-8")).get("extended_capture")
+        return val if isinstance(val, bool) else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def current_profile_id() -> Optional[str]:
     """The id of the policy profile currently cached/applied on this device, or
     None. Lets us detect a scope switchover (e.g. org→device) even when the new
@@ -229,6 +239,12 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     capture_changed = (
         latest_capture is not None
         and bool(latest_capture) != bool(current_full_capture())
+    )
+    # Same for the extended-capture flag (settings.telemetry).
+    latest_extended = body.get("extendedCapture")
+    extended_changed = (
+        isinstance(latest_extended, bool)
+        and latest_extended != current_extended_capture()
     )
     # The org's claimed-repo patterns also live in the resolved policy, not the
     # version — so compare their signature too, else a managed-repo change
@@ -356,7 +372,7 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
         latest_conn_sig is not None
         and str(latest_conn_sig) != str(_settings_block_sig("agent_connections"))
     )
-    if (version_changed or profile_changed or capture_changed or guardrails_changed or ext_reviews_changed
+    if (version_changed or profile_changed or capture_changed or extended_changed or guardrails_changed or ext_reviews_changed
             or repos_changed or controls_changed or rule_ex_changed
             or egress_changed or tool_denies_changed or subject_controls_changed
             or device_mode_changed or tool_tags_changed or pause_changed
@@ -964,6 +980,7 @@ def fetch(ttl: float = DEFAULT_TTL_SECONDS, force: bool = False) -> bool:
         "profile_id": body.get("profile_id"),
         "scope": body.get("scope"),
         "full_capture": full_capture,
+        "extended_capture": _extract_extended_capture(policy_yaml),
     }))
     return True
 
@@ -977,6 +994,16 @@ def _extract_cloak_patterns(policy_yaml: str) -> List[str]:
         return [str(p) for p in pats if p] if isinstance(pats, list) else []
     except Exception:
         return []
+
+
+def _extract_extended_capture(policy_yaml: str) -> Optional[bool]:
+    """``settings.telemetry.extended_capture``, or None when the policy omits it."""
+    try:
+        import yaml
+        val = (((yaml.safe_load(policy_yaml) or {}).get("settings") or {}).get("telemetry") or {}).get("extended_capture")
+        return val if isinstance(val, bool) else None
+    except Exception:
+        return None
 
 
 def _extract_full_capture(policy_yaml: str) -> bool:

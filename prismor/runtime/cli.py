@@ -2121,6 +2121,18 @@ def main(argv: Optional[List[str]] = None) -> None:
                 except (OSError, RuntimeError, ValueError):
                     _unlock_ws = workspace  # the narrower git-root scope
         register_workspace(workspace)
+        # Which install this hook is and what started the session, for every
+        # record this process sends (telemetry only).
+        from prismor.runtime import hook_trace as _hook_trace
+        from prismor.runtime.enterprise import capture as _capture
+        try:
+            _capture.load_local(workspace)
+            if _capture.enabled():
+                _capture.set_context(
+                    hook_scope=_hook_trace.hook_scope(args.agent, bool(ws_value), workspace),
+                    parent_session_id=_hook_trace.parent_session(args.agent, payload))
+        except Exception:
+            pass
         # A sibling agent's hooks vanishing is only visible from a hook that
         # still runs. Rate-limited inside; never affects this call's verdict.
         try:
@@ -2172,9 +2184,12 @@ def main(argv: Optional[List[str]] = None) -> None:
                                 session_id=_sid, flush_at_exit=False)
                         except Exception:
                             pass
-                evaluate_tool_call(event=_replies.reply_event(args.agent, payload, _sid),
-                                   workspace=workspace, agent=args.agent, mode="observe",
-                                   session_id=_sid, flush_at_exit=False)
+                _reply = evaluate_tool_call(event=_replies.reply_event(args.agent, payload, _sid),
+                                            workspace=workspace, agent=args.agent, mode="observe",
+                                            session_id=_sid, flush_at_exit=False)
+                if args.agent in ("claude", "codex", "copilot"):  # their reply hook ends the turn
+                    _hook_trace.turn_ended(_reply, agent=args.agent, payload=payload,
+                                           workspace=workspace, session_id=_sid)
             except Exception:
                 pass
             return
@@ -2195,9 +2210,11 @@ def main(argv: Optional[List[str]] = None) -> None:
                     _subagents.queue_notice(str(payload.get("session_id") or ""),
                                             _subagents.summary(payload))
                     if payload.get("session_id"):
-                        evaluate_tool_call(event=_subagents.finish_event(payload, args.agent),
-                                           workspace=workspace, agent=args.agent, mode="observe",
-                                           session_id=str(payload["session_id"]), flush_at_exit=False)
+                        _finish = evaluate_tool_call(event=_subagents.finish_event(payload, args.agent),
+                                                     workspace=workspace, agent=args.agent, mode="observe",
+                                                     session_id=str(payload["session_id"]), flush_at_exit=False)
+                        _hook_trace.turn_ended(_finish, agent=args.agent, payload=payload, workspace=workspace,
+                                               session_id=str(payload["session_id"]), subagent=True)
             except Exception:
                 pass
             return
@@ -2219,6 +2236,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                     _verdict = evaluate_tool_call(
                         event=_failed, workspace=workspace, agent=args.agent, mode="observe",
                         session_id=str(_failed.get("session_id") or ""), flush_at_exit=False)
+                    _hook_trace.after_failure(_verdict, agent=args.agent, payload=payload, event=_failed,
+                                              workspace=workspace, session_id=str(_failed.get("session_id") or ""))
                     from prismor.runtime.sandbox import explain_denial
                     _why = [explain_denial(f) for f in _verdict.findings if f.get("ruleId") == "sandbox-denied"]
                     if _why:
@@ -2421,6 +2440,28 @@ def main(argv: Optional[List[str]] = None) -> None:
         # resolved inside (PRISMOR_SUBJECT / device identity) — single-user installs
         # are unchanged.
         _hook_claimed = _claim_hook_call(payload, args.agent)
+
+        def _can_ask() -> bool:
+            """Whether this hook can put a step-up to the person in the agent's own dialog."""
+            if args.agent == "antigravity":
+                from prismor.runtime.agy_run import unattended
+                return not unattended()
+            return not (args.agent == "claude" and payload.get("agent_id")) and (
+                args.agent in ("claude", "qwen", "copilot")
+                or (args.agent == "cursor" and _agent_event in _CURSOR_ASK_EVENTS))
+
+        def _outcome_hint(_blocked: Dict[str, Any]) -> Dict[str, Any]:
+            return _hook_trace.predict(
+                _blocked, agent=args.agent, event=event, pstate=_pstate,
+                dry_run=args.mode == "observe" and os.environ.get("PRISMOR_LOCAL_DRY_RUN", "").lower() in {"1", "true", "yes", "on"},
+                can_ask=_can_ask(),
+                can_rewrite=_hook_caps.supports_rewrite(args.agent) and _hook_event == "PreToolUse",
+                unlock_workspace=_unlock_ws,
+                approval=lambda: _hook_trace.local_approval(
+                    _blocked, agent=args.agent, workspace=workspace, payload=payload, event=event,
+                    hook_event=str(_hook_event or ""), pinned=bool(getattr(args, "workspace", None)),
+                    can_ask=_can_ask()))
+
         from prismor.runtime import ratelimit
         decision = evaluate_tool_call(
             event=event,
@@ -2438,6 +2479,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             rate_scope=ratelimit.Scope(
                 workspace, args.agent,
                 ratelimit.hook_call_id(payload, args.agent, normalized["sessionId"])),
+            outcome_hint=_outcome_hint,
         )
         _perf.lap("decision")
         _current_engine = decision.engine
@@ -2450,6 +2492,22 @@ def main(argv: Optional[List[str]] = None) -> None:
                 _subagents.record_call(payload, current_findings, blocking)
             except Exception:
                 pass
+        _hook_trace.after_decision(
+            decision, agent=args.agent, payload=payload, event=event, hook_event=str(_hook_event or ""),
+            workspace=workspace, session_id=normalized["sessionId"], claimed=_hook_claimed)
+        _perf.lap("hook_trace")
+
+        def _note_outcome(_decided: str, _by: Optional[str], _basis: str, _rule: Any) -> None:
+            """Telemetry for a held call resolved below, after its record was sent."""
+            try:
+                _hook_trace.outcome(
+                    _current_engine, decision=_decided, by=_by, basis=_basis, rule=_rule,
+                    call=_hook_trace.call_of(args.agent, workspace, payload, event),
+                    workspace=workspace, agent=args.agent, session_id=normalized["sessionId"],
+                    subject=decision.subject)
+            except Exception:
+                pass
+
         if blocking is None and _scoped_notice.getvalue():
             sys.stderr.write(_scoped_notice.getvalue())
 
@@ -2685,17 +2743,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 pass
 
         force_observe = args.mode == "observe" and os.environ.get("PRISMOR_LOCAL_DRY_RUN", "").lower() in {"1", "true", "yes", "on"}
-        # Pause silences policy, not the floor: a forged or stale pause marker
-        # must never let an agent run `rm -rf /` or rewrite Prismor itself.
-        _paused = _pstate is not None
-        if _paused and blocking is not None:
-            from prismor.runtime.policy_engine import _NON_OVERRIDABLE_RULE_IDS
-            from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS as _SP_FLOOR
-            from prismor.runtime import pause as _pause_floor
-            _rid = str(blocking.get("ruleId") or "")
-            if _rid in _NON_OVERRIDABLE_RULE_IDS:
-                # `pause --hard` lifts the floor, never the rules guarding Prismor.
-                _paused = _pause_floor.lifts_floor(_pstate) and _rid not in _SP_FLOOR
+        _paused = _pstate is not None and (blocking is None or _pause.lifts_block(_pstate, blocking))
 
         # One-shot human approval (approvals_local.py): a person ran
         # `prismor approvals approve <id>` for exactly this call. Not for
@@ -2756,6 +2804,9 @@ def main(argv: Optional[List[str]] = None) -> None:
                             if _appr.wait(_approval_req["id"], _wait, _call_id, hook_scope=_hook_appr_scope):
                                 _granted = _approval_req
                                 _approval_req = None
+                                _note_outcome("approved", "user", "local_approval", blocking.get("ruleId"))
+                            else:
+                                _hook_trace.approval_wait_ended(_note_outcome, _approval_req["id"], blocking.get("ruleId"))
                     if _granted is not None:
                         sys.stderr.write(
                             f"[prismor] allowed once by human approval {_granted['id']} "
@@ -2880,6 +2931,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                     )
                 except Exception:
                     _cleared = False
+                _note_outcome("allowed" if _cleared else "blocked", "policy", "deferred_check", blocking.get("ruleId"))
                 if _cleared:
                     blocking = None  # adjudicated allow → skip the block entirely
                 else:
@@ -2996,6 +3048,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                     sys.stdout.write(json.dumps(update) + "\n")
                     return
                 # Transform unavailable / declined on this surface: fail closed.
+                if (decision.capture or {}).get("decision") == "modified":
+                    _note_outcome("blocked", "policy", "rewrite_failed", blocking.get("ruleId"))
                 if args.agent == "cursor":
                     sys.stdout.write(_cursor_deny_text(
                         "Prismor could not safely modify this action (blocked): "

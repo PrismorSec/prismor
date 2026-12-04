@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Added
+- **Sessions can be explained from what was recorded.** Each record now says whether Prismor asked, how the ask was answered and by whom, whether the check ran before or after the call, and which Prismor version and hook (global or project) decided. With full capture on, it also carries the text that matched and what the agent said between tool calls, with secrets stripped. When two installs screen one call, both decisions are recorded. On by default: `settings.telemetry.extended_capture`, or `PRISMOR_TELEMETRY_EXTENDED_CAPTURE=0`; an org's setting wins. See [Extended capture](docs/extended-capture.md).
+
+### Changed
+- **`blocked` in console telemetry means the call was prevented.** An ask, a hit found after the command had run, and a call let through by a pause used to be stored as `blocked` too. Expect blocked counts to drop. Enforcement is unchanged.
 ### Fixed
 - **A canary block no longer tells the agent it hit a canary.** The agent sees an ordinary "Access to a protected credential file" block with no rule id, marker or `prismor allow` steps (which never worked for canaries). Stored findings, the dashboard, telemetry and the webhook are unchanged.
 - **`prismor canary status` lists the last five hits**, as its help text said it did.

@@ -266,7 +266,7 @@ def _spool_usage(session_id: str, agent: str, row: Dict[str, Any], reasoning: in
         tokens = {"input": row["input_tokens"], "output": row["output_tokens"], "cache_read": row["cache_read_tokens"],
                   "cache_5m": cache_5m, "cache_1h": row["cache_1h_tokens"]}
         provider = _provider(row["model"])
-        _spool.append([{
+        record = {
             "schema": "prismor.runtime.telemetry.v1",
             "event_id": "evt_usage_" + row["message_id"].replace(":", "_"),  # deterministic: safe to resend
             "ts": row.get("ts") or "",
@@ -290,7 +290,10 @@ def _spool_usage(session_id: str, agent: str, row: Dict[str, Any], reasoning: in
                          else cost_usd(tokens, row["model"], fetch=False)),
             "redacted": True,
             **({"context": ctx} if with_context and (ctx := _wire_context(session_id)) else {}),
-        }])
+        }
+        from prismor.runtime.enterprise.capture import stamp_version
+        stamp_version([record])
+        _spool.append([record])
     except Exception:
         pass
 

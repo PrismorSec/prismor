@@ -22,7 +22,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from prismor.runtime import perf
 from prismor.runtime.canary import agent_view
@@ -447,6 +447,7 @@ def evaluate_tool_call(
     mcp_repeat_call: Optional[tuple[str, str, str]] = None,
     extra_findings: Sequence[Dict[str, Any]] = (),
     mcp_spec: Optional[Any] = None,
+    outcome_hint: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
 ) -> Decision:
     """Evaluate one normalized tool-call ``event`` against active policy.
 
@@ -499,6 +500,9 @@ def evaluate_tool_call(
             ``when:`` rules as ``resource.*``. Overrides ``metadata.resource``.
         identity_token: the end user's IdP token (JWT). Verified against the
             org's ``settings.identity``; defaults to ``use_subject(token=...)``.
+        outcome_hint: telemetry only. Given the blocking finding, says how the
+            caller will really render it (a hook that is paused lets it run).
+            Never affects the decision.
         explain: attach a decision trace (``Decision.explain``): matched rules,
             their policy layer and mode, each ``when`` result, policy version.
 
@@ -508,6 +512,7 @@ def evaluate_tool_call(
         dry-run kill-switch).
     """
     repo_root = repo_root or workspace
+    _caller_mode = mode
     subject = subject or resolve_subject()
     # Normalise agent_name: default to the framework id for backward compat.
     _agent_name = agent_name or agent
@@ -1323,6 +1328,8 @@ def evaluate_tool_call(
     if blocking is None and mode == "enforce" and getattr(engine, "is_legacy_policy", False):
         blocking = legacy_should_block(findings, event, engine.block_categories)
 
+    _enforce_rated = blocking
+
     # Local dry-run kill switch: a locally-passed observe mode suppresses blocks.
     # BUT once this machine is ENROLLED the org's signed policy is authoritative —
     # a local `--mode observe` (the install default) must not veto a block the
@@ -1387,6 +1394,14 @@ def evaluate_tool_call(
             except Exception as exc:
                 sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
 
+    _cap = None
+    if getattr(engine, "extended_capture", False):
+        try:
+            _cap = _call_capture(event, findings, blocking, caller_mode=_caller_mode,
+                                 suppressed=_enforce_rated if blocking is None else None, hint=outcome_hint)
+        except Exception as exc:
+            sys.stderr.write(f"[prismor] telemetry capture error: {exc}\n")
+
     if record:
         _dispatch_telemetry(
             engine=engine,
@@ -1403,6 +1418,7 @@ def evaluate_tool_call(
             subject=subject,
             eval_ms=_eval_ms,
             session_seq=_session_seq,
+            capture=_cap,
         )
         if _host_rate_report and _host_rate_findings:
             _owner, _owner_scope, _summary_event, _owner_subject = _host_rate_report
@@ -1419,7 +1435,7 @@ def evaluate_tool_call(
                 workspace=_owner_scope.workspace, agent=_owner_scope.agent,
                 mode="enforce" if blocking is not None else mode,
                 session_id=_owner_sid, subject=_owner_subject, eval_ms=_eval_ms,
-                session_seq=_session_seq, outputs=_owner_outputs)
+                session_seq=_session_seq, outputs=_owner_outputs, capture=_cap)
         if event.get("agent_event") == "UserPromptSubmit":
             _dispatch_refusals(engine=engine, event=event, workspace=workspace, agent=agent,
                                session_id=session_id, subject=subject)
@@ -1533,6 +1549,8 @@ def evaluate_tool_call(
                 workspace=workspace, agent=agent,
                 agent_name=_agent_name if _agent_name != agent else None,
                 mode="enforce", session_id=session_id, subject=subject,
+                capture={"decision": "blocked", "decided_by": "policy",
+                         "decision_basis": status, "decision_rule_id": rule},
             )
     return Decision(
         allow=blocking is None,
@@ -1545,7 +1563,22 @@ def evaluate_tool_call(
         recheck=_recheck,
         call_key=_step_up_call_key(blocking, event, resource),
         on_refused=_on_refused,
+        capture=_cap,
     )
+
+
+def _call_capture(event: Dict[str, Any], findings: List[Dict[str, Any]], blocking: Optional[Dict[str, Any]],
+                  *, caller_mode: str, suppressed: Optional[Dict[str, Any]], hint: Any) -> Dict[str, Any]:
+    from prismor.runtime.enterprise import capture as _capture
+    withheld = False
+    if blocking is None and findings and caller_mode == "enforce" and _capture.phase_of(event) == "post" \
+            and (event.get("metadata") or {}).get("surface") in ("mcp-gateway", "mirror", "acp"):
+        # These surfaces hold the result back from the model (the call ran).
+        from prismor.runtime.mcp_gateway import _result_withhold_finding
+        withheld = _result_withhold_finding(findings) is not None
+    return _capture.call_capture(
+        event, findings, blocking, suppressed=suppressed, withheld=withheld,
+        hint=hint(blocking) if hint is not None and blocking is not None else None)
 
 
 def _step_up_call_key(blocking: Optional[Dict[str, Any]], event: Any, resource: Any) -> Optional[str]:
@@ -1650,7 +1683,16 @@ def _dispatch_cloak_ledger(
             mode="enforce" if rec.get("action") == "blocked" else "observe",
             session_id=sid,
             subject=subject,
+            capture={"decision": "blocked", "decided_by": "policy", "decision_rule_id": finding.get("ruleId")}
+            if rec.get("action") == "blocked" else None,
         )
+
+
+def _capture_extra(engine: Any, cap: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not getattr(engine, "extended_capture", False):
+        return {}
+    from prismor.runtime.enterprise import capture as _capture
+    return {"capture": {**_capture.context(), **(cap or {})}}
 
 
 def _dispatch_telemetry(
@@ -1667,6 +1709,7 @@ def _dispatch_telemetry(
     eval_ms: Optional[int] = None,
     session_seq: Optional[int] = None,
     outputs: Optional[List[Dict[str, Any]]] = None,
+    capture: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Forward findings to configured sinks before the blocking decision so a
     SIEM sees every event, including blocked ones. Best-effort."""
@@ -1728,6 +1771,7 @@ def _dispatch_telemetry(
                 # the org dashboard's event inspector / latency KPIs.
                 "eval_ms": eval_ms,
                 "session_seq": session_seq,
+                **_capture_extra(engine, capture),
             },
             raw_event=event,
         )
