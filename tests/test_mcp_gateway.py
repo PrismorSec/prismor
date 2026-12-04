@@ -874,9 +874,12 @@ def test_call_step_up_denied_blocks(tmp_path, monkeypatch):
                             "severity": "HIGH", "title": "held", "ruleId": "pii-to-external",
                             "action": "step_up"}))
     monkeypatch.setattr(_approvals, "await_step_up",
-                        lambda decision, **kw: _approvals.ApprovalOutcome(False, status="denied"))
+                        lambda decision, **kw: _approvals.ApprovalOutcome(False, status="denied", message="A person said no."))
     gateway._handle_tools_call_safe("C11", {"name": "crm__echo", "arguments": {"x": 1}})
     assert sent[-1]["result"]["isError"] is True
+    text = sent[-1]["result"]["content"][0]["text"]
+    assert "A person said no." in text
+    assert "prismor allow" not in text and "prismor unlock" not in text  # no way around the person
     assert not any(m == "tools/call" for m, _ in a.requests)
 
 

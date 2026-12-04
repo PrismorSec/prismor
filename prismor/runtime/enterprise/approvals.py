@@ -238,8 +238,9 @@ def _decision_mode(data: Dict[str, Any]) -> str:
 
 
 def _get_status_ex(ident: Dict[str, Any], approval_id: str, timeout: float) -> Tuple[Any, ...]:
-    """``(status, decision_mode, approver)``. ``approver`` is the console's
-    ``decided_by`` (``{"id", "email"}``) and ``decided_via``, or None. ``decision_mode`` is ``"redacted"`` when the
+    """``(status, decision_mode, approver, note)``. ``approver`` is the console's
+    ``decided_by`` (``{"id", "email"}``) and ``decided_via``, or None. ``note``
+    is what the approver wrote when denying, for the agent to read. ``decision_mode`` is ``"redacted"`` when the
     approver chose "approve with sensitive values stripped" — the runtime then
     redacts locally before the call runs (see :func:`redact_approved_payload`).
     Status and mode come from the same response; callers must not re-fetch one
@@ -257,9 +258,9 @@ def _get_status_ex(ident: Dict[str, Any], approval_id: str, timeout: float) -> T
         status = str(data.get("status") or "").lower() or None
         who = data.get("decided_by") if isinstance(data.get("decided_by"), dict) else None
         approver = {**who, "via": data.get("decided_via")} if who else None
-        return status, _decision_mode(data), approver
+        return status, _decision_mode(data), approver, str(data.get("decision_reason") or "")
     except (urllib.error.URLError, OSError, ValueError, AttributeError):
-        return None, "redacted", None
+        return None, "redacted", None, ""
 
 
 def _audit_outcome(
@@ -303,17 +304,47 @@ class ApprovalOutcome:
     """Result of a headless step-up: ``approved`` plus whether the approver
     asked for the sensitive values to be stripped first (``redacted``)."""
 
-    __slots__ = ("approved", "redacted", "approval_id", "status")
+    __slots__ = ("approved", "redacted", "approval_id", "status", "message")
 
     def __init__(self, approved: bool, redacted: bool = False, approval_id: Optional[str] = None,
-                 status: str = "") -> None:
+                 status: str = "", message: str = "") -> None:
         self.approved = approved
         self.redacted = redacted
         self.approval_id = approval_id
         self.status = status
+        self.message = message  # what to tell the agent when not approved; "" = nothing to add
 
     def __bool__(self) -> bool:  # backwards compatible with the old bool return
         return self.approved
+
+
+def _answer(status: str, note: str = "") -> str:
+    """What the agent is told about a request that ended without a go-ahead.
+    Without it the agent reads only the rule, and looks for a way to lift it."""
+    if status == "denied":
+        note = " ".join(note.split())[:500]
+        return ("A person reviewed this call and denied it."
+                + (f' Their reason: "{note}"' if note else "")
+                + " Do not retry it or look for another way to do it.")
+    if status in ("expired", "timeout"):
+        return ("This call needs a person's approval and no one answered in time, so it did not run. "
+                "Do not work around it. Tell the user it still needs approval.")
+    if status == "revoked_after_approval":
+        return ("A person approved this call, but policy was checked again before it ran and refused it. "
+                "Do not work around it.")
+    return ""
+
+
+def _refused(decision: Any, approval_id: Optional[str], status: str, note: str = "") -> ApprovalOutcome:
+    """Not approved. Also sets ``decision.reason``, which every adapter repeats
+    to its agent, so none of them has to know about approvals to say why."""
+    message = _answer(status, note)
+    try:
+        title = str(getattr(decision, "reason", None) or (step_up_finding(decision) or {}).get("title") or "")
+        decision.reason = f"{message} It was held by policy: {title}" if title else message
+    except Exception:
+        pass
+    return ApprovalOutcome(False, approval_id=approval_id, status=status, message=message)
 
 
 def redact_approved_payload(payload: Any, *, workspace: Any = None) -> Any:
@@ -483,7 +514,7 @@ def await_step_up(
         _mode = _decision_mode(created)
         _record("approved" if _mode != "redacted" else "approved_redacted", approval_id)
         if _revoked_since(decision, finding, resource, _record, approval_id):
-            return ApprovalOutcome(False, approval_id=approval_id, status="revoked_after_approval")
+            return _refused(decision, approval_id, "revoked_after_approval")
         _report_outcome(ident, approval_id, "executed")
         return ApprovalOutcome(True, redacted=_mode == "redacted", approval_id=approval_id, status="approved")
 
@@ -498,14 +529,14 @@ def await_step_up(
         if status == _APPROVED:
             _record("approved" if mode != "redacted" else "approved_redacted", approval_id, approver=approver)
             if _revoked_since(decision, finding, resource, _record, approval_id):
-                return ApprovalOutcome(False, approval_id=approval_id, status="revoked_after_approval")
+                return _refused(decision, approval_id, "revoked_after_approval")
             _report_outcome(ident, approval_id, "executed")
             return ApprovalOutcome(True, redacted=mode == "redacted", approval_id=approval_id, status="approved")
         if status in _DECIDED:  # denied / expired
             _record(status, approval_id, approver=approver)
-            return ApprovalOutcome(False, approval_id=approval_id, status=status)
+            return _refused(decision, approval_id, status, res[3] if len(res) > 3 else "")
     _record("timeout", approval_id)
-    return ApprovalOutcome(False, approval_id=approval_id, status="timeout")  # timed out → fail closed
+    return _refused(decision, approval_id, "timeout")  # timed out → fail closed
 
 
 def _revoked_since(

@@ -148,6 +148,29 @@ class ApprovalClient(unittest.TestCase):
         self._status_seq = ["pending", "denied"]
         self.assertFalse(approvals.await_step_up(_decision(), session_id="s1"))
 
+    def _end(self, *response):
+        d = _decision()
+        with mock.patch.object(approvals, "_get_status_ex", return_value=response):
+            return approvals.await_step_up(d, session_id="s1"), d
+
+    def test_a_denied_agent_hears_that_a_person_said_no_and_why(self):
+        outcome, d = self._end("denied", "full", {"id": "u1", "email": "priya@example.com"}, "Keep the\nlogs")
+        self.assertFalse(outcome)
+        self.assertIn('A person reviewed this call and denied it. Their reason: "Keep the logs" Do not retry', outcome.message)
+        # The adapters repeat decision.reason; it names the rule but not the approver.
+        self.assertIn(outcome.message, d.reason)
+        self.assertIn("Prod DB write requires approval", d.reason)
+        self.assertNotIn("priya", d.reason)
+
+    def test_an_old_console_sends_no_note(self):
+        outcome, _ = self._end("denied", "full", None)
+        self.assertIn("denied it. Do not retry", outcome.message)
+
+    def test_silence_is_not_reported_as_a_denial(self):
+        outcome, d = self._end("expired", "full", None, "")
+        self.assertIn("no one answered in time", d.reason)
+        self.assertNotIn("denied", d.reason)
+
     def test_redacted_approval_uses_one_status_response(self):
         from urllib.error import URLError
 

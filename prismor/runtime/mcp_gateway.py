@@ -1546,6 +1546,7 @@ class Gateway:
 
         # Pre-call evaluation.
         approval_id: Optional[str] = None  # set when a human approved this call
+        answer = ""  # what a person (or their silence) decided, for the agent
         call_event = self._build_call_event(route, arguments, call_id)
         decision = self._evaluate(call_event,
                                   deny_tools=selection_denies,
@@ -1585,6 +1586,7 @@ class Gateway:
                         decision, event=call_event, agent=GATEWAY_AGENT, session_id=self.session_id, tool=name,
                     )
                     approval_id = getattr(outcome, "approval_id", None)
+                    answer = getattr(outcome, "message", "")
                     if outcome:
                         if getattr(outcome, "redacted", False):
                             arguments = _approvals.redact_approved_payload(arguments, workspace=self.workspace)
@@ -1594,7 +1596,9 @@ class Gateway:
             if not handled:
                 self._reply(req_id, _blocked_result(
                     "Blocked by Prismor", decision.blocking,
-                    unblock=self._unblock_text(decision.blocking, route)))
+                    # A person's answer replaces the steps for lifting the rule:
+                    # offering both invites the agent to go around the person.
+                    unblock=answer or self._unblock_text(decision.blocking, route)))
                 return
 
         # Reserve only after security/approval checks and argument rewrites.
