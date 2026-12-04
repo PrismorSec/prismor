@@ -942,6 +942,15 @@ _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-/:]{1,128}\Z")
 _META_TAG_CAP = 8
 
 
+def _call_id(params: Dict[str, Any]) -> str:
+    """One id for this call's events and its approval request, so the console
+    folds them into one call. Claude Code sends its own in ``_meta``; for other
+    clients the gateway makes one."""
+    meta = params.get("_meta")
+    own = meta.get("claudecode/toolUseId") if isinstance(meta, dict) else None
+    return own[:120] if isinstance(own, str) and own else f"gw_{uuid.uuid4().hex}"
+
+
 def _extract_meta_tags(tool: Dict[str, Any]) -> List[str]:
     """Pull self-declared tags off an upstream tool definition, sanitized:
     lowercase, tag charset only, capped. Untrusted input — never let a server
@@ -1460,6 +1469,7 @@ class Gateway:
         self._identity_changed()
         name = str(params.get("name") or "")
         arguments = params.get("arguments")
+        call_id = _call_id(params)
         with self._routes_lock:
             # A tool hidden from this caller's list is still judged and logged
             # when called by name (an agent probing for denied tools must show
@@ -1500,7 +1510,7 @@ class Gateway:
             # Judged and logged as a blocked call (an agent calling a tool it
             # was never shown is worth seeing in the console), then refused
             # with the definition's own reason rather than a generic deny.
-            self._evaluate(self._build_call_event(route, arguments),
+            self._evaluate(self._build_call_event(route, arguments, call_id),
                            deny_tools=[f"mcp__{route.server}__{route.tool}"])
             self._reply(req_id, _blocked_result("Blocked by Prismor", held))
             return
@@ -1536,7 +1546,8 @@ class Gateway:
 
         # Pre-call evaluation.
         approval_id: Optional[str] = None  # set when a human approved this call
-        decision = self._evaluate(self._build_call_event(route, arguments),
+        call_event = self._build_call_event(route, arguments, call_id)
+        decision = self._evaluate(call_event,
                                   deny_tools=selection_denies,
                                   extra_findings=[pre.finding(self.session_id)] if pre else None)
         if decision is not None:
@@ -1571,7 +1582,7 @@ class Gateway:
                 try:
                     from prismor.runtime.enterprise import approvals as _approvals
                     outcome = _approvals.await_step_up(
-                        decision, event=None, agent=GATEWAY_AGENT, session_id=self.session_id, tool=name,
+                        decision, event=call_event, agent=GATEWAY_AGENT, session_id=self.session_id, tool=name,
                     )
                     approval_id = getattr(outcome, "approval_id", None)
                     if outcome:
@@ -1642,6 +1653,7 @@ class Gateway:
             if post.result is not None:
                 result = post.result  # still scanned below, like any result
         _result_event = self._build_result_event(route, result, arguments)
+        _result_event["metadata"]["tool_use_id"] = call_id
         if getattr(_pii_notes, "scanned", False):
             _result_event["_pii_done"] = True
         post_finding = post.finding(self.session_id) if post else None
@@ -2331,8 +2343,10 @@ class Gateway:
             "metadata": metadata,
         }
 
-    def _build_call_event(self, route: _Route, arguments: Any) -> Dict[str, Any]:
+    def _build_call_event(self, route: _Route, arguments: Any, call_id: str = "") -> Dict[str, Any]:
         base = self._event_base(route, "PreToolUse")
+        if call_id:
+            base["metadata"]["tool_use_id"] = call_id
         if route.upstream.spec.log_payloads:
             # The logged copy only, masked like results are (cloak secrets and
             # data-boundary values); the upstream still gets the real arguments.

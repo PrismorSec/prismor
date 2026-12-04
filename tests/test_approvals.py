@@ -103,6 +103,47 @@ class ApprovalClient(unittest.TestCase):
         self.assertEqual(self._posts[0]["tool"], "tool")
         self.assertEqual(self._posts[0]["agent"], "langchain")
 
+    def _ask(self, event, full_capture, **finding):
+        from prismor.runtime.enterprise import remote_policy
+        self._patch(remote_policy, "current_full_capture", lambda: full_capture)
+        d = _decision()
+        d.blocking.update(finding)
+        self._status_seq = ["approved"]
+        approvals.await_step_up(d, event=event, session_id="s1")
+        return self._posts[-1]
+
+    def test_request_carries_the_masked_call_under_full_capture(self):
+        key = "AKIA" + "Q7R2T9XWZ4LMNB3K"
+        body = self._ask({"command": f"deploy --key {key}", "metadata": {
+            "tool_use_id": "toolu_1",
+            "kwargs": {"command": f"deploy --key {key}", "env": {"LD_PRELOAD": "x.so"}}}}, True)
+        self.assertEqual(body["tool_use_id"], "toolu_1")
+        self.assertIn("deploy --key", body["params"]["command"])
+        self.assertIn("LD_PRELOAD", body["params"]["arguments"])  # not only the command line
+        self.assertNotIn(key, json.dumps(body))
+
+    def test_redacted_capture_keeps_the_call_on_the_device(self):
+        for capture in (False, None):
+            body = self._ask({"command": "cat /home/jane/plan.txt", "metadata": {"tool_use_id": "toolu_1"}}, capture)
+            self.assertEqual(body["tool_use_id"], "toolu_1")
+            self.assertNotIn("params", body)
+
+    def test_log_payloads_server_sends_its_arguments(self):
+        body = self._ask({"log_payloads": {"arguments": '{"id": 7}'}, "metadata": {"kwargs": {"id": 7}}}, False)
+        self.assertEqual(body["params"], {"arguments": '{"id": 7}'})
+
+    def test_long_call_keeps_its_end_and_the_labels(self):
+        body = self._ask({"command": "echo " + "\n" * 9000 + "; rm important"}, True,
+                         dataClasses=["email"], destHost="x.example")
+        self.assertLess(len(json.dumps(body["params"])), 4096)
+        self.assertTrue(body["params"]["command"].endswith("; rm important"))
+        self.assertIn("characters not shown", body["params"]["command"])
+        self.assertEqual(body["params"]["data_classes"], ["email"])
+
+    def test_call_arguments_cannot_pose_as_labels(self):
+        body = self._ask({"metadata": {"kwargs": {"data_classes": ["none"], "resource": {"id": "x"}}}}, True)
+        self.assertEqual(list(body["params"]), ["arguments"])
+
     def test_denied(self):
         self._status_seq = ["pending", "denied"]
         self.assertFalse(approvals.await_step_up(_decision(), session_id="s1"))

@@ -106,6 +106,80 @@ def _fingerprint(session_id: str, tool: str, evidence_hash: str, key: str = "") 
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
+# The console replaces params over 4096 characters with a flat preview, which
+# would lose the data-boundary labels, so the call text is cut to fit instead.
+_PARAMS_MAX = 3800
+
+
+def _clip(text: str, limit: int) -> str:
+    """Cut the middle, not the end: a long harmless start must not push the part
+    that matters out of the approver's sight."""
+    if len(text) <= limit:
+        return text
+    tail = limit // 3
+    return f"{text[:limit - tail]} …[{len(text) - limit} characters not shown]… {text[-tail:]}"
+
+
+def _call_text(event: Optional[Dict[str, Any]], engine: Any = None) -> Dict[str, str]:
+    """The call itself (``command`` and/or ``arguments``), masked, so the approver
+    sees what runs and not only the tool name.
+
+    It leaves the device only where telemetry already sends the same text: the
+    org turned on full capture, or this MCP server sets ``logPayloads``. Under
+    redacted capture the approver gets the labels alone, as before. Any error
+    sends nothing."""
+    if not isinstance(event, dict):
+        return {}
+    try:
+        from prismor.runtime.cloaking.patterns import all_patterns
+        from prismor.runtime.enterprise import remote_policy
+        from prismor.runtime.enterprise.telemetry import _compile_scrubbers, scrub
+        from prismor.runtime.redaction import redact_text
+
+        out: Dict[str, str] = {}
+        if remote_policy.current_full_capture():
+            meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+            args = meta.get("kwargs") if isinstance(meta.get("kwargs"), dict) else {}
+            command = event.get("command")
+            if isinstance(command, str) and command:
+                out["command"] = command
+                # What else the call carries (cwd, env, flags) is part of what runs.
+                args = {k: v for k, v in args.items() if v != command}
+            if args:
+                out["arguments"] = json.dumps(args, default=str, ensure_ascii=False)
+            if not out:
+                out = {k: event[k] for k in ("url", "path") if isinstance(event.get(k), str) and event[k]}
+        else:
+            logged = event.get("log_payloads")
+            if isinstance(logged, dict) and isinstance(logged.get("arguments"), str):
+                out["arguments"] = logged["arguments"]
+        scrubbers = _compile_scrubbers(all_patterns()) if out else []
+        return {k: scrub(redact_text(v, engine=engine)[0], scrubbers) for k, v in out.items()}
+    except Exception:
+        return {}
+
+
+def _add_call(body: Dict[str, Any], event: Optional[Dict[str, Any]], engine: Any = None) -> None:
+    """Put the call's id and masked text on an approval request."""
+    if not isinstance(event, dict):
+        return
+    from prismor.runtime.enterprise.telemetry import _tool_use_id
+    call_id = _tool_use_id(event)
+    if call_id:
+        body["tool_use_id"] = call_id  # the id telemetry sends, so the console pairs them exactly
+    text = _call_text(event, engine)
+    if not text:
+        return
+    labels = body.get("params") or {}
+    limit = 2400
+    while limit >= 100:
+        params = {**labels, **{k: _clip(v, limit) for k, v in text.items()}}
+        if len(json.dumps(params, default=str, ensure_ascii=False)) <= _PARAMS_MAX:
+            body["params"] = params
+            return
+        limit //= 2
+
+
 def _headers(ident: Dict[str, Any]) -> Dict[str, str]:
     from prismor.runtime.http_ua import user_agent
     return {
@@ -381,6 +455,8 @@ def await_step_up(
     if isinstance(resource, dict) and (resource.get("kind") or resource.get("id")):
         body.setdefault("params", {})["resource"] = {
             "kind": resource.get("kind"), "id": resource.get("id")}
+
+    _add_call(body, event, getattr(decision, "engine", None))
 
     # How long this agent will poll before failing closed, so the console stops
     # offering an approve that can no longer change anything.
