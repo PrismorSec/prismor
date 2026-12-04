@@ -400,7 +400,8 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
     the command keeps the body live unless every heredoc writes a plain file
     from a quoted delimiter and the rest is a test run, another named script or
     an echo. A ``for x in "..." "..."`` word list is inert only when the loop is
-    the whole command and every body command is a passive sink. A body written now and run in a later call is staged-execution's job.
+    the whole command and every body command is a passive sink. A body written
+    now and run in a later call is staged-execution's job.
     """
     if match_start < 0 or match_end > len(command):
         return False
