@@ -321,6 +321,12 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "pre-release $version: not deployed"; exit 0; }
+          # A re-run of an old release, or a backport tag, must not downgrade the
+          # proxy. Tags, not PyPI: its JSON API lags the upload.
+          newest=$(git ls-remote --tags --refs "https://github.com/$GITHUB_REPOSITORY" 'v*' \
+            | sed 's#.*refs/tags/v##' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          [ -n "$newest" ] || { echo "could not list release tags"; exit 1; }
+          [ "$version" = "$newest" ] || { echo "$version is not the newest release ($newest): not deployed"; exit 0; }
           # The dispatch endpoint itself: all an Actions-only token is sure to cover.
           gh api -X POST "repos/$TARGET/actions/workflows/hosted-proxy.yml/dispatches" \
             -f ref=main -f "inputs[version]=$version"
