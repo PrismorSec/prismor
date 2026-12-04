@@ -66,6 +66,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from prismor.runtime.canary import agent_view
+
 ACP_AGENT = "acp"
 #: JSON-RPC error code for a policy refusal (implementation-defined server
 #: error range). ``-32603`` would read as an editor bug.
@@ -219,6 +221,7 @@ def _reject_option(options: Any) -> Optional[str]:
 
 def _block_text(prefix: str, blocking: Dict[str, Any], *, evidence: bool = True,
                 unblock: str = "") -> str:
+    blocking = agent_view(blocking)
     head = f"{prefix}: [{blocking.get('severity', 'HIGH')}] {blocking.get('title', 'policy violation')}"
     if blocking.get("ruleId"):
         head += f" (rule: {blocking['ruleId']})"

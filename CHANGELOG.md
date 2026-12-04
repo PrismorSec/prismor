@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Fixed
+- **A canary block no longer tells the agent it hit a canary.** The agent sees an ordinary "Access to a protected credential file" block with no rule id, marker or `prismor allow` steps (which never worked for canaries). Stored findings, the dashboard, telemetry and the webhook are unchanged.
+- **`prismor canary status` lists the last five hits**, as its help text said it did.
+- **The canary docs name the webhook events actually sent** (`canary-file_read`, `canary-file_write` and `canary-shell`, not `canary_read`).
+
 ## [1.82.0] — 2026-12-03
 
 ### Added
