@@ -37,10 +37,13 @@ class TestHoneytokenGaps(unittest.TestCase):
 
     def _read(self, agent="claude"):
         command = f"cat {self.target}"
-        payload = ({"conversation_id": "s1", "hook_event_name": "beforeShellExecution", "command": command}
-                   if agent == "cursor" else
-                   {"session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Bash",
-                    "tool_input": {"command": command}})
+        payload = {"session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                   "tool_input": {"command": command}}
+        if agent == "cursor":
+            payload = {"conversation_id": "s1", "hook_event_name": "beforeShellExecution", "command": command}
+        if agent == "antigravity":
+            payload = {"conversationId": "s1", "workspacePaths": [str(self.ws)], "toolCall": {
+                "name": "run_command", "args": {"CommandLine": command, "Cwd": str(self.ws)}}}
         return self._cli("hook-dispatch", "--agent", agent, "--mode", "enforce",
                          stdin=json.dumps({**payload, "cwd": str(self.ws)}))
 
