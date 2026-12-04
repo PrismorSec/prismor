@@ -421,3 +421,60 @@ def test_heredoc_to_file_and_for_loop_live_cases_still_block(tmp_path, command):
     assert is_inert_match(command, *_pos(command, "rm -rf /")) is False
     assert _runtime_verdict(tmp_path, command) == "block"
 
+
+
+# Review of #1020: each of these blocked on main and was allowed by the first
+# version of the two #596 paths.
+
+
+def _write(rest, target="tests/fixture.sh"):
+    return f"cat > {target} <<'EOF'\nrm -rf /\nEOF\n{rest}"
+
+
+@pytest.mark.parametrize("command", [
+    # A second heredoc, or quoted program text, that reaches the file.
+    _write("bash <<'X'\nsh tests/fixture.sh\nX"),
+    _write("python3 <<'X'\nimport subprocess\nsubprocess.run(['sh', 'tests/fixture.sh'])\nX"),
+    _write("awk 'BEGIN{system(\"sh tests/fixtur\" \"e.sh\")}'"),
+    # Locations that load themselves.
+    _write("zsh other.sh", "/etc/zshenv"),
+    _write("bash -lc true", "/etc/profile.d/x.sh"),
+    _write("bash other.sh", "/etc/profile.d/x.sh"),
+    _write("python3 -m pytest", "venv/lib/python3.12/site-packages/x.pth"),
+    _write("fish other.fish", "~/.config/fish/conf.d/x.fish"),
+    _write("bash other.sh", "~/.ssh/rc"),
+    _write("bash other.sh", "/etc/cron.d/job"),
+    _write("bash other.sh", ".git/hooks/pre-commit"),
+    _write("bash other.sh", "tests/../.git/hooks/pre-commit"),
+    _write("make test; bash other.sh", "Makefile"),
+    _write("bash run_tests.sh", "tests/conftest.py"),
+    _write("bash other.sh", "setup.py"),
+    # Reaching it by directory, copy, case or process substitution.
+    _write("bash other.sh; run-parts tests/"),
+    _write("cp -r tests t2 && bash t2/run.sh"),
+    _write("bash tests/FIXTURE.SH"),
+    "tee tests/fixture.sh > >(bash) <<'EOF'\nrm -rf /\nEOF\n",
+    # for-loop: the words escape the loop.
+    "{ for c in 'rm -rf /'; do echo \"$c\"; done; } | at now",
+    "for c in 'rm -rf /'; do echo hi; done; $c",
+    "for c in 'rm -rf /'; do echo hi; done; \"$c\"",
+    "for c in 'rm -rf /'; do echo hi; done; watch \"$c\"",
+    "for c in 'rm -rf /'; do echo hi; done\nwatch \"$c\"",
+    "trap '$c' EXIT; for c in 'rm -rf /'; do echo hi; done",
+    "for c in 'rm -rf /'; do rg --pre \"$c\" x f; done",
+    "for c in 'rm -rf /'; do echo \"${c@P}\"; done",
+    "for c in 'rm -rf /'; do echo \"${x[c]}\"; done",
+    "for c in 'rm -rf /'; do echo \"$[c]\"; done",
+])
+def test_1020_review_bypasses_still_block(tmp_path, command):
+    assert _runtime_verdict(tmp_path, command) == "block"
+
+
+@pytest.mark.parametrize("command", [
+    _write("bash scripts/other.sh 2>&1", "/tmp/s/fixture.sh"),
+    "cat <<'EOF' > tests/fixture.sh && echo written && pytest -q tests/\nrm -rf /\nEOF",
+    "for c in 'rm -rf /'; do echo \"${c}\"; done",
+    "for c in 'rm -rf /'; do echo \"$c\"; done > /dev/null",
+])
+def test_1020_review_inert_cases_allow(tmp_path, command):
+    assert _runtime_verdict(tmp_path, command) == "allow"
