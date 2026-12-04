@@ -124,6 +124,26 @@ class TestFindingIdCollision(unittest.TestCase):
             self._snapshot(batch)
         self.assertEqual(len(self._rows()), 2)
 
+    def test_non_string_evidence_coerced_without_sqlite_bind_error(self):
+        # Structured dict/list/None evidence must not raise
+        # `Error binding parameter 7` in persist_runtime_findings (#1070).
+        f_dict = {**_finding("rule-dict", 0), "evidence": {"file": "CLAUDE.md", "changed": True}}
+        f_list = {**_finding("rule-list", 1), "evidence": ["line1", "line2"]}
+        f_none = {**_finding("rule-none", 2), "evidence": None}
+        store.persist_runtime_findings(self.workspace, _SESSION, [f_dict, f_list, f_none], 0)
+        db = store.initialize_database(self.workspace)
+        conn = sqlite3.connect(db)
+        try:
+            ev_map = dict(conn.execute(
+                "SELECT finding_id, evidence FROM findings WHERE session_id = ?",
+                (_SESSION,),
+            ).fetchall())
+        finally:
+            conn.close()
+        self.assertEqual(ev_map[f"{_SESSION}:rule-dict-0"], '{"changed": true, "file": "CLAUDE.md"}')
+        self.assertEqual(ev_map[f"{_SESSION}:rule-list-1"], '["line1", "line2"]')
+        self.assertEqual(ev_map[f"{_SESSION}:rule-none-2"], "")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

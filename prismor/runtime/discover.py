@@ -27,15 +27,18 @@ The heavy lifting for MCP parsing lives in ``scanner``; for key patterns in
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
 import re
 import shutil
 import sys
+import uuid
+from datetime import datetime, timezone
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 # ── record types ─────────────────────────────────────────────────────────────
 
@@ -191,7 +194,7 @@ def _registry_meta() -> Dict[str, Any]:
         return {}
 
 
-def discover_agents(workspace: Path) -> List[AgentRecord]:
+def discover_agents(workspace: Path, *, incomplete: Optional[Callable[[], None]] = None) -> List[AgentRecord]:
     """Inventory AI coding agents installed on this machine.
 
     Presence and governed-ness come from ``enterprise.discovery`` so this view
@@ -204,6 +207,8 @@ def discover_agents(workspace: Path) -> List[AgentRecord]:
         from prismor.runtime.enterprise import discovery as _discovery
         report = _discovery.discover(workspace)
     except Exception:
+        if incomplete is not None:
+            incomplete()
         return []
 
     meta = _registry_meta()
@@ -428,7 +433,8 @@ def _is_gateway_entry(command: Sequence[str], url: str) -> bool:
     return "prismor" in url.lower() and "gateway" in url.lower()
 
 
-def discover_mcp(workspace: Path, home: Optional[Path] = None) -> List[McpRecord]:
+def discover_mcp(workspace: Path, home: Optional[Path] = None, *,
+                 incomplete: Optional[Callable[[], None]] = None) -> List[McpRecord]:
     """Inventory every MCP server declared anywhere on this machine.
 
     A server is governed when it is routed through `prismor mcp-gateway`. The
@@ -445,6 +451,8 @@ def discover_mcp(workspace: Path, home: Optional[Path] = None) -> List[McpRecord
     try:
         from prismor.runtime import scanner
     except Exception:
+        if incomplete is not None:
+            incomplete()
         return []
 
     # Another user's profile must not pick up the caller's scanner paths.
@@ -463,9 +471,13 @@ def discover_mcp(workspace: Path, home: Optional[Path] = None) -> List[McpRecord
             # scanner.parse_config reads and json.loads the whole file with no
             # cap; ~/.claude.json in particular can grow large.
             if path.stat().st_size > _MAX_CONFIG_BYTES:
+                if incomplete is not None:
+                    incomplete()
                 continue
-            entries = scanner.parse_config(path, agent=agent)
+            entries = scanner.parse_config(path, agent=agent, strict=incomplete is not None)
         except Exception:
+            if incomplete is not None:
+                incomplete()
             continue
         for entry in entries:
             if entry.get("kind") == "skill":
@@ -1083,7 +1095,8 @@ def _managed_by_cloak(env_name: str, cloak: Set[str]) -> Tuple[bool, str]:
     return False, ""
 
 
-def discover_credentials(workspace: Path, *, scan_files: bool = True) -> List[CredentialRecord]:
+def discover_credentials(workspace: Path, *, scan_files: bool = True,
+                         incomplete: Optional[Callable[[], None]] = None) -> List[CredentialRecord]:
     """Inventory AI-provider credentials, and diff against Cloak.
 
     Values are never read for the environment sweep — only variable names are
@@ -1111,8 +1124,8 @@ def discover_credentials(workspace: Path, *, scan_files: bool = True) -> List[Cr
             break
 
     if scan_files:
-        records.extend(_scan_config_credentials(workspace, cloak))
-        records.extend(_scan_rc_credentials(Path.home(), cloak))
+        records.extend(_scan_config_credentials(workspace, cloak, incomplete=incomplete))
+        records.extend(_scan_rc_credentials(Path.home(), cloak, incomplete=incomplete))
 
     records.sort(key=lambda r: (r.managed, r.provider, r.location))
     return records
@@ -1133,7 +1146,8 @@ _CRED_FILES = (
 )
 
 
-def _scan_config_credentials(workspace: Path, cloak: Set[str]) -> List[CredentialRecord]:
+def _scan_config_credentials(workspace: Path, cloak: Set[str], *,
+                             incomplete: Optional[Callable[[], None]] = None) -> List[CredentialRecord]:
     """Look for provider keys embedded in agent config files.
 
     Reuses ``sweep``'s provider patterns. Matched values are discarded
@@ -1144,6 +1158,8 @@ def _scan_config_credentials(workspace: Path, cloak: Set[str]) -> List[Credentia
     try:
         from prismor.runtime.sweep import _FALLBACK_PATTERNS, TOOL_DIRS
     except Exception:
+        if incomplete is not None:
+            incomplete()
         return []
 
     targets: List[Path] = []
@@ -1169,9 +1185,13 @@ def _scan_config_credentials(workspace: Path, cloak: Set[str]) -> List[Credentia
     for path in targets:
         try:
             if path.stat().st_size > 512 * 1024:
+                if incomplete is not None:
+                    incomplete()
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
+            if incomplete is not None:
+                incomplete()
             continue
         specific = [p for name, p in _FALLBACK_PATTERNS if name != "generic-api-key"]
         for provider, pattern in _FALLBACK_PATTERNS:
@@ -1199,17 +1219,24 @@ def _scan_config_credentials(workspace: Path, cloak: Set[str]) -> List[Credentia
     return records
 
 
-def _scan_rc_credentials(home: Path, cloak: Set[str]) -> List[CredentialRecord]:
+def _scan_rc_credentials(home: Path, cloak: Set[str], *,
+                         incomplete: Optional[Callable[[], None]] = None) -> List[CredentialRecord]:
     """Provider keys exported from shell rc files. The value is never stored."""
     export_name = re.compile(r"(?m)^[ \t]*export[ \t]+([A-Za-z_][A-Za-z0-9_]*)=")
     records: List[CredentialRecord] = []
     for filename in (".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile"):
         path = home / filename
         try:
-            if not path.is_file() or path.stat().st_size > 512 * 1024:
+            if not path.is_file():
+                continue
+            if path.stat().st_size > 512 * 1024:
+                if incomplete is not None:
+                    incomplete()
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
+            if incomplete is not None:
+                incomplete()
             continue
         seen: Set[str] = set()
         for match in export_name.finditer(text):
@@ -1281,11 +1308,85 @@ def governed_context() -> Dict[str, Any]:
     return context
 
 
-def build_report(workspace: Path, *, scan_files: bool = True) -> Dict[str, Any]:
-    """Run every inventory and return the full shadow-AI report."""
-    agents = discover_agents(workspace)
-    mcp = discover_mcp(workspace)
-    credentials = discover_credentials(workspace, scan_files=scan_files)
+#: How far back a transcript's last record may be to count as a recent session.
+BLIND_SPOT_WINDOW_DAYS = 30
+
+
+_TIMESTAMP_RE = re.compile(rb'"timestamp"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)')
+_TAIL_BYTES = 64 * 1024
+
+
+def _last_active(path: Path, mtime: float) -> float:
+    """When a transcript last recorded something, in epoch seconds.
+
+    A file's mtime moves when it is copied, restored or has a title line added,
+    so the last record's own timestamp wins. Formats without one (Cursor) keep
+    the mtime. Only the end of the file is read.
+    """
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - _TAIL_BYTES))
+            stamps = _TIMESTAMP_RE.findall(handle.read())
+        if not stamps:
+            return mtime
+        last = datetime.strptime(stamps[-1].decode("ascii"), "%Y-%m-%dT%H:%M:%S")
+        return min(mtime, last.replace(tzinfo=timezone.utc).timestamp())
+    except (OSError, ValueError):
+        return mtime
+
+
+def blind_spot_counts(workspace: Path, *, window_days: float = BLIND_SPOT_WINDOW_DAYS) -> Optional[Dict[str, int]]:
+    """Recent agent sessions on disk that Prismor holds no live capture of.
+
+    The agent half of discovery says whether an agent is hooked *now*; this says
+    whether anything ran while it was not. Counts only, from each transcript's id
+    and last timestamp and the session store: nothing is replayed (`prismor analyze-history` does that, and reports what would
+    have been blocked). Returns None when the count could not be made, so the
+    console can tell "not measured" from "no blind spots".
+    """
+    try:
+        import time
+        from prismor.runtime.transcripts.adapters import get_adapters
+        from prismor.runtime.transcripts.base import subagent_parent
+        from prismor.runtime.transcripts.driver import _live_session_ids
+
+        cutoff = time.time() - window_days * 86400
+        live = _live_session_ids(workspace, strict=True)
+        on_disk = ungoverned = 0
+        for adapter in get_adapters():
+            for session in adapter.discover():
+                if session.mtime < cutoff:
+                    continue
+                if subagent_parent(session.path):
+                    continue
+                if _last_active(session.path, session.mtime) < cutoff:
+                    continue
+                on_disk += 1
+                if session.session_id not in live:
+                    ungoverned += 1
+        return {"sessions_on_disk": on_disk, "sessions_ungoverned": ungoverned}
+    except Exception:
+        return None
+
+
+def build_report(workspace: Path, *, scan_files: bool = True,
+                 blind_spots: bool = False) -> Dict[str, Any]:
+    """Run every inventory and return the full shadow-AI report.
+
+    ``blind_spots`` adds the transcript session counts. Off by default: it
+    stats every transcript file, which an interactive `prismor discover` has no
+    need to pay for. The reporting paths turn it on.
+    """
+    started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    complete = {"agent", "mcp", "credential"}
+    if not scan_files:
+        complete.discard("credential")
+    agents = discover_agents(workspace, incomplete=lambda: complete.discard("agent"))
+    mcp = discover_mcp(workspace, incomplete=lambda: complete.discard("mcp"))
+    credentials = discover_credentials(
+        workspace, scan_files=scan_files, incomplete=lambda: complete.discard("credential"),
+    )
     context = governed_context()
 
     shadow_agents = [a for a in agents if a.shadow and a.coverable]
@@ -1313,8 +1414,19 @@ def build_report(workspace: Path, *, scan_files: bool = True) -> Dict[str, Any]:
                               len(credentials), len(shadow_creds)),
     }
 
+    if blind_spots:
+        summary.update(blind_spot_counts(workspace) or {})
+
     return {
         "workspace": str(workspace),
+        "scan": {
+            "id": uuid.uuid4().hex,
+            "started_at": started_at,
+            # Host-wide observations are included, but only this project was scanned.
+            "scope": "workspace",
+            "workspace_key": hashlib.sha256(os.fsencode(workspace.resolve())).hexdigest(),
+            "complete_kinds": sorted(complete),
+        },
         "context": context,
         "summary": summary,
         "agents": [asdict(a) for a in agents],
@@ -1364,11 +1476,17 @@ def report_payload(report: Dict[str, Any]) -> Dict[str, Any]:
         return fixes.get((kind, name),
                          {"fixable": False, "fix_command": "", "fix_blocked_reason": ""})
 
+    def _local(path: Any) -> bool:
+        workspace = report.get("workspace")
+        return bool(path and workspace and _is_workspace_scoped(Path(path), Path(workspace)))
+
     findings: List[Dict[str, Any]] = []
     for agent in report.get("agents") or []:
         name = agent.get("name") or agent.get("id") or ""
+        paths = agent.get("config_paths") or []
         findings.append({
             "kind": "agent",
+            "workspace_scoped": bool(paths) and all(_local(path) for path in paths),
             "name": name,
             "detail": (agent.get("config_paths") or [""])[0],
             "managed": bool(agent.get("managed")),
@@ -1383,6 +1501,7 @@ def report_payload(report: Dict[str, Any]) -> Dict[str, Any]:
         name = server.get("name") or ""
         findings.append({
             "kind": "mcp",
+            "workspace_scoped": _local(server.get("source")),
             "name": name,
             # Already redacted at record construction; see redact_url.
             "detail": server.get("url") or " ".join(server.get("command") or []),
@@ -1396,6 +1515,7 @@ def report_payload(report: Dict[str, Any]) -> Dict[str, Any]:
         provider = cred.get("provider") or ""
         findings.append({
             "kind": "credential",
+            "workspace_scoped": cred.get("location_kind") == "file" and _local(cred.get("location")),
             "name": provider,
             "detail": cred.get("location") or "",
             "managed": bool(cred.get("managed")),
@@ -1414,6 +1534,7 @@ def report_payload(report: Dict[str, Any]) -> Dict[str, Any]:
         1 for f in findings if not f.get("managed") and f.get("fixable"))
     payload: Dict[str, Any] = {
         "findings": findings,
+        **({"scan": report["scan"]} if "scan" in report else {}),
         "summary": summary,
         "cli_version": _version,
     }
@@ -1566,3 +1687,145 @@ def _coverage(agents_total: int, agents_shadow: int,
         return None
     shadow = agents_shadow + mcp_shadow + creds_shadow
     return int(round(100.0 * (total - shadow) / total))
+
+
+# ── live probe: what is running right now ────────────────────────────────────
+#
+# `discover` answers from files, which is what keeps the signed attestation
+# bundle reproducible. Who is running right now varies by the second and by
+# shell, so it lives here, behind its own section (`discover live`), and is
+# never folded into the report or the bundle.
+
+#: Interpreters whose first non-flag argument is the program actually run.
+_INTERPRETERS = {"node", "nodejs", "bun", "deno", "python", "python3", "uv", "uvx", "npx"}
+
+
+@dataclass
+class LiveAgentRecord:
+    """An AI coding agent with a process running on this machine now."""
+
+    id: str
+    name: str
+    #: how many matching processes (IDE agents run helpers, so >1 is normal)
+    processes: int = 0
+    managed: bool = False
+    coverable: bool = True
+
+    @property
+    def shadow(self) -> bool:
+        return self.coverable and not self.managed
+
+
+@dataclass
+class ContainerAgentRecord:
+    """A running container whose image or command is an AI coding agent.
+
+    Hooks on the host cannot reach inside a container, so none of these is
+    governed by the host's Prismor install.
+    """
+
+    container: str
+    image: str
+    agent: str
+
+
+def _ps_exes() -> Dict[str, str]:
+    """pid -> executable as ``ps`` names it: the full path on macOS, where it can
+    hold spaces (``.../Application Support/Claude/.../claude``); {} without ps."""
+    import subprocess
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    pairs = (line.split(None, 1) for line in out.splitlines())
+    return {p[0]: p[1].strip() for p in pairs if len(p) == 2}
+
+
+def _program(command: str, exe: str = "") -> str:
+    """Lowercase program name of a ``ps`` command line, looking past an
+    interpreter (``node /x/bin/gemini`` is gemini). ``exe`` is the executable's
+    own path when known, without which a path holding a space cannot be split."""
+    if " " in exe and command.startswith(exe):
+        base = os.path.basename(exe).lower()
+        if base not in _INTERPRETERS:
+            return base
+        command = base + command[len(exe):]
+    tokens = command.split()
+    for i, token in enumerate(tokens[:4]):
+        base = os.path.basename(token).lower().removesuffix(".exe")
+        if i == 0 and base in _INTERPRETERS:
+            continue
+        if token.startswith("-"):
+            continue
+        for ext in _SCRIPT_EXT:
+            base = base.removesuffix(ext)
+        return base
+    return ""
+
+
+def live_agents(workspace: Path) -> List[LiveAgentRecord]:
+    """Agents with a running process, and whether Prismor hooks them.
+
+    Matching is on the program name only, so a shell that merely mentions
+    ``claude`` in an argument does not count.
+    """
+    by_binary = {b: agent_id for agent_id, bins in _AGENT_BINARIES.items() for b in bins}
+    counts: Dict[str, int] = {}
+    me = str(os.getpid())
+    exes = _ps_exes()
+    for pid, _ppid, _rss, command in _ps_rows():
+        # The Claude chat app's own process; the Claude Code it runs is a separate one.
+        if command.startswith("/Applications/Claude.app/"):
+            continue
+        agent_id = by_binary.get(_program(command, exes.get(pid, "")))
+        if agent_id and pid != me:
+            counts[agent_id] = counts.get(agent_id, 0) + 1
+    if not counts:
+        return []
+    installed = {a.id: a for a in discover_agents(workspace)}
+    records = []
+    for agent_id, n in sorted(counts.items()):
+        known = installed.get(agent_id)
+        records.append(LiveAgentRecord(
+            id=agent_id,
+            name=known.name if known else agent_id,
+            processes=n,
+            managed=bool(known and known.managed),
+            coverable=known.coverable if known else True,
+        ))
+    return records
+
+
+def container_agents() -> List[ContainerAgentRecord]:
+    """Running Docker containers whose image or command names an agent.
+
+    ``[]`` where docker is absent or not answering: this is a best-effort
+    probe, and a stopped daemon must not fail the command.
+    """
+    if not shutil.which("docker"):
+        return []
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["docker", "ps", "--no-trunc", "--format", "{{.Names}}\t{{.Image}}\t{{.Command}}"],
+            capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    by_binary = {b: agent_id for agent_id, bins in _AGENT_BINARIES.items() for b in bins}
+    found = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        name, image, command = parts[0], parts[1], parts[2].strip('"')
+        # Whole words only: `cn` (continue) must not match `scan` or `cnn`, and
+        # `cursor` must not match the Postgres option `cursor_tuple_fraction=1`.
+        # The tag goes, a registry port (`localhost:5000/x`) stays.
+        repository = re.sub(r"(:[^/:@]*)?(@.*)?$", "", image)
+        words = set(re.split(r"[^a-z0-9_=]+", f"{repository} {command}".lower()))
+        for binary, agent_id in by_binary.items():
+            if binary in words:
+                found.append(ContainerAgentRecord(container=name, image=image, agent=agent_id))
+                break
+    return found

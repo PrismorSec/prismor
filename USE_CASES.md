@@ -219,6 +219,8 @@ prismor mcp-gateway install --all  # every MCP config on the machine
 
 `prismor discover --fix` does the same for everything `discover` found, after showing you the plan.
 
+To refuse every server you have not approved, list the approved ones by URL, package or command in `settings.mcp_servers`. See [docs/mcp-allowlist.md](docs/mcp-allowlist.md).
+
 See [docs/skill-scanner.md](docs/skill-scanner.md) and [docs/attestation-bundle.md](docs/attestation-bundle.md#host-discovery).
 
 ---
@@ -431,6 +433,7 @@ See [docs/iam.md](docs/iam.md) for the full identity schema and session manageme
 - [Prismor Runtime](docs/prismor-runtime.md) — policy engine, rule schema, CLI reference
 - [Framework Adapters](docs/frameworks-overview.md) — production framework integration (14 SDKs)
 - [MCP Gateway](docs/mcp-gateway.md) — protocol-level enforcement for MCP tool servers
+- [Allowed MCP Servers](docs/mcp-allowlist.md) — allow servers by URL, package or command
 - [Supply Chain](docs/supply-chain.md) — package scoring, IOC matching, lockdown hardening
 - [Attestation Bundle](docs/attestation-bundle.md) — signed compliance artifacts and host discovery
 - [Layered Policy](docs/policy-layers-and-exemptions.md) — org / project / repo precedence and non-overridable rules

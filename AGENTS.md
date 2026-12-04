@@ -294,7 +294,9 @@ prismor cloak status                            # show install state + registere
 
 ## Verification
 
-After making changes, run the smallest relevant checks you can:
+After making changes, run the smallest relevant checks you can.
+
+For tests, `python -m pytest tests -q -n auto --testscope` runs only the tests your change can affect (agents get this without the flag once a map exists; record one with `--testscope-record`). Pass `tests` or nothing, since a named file is never narrowed. Run the whole suite once with `TESTSCOPE=off` before you call a large change done. Details: the Tests section of [`CLAUDE.md`](./CLAUDE.md#tests).
 
 ```bash
 python3 -m py_compile prismor/runtime/cli.py prismor/runtime/policy_engine.py prismor/runtime/hooks.py prismor/runtime/feed.py prismor/runtime/store.py

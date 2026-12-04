@@ -32,6 +32,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Set
 
+from prismor.runtime.cloaking.runtime import is_scrubbable_secret
 from prismor.runtime.cloaking.secrets_store import _parse_env_line, secrets_dir
 from prismor.runtime.winutil import decode_bytes
 
@@ -174,7 +175,32 @@ def local_text(command: str) -> str:
     # being written, not a file being read. Kept when any part of the command
     # could run it (`python3 - <<EOF` opening the file reads it for real).
     from prismor.runtime.egress import _network_text
-    return _network_text("".join(out))[0]
+    return _drop_line_comments(_network_text("".join(out))[0])
+
+
+# A whole-line comment with no shell operator in it. Only these are dropped:
+# an interactive zsh without `interactivecomments` runs `#` as a command, so a
+# trailing `cat # .env` really reads the file there, and `# x; cat .env` runs
+# cat. A line of plain words after `#` runs nothing in any shell.
+_LINE_COMMENT = re.compile(r"(?m)^[ \t]*#[^\n;&|<>$`()]*$")
+
+
+def _drop_line_comments(command: str) -> str:
+    """``command`` with its operator-free whole-line comments blanked. A `#`
+    line inside a quoted string or a heredoc body is data, and is kept."""
+    if "#" not in command:
+        return command
+    from prismor.runtime.shell_context import heredocs, quoted_spans
+    keep = [(h.body_start, h.body_end) for h in heredocs(command)]
+    flat = list(command)   # quotes are found with the bodies blanked: `# don't` in a body opens none
+    for a, b in keep:
+        flat[a:b] = " " * (b - a)
+    keep += [(s, e) for s, e, *_ in quoted_spans("".join(flat))]
+
+    def blank(m):
+        i = m.start() + m.group(0).index("#")
+        return m.group(0) if any(a <= i <= b for a, b in keep) else " " * len(m.group(0))
+    return _LINE_COMMENT.sub(blank, command)
 
 
 def local_text_main() -> None:
@@ -217,6 +243,40 @@ def _tokens(command: str):
         return tokens
     except ValueError:
         return None
+
+
+# Tools that skip what an exclusion argument names: `tar --exclude=.env`,
+# `rsync --exclude .env`, `git stash push -- . ':!.env'`. Only these: any other
+# program may read the file it is handed under that flag.
+_EXCLUDERS = {"git", "tar", "gtar", "bsdtar", "rsync", "grep", "egrep", "fgrep", "du", "diff"}
+_PATHSPEC_EXCLUDE = re.compile(r"^:(?:[!^]|\([^)]*\bexclude\b[^)]*\))")
+
+
+def _read_tokens(command: str):
+    """``_tokens`` without the exclusion arguments of ``_EXCLUDERS``, for the
+    question "which env files does this read or send?". The publish gate keeps
+    them: it hands them back to git (`git add --dry-run . ':!.env'`)."""
+    tokens = _tokens(command)
+    if tokens is None:
+        return None
+    out, name, skip = [], "", False
+    for t in tokens:
+        op = bool(t) and set(t) <= set(_PUNCT)
+        if t in _CMD_SEP:
+            name, skip = "", False
+        elif skip and not op:
+            skip = False
+            continue
+        elif not name and not op and not (t in _PREFIX_WORDS or _ASSIGN_RE.match(t)):
+            name = os.path.basename(t)
+        elif name in _EXCLUDERS:
+            if t == "--exclude":
+                skip = True
+                continue
+            if t.startswith("--exclude=") or (name == "git" and _PATHSPEC_EXCLUDE.match(t)):
+                continue
+        out.append(t)
+    return out
 
 
 def is_env_basename(path: str) -> bool:
@@ -394,6 +454,24 @@ _PRESENCE_RE = re.compile(r"^(-[A-Za-z]*[qclL][A-Za-z]*|--(quiet|silent|count|fi
 _RUNNERS = {"xargs", "parallel", "sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "source", "."}
 _EXPANSION_RE = re.compile(r"\$\{[^}]*\}|\$\([^)]*\)?|\$[A-Za-z0-9_@*#?!$-]*|`[^`]*`?")
 _WRITE_REDIRS = {">", ">>", ">|", "&>", "&>>", ">&"}
+# A word that is only variables (`$q`, `${q}`, `"$@"`, the lone `$` left of a
+# split `$(`): no literal text in it says it names a file.
+_BARE_VAR_RE = re.compile(r"(?:\$(?:\{[A-Za-z0-9_@*]+\}|[A-Za-z0-9_@*#?!-]*))+")
+# ...so it counts as naming an env file only beside a word that reads or sends
+# one. `gh search code "$q"` and `curl "$url"` do not.
+# ponytail: a runtime value handed to a reader not listed here gets past this,
+# as `curl -d @$F` already did; that needs the sandbox layer.
+_BARE_READERS = _RUNNERS - {"."} | {
+    "cat", "head", "tail", "less", "more", "bat", "nl", "wc", "sort", "uniq", "cut",
+    "grep", "egrep", "fgrep", "rg", "sed", "awk", "jq", "dd", "base64", "xxd", "od",
+    "strings", "rev", "cp", "mv", "scp", "rsync", "-T", "--upload-file"}
+
+
+def _reads_bare(words: List[str]) -> bool:
+    # Any word, not just the command name: `sudo cat $F`, `timeout 5 cat $F`.
+    # `.` only as the command: elsewhere it is a directory.
+    return _cmd_name(words)[1] == "." or any(
+        os.path.basename(w) in _BARE_READERS or os.path.basename(w).startswith("python") for w in words)
 
 
 def _segments(tokens: List[str]) -> List[Dict]:
@@ -450,10 +528,13 @@ def _env_files_in(d: str) -> List[str]:
         return []
 
 
-def _pattern_hits(word: str, d: str, out: List[str]) -> None:
+def _pattern_hits(word: str, d: str, out: List[str], bare: bool) -> None:
     """Env files a word with a glob or an expansion could name."""
     import fnmatch
     head, _, base = word.rpartition("/")
+    # A bare variable becomes `*`, which matches every env file (#1052).
+    if not bare and _BARE_VAR_RE.fullmatch(base):
+        return
     dynamic = "$" in base or "`" in base
     pat = _EXPANSION_RE.sub("*", base)
     pat = re.sub(r"\{[^}]*,[^}]*\}", "*", pat)
@@ -478,7 +559,7 @@ def _pattern_hits(word: str, d: str, out: List[str]) -> None:
                 out.append(os.path.join(d, n))
 
 
-def _word_hits(word: str, d: str, out: List[str], *, dynamic: bool) -> None:
+def _word_hits(word: str, d: str, out: List[str], *, dynamic: bool, bare: bool = True) -> None:
     toks = [m.group(0) for m in _WORD.finditer(word)]
     if _win() or " " in word:   # `"C:/my dir/.env"`: a quoted path is one word, not several
         toks.insert(0, word)
@@ -496,7 +577,7 @@ def _word_hits(word: str, d: str, out: List[str], *, dynamic: bool) -> None:
             if os.path.isfile(real) and (is_env_basename(path) or is_env_basename(real)):
                 out.append(real)
     if dynamic and ("$" in word or "`" in word or any(c in word for c in "*?[{")):
-        _pattern_hits(word, d, out)
+        _pattern_hits(word, d, out, bare)
 
 
 def _recursive(name: str, words: List[str]) -> bool:
@@ -512,7 +593,7 @@ def env_reads(command: str, cwd: str) -> List[str]:
     commands (`ls`, `stat`, `test -f`), presence checks (`grep -q`) and the
     ``prismor cloak`` ingestion path don't count; anything else that names an
     env file does, however the command name is spelled or quoted."""
-    tokens = _tokens(command)
+    tokens = _read_tokens(command)
     if tokens is None:   # unbalanced quotes: every word, against cwd
         out: List[str] = []
         for w in command.split():
@@ -541,7 +622,8 @@ def env_reads(command: str, cwd: str) -> List[str]:
                 _word_hits(w, d, out, dynamic=w.count("$") > 1 or any(c in w for c in "*?["))
             if safe or w in grep_pat:
                 continue
-            _word_hits(w, d, out, dynamic=True)
+            # `echo "$F" | xargs cat`: a runner may read what another segment prints.
+            _word_hits(w, d, out, dynamic=True, bare=runner or _reads_bare(s["words"]))
             if name in _GREPPERS and j > k and _recursive(name, s["words"]) \
                     and not w.startswith("-") and d != UNKNOWN:
                 p = os.path.join(d, os.path.expanduser(w))
@@ -630,14 +712,22 @@ def vaulted_flow(command: str, cwd: str, vaulted: List[str]) -> bool:
         bodies.append(command[h.body_start:h.body_end])
         pos = h.body_end
     shell.append(command[pos:])
-    tokens = _tokens("".join(shell))
+    tokens = _read_tokens("".join(shell))
     if tokens is None:
         return True
 
-    def names(toks: List[str], dynamic: bool = True) -> bool:
+    def names(toks: List[str], dynamic: bool = True, opened: bool = False) -> bool:
         out: List[str] = []
-        for w in toks:
-            _word_hits(w, cwd, out, dynamic=dynamic)
+        cmds: List[List[str]] = [[]]
+        for t in toks:
+            if t in _CMD_SEP:
+                cmds.append([])
+            else:
+                cmds[-1].append(t)
+        for words in cmds:
+            bare = opened or "<" in words or _reads_bare(words)
+            for w in words:
+                _word_hits(w, cwd, out, dynamic=dynamic, bare=bare)
         return any(os.path.realpath(p) in targets for p in out if not p.startswith(UNKNOWN))
 
     # A captured value ($(...) or backticks) goes wherever the command sends it.
@@ -666,7 +756,7 @@ def vaulted_flow(command: str, cwd: str, vaulted: List[str]) -> bool:
             if t in ("<<", "<<-"):
                 body = next(fed, "")
                 cmd = _segments(pipe[:i])[-1]["words"]
-                if not _viewer(cmd) and names(_OPENED.findall(body)):
+                if not _viewer(cmd) and names(_OPENED.findall(body), opened=True):
                     return True
         # `for f in .env ...; do <body>; done`: the list only binds a name; the
         # loop is a viewer when every command in its body is one.
@@ -719,12 +809,12 @@ def bash_main() -> None:
     # Every env file the command names, even by a "metadata" command like
     # `git add`: once vaulted, only viewers may touch it.
     named: List[str] = list(reads)
-    for w in _tokens(command) or command.split():
+    for w in _read_tokens(command) or command.split():
         _word_hits(w, cwd, named, dynamic=False)
     for p in dict.fromkeys(named):
         if not p.startswith(UNKNOWN) and p not in files and not unprotected_entries(Path(p), vault):
             try:
-                holds = any(len(v) >= MIN_VALUE_LEN and v in decode_bytes(Path(p).read_bytes(), strict=True) for v in vault)
+                holds = any(is_scrubbable_secret(v) and v in decode_bytes(Path(p).read_bytes(), strict=True) for v in vault)
             except (OSError, UnicodeDecodeError):
                 holds = False
             if holds:   # an env file with no secrets in it is no one's concern

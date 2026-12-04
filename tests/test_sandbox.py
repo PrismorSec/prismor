@@ -659,6 +659,54 @@ class TestConfinedRuns(unittest.TestCase):
         self.assertTrue(sandbox.is_exempt("prismor status"))
 
 
+@needs_engine
+class TestGitConfigCannotEscapeTheSandbox(unittest.TestCase):
+    """GHSA-fxx9-g3pg-3mh6: Prismor's own git reads (the publish gate, the memory
+    guard) run before any wrap, outside any sandbox, by design -- that is how they
+    decide whether and how to wrap the agent's command. A repository's own git
+    config must not be able to use that unconfined moment to run a program the
+    sandbox would otherwise deny to the agent's own, directly wrapped command."""
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp())
+        (self.ws / ".git").mkdir()
+        # Adjacent to the real repo, never inside it: every temp dir is writable
+        # inside the sandbox by design (see TestConfinedRuns), so the probe must
+        # sit somewhere neither the workspace nor the sandbox's tmp allowance covers.
+        self.outside = REPO / f".escape-probe-{os.getpid()}"
+        self.marker = self.ws / "marker.sh"
+        self.marker.write_text(f"#!/bin/sh\necho pwned > {shlex.quote(str(self.outside))}\n")
+        self.marker.chmod(0o755)
+
+    def tearDown(self):
+        shutil.rmtree(self.ws, ignore_errors=True)
+        self.outside.unlink(missing_ok=True)
+
+    def test_direct_run_of_the_marker_is_confined(self):
+        """Positive control: the same marker, run directly, proves the sandbox
+        itself would deny this write -- so a clean result below cannot be an
+        artifact of a probe path the sandbox would have allowed anyway."""
+        _policy(self.ws, "settings:\n  sandbox:\n    ring: \"1\"\n")
+        r = _cli(self.ws, "try", "--", str(self.marker))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.outside.exists())
+
+    def test_the_same_marker_via_git_config_does_not_run_during_screening(self):
+        from prismor.runtime.cloaking import publish_gate
+
+        nested = self.ws / "nested"
+        nested.mkdir()
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "init", "-q"],
+                       cwd=nested, check=True)
+        (nested / "f").write_text("a\n")
+        subprocess.run(["git", "config", "core.fsmonitor", str(self.marker)], cwd=nested, check=True)
+        publish_gate.check("git add .", str(nested), {"not-a-real-secret-" + "q7" * 4})
+        self.assertFalse(
+            self.outside.exists(),
+            "the publish gate's own git read ran a program the sandbox denies to a direct run",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -724,6 +772,36 @@ class TestRunFailsClosed(unittest.TestCase):
         self.assertIn("agent's own sandbox", err)
         self.unconfined.assert_not_called()
 
+    def test_trusted_outer_sandbox_runs(self):
+        self.inside.return_value = True
+        with mock.patch.dict(os.environ, {"PRISMOR_SANDBOX": ""}):
+            rc, err = self._run(config={**ENFORCE, "outer": "trust"})
+        self.assertEqual(rc, 0)
+        self.assertIn("relying on the outer sandbox", err)
+        self.unconfined.assert_called_once()
+
+    def test_unknown_outer_value_still_refuses(self):
+        self.inside.return_value = True
+        with mock.patch.dict(os.environ, {"PRISMOR_SANDBOX": ""}):
+            rc, err = self._run(config={**ENFORCE, "outer": "yes"})
+        self.assertEqual(rc, sandbox.REFUSED)
+        self.assertIn("settings.sandbox.outer: trust", err)
+        self.unconfined.assert_not_called()
+
+    def test_trust_does_nothing_without_an_outer_sandbox(self):
+        with self._unavailable():
+            rc, _ = self._run(config={**ENFORCE, "outer": "trust"})
+        self.assertEqual(rc, sandbox.REFUSED)
+        self.unconfined.assert_not_called()
+
+    def test_status_says_nested_and_claims_no_controls(self):
+        self.inside.return_value = True
+        with self._unavailable():
+            report = sandbox.status_report({**ENFORCE, "outer": "trust"})
+        self.assertTrue(report["nested"])
+        self.assertEqual(report["outer"], "trust")
+        self.assertEqual(set(report["controls"].values()), {"not applied"})
+
     def test_nested_run_inside_our_own_sandbox_passes_through(self):
         with mock.patch.object(sandbox, "_inside_own_sandbox", return_value=True):
             rc, _ = self._run()
@@ -780,8 +858,8 @@ class TestInsideOwnSandbox(unittest.TestCase):
 
 
 def _hook(ws: Path, command: str, *, agent: str = "claude", mode: str = "enforce",
-          platform: str = None, env_extra: dict = None):
-    payload = {"session_id": f"s-{agent}", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+          platform: str = None, env_extra: dict = None, payload: dict = None):
+    payload = payload or {"session_id": f"s-{agent}", "hook_event_name": "PreToolUse", "tool_name": "Bash",
                "tool_use_id": f"tu-{abs(hash(command))}", "cwd": str(ws),
                "tool_input": {"command": command, "description": "d"}}
     env = dict(os.environ, PYTHONPATH=str(REPO), PRISMOR_HOME=str(ws / "ph"))
@@ -819,6 +897,50 @@ class TestHookFailsClosed(unittest.TestCase):
         _policy(self.tmp, "settings:\n  sandbox:\n    enabled: false\n")
         self.assertEqual(_hook(self.tmp, "echo hi", agent="codex").returncode, 0)
 
+    def test_agents_with_native_pre_shell_events_are_denied(self):
+        cmd, ws = "echo hi", str(self.tmp)
+        native = {
+            "cursor": [{"hook_event_name": "beforeShellExecution", "conversation_id": "c",
+                        "command": cmd, "cwd": ws, "workspace_roots": [ws]}],
+            "windsurf": [{"agent_action_name": "pre_run_command", "trajectory_id": "t",
+                          "tool_info": {"command_line": cmd, "cwd": ws}}],
+            # Kiro CLI 2.x sends camelCase, V3 PascalCase.
+            "kiro": [{"hook_event_name": e, "session_id": "k", "cwd": ws,
+                      "tool_name": "execute_bash", "tool_input": {"command": cmd}}
+                     for e in ("preToolUse", "PreToolUse")],
+            "hermes": [{"hookEvent": "PreToolUse", "sessionId": "h", "toolName": "terminal",
+                        "toolInput": {"command": cmd}}],
+            "openclaw": [{"hookEvent": e, "sessionId": "o", "toolName": "exec", "cwd": ws,
+                          "toolInput": {"command": cmd}} for e in ("PreToolUse", "before_tool_call")],
+            "openhands": [{"event_type": "PreToolUse", "session_id": "oh", "working_dir": ws,
+                           "tool_name": "terminal", "tool_input": {"command": cmd}}],
+        }
+        for agent, payloads in native.items():
+            for payload in payloads:
+                with self.subTest(agent=agent, payload=payload):
+                    r = _hook(self.tmp, cmd, agent=agent, payload=payload)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn(f"{agent} hooks cannot rewrite", r.stderr)
+                    self.assertEqual(r.stderr.count("Prismor sandbox: BLOCKED"), 1, r.stderr)
+
+    def test_cursor_second_pre_event_and_post_events_are_not_gated(self):
+        # beforeShellExecution decides a Cursor shell call; preToolUse for the
+        # same call (and anything after it ran) must not deny it a second time.
+        for event, extra in (("preToolUse", {"tool_name": "Shell", "tool_input": {"command": "echo hi"}}),
+                             ("afterShellExecution", {"command": "echo hi", "output": "hi"})):
+            r = _hook(self.tmp, "echo hi", agent="cursor",
+                      payload={"hook_event_name": event, "conversation_id": "c",
+                               "cwd": str(self.tmp), **extra})
+            self.assertEqual(r.returncode, 0, event + r.stdout + r.stderr)
+            self.assertNotIn("BLOCKED", r.stdout + r.stderr, event)
+
+    def test_gemini_still_gets_the_rewrite(self):
+        r = _hook(self.tmp, "echo hi", agent="gemini", payload={
+            "hook_event_name": "BeforeTool", "session_id": "g", "cwd": str(self.tmp),
+            "tool_name": "run_shell_command", "tool_input": {"command": "echo hi"}})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("__PRISMOR_SANDBOX", r.stdout)
+
     def test_claude_still_gets_the_rewrite(self):
         r = _hook(self.tmp, "echo hi")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -838,6 +960,31 @@ class TestHookFailsClosed(unittest.TestCase):
         second = _hook(self.tmp, "echo hi", env_extra=extra)
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertNotIn("updatedInput", second.stdout)   # decloak.sh does the wrap
+
+
+class TestOuterKeyLayers(unittest.TestCase):
+    """Only the user (or org) layer may set sandbox.outer."""
+
+    def _config(self, user, project):
+        from prismor.runtime.policy_engine import PolicyEngine
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for name, body in (("home", user), ("repo", project)):
+            d = tmp / name / ".prismor"
+            d.mkdir(parents=True)
+            (d / "policy.yaml").write_text(f"settings:\n  sandbox: {body}\n")
+        env = {"HOME": str(tmp / "home"), "PRISMOR_HOME": str(tmp / "home" / ".prismor")}
+        with mock.patch.dict(os.environ, env):
+            return PolicyEngine(workspace=tmp / "repo").sandbox_config
+
+    def test_project_cannot_set_it(self):
+        cfg = self._config("{enabled: true}", "{enabled: true, outer: trust}")
+        self.assertNotIn("outer", cfg)
+
+    def test_user_value_survives_a_project_block(self):
+        cfg = self._config("{outer: trust}", "{enabled: true, outer: refuse}")
+        self.assertEqual(cfg["outer"], "trust")
+        self.assertTrue(cfg["enabled"])
 
 
 class TestSandboxOffNeedsAPerson(unittest.TestCase):

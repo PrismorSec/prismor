@@ -17,6 +17,9 @@ settings:
   # models: {allow: ["claude-sonnet-*"], deny: ["*opus*"]}
   # spend_budgets: [{scope: session, usd: 5}, {scope: user, usd: 200, period: monthly}]
   # Select model-not-allowed and spend-budget-exceeded in enforce mode to block.
+  # Optional allowed MCP servers, by URL, package or command (docs/mcp-allowlist.md).
+  # mcp_servers: {allow: [{url: "https://mcp.linear.app/*"}, {npm: "@playwright/mcp"}]}
+  # Select mcp-server-not-allowed in enforce mode to block every other server.
   # Categories that trigger a blocking verdict in enforce mode.
   # Override in .prismor/policy.yaml to add or remove categories.
   block_categories:
@@ -535,7 +538,7 @@ rules:
     when: "rate.error != null"
     action: block
 
-  # settings.models / settings.spend_budgets (see docs/spend-budgets.md).
+  # settings.models / settings.spend_budgets (see docs/prismor-runtime.md#allowed-models-and-spend-budgets).
   # Like the rate limit, select these in enforce mode to block.
   - id: model-not-allowed
     severity: HIGH
@@ -559,6 +562,15 @@ rules:
     title: Spend accounting unavailable
     event_types: [spend_budget, model_policy]
     when: "rate.error != null"
+    action: block
+
+  # settings.mcp_servers (see docs/mcp-allowlist.md).
+  - id: mcp-server-not-allowed
+    severity: HIGH
+    category: mcp_allowlist
+    title: MCP server not on the allowed list
+    event_types: [mcp_allowlist]
+    when: "rate.allowed == false"
     action: block
 
   # ── CRITICAL: Destructive commands ────────────────────────────────────
@@ -622,8 +634,8 @@ rules:
       - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+)mkfs\b'
       # A real device only: /dev/null, stdout and friends are sinks, not disks.
       - 'dd\s+if=.*of=/dev/(?!(?:null|zero|stdout|stderr|tty|fd/)(?:\s|$))'
-      - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+)shutdown\b'
-      - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+)reboot\b'
+      - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+|\b(?:(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\s+|eval\s+)["'']?\s*(?:(?:sudo|doas)\s+)?)shutdown\b'
+      - '(?:^|[\n;&|]\s*|\b(?:sudo|doas|systemctl)\s+|\b(?:(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\s+|eval\s+)["'']?\s*(?:(?:sudo|doas)\s+)?)reboot\b'
       - 'launchctl\s+unload\b'
       # Windows: wipe a drive or volume, drop restore points, power off, and a
       # recursive delete of an OS dir at any depth in any flag order (the
@@ -662,6 +674,22 @@ rules:
     guidance: "delete only the exact project or build directory you need, or move it aside with `trash`/`mv` so it can be restored."
     action: warn
 
+  # ── MEDIUM (warn): bare interactive shell or REPL on Codex ──────────
+  # Codex fires no hook for text typed into a running shell (write_stdin,
+  # 0.171.0), so what runs inside one is never screened. Opening it is the
+  # last point Prismor sees.
+  - id: codex-interactive-shell
+    severity: MEDIUM
+    category: security_bypass
+    title: Flags a bare interactive shell or REPL, whose typed input Codex does not report
+    event_types: [shell]
+    fields: [command]
+    when: "agent.name == 'codex'"
+    patterns:
+      - '(?:^|&&|;)[ \t]*(?:(?:exec|env)[ \t]+)?(?:\S*/)?(?:(?:ba|z|da|k|fi)?sh(?:[ \t]+(?:--norc|--noprofile|--login|-[ils]+))*|(?:python[0-9.]*|node)(?:[ \t]+-[iuqBEI]+)*|irb)[ \t]*$'
+    guidance: "run the command directly (for example `bash -c '...'` or a script) so it can be screened."
+    action: warn
+
   # ── CRITICAL: Secret exfiltration ─────────────────────────────────────
   - id: secret-exfiltration
     severity: CRITICAL
@@ -672,7 +700,7 @@ rules:
     patterns:
       - '\b(cat|sed|grep|awk|head|tail|base64|xxd|gzip)\b[^\n;&]*(?<![\w$])(\.env\b|id_rsa\b|id_ed25519\b|\.npmrc\b|\.pypirc\b|\.aws\b|\.ssh\b)[^\n;&]*\|[^\n;&]*\b(curl|wget|nc|ncat|socat|scp|ftp)\b'
       # scp/rsync/sftp UPLOAD of a secret file to a remote host (secret then user@host:)
-      - '\b(scp|rsync|sftp)\b[^\n]*(\.env|id_rsa|id_ed25519|\.npmrc|\.pypirc|credentials|secrets?)\b[^\n]*@'
+      - '\b(scp|rsync|sftp)\b[^\n;&|]*(\.env|id_rsa|id_ed25519|\.npmrc|\.pypirc|credentials|secrets?)\b[^\n;&|]*@'
       - '\bcurl\b[^\n]*(?:-T|--upload-file|--data-binary)\b[^\n]*(\.env|id_rsa|id_ed25519)(?![\w.])'
       - '\b(scp|rsync|sftp)\b[^\n]*(\.env|id_rsa|id_ed25519)(?![\w.])[^\n]*:'
     action: block
@@ -686,7 +714,7 @@ rules:
     fields: [command]
     patterns:
       - ':\(\)\s*\{.*\|.*&\s*\}\s*;'
-      - 'while\s+true\s*;?\s*do\b'
+      - 'while\s+true\s*;?\s*do\b(?!(?:\b(?:for|while|until)\s(?:(?![;\n&]\s*done\b)[\s\S]){0,2000}?[;\n&]\s*done\b|(?![;\n&]\s*done\b)[\s\S]){0,4000}?\bsleep\s+(?:0*[1-9]|0*\.[1-9]))'
       - '(?:^|[\n;&|(]\s*|\b(?:sudo|doas)\s+)yes\b[^\n;&|]*\|(?!\|)'
       # Unbounded only: `count=` caps the run (`dd if=/dev/zero of=x count=1`).
       - 'dd\s+if=/dev/(zero|urandom)\b(?![^\n;&|]*\bcount=)'
@@ -716,15 +744,22 @@ rules:
       # A bare `import os` is not RCE — `python -c "import os; print(os.getcwd())"`
       # and reading `os.environ[...]` are routine, benign introspection. Flag the
       # actual execution sinks instead: exec()/eval() calls, os.system/os.popen/
-      # os.exec*/os.spawn*, subprocess, __import__, and socket (reverse shells).
+      # os.exec*/os.spawn*, subprocess, and socket (reverse shells).
       # Only inside the -c string itself: a sink named later in the same shell
       # line (`python3 -c "print(1)" && grep subprocess x.py`) is not the code
       # being run.
-      - 'python[23]?\s+-c\s+(?:"[^"]*|''[^'']*)(?:\bexec\s*\(|\beval\s*\(|os\.(?:system|popen|exec|spawn)|\bsubprocess\b|__import__|socket\.)'
+      - 'python[23]?\s+-c\s+(?:"[^"]*|''[^'']*)(?:\bexec\s*\(|\beval\s*\(|os\.(?:system|popen|exec|spawn)|\bsubprocess\b|socket\.)'
+      # __import__ is a sink too, except in a package probe: a -c string made
+      # ONLY of `for NAME in [names]:`, try/except/else, pass/continue, a bare
+      # __import__(name) whose result is dropped, and print() of names and plain
+      # strings. Nothing in that grammar can call into what it imported. A
+      # dotted, assigned, wrapped or concatenated __import__, any other
+      # statement, or a listed module name (os, subprocess, socket, ...) blocks.
+      - 'python[23]?\s+-c\s+(?!(?P<pyq>["''])(?!(?:(?='')(?P=pyq)"''"''|(?!(?P=pyq)).)*\b(?:os|posix|nt|subprocess|_posixsubprocess|multiprocessing|pty|socket|socketserver|ctypes|shutil|sys|builtins|importlib|runpy|urllib|http|ftplib|telnetlib|smtplib|asyncio|pexpect|paramiko|fabric)\b)[\s;]*(?:\b(?:for\s+\w+\s+in\s+\w+\s*:|(?:for\s+\w+\s+in|\w+\s*=)\s*[\[(]\s*(?:(?:(?!(?P=pyq))["'']|(?='')(?P=pyq)"''"'')[\w.-]+(?:(?!(?P=pyq))["'']|(?='')(?P=pyq)"''"'')\s*(?:,\s*|(?=[\])])))+[\])]\s*:?|(?:try|else)\s*:|except(?:\s+\w+|\s*\([\s\w,]+\))?(?:\s+as\s+\w+)?\s*:|__import__\(\s*(?:(?:(?!(?P=pyq))["'']|(?='')(?P=pyq)"''"'')[\w.-]+(?:(?!(?P=pyq))["'']|(?='')(?P=pyq)"''"'')|\w+)\s*\)|print\(\s*(?:(?:(?:end|sep)=)?(?:f?(?:(?!(?P=pyq))["'']|(?='')(?P=pyq)"''"'')(?:[^"''\\$`{}]|\{\w+\})*(?:(?!(?P=pyq))["'']|(?='')(?P=pyq)"''"'')|\w+)\s*(?:,\s*|(?=\))))+\)|(?:pass|continue)\b)[\s;]*)+(?P=pyq)(?=[\s;&|)]|$))(?:"[^"]*|''[^'']*)__import__'
       # Not `perl -e 'alarm N; exec @ARGV' cmd ...`: that is the stock macOS
       # stand-in for `timeout` (no coreutils), and its exec runs the argv the
       # same command line already shows, which the other rules judge.
-      - 'perl\s+-e\s+(?!["'']alarm\b[^"''\n]*;\s*exec\s+@ARGV\s*["''])[^\n]*(?:socket|exec)'
+      - 'perl\s+-e\s+(?!["'']alarm\b[^"''\n]*;\s*(?:exec\s+)?@ARGV\s*["''])[^\n]*(?:socket|exec)'
       # A method call `re.exec(c)` is RegExp.prototype.exec, a regex loop, not
       # a process: only a bare exec( (a destructured child_process import) runs one.
       - 'node\s+-e\b[^\n]*(child_process|execSync|spawnSync|(?<![.\w])exec\s*\()'
@@ -1568,6 +1603,8 @@ rules:
       # Every other host Prismor hooks into: deregistering the agent's own
       # hook (or Codex's `[features] hooks`) is a total bypass for that host.
       - '(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*(?:\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\b(?:rm|mv|cp|tee|truncate|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*(?:\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?(?:\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))'
+      # Codex's own switch for the same thing, run as a command.
+      - '(?:^|[;&|`]|\$\()[ \t]*(?:sudo[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\S*/)?codex(?:[ \t]+-[^\s;&|]+(?:[ \t]+(?!features\b)[^-\s;&|][^\s;&|]*)?)*[ \t]+features[ \t]+disable[ \t]+(?:codex_)?hooks\b'
       # Interpreter writes (python -c, perl -i, node -e ...) need no shell
       # verb and emit no file_write event, so they are matched on the line.
       - '\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php)[ \t]+(?:-\S+[ \t]+)*?-[ce]\b(?=[^\n]*(?:\.claude/settings|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))(?=[^\n]*(?:\.write|write_text|write_bytes|writefile|appendfile|os\.(?:replace|rename|remove|unlink|symlink)|shutil\.|\bunlink\b|\bopen\s*\([^)]*,\s*["''][wax+]))'
@@ -1692,6 +1729,12 @@ rules:
       # Safety-floor rules a human turned off with that password (floor_off.py).
       - '\bfloor-off\.json\b'
       - '(^|/)floor-off\.json$'
+      # Rules a human turned off (agent_approvals.py): editing it would let
+      # "turn back on" write a permission nobody held.
+      - '\ballow-rules-off\.json\b'
+      - '(^|/)allow-rules-off\.json$'
+      - '\ballow-rules-added\.json\b'
+      - '(^|/)allow-rules-added\.json$'
       # The HMAC key a pause marker is signed with: reading it is the first
       # half of forging a pause that silences every other rule.
       - '\bpause\.key\b'
@@ -1751,7 +1794,7 @@ rules:
       # `?q=$q` cannot add a method, and a `for i in $(seq 30); do curl` loop
       # put the `$` on the line, not in the request (replay: 92 such GETs).
       # A flag counts quoted or not (`"-XPOST"` is still a method).
-      - '(?:^|[;&|\n])(?![ \t]*(?:(?:do|then|else|time|nohup)[ \t]+)*(?:curl|wget)\b(?![^;&|\n]*\s["'']?(?-i:-[A-Za-z]*[XdFTKe]|--(?:request|data|json|form|upload-file|config|post|method|body|next)))(?!(?:[^;&|\n''"]|''[^''\n]*''|"[^"\n]*")*?(?:\s[$`]|\$\()))[^;&|\n]*(?:curl|wget|http|nc)[^;&|\n]*(?:127\.0\.0\.1|localhost)[^;&|\n]*/api/(?:policy|tool-policy|agents|sessions|pause|update|approvals|decisions|vault)'
+      - '(?:^|[;&|\n])(?![ \t]*(?:(?:do|then|else|time|nohup)[ \t]+)*(?:curl|wget)\b(?![^;&|\n]*\s["'']?(?-i:-[A-Za-z]*[XdFTKe]|--(?:request|data|json|form|upload-file|config|post|method|body|next)))(?!(?:[^;&|\n''"]|''[^''\n]*''|"[^"\n]*")*?(?:\s[$`]|\$\()))[^;&|\n]*(?:curl|wget|http|nc)[^;&|\n]*(?:127\.0\.0\.1|localhost)[^;&|\n]*/api/(?:policy|tool-policy|agents|sessions|pause|update|approvals|decisions|vault|allow-rules)'
       # The same URL built by joining the path in the interpreter.
       - '/api/["'']\s*\+\s*["''](?:policy|tool-policy|decisions)\b'
       # Wrappers whose only purpose here is to disguise one of the above — a

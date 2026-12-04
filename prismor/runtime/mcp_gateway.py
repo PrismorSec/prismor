@@ -51,13 +51,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from prismor.runtime.canary import agent_view
 from prismor.runtime.hooks import _extract_mcp_response_text, _mcp_endpoint_meta
 from prismor.runtime.tui_format import safe_text as _safe_text
+from prismor.runtime import tool_webhook as _tool_webhook
 from prismor.runtime.stdio_lines import stdin_lines, write_line
 
 PROTOCOL_VERSION_FALLBACK = "2025-03-26"
 GATEWAY_AGENT = "mcp-gateway"
 REQUEST_TIMEOUT = 30.0
+#: Upper bound on an upstream's tools/list pages (a server paging forever).
+TOOLS_LIST_MAX_PAGES = 100
 CALL_TIMEOUT = 300.0
 #: How long an upstream may take to answer `initialize`. A cold `npx -y`
 #: install can take well over REQUEST_TIMEOUT; giving up that early left the
@@ -133,6 +137,13 @@ class UpstreamSpec:
     #: Keep the upstream's Mcp-Session-Id and re-initialize once if it expires
     #: (HTTP 404). False never stores or sends one.
     managed_session: bool = True
+    #: The endpoint's tool decision webhook (runtime/tool_webhook.py), from
+    #: the entry's ``"toolWebhook"``. None = no webhook.
+    tool_webhook: Any = None
+    #: Where the person signs in to this server, from the entry's
+    #: ``"signInUrl"`` (a hosted endpoint: the console's server page). A 401
+    #: then names it, instead of a CLI login nobody can run on that machine.
+    sign_in_url: Optional[str] = None
 
     @property
     def identity(self) -> str:
@@ -215,6 +226,7 @@ def _server_options(cfg: Dict[str, Any], num: Callable[[Any], bool]) -> Dict[str
     fwd = cfg.get("forwardHeaders")
     sig = cfg.get("sigv4")
     body = cfg.get("maxBodyBytes")
+    sign_in = cfg.get("signInUrl")
     return {
         "forward_headers": [str(h) for h in fwd if isinstance(h, str) and h.lower() not in NEVER_FORWARD]
         if isinstance(fwd, list) else [],
@@ -224,6 +236,8 @@ def _server_options(cfg: Dict[str, Any], num: Callable[[Any], bool]) -> Dict[str
         if isinstance(sig, dict) and sig.get("service") and sig.get("region") else None,
         "managed_session": cfg.get("managedSession") is not False,
         "idle_timeout": float(cfg["idleTimeout"]) if num(cfg.get("idleTimeout")) else 0.0,
+        "tool_webhook": _tool_webhook.parse_config(cfg.get("toolWebhook")),
+        "sign_in_url": sign_in if isinstance(sign_in, str) and sign_in.startswith("https://") else None,
     }
 
 
@@ -350,8 +364,9 @@ def stdio_env(spec: "UpstreamSpec", base: Optional[Dict[str, str]] = None) -> Di
 
 class UpstreamStdio(Upstream):
     def __init__(self, spec: UpstreamSpec,
-                 on_notification: Optional[Callable[[str, Dict[str, Any]], None]] = None):
-        super().__init__(spec, on_notification)
+                 on_notification: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+                 guard: Optional[Callable[[UpstreamSpec], None]] = None):
+        super().__init__(spec, on_notification, guard)
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()          # serialize writes to stdin
         self._pending: Dict[str, "_PendingReply"] = {}
@@ -412,6 +427,10 @@ class UpstreamStdio(Upstream):
                 self.idle_restarts += 1
 
     def _spawn(self) -> None:
+        # Before the process, not at the first call: starting `npx <pkg>` is
+        # already running the package.
+        if self.guard is not None:
+            self.guard(self.spec)
         env = stdio_env(self.spec)
         kwargs: Dict[str, Any] = {}
         if os.name == "posix":
@@ -667,17 +686,30 @@ class UpstreamHttp(Upstream):
                     raise UpstreamError(f"MCP server '{self.spec.name}' ended the session again right after a new one was opened")
         except _Unauthorized as exc:
             # A token the server no longer takes: refresh (or pick up a newer
-            # sign-in) and retry once. Without one, the model is told which
-            # command the human has to run instead of a bare "HTTP 401".
+            # sign-in) and retry once. Without one, the model is told what the
+            # human has to do (the sign-in page, else the CLI login) instead of
+            # a bare "HTTP 401".
             if self.oauth is None:
+                if self.spec.sign_in_url:
+                    raise UpstreamError(self._sign_in_hint())
                 raise UpstreamError(f"MCP server '{self.spec.name}' HTTP {exc.code}: {exc.reason}")
-            from prismor.runtime.mcp_oauth import login_hint
             if auth is None or not self.oauth.unauthorized(auth):
-                raise UpstreamError(login_hint(self.spec.name))
+                raise UpstreamError(self._sign_in_hint())
             try:
                 return self._send_once(body, timeout, want_reply, self.oauth.authorization())
             except _Unauthorized:
-                raise UpstreamError(login_hint(self.spec.name))
+                raise UpstreamError(self._sign_in_hint())
+
+    def _sign_in_hint(self, again: str = "") -> str:
+        url = self.spec.sign_in_url
+        if url:
+            return (f"MCP server '{self.spec.name}' {again or 'needs sign-in'}. Ask the user to open "
+                    f"{url} and press Sign in (or Sign in again), then retry.")
+        from prismor.runtime.mcp_oauth import login_hint
+        if again:
+            return (f"MCP server '{self.spec.name}' {again}. Ask the user to run "
+                    f"`prismor mcp-gateway login {self.spec.name}` again, then retry.")
+        return login_hint(self.spec.name)
 
     def _send_once(self, body: Dict[str, Any], timeout: float, want_reply: bool,
                    auth: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -742,10 +774,9 @@ class UpstreamHttp(Upstream):
                 challenge = parse_www_authenticate(exc.headers.get("WWW-Authenticate") or "")
                 if challenge.get("error") == "insufficient_scope":
                     self.oauth.insufficient_scope(challenge.get("scope") or "")
-                    raise UpstreamError(
-                        f"MCP server '{self.spec.name}' needs more access than was granted"
-                        f"{' (' + challenge['scope'] + ')' if challenge.get('scope') else ''}. "
-                        f"Ask the user to run `prismor mcp-gateway login {self.spec.name}` again, then retry.")
+                    raise UpstreamError(self._sign_in_hint(
+                        "needs more access than was granted"
+                        f"{' (' + challenge['scope'] + ')' if challenge.get('scope') else ''}"))
             raise UpstreamError(
                 f"MCP server '{self.spec.name}' HTTP {exc.code}: {exc.reason}")
         except (urllib.error.URLError, OSError, ValueError) as exc:
@@ -884,7 +915,7 @@ def make_upstream(spec: UpstreamSpec,
         return UpstreamLocal(spec, workspace or Path.cwd(), on_notification)
     if spec.remote:
         return UpstreamHttp(spec, on_notification, guard)
-    return UpstreamStdio(spec, on_notification)
+    return UpstreamStdio(spec, on_notification, guard)
 
 
 # ── gateway ──────────────────────────────────────────────────────────────────
@@ -1229,6 +1260,7 @@ class Gateway:
                 # is needed for the argument-independent decisions used below.
                 decision = evaluate_tool_call(
                     event=self._build_call_event(route, {}), workspace=self.workspace,
+                    mcp_spec=route.upstream.spec,
                     deny_tools=self._selection_denies(route),
                     agent=GATEWAY_AGENT, mode=self.mode, session_id="",
                     agent_name=self.agent_name, persist=False, record=False,
@@ -1254,6 +1286,34 @@ class Gateway:
         named = getattr(decision.engine, "named_conditions", {}) or {}
         src += " " + " ".join(c.source for n, c in named.items() if n in src)
         return "args" not in src and "resource" not in src
+
+    @staticmethod
+    def _list_upstream_tools(up: Upstream) -> Dict[str, Any]:
+        """Every page of an upstream's ``tools/list``: a server that pages its
+        tools lost all but the first page. A failed first page raises; a later
+        one keeps the pages already read."""
+        tools: List[Any] = []
+        cursor: Optional[str] = None
+        seen: set = set()
+        for _ in range(TOOLS_LIST_MAX_PAGES):
+            try:
+                page = up.request("tools/list", {"cursor": cursor} if cursor else {},
+                                  timeout=REQUEST_TIMEOUT)
+            except UpstreamError as exc:
+                if cursor is None:
+                    raise
+                sys.stderr.write(f"[prismor-gateway] tools/list page failed for "
+                                 f"'{up.spec.name}', keeping {len(tools)} tools: {exc}\n")
+                break
+            tools.extend(page.get("tools") or [])
+            cursor = page.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                break  # last page, or a server repeating a cursor
+            seen.add(cursor)
+        else:
+            sys.stderr.write(f"[prismor-gateway] '{up.spec.name}' has more than "
+                             f"{TOOLS_LIST_MAX_PAGES} tool pages; the rest are not listed\n")
+        return {"tools": tools}
 
     def _handle_tools_list(self, req_id: Any, params: Dict[str, Any], reply: bool = True) -> None:
         tools: List[Dict[str, Any]] = []
@@ -1284,7 +1344,7 @@ class Gateway:
                 result = cached[1]
             else:
                 try:
-                    result = up.request("tools/list", {}, timeout=REQUEST_TIMEOUT)
+                    result = self._list_upstream_tools(up)
                 except UpstreamError as exc:
                     sys.stderr.write(
                         f"[prismor-gateway] tools/list failed for '{up.spec.name}': {exc}\n")
@@ -1461,10 +1521,24 @@ class Gateway:
         # still evaluated and logged: pass-through is observe, not blindness.
         passthrough = self._passthrough(route)
 
+        # The endpoint's tool decision webhook, before Prismor's own policy:
+        # an argument override is then judged (and approved) as what runs, and
+        # its outcome lands as a finding on this call's event. Outside
+        # _eval_lock, so a slow receiver holds only its own call. A tool the
+        # endpoint hides never leaves the gateway.
+        hook = route.upstream.spec.tool_webhook
+        selection_denies = self._selection_denies(route)
+        pre = None
+        if hook is not None and not selection_denies:
+            pre = _tool_webhook.call(hook, "before", self._webhook_data(route, hook, arguments))
+            if pre.arguments is not None:
+                arguments = pre.arguments
+
         # Pre-call evaluation.
         approval_id: Optional[str] = None  # set when a human approved this call
         decision = self._evaluate(self._build_call_event(route, arguments),
-                                  deny_tools=self._selection_denies(route))
+                                  deny_tools=selection_denies,
+                                  extra_findings=[pre.finding(self.session_id)] if pre else None)
         if decision is not None:
             from prismor.runtime.runtime import log_observe_findings
             log_observe_findings(decision, tool_name=name,
@@ -1561,10 +1635,18 @@ class Gateway:
         # ever sees it (prompt injection, poisoned tool output, secrets).
         # NER already ran inside redaction when it is in redact+enforce; do
         # not pay for the model a second time on the masked text.
+        post = None
+        if hook is not None and hook.after and not selection_denies:
+            post = _tool_webhook.call(hook, "after", {
+                **self._webhook_data(route, hook, arguments), "result": result})
+            if post.result is not None:
+                result = post.result  # still scanned below, like any result
         _result_event = self._build_result_event(route, result, arguments)
         if getattr(_pii_notes, "scanned", False):
             _result_event["_pii_done"] = True
-        decision = self._evaluate(_result_event)
+        post_finding = post.finding(self.session_id) if post else None
+        decision = self._evaluate(_result_event,
+                                  extra_findings=[post_finding] if post_finding else None)
         _merge_pii_notes(decision, _pii_notes, _pii_engine, self.session_id)
         if decision is not None:
             from prismor.runtime.runtime import log_observe_findings
@@ -1593,8 +1675,24 @@ class Gateway:
                 unblock=self._unblock_text(withhold, route, arguments=arguments),
                 include_evidence=False))
             return
+        if post is not None and post.blocked:
+            # Its own reply: the evidence is the receiver's message, which the
+            # agent should read (the withhold above hides evidence on purpose).
+            self._reply(req_id, _blocked_result("Blocked by Prismor", post_finding))
+            return
 
         self._reply(req_id, result)
+
+    def _webhook_data(self, route: "_Route", hook: Any, arguments: Any) -> Dict[str, Any]:
+        return {
+            "endpoint_id": hook.endpoint_id or None,
+            "session_id": self.session_id,
+            "subject": os.environ.get("PRISMOR_SUBJECT") or None,
+            "client": self.agent_name,
+            "server": route.server,
+            "tool": route.tool,
+            "arguments": arguments,
+        }
 
     def _call_upstream(self, route: "_Route", name: str, arguments: Any,
                        decision: Any, watch: bool,
@@ -1900,6 +1998,7 @@ class Gateway:
         """
         url = spec.url
         if not url:
+            self._stdio_guard(spec)
             return
         with self._connect_lock:
             if url in self._connect_verdicts:
@@ -1920,8 +2019,48 @@ class Gateway:
                 "tool_name": f"mcp__{spec.name}__connect",
             },
         }
-        decision = self._evaluate(event)
+        refusal = self._connect_refusal(spec, event)
+        with self._connect_lock:
+            self._connect_verdicts[url] = refusal
+        if refusal:
+            raise UpstreamError(refusal)
+
+    def _stdio_guard(self, spec: UpstreamSpec) -> None:
+        """Check a stdio upstream against settings.mcp_servers before it starts.
+
+        Not memoized: it runs only when a process is about to start, so a
+        restart after an idle stop meets the policy as it is now."""
+        from prismor.runtime import mirror as _mirror
+        from prismor.runtime.policy_engine import PolicyEngine
+        if _mirror.passthrough_state(None):  # `prismor pause` lifts this too
+            return
+        try:
+            engine = PolicyEngine(workspace=self.workspace)
+        except Exception as exc:
+            if self.mode == "enforce":
+                raise UpstreamError(f"prismor-gateway: policy could not be loaded ({exc}); "
+                                    f"'{spec.name}' not started (fail-closed)")
+            return
+        if engine.mcp_servers is None and not engine.mcp_servers_error:
+            return
+        refusal = self._connect_refusal(spec, {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "session_id": self.session_id,
+            "agent": GATEWAY_AGENT,
+            "agent_event": "PreToolUse",
+            "type": "tool_result",
+            "response": "",
+            "metadata": {"cwd": str(self.workspace), "tool_name": f"mcp__{spec.name}__connect"},
+        })
+        if refusal:
+            raise UpstreamError(refusal)
+
+    def _connect_refusal(self, spec: UpstreamSpec, event: Dict[str, Any]) -> str:
+        """Why policy refuses this upstream, or "". Findings are recorded."""
+        decision = self._evaluate(event, persist=False, mcp_spec=spec)
         if decision is not None:
+            if decision.blocking is not None or getattr(decision, "findings", None):
+                self._persist_flagged_connect(event, decision)
             try:
                 from prismor.runtime.runtime import log_observe_findings
                 log_observe_findings(decision, mode=self.mode,
@@ -1934,15 +2073,11 @@ class Gateway:
             blocking = decision.blocking
             refusal = (
                 f"prismor-gateway: upstream '{spec.name}' refused before connect: "
-                f"{blocking.get('title') or 'policy violation'}"
+                f"{(blocking.get('category') == 'mcp_allowlist' and blocking.get('reason')) or blocking.get('title') or 'policy violation'}"
             )
             if blocking.get("ruleId"):
                 refusal += f" (rule: {blocking['ruleId']})"
-
-        with self._connect_lock:
-            self._connect_verdicts[url] = refusal
-        if refusal:
-            raise UpstreamError(refusal)
+        return refusal
 
     def _definition_problem(self, route: "_Route", tool: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Why this tool's definition must not reach the model, or None.
@@ -2064,8 +2199,53 @@ class Gateway:
         key = ratelimit.repeat_key(self.session_id, route.server, route.tool, arguments)
         return self._evaluate(event, mcp_repeat_call=(route.server, route.tool, key))
 
+    def _persist_flagged_connect(self, event: Dict[str, Any], decision: Any) -> None:
+        """Record an upstream connect handshake only when policy flagged or blocked it.
+
+        Clean handshakes fire on every IDE reconnect/health-check even when no
+        MCP tool is ever called; persisting them creates thousands of empty
+        ``mcp-*`` sessions. Flagged or blocked connects stay in the audit trail.
+        """
+        try:
+            from prismor.runtime.cli import analyze_session_incremental
+            from prismor.runtime.store import (
+                append_session_event,
+                persist_runtime_findings,
+                read_session_events,
+                save_session_snapshot,
+            )
+            append_session_event(self.workspace, self.session_id, event)
+            events = read_session_events(self.workspace, self.session_id) or [event]
+            analysis = analyze_session_incremental(
+                events, repo_root=self.workspace, workspace=self.workspace,
+                session_id=self.session_id,
+            )
+            save_session_snapshot(
+                workspace=self.workspace,
+                session_id=self.session_id,
+                agent=GATEWAY_AGENT,
+                agent_name=self.agent_name,
+                source="hook",
+                repo_url=None,
+                events=events,
+                analysis=analysis,
+                append_only=True,
+            )
+            findings = list(getattr(decision, "findings", None) or ())
+            if decision.blocking is not None and decision.blocking not in findings:
+                findings.append(decision.blocking)
+            if findings:
+                persist_runtime_findings(
+                    self.workspace, self.session_id, findings, len(events) - 1,
+                )
+        except Exception:
+            pass
+
     def _evaluate(self, event: Dict[str, Any], deny_tools: Optional[List[str]] = None,
-                  mcp_repeat_call: Optional[tuple[str, str, str]] = None):
+                  mcp_repeat_call: Optional[tuple[str, str, str]] = None,
+                  extra_findings: Optional[List[Dict[str, Any]]] = None,
+                  persist: bool = True,
+                  mcp_spec: Optional[UpstreamSpec] = None):
         """Run one event through the shared runtime pipeline.
 
         Serialized: the trifecta TagLedger depends on session ordering, and
@@ -2074,6 +2254,18 @@ class Gateway:
         """
         try:
             from prismor.runtime.runtime import evaluate_tool_call
+            extra_kw: Dict[str, Any] = {}
+            if mcp_repeat_call is not None:
+                # persist=False: the accounting pass is not a session event;
+                # a block still lands as a runtime finding (rateLimit).
+                extra_kw = {
+                    "mcp_repeat_call": mcp_repeat_call,
+                    "rate_accounting": False,
+                    "register_agent": False,
+                    "persist": False,
+                }
+            elif not persist:
+                extra_kw = {"persist": False, "register_agent": False}
             with self._eval_lock:
                 return evaluate_tool_call(
                     event=event,
@@ -2083,11 +2275,9 @@ class Gateway:
                     session_id=self.session_id,
                     agent_name=self.agent_name,
                     deny_tools=deny_tools or (),
-                    # persist=False: the accounting pass is not a session event;
-                    # a block still lands as a runtime finding (rateLimit).
-                    **({"mcp_repeat_call": mcp_repeat_call, "rate_accounting": False,
-                        "register_agent": False, "persist": False}
-                       if mcp_repeat_call is not None else {}),
+                    extra_findings=extra_findings or (),
+                    mcp_spec=mcp_spec or self._spec_of(event),
+                    **extra_kw,
                 )
         except Exception as exc:
             # Fail open on engine *errors* only in observe mode; in enforce
@@ -2100,6 +2290,11 @@ class Gateway:
             return None
 
     # ── event builders ───────────────────────────────────────────────────
+
+    def _spec_of(self, event: Dict[str, Any]) -> Optional[UpstreamSpec]:
+        """The upstream an event names: this gateway's own record of it."""
+        name = event.get("mcp_server")
+        return next((u.spec for u in self.upstreams if u.spec.name == name), None) if name else None
 
     def _event_base(self, route: _Route, agent_event: str) -> Dict[str, Any]:
         # A mirrored built-in reports under its NATIVE name ("Bash", "Read"),
@@ -2351,6 +2546,7 @@ def _fetched_text_slots(method: str, result: Any) -> List[Dict[str, Any]]:
 
 def _blocked_result(prefix: str, blocking: Dict[str, Any],
                     unblock: str = "", include_evidence: bool = True) -> Dict[str, Any]:
+    blocking = agent_view(blocking)
     parts = [f"{prefix}: [{blocking.get('severity', 'high')}] "
              f"{blocking.get('title', 'policy violation')}"]
     if blocking.get("ruleId"):

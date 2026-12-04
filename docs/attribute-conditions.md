@@ -35,6 +35,7 @@ they all go through one [decision contract](decision-contract.md).
 | `args.*` | the tool call's arguments | adapter / eval-server `arguments`, or a hook's `tool_input` |
 | `resource.kind`, `resource.id`, `resource.attr.*` | the call's target | `resource` on the eval-server body or `evaluate_tool_call(resource=...)` |
 | `tool.name` | tool name | `metadata.tool_name` |
+| `agent.name` | the agent the call came from, e.g. `claude`, `codex` | the hook or adapter |
 | `subagent.active` | `true` when a subagent made the call, `false` for the main agent | the agent host's hook payload, or the SDK adapter |
 | `subagent.id` | the subagent's runtime id (`null` on the main agent) | same |
 | `subagent.type` | the subagent's type, e.g. `general-purpose` (`null` on the main agent) | same |
@@ -44,6 +45,7 @@ they all go through one [decision contract](decision-contract.md).
 | `subagent.age` | seconds since the subagent's first allowed call (`0` on the main agent) | same |
 | `rate.count`, `rate.limit`, `rate.error` | attempted admission ordinal, configured rolling-minute capacity, and accounting error (`null` on success) | trusted live admission gate, on the internal `rate_limit` event only; defaults to `0`, `0`, `null` otherwise |
 | `rate.used`, `rate.limit`, `rate.scope`, `rate.period`, `rate.allowed`, `rate.model` | spend so far (USD) and the cap of the tightest budget, its scope and period; whether the model is allowed, and which model | trusted live spend gate, on the internal `spend_budget` and `model_policy` events only |
+| `rate.allowed`, `rate.server`, `rate.identity`, `rate.reason` | whether the MCP server is on the [allow list](mcp-allowlist.md), its name, what it runs or connects to, and why it was refused | trusted MCP allow-list check, on the internal `mcp_allowlist` event only |
 
 A caller can *name* a user (`subject: "user:alice"`) but cannot grant itself a
 role: roles and claims come only from a
@@ -277,7 +279,7 @@ evaluate_tool_call(event=event, workspace=ws, agent="sdk",
                    resource={"kind": "order", "id": "o-1", "attr": {"owner": "alice"}})
 ```
 
-Hook-based agents (Claude Code, Codex, Cursor) need nothing extra: their
+Hook-based agents (Claude Code, Codex, Grok Build (Cursor)) need nothing extra: their
 `tool_input` is available as `args`.
 
 ## Testing

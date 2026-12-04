@@ -333,6 +333,7 @@ _DEFAULT_FIELDS: Dict[str, List[str]] = {
     "mcp_repeat": ["content"],
     "spend_budget": ["content"],
     "model_policy": ["content"],
+    "mcp_allowlist": ["content"],
     "shell": ["command"],
     "file_read": ["path"],
     "file_write": ["path"],
@@ -835,7 +836,7 @@ class RuleCondition:
         return hits >= need
 
 
-_WHEN_ROOTS = frozenset({"principal", "resource", "args", "tool", "subagent", "rate"})
+_WHEN_ROOTS = frozenset({"principal", "resource", "args", "tool", "subagent", "rate", "agent"})
 _WHEN_CMP_OPS = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn)
 
 
@@ -1078,6 +1079,7 @@ def _when_context(event: Dict[str, Any], subject: Optional[Any],
         "resource": resource,
         "args": args,
         "tool": {"name": str(meta.get("tool_name") or "")},
+        "agent": {"name": str(event.get("agent") or "")},
         "subagent": {"id": sub_id, "type": meta.get("subagent_type"), "active": bool(sub_id),
                      "depth": depth, "chain": [str(c) for c in chain],
                      "number": _int(meta.get("subagent_number")), "age": _int(meta.get("subagent_age"))},
@@ -1557,6 +1559,11 @@ class PolicyEngine:
         self.models: Optional[Dict[str, Any]] = None
         self.spend_budgets: Optional[List[Dict[str, Any]]] = None
         self.spend_error: Optional[str] = None
+        # settings.mcp_servers (see mcp_allowlist.py); same handling.
+        self.mcp_servers: Optional[Dict[str, Any]] = None
+        self.mcp_servers_error: Optional[str] = None
+        #: Rules a repo's policy may neither change nor allowlist.
+        self._project_locked_rule_ids: set[str] = set()
         self.mcp_tool_repeat_limits: Dict[str, Dict[str, int]] = {}
         self.mcp_tool_repeat_limits_error: Optional[str] = None
         self.mcp_tool_repeat_limits_source = "default"
@@ -1745,8 +1752,24 @@ class PolicyEngine:
                 # previous rate rules while leaving their settings behind.
                 self.rate_limit_error = "; ".join(_rate_errors)
                 return
+        # A repo may bring its own MCP allow list, but not replace or switch off
+        # the one the user or the machine's admin already set.
+        if source == "project" and settings.get("mcp_servers") is not None:
+            self._project_locked_rule_ids.add("mcp-server-not-allowed")
+        # The org layer comes last, so undo what the local layers already did.
+        if source == "remote" and _layer_settings.get("mcp_servers") is not None:
+            _rid = "mcp-server-not-allowed"
+            self._org_rule_ids.add(_rid)
+            if (rules_by_id.get(_rid) or {}).get("_layer") in _LOCAL_LAYERS:
+                rules_by_id[_rid] = self._drop_local_loosening(rules_by_id[_rid], {"id": _rid})
+            if isinstance(settings.get("rule_exemptions"), list):
+                settings["rule_exemptions"] = _without_exemptions(settings["rule_exemptions"], {_rid})
         for rule in override_raw.get("rules", []) or []:
             rule_id = rule.get("id", "")
+            if source == "project" and rule_id in self._project_locked_rule_ids:
+                sys.stderr.write(f"[prismor] Ignoring the project policy's change to '{rule_id}' "
+                                 "(settings.mcp_servers is set in an earlier policy layer)\n")
+                continue
             default = rules_by_id.get(rule_id)
             # A rule is floor-protected if its own id is hand-listed OR its
             # default category is one of the core block categories — matching
@@ -1844,6 +1867,20 @@ class PolicyEngine:
             {**a, "_source": source} if isinstance(a, dict) else a
             for a in override_raw.get("allowlists", []) or [])
         override_settings = dict(override_raw.get("settings", {}) or {})
+        # sandbox.outer: trust drops Prismor's confinement, so a repo may not set
+        # it, and a repo's own sandbox block must not erase the user's value.
+        # ponytail: with workspace == ~ the user file loads as "project", so the
+        # key is ignored there (fails closed).
+        if source == "project" and isinstance(override_settings.get("sandbox"), dict):
+            block = dict(override_settings["sandbox"])
+            if block.pop("outer", None) is not None:
+                sys.stderr.write(
+                    "[prismor] Ignoring settings.sandbox.outer from the project policy layer "
+                    "(set it in ~/.prismor/policy.yaml)\n")
+            earlier = settings.get("sandbox")
+            if isinstance(earlier, dict) and "outer" in earlier:
+                block["outer"] = earlier["outer"]
+            override_settings["sandbox"] = block
         # `selection: explicit` makes the safety floor opt-in, so it is a
         # local-only affordance for a developer's own machine. Arriving from the
         # signed org bundle (or a repo exemption overlay) it would mean an admin
@@ -1864,6 +1901,18 @@ class PolicyEngine:
                 "(only the console may set a device to observe)\n"
             )
             override_settings.pop("device_mode", None)
+        if source == "project" and isinstance(override_settings.get("rule_exemptions"), list):
+            override_settings["rule_exemptions"] = _without_exemptions(
+                override_settings["rule_exemptions"], self._project_locked_rule_ids)
+        # Admin-granted, from the signed bundle. A repo must not exempt itself.
+        if source != "remote" and "repo_exemptions" in override_settings:
+            sys.stderr.write(f"[prismor] Ignoring settings.repo_exemptions from the {source} policy layer "
+                             "(only the signed org policy may set it)\n")
+            override_settings.pop("repo_exemptions")
+        if "mcp_servers" in override_settings and source == "project" and self._project_locked_rule_ids:
+            sys.stderr.write("[prismor] Ignoring settings.mcp_servers from the project policy layer "
+                             "(already set in an earlier policy layer)\n")
+            override_settings.pop("mcp_servers")
         # Identity config names the issuer whose tokens Prismor believes. From a
         # repo or local file it would let whoever writes that file mint users
         # and roles, so only the signed org policy may set it.
@@ -2160,6 +2209,11 @@ class PolicyEngine:
             else:
                 setattr(self, _key, settings[_key])
         self.spend_error = "; ".join(_spend_errors) or None
+        if settings.get("mcp_servers") is not None:
+            from prismor.runtime import mcp_allowlist as _mcp_allowlist
+            self.mcp_servers_error = "; ".join(_mcp_allowlist.validate(settings["mcp_servers"])) or None
+            if not self.mcp_servers_error:
+                self.mcp_servers = settings["mcp_servers"]
         self.mcp_tool_repeat_limits = settings.get("mcp_tool_repeat_limits", {})
         # Org per-agent controls (kill-switch / forced mode / IAM profile per
         # named agent) from the verified signed remote policy. Only populated on
@@ -2540,7 +2594,7 @@ class PolicyEngine:
                 # `$'\x72m'` run the same program as the plain spelling but
                 # match no literal pattern. Same fallback shape as the fold.
                 for dequoted in _dequoted():
-                    if rule.patterns.search(dequoted):
+                    if _dequoted_hit(rule.patterns, dequoted, str(event.get("command") or "")):
                         matched_evidence = field_values.get("command", "")
                         folded_evidence = dequoted
                         evasion = "shell_quote_obfuscation"
@@ -2961,6 +3015,8 @@ class PolicyEngine:
                 _vault = ""
         if _vault:
             _hit_vault = None
+            _vault_evidence = None
+            _unwrap_failed = False
             if event_type in ("file_read", "file_write"):
                 _p = field_values.get("path", "")
                 if _p:
@@ -2973,8 +3029,17 @@ class PolicyEngine:
                 # location (~/, $HOME/, absolute); _vault matches a custom dir.
                 # Mentions under another user's (nonexistent) home are test
                 # fixtures, not this vault (#592).
-                if _cmd and _shell_vault_mentions(_cmd, _vault):
+                _spans = _shell_vault_mentions(_cmd, _vault) if _cmd else []
+                if _spans:
                     _hit_vault = _cmd
+                    # field_values joins several spellings of the command;
+                    # the wrapper check needs the one the agent sent.
+                    _raw_cmd = str(event.get("command") or "")
+                    _raw_spans = _shell_vault_mentions(_raw_cmd, _vault)
+                    _unwrap_failed = bool(_raw_spans) and _only_in_decloak_tail(_raw_cmd, _raw_spans)
+                    # Show the matched text, not the first 220 characters of a
+                    # long command the match may sit far beyond.
+                    _vault_evidence = _evidence_around(_cmd, *_spans[0])
             if _hit_vault is not None:
                 finding_id = f"prismor-vault-access-{index}"
                 prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
@@ -2982,8 +3047,13 @@ class PolicyEngine:
                     "id": prefixed_id,
                     "severity": "CRITICAL",
                     "category": "secret_access",
-                    "title": "Access to Prismor plaintext secret vault",
-                    "evidence": _truncate(_hit_vault),
+                    # Same rule id and verdict either way (fail closed: a fake
+                    # wrapper hides nothing); only the explanation differs.
+                    "title": (_DECLOAK_UNWRAP_FAILED_TITLE if _unwrap_failed
+                              else "Access to Prismor plaintext secret vault"),
+                    **({"guidance": _DECLOAK_UNWRAP_FAILED_GUIDANCE} if _unwrap_failed else {}),
+                    "evidence": (_truncate(_hit_vault) if _unwrap_failed
+                                 else _vault_evidence or _truncate(_hit_vault)),
                     # This guard is code, not a regex, so the "pattern" is the
                     # vault path it looked for -- without it the dashboard can
                     # only say some rule objected to a 400-character command.
@@ -3889,8 +3959,11 @@ class PolicyEngine:
         # surface that has a deadline of its own (`prismor proxy --judge-budget-ms`
         # in front of a voice agent that retries a turn after a few seconds).
         budget = float(cfg.get("budget_ms") or os.environ.get("PRISMOR_SEMANTIC_BUDGET_MS") or 0) / 1000
+        # Inside a hook the watchdog's deadline caps any of these (see _judge_window).
+        window = _judge_window()
         if _is_pre_action_event(event):
-            result = _analyze_within(guard, text, budget) if budget > 0 else guard.analyze(text)
+            limits = [b for b in (budget if budget > 0 else None, window) if b is not None]
+            result = _analyze_within(guard, text, min(limits)) if limits else guard.analyze(text)
         else:
             # The tool already ran: this verdict reports and taints, it cannot
             # block. A judge round trip on every tool result was ~0.6s p50 and
@@ -3903,10 +3976,11 @@ class PolicyEngine:
             else:
                 post = float(cfg.get("post_tool_budget_ms")
                              or os.environ.get("PRISMOR_SEMANTIC_POST_TOOL_BUDGET_MS") or 1500) / 1000
-                result = _analyze_within(guard, text, min(budget, post) if budget > 0 else post)
+                limits = [b for b in (budget if budget > 0 else None, post, window) if b is not None]
+                result = _analyze_within(guard, text, min(limits))
         # SemanticGuardV2 returns HybridRisk; v1 returns SemanticRisk directly.
         risk = getattr(result, "final", result)
-        if str(getattr(risk, "reason", "")).startswith("[LLM fallback]"):
+        if str(getattr(risk, "reason", "")).startswith(("[LLM fallback]", "[LLM skipped]")):
             _perf.degraded("semantic_judge:fallback")
         score = float(getattr(risk, "risk_score", 0.0))
 
@@ -4102,6 +4176,12 @@ class PolicyEngine:
                 match = rule.patterns.search(line.text)
                 if match is None:
                     continue
+                if line.tail and line.tail.startswith(line.text):
+                    # Seen with the lines after it, the match must still start
+                    # on this line: a loop that sleeps a few lines down is a poll.
+                    match = rule.patterns.search(line.tail, 0, len(line.tail))
+                    if match is None or match.start() >= len(line.text):
+                        continue
                 if self._is_allowlisted(rule.id, line.text):
                     continue
                 if is_inert_match(line.text, match.start(), match.end()):
@@ -4573,7 +4653,8 @@ class PolicyEngine:
                 continue
             # A local exception can't excuse a rule the org enforces. That takes
             # an org exemption, which the console grants and records.
-            if entry.source in _LOCAL_LAYERS and rule_id in self._org_rule_ids:
+            if ((entry.source in _LOCAL_LAYERS and rule_id in self._org_rule_ids)
+                    or (entry.source == "project" and rule_id in self._project_locked_rule_ids)):
                 continue
             # A `rule_ids: ["*"]` or match-anything entry blanks every floor and
             # self-protection finding. Those rules stay pinned; a named allow
@@ -5003,6 +5084,39 @@ def _shell_vault_mentions(cmd: str, vault: str) -> List[Tuple[int, int]]:
     return hits
 
 
+_DECLOAK_UNWRAP_FAILED_TITLE = "Prismor could not unwrap its own cloak wrapper"
+_DECLOAK_UNWRAP_FAILED_GUIDANCE = (
+    "Prismor's cloak hook wraps Bash calls in an output scrubber that names "
+    "the vault folder. This wrapper did not parse back, so Prismor could not "
+    "judge the command on its own and blocked it to be safe. Update Prismor; "
+    "if it persists, report this session id."
+)
+
+
+def _only_in_decloak_tail(cmd: str, spans: List[Tuple[int, int]]) -> bool:
+    """True when every vault mention sits in decloak.sh's scrubber tail.
+
+    unwrap_decloak runs before policy, so a command that still ends in that
+    tail is one it could not take apart (e.g. mangled quoting, #1041).
+    """
+    try:
+        from prismor.runtime.cloaking.runtime import _DECLOAK_TAIL_RE
+    except Exception:
+        return False
+    m = _DECLOAK_TAIL_RE.search(cmd)
+    return bool(m) and all(start >= m.start() for start, _ in spans)
+
+
+def _evidence_around(text: str, start: int, end: int, width: int = 220) -> str:
+    """``width`` characters of ``text`` centred on ``text[start:end]``."""
+    text = str(text)
+    if len(text) <= width:
+        return text.strip()
+    lo = max(0, min(start - (width - (end - start)) // 2, len(text) - width))
+    hi = lo + width
+    return ("..." if lo else "") + text[lo:hi] + ("..." if hi < len(text) else "")
+
+
 def _dequote_shell(cmd: str) -> Optional[str]:
     """Re-spell a shell command the way the shell will see each word.
 
@@ -5049,6 +5163,45 @@ def _dequote_shell(cmd: str) -> Optional[str]:
 
 
 _HEREDOC_START_RE = re.compile(r"<<-?[ \t]*['\"]?(\w+)['\"]?")
+
+
+# A `python -c` string still open at the end of its line.
+_OPEN_PY_PROGRAM_RE = re.compile(
+    r"""python[23]?\s+-c\s+(?:"[^"\n]*|'[^'\n]*)\n""", re.IGNORECASE)
+# The whole shell word after `python -c`, quoted pieces and bare ones.
+_PY_PROGRAM_RE = re.compile(
+    r"""(python[23]?\s+-c\s+)((?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|[^\s"'\\;&|<>()])+)""", re.IGNORECASE | re.DOTALL)
+
+
+def _join_py_programs(cmd: str) -> str:
+    """Spell each multi-line ``python -c`` program as Python gets it, on one
+    line in one pair of ``"`` with only ``'`` inside, so a pattern reads all of
+    it. It is found by its own quotes: an odd quote elsewhere cannot hide it."""
+    def _one_line(m: "re.Match[str]") -> str:
+        if "\n" not in m.group(2):
+            return m.group(0)
+        try:
+            program = "".join(shlex.split(m.group(2)))
+        except ValueError:
+            program = m.group(2)
+        return m.group(1) + '"' + program.replace('"', "'").replace("\n", " ") + '"'
+    return _PY_PROGRAM_RE.sub(_one_line, cmd)
+
+
+def _dequoted_hit(patterns: "re.Pattern[str]", dequoted: str, raw: str) -> bool:
+    """``patterns`` matches the dequoted text of the command ``raw``.
+
+    ``_dequote_shell`` works line by line, so it strips the Python quotes in a
+    multi-line ``python -c`` program, and a package probe no longer reads as
+    one. A match that runs from ``python -c "`` into those lines is judged
+    again on the program as Python gets it. A match inside the lines counts."""
+    pos, respell = 0, False
+    while (m := patterns.search(dequoted, pos)) is not None:
+        head = _OPEN_PY_PROGRAM_RE.match(dequoted, m.start())
+        if head is None or m.end() <= head.end():
+            return True
+        pos, respell = head.end(), True
+    return respell and patterns.search(_join_py_programs(raw)) is not None
 
 
 def _floor_allowlist_rejected(rule_id: str, entry: "AllowlistEntry", rule: Optional["CompiledRule"]) -> bool:
@@ -5633,41 +5786,71 @@ def _instruction_file(path: str) -> bool:
     return any(fnmatch(p, g) or fnmatch(p, "*/" + g.lstrip("*/")) for g in _MEMORY_GLOBS)
 
 
+# Hook time kept back for what runs after the judge: the rest of policy
+# evaluation, the session record and the reply (about 0.5s measured; 1.5s spare).
+_HOOK_RESERVE_S = 1.5
+# A CLI judge spawns a process that answers in 4-20s: under this it cannot answer.
+_CLI_MIN_S = 3.0
+
+
+def _judge_window() -> Optional[float]:
+    """Seconds the judge may take in this call: the hook watchdog's time left
+    (less ``_HOOK_RESERVE_S``) or an enclosing ``judge_deadline``. None when
+    neither applies (a CLI check, a test, a server with no budget).
+
+    Without it a CLI judge ran its own 20s timeout inside an 8s hook: the
+    watchdog refused the call, the verdict was never cached and the session
+    analysis never moved past that event, so every later call refused too.
+    """
+    from prismor.runtime.hook_failclosed import time_left
+    from prismor.runtime.semantic_guard_v2 import judge_time_left
+    hook = time_left()
+    left = [v for v in (None if hook is None else hook - _HOOK_RESERVE_S, judge_time_left()) if v is not None]
+    return max(min(left), 0.0) if left else None
+
+
 def _analyze_within(guard: Any, text: str, budget_s: float) -> Any:
     """``guard.analyze(text)``, or the heuristic verdict if the judge overruns.
 
-    settings.semantic_guard.budget_ms: a slow judge must not push the hook
-    past the agent's timeout, where the call proceeds unscreened. The verdict
-    is made on time from the heuristic path and the degradation is recorded.
+    settings.semantic_guard.budget_ms, the post-tool budget and the hook's own
+    deadline: a slow judge must not push the hook past its watchdog or the
+    agent's timeout. The judge runs under ``judge_deadline(budget_s)``, so a CLI
+    judge is killed by its own caller at the budget (no orphan, no late verdict
+    in the cache), and the heuristic decides on time.
     """
+    import contextvars
     import threading
     from prismor.runtime.semantic_guard import _heuristic_analyze
-    from prismor.runtime.semantic_guard_v2 import CLI_TIMEOUT
-    # A CLI judge spawns a process that answers in 5-20s. Under a shorter budget
-    # it was abandoned every time: in a hook the process exited first and left
-    # the child running orphaned with its verdict thrown away, and in a server
-    # the late verdict landed in the cache, so the same text warned once and
-    # blocked the next time. The heuristic decided anyway; skip the spawn.
-    # ponytail: also skips a cached CLI verdict; pass a no-spawn flag if that matters.
-    if getattr(guard, "mode", "") == "hybrid_local_llm" and budget_s < CLI_TIMEOUT:
-        _perf.degraded("semantic_judge:cli_over_budget")
+    from prismor.runtime.semantic_guard_v2 import SemanticGuardV2, judge_deadline
+    # Too little time for a CLI process to answer, or none at all: call nothing.
+    # A verdict already cached (the session analysis often judged this same
+    # text a moment ago) still answers; anything else falls to the heuristic.
+    cli = getattr(guard, "mode", "") == "hybrid_local_llm"
+    if budget_s <= 0 or (cli and budget_s < _CLI_MIN_S):
+        _perf.degraded("semantic_judge:cli_over_budget" if cli else "semantic_judge:no_time")
+        if isinstance(guard, SemanticGuardV2):
+            with judge_deadline(0):
+                return guard.analyze(text)
         risk = _heuristic_analyze(text)
-        risk.reason = (f"[LLM skipped] a CLI judge cannot answer within {int(budget_s * 1000)}ms "
-                       f"(needs budget_ms >= {int(CLI_TIMEOUT * 1000)}); " + risk.reason)
+        risk.reason = (f"[LLM skipped] {int(budget_s * 1000)}ms left for the judge"
+                       + (f" (a CLI judge needs {int(_CLI_MIN_S * 1000)}ms)" if cli else "") + "; " + risk.reason)
         return risk
     box: List[Any] = []
-    # ponytail: the overrun judge thread is abandoned, not cancelled; the hook
-    # process exits right after, and a CLI judge's own timeout reaps its child.
+    # The judge's own timeouts stop it at the budget; the grace on join() lets a
+    # killed CLI be reaped before this returns. A judge that ignores its
+    # timeout is abandoned: the hook process exits right after.
     def _run() -> None:
         try:
-            box.append(guard.analyze(text))
+            with judge_deadline(budget_s):
+                box.append(guard.analyze(text))
         except Exception as exc:
             import sys
             sys.stderr.write(f"[prismor] semantic_guard judge error: {exc}\n")
 
-    t = threading.Thread(target=_run, daemon=True)
+    ctx = contextvars.copy_context()  # an outer judge_deadline still applies in the thread
+    t = threading.Thread(target=ctx.run, args=(_run,), daemon=True)
     t.start()
-    t.join(budget_s)
+    t.join(budget_s + 0.5)
     if box:
         return box[0]
     if t.is_alive():
@@ -5890,12 +6073,36 @@ def _manifest_ecosystem(path: str) -> Optional[str]:
     return None
 
 
+# Shell redirection tokens that shlex.split() keeps as plain argv words (#1069):
+# standalone operators consume the next token (the filename), while attached
+# forms like `2>&1`, `>/dev/null`, `&>out.log` are single tokens.
+_SHELL_REDIR_OP_RE = re.compile(r"^(?:[0-9]?(?:>>?|<<?|<&|>&)|&>>?)$")
+_SHELL_REDIR_INLINE_RE = re.compile(r"^(?:[0-9]?(?:>>?|<<?|<&|>&)|&>>?)(?:&[0-9-]+|.+)$")
+
+
+def _strip_shell_redirections(tokens: List[str]) -> List[str]:
+    """Drop shell redirection operators and their targets from a split argv."""
+    out: List[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if _SHELL_REDIR_OP_RE.match(tok):
+            i += 2  # skip operator + target path
+            continue
+        if _SHELL_REDIR_INLINE_RE.match(tok):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def _iter_install_argvs(command: str) -> List[List[str]]:
     """Split a shell command into argv lists, one per sub-command.
 
-    Strips leading ``VAR=value`` env assignments so the package-manager
-    binary lands at argv[0], where ``supplychain.ecosystems.detector.
-    detect_install`` expects it.
+    Strips leading ``VAR=value`` env assignments and shell redirections
+    (``2>&1``, ``>/dev/null``, ``> file``, etc.) so the package-manager
+    binary lands at argv[0] and redirections are never parsed as package names.
     """
     argvs: List[List[str]] = []
     for segment in _SHELL_SEP_RE.split(command):
@@ -5906,6 +6113,7 @@ def _iter_install_argvs(command: str) -> List[List[str]]:
             tokens = shlex.split(segment)
         except ValueError:
             continue
+        tokens = _strip_shell_redirections(tokens)
         while tokens and _ENV_ASSIGNMENT_RE.match(tokens[0]):
             tokens.pop(0)
         if tokens:
@@ -6063,6 +6271,12 @@ _VALID_EVENT_TYPES: frozenset[str] = frozenset(set(_DEFAULT_FIELDS) | {"mcp"})
 _VALID_FIELDS: frozenset[str] = frozenset(_extract_fields({}))
 
 
+def _without_exemptions(exemptions: List[Any], rule_ids: set[str]) -> List[Any]:
+    """``rule_exemptions`` minus those that relax one of ``rule_ids``."""
+    return [e for e in exemptions if not (isinstance(e, dict) and e.get("ruleId") in rule_ids
+                                          and e.get("action") != "deny")]
+
+
 def validate_policy(path: Path) -> List[str]:
     """Validate a policy YAML file. Returns a list of error messages (empty = valid)."""
     errors: List[str] = []
@@ -6099,6 +6313,9 @@ def validate_policy(path: Path) -> List[str]:
                          ("spend_budgets", _budgets.validate_budgets)):
         if (raw.get("settings") or {}).get(_key) is not None:
             errors.extend(_check(raw["settings"][_key]))
+    if (raw.get("settings") or {}).get("mcp_servers") is not None:
+        from prismor.runtime import mcp_allowlist as _mcp_allowlist
+        errors.extend(_mcp_allowlist.validate(raw["settings"]["mcp_servers"]))
 
     named, cond_errors = compile_named_conditions((raw.get("settings") or {}).get("conditions"))
     errors.extend(cond_errors)

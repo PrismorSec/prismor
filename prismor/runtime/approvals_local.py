@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import secrets
+import shlex
 import subprocess
 import sys
 import time
@@ -47,17 +48,69 @@ from typing import Any, Dict, Iterator, List, Optional
 
 PENDING_TTL = 24 * 3600  # an unanswered request is dropped after a day
 APPROVED_TTL = 30 * 60  # an unused approval lapses after 30 minutes
+SIBLING_HOOK_WINDOW = 5.0  # dual global+project hooks firing on the same call without a call_id
 # Hold-open must end before the agent's own hook timeout: Claude Code treats a
 # hook it had to kill as a non-blocking error and RUNS the call (verified with a
 # 10s timeout and a 30s wait). Our installers write 60s, so stay well under it,
 # and only on agents where holding was verified end to end.
 MAX_WAIT = 45
 _HOLD_AGENTS = frozenset({"claude", "codex"})
-_KEEP = 200  # newest records kept; older decided ones are pruned
+_KEEP = 200  # newest finished records kept; pending and approved ones always are
+_CALL_ID_KEYS = ("tool_use_id", "toolUseId", "call_id", "callId", "tool_call_id", "toolCallId")
+_SESSION_ID_KEYS = (
+    "session_id", "sessionId", "conversationId", "conversation_id",
+    "trajectory_id", "trajectoryId", "execution_id", "executionId",
+)
+# Display / execution-hint keys that LLMs routinely reword or vary when retrying
+# the exact same action (e.g. Claude's Bash `description` or Antigravity's
+# `toolSummary`). Stripping them keeps the fingerprint anchored on what actually runs.
+_NON_SEMANTIC_INPUT_KEYS = frozenset({
+    "description", "toolSummary", "summary", "justification", "explanation",
+    "timeout", "timeout_ms", "WaitMsBeforeAsync", "NotificationTimeoutSeconds",
+    "yield_time_ms", "max_output_tokens", "run_in_background", "IsDaemon",
+    "SafeToAutoRun",
+})
+
+# Rules where one-shot local approval cannot resolve or must not bypass the
+# block (Codex cloak cannot rewrite Bash commands or scrub output; kill
+# switches and org-enforced tool denies are not locally overridable).
+_NO_APPROVAL_RULE_PREFIXES = ("codex-cloak-",)
+_NO_APPROVAL_RULE_IDS = frozenset({"agent-disabled", "org-tool-deny"})
+
+
+def supports_rule(rule_id: str) -> bool:
+    """Whether a finding rule supports one-shot local human approval."""
+    rid = str(rule_id or "")
+    if rid in _NO_APPROVAL_RULE_IDS:
+        return False
+    return not any(rid.startswith(prefix) for prefix in _NO_APPROVAL_RULE_PREFIXES)
+
+
+def supports_finding(finding: Dict[str, Any]) -> bool:
+    """Whether a blocking finding supports one-shot local human approval."""
+    if not supports_rule(str(finding.get("ruleId") or "")):
+        return False
+    # Org-owned egress rules cannot be locally overridden.
+    if finding.get("egressSource") == "remote":
+        return False
+    return True
+
+
+def approve_command(rid: str) -> str:
+    """Copy-pasteable CLI command to approve ``rid`` in the same store.
+
+    Always names the store, by absolute path: the person's terminal has its own
+    $PRISMOR_HOME, $HOME and cwd, and any of them can differ from the hook's."""
+    base = f"prismor approvals approve {rid}"
+    home = _home().absolute()
+    # cmd and PowerShell have no VAR=value prefix: keep the default form runnable.
+    if os.name == "nt" and home == Path.home() / ".prismor":
+        return base
+    return f"PRISMOR_HOME={shlex.quote(str(home))} {base}"
 
 
 def _home() -> Path:
-    return Path(os.environ.get("PRISMOR_HOME", str(Path.home() / ".prismor")))
+    return Path(os.environ.get("PRISMOR_HOME") or str(Path.home() / ".prismor"))
 
 
 def path() -> Path:
@@ -83,22 +136,88 @@ def _expire(reqs: Dict[str, Dict[str, Any]]) -> None:
             rec["status"] = "expired"
         if rec.get("status") == "approved" and now > float(rec.get("valid_until", 0)):
             rec["status"] = "expired"
-    if len(reqs) > _KEEP:
-        done = sorted((r for r in reqs.values() if r.get("status") != "pending"),
-                      key=lambda r: float(r.get("created", 0)))
-        for rec in done[: len(reqs) - _KEEP]:
-            reqs.pop(rec["id"], None)
+    # Prune finished records only, oldest decision first. Counting pending ones
+    # too dropped an approval the moment it was given once _KEEP were waiting.
+    done = sorted((r for r in reqs.values() if r.get("status") not in ("pending", "approved")),
+                  key=lambda r: float(r.get("used_at") or r.get("decided_at") or r.get("created", 0)))
+    for rec in done[:-_KEEP]:
+        reqs.pop(rec["id"], None)
+
+
+def extract_call_id(payload: Dict[str, Any]) -> str:
+    """Return the agent's per-tool-call id across Claude/Codex/Antigravity/etc."""
+    if not isinstance(payload, dict):
+        return ""
+    for key in _CALL_ID_KEYS:
+        val = payload.get(key)
+        if isinstance(val, str) and val:
+            return val
+    call = payload.get("toolCall")
+    if isinstance(call, dict):
+        for key in ("toolCallId", "callId", "id"):
+            val = call.get(key)
+            if isinstance(val, str) and val:
+                return val
+    return ""
+
+
+def extract_tool_name(payload: Dict[str, Any], event: Dict[str, Any]) -> str:
+    """Return the tool name across Claude/Codex/Antigravity/Cursor/etc."""
+    call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    return str(
+        payload.get("tool_name")
+        or payload.get("toolName")
+        or call.get("name")
+        or meta.get("tool_name")
+        or event.get("type")
+        or ""
+    )
+
+
+def _canonical_input(inp: Any) -> Any:
+    if isinstance(inp, str):
+        try:
+            parsed = json.loads(inp)
+            if isinstance(parsed, dict):
+                inp = parsed
+        except (ValueError, TypeError):
+            return inp
+    if not isinstance(inp, dict):
+        return inp
+    cleaned = {k: v for k, v in inp.items()
+               if k not in _NON_SEMANTIC_INPUT_KEYS and v is not None}
+    return cleaned if cleaned else inp
+
+
+def _same_call_used(rec: Dict[str, Any], call_id: str, hook_scope: str, now: float) -> bool:
+    """True when `rec` (already status='used') was spent by a sibling hook on
+    this very same tool call."""
+    if call_id and rec.get("used_by") == call_id:
+        return True
+    if (not call_id and not rec.get("used_by") and hook_scope
+            and hook_scope not in (rec.get("used_scopes") or [])
+            and now - float(rec.get("used_at") or 0) <= SIBLING_HOOK_WINDOW):
+        rec.setdefault("used_scopes", []).append(hook_scope)
+        return True
+    return False
 
 
 def fingerprint(agent: str, workspace: Any, payload: Dict[str, Any], event: Dict[str, Any]) -> str:
     """Identify the action independently of which hook's policy screens it."""
-    tool = payload.get("tool_name") or payload.get("toolName") or event.get("type") or ""
-    inp = payload.get("tool_input") or payload.get("toolArgs") or payload.get("input")
+    tool = extract_tool_name(payload, event)
+    call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    inp = (payload.get("tool_input") or payload.get("toolArgs")
+           or payload.get("input") or call.get("args"))
     if not inp:
         inp = {k: event.get(k) for k in ("type", "command", "path", "url", "content") if event.get(k)}
+    else:
+        inp = _canonical_input(inp)
     scope: str | List[str] = str(workspace or "")
-    cwd = payload.get("cwd")
-    session = payload.get("session_id") or payload.get("sessionId")
+    meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    roots = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
+    cwd = payload.get("cwd") or meta.get("cwd") or (roots[0] if roots else None)
+    session = next((payload.get(k) for k in _SESSION_ID_KEYS if payload.get(k)), None)
     # A global hook may use the Git root while a project hook uses a subdir.
     # Both see the same call context. Without it, retain workspace isolation.
     if isinstance(cwd, str) and Path(cwd).is_absolute() and isinstance(session, str) and session:
@@ -107,12 +226,16 @@ def fingerprint(agent: str, workspace: Any, payload: Dict[str, Any], event: Dict
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def consume(fp: str, call_id: str = "") -> Optional[Dict[str, Any]]:
+def consume(fp: str, call_id: str = "", hook_scope: str = "") -> Optional[Dict[str, Any]]:
     """Spend an approval for this action. Returns it, or None if there is none.
 
     `call_id` is the agent's id for this one tool call. With a global and a
     project install, two hooks screen the same call; the second must see the
-    approval the first just spent on that call, or it blocks it under a new id."""
+    approval the first just spent on that call, or it blocks it under a new id.
+    For agents that do not send a call_id (e.g. Antigravity), `hook_scope`
+    allows a sibling hook at a different scope within SIBLING_HOOK_WINDOW while
+    still blocking any second call from the same scope."""
+    now = time.time()
     with _locked() as state:
         _expire(state["requests"])
         for rec in state["requests"].values():
@@ -120,18 +243,20 @@ def consume(fp: str, call_id: str = "") -> Optional[Dict[str, Any]]:
                 continue
             if rec.get("status") == "approved":
                 rec["status"] = "used"
-                rec["used_at"] = time.time()
+                rec["used_at"] = now
                 rec["used_by"] = call_id
+                rec["used_scopes"] = [hook_scope] if hook_scope else []
                 return dict(rec)
-            if call_id and rec.get("status") == "used" and rec.get("used_by") == call_id:
+            if rec.get("status") == "used" and _same_call_used(rec, call_id, hook_scope, now):
                 return dict(rec)
     return None
 
 
 def request(fp: str, *, agent: str, session_id: str, finding: Dict[str, Any],
             summary: str, waiting_seconds: int = 0, workspace: str = "",
-            tool: str = "") -> Dict[str, Any]:
+            tool: str = "", call_id: str = "", hook_scope: str = "") -> Dict[str, Any]:
     """Open (or reuse) the pending request for this action."""
+    now = time.time()
     with _locked() as state:
         _expire(state["requests"])
         rec = next((r for r in state["requests"].values()
@@ -141,7 +266,7 @@ def request(fp: str, *, agent: str, session_id: str, finding: Dict[str, Any],
             while rid in state["requests"]:
                 rid = secrets.token_hex(3)
             rec = {
-                "id": rid, "fp": fp, "status": "pending", "created": time.time(),
+                "id": rid, "fp": fp, "status": "pending", "created": now,
                 "agent": agent, "session_id": session_id, "workspace": workspace, "tool": tool,
                 "rule": str(finding.get("ruleId") or ""),
                 "severity": str(finding.get("severity") or ""),
@@ -154,27 +279,36 @@ def request(fp: str, *, agent: str, session_id: str, finding: Dict[str, Any],
             }
             state["requests"][rid] = rec
         rec["attempts"] = int(rec.get("attempts", 0)) + 1
-        rec["waiting_until"] = time.time() + waiting_seconds if waiting_seconds else 0
+        rec["waiting_until"] = now + waiting_seconds if waiting_seconds else 0
+        rec["last_blocked_at"] = now
+        if call_id:
+            rec["blocked_by"] = call_id
+        if hook_scope:
+            scopes = rec.setdefault("blocked_scopes", [])
+            if hook_scope not in scopes:
+                scopes.append(hook_scope)
         return dict(rec)
 
 
-def wait(rid: str, seconds: float, call_id: str = "") -> bool:
+def wait(rid: str, seconds: float, call_id: str = "", hook_scope: str = "") -> bool:
     """Hold the hook until the request is decided. True only on approval, and
     the approval is spent by this call."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         time.sleep(0.5)
+        now = time.time()
         with _locked() as state:
             _expire(state["requests"])
             rec = state["requests"].get(rid)
-            if rec is None or rec.get("status") in ("denied", "expired"):
+            if rec is None or rec.get("status") in ("denied", "expired", "resolved"):
                 return False
             if rec.get("status") == "used":
-                return bool(call_id and rec.get("used_by") == call_id)
+                return _same_call_used(rec, call_id, hook_scope, now)
             if rec.get("status") == "approved":
                 rec["status"] = "used"
-                rec["used_at"] = time.time()
+                rec["used_at"] = now
                 rec["used_by"] = call_id
+                rec["used_scopes"] = [hook_scope] if hook_scope else []
                 rec["resumed"] = True
                 return True
     with _locked() as state:
@@ -184,24 +318,35 @@ def wait(rid: str, seconds: float, call_id: str = "") -> bool:
     return False
 
 
-def resolve(fp: str) -> bool:
+def resolve(fp: str, call_id: str = "", hook_scope: str = "") -> bool:
     """This exact call just ran without our approval (allowed in the agent's
     own prompt, by `prismor allow`, or a policy change): close its pending
     request. Runs on every allowed call, so read without the lock first and
-    only take it when there is something to close."""
+    only take it when there is something to close.
+
+    Must not close a request just opened by a sibling hook on the same call
+    (e.g. global enforce blocked while project policy allowed)."""
     try:
         reqs = json.loads(path().read_text(encoding="utf-8")).get("requests") or {}
     except (OSError, ValueError):
         return False
     if not any(r.get("fp") == fp and r.get("status") == "pending" for r in reqs.values()):
         return False
+    now = time.time()
     hit = False
     with _locked() as state:
         for rec in state["requests"].values():
-            if rec.get("fp") == fp and rec.get("status") == "pending":
-                rec["status"] = "resolved"
-                rec["decided_at"] = time.time()
-                hit = True
+            if rec.get("fp") != fp or rec.get("status") != "pending":
+                continue
+            if call_id and rec.get("blocked_by") == call_id:
+                continue
+            if (not call_id and hook_scope
+                    and hook_scope not in (rec.get("blocked_scopes") or [])
+                    and now - float(rec.get("last_blocked_at") or rec.get("created") or 0) <= SIBLING_HOOK_WINDOW):
+                continue
+            rec["status"] = "resolved"
+            rec["decided_at"] = now
+            hit = True
     return hit
 
 
@@ -211,22 +356,43 @@ def decide(rid: str, approve: bool) -> Optional[Dict[str, Any]]:
     with _locked() as state:
         _expire(state["requests"])
         rec = state["requests"].get(rid.strip().lower())
-        if rec is None or rec.get("status") != "pending":
-            return dict(rec) if rec else None
+        if rec is None:
+            return None
+        if rec.get("status") != "pending":
+            out = dict(rec)
+            out["changed"] = False
+            return out
         now = time.time()
         rec["status"] = "approved" if approve else "denied"
         rec["decided_at"] = now
         rec["valid_until"] = now + APPROVED_TTL
         out = dict(rec)
+        out["changed"] = True
         out["was_waiting"] = float(rec.get("waiting_until") or 0) > now
         return out
 
 
 def list_requests(include_done: bool = False) -> List[Dict[str, Any]]:
-    with _locked() as state:
-        _expire(state["requests"])
-        recs = [dict(r) for r in state["requests"].values()
-                if include_done or r.get("status") in ("pending", "approved")]
+    """List approval requests without requiring a write lock on the store.
+
+    ``locked_json_update`` replaces ``approvals.json`` atomically, so a direct
+    read is tear-free and works even in read-only sandboxes where opening
+    ``approvals.json.lock`` for writing would fail with PermissionError.
+    """
+    p = path()
+    try:
+        loaded = json.loads(p.read_text(encoding="utf-8"))
+        raw_reqs = loaded.get("requests") if isinstance(loaded, dict) else {}
+    except PermissionError:
+        raise
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return []
+    if not isinstance(raw_reqs, dict):
+        return []
+    reqs = {k: dict(v) for k, v in raw_reqs.items() if isinstance(v, dict)}
+    _expire(reqs)
+    recs = [dict(r) for r in reqs.values()
+            if include_done or r.get("status") in ("pending", "approved")]
     return sorted(recs, key=lambda r: float(r.get("created", 0)), reverse=True)
 
 

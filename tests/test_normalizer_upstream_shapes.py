@@ -135,6 +135,96 @@ class TestSubagentsAndMisc(unittest.TestCase):
         m = _merge_codex({}, "x")["hooks"]["PreToolUse"][0]["matcher"]
         self.assertTrue(re.fullmatch(m, "spawn_agent"))
 
+    def test_codex_collaboration_spawn_drops_encrypted_charter(self):
+        import re
+        from prismor.runtime.hooks import _merge_codex, _normalize_codex
+        ev = _normalize_codex({"hook_event_name": "PreToolUse", "tool_name": "collaborationspawn_agent",
+                               "tool_input": {"task_name": "echo_probe", "message": "gAAAAABrES22Brkd64cZ_x-y=="}},
+                              "s", WS)
+        self.assertEqual((ev["type"], ev["description"], ev["prompt"]), ("subagent_spawn", "echo_probe", ""))
+        for entry in _merge_codex({}, "x")["hooks"]["PreToolUse"]:
+            for name in ("collaborationspawn_agent", "webrun"):
+                self.assertTrue(re.fullmatch(entry["matcher"], name), name)
+
+    def test_codex_webrun_is_network(self):
+        from prismor.runtime.hooks import normalize_payload
+        call = {"hook_event_name": "PreToolUse", "tool_name": "webrun", "session_id": "s", "tool_input": {
+            "open": [{"ref_id": "https://a.example"}, {"ref_id": "turn0search1"}, {"ref_id": "http://b.example/x"}],
+            "search_query": [{"q": "example domain"}], "response_length": "short"}}
+        ev = normalize_payload(agent="codex", payload=call, workspace=WS)["event"]
+        self.assertEqual((ev["type"], ev["url"], ev["query"]),
+                         ("network", "https://a.example\nhttp://b.example/x", "example domain"))
+        after = {**call, "hook_event_name": "PostToolUse", "tool_response": [{"type": "input_text", "text": "page body"}]}
+        self.assertIn("page body", normalize_payload(agent="codex", payload=after, workspace=WS)["event"]["response"])
+
+    def test_antigravity_send_input_is_shell(self):
+        from prismor.runtime.hooks import _normalize_antigravity
+        ev = _normalize_antigravity({"toolCall": {"name": "manage_task", "args": {
+            "Action": "send_input", "Input": "ls -la\n", "TaskId": "c/task-5"}}}, "s", WS)
+        self.assertEqual((ev["type"], ev["command"]), ("shell", "ls -la\n"))
+        ev = _normalize_antigravity({"toolCall": {"name": "manage_task", "args": {
+            "Action": "kill", "TaskId": "c/task-5"}}}, "s", WS)
+        self.assertNotEqual(ev["type"], "shell")
+
+    def test_antigravity_invoke_subagent_is_spawn(self):
+        from prismor.runtime.hooks import _normalize_antigravity
+        ev = _normalize_antigravity({"toolCall": {"name": "invoke_subagent", "args": {
+            "Prompt": "audit the repo", "Role": "Auditor", "TypeName": "self"}}}, "s", WS)
+        self.assertEqual((ev["type"], ev["prompt"], ev["subagent_type"], ev["description"]),
+                         ("subagent_spawn", "audit the repo", "self", "Auditor"))
+        ev = _normalize_antigravity({"toolCall": {"name": "invoke_subagent", "args": {"Other": 1}}}, "s", WS)
+        self.assertEqual(ev["type"], "tool_result")
+
+    def test_antigravity_search_tools_screen_the_folder(self):
+        from prismor.runtime.hooks import _normalize_antigravity
+        secret_dir = "/home/u/." + "aws"
+        for tool, key in (("grep_search", "SearchPath"), ("find_by_name", "SearchDirectory"),
+                          ("list_dir", "DirectoryPath")):
+            ev = _normalize_antigravity({"toolCall": {"name": tool, "args": {key: secret_dir}}}, "s", WS)
+            self.assertEqual((ev["type"], ev["path"]), ("file_read", secret_dir), tool)
+            self.assertIn("secret-access", _ids(ev), tool)
+        ev = _normalize_antigravity({"toolCall": {"name": "grep_search", "args": {"Query": "x"}}}, "s", WS)
+        self.assertEqual(ev["type"], "tool_result")
+
+    def test_codex_disabling_hooks_is_tampering(self):
+        off = "codex features " + "disable "
+        def ids(command):
+            return _ids({"type": "shell", "agent": "codex", "command": command})
+        for command in (off + "hooks", "cd /tmp && " + off + "hooks", "codex -c a=b features " + "disable hooks",
+                        "CODEX_HOME=/tmp/x /usr/local/bin/" + off + "codex_hooks"):
+            self.assertIn("agent-config-tampering", ids(command), command)
+        for command in ("codex features list", off + "web_search", "codex features enable hooks",
+                        "git commit -m 'document " + off + "hooks'"):
+            self.assertNotIn("agent-config-tampering", ids(command), command)
+
+    def test_codex_bare_shell_is_flagged(self):
+        def ids(command, agent="codex"):
+            return _ids({"type": "shell", "agent": agent, "command": command})
+        for command in ("bash", "bash --norc", "/bin/zsh -il", "python3 -i", "node", "cd /tmp && sh"):
+            self.assertIn("codex-interactive-shell", ids(command), command)
+        for command in ("bash -c 'ls'", "bash build.sh", "python3 -m pytest", "python3 - <<'EOF'",
+                        "cat x | bash", "node --version", "ssh host", "git push"):
+            self.assertNotIn("codex-interactive-shell", ids(command), command)
+        self.assertNotIn("codex-interactive-shell", ids("bash", agent="claude"))
+
+    def test_antigravity_unattended_run_is_detected(self):
+        from unittest import mock
+        from prismor.runtime import agy_run
+
+        def detected(*chain):
+            outputs = iter(chain)
+            with mock.patch.object(agy_run.os, "name", "posix"), mock.patch.object(
+                    agy_run.subprocess, "run", lambda *a, **k: mock.Mock(stdout=next(outputs, ""))):
+                return agy_run.unattended(pid=500)
+
+        skip = "--dangerously-skip-permissions"
+        self.assertTrue(detected("400 /bin/sh -c hook", f"1 /u/bin/agy -p {skip} do it"))
+        self.assertTrue(detected(f"1 agy --print=x {skip}"))
+        self.assertFalse(detected(f"1 agy {skip}"))
+        self.assertFalse(detected("1 agy -p do it"))
+        self.assertFalse(detected(f"1 claude -p {skip}"))
+        self.assertFalse(detected())
+
     def test_qwen_agent_and_subagent_id(self):
         from prismor.runtime.hooks import _normalize_qwen
         ev = _normalize_qwen({"hook_event_name": "PreToolUse", "tool_name": "agent", "tool_input": {

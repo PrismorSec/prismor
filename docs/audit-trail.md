@@ -56,6 +56,17 @@ headless approval path (`await_step_up`) writes the outcome, one of
 approval id. On interactive agents, an approved step-up shows up as the next
 `post` record for the tool that ran.
 
+Local policy edits get their own records (`record_type: "policy"`):
+`allowlist_added`, `allowlist_removed`, `rule_mode_changed` and
+`rule_enabled_changed` from `prismor allow`, and `decision_added` and
+`decision_removed` from the local dashboard. Each carries `before` and `after`
+(long values are cut), `source` (`cli` or `dashboard`), the OS user in
+`changed_by`, the resolved `subject`, `workspace`, `rules` and `reason`. An edit
+that changes nothing writes no record. A failed append is reported on stderr and
+does not undo the edit, also under `PRISMOR_AUDIT_STRICT`. Other ways of changing
+policy (editing the file, `prismor policy`, `setup`, `pause`, `unlock`,
+`/api/tool-policy`) are not recorded yet.
+
 > "Reasoning" here means the policy engine's rationale plus whatever the agent
 > said it was doing at the hook boundary. Hooks never see the model's
 > chain-of-thought, so the trail can't record it.

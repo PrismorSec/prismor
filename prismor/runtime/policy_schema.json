@@ -52,6 +52,30 @@
           },
           "description": "Allowed models. Globs match the model id as sent and its normalized name. Deny wins; with no allow list, every model that is not denied is allowed. Enforcement follows the model-not-allowed rule's mode."
         },
+        "mcp_servers": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["allow"],
+          "properties": {
+            "allow": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1,
+                "properties": {
+                  "url": {"type": "string", "minLength": 1, "description": "Server URL. A final /* allows every path below it."},
+                  "npm": {"type": "string", "minLength": 1, "description": "npm package run with npx, optionally @version."},
+                  "pypi": {"type": "string", "minLength": 1, "description": "PyPI package run with uvx, optionally @version."},
+                  "command": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "The exact program and arguments."},
+                  "connector": {"type": "string", "minLength": 1, "description": "Name of a server with no config on this machine (hosted connectors, servers built into the agent's app)."}
+                }
+              }
+            }
+          },
+          "description": "Allowed MCP servers, matched on their URL, package or command. Absent = any server; an empty list = none. Enforcement follows the mcp-server-not-allowed rule's mode."
+        },
         "spend_budgets": {
           "type": "array",
           "items": {
@@ -256,6 +280,14 @@
                 "type": "string"
               },
               "description": "Extra paths commands may not read, such as .env or ~/.ssh."
+            },
+            "outer": {
+              "type": "string",
+              "enum": [
+                "refuse",
+                "trust"
+              ],
+              "description": "When already inside another sandbox (macOS): refuse blocks commands in enforce mode; trust runs them without Prismor confinement. Ignored in a project policy."
             },
             "direct_ports": {
               "type": "array",
@@ -1098,6 +1130,7 @@
               "mcp_repeat",
               "spend_budget",
               "model_policy",
+              "mcp_allowlist",
               "mcp"
             ]
           },

@@ -17,6 +17,7 @@ Read endpoints:
     GET /api/logs          → every event, filtered (?days&status&type&tool&server&agent&session&q&page&limit)
                              with facet counts, outcome totals and a volume histogram (logs.py)
     GET /api/spend         → spend today / this month, per model, budgets (?days)
+    GET /api/tokens?by=    → usage and cost by day|week|month|model|project|agent|session (?days)
     GET /api/logs/event    → one call in full, with its result and findings (?id=<ws>:<event id>&post=<ws>:<result id>)
     GET /api/supply-chain  → supply chain enforcement stats
     GET /api/workspaces    → registered workspaces + enrollment status
@@ -100,6 +101,7 @@ _STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".png": "image/png"}
 # Routes whose JSON carries raw event text (commands, URLs, prompts, results).
 _EVENT_TEXT_ROUTES = frozenset({
     "/api/events", "/api/logs", "/api/logs/event", "/api/findings", "/api/approvals", "/api/sessions",
+    "/api/allow-rules",
 })
 
 
@@ -605,6 +607,29 @@ def project_policy_disables_floor(content: str) -> bool:
     return str(settings.get("selection", "")).lower() == "explicit"
 
 
+
+def _add_session_costs(items: list) -> None:
+    """Estimated cost per row of a sessions page: ``costUsd`` (None when the
+    model has no known price), ``costKnown`` (False when no usage was found
+    for the session, which is not $0), ``costTokens`` and ``costTurns``.
+    Each session's transcript is read once per server process and again
+    only when it changes, so a page of 20 stays cheap after the first load."""
+    from prismor.runtime.token_usage import _import_other_agents, backfill_session, sessions_cost
+    _import_other_agents()
+    for it in items:
+        try:
+            backfill_session(Path(it.get("workspace") or Path.cwd()), it["sessionId"])
+        except Exception:
+            pass
+    from prismor.runtime.token_usage import save_scan_stamps
+    save_scan_stamps()
+    costs = sessions_cost(Path.cwd(), [it["sessionId"] for it in items], backfill=False)
+    for it in items:
+        c = costs.get(it["sessionId"]) or {}
+        t = c.get("tokens") or {}
+        it.update(costKnown=bool(c.get("known")), costUsd=c.get("usd"),
+                  costTokens=sum(t.values()), costTurns=c.get("turns") or 0)
+
 class PrismorRequestHandler(BaseHTTPRequestHandler):
     """Minimal HTTP handler for the prismor dashboard API."""
 
@@ -781,6 +806,18 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, status=500)
             return
 
+        if path == "/api/allow-rules":
+            workspace = self._resolve_workspace(qs) or Path.cwd()
+            try:
+                from prismor.runtime import agent_approvals as aa
+                self._send_json({"rules": aa.collect(workspace), "off": aa.off_rules(), "added": aa.added_rules(),
+                                 "addable": {a: {"kinds": k, "projects": sorted(p for p in aa.add_targets(workspace, a) if p)}
+                                             for a, k in aa.ADDABLE.items()},
+                                 "targets": {a: sorted(t) for a, t in aa.targets(workspace).items()}})
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
+            return
+
         if path == "/api/extensions":
             workspace = self._resolve_workspace(qs) or Path.cwd()
             try:
@@ -920,7 +957,9 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                     findings=qstr("findings"),
                     min_risk=qint("min_risk", 0),
                     since_hours=qint("since_hours", 0),
+                    include_mcp_handshakes=qstr("include_mcp_handshakes").lower() in ("1", "true", "yes"),
                 )
+                _add_session_costs(data.get("items") or [])
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
                 return
@@ -964,7 +1003,7 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 from prismor.runtime.logs import query_logs
                 self._send_json(query_logs(
                     {k: qstr(k) for k in ("status", "type", "tool", "server", "agent", "session", "q")},
-                    page=qint("page", 1), limit=qint("limit", 50), days=qint("days", 7)))
+                    page=qint("page", 1), limit=qint("limit", 50), days=qint("days", 7), bucket_hours=qint("bucket_hours", 0)))
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
             return
@@ -1055,6 +1094,18 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(data)
                     return
                 days = max(1, qint("days", 1))
+                by = (qs.get("by") or [""])[0]
+                if by:
+                    from datetime import date, timedelta
+                    from prismor.runtime.token_usage import token_breakdown
+                    since = (date.today() - timedelta(days=days - 1)).isoformat()
+                    try:
+                        data = token_breakdown(by, since=since)
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, status=400)
+                        return
+                    self._send_json(data)
+                    return
                 from prismor.runtime.token_usage import token_stats
                 data = token_stats(hours=days * 24)
             except Exception as exc:
@@ -1092,6 +1143,15 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             agents = [{"name": n, "last_seen": ts, "active": _active(ts)} for n, ts in sorted(seen.items())
                       if secrets_store._AGENT_RE.fullmatch(n)]
             self._send_json({"secrets": items, "agents": agents})
+            return
+
+        if path == "/api/discover":
+            try:
+                from prismor.runtime.discover_view import discovery_payload
+                self._send_json(discovery_payload(_SERVER_WORKSPACE or Path.cwd(),
+                                                  fresh=qstr("fresh") == "1"))
+            except Exception as exc:
+                self._send_json({"error": f"discovery failed: {type(exc).__name__}"}, status=500)
             return
 
         if path == "/api/agents":
@@ -1219,6 +1279,39 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "No such request (it may have expired)."}, status=404)
                 return
             self._send_json({"ok": True, "status": rec.get("status"), "was_waiting": bool(rec.get("was_waiting"))})
+            return
+
+        if path == "/api/allow-rules":
+            # Turn an agent's Always Allow rule off (or always-ask), back on, or narrow it to one
+            # project. Agents are kept off this route by prismor-self-edit; "on"
+            # grants, so like an approval it is refused while unlocked.
+            from prismor.runtime import agent_approvals as aa, unlock
+            try:
+                body = self._read_json_body()
+                action = str(body.get("action") or "")
+                ids = [str(i) for i in body.get("ids") or []][:500]
+                workspace = _SERVER_WORKSPACE or Path.cwd()
+                if action in ("on", "remove") and unlock.is_open():
+                    self._send_json({"error": "An unlock window is open. Close it, then try again."}, status=403)
+                    return
+                if action == "add":
+                    aa.add_rule(workspace, str(body.get("kind") or ""), str(body.get("rule") or ""),
+                                str(body.get("project") or ""), str(body.get("agent") or ""))
+                    ids = []
+                for ident in ids:
+                    if action == "remove":
+                        aa.remove_added(ident)
+                    elif action in ("off", "ask"):
+                        aa.turn_off(workspace, ident, always_ask=action == "ask")
+                    elif action == "on":
+                        aa.turn_on(ident)
+                    elif action == "narrow":
+                        aa.narrow(workspace, ident, str(body.get("project") or ""))
+                    else:
+                        raise ValueError("unknown action")
+                self._send_json({"ok": True, "changed": len(ids)})
+            except (KeyError, ValueError, OSError) as exc:
+                self._send_json({"error": str(exc).strip("'\"")}, status=400)
             return
 
         if path == "/api/policy/floor-off":

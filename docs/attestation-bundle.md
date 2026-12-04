@@ -144,6 +144,19 @@ machines. Finding AI across a fleet is a bigger job for a separate tool; here
 the question is narrower and answerable from local files: on this box, is
 anything running outside Prismor's reach?
 
+### Unwatched sessions
+
+Whether an agent is hooked now does not say whether it ran while it was not. So
+a report sent to the console, and the dashboard's
+[Discovery tab](dashboard.md#discovery-tab), also carry two counts for the last
+30 days: agent sessions found on disk, and how many of those Prismor holds no
+live record of. They cover the agents listed in
+[Transcript Ingest](transcript-ingest.md#agent-coverage).
+
+Only the two numbers are sent, never session ids, paths or content. When the
+count could not be made, nothing is sent and the console shows a dash, not zero.
+To see which sessions they were, run `prismor analyze-history --coverage`.
+
 ## Framework coverage
 
 `prismor attest coverage` shows which compliance-framework controls the active

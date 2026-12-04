@@ -74,14 +74,18 @@ reverse shells, Prismor self-protection) keeps blocking. `prismor pause --hard`
 lifts the floor too, except self-protection; it needs your unlock password.
 
 ```bash
-prismor pause                                     # stop blocking for 24 hours
+prismor pause                                     # stop blocking for 24 hours (floor rules stay on)
 prismor pause --for 2h --reason "release hotfix"  # pick the length
-prismor pause-hard                                # stop blocking until you resume
+prismor pause --hard                              # also lift floor rules (needs unlock password; self-protection stays on)
+prismor pause-hard                                # stop blocking until you resume (floor rules stay on)
 prismor resume                                    # start blocking again
 ```
 
 `pause` turns itself off after 24 hours (or the `--for` time), even if you
-forget. `prismor status` shows `Paused: yes` while a pause is on.
+forget. `prismor status` shows `Paused: yes` while a pause is on. If you need
+to set or reset the unlock password for `pause --hard`, run
+`prismor unlock --set-password` (or `prismor unlock --forget` then
+`prismor unlock --set-password`).
 
 To stop Prismor watching one agent completely, remove that agent's hooks:
 
@@ -95,15 +99,16 @@ pause cannot be lifted with `prismor resume`. See
 
 ## How do I uninstall Prismor?
 
-First remove the hooks from every agent, so nothing calls Prismor any more:
+First remove the hooks from every agent at every scope where you installed
+them, so nothing calls Prismor any more:
 
 ```bash
-prismor uninstall-hooks --agent all
+prismor uninstall-hooks --scope global --agent all
+prismor cloak uninstall --scope global --agent all
+# Inside any repo that also has project-level hooks:
+prismor uninstall-hooks --scope project --agent all
+prismor cloak uninstall --scope project --agent all
 ```
-
-If you installed at user level rather than per project, add the same scope you
-used, for example `--scope user`. For Claude Code this also removes the
-secret-cloaking hooks.
 
 If you turned on the MCP mirror or the MCP gateway, undo those too:
 
@@ -112,12 +117,20 @@ prismor mirror off
 prismor mcp-gateway uninstall
 ```
 
-Then remove the package. For a pip install, that is the standard pip command
-(the Prismor docs do not describe this step, so this is general pip usage):
+To also remove org enrollment, local state, and the CLI package:
 
 ```bash
-pip uninstall prismor
+prismor logout
+rm -rf ~/.prismor .prismor .prismor-warden
+pipx uninstall prismor     # or: pip uninstall prismor / uv tool uninstall prismor
 ```
+
+For a **machine-wide / admin (system) install**, run as root or an elevated
+Administrator — see [System install — Remove](system-install.md#remove)
+(`sudo prismor uninstall-hooks --scope system --agent all`, then remove
+`/Library/Application Support/Prismor` + `/opt/prismor` on macOS,
+`/etc/prismor` + `/opt/prismor` on Linux, or `C:\Program Files\Prismor` +
+`C:\ProgramData\Prismor` on Windows).
 
 Uninstalling does not delete your recorded history or settings. See
 [How do I delete my data?](#how-do-i-delete-my-data).
@@ -256,13 +269,13 @@ We could not find any other documented tuning for dashboard speed.
 Check this machine:
 
 ```bash
-prismor status       # this project: hooks, mode, latest session
+prismor status       # this project: hooks, pause, policy
 prismor surfaces     # every agent, and what (if anything) is watching it
 prismor discover agents   # agents on this machine that Prismor does not cover
 ```
 
-Hooks can be installed for Claude Code, Codex, Cursor, Windsurf, Copilot,
-Gemini CLI, OpenClaw, Hermes, Grok, Kiro, Crush, OpenHands, Qwen Code, Continue,
+Hooks can be installed for Claude Code, Codex, Grok Build (Cursor), Windsurf, Copilot,
+Gemini CLI, OpenClaw, Hermes, Grok Build CLI, Kiro, Crush, OpenHands, Qwen Code, Continue,
 Goose, OpenCode and Antigravity. Add one with:
 
 ```bash

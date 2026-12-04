@@ -35,7 +35,7 @@ across every project you've protected.
 ## Terminal: `prismor status` and `prismor status --all`
 
 ```bash
-prismor status        # THIS workspace: hooks, mode, cloak, latest session, next step
+prismor status        # THIS workspace: hooks, pause, policy, cloak, next step
 prismor status --all  # ALL workspaces: risk, findings, mode, last activity
 prismor status --perf # hook latency: p50/p95, slowest stages and rules
 ```
@@ -82,7 +82,7 @@ token instead of getting a random one per start.
 | `GET /` | The HTML dashboard |
 | `GET /health` | `{"status": "ok", "ts": …}` |
 | `GET /api/stats` | Aggregate stats for the KPIs / charts |
-| `GET /api/sessions` | Paginated sessions (`?page&limit&sort&dir`) |
+| `GET /api/sessions` | Paginated sessions (`?page&limit&sort&dir`). Each row carries `costUsd` (estimated, list prices; `null` when its model has no known price), `costKnown` (`false` when no usage is on this machine for it, not $0), `costTokens` and `costTurns`. The Sessions page shows the cost on each session's line |
 | `GET /api/findings` | Paginated findings (`?page&limit&agent&severity&category&q`) |
 | `GET /api/events` | Paginated events (`?page&limit&verdict&agent`) |
 | `GET /api/supply-chain` | Supply-chain enforcement stats |
@@ -93,9 +93,10 @@ token instead of getting a random one per start.
 | `GET /api/policy` | Effective policy state: mode, blocking/total rule counts, `explicitSelection`, editability |
 | `GET/PUT /api/policy/egress` | Read / edit `settings.egress` (`{action: set|add|remove, …}`); hostnames are validated |
 | `PUT /api/policy/rules` | Toggle rule enable/mode from the Policy tab |
+| `GET /api/discover` | What the Discovery tab shows: the `discover` report, agents running now, desktop apps and browser extensions. A scan is reused for 60 seconds; `?fresh=1` forces a new one |
 | `GET /api/docs` | The docs shipped with this install — the list, one page (`?name=<file>.md`), or a search (`?q=…`) |
 | `GET /api/workspaces` | Registered workspaces, the dashboard's primary workspace, and enrollment status |
-| `GET /api/tokens` | Token usage and estimated cost (`?days`: totals, `byModel`, `usd` at list prices, `unpriced` models; or `?session=<id>` for one session, with `context`: what fills its context window now). Reads the transcripts of sessions active in the window first |
+| `GET /api/tokens` | Token usage and estimated cost (`?days`: totals, `byModel`, `usd` at list prices, `unpriced` models; `?by=day\|week\|month\|model\|project\|agent\|session&days=N` for `rows` grouped over the last N local days; or `?session=<id>` for one session, with `context`: what fills its context window now). Reads the transcripts of sessions active in the window first |
 | `GET /api/query-prompt` | A copy-paste prompt that teaches an agent to query the local store |
 | `GET /api/mcp-servers` | MCP servers: where each is declared, whether the gateway manages it, risk, call/block counts, and `footprint` (local copies running now, resident MB, sessions used of total in the last 7 days, `rarely_used`) |
 | `GET /api/extensions` | The extension ledger: skills, plugins, MCP servers and hooks that put instructions or code into an agent |
@@ -177,6 +178,29 @@ keep the ledger detail: the context each call passed, and the review button.
 - The activity chart puts a session's calls on the day it last used the item;
   usage is recorded per session, not per call.
 
+### Discovery tab
+
+What AI is on this machine, and whether Prismor governs it. It is
+[`prismor discover`](attestation-bundle.md#host-discovery) as a page, plus the
+[running agents, desktop apps and browser extensions](shadow-discovery.md) scans.
+
+- **Coverage** is the share of agents, MCP servers and provider keys found here
+  that Prismor governs. **Ungoverned** counts the rest.
+- **Unwatched sessions** counts agent sessions from the last 30 days that
+  Prismor holds no live record of. It reads *not measured*, not zero, when the
+  count could not be made. See
+  [Unwatched sessions](attestation-bundle.md#unwatched-sessions).
+- **Running now** counts agents with a process running, and says how many have no
+  hooks. Agents in running Docker containers get their own table, because hooks
+  on this machine do not reach inside a container.
+- **Agents** and **MCP servers** list ungoverned items first.
+- **Apps and browser extensions** are listed, not governed: Prismor has no hook
+  for them. If one of these scans fails, the page says so.
+
+The page re-scans every 5 minutes while it is open; **Re-scan** does it now. It
+is read-only. To fix what it finds, run `prismor discover --fix`. Cloud agents
+(`discover aws`, `discover entra`, `discover m365`) are not on this page.
+
 ### Policy tab
 
 Shows the **effective** state, not the static file: the mode chip reflects what
@@ -193,7 +217,7 @@ self-protection rules; the dashboard write API is one of the guarded routes.
 ### Agents tab
 
 The **Agents** tab manages every agent that has run in a Prismor-enabled
-workspace (Claude Code, Codex, Cursor, … — they auto-register on first run):
+workspace (Claude Code, Codex, Grok Build (Cursor) and others; they auto-register on first run):
 
 - **Enabled toggle** — the per-agent kill switch. Off = every tool call from
   that agent is denied with a CRITICAL `agent-disabled` finding.
@@ -257,8 +281,19 @@ and `prismor tokens --session <id>` breaks it down by model, with input,
 output, and cache read/write tokens (1-hour cache writes are priced
 separately). Usage is read from the agent's own transcript — Claude Code's
 `~/.claude/projects/*/<session>.jsonl` and Codex's `~/.codex/sessions`
-rollouts — and from responses through `prismor proxy`. The cost of a request is,
-in order:
+rollouts — and from responses through `prismor proxy`. Three more agents are
+read from their own local logs, whether or not they have Prismor hooks:
+
+| Agent | Read from | Moved with |
+|---|---|---|
+| Copilot CLI | `~/.copilot/session-state/<session>/events.jsonl` (one record per request; older versions log only session totals, at shutdown) | `COPILOT_HOME` |
+| Gemini CLI | `~/.gemini/tmp/<project>/chats/*.json` | `GEMINI_DATA_DIR` |
+| OpenCode | `~/.local/share/opencode/opencode.db` (read-only) | `OPENCODE_DATA_DIR`, `XDG_DATA_HOME` |
+
+Copilot's AI credits are stored as the reported cost ($0.01 a credit).
+OpenCode's own cost is used when it gives one; its `claude-agent` calls are
+skipped, because the Claude Code transcript already holds them. A log is read
+again only when it changes. The cost of a request is, in order:
 
 1. **What the provider reported charging.** OpenRouter puts `usage.cost` on
    every response; the proxy stores it with the turn and nothing is estimated.
@@ -288,6 +323,29 @@ exceed the threshold; output tokens never select the tier. Custom rates take
 `long_context_threshold` plus `input_long_context`, `output_long_context`,
 `cache_read_long_context`, `cache_write_long_context` and `cache_1h_long_context`;
 a missing tier rate keeps that bucket's base rate.
+
+### Usage over time
+
+`prismor tokens` shows the estimated cost and the models behind the last 24
+hours. To see a longer stretch, group it:
+
+```bash
+prismor tokens --by day                      # last 30 days, one row per day
+prismor tokens --by week --since 2026-09-01  # weeks start on Monday
+prismor tokens --by model --all              # every workspace, costliest model first
+prismor tokens --by project --since 2026-11-01 --until 2026-11-30
+```
+
+`--by` takes `day`, `week`, `month`, `model`, `project`, `agent` or `session`.
+Days are local calendar days, so the total can differ a little from the
+rolling `--hours` window. The Overview's **Tokens & cost** card has the same
+view under **Usage by**, for the window picked at the top of the page.
+
+Claude Code turns are stored when a hook sees them: the turn before each tool
+call, and, at the end of each reply, the rest of the transcript's tail
+(replies with no tool call, and a subagent's last turns). Costs are list
+prices. On a subscription plan they show what the same use would cost through
+the API, not what you pay.
 
 ---
 

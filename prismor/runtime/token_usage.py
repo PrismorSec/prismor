@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -142,19 +143,44 @@ def _iter_claude_usage(path: Path) -> Iterator[Dict[str, Any]]:
     """One row per message id. A response spans one line per content block;
     in subagent transcripts output_tokens keeps growing across those lines,
     so take each bucket's max rather than the first line."""
-    turns: Dict[str, Dict[str, Any]] = {}
     with path.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            try:
-                usage = _claude_usage(json.loads(line))
-            except ValueError:
-                continue
-            if not usage or not usage["message_id"]:
-                continue
-            seen = turns.setdefault(usage["message_id"], usage)
-            for k in _BUCKETS:
-                seen[k] = max(seen[k], usage[k])
+        yield from _usage_rows(fh)
+
+
+def _usage_rows(lines) -> Iterator[Dict[str, Any]]:
+    turns: Dict[str, Dict[str, Any]] = {}
+    for line in lines:
+        try:
+            usage = _claude_usage(json.loads(line))
+        except ValueError:
+            continue
+        if not usage or not usage["message_id"]:
+            continue
+        seen = turns.setdefault(usage["message_id"], usage)
+        for k in _BUCKETS:
+            seen[k] = max(seen[k], usage[k])
     yield from turns.values()
+
+
+def record_turn_end(workspace: Path, session_id: str, agent: str, payload: Dict[str, Any]) -> None:
+    """Stop / SubagentStop: store every turn in the transcript's tail.
+
+    PostToolUse only sees the turn before each tool call, so a reply with no
+    tool call, and a subagent's last turns, were counted only when something
+    later ran a backfill; budgets read the store directly and ran behind.
+    The tail is enough: earlier turns were recorded by earlier hooks, and the
+    upsert keeps the larger count per message id. Never raises."""
+    if agent != "claude" or not session_id:
+        return
+    try:
+        for key in ("transcript_path", "agent_transcript_path"):
+            path = payload.get(key)
+            if isinstance(path, str) and path:
+                rows = list(_usage_rows(_tail_lines(path)))
+                if rows:
+                    _record_many(workspace, session_id, agent, rows)
+    except Exception:
+        pass
 
 
 def _provider(model: str) -> str:
@@ -274,21 +300,41 @@ def find_transcript(session_id: str) -> Optional[Path]:
     the end of the rollout filename. Both ids are what the hooks hand us."""
     if not session_id or "/" in session_id:
         return None
+    return _transcript_index().get(session_id)
+
+
+# session id -> transcript, from one listing of each root. Globbing per session
+# took 10 s for a 3,349-session report (the Codex pattern walks every folder).
+_index_state: Dict[str, Any] = {"at": 0.0, "key": None, "map": {}}
+
+
+def _transcript_index(max_age: float = 30.0) -> Dict[str, Path]:
     claude = Path.home() / ".claude" / "projects"
     codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
-    for root, pattern in ((claude, f"*/{session_id}.jsonl"), (codex, f"**/rollout-*-{session_id}.jsonl")):
-        try:
-            return next(root.glob(pattern))
-        except (StopIteration, OSError):
-            continue
-    return None
+    key = (str(claude), str(codex))
+    now = time.monotonic()
+    if _index_state["key"] == key and now - _index_state["at"] < max_age:
+        return _index_state["map"]
+    found: Dict[str, Path] = {}
+    try:
+        for f in codex.rglob("rollout-*.jsonl"):
+            found.setdefault(f.stem[-36:], f)  # the session uuid ends the name
+    except OSError:
+        pass
+    try:
+        for f in claude.glob("*/*.jsonl"):
+            found[f.stem] = f  # Claude wins a clash, as the old lookup order did
+    except OSError:
+        pass
+    _index_state.update(at=now, key=key, map=found)
+    return found
 
 
 def backfill_session(workspace: Path, session_id: str, transcript_path: Optional[str] = None, agent: str = "") -> bool:
     """Scan the whole transcript once and store every turn (INSERT OR IGNORE
     dedupes on message id). Returns False when no transcript is on this
-    machine. This is how turns after the last tool call get counted: Claude
-    Code has no Stop hook installed (see hooks.py)."""
+    machine. Read commands call it so a session's totals include turns no
+    hook saw (a resumed session, a hook that failed)."""
     path = Path(transcript_path) if transcript_path else find_transcript(session_id)
     if path is None or not path.is_file():
         return False
@@ -296,22 +342,52 @@ def backfill_session(workspace: Path, session_id: str, transcript_path: Optional
     # Claude Code writes each subagent's turns to <session>/subagents/agent-*.jsonl,
     # never to the main transcript: a quarter of a subagent-heavy session's tokens.
     files = [path] if codex else [path, *sorted(path.with_suffix("").glob("subagents/agent-*.jsonl"))]
+    scanned = _scan_stamps()
     try:
         for f in files:
             st = f.stat()
-            stamp = (st.st_mtime_ns, st.st_size)
-            if _scanned.get(f) == stamp:
-                continue  # unchanged since the last scan in this process
+            stamp = [st.st_mtime_ns, st.st_size]
+            if scanned.get(str(f)) == stamp:
+                continue  # unchanged since it was last read, by this process or an earlier one
             rows = _iter_codex_usage(f, session_id) if codex else _iter_claude_usage(f)
             _record_many(workspace, session_id, agent or ("codex" if codex else "claude"), list(rows))
-            _scanned[f] = stamp
+            scanned[str(f)] = stamp
+            _scan_state["dirty"] = True
     except OSError:
         return False
     return True
 
 
-# ponytail: per-process memo, so a long-running dashboard rescans only files that changed.
-_scanned: Dict[Path, tuple] = {}
+# Which transcripts were read, at what (mtime, size): kept in
+# $PRISMOR_HOME/transcript-stamps.json so a report re-reads only transcripts
+# that changed. Without it every `prismor tokens --by` re-read every
+# transcript in its range: 28 s for 3,349 sessions.
+_scan_state: Dict[str, Any] = {"home": None, "stamps": {}, "dirty": False}
+
+
+def _scan_stamps() -> Dict[str, list]:
+    home = store.prismor_home()
+    if _scan_state["home"] != home:
+        try:
+            stamps = json.loads((home / "transcript-stamps.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            stamps = {}
+        _scan_state.update(home=home, stamps=stamps if isinstance(stamps, dict) else {}, dirty=False)
+    return _scan_state["stamps"]
+
+
+def save_scan_stamps() -> None:
+    """Persist what backfill_session read. Called once at the end of a report."""
+    if not _scan_state["dirty"]:
+        return
+    try:
+        path = _scan_state["home"] / "transcript-stamps.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(_scan_state["stamps"]), encoding="utf-8")
+        os.replace(tmp, path)
+        _scan_state["dirty"] = False
+    except (OSError, TypeError):
+        pass
 
 
 def _price_requests(model: str, requests: List[Dict[str, Any]]) -> tuple:
@@ -339,6 +415,8 @@ def token_stats(workspace: Optional[Path] = None, hours: int = 24) -> Dict[str, 
     the totals run 10-20% behind the transcripts and miss subagents entirely."""
     for sid, ws in store.get_active_sessions(hours):
         backfill_session(Path(ws) if ws else (workspace or Path.cwd()), sid)
+    _import_other_agents()
+    save_scan_stamps()
     stats = store.get_token_stats(workspace, hours=hours)
     by_model, total, unpriced = [], 0.0, []
     for model, requests in store.get_window_token_requests(hours, workspace).items():
@@ -357,6 +435,105 @@ def token_stats(workspace: Optional[Path] = None, hours: int = 24) -> Dict[str, 
     return stats
 
 
+def _import_other_agents() -> None:
+    """Copilot, Gemini and OpenCode usage from their own files (agent_usage.py)."""
+    try:
+        from prismor.runtime.agent_usage import import_all
+        import_all()
+    except Exception:
+        pass
+
+
+GROUPS = ("day", "week", "month", "model", "project", "agent", "session")
+
+
+def _local(ts: str) -> Optional[datetime]:
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone()
+
+
+def _group_key(by: str, row: Dict[str, Any]) -> Optional[str]:
+    if by in ("day", "week", "month"):
+        dt = _local(row["ts"] or "")
+        if dt is None:
+            return None
+        if by == "day":
+            return dt.strftime("%Y-%m-%d")
+        if by == "month":
+            return dt.strftime("%Y-%m")
+        return (dt - timedelta(days=dt.weekday())).strftime("%Y-%m-%d")  # week starting Monday
+    if by == "model":
+        return row["model"] or "unknown"
+    if by == "project":
+        return row["workspace"] or "unknown"
+    if by == "agent":
+        return row["agent"] or "unknown"
+    return row["session"] or "unknown"
+
+
+def token_breakdown(by: str = "day", since: Optional[str] = None, until: Optional[str] = None,
+                    workspace: Optional[Path] = None) -> Dict[str, Any]:
+    """Usage and estimated cost grouped by ``by`` (one of ``GROUPS``).
+
+    ``since`` / ``until`` are local dates (YYYY-MM-DD), both inclusive;
+    ``since`` defaults to 30 days ago. Days, weeks and months are local
+    time, weeks start on Monday. Each request is priced at its own tier,
+    the same way ``token_stats`` prices them, so the rows sum to its total."""
+    if by not in GROUPS:
+        raise ValueError(f"--by must be one of: {', '.join(GROUPS)}")
+    today = datetime.now().astimezone().date()
+    start = datetime.strptime(since, "%Y-%m-%d").date() if since else today - timedelta(days=29)
+    end = datetime.strptime(until, "%Y-%m-%d").date() if until else today
+    if end < start:
+        raise ValueError("--until is before --since")
+    tz = datetime.now().astimezone().tzinfo
+    lo = datetime.combine(start, datetime.min.time(), tz).astimezone(timezone.utc)
+    hi = datetime.combine(end + timedelta(days=1), datetime.min.time(), tz).astimezone(timezone.utc)
+    hours = max(1, int((datetime.now(timezone.utc) - lo).total_seconds() // 3600) + 1)
+    for sid, ws in store.get_active_sessions(hours):
+        backfill_session(Path(ws) if ws else (workspace or Path.cwd()), sid)
+    _import_other_agents()
+    save_scan_stamps()
+
+    groups: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+    for row in store.get_token_rows(lo.strftime("%Y-%m-%dT%H:%M:%S"), hi.strftime("%Y-%m-%dT%H:%M:%S"), workspace):
+        key = _group_key(by, row)
+        if key is not None:
+            groups.setdefault(key, {}).setdefault(row["model"] or "unknown", []).append(row)
+
+    rows, total, any_priced, unpriced = [], 0.0, False, set()
+    for key, models in groups.items():
+        usd, priced, sums, turns = 0.0, False, dict.fromkeys(_BUCKET_KEYS, 0), 0
+        for model, requests in models.items():
+            cost, _src = _price_requests(model, requests)
+            if cost is None:
+                unpriced.add(model)
+            else:
+                usd += cost
+                priced = True
+            turns += len(requests)
+            for k in _BUCKET_KEYS:
+                sums[k] += sum(r[k] for r in requests)
+        rows.append({"key": key, "turns": turns, "usd": usd if priced else None,
+                     "models": sorted(models), **sums})
+        if priced:
+            total += usd
+            any_priced = True
+    if by in ("day", "week", "month"):
+        rows.sort(key=lambda r: r["key"])
+    else:
+        rows.sort(key=lambda r: -(r["usd"] or 0))
+    return {"by": by, "since": start.isoformat(), "until": end.isoformat(), "rows": rows,
+            "usd": total if any_priced else None, "unpriced": sorted(unpriced),
+            "turns": sum(r["turns"] for r in rows)}
+
+
+_BUCKET_KEYS = ("input", "output", "cache_read", "cache_5m", "cache_1h")
+
+
 def sessions_cost(workspace: Path, session_ids: List[str], backfill: bool = True) -> Dict[str, Dict[str, Any]]:
     """{session_id: {known, priced, usd, tokens, by_model, cost_by_model, unpriced, turns}}.
 
@@ -366,6 +543,8 @@ def sessions_cost(workspace: Path, session_ids: List[str], backfill: bool = True
     if backfill:
         for sid in session_ids:
             backfill_session(workspace, sid)
+        _import_other_agents()
+        save_scan_stamps()
     usage = store.get_sessions_token_usage(session_ids)
     out: Dict[str, Dict[str, Any]] = {}
     for sid in session_ids:

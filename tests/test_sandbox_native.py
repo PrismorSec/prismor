@@ -113,8 +113,16 @@ class TestMissingProtected(unittest.TestCase):
         (self.ws / ".git").mkdir()
         self.assertIn(str(self.ws / ".git/hooks"), sn.missing_protected(self.ws))
         self.assertIn(str(self.ws / ".git/config"), sn.missing_protected(self.ws))
+        self.assertIn(str(self.ws / ".git/commondir"), sn.missing_protected(self.ws))
         (self.ws / ".prismor").mkdir()
         self.assertNotIn(str(self.ws / ".prismor"), sn.missing_protected(self.ws))
+
+    def test_created_commondir_is_reverted(self):
+        (self.ws / ".git").mkdir()
+        watch = sn.missing_protected(self.ws)
+        (self.ws / ".git" / "commondir").write_text("c\n", encoding="utf-8")
+        self.assertIn(str(self.ws / ".git/commondir"), sn.revert_created(watch))
+        self.assertFalse((self.ws / ".git" / "commondir").exists())
 
     def test_revert_removes_created_and_skips_symlinked_parent(self):
         watch = sn.missing_protected(self.ws)

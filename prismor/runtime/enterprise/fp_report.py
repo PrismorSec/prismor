@@ -64,6 +64,16 @@ def report(event_id: str, reason: str) -> Dict[str, Any]:
     ident = _identity.load_identity()
     if not ident:
         return {"ok": False, "error": "This machine is not enrolled. Run `prismor enroll <token>` first."}
+    # The event itself may still be in the offline spool (a slow or failed
+    # upload): send it first, or the console does not know the id yet.
+    try:
+        from prismor.runtime.enterprise import telemetry_spool as _spool
+        if _spool.pending_count():
+            from prismor.runtime.sinks import upload_telemetry
+            _spool.clear_backoff()
+            upload_telemetry([])
+    except Exception:
+        pass  # still spooled; the report below says what the console answered
     res = _request(ident, "POST", f"/api/devices/events/{urllib.parse.quote(event_id, safe='')}/report-fp",
                    {"reason": reason})
     if res.get("ok"):

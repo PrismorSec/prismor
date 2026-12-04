@@ -151,6 +151,18 @@ def test_pause_keeps_floor_blocking(tmp_path, monkeypatch):
     assert "a pause does not lift it" in str(out)
 
 
+def test_pause_note_on_self_protection_names_unlock_not_hard_pause(tmp_path, monkeypatch):
+    # pause --hard never lifts self-protection, so the note must not send the user there.
+    from prismor.runtime import pause
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
+    pause.set_paused(600, reason="test")
+    run = _dispatch(tmp_path, f"rm -f {tmp_path}/home/pause.key")
+    out = run.stdout + run.stderr
+    assert run.returncode == 2
+    assert "not even `prismor pause --hard`" in out
+    assert "lift floor rules, with" not in out
+
+
 def test_session_pause_keeps_floor_blocking(tmp_path):
     from prismor.runtime.store import update_session_control
     update_session_control(tmp_path, "s1", "pause")  # _dispatch's session id
@@ -255,3 +267,13 @@ def test_org_pause_never_lifts_floor():
     assert not pause.lifts_floor({"source": "org", "floor": True})
     assert not pause.lifts_floor({"source": "local"})
     assert not pause.lifts_floor(None)
+
+
+def test_system_managed_hard_pause_refusal_mentions_hard(tmp_path):
+    from unittest import mock
+    from prismor.runtime import cli, system_install
+    with mock.patch.object(system_install, "is_system_managed", return_value=True), \
+         mock.patch.object(system_install, "is_admin", return_value=False):
+        msg = cli._pause_refusal("pause", tmp_path, floor=True)
+        assert "pause --hard" in msg
+        assert "console" not in msg

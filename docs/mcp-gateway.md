@@ -1,7 +1,7 @@
 # MCP Gateway
 
 `prismor mcp-gateway` is a single MCP connector that fronts **all** of your MCP
-servers. Your agent (Claude Code, Cursor, Claude Desktop — any MCP client) is
+servers. Your agent (Claude Code, Grok Build (Cursor), Claude Desktop or any other MCP client) is
 configured with one MCP server: Prismor. The gateway aggregates your real
 servers behind it and becomes the enforcement point for every tool call:
 
@@ -96,7 +96,7 @@ prismor mcp-gateway uninstall     # restores the original .mcp.json
 ```
 
 `--all` migrates every config `prismor discover` can find — Claude Desktop,
-Cursor, Windsurf, VS Code, Cline — not just the workspace's own `.mcp.json`.
+Grok Build (Cursor), Windsurf, VS Code, Cline — not just the workspace's own `.mcp.json`.
 It handles any JSON config declaring servers under `mcpServers` or `servers`
 (VS Code's spelling), preserves everything outside that block verbatim, and
 writes a `.bak` alongside each file before changing it.
@@ -258,6 +258,67 @@ token from your shell: name it in `envPassthrough` or move it into `env`.
 Servers named on the command line (`--upstream`, `--server`) keep the full
 environment: the host passes that server's `env` to the gateway process, and
 there is no config entry to set `envPassthrough` in.
+
+## Tool decision webhook
+
+A server entry's `toolWebhook` makes the gateway ask your own server about each
+call before it runs. With `after: true` it also asks after the call, before the
+model sees the result. Hosted endpoints get this from the console (*MCP Hub* →
+endpoint → *Tool decision webhook*), which sends it on every server of the
+endpoint. In a local config it looks like this:
+
+```json
+"toolWebhook": {"url": "https://hooks.example.com/prismor", "secret": "whsec_...",
+                "timeoutMs": 3000, "fallback": "block", "after": false}
+```
+
+The gateway POSTs JSON to the URL:
+
+```json
+{"event": "tool.before", "delivery_id": "whd_...", "created_at": "...",
+ "data": {"endpoint_id": "...", "session_id": "...", "subject": "user:...",
+          "client": "claude-code", "server": "github", "tool": "create_issue",
+          "arguments": {...}}}
+```
+
+A `tool.after` request also carries `data.result`, the MCP result after
+Prismor's redaction. Your server answers with HTTP 200 and one of these:
+
+| Reply | Effect |
+|---|---|
+| `{"action": "continue"}` | The call runs (or the result goes to the model). |
+| `{"action": "block", "message": "..."}` | The call is refused, or the result withheld. The agent reads your message. |
+| `{"action": "continue", "override": {"arguments": {...}}}` | Before only: the server runs with these arguments. |
+| `{"action": "continue", "override": {"result": {"content": [...]}}}` | After only: the model gets this result. |
+
+- **Fallback.** `fallback` (`block` or `continue`) is required. It applies when
+  there is no reply within `timeoutMs` (100 to 5000, default 3000; this is a
+  limit on the whole request), a status other than 200, a reply that is not one
+  of the shapes above or is over 64 KB, a redirect, a network error, or a URL
+  that resolves to a private or internal address. A failed request is never
+  retried, because it holds up the tool call. A config that is broken (for
+  example, one with no URL) fails every call to its fallback.
+- **Signing.** Requests are signed the same way as the console's other
+  webhooks. Each one has the headers `X-Prismor-Event` (`tool.before` or
+  `tool.after`), `X-Prismor-Delivery`, `X-Prismor-Timestamp` and
+  `X-Prismor-Signature: v1=hex(HMAC_SHA256(secret, "<timestamp>.<raw body>"))`.
+  Verify the signature with a timing-safe compare, and reject a timestamp more
+  than 300 seconds old.
+- **Order.** The webhook runs first, then Prismor's own policy judges the
+  arguments that will actually run, so an override cannot get around a rule.
+  The webhook therefore also sees calls that Prismor then blocks. After the
+  call, Prismor screens the result your webhook returned. Tools the endpoint
+  hides are never sent to the webhook.
+- **Activity.** Every decision is logged on the call as rule `tool-webhook`.
+  The title gives the outcome: `continue`, `override arguments`,
+  `override result`, `block`, or `fallback block (timeout)` with the reason.
+  Blocks show as blocked, and every other outcome as allowed.
+- **Pause.** While Prismor is paused, a webhook block is logged but not
+  enforced, the same as Prismor's own denies. Overrides still apply.
+- **Addresses.** The URL must be `https` and resolve to a public address. The
+  gateway connects to the address it checked. For a receiver on your own
+  machine, `PRISMOR_TOOL_WEBHOOK_ALLOW_PRIVATE=1` allows `http` and private
+  addresses. Hosted endpoints never set it.
 
 ## Signing in to OAuth servers
 
@@ -502,6 +563,13 @@ downstream server name** — so existing matchers work unchanged: trifecta tag
 defaults (`mcp__*__send_email`), org tool denies, tool-tag rules pushed from
 the control plane, and the console's tool inventory. One gateway process is
 one Prismor session; the trifecta ledger spans your whole agent session.
+
+## Allowing only known servers
+
+Set [`settings.mcp_servers`](mcp-allowlist.md) to allow
+servers by URL, package or exact command. The gateway checks each server before
+it starts the process or connects, so a server that is not on the list never
+runs. The `prismor_gateway_status` tool gives the reason.
 
 ## Tool definitions are checked before the model reads them
 

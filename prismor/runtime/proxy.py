@@ -84,6 +84,7 @@ from socketserver import ThreadingMixIn
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
+from prismor.runtime.canary import agent_view
 from prismor.runtime.http_gate import browser_gate
 
 PROXY_AGENT = "prismor-proxy"
@@ -1328,6 +1329,7 @@ def refusal_reason(blocking: Dict[str, Any], spoken: Any = False) -> str:
     or the operator's own sentence."""
     if spoken:
         return spoken if isinstance(spoken, str) else SPOKEN_REFUSAL
+    blocking = agent_view(blocking)
     rule = blocking.get("ruleId") or blocking.get("rule_id") or "policy"
     detail = blocking.get("message") or blocking.get("reason") or "blocked by policy"
     return f"Blocked by Prismor [{rule}]: {detail}"

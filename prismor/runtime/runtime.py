@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from prismor.runtime import perf
+from prismor.runtime.canary import agent_view
 from prismor.runtime import ratelimit
 from prismor.runtime.contract import CONTRACT_VERSION, Decision
 from prismor.runtime.hooks import legacy_should_block, should_block
@@ -190,6 +191,7 @@ def _warn_observe_adapter(framework: str, findings: List[Dict[str, Any]]) -> Non
 
 
 def _block_reason(finding: Dict[str, Any]) -> str:
+    finding = agent_view(finding)
     parts = [f"[{finding.get('severity', 'high')}] {finding.get('title', 'blocked')}"]
     # Scoped-agent and IAM findings carry the title sentence again as their
     # evidence; printing both showed every deny reason twice.
@@ -443,6 +445,8 @@ def evaluate_tool_call(
     rate_accounting: bool = True,
     rate_scope: Optional[ratelimit.Scope] = None,
     mcp_repeat_call: Optional[tuple[str, str, str]] = None,
+    extra_findings: Sequence[Dict[str, Any]] = (),
+    mcp_spec: Optional[Any] = None,
 ) -> Decision:
     """Evaluate one normalized tool-call ``event`` against active policy.
 
@@ -475,6 +479,9 @@ def evaluate_tool_call(
         mcp_repeat_call: gateway-owned (server, tool, call fingerprint) for a
             separate local admission after security evaluation. Never accepted
             from event metadata or HTTP; contains no raw tool arguments.
+        extra_findings: findings the caller already decided (the MCP gateway's
+            tool decision webhook), added after rule exemptions so an exemption
+            cannot drop them. Logged and shipped like any other finding.
         taint_store: optional session-taint store to use instead of the on-disk
             per-session file. Callers with no local box (the hosted
             inference-hook channel) pass one ``InMemoryTaintStore`` shared
@@ -866,6 +873,30 @@ def evaluate_tool_call(
                                      "budget or allow the model.")
                 findings.append(_f)
 
+    # Allowed MCP servers (mcp_allowlist.py). ``mcp_spec`` is the gateway's own
+    # record of the server; a hook call carries only its name, looked up in the
+    # agent's config. Never taken from the event, which a caller can write.
+    _mcp_name = str(event.get("mcp_server") or getattr(mcp_spec, "name", "") or "")
+    if (_mcp_name and mcp_repeat_call is None
+            and (engine.mcp_servers is not None or engine.mcp_servers_error)
+            and _is_pre_action(str(event.get("agent_event") or ""))
+            and event.get("agent_event") != "PreCheck"):
+        from prismor.runtime import mcp_allowlist as _mcp_allowlist
+        _mcp_report = _mcp_allowlist.report(
+            engine.mcp_servers, engine.mcp_servers_error, server=_mcp_name,
+            tool=str(event.get("mcp_tool") or ""), agent=str(event.get("agent") or agent),
+            workspace=workspace, meta=meta, spec=mcp_spec)
+        for _f in engine.evaluate(
+                {"type": "mcp_allowlist", "agent_event": "PreToolUse",
+                 "content": json.dumps(_mcp_report, sort_keys=True)},
+                _session_seq, session_id=session_id, subject=subject,
+                rate_context=_mcp_report, trace=_trace):
+            _what = f" ({_mcp_report['identity']})" if _mcp_report["identity"] else ""
+            _f["evidence"] = f"{_mcp_name}{_what}: {_mcp_report['reason']}"
+            _f["reason"] = f"{_f.get('title') or 'MCP server not allowed'}: {_f['evidence']}"
+            _f["remediation"] = "Ask the policy owner to add this server to settings.mcp_servers.allow."
+            findings.append(_f)
+
     # A multi-file patch is one event with one `path`; every other file it
     # touches gets the path rules too. Content is dropped so the content rules,
     # already run above, do not fire twice.
@@ -880,15 +911,14 @@ def evaluate_tool_call(
     # title/severity/evidence already populated.  The integrity_warning field
     # route in default_policy.yaml never worked (field never produced by
     # _extract_fields) — integrity is now wired directly here.
+    def _add_integrity(integrity: List[Dict[str, Any]]) -> None:
+        for _f in integrity:
+            _f.setdefault("ruleId", "memory-integrity-mismatch")
+            _f.setdefault("category", "memory_integrity")
+        findings.extend(integrity)
+
     if event.get("integrity_findings"):
-        _if_defaults: Dict[str, str] = {
-            "ruleId": "memory-integrity-mismatch",
-            "category": "memory_integrity",
-        }
-        for _f in event["integrity_findings"]:
-            for _k, _v in _if_defaults.items():
-                _f.setdefault(_k, _v)
-        findings.extend(event["integrity_findings"])
+        _add_integrity(event["integrity_findings"])
 
     # ── Project-memory integrity ────────────────────────────────────────────
     # Two things happen here that the regex rules alone cannot cover.
@@ -902,6 +932,8 @@ def evaluate_tool_call(
     #    project-memory scanning at all. Piggy-backing the scan on the first
     #    event of a session keeps it a pre-action check without needing a
     #    session-start surface those agents do not expose.
+    #    The first event is usually the prompt, so a prompt is scanned too:
+    #    skipping it left every prompt-first session unscanned (#258).
     try:
         from prismor.runtime.hooks import _read_project_memory
         from prismor.runtime.scanner import check_memory_drift
@@ -909,7 +941,7 @@ def evaluate_tool_call(
             # Claude's real SessionStart event — engine.evaluate already ran the
             # content rules above; add the drift check on top.
             findings.extend(check_memory_drift(meta.get("memory_digests") or {}))
-        elif (_session_seq == 0 and event.get("type") != "prompt"
+        elif (_session_seq == 0
               and agent not in _NO_PROJECT_AGENTS and not meta.get("framework")):
             _mem = _read_project_memory(Path(meta.get("cwd") or workspace))
             if _mem["content"]:
@@ -918,9 +950,21 @@ def evaluate_tool_call(
                     "content": _mem["content"],
                     "metadata": {"memory_files": _mem["files"], "cwd": meta.get("cwd")},
                 }
+                _scan_start = len(findings)
                 findings.extend(engine.evaluate(
                     _mem_event, _session_seq, session_id=session_id, subject=subject))
                 findings.extend(check_memory_drift(_mem["digests"]))
+                # The SessionStart path checks each instruction file against its
+                # approved baseline; a session with no such hook never did, so
+                # a changed file was not reported and no baseline was recorded.
+                if _mem["files"]:
+                    from prismor.runtime.memory_guard import verify_memory_files
+                    _add_integrity(verify_memory_files(
+                        [{"path": p} for p in _mem["files"]], Path(meta.get("cwd") or workspace)))
+                # Mark them so the dispatcher can tell the model about THIS scan,
+                # not about an unrelated finding on the same event.
+                for _f in findings[_scan_start:]:
+                    _f.setdefault("source", "project_memory")
     except Exception as exc:  # best-effort; never block a tool call on this
         sys.stderr.write(f"[prismor] project-memory scan error: {exc}\n")
 
@@ -1209,6 +1253,14 @@ def evaluate_tool_call(
         sys.stderr.write(f"[prismor] rule-exemption error: {exc}\n")
 
     findings.extend(_host_rate_findings)
+    findings.extend(dict(f) for f in extra_findings)
+    try:
+        from prismor.runtime.sandbox import denial_finding
+        _denied = denial_finding(event, engine.sandbox_config)
+        if _denied:
+            findings.append({**_denied, "id": f"{session_id}:sandbox-denied-{_session_seq}"})
+    except Exception as exc:
+        sys.stderr.write(f"[prismor] sandbox denial report failed: {exc}\n")
     if _cuts:
         findings.extend(payload_bounds.findings_for(_cuts, session_id, _session_seq))
 
@@ -1520,7 +1572,7 @@ def log_observe_findings(decision: Decision, *, mode: str, tool_name: str = "") 
     if not would_block:
         return
     label = f" ({tool_name})" if tool_name else ""
-    for f in would_block:
+    for f in map(agent_view, would_block):
         title = f.get("title", "policy violation")
         severity = f.get("severity", "high")
         sys.stderr.write(f"[prismor] observe{label}: would block in enforce mode - [{severity}] {title}\n")
@@ -1566,12 +1618,11 @@ def _dispatch_refusals(
 def _dispatch_cloak_ledger(
     *, engine: PolicyEngine, workspace: Path, agent: str, session_id: str, subject: Subject,
 ) -> None:
-    """Ship what the bash cloak hooks caught since the last call
-    (cloaking/ledger.py). Each line is filed under the session the hook saw
-    and the time it happened; the vault name and pattern only, never a
-    value. Best-effort, and a stat() when nothing is pending."""
-    if not getattr(engine, "outputs", None):
-        return
+    """Store and ship what the bash cloak hooks caught since the last call
+    (cloaking/ledger.py). Catches go to the local findings table, so `prismor
+    query` shows them, and to any sinks, under the session the hook saw and
+    the time it happened; the vault name and pattern only, never a value.
+    Best-effort, and a stat() when nothing is pending."""
     try:
         from prismor.runtime.cloaking import ledger as _ledger
         records = _ledger.drain()
@@ -1579,6 +1630,17 @@ def _dispatch_cloak_ledger(
         return
     for rec in records:
         finding = _ledger.to_finding(rec)
+        sid = str(rec.get("session_id") or "") or session_id
+        # Only the guards that stop a call: routine output scrubs would raise
+        # every session's local risk score.
+        if rec["source"] in ("prompt", "prompt_file", "tool_input", "read", "env_guard"):
+            try:
+                persist_runtime_findings(workspace, sid, [dict(
+                    finding, id=f"{sid}:cloak-{uuid.uuid4().hex}",
+                    evidence=str(rec.get("reason") or rec.get("name") or ""),
+                )], -1)
+            except Exception as exc:
+                sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
         _dispatch_telemetry(
             engine=engine,
             findings=[finding],
@@ -1586,7 +1648,7 @@ def _dispatch_cloak_ledger(
                    "metadata": {"tool_name": finding.get("toolName") or "cloak"}},
             workspace=workspace, agent=agent,
             mode="enforce" if rec.get("action") == "blocked" else "observe",
-            session_id=str(rec.get("session_id") or "") or session_id,
+            session_id=sid,
             subject=subject,
         )
 

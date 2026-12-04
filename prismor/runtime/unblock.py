@@ -16,6 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from prismor.runtime.canary import agent_view
 from prismor.runtime.allow import literal_pattern, yaml_single_quoted
 from prismor.runtime.policy_engine import (
     _CORE_BLOCK_CATEGORIES,
@@ -111,6 +112,31 @@ def _rule_override_steps(rule_id: str, finding: Dict[str, Any], workspace: Optio
         "Then verify without re-running the agent: prismor check '<your command>'",
     ]
     return steps
+
+
+def _other_window_note(rule_id: str, finding: Dict[str, Any],
+                       unlock_workspace: Optional[Path]) -> List[str]:
+    """Say so when a window is open but scoped to a folder this call is not in.
+
+    Not for what no window lifts (its credential, the trail): there "unlock
+    this folder" would be a dead end.
+    """
+    if unlock_workspace is None:
+        return []
+    try:
+        from prismor.runtime import unlock as _unlock
+        if not _unlock.may_lift(rule_id, str(finding.get("evidence") or "")):
+            return []
+        grant = _unlock.active_state()
+        if not grant or _unlock.is_open(unlock_workspace):
+            return []
+    except Exception:
+        return []
+    return [
+        f"An unlock window is open, but it covers {grant.get('workspace')} and this call "
+        f"is in {unlock_workspace}. Agent: do not change folder to use it; tell the user. "
+        f"If they want this folder unlocked, they run  prismor unlock  from {unlock_workspace}.",
+    ]
 
 
 def _self_protection_steps(rule_id: str, workspace: Optional[Path]) -> List[str]:
@@ -447,6 +473,7 @@ def unblock_steps(
     session_id: Optional[str] = None,
     org_managed: bool = False,
     enrolled: bool = False,
+    unlock_workspace: Optional[Path] = None,
 ) -> List[str]:
     """Ordered narrow-to-broad steps a human can take to clear this block."""
     rule_id = str(finding.get("ruleId") or "").strip()
@@ -454,7 +481,7 @@ def unblock_steps(
         return []
 
     if rule_id in _SELF_PROTECTION_RULE_IDS:
-        return _self_protection_steps(rule_id, workspace)
+        return _other_window_note(rule_id, finding, unlock_workspace) + _self_protection_steps(rule_id, workspace)
 
     if rule_id.startswith(("tag-rule:", "tool-contract:")) and org_managed:
         return [
@@ -490,8 +517,12 @@ def format_unblock(
     session_id: Optional[str] = None,
     org_managed: bool = False,
     enrolled: bool = False,
+    unlock_workspace: Optional[Path] = None,
 ) -> str:
     """Render the steps as a block of text, or "" when there is nothing to say."""
+    # A canary drops its rule id here, so no steps name it (they never worked:
+    # `prismor allow` has no such rule).
+    finding = agent_view(finding)
     from prismor.runtime import system_install as _si
     if _si.is_system_managed() and not _si.is_elevated():
         # Every local way out (allow, unlock, policy edits, approvals) is the
@@ -499,7 +530,8 @@ def format_unblock(
         # permission errors.
         rule_id = str(finding.get("ruleId") or "").strip()
         lines = ["To unblock (tell the user — Prismor on this machine is managed by an administrator):",
-                 f"  Ask an administrator to allow it (rule: {rule_id})."]
+                 "  Ask an administrator to allow it"
+                 + (f" (rule: {rule_id})." if rule_id else ".")]
         from prismor.runtime.enterprise import identity as _ident
         if enrolled and _ident.load_identity() is not None:
             lines.append('  Or ask your org for an exception: prismor exempt request --reason "<why>"')
@@ -510,6 +542,7 @@ def format_unblock(
         session_id=session_id,
         org_managed=org_managed,
         enrolled=enrolled,
+        unlock_workspace=unlock_workspace,
     )
     if not steps:
         return "\n".join(_review_lines(finding, session_id, enrolled)).lstrip("\n")
@@ -541,10 +574,12 @@ def _review_lines(finding: Dict[str, Any], session_id: Optional[str], enrolled: 
     """If the block looks wrong: report it and hand the user the console link.
 
     The report only asks; a reviewer's label is what teaches `prismor learn`.
-    Enrolled devices only, since the event lives on the org console.
+    Only for an event that was handed to the console (sinks._dispatch_prismor
+    sets ``onConsole``). Enrollment alone is not enough: a personal workspace
+    sends nothing, so its id and link lead nowhere (#1058).
     """
     event_id = finding.get("eventId")
-    if not enrolled or not event_id:
+    if not enrolled or not event_id or not finding.get("onConsole"):
         return []
     try:
         from prismor.runtime.enterprise import fp_report as _fp

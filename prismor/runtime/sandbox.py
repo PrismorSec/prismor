@@ -33,6 +33,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from prismor.runtime.sandbox_native import _parents
 
 DEFAULT_SANDBOX_CONFIG: Dict[str, Any] = {
+    # Inside another sandbox: "refuse" or "trust". Never read from a project policy.
+    "outer": "refuse",
     "enabled": False,
     "mode": "enforce",
     "network": "proxy",
@@ -74,7 +76,8 @@ _HIDDEN_HOME = (".aws", ".azure", ".config/gcloud", ".kube", ".docker", ".netrc"
 # config, shell startup files) or change Prismor itself. Read-only even when
 # they sit inside a writable directory.
 # .git/config: core.hooksPath / core.fsmonitor move hook execution out of .git/hooks.
-_PROTECTED_ROOT = (".prismor", ".git/hooks", ".git/config", ".claude", ".codex", ".cursor", ".gemini",
+# .git/commondir: git then reads config and hooks from the dir it names.
+_PROTECTED_ROOT = (".prismor", ".git/hooks", ".git/config", ".git/commondir", ".claude", ".codex", ".cursor", ".gemini",
                    ".vscode", ".github/hooks", ".mcp.json")
 _PROTECTED_HOME = (".prismor", ".ssh", ".gnupg", ".claude", ".codex", ".cursor", ".gemini",
                    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile",
@@ -134,6 +137,11 @@ def effective_config(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 
 def enforcing(cfg: Dict[str, Any]) -> bool:
     return bool(cfg.get("enabled")) and cfg.get("mode") == "enforce"
+
+
+def outer_trusted(config: Dict[str, Any]) -> bool:
+    """A person said to rely on the sandbox this process already runs in."""
+    return config.get("outer") == "trust" and _inside_sandbox()
 
 
 def supported() -> bool:
@@ -430,9 +438,14 @@ def run(command: str, *, root: Path, config: Dict[str, Any], engine: Any = None,
     strict = enforcing(effective_config(config))
     if _inside_sandbox():
         # An agent's own Seatbelt sandbox: ours cannot nest inside it.
-        if strict:
+        if strict and not outer_trusted(effective_config(config)):
             return refuse("this shell already runs inside the agent's own sandbox, "
-                          "and the OS sandbox cannot nest inside another one")
+                          "and the OS sandbox cannot nest inside another one. To rely on "
+                          "that sandbox instead, set settings.sandbox.outer: trust in "
+                          "~/.prismor/policy.yaml")
+        if strict:
+            _note("relying on the outer sandbox (settings.sandbox.outer: trust). Prismor "
+                  "does not check what it allows; policy still applies.")
         return _exec_unconfined(command)
     status = backend_status()
     if not status["available"]:
@@ -512,6 +525,64 @@ def _run_bwrap(command: str, root: Path, config: Dict[str, Any], engine: Any = N
                             + [_real(s) for s in _DAEMON_SOCKETS] + [_at(p) for p in cfg["hide"]])}
     return sandbox_native.run(command, workspace=root, cfg=native,
                               egress=egress_decider(engine, _note) if engine is not None else None)
+
+
+# ── denials ────────────────────────────────────────────────────────────────
+#
+# The kernel refuses inside the command's own process, so the only place a
+# denial shows is the command's output. Read it there, after the call.
+# ponytail: text heuristic. A command that prints these lines for another reason
+# is reported too, and a program that swallows the error is missed.
+
+_NET_DENIAL = re.compile(r"\[prismor\] sandbox:? blocked (?:connection to )?\S+?:\d+")
+_FS_DENIAL = re.compile(
+    r": Operation not permitted\s*$|EPERM: operation not permitted|"
+    r"operation not permitted: \S|\[Errno 1\] Operation not permitted|Read-only file system\s*$")
+
+
+def denials(output: str) -> List[Tuple[str, str]]:
+    """``(kind, line)`` for each distinct line of ``output`` that shows a refusal."""
+    found: Dict[str, str] = {}
+    for line in output.splitlines():
+        kind = "network" if _NET_DENIAL.search(line) else "file" if _FS_DENIAL.search(line) else ""
+        if kind:
+            found.setdefault(line.strip()[:200], kind)
+    return [(kind, line) for line, kind in found.items()][:5]
+
+
+def denial_finding(event: Dict[str, Any], config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """A finding for a finished shell call the sandbox refused something to, else None."""
+    cfg = effective_config(config)
+    if (event.get("type") != "shell" or str(event.get("agent_event") or "").startswith("Pre")
+            or not enforcing(cfg) or not supported() or outer_trusted(cfg)
+            or is_exempt(str(event.get("command") or ""))):
+        return None
+    texts = [str(event.get(k) or "") for k in ("response", "stdout", "stderr")]
+    hits = denials("\n".join(dict.fromkeys(texts)))
+    if not hits:
+        return None
+    return {
+        "ruleId": "sandbox-denied", "category": "sandbox", "severity": "MEDIUM",
+        # The call is over: this records what the OS refused, it blocks nothing.
+        "action": "warn", "mode": "observe",
+        "title": "Sandbox refused " + " and ".join(sorted({kind for kind, _ in hits})) + " access",
+        "evidence": "\n".join(line for _, line in hits),
+    }
+
+
+def explain_denial(finding: Dict[str, Any]) -> str:
+    """What the agent is told, so it neither guesses nor retries blindly."""
+    title = str(finding.get("title") or "")
+    why = []
+    if "file" in title:
+        why.append("Commands may write only the project, temp dirs and package caches (plus "
+                   "settings.sandbox.writable); git hooks, agent config and credential stores are locked.")
+    if "network" in title:
+        why.append("Network goes through a proxy that allows only what settings.egress allows.")
+    return ("Prismor sandbox: the refused access in the output above is most likely the OS sandbox, "
+            "not a bug in the command or the machine. " + " ".join(why) + " Do not retry unchanged or work around it. "
+            "If the access is needed, tell the user what was refused; only they can change the policy "
+            "(see `prismor sandbox status`).")
 
 
 # ── hook rewrite ───────────────────────────────────────────────────────────
@@ -690,9 +761,11 @@ def set_enabled(workspace: Path, enabled: bool) -> Path:
 def status_report(config: Dict[str, Any], *, egress_enabled: bool = False) -> Dict[str, Any]:
     cfg = effective_config(config)
     engine = backend_status()
-    on = engine["available"]
+    nested = _inside_sandbox()
+    on = engine["available"] and not nested
     net = cfg["network"]
     net_state = "open" if net == "open" else ("enforced" if on else "unavailable")
+    off = "not applied" if nested else "unavailable"
     return {
         "enabled": cfg["enabled"],
         "mode": cfg["mode"],
@@ -704,10 +777,12 @@ def status_report(config: Dict[str, Any], *, egress_enabled: bool = False) -> Di
         "hide": cfg["hide"],
         "direct_ports": cfg["direct_ports"] if net == "proxy" else [],
         "engine": engine,
+        "nested": nested,
+        "outer": "trust" if cfg.get("outer") == "trust" else "refuse",
         "controls": {
-            "files": "enforced" if on else "unavailable",
-            "credentials": "enforced" if on else "unavailable",
-            "network": net_state,
+            "files": "enforced" if on else off,
+            "credentials": "enforced" if on else off,
+            "network": off if nested else net_state,
         },
         "egress_allowlist": bool(egress_enabled),
         "legacy_keys": cfg["legacy_keys"],

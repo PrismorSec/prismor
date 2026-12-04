@@ -401,7 +401,7 @@ def test_user_prompt_as_content_blocks_is_replayed(tmp_path, monkeypatch):
 def test_registry_rejects_unknown_agent():
     with pytest.raises(KeyError):
         get_adapters(["nope"])
-    assert set(ADAPTERS) == {"claude", "codex", "hermes"}
+    assert set(ADAPTERS) == {"claude", "codex", "copilot", "cursor", "gemini", "hermes"}
 
 
 # --------------------------------------------------------------------------
@@ -690,6 +690,27 @@ def test_coverage_recognizes_a_governed_session(claude_home, tmp_path):
     report = build_coverage(sweep(options), options.workspace)
     assert report.ungoverned == 0
     assert len(report.governed) == 1
+
+
+@pytest.mark.parametrize("parent_is_live", [True, False])
+def test_coverage_counts_a_subagent_with_its_parent(claude_home, tmp_path, monkeypatch, parent_is_live):
+    """A subagent file is not a session, but its calls ran as unwatched as its parent's."""
+    from prismor.runtime.transcripts import coverage
+
+    parent = claude_home / "projects" / "-tmp-demo" / f"{LIVE_SESSION_ID}.jsonl"
+    subagent = parent.with_suffix("") / "subagents" / "agent-1.jsonl"
+    subagent.parent.mkdir(parents=True)
+    subagent.write_text(parent.read_text(encoding="utf-8"), encoding="utf-8")
+    live = {LIVE_SESSION_ID: coverage.LiveSession(LIVE_SESSION_ID, "claude", None)}
+    monkeypatch.setattr(coverage, "load_live_sessions", lambda _w: live if parent_is_live else {})
+
+    options = _options(tmp_path)
+    result = sweep(options)
+    assert len(result.sessions) == 2, "the sweep itself still replays subagent calls"
+    report = coverage.build_coverage(result, options.workspace)
+    assert report.on_disk == 1
+    assert report.ungoverned == (0 if parent_is_live else 1)
+    assert report.ungoverned_would_block == (0 if parent_is_live else result.total_would_block)
 
 
 # --------------------------------------------------------------------------

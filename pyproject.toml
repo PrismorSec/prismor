@@ -40,7 +40,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["build", "pytest", "cryptography>=41", "PyJWT[crypto]>=2.8",
        # Runs only the tests a change can reach (pytest --testscope). .github/workflows/tests.yml
-       "testscope>=0.3; python_version >= '3.9'", "pytest-xdist"]
+       "testscope>=0.4.2; python_version >= '3.9'", "pytest-xdist"]
 # Kept so existing `pip install "prismor[signing]"` commands still resolve;
 # cryptography is now a core dependency.
 signing = ["cryptography>=41"]
@@ -190,6 +190,7 @@ packages = [
 "docs/deploy-jamf.md" = "prismor/runtime/data/docs/deploy-jamf.md"
 "docs/deploy-workspace-one.md" = "prismor/runtime/data/docs/deploy-workspace-one.md"
 "docs/dev-insights.md" = "prismor/runtime/data/docs/dev-insights.md"
+"docs/disabling-prismor.md" = "prismor/runtime/data/docs/disabling-prismor.md"
 "docs/docker.md" = "prismor/runtime/data/docs/docker.md"
 "docs/elevenlabs.md" = "prismor/runtime/data/docs/elevenlabs.md"
 "docs/enterprise-tool-access.md" = "prismor/runtime/data/docs/enterprise-tool-access.md"
@@ -227,6 +228,7 @@ packages = [
 "docs/learning.md" = "prismor/runtime/data/docs/learning.md"
 "docs/live-telemetry.md" = "prismor/runtime/data/docs/live-telemetry.md"
 "docs/llm-proxy.md" = "prismor/runtime/data/docs/llm-proxy.md"
+"docs/mcp-allowlist.md" = "prismor/runtime/data/docs/mcp-allowlist.md"
 "docs/mcp-gateway.md" = "prismor/runtime/data/docs/mcp-gateway.md"
 "docs/mcp-hub.md" = "prismor/runtime/data/docs/mcp-hub.md"
 "docs/memory-integrity.md" = "prismor/runtime/data/docs/memory-integrity.md"

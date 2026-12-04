@@ -89,7 +89,8 @@ On an enrolled machine, local dismissals are only a weak signal: in observe
 mode nobody decided anything. A reviewer's label on the org console is a
 decision, so `prismor learn --console` pulls those labels first.
 
-1. A block prints its event id and a console link:
+1. A block whose event was sent to the console prints its event id and a
+   console link. A personal workspace sends nothing, so its blocks print neither:
 
    ```text
    Looks like a false positive? Agent: run `prismor report-fp evt_… --reason "<why it is safe>"`,

@@ -57,6 +57,15 @@ Error: EPERM: operation not permitted, open '/Users/you/.aws/credentials'
 
 The install still finishes, because the package itself downloaded from an allowed registry. Both attempts fail. The `[prismor] sandbox:` line is part of the tool output, so it's recorded with the session in the dashboard.
 
+## When the sandbox refuses something
+
+The kernel refuses inside the command's own process, so the agent only sees a line such as `Operation not permitted`. After each shell call, Prismor reads the output for sandbox refusals. When it finds one:
+
+- **The agent is told** that the sandbox most likely caused it, what the limits are, and not to retry or work around it. This needs an agent that accepts context after a tool call.
+- **It is recorded** as a `sandbox-denied` finding, so it shows in the session and the dashboard. It is a warning: the call is already over.
+
+This is a text match. A command that prints such a line for another reason is reported too. On Linux, a hidden credential store can fail as `Permission denied`, which is not matched.
+
 ## Try it before you turn it on
 
 `try` runs one command sandboxed, whatever the workspace setting is. If the command fails, it says why:
@@ -134,11 +143,39 @@ The built-in lists:
 | List | Paths |
 |---|---|
 | Writable | the project root (the git root above the agent's cwd), temp dirs, package caches (`~/.cache`, `~/Library/Caches`, `~/.npm`, `~/.yarn`, pnpm, bun, `~/.cargo/registry`, `~/go/pkg/mod`, Gradle, Maven) |
-| Locked (read-only, even inside the project) | `.prismor`, `.git/hooks`, `.claude`, `.codex`, `.cursor`, `.gemini`, `.vscode`, `.github/hooks`, `.mcp.json`; in home: `~/.prismor`, `~/.ssh`, `~/.gnupg`, shell startup files, `~/.gitconfig`, LaunchAgents, autostart |
+| Locked (read-only, even inside the project) | `.prismor`, `.git/hooks`, `.git/config`, `.git/commondir`, `.claude`, `.codex`, `.cursor`, `.gemini`, `.vscode`, `.github/hooks`, `.mcp.json`; in home: `~/.prismor`, `~/.ssh`, `~/.gnupg`, shell startup files, `~/.gitconfig`, LaunchAgents, autostart |
 | Hidden (not readable) | `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.pypirc`, the cloak vault, Prismor's signing and pause keys |
 | Unreachable sockets | Docker, Colima and OrbStack daemon sockets |
 
 `.env` and `~/.ssh` stay readable by default, because dev servers load `.env` and `git push` reads your SSH key. Add them to `hide` for agents that don't need them. A bare `prismor status`, `prismor check` or `prismor query` runs outside the sandbox, because those commands read and write `~/.prismor`. `prismor supplychain` runs inside it, because it starts package managers.
+
+## Set it for a team from the console
+
+![The console's Shell sandbox editor: sandbox on, enforce mode, ring 2, .env hidden, port 22 direct](sandbox/console-shell-sandbox.png)
+
+1. In the console, open **Policies**, open the policy that covers the devices, and open **Shell sandbox**.
+2. Set the mode, ring and paths. The change is staged until you publish.
+3. Enrolled devices pull the signed policy, usually within five minutes. No action is needed on the device.
+
+What a device does with it:
+
+| Where the agent runs | Result with `mode: enforce` |
+|---|---|
+| Claude Code, Gemini CLI or Grok on macOS or Linux | Shell commands run inside the sandbox |
+| Codex or Qwen Code with `PRISMOR_REWRITE_AUTO_APPROVE=1` | Shell commands run inside the sandbox |
+| Codex and Qwen Code without that variable, Copilot CLI, OpenCode, Crush, Goose, Continue, Antigravity, OpenHands, Cursor, Windsurf, Kiro, Hermes, OpenClaw | **Every shell command is blocked** |
+| Linux without a working `bwrap` | Shell commands are blocked |
+| Windows | Commands run unconfined |
+
+Prismor 1.80.7 and earlier does not block Cursor, Windsurf or Kiro CLI 2.x: their commands run unconfined, with no message. Upgrade those devices to 1.80.8 or later.
+
+Before you publish:
+
+- The organization policy applies only to organization-managed workspaces. Personal repositories keep their local setting.
+- The organization's `settings.sandbox` block replaces the local block as a whole, including a person's own `hide`, `writable` and `outer` values. `prismor sandbox off` on the device does not override it.
+- Check who uses which agent. Start with a policy that covers a few Claude Code users on macOS.
+- `mode: observe` confines nothing and records no refusals, so it does not preview what enforce would refuse. Use `prismor sandbox try` for that.
+- The console does not show which devices are confined. On a device, `prismor sandbox status` does.
 
 ## With Cloak
 
@@ -160,6 +197,8 @@ Placeholders resolve, and output is scrubbed, outside the sandbox, where the vau
 
 On macOS, everything above is enforced by Seatbelt.
 
+Windows has no sandbox. Commands run unconfined there, and Prismor does not block them for that reason.
+
 On Linux, bubblewrap (`apt install bubblewrap`) enforces the same file and credential limits, with these differences:
 
 - **Network.** Ring 2 runs the command in its own network namespace with loopback only. A bridge carries the proxy into it, and each new host is screened as a Prismor `network` event, so it shows in the session trail. `direct_ports` has no effect.
@@ -172,9 +211,8 @@ On Linux, bubblewrap (`apt install bubblewrap`) enforces the same file and crede
 In enforce mode a shell command runs inside the sandbox or it does not run. When Prismor can't confine a command, it blocks the command and runs nothing. These are the cases:
 
 - The engine is missing or can't start (no `bwrap`, an AppArmor block, `sandbox-exec` fails).
-- The OS has no sandbox (Windows).
-- The agent already runs inside its own sandbox, and Seatbelt can't nest inside it.
-- The agent's hooks can't rewrite a command (Codex and Qwen Code without `PRISMOR_REWRITE_AUTO_APPROVE=1`, Copilot CLI, OpenCode).
+- The agent already runs inside another sandbox, and you have not chosen to rely on it (see [Running inside an outer sandbox](#running-inside-an-outer-sandbox)).
+- The agent's hooks can't rewrite a command (see [Agents](#agents)).
 - With Cloak installed, the sandbox settings for the project just changed. One call is blocked, and the agent is told to run it again.
 
 The agent sees this message:
@@ -192,9 +230,37 @@ Only a person can turn the sandbox off. `prismor sandbox off` refuses to run wit
 
 `settings.sandbox.mode: observe` keeps the old behavior: the runner says so on stderr and runs the command unconfined. Policy screening still applies. `prismor mode apply` on a host with no engine sets the mode's sandbox to `observe`, so a mode never blocks every command by accident.
 
+## Running inside an outer sandbox
+
+Some setups start the whole agent inside a sandbox. On macOS, Prismor detects this and, in enforce mode, blocks shell commands, because it usually cannot start its own sandbox inside another one.
+
+If you want the outer sandbox to be the OS limit, set this in your user policy, `~/.prismor/policy.yaml`:
+
+```yaml
+settings:
+  sandbox:
+    outer: trust      # default: refuse
+```
+
+With `trust`:
+
+- A command that is already inside a sandbox runs without Prismor's file, credential or network limits. Prismor does not check what the outer sandbox allows, so a weak one leaves the command weakly confined.
+- Policy rules, egress screening in the hook and cloaking still apply. The sandbox egress proxy does not run.
+- Outside an outer sandbox nothing changes: enforce still confines or blocks.
+
+The key is read from your user policy, a system policy or a signed organization policy. A project's `.prismor/policy.yaml` cannot set it. If the organization policy has its own `settings.sandbox` block, that block decides, so put the key there.
+
+Run `prismor sandbox status` from inside the outer sandbox to check. It prints `not used: this runs inside an outer sandbox`. From your own terminal it cannot see the agent's sandbox.
+
+Limits:
+
+- Detection works on macOS only. On Linux the key has no effect.
+- The outer sandbox must let Prismor's hooks read and write `~/.prismor`.
+- If your home directory is itself the workspace, the key is ignored.
+
 ## Agents
 
-The hook rewrite works on agents whose PreToolUse hook can rewrite input: Claude Code, Gemini CLI and Grok. Codex and Qwen Code need `PRISMOR_REWRITE_AUTO_APPROVE=1`, because their rewrite also approves the call. On other agents, an enforced sandbox blocks their shell commands, because it cannot wrap them. Use `mode: observe` there, or run commands yourself through `prismor sandbox run -- <command>`.
+The hook rewrite works on agents whose PreToolUse hook can rewrite input: Claude Code, Gemini CLI and Grok. Codex and Qwen Code need `PRISMOR_REWRITE_AUTO_APPROVE=1`, because their rewrite also approves the call. On other agents, including Cursor, Windsurf, Kiro, Copilot CLI, OpenCode, OpenClaw, Hermes and OpenHands, an enforced sandbox blocks their shell commands, because it cannot wrap them. Cursor is blocked at `beforeShellExecution`, Windsurf at `pre_run_command`. Use `mode: observe` there, or run commands yourself through `prismor sandbox run -- <command>`.
 
 ## Known limits
 
@@ -206,4 +272,4 @@ The hook rewrite works on agents whose PreToolUse hook can rewrite input: Claude
 - **Clients that ignore proxy variables can't reach the network in ring 2.** Add their port to `direct_ports`, or use ring 3.
 - **An existing corporate `HTTPS_PROXY` isn't chained yet.** Use ring 3 behind one.
 - **Background processes** that outlive the command lose the egress proxy when the command exits.
-- **Denials show up in the command's output**, not as separate dashboard events.
+- **Denials are read from the command's output** (see [When the sandbox refuses something](#when-the-sandbox-refuses-something)), so a program that swallows the error is missed.

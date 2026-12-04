@@ -68,3 +68,10 @@ def test_result_folds_into_its_call(monkeypatch, tmp_path):
     assert set(by) == {"0:1", "0:2", "0:5"}
     assert by["0:1"]["post"] == "0:4" and by["0:2"]["post"] == "0:3" and by["0:5"]["post"] == "0:6"
     assert by["0:2"]["status"] == "blocked" and by["0:1"]["status"] == "allowed"
+
+
+def test_bucket_hours_gives_finer_histogram(monkeypatch, tmp_path):
+    monkeypatch.setattr(logs, "_all_rows", lambda days: [])
+    d = logs.query_logs({}, days=7, bucket_hours=6)
+    assert len(d["histogram"]) == 28 and d["bucketHours"] == 6 and not d["hourly"]
+    assert len(logs.query_logs({}, days=7)["histogram"]) == 7

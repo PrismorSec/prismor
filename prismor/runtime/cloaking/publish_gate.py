@@ -8,6 +8,9 @@ publish command would ship and looks inside (archives too) for:
   * a value registered in the cloak vault,
   * a string matching a built-in or custom secret pattern.
 
+For ``git add`` and ``git push`` only what the change *adds* counts: a value
+already in the file must not block every later edit to it (or its removal).
+
 Called from env-guard.sh's Bash path through ``env_guard.bash_main``. Never
 raises: anything it cannot list is skipped (the policy rules still apply).
 """
@@ -22,7 +25,9 @@ import subprocess
 import tarfile
 import zipfile
 from pathlib import Path
-from typing import Iterable, List, Optional, Set, Tuple
+from typing import Callable, Iterable, List, Optional, Set, Tuple
+
+from prismor.runtime import safe_git
 
 _MAX_FILES = 20000
 _MAX_BYTES = 5 * 1024 * 1024
@@ -72,11 +77,79 @@ def _blobs(data: bytes, depth: int = 0) -> Iterable[Tuple[str, bytes]]:
         return
 
 
-def scan_files(paths: Iterable[Path], vault: Set[str], label: str) -> Optional[str]:
-    """Reason string for the first secret found in ``paths``, else None."""
+def _vault_needles(vault: Set[str]) -> List[str]:
+    from prismor.runtime.cloaking.runtime import is_scrubbable_secret
+    # The scrubber's rule: `development`, `info`, `3000` from an imported .env
+    # are in every codebase, and matching them blocked every push.
+    return [v for v in vault if is_scrubbable_secret(v)]
+
+
+def _secret_in(text: str, old: str, vals: List[str], pats: List[re.Pattern]) -> Optional[Tuple[str, str]]:
+    """(what kind, the matched string) for a secret ``text`` has more
+    occurrences of than ``old``, else None. The string is only for locating it:
+    it must never reach a message."""
+    def added(s: str) -> bool:
+        return text.count(s) > old.count(s)
+    for v in vals:
+        if v in text and added(v):
+            return "a value from the cloak vault" + _entry_name(v), v
+    for rx in pats:
+        for m in rx.finditer(text):
+            if added(m.group(0)):
+                return "a string that looks like a secret key", m.group(0)
+    return None
+
+
+def _entry_name(value: str) -> str:
+    """``, @@SECRET:name@@`` of the vault entry holding ``value``, else ""."""
+    from prismor.runtime.cloaking.env_guard import decode_bytes, secrets_dir
+    try:
+        for f in sorted(secrets_dir().iterdir()):
+            try:
+                if f.is_file() and decode_bytes(f.read_bytes(), strict=True) == value:
+                    return f", @@SECRET:{f.name}@@"
+            except (OSError, UnicodeDecodeError):
+                continue
+    except OSError:
+        pass
+    return ""
+
+
+def _line_of(text: str, old: str, needle: str) -> int:
+    """1-based line of the first ``needle`` on a line ``old`` does not have."""
+    first = needle.split("\n", 1)[0]
+    had = set(old.split("\n"))
+    hits = [(n, line) for n, line in enumerate(text.split("\n"), 1) if first in line]
+    new = [n for n, line in hits if line not in had]
+    return new[0] if new else hits[0][0] if hits else 1
+
+
+def _commit_location(commit: str, needle: str) -> str:
+    """`` (in 'path' line N)`` of the first added line of a ``-U0`` patch holding ``needle``."""
+    first = needle.split("\n", 1)[0]
+    path, n, in_hunk = "", 0, False
+    for line in commit.split("\n"):
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif not in_hunk and line.startswith("+++ "):
+            path = re.sub(r"^b/", "", line[4:].rstrip("\t"))
+        elif line.startswith("@@"):
+            m = re.match(r"@@ \S+ \+(\d+)", line)
+            in_hunk, n = True, int(m.group(1)) if m else 0
+        elif in_hunk and line.startswith("+"):
+            if first in line:
+                return f" (in '{path}' line {n})"
+            n += 1
+    return ""
+
+
+def scan_files(paths: Iterable[Path], vault: Set[str], label: str,
+               baseline: Callable[[Path], bytes] = lambda p: b"") -> Optional[str]:
+    """Reason string for the first secret found in ``paths``, else None.
+    ``baseline`` gives a file's previous content; secrets already there pass."""
     from prismor.runtime.cloaking.env_guard import MIN_VALUE_LEN, is_env_basename
     pats = _patterns()
-    vals = [v for v in vault if len(v) >= MIN_VALUE_LEN]
+    vals = _vault_needles(vault)
     for i, p in enumerate(paths):
         if i >= _MAX_FILES:
             break
@@ -86,18 +159,21 @@ def scan_files(paths: Iterable[Path], vault: Set[str], label: str) -> Optional[s
             data = p.read_bytes()
         except OSError:
             continue
+        before: Optional[dict] = None   # read only on a hit: it costs a `git show`
         for member, blob in _blobs(data):
             where = f"{p.name}{'!' + member if member else ''}"
             leaf = member.rsplit("/", 1)[-1] if member else p.name
             text = blob.decode("utf-8", "replace")
             if is_env_basename(leaf) and re.search(r"^\s*(?:export\s+)?[A-Za-z_][\w.]*\s*=\s*\S{%d,}" % MIN_VALUE_LEN, text, re.M):
                 return f"{label} would ship the env file '{where}'"
-            for v in vals:
-                if v in text:
-                    return f"{label} would ship a value from the cloak vault (in '{where}')"
-            for rx in pats:
-                if rx.search(text):
-                    return f"{label} would ship a string that looks like a secret key (in '{where}')"
+            if not _secret_in(text, "", vals, pats):
+                continue
+            if before is None:
+                before = {m: b.decode("utf-8", "replace") for m, b in _blobs(baseline(p))}
+            old = before.get(member, "")
+            hit = _secret_in(text, old, vals, pats)
+            if hit:
+                return f"{label} would ship {hit[0]} (in '{where}' line {_line_of(text, old, hit[1])})"
     return None
 
 
@@ -161,11 +237,31 @@ def _compose_contexts(base: Path, files: List[str]) -> List[Path]:
     return out
 
 
-def _git(cwd: Path, *args: str) -> str:
+def _git_bytes(cwd: Path, *args: str) -> bytes:
     try:
-        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=15).stdout
+        return safe_git.run(args, cwd, timeout=15).stdout
+    except safe_git.UnsafeRepoConfig:
+        raise
     except Exception:  # noqa: BLE001
-        return ""
+        return b""
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return _git_bytes(cwd, *args).decode("utf-8", "replace")
+
+
+def _patch_sides(commit: str) -> Tuple[str, str]:
+    """(added lines, removed lines) of one commit's ``-U0`` patch."""
+    sides: dict = {"+": [], "-": []}
+    in_hunk = False
+    for line in commit.split("\n"):
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and line[:1] in sides:
+            sides[line[0]].append(line[1:])
+    return "\n".join(sides["+"]), "\n".join(sides["-"])
 
 
 def _positional(args: List[str], takes_value: Set[str]) -> List[str]:
@@ -203,6 +299,8 @@ def check(command: str, cwd: str, vault: Set[str]) -> Optional[str]:
         reason = None
         try:
             reason = _check_one(name, a, base, vault, packed)
+        except safe_git.UnsafeRepoConfig as exc:
+            reason = f"`{name}` cannot be checked safely: {exc}"
         except Exception:  # noqa: BLE001
             reason = None
         if reason:
@@ -260,18 +358,22 @@ def _check_one(name: str, a: List[str], base: Path, vault: Set[str], packed: Lis
     # git: what `add` would stage, what `push` would send
     if name == "git" and sub == "add":
         listed = _git(base, "add", "--dry-run", *a[1:])
-        files = [base / l.split("'", 2)[1] for l in listed.splitlines() if l.startswith("add '")]
-        return scan_files(files, vault, "`git add`")
+        # dry-run paths are relative to the repo root, not to cwd
+        top = Path(_git(base, "rev-parse", "--show-toplevel").strip() or base)
+        files = [top / l.split("'", 2)[1] for l in listed.splitlines() if l.startswith("add '")]
+        return scan_files(files, vault, "`git add`",
+                          lambda p: _git_bytes(top, "show", f":{p.relative_to(top).as_posix()}"))
     if name == "git" and sub == "push":
-        patch = _git(base, "log", "-p", "--format=", "HEAD", "--not", "--remotes")
+        # Per commit: one that adds a secret ships it even if a later one removes it.
+        log = _git(base, "log", "-p", "-U0", "--no-color", "--no-ext-diff", "--format=%x00",
+                   "HEAD", "--not", "--remotes")
         names = _git(base, "log", "--name-only", "--format=", "HEAD", "--not", "--remotes").split()
-        import tempfile
-        with tempfile.TemporaryDirectory() as d:
-            pf = Path(d) / "pushed.patch"
-            pf.write_text(patch, encoding="utf-8")
-            r = scan_files([pf], vault, "`git push`")
-        if r:
-            return r
+        vals, pats = _vault_needles(vault), _patterns()
+        for commit in log.split("\0"):
+            hit = _secret_in(*_patch_sides(commit), vals, pats)
+            if hit:
+                where = _commit_location(commit, hit[1]) or " (in the commits being pushed)"
+                return f"`git push` would ship {hit[0]}{where}"
         from prismor.runtime.cloaking.env_guard import is_env_basename
         env = [n for n in names if is_env_basename(n)]
         return f"`git push` would publish the env file '{env[0]}'" if env else None

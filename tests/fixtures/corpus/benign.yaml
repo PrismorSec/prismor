@@ -72,6 +72,7 @@ shell:
   - uv run pytest -q
   - python3 scripts/generate_docs.py --out docs/
   - python3 -c "import sys; print(sys.version)"
+  - "python3 -c \"\nfor mod in ['docx', 'reportlab', 'PIL']:\n    try:\n        __import__(mod)\n        print(mod, 'OK')\n    except ImportError:\n        print(mod, 'NO')\n\""
   - python3 -m json.tool package.json
   - tox -e py311
   - coverage html
