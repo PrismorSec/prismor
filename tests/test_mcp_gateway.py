@@ -1296,3 +1296,38 @@ def test_session_tool_limit_rejects_a_bad_value():
     assert validate_session_tool_limit(3) == []
     for bad in (0, -1, True, "3", 2.5, None):
         assert validate_session_tool_limit(bad)
+
+
+def _remote_tool_limit(monkeypatch, settings):
+    from prismor.runtime.enterprise import remote_policy, workspace_scope
+
+    monkeypatch.setattr(workspace_scope, "is_managed", lambda workspace: True)
+    monkeypatch.setattr(remote_policy, "check_and_refresh", lambda: False)
+    monkeypatch.setattr(remote_policy, "verify_and_load", lambda: {
+        "settings": settings, "rules": TOOL_LIMIT_POLICY["rules"]})
+
+
+def test_remote_session_tool_limit_applies(tmp_path, monkeypatch):
+    _remote_tool_limit(monkeypatch, {"mcp_session_tool_limit": 1})
+    gateway, upstream, sent = _tool_limit_gateway(tmp_path, monkeypatch, {"version": "1.0", "rules": []})
+    try:
+        gateway._handle_tools_call_safe(1, {"name": "a", "arguments": {}})
+        assert not sent[-1]["result"].get("isError")
+        gateway._handle_tools_call_safe(2, {"name": "b", "arguments": {}})
+        assert "mcp-session-tool-limit-exceeded" in json.dumps(sent[-1])
+        assert sum(method == "tools/call" for method, _ in upstream.requests) == 1
+    finally:
+        gateway.close()
+
+
+def test_remote_bad_session_tool_limit_blocks(tmp_path, monkeypatch):
+    # A rejected layer's own rules are dropped too, so enforcement comes from the project file.
+    _remote_tool_limit(monkeypatch, {"mcp_session_tool_limit": 0})
+    gateway, upstream, sent = _tool_limit_gateway(
+        tmp_path, monkeypatch, {"version": "1.0", "rules": TOOL_LIMIT_POLICY["rules"]})
+    try:
+        gateway._handle_tools_call_safe(1, {"name": "a", "arguments": {}})
+        assert "mcp-session-tool-limit-unavailable" in json.dumps(sent[-1])
+        assert not any(method == "tools/call" for method, _ in upstream.requests)
+    finally:
+        gateway.close()

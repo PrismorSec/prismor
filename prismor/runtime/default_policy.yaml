@@ -530,7 +530,7 @@ rules:
     category: rate_limit
     title: Distinct MCP tool limit exceeded for this session
     event_types: [mcp_tools]
-    when: "rate.count > rate.limit"
+    when: "rate.error == null and rate.count > rate.limit"
     action: block
 
   - id: mcp-session-tool-limit-unavailable
