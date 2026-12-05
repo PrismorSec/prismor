@@ -145,6 +145,10 @@ def _sandbox_process_env() -> None:
             del os.environ[key]
     for key in _ENV_EXTRA:
         os.environ[key] = _SESSION_HOME
+    # These outrank $HOME for agent config dirs (Muse, Codex). CI runners set
+    # XDG_CONFIG_HOME to the real ~/.config, so a sandboxed HOME was not enough.
+    for key in ("XDG_CONFIG_HOME", "CODEX_HOME"):
+        os.environ.pop(key, None)
     # An MDM-enrolled machine keeps its identity here, outside any $HOME.
     from prismor.runtime import system_install
     system_install.SYSTEM_DIR = Path(_SESSION_HOME) / "system"
