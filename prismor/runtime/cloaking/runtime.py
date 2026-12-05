@@ -139,7 +139,7 @@ def _read_secret_map() -> Dict[str, str]:
             continue
         try:
             values[child.name] = child.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):   # skip a non-UTF-8 file, keep the rest (CK-7)
             continue
     if signature is not None:
         _SECRET_MAP_CACHE[str(sdir)] = (signature, dict(values))
