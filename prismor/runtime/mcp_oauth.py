@@ -492,6 +492,11 @@ class OAuthSession:
                     rec = refresh_shared(self.server_url, rec)
                 except OAuthError as exc:
                     sys.stderr.write(f"[prismor-gateway] {self.name}: token refresh failed: {exc}\n")
+            try:
+                _require_secure(self.server_url, "server URL")
+            except OAuthError as exc:
+                sys.stderr.write(f"[prismor-gateway] {self.name}: token not sent: {exc}\n")
+                return None
             return "Bearer " + rec["access_token"]
 
     def insufficient_scope(self, scope: str) -> None:
@@ -624,6 +629,7 @@ def login(name: str, server_url: str, *, headers: Optional[Dict[str, str]] = Non
     CLI; tests follow it programmatically).
     """
     oauth_cfg = oauth_cfg or {}
+    _require_secure(server_url, "server URL")
     challenge = _probe_challenge(server_url, headers or {})
     meta = discover(server_url, challenge)
     prev = load_record(server_url) or {}

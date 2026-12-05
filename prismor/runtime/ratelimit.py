@@ -114,12 +114,15 @@ def hook_call_id(payload: Dict[str, Any], agent: str, session: str) -> Optional[
 
 def _clock(connection: sqlite3.Connection, now: float) -> float:
     row = connection.execute("SELECT ts FROM rate_limit_clock WHERE singleton=1").fetchone()
-    # Clock rollback cannot free reservations. Forward wall-clock adjustments
-    # expire rows normally; all processes share this admission high-water mark.
+    # All processes share this admission high-water mark, so a clock stepping
+    # back a little cannot free reservations. A mark more than a window ahead
+    # came from a clock that was wrong (or is wrong now): following it would
+    # refuse every call until real time caught up, so `admit` moves the
+    # reservations to now instead, where they age out normally.
     previous = float(row[0]) if row else now
     if not math.isfinite(now) or not math.isfinite(previous):
         raise ValueError("invalid rate-limit clock")
-    return max(now, previous)
+    return now if previous > now + WINDOW_SECONDS else max(now, previous)
 
 
 def _retry_after(connection: sqlite3.Connection, workspace: str, identity: str,
@@ -137,7 +140,7 @@ def _retry_after(connection: sqlite3.Connection, workspace: str, identity: str,
     stamp = float(row[0])
     if not math.isfinite(stamp):
         raise ValueError("invalid admission timestamp")
-    return max(0.0, stamp + WINDOW_SECONDS - now)
+    return min(WINDOW_SECONDS, max(0.0, stamp + WINDOW_SECONDS - now))
 
 
 def admit(workspace: Path, identity: str, settings: Dict[str, int], *,
@@ -166,6 +169,7 @@ def admit(workspace: Path, identity: str, settings: Dict[str, int], *,
         connection.executescript(DDL)
         connection.execute("BEGIN IMMEDIATE")
         stamp = _clock(connection, stamp)
+        connection.execute("UPDATE rate_limit_admissions SET ts=? WHERE ts > ?", (stamp, stamp))
         connection.execute("DELETE FROM rate_limit_admissions WHERE ts <= ?",
                            (stamp - WINDOW_SECONDS,))
         scope = store.canonical_workspace_path(workspace)

@@ -36,6 +36,8 @@ allowlists:
 
 Commit the policy file to share rules across your team. CI picks it up automatically.
 
+For a safety-floor rule, an allowlist entry in the repo's file must spell out one complete command. Wildcards and partial matches are ignored there, so a cloned repo cannot switch the rule off.
+
 ### Rule actions
 
 `action` selects what happens when a rule matches a pre-action event in enforce mode:

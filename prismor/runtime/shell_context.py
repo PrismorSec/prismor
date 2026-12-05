@@ -557,6 +557,67 @@ def _ssh_command_start(words: List[str], i: int) -> int:
     return n
 
 
+def _is_this_machine(host: str) -> bool:
+    """Does this ssh destination reach the machine we are on? A destination the
+    shell computes (`$(hostname)`, `$H`) is unknown here, so it cannot show the
+    payload is remote.
+
+    ponytail: names only. An ssh_config alias or a DNS name for this machine
+    still reads as remote; resolve through `ssh -G` if that gets used."""
+    import ipaddress
+    import socket
+    host = re.sub(r"^ssh://", "", host.strip()).rsplit("@", 1)[-1].rstrip("/")
+    if any(c in host for c in "$`*?{"):
+        return True
+    if host.startswith("["):
+        host = host[1:].split("]", 1)[0]
+    elif host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    host = host.lower().rstrip(".")
+    if host in ("", "localhost", "ip6-localhost", "ip6-loopback") or host.endswith((".localhost", ".localdomain")):
+        return True
+    try:
+        own = socket.gethostname().lower().rstrip(".")
+    except OSError:
+        own = ""
+    if own and host in (own, own.split(".")[0], own.split(".")[0] + ".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        try:
+            ip = ipaddress.ip_address(socket.inet_aton(host))  # `127.1`, `0x7f000001`
+        except (OSError, ValueError):
+            return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_loopback or ip.is_unspecified
+
+
+_SSH_HOSTNAME_OPTION = re.compile(r"^(?:-o)?\s*hostname\s*[=\s]\s*(\S+)", re.IGNORECASE)
+
+
+def _ssh_reaches_this_machine(words: List[str], start: int) -> bool:
+    """``words[start:]`` is the remote command of the ssh argv in ``words``."""
+    before = words[:start]
+    if any(m and _is_this_machine(m.group(1)) for m in map(_SSH_HOSTNAME_OPTION.match, before)):
+        return True
+    i = 1
+    while i < len(before):
+        word = before[i]
+        if word == "--":
+            i += 1
+            break
+        if not (word.startswith("-") and len(word) > 1):
+            break
+        for j in range(1, len(word)):
+            if word[j] in _SSH_ARG_FLAGS:
+                if j == len(word) - 1:
+                    i += 1
+                break
+        i += 1
+    return i >= len(before) or _is_this_machine(before[i])
+
+
 def _is_remote_argument(words: List[str]) -> bool:
     """Is the last of ``words`` (one remote-context argv) run remotely?"""
     target = len(words) - 1
@@ -569,8 +630,9 @@ def _is_remote_argument(words: List[str]) -> bool:
                       if words[k].rsplit("/", 1)[-1] == "ssh"), -1)
             if i < 0:
                 return False
-        start = _ssh_command_start(words, i)
-        return 0 <= start <= target
+        words = words[i:]
+        start = _ssh_command_start(words, 0)
+        return 0 <= start <= target - i and not _ssh_reaches_this_machine(words, start)
     if any(w in _LOCAL_FILE_SUBCOMMANDS for w in words[1:target]):
         return False
     # A flag value (`-v "..."`, `--env-file=...`) is read on this machine; the
@@ -628,6 +690,8 @@ _HOST_POLICY_MOUNT = re.compile(
     + r"|" + _BIND_SOURCE + r"(?![/\\]|[A-Za-z]:)[^\s,\"']+(?=[,\s\"']|$)"
     + r")"
 )
+# Another container's mounts are not on this command line either.
+_VOLUMES_FROM = re.compile(r"\b(?:docker|podman|nerdctl)\b[^\n]*\s--volumes-from(?:=|\s)")
 _CHROOT_HOST_ROOT = re.compile(r"\bchroot\s+/(?:\s|$)")
 # Compose declares its mounts in a file, not on the command line (issue
 # #912), so a compose payload can't prove it is remote. Fail closed.
@@ -677,6 +741,7 @@ def _reaches_host_policy(command: str) -> bool:
     return (
         _HOST_POLICY_MOUNT.search(command) is not None
         or _CHROOT_HOST_ROOT.search(command) is not None
+        or _VOLUMES_FROM.search(command) is not None
         or _COMPOSE.search(command) is not None
         or _local_kube_exec(command)
     )
@@ -810,7 +875,7 @@ def _remote_heredoc_payload(command: str, match_start: int, match_end: int) -> O
         if not words or words[0].rsplit("/", 1)[-1] != "ssh":
             return None
         cmd_at = _ssh_command_start(words, 0)
-        if cmd_at < 0:
+        if cmd_at < 0 or _ssh_reaches_this_machine(words, cmd_at):
             return None
         try:
             # ssh joins its command words and the remote shell re-splits them,
@@ -1379,3 +1444,208 @@ def _for_loop_inert(command: str, bare: str, spans, span_start: int, span_end: i
                 return False
         return seen
     return None
+
+
+# ── One simple command per line ──────────────────────────────────────────────
+# Rule patterns know a command by what surrounds it: a space after the target,
+# a separator before the program. Parentheses, `if ...; then`, `nohup` and a
+# `;` with no space run the same command in other surroundings.
+# statements() respells a command line so each simple command stands alone,
+# without the keywords and wrappers in front of it.
+
+_VIEW_WORTH_IT = re.compile(
+    r"[;&|(){}<>`!\n]|\b(?:time|nohup|exec|builtin|setsid|command|env|nice|ionice|g?timeout|"
+    r"stdbuf|caffeinate|coproc|sudo|doas|eval|ssh)\b|sh\s+-"
+)
+_WORD = r"(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|\\.|[^\s'\"\\])+"
+_LEAD_OPTS = r"(?:\s+(?:-\S+|\d+(?:\.\d+)?[smhd]?(?=\s)|[A-Za-z_]\w*=(?:" + _WORD + r")?))*"
+_LEADING = re.compile(
+    r"(?:(?:if|then|elif|else|while|until|do|!|coproc)(?=\s)"
+    r"|(?:/\S*/)?(?:time|nohup|exec|builtin|setsid|command(?!\s+-[vV])|env|nice|ionice|g?timeout|stdbuf|caffeinate)"
+    + _LEAD_OPTS + r"(?=\s)"
+    r"|[A-Za-z_]\w*=(?:" + _WORD + r")?(?=\s)"
+    r"|\d*(?:&>|>>?|<)\s*" + _WORD + r"(?=\s))\s*"
+)
+_SUDO = re.compile(r"(?:/\S*/)?(?:sudo|doas)(?:\s+(?:-[ugChpRrtTD]\s+\S+|-\S+|[A-Za-z_]\w*=\S*))*\s+")
+_COMMAND_PATH = re.compile(r"^(['\"]?)/(?:[^\s'\"/]+/)*([^\s'\"/]+)\1(?=\s|$)")
+_HEREDOC_SHELL = re.compile(r"(?:^|[\s;&|(/])(?:ba|z|da|k)?sh(?=[\s;&|)<]|$)")
+_VIEW_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+_VIEW_DEPTH = 4
+_LOOP_HEADER = re.compile(r"(?:for|select)\s+\w+(?:\s+in\b|$)")  # a word list, not a command
+
+
+def _substitution_end(text: str, start: int) -> int:
+    """Index just past the `$(...)`, `<(...)`, `=(...)` or backtick opening at ``start``."""
+    n = len(text)
+    i = start + 1
+    if text[start] == "`":
+        while i < n and text[i] != "`":
+            i += 2 if text[i] == "\\" else 1
+        return min(i + 1, n)
+    depth, i = 1, start + 2
+    while i < n and depth:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c in _QUOTES:
+            i += 1
+            while i < n and text[i] != c:
+                i += 2 if c == '"' and text[i] == "\\" else 1
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        i += 1
+    return min(i, n)
+
+
+def _substitution_body(text: str) -> str:
+    """Inside of one `$(...)`, `<(...)` or backtick substitution."""
+    return text[1:-1].replace("\\`", "`") if text[0] == "`" else text[2:-1]
+
+
+def _nested_command(stage: str, remote: bool) -> str:
+    """The script text a stage hands to a shell: `sh -c`, `eval`, or ssh."""
+    try:
+        words = shlex.split(stage)
+    except ValueError:
+        return ""
+    name = words[0].rsplit("/", 1)[-1] if words else ""
+    if name == "eval":
+        return " ".join(words[1:])
+    if name in _VIEW_SHELLS:
+        for k, word in enumerate(words[1:-1], 1):
+            if re.match(r"^-[a-zA-Z]*c[a-zA-Z]*$", word):
+                return words[k + 1]
+            if not word.startswith(("-", "+")) and words[k - 1] not in ("-o", "+o", "-O", "+O"):
+                return ""
+    if name == "ssh":
+        at = _ssh_command_start(words, 0)
+        if 0 <= at < len(words) and (remote or _ssh_reaches_this_machine(words, at)):
+            return " ".join(words[at:])
+    return ""
+
+
+def _statements(command: str, remote: bool, depth: int, out: List[str]) -> None:
+    if depth > _VIEW_DEPTH or not command.strip():
+        return
+    # A heredoc body is data, unless a shell reads it or it is expanded.
+    hdocs = heredocs(command)
+    for h in hdocs:
+        body = command[h.body_start:h.body_end]
+        line_start = command.rfind("\n", 0, h.start) + 1
+        if _HEREDOC_SHELL.search(command[line_start:h.body_start]):
+            _statements(body, remote, depth + 1, out)
+        elif h.expands:
+            for s, e in command_substitution_spans(body):
+                _statements(_substitution_body(body[s:e]), remote, depth + 1, out)
+    text = blank_keep_lines(command, [(h.body_start, h.end) for h in hdocs]).replace("\\\n", "  ")
+
+    stages: List[str] = []
+    cur: List[str] = []
+
+    def end_stage() -> None:
+        stage = "".join(cur).strip()
+        cur.clear()
+        while stage:
+            m = _LEADING.match(stage)
+            if not m:
+                break
+            stage = stage[m.end():]
+        if stage:
+            stages.append(stage)
+
+    def end_statement() -> None:
+        end_stage()
+        if not stages:
+            return
+        if not _LOOP_HEADER.match(stages[0]):
+            out.append(" | ".join(_COMMAND_PATH.sub(r"\2", st) for st in stages))
+        for st in stages:
+            m = _SUDO.match(st)
+            if m:
+                _statements(st[m.end():], remote, depth + 1, out)
+                continue
+            nested = _nested_command(st, remote)
+            if nested:
+                _statements(nested, remote, depth + 1, out)
+        stages.clear()
+
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        prev = text[i - 1] if i else "\n"
+        nxt = text[i + 1] if i + 1 < n else "\n"
+        fresh = prev.isspace() or prev in ";&|()"
+        if ch == "\\":
+            cur.append(text[i:i + 2])
+            i += 2
+        elif ch == "'":
+            j = i + 1
+            while j < n and text[j] != "'":
+                j += 2 if prev == "$" and text[j] == "\\" else 1
+            cur.append(text[i:j + 1])
+            i = j + 1
+        elif ch == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                if text[j] == "`" or text.startswith("$(", j):
+                    e = _substitution_end(text, j)
+                    _statements(_substitution_body(text[j:e]), remote, depth + 1, out)
+                    j = e
+                else:
+                    j += 2 if text[j] == "\\" else 1
+            cur.append(text[i:j + 1])
+            i = j + 1
+        elif ch == "`" or (ch in "$<>" and nxt == "("):
+            e = _substitution_end(text, i)
+            _statements(_substitution_body(text[i:e]), remote, depth + 1, out)
+            cur.append(text[i:e])
+            i = e
+        elif ch == "(" and prev == "=":  # an array literal: words, not commands
+            e = _substitution_end(text, i - 1)
+            cur.append(text[i:e])
+            i = e
+        elif ch == "#" and fresh:
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "&" and (prev in "<>" or nxt == ">"):
+            if nxt == ">":
+                cur.append(" ")
+            cur.append(ch)
+            i += 1
+        elif ch in ";\n()&" or (ch in "{}" and fresh and (nxt.isspace() or nxt in ";&|)")):
+            end_statement()
+            i += 1
+        elif ch == "|" and prev == ">":
+            cur.append(ch)
+            i += 1
+        elif ch == "|":
+            if nxt == "|":
+                end_statement()
+                i += 2
+            else:
+                end_stage()
+                i += 2 if nxt == "&" else 1
+        else:
+            if ch in "<>" and not (prev.isspace() or prev.isdigit() or prev in "&<>"):
+                cur.append(" ")
+            cur.append(ch)
+            i += 1
+    end_statement()
+
+
+def statements(command: str, remote: bool = True) -> List[str]:
+    """Each simple command of ``command``, or [] when that says nothing new. Quoted text, comments and heredoc bodies stay data unless
+    a shell runs them. With ``remote``, the command an ssh runs elsewhere is
+    included; what it runs on THIS machine always is.
+
+    Match-only text, like the dequoted spelling: it can add a match, never hide
+    one. ponytail: scripts handed to docker, kubectl or xargs are not opened."""
+    if not _VIEW_WORTH_IT.search(command):
+        return []
+    out: List[str] = []
+    _statements(command, remote, 0, out)
+    out = list(dict.fromkeys(out))
+    return [] if out == [command.strip()] else out

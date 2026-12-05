@@ -87,7 +87,7 @@ def test_each_agent_key_has_its_own_spool(monkeypatch, tmp_path):
 def test_rejected_agent_key_does_not_mark_the_machine_revoked(monkeypatch, tmp_path):
     _machine(monkeypatch, tmp_path)
     monkeypatch.setenv("PRISMOR_AGENT_KEY", "prism_agent_typo")
-    ident.mark_revoked("401 from control plane")
+    ident.mark_revoked("401 from control plane", confirmed=True)
     assert ident.revoked_info() is not None  # the agent key is backed off...
 
     monkeypatch.delenv("PRISMOR_AGENT_KEY")

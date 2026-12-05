@@ -787,7 +787,7 @@ def test_openai_style_tool_names_are_screened_as_native_calls(tmp_path):
     # generic payload path: that is where ~/.ssh/id_rsa gets caught.
     screen = proxy_mod.Screen(workspace=tmp_path, mode="observe", session_id="s", agent_name="t")
     for name, args, want in [("bash", {"command": "cat ~/.ssh/id_rsa"}, "cat ~/.ssh/id_rsa"),
-                             ("shell", {"cmd": ["bash", "-lc", "ls -la"]}, "bash -lc 'ls -la'")]:
+                             ("shell", {"cmd": ["bash", "-lc", "ls -la"]}, "ls -la")]:
         ev = screen.tool_event(name, args, "openai", "m", None)
         assert ev["type"] == "shell" and ev["command"] == want
     assert screen.tool_event("read_file", {"path": "/etc/passwd"}, "openai", "m", None)["path"] == "/etc/passwd"

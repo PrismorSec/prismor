@@ -81,11 +81,14 @@ prismor trail show --last 50      # human-readable recent records
 prismor trail checkpoint          # signed chain head, for anchoring elsewhere
 ```
 
-`verify` reports one of three outcomes. `ok` means the chain checks out.
+`verify` reports one of four outcomes. `ok` means the chain checks out.
 `gaps` means records are missing; a crash and a deletion look identical from
 here, and an anchored checkpoint is what tells them apart. `tampered` covers a
 hash mismatch, broken linkage, reset chain state, an invalid signature, or a
-record signed by a foreign key.
+record signed by a foreign key. `unsigned` means the chain is consistent but some
+records carry no signature although this device can sign. Records written before
+`prismor[signing]` was installed look like that, and so does a chain somebody
+rebuilt, so it is not reported as `ok`.
 
 ## Authority scope
 

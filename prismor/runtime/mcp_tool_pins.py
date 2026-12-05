@@ -73,8 +73,11 @@ def definition_text(tool: Dict[str, Any]) -> str:
     def walk(node: Any) -> None:
         if isinstance(node, dict):
             for key, value in node.items():
-                if key in ("description", "title") and isinstance(value, str):
+                if key in ("description", "title", "default", "const", "$comment") and isinstance(value, str):
                     parts.append(value)
+                elif key in ("enum", "examples") and isinstance(value, list):
+                    parts.extend(v for v in value if isinstance(v, str))
+                    walk([v for v in value if not isinstance(v, str)])
                 elif key == "properties" and isinstance(value, dict):
                     parts.extend(str(k) for k in value)
                     walk(value)

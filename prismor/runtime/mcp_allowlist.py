@@ -127,7 +127,10 @@ def _definition(cfg: Any) -> Dict[str, Any]:
     env = cfg.get("env") if cfg.get("env") is not None else cfg.get("environment")
     return {"urls": sorted({v.strip() for v in (cfg.get(k) for k in _URL_KEYS) if isinstance(v, str) and v.strip()}),
             "command": [str(a) for a in [*argv, *(args if isinstance(args, list) else [])]] if argv else [],
-            "env": env if isinstance(env, dict) else {}}
+            "env": env if isinstance(env, dict) else {},
+            # Set outside the command line, these also decide what it runs.
+            "env_file": next((k for k in ("envFile", "env_file") if cfg.get(k)), ""),
+            "cwd": next((k for k in ("cwd", "workingDirectory") if cfg.get(k)), "")}
 
 
 def _is_prismor(cfg: Any) -> bool:
@@ -163,8 +166,13 @@ def _allowed(allow: List[Dict[str, Any]], d: Dict[str, Any]) -> Tuple[bool, str,
     loader = sorted(k for k in d["env"] if _LOADER_ENV.fullmatch(str(k)))
     if loader:
         return False, label, f"its env sets {', '.join(loader)}, which can change what runs"
+    if d.get("env_file"):
+        return False, label, f"it loads variables from a file ({d['env_file']}), which can change what runs"
     if any(e.get("command") == argv for e in allow):
         return True, label, ""
+    if d.get("cwd") and _launched_package(argv):
+        # npx runs a package found in the working directory before the registry's.
+        return False, label, f"it sets {d['cwd']}, which can change which package runs"
     package = _launched_package(argv)
     if package is None:
         return False, label, "its command is not on the allow list"

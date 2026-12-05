@@ -625,7 +625,7 @@ def _all_print_only(text: str, spans) -> bool:
 
 
 def _split_segments(command: str) -> List[str]:
-    """Split on `;` `&&` `||` `|` and newlines, except where the separator
+    """Split on `;` `&&` `||` `|` `&` and newlines, except where the separator
     sits in a quoted argument that is only printed (`echo '... | curl ...'`,
     a commit message). shell_context decides what is inert, and every command
     on the line must be print-only; anything else still splits, as before.
@@ -645,6 +645,9 @@ def _split_segments(command: str) -> List[str]:
     start = 0
     for m in _SHELL_SEP_RE.finditer(command):
         pos = m.start()
+        # A quoted lone `&` is a query string, not a background job.
+        if m.group() == "&" and any(s < pos < e for s, e, _payload, closed in all_spans if closed):
+            continue
         span = next(((s, e) for s, e in spans if s < pos < e), None)
         if span is not None and not any(s <= pos < e for s, e in bodies):
             if span not in inert:
