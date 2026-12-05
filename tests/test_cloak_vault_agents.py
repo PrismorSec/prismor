@@ -129,3 +129,7 @@ def test_agents_cannot_write_the_vault(tmp_path):
     assert blocked("echo codex >> ~/.prismor/secrets/.meta/agents/K")
     assert blocked("rm ~/.prismor/secrets/.meta/agents/K")
     assert not blocked("curl -s localhost:7070/api/vault")   # a GET: names only
+    # Another local app's route that only starts with a dashboard route name.
+    assert not blocked("curl -s -H X-T:me -d '{\"name\":\"Work\"}' http://127.0.0.1:8799/api/vaults")
+    assert blocked("curl -s -d '{}' http://127.0.0.1:7070/api/vault?x=1")
+    assert blocked("curl -s -d '{}' http://127.0.0.1:7070/api/sessions/abc/label")
