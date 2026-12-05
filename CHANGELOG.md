@@ -6,6 +6,7 @@
 - **`prismor pause --for` refuses a length under one second.** `--for 0m` used to pause for 24 hours.
 
 ### Fixed
+- **Another local app's `/api/vaults` or `/api/sessions-export` no longer looks like the dashboard's write API.** The self-edit rule matched any localhost route that only started with a dashboard route name, so an agent testing its own server on 127.0.0.1 was blocked.
 - **A fresh PyPI or uv release that drops its wheel now blocks.** A version under 7 days old of an established package, sdist only where the release before it shipped a wheel, gets the signal npm already had for a new install script. The install report also shows the version's age beside the package age, and the new-package signals say "first published".
 - **Shell syntax around a command no longer hides it from the safety floor.** `rm -rf /;true`, `(rm -rf /)`, `if ...; then ...; fi`, `nohup`, `time`, `!`, `case` and `$(...)` are judged like the plain command. Quoted text, comments and heredoc data stay text.
 - **An MCP server that crashed works again after its restart.** The gateway now repeats the handshake. A reply containing U+2028 is no longer lost, and a request whose `params` is not an object gets an error instead of ending the gateway.
