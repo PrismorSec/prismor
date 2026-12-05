@@ -445,6 +445,7 @@ def evaluate_tool_call(
     rate_accounting: bool = True,
     rate_scope: Optional[ratelimit.Scope] = None,
     mcp_repeat_call: Optional[tuple[str, str, str]] = None,
+    mcp_session_tools: Optional[tuple[str, str, set]] = None,
     extra_findings: Sequence[Dict[str, Any]] = (),
     mcp_spec: Optional[Any] = None,
 ) -> Decision:
@@ -479,6 +480,9 @@ def evaluate_tool_call(
         mcp_repeat_call: gateway-owned (server, tool, call fingerprint) for a
             separate local admission after security evaluation. Never accepted
             from event metadata or HTTP; contains no raw tool arguments.
+        mcp_session_tools: gateway-owned (server, tool, tools this session has
+            called so far). A new tool is added while the session is under
+            settings.mcp_session_tool_limit; a refused one is not.
         extra_findings: findings the caller already decided (the MCP gateway's
             tool decision webhook), added after rule exemptions so an exemption
             cannot drop them. Logged and shipped like any other finding.
@@ -711,6 +715,15 @@ def evaluate_tool_call(
         _repeat.update(server=server, tool=tool)
         event["type"] = "mcp_repeat"
         event["content"] = json.dumps(_repeat, sort_keys=True)
+    if mcp_session_tools is not None:
+        server, tool, seen = mcp_session_tools
+        limit = engine.mcp_session_tool_limit
+        _repeat = {"count": len(seen | {(server, tool)}), "limit": limit or 0,
+                   "error": engine.mcp_session_tool_limit_error, "server": server, "tool": tool}
+        if limit is not None and _repeat["count"] <= limit:
+            seen.add((server, tool))
+        event["type"] = "mcp_tools"
+        event["content"] = json.dumps(_repeat, sort_keys=True)
     try:
         findings = engine.evaluate(event, _session_seq, session_id=session_id, subject=subject,
                                    trace=_trace, **({"rate_context": _repeat} if _repeat is not None else {}))
@@ -719,12 +732,21 @@ def evaluate_tool_call(
                 if finding.get("category") == "rate_limit":
                     finding["rateLimit"] = _repeat
                     finding["evidence"] = json.dumps(_repeat, sort_keys=True)
-                    finding["policyLayer"] = engine.mcp_tool_repeat_limits_source
-                    finding["remediation"] = (
-                        "Ask the operator to restore the repeated-call accounting store or configuration."
-                        if _repeat["error"] else
-                        f"Retry in {_repeat.get('retry_after', 0):.2f}s; ask the operator to review the limit if polling is expected.")
-                    if engine.mcp_tool_repeat_limits_source in {"remote", "exemption"}:
+                    _source = (engine.mcp_session_tool_limit_source if mcp_session_tools is not None
+                               else engine.mcp_tool_repeat_limits_source)
+                    finding["policyLayer"] = _source
+                    if mcp_session_tools is not None:
+                        finding["remediation"] = (
+                            "Ask the operator to fix settings.mcp_session_tool_limit."
+                            if _repeat["error"] else
+                            f"This session already called {_repeat['limit']} distinct tools. Start a new "
+                            "session, or ask the operator to raise the limit.")
+                    else:
+                        finding["remediation"] = (
+                            "Ask the operator to restore the repeated-call accounting store or configuration."
+                            if _repeat["error"] else
+                            f"Retry in {_repeat.get('retry_after', 0):.2f}s; ask the operator to review the limit if polling is expected.")
+                    if _source in {"remote", "exemption"}:
                         finding["authoritative"] = True
     except Exception as exc:
         # An engine that cannot decide must not let the call through: on
@@ -828,7 +850,7 @@ def evaluate_tool_call(
             and (engine.models is not None or engine.spend_budgets or engine.spend_error)
             and ((_is_pre_action(str(event.get("agent_event") or ""))
                   and event.get("agent_event") != "PreCheck"
-                  and _gate_type not in {"memory", "skill_manifest", "rate_limit", "mcp_repeat"})
+                  and _gate_type not in {"memory", "skill_manifest", "rate_limit", "mcp_repeat", "mcp_tools"})
                  or (_gate_type == "prompt" and meta.get("tool_name") == "llm_request"))):
         from prismor.runtime import budgets as _budgets
         _surface = str(meta.get("surface") or "")
@@ -877,7 +899,7 @@ def evaluate_tool_call(
     # record of the server; a hook call carries only its name, looked up in the
     # agent's config. Never taken from the event, which a caller can write.
     _mcp_name = str(event.get("mcp_server") or getattr(mcp_spec, "name", "") or "")
-    if (_mcp_name and mcp_repeat_call is None
+    if (_mcp_name and mcp_repeat_call is None and mcp_session_tools is None
             and (engine.mcp_servers is not None or engine.mcp_servers_error)
             and _is_pre_action(str(event.get("agent_event") or ""))
             and event.get("agent_event") != "PreCheck"):

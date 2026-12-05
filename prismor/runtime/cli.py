@@ -8256,6 +8256,13 @@ def _policy_show(workspace: Path) -> None:
             print(f"  Error: {engine.mcp_tool_repeat_limits_error}")
         print()
 
+    if engine.mcp_session_tool_limit is not None or engine.mcp_session_tool_limit_error:
+        print(f"MCP distinct-tool limit ({engine.mcp_session_tool_limit_source}, per gateway session): "
+              f"{engine.mcp_session_tool_limit}")
+        if engine.mcp_session_tool_limit_error:
+            print(f"  Error: {engine.mcp_session_tool_limit_error}")
+        print()
+
     for rule in sorted(engine.rules, key=lambda r: SEVERITY_WEIGHT.get(r.severity, 0), reverse=True):
         sev = rule.severity
         color = _RED if sev == "CRITICAL" else _YELLOW if sev == "HIGH" else _DIM
