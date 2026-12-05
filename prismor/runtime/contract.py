@@ -69,6 +69,7 @@ TYPE_FIELD: Dict[str, str] = {
     # Runtime-generated accounting context; supplied metadata cannot trigger it.
     "rate_limit": "content",
     "mcp_repeat": "content",
+    "mcp_tools": "content",
     "spend_budget": "content",
     "model_policy": "content",
     "mcp_allowlist": "content",

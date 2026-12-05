@@ -49,6 +49,27 @@ coding-agent hooks do not consume these slots. Mirrors use the same gate when
 their exact server/tool pair is configured. Observe mode and pause retain their
 usual behavior.
 
+## Distinct-tool limit
+
+To cap how many different tools one gateway session may call, set
+`mcp_session_tool_limit`. Each server/tool pair counts once however often it is
+called, and a call to a tool outside the first N is refused:
+
+```yaml
+version: "1.0"
+settings:
+  mcp_session_tool_limit: 5
+rules:
+  - id: mcp-session-tool-limit-exceeded
+    mode: enforce
+  - id: mcp-session-tool-limit-unavailable
+    mode: enforce
+```
+
+It is off unless configured and is listed by `prismor policy show`. The set lives
+in the gateway process, so a new gateway session starts empty. To restrict which
+tools a server may expose at all, use the entry's `tools.allow` list.
+
 The key includes the workspace, gateway session, server, tool and a hash of the
 forwarded arguments. Object-key order and JSON-RPC request IDs do not change the
 count. Argument values and array order do. The admission store keeps hashes, not

@@ -13,6 +13,9 @@ settings:
   # Optional identical MCP calls per session in a rolling 60 seconds.
   # mcp_tool_repeat_limits: {jobs: {get_status: 12}}
   # Select mcp-repeat-limit-exceeded and mcp-repeat-limit-unavailable to enforce.
+  # Optional cap on distinct MCP tools one gateway session may call.
+  # mcp_session_tool_limit: 5
+  # Select mcp-session-tool-limit-exceeded and mcp-session-tool-limit-unavailable to enforce.
   # Optional allowed models and spend caps (per session, agent, user, device).
   # models: {allow: ["claude-sonnet-*"], deny: ["*opus*"]}
   # spend_budgets: [{scope: session, usd: 5}, {scope: user, usd: 200, period: monthly}]
@@ -519,6 +522,22 @@ rules:
     category: rate_limit
     title: Repeated MCP call accounting unavailable
     event_types: [mcp_repeat]
+    when: "rate.error != null"
+    action: block
+
+  - id: mcp-session-tool-limit-exceeded
+    severity: HIGH
+    category: rate_limit
+    title: Distinct MCP tool limit exceeded for this session
+    event_types: [mcp_tools]
+    when: "rate.error == null and rate.count > rate.limit"
+    action: block
+
+  - id: mcp-session-tool-limit-unavailable
+    severity: HIGH
+    category: rate_limit
+    title: MCP session tool limit configuration invalid
+    event_types: [mcp_tools]
     when: "rate.error != null"
     action: block
 

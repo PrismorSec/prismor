@@ -80,6 +80,13 @@ def validate_repeat_limits(raw: Any) -> List[str]:
     return errors
 
 
+def validate_session_tool_limit(raw: Any) -> List[str]:
+    """Most distinct MCP tools one session may call."""
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return ["settings.mcp_session_tool_limit: must be an integer >= 1"]
+    return []
+
+
 def repeat_key(session: str, server: str, tool: str, arguments: Any) -> str:
     # Canonical JSON ignores object-key order, but preserves array order and
     # value types. Request IDs are deliberately absent: retries still count.

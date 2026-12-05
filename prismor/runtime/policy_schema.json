@@ -43,6 +43,11 @@
           },
           "description": "Optional exact server -> tool -> identical calls allowed per session in a rolling 60 seconds. Enforcement follows mcp-repeat-limit-exceeded and mcp-repeat-limit-unavailable."
         },
+        "mcp_session_tool_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional most distinct MCP tools (server and tool pairs) one gateway session may call. Enforcement follows mcp-session-tool-limit-exceeded."
+        },
         "models": {
           "type": "object",
           "additionalProperties": false,
@@ -1128,6 +1133,7 @@
               "ui_action",
               "rate_limit",
               "mcp_repeat",
+              "mcp_tools",
               "spend_budget",
               "model_policy",
               "mcp_allowlist",

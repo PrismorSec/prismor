@@ -331,6 +331,7 @@ _LINE_FIELDS = frozenset({"command", "path", "url"})
 _DEFAULT_FIELDS: Dict[str, List[str]] = {
     "rate_limit": ["content"],
     "mcp_repeat": ["content"],
+    "mcp_tools": ["content"],
     "spend_budget": ["content"],
     "model_policy": ["content"],
     "mcp_allowlist": ["content"],
@@ -1567,6 +1568,9 @@ class PolicyEngine:
         self.mcp_tool_repeat_limits: Dict[str, Dict[str, int]] = {}
         self.mcp_tool_repeat_limits_error: Optional[str] = None
         self.mcp_tool_repeat_limits_source = "default"
+        self.mcp_session_tool_limit: Optional[int] = None
+        self.mcp_session_tool_limit_error: Optional[str] = None
+        self.mcp_session_tool_limit_source = "default"
         self.rate_limit_source: str = "default"
         self.rate_limit_error: Optional[str] = None
         self.outputs: List[Dict[str, Any]] = []
@@ -1743,6 +1747,12 @@ class PolicyEngine:
             errors = validate_repeat_limits(_layer_settings["mcp_tool_repeat_limits"])
             if errors:
                 self.mcp_tool_repeat_limits_error = "; ".join(errors)
+                return
+        if "mcp_session_tool_limit" in _layer_settings:
+            from prismor.runtime.ratelimit import validate_session_tool_limit
+            errors = validate_session_tool_limit(_layer_settings["mcp_session_tool_limit"])
+            if errors:
+                self.mcp_session_tool_limit_error = "; ".join(errors)
                 return
         if "rate_limit" in _layer_settings:
             from prismor.runtime.ratelimit import validate_settings
@@ -1952,6 +1962,9 @@ class PolicyEngine:
         if "mcp_tool_repeat_limits" in override_settings:
             self.mcp_tool_repeat_limits_source = source
             self.mcp_tool_repeat_limits_error = None
+        if "mcp_session_tool_limit" in override_settings:
+            self.mcp_session_tool_limit_source = source
+            self.mcp_session_tool_limit_error = None
         if "rate_limit" in override_settings:
             self.rate_limit_source = source
             self.rate_limit_error = None
@@ -2124,6 +2137,12 @@ class PolicyEngine:
                     if errors:
                         self.mcp_tool_repeat_limits_error = "; ".join(errors)
                         raise ValueError(self.mcp_tool_repeat_limits_error)
+                if "mcp_session_tool_limit" in _rate_settings:
+                    from prismor.runtime.ratelimit import validate_session_tool_limit
+                    errors = validate_session_tool_limit(_rate_settings["mcp_session_tool_limit"])
+                    if errors:
+                        self.mcp_session_tool_limit_error = "; ".join(errors)
+                        raise ValueError(self.mcp_session_tool_limit_error)
                 if "rate_limit" in _rate_settings:
                     from prismor.runtime.ratelimit import validate_settings
                     _rate_errors = validate_settings(_rate_settings["rate_limit"])
@@ -2215,6 +2234,7 @@ class PolicyEngine:
             if not self.mcp_servers_error:
                 self.mcp_servers = settings["mcp_servers"]
         self.mcp_tool_repeat_limits = settings.get("mcp_tool_repeat_limits", {})
+        self.mcp_session_tool_limit = settings.get("mcp_session_tool_limit")
         # Org per-agent controls (kill-switch / forced mode / IAM profile per
         # named agent) from the verified signed remote policy. Only populated on
         # org-managed workspaces (the remote overlay is only merged there); the
@@ -6386,6 +6406,10 @@ def validate_policy(path: Path) -> List[str]:
         from prismor.runtime.ratelimit import validate_repeat_limits
         errors.extend(validate_repeat_limits(raw["settings"]["mcp_tool_repeat_limits"]))
 
+    if "mcp_session_tool_limit" in (raw.get("settings") or {}):
+        from prismor.runtime.ratelimit import validate_session_tool_limit
+        errors.extend(validate_session_tool_limit(raw["settings"]["mcp_session_tool_limit"]))
+
     if "rate_limit" in (raw.get("settings") or {}):
         from prismor.runtime.ratelimit import validate_settings
         errors.extend(validate_settings(raw["settings"]["rate_limit"]))
@@ -6579,6 +6603,7 @@ def export_effective_policy(engine: "PolicyEngine") -> Dict[str, Any]:
             "egress_allowlist": list(engine.egress_allowlist),
             "mcp_transport_action": engine.mcp_transport_action,
             "mcp_tool_repeat_limits": engine.mcp_tool_repeat_limits,
+            "mcp_session_tool_limit": engine.mcp_session_tool_limit,
             "supply_chain_install_check": engine.supply_chain_install_check,
             "supply_chain_transitive_scan": engine.supply_chain_transitive_scan,
             "semantic_guard": engine.semantic_guard_config,

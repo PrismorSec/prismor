@@ -1059,6 +1059,7 @@ class Gateway:
         self._routes_lock = threading.Lock()
         self._stdout_lock = threading.Lock()
         self._eval_lock = threading.Lock()
+        self._session_tools: set = set()  # (server, tool) pairs this session has called
         self._executor = ThreadPoolExecutor(max_workers=8,
                                             thread_name_prefix="mcp-gw")
         self._initialized = False
@@ -1645,13 +1646,16 @@ class Gateway:
 
         # Reserve only after security/approval checks and argument rewrites.
         # Failed upstream calls still consume a slot: a retry loop must stop too.
-        repeat_decision = self._repeat_decision(route, arguments, decision)
-        if repeat_decision is not None:
+        for limit_check in (lambda: self._tool_count_decision(route, decision),
+                            lambda: self._repeat_decision(route, arguments, decision)):
+            limit_decision = limit_check()
+            if limit_decision is None:
+                continue
             from prismor.runtime.runtime import log_observe_findings
-            log_observe_findings(repeat_decision, tool_name=name,
+            log_observe_findings(limit_decision, tool_name=name,
                                  mode="observe" if passthrough else self.mode)
-            if repeat_decision.blocking is not None and not passthrough:
-                self._reply(req_id, _blocked_result("Blocked by Prismor", repeat_decision.blocking))
+            if limit_decision.blocking is not None and not passthrough:
+                self._reply(req_id, _blocked_result("Blocked by Prismor", limit_decision.blocking))
                 return
 
         try:
@@ -2263,6 +2267,16 @@ class Gateway:
         key = ratelimit.repeat_key(self.session_id, route.server, route.tool, arguments)
         return self._evaluate(event, mcp_repeat_call=(route.server, route.tool, key))
 
+    def _tool_count_decision(self, route: _Route, decision: Any):
+        from prismor.runtime.policy_engine import PolicyEngine
+        engine = getattr(decision, "engine", None) or PolicyEngine(workspace=self.workspace)
+        if engine.mcp_session_tool_limit is None and not engine.mcp_session_tool_limit_error:
+            return None
+        event = {"type": "mcp_tools", "agent_event": "PreToolUse",
+                 "ts": datetime.now(timezone.utc).isoformat(),
+                 "metadata": {"surface": "mirror" if route.upstream.spec.local else "mcp-gateway"}}
+        return self._evaluate(event, mcp_session_tools=(route.server, route.tool, self._session_tools))
+
     def _persist_flagged_connect(self, event: Dict[str, Any], decision: Any) -> None:
         """Record an upstream connect handshake only when policy flagged or blocked it.
 
@@ -2307,6 +2321,7 @@ class Gateway:
 
     def _evaluate(self, event: Dict[str, Any], deny_tools: Optional[List[str]] = None,
                   mcp_repeat_call: Optional[tuple[str, str, str]] = None,
+                  mcp_session_tools: Optional[tuple[str, str, set]] = None,
                   extra_findings: Optional[List[Dict[str, Any]]] = None,
                   persist: bool = True,
                   mcp_spec: Optional[UpstreamSpec] = None):
@@ -2328,6 +2343,9 @@ class Gateway:
                     "register_agent": False,
                     "persist": False,
                 }
+            elif mcp_session_tools is not None:
+                extra_kw = {"mcp_session_tools": mcp_session_tools, "rate_accounting": False,
+                            "register_agent": False, "persist": False}
             elif not persist:
                 extra_kw = {"persist": False, "register_agent": False}
             with self._eval_lock:
