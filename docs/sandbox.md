@@ -162,8 +162,8 @@ What a device does with it:
 | Where the agent runs | Result with `mode: enforce` |
 |---|---|
 | Claude Code, Gemini CLI or Grok on macOS or Linux | Shell commands run inside the sandbox |
-| Codex or Qwen Code with `PRISMOR_REWRITE_AUTO_APPROVE=1` | Shell commands run inside the sandbox |
-| Codex and Qwen Code without that variable, Copilot CLI, OpenCode, Crush, Goose, Continue, Antigravity, OpenHands, Cursor, Windsurf, Kiro, Hermes, OpenClaw | **Every shell command is blocked** |
+| Codex, Qwen Code or Muse Code with `PRISMOR_REWRITE_AUTO_APPROVE=1` | Shell commands run inside the sandbox |
+| Codex, Qwen Code and Muse Code without that variable, Copilot CLI, OpenCode, Crush, Goose, Continue, Antigravity, OpenHands, Cursor, Windsurf, Kiro, Hermes, OpenClaw | **Every shell command is blocked** |
 | Linux without a working `bwrap` | Shell commands are blocked |
 | Windows | Commands run unconfined |
 
@@ -260,7 +260,7 @@ Limits:
 
 ## Agents
 
-The hook rewrite works on agents whose PreToolUse hook can rewrite input: Claude Code, Gemini CLI and Grok. Codex and Qwen Code need `PRISMOR_REWRITE_AUTO_APPROVE=1`, because their rewrite also approves the call. On other agents, including Cursor, Windsurf, Kiro, Copilot CLI, OpenCode, OpenClaw, Hermes and OpenHands, an enforced sandbox blocks their shell commands, because it cannot wrap them. Cursor is blocked at `beforeShellExecution`, Windsurf at `pre_run_command`. Use `mode: observe` there, or run commands yourself through `prismor sandbox run -- <command>`.
+The hook rewrite works on agents whose PreToolUse hook can rewrite input: Claude Code, Gemini CLI and Grok. Codex, Qwen Code and Muse Code need `PRISMOR_REWRITE_AUTO_APPROVE=1`, because their rewrite also approves the call. On other agents, including Cursor, Windsurf, Kiro, Copilot CLI, OpenCode, OpenClaw, Hermes and OpenHands, an enforced sandbox blocks their shell commands, because it cannot wrap them. Cursor is blocked at `beforeShellExecution`, Windsurf at `pre_run_command`. Use `mode: observe` there, or run commands yourself through `prismor sandbox run -- <command>`.
 
 ## Known limits
 

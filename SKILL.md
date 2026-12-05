@@ -156,6 +156,7 @@ Per-agent matrix (only one `--agent` value per invocation, or `all`):
 | Goose (Agentic AI Foundation) | `goose` | `.agents/plugins/prismor/hooks/hooks.json` |
 | Gemini CLI | `gemini` | `.gemini/settings.json` |
 | Google Antigravity | `antigravity` | `.agents/hooks.json` |
+| Muse Code (Meta) | `muse` | `.muse/hooks.json` (global: `~/.config/muse/settings.json`) |
 | OpenCode | `opencode` | `.opencode/plugins/prismor.js` (a plugin module OpenCode auto-loads) |
 
 Agents with no hook protocol at all (n8n, hosted bots, closed CLIs) go behind

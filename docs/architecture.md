@@ -38,7 +38,7 @@ flowchart TD
 %% ── sources ────────────────────────────────────────────────
 subgraph SRC["Agents Prismor protects"]
     direction LR
-    AC["<b>Coding agents</b><br/>Claude Code · Codex · Cursor · Windsurf · Copilot<br/>OpenClaw · Hermes · Grok · Kiro · Crush<br/>OpenHands · Qwen · Continue · Goose · Antigravity"]
+    AC["<b>Coding agents</b><br/>Claude Code · Codex · Cursor · Windsurf · Copilot<br/>OpenClaw · Hermes · Grok · Kiro · Crush<br/>OpenHands · Qwen · Continue · Goose · Antigravity · Muse"]
     AF["<b>Production frameworks</b><br/>OpenAI Agents · LangChain / LangGraph · CrewAI · browser-use<br/>Pydantic AI · AutoGen Core · Agno · Semantic Kernel · Google ADK<br/>BeeAI · Claude Agent SDK · Vercel AI SDK · Mastra"]
 end
 
@@ -115,7 +115,7 @@ it arrives.
 
 | surface | what it governs | refuse | rewrite input | redact output |
 |---|---|:--:|:--:|:--:|
-| Coding-agent hooks | an agent's entire tool surface | yes | Claude/Qwen | no |
+| Coding-agent hooks | an agent's entire tool surface | yes | Claude/Qwen/Muse | no |
 | MCP gateway | every MCP server behind one connector | yes | yes | yes |
 | Mirrored built-ins | the agent's own Bash/Read/Write, over MCP | yes | yes | yes |
 | Framework SDK adapters | in-process agents (13 frameworks) | yes | no | no |

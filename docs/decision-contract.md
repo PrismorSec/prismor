@@ -155,7 +155,7 @@ surface sits, not preferences:
 | `eval-server` — HTTP PDP | yes | yes | yes |
 | `inference-hook` — hosted channel | yes | no | no |
 
-¹ Claude/Qwen PreToolUse only. ² A pre-action hook sees the request, never the
+¹ Claude/Qwen/Muse PreToolUse only. ² A pre-action hook sees the request, never the
 response; Claude's PostToolUse stream is scrubbed by a separate shell path.
 
 That "redact output" column is the whole argument for the mirror: a hook can

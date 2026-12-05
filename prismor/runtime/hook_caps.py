@@ -69,6 +69,12 @@ CAPS: Dict[str, HookCaps] = {
         session_context=NESTED, post_context=NESTED, prompt_context=NESTED,
         input_rewrite=REWRITE_ALLOW,
     ),
+    # Muse Code 0.2.1 binary's hook-output validator: Claude-shaped
+    # hookSpecificOutput; PreToolUse allow is rejected without updatedInput.
+    "muse": HookCaps(
+        session_context=NESTED, post_context=NESTED, prompt_context=NESTED,
+        input_rewrite=REWRITE_ALLOW,
+    ),
     # google-gemini/gemini-cli docs/hooks/reference.md and
     # packages/core/src/hooks/types.ts, core/coreToolHookTriggers.ts:
     # AfterTool additionalContext is appended to the tool result; BeforeTool

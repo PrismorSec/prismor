@@ -44,7 +44,7 @@ plainly needs (a research prompt without `WebFetch`), denying it refuses the
 user's own request as surely as an injected one (#257). So a call outside a
 synthesised scope is a `step_up`, not a `block`:
 
-- Claude, Qwen, Copilot, Antigravity and Grok Build (Cursor), on events that can ask, show
+- Claude, Qwen, Muse, Copilot, Antigravity and Grok Build (Cursor), on events that can ask, show
   the person an inline approval prompt with the reason.
 - Surfaces that cannot ask (Codex, Windsurf, a Claude subagent, ...) fail
   closed: the call is refused, as before.

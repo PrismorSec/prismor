@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Added
+- **Muse Code (Meta) support.** `prismor install-hooks --agent muse` writes `.muse/hooks.json` (or the `hooks` block of `~/.config/muse/settings.json` with `--scope global`), and `prismor setup` offers it when `muse` is installed. Shell, file, patch, web, subagent and MCP calls are screened, and a block uses Muse's own deny reply. Writes to either config file are blocked like other agents' hook configs.
+
 ### Changed
 - **In a repo's own `.prismor/policy.yaml`, an allowlist entry for a safety-floor rule excuses only one complete statement, written out.** Wildcards and partial matches are ignored there: `patterns: ['.']` used to switch the rule off. Entries written by `prismor allow` keep working, and `~/.prismor/policy.yaml` is unchanged.
 - **`prismor trail verify` reports `unsigned` (exit 1) instead of `ok`** when some records carry no signature although the device can sign.

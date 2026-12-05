@@ -189,7 +189,7 @@ def _hook_deny(agent: str, reason: str) -> None:
     if agent == "copilot":
         sys.stdout.write(json.dumps({"permissionDecision": "deny", "permissionDecisionReason": reason}) + "\n")
         raise SystemExit(0)
-    if agent == "qwen" or (agent == "codex" and os.name == "nt"):
+    if agent in ("qwen", "muse") or (agent == "codex" and os.name == "nt"):
         # Codex on Windows: powershell turns exit 2 into 1, which Codex ignores.
         sys.stdout.write(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -2721,7 +2721,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 from prismor.runtime.enterprise import workspace_scope as _ws_scope
                 _v0 = _verdict_of(blocking)
                 _inline_ask = _v0 == "step_up" and not payload.get("agent_id") and (
-                    args.agent in ("claude", "qwen", "copilot", "antigravity")
+                    args.agent in ("claude", "qwen", "muse", "copilot", "antigravity")
                     or (args.agent == "cursor" and _agent_event in _CURSOR_ASK_EVENTS))
                 from prismor.runtime import approvals_local as _appr
                 from prismor.runtime import system_install as _si
@@ -2906,7 +2906,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                     }) + "\n")
                     return
                 # Inline human-in-the-loop where the surface supports it.
-                if args.agent in ("claude", "qwen"):
+                if args.agent in ("claude", "qwen", "muse"):
                     # Qwen Code's hooks are Claude-Code-shaped and documents the
                     # same hookSpecificOutput.permissionDecision "ask" value.
                     sys.stdout.write(json.dumps({
@@ -2959,7 +2959,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 blocking is not None
                 and verdict in ("modify", "step_up")
                 and blocking.get("category") == "data_boundary"
-                and args.agent not in ("claude", "qwen", "copilot")
+                and args.agent not in ("claude", "qwen", "muse", "copilot")
                 and not (verdict == "modify" and _hook_caps.supports_rewrite(args.agent))
             ):
                 # Data-boundary verdicts degrade rather than deny on surfaces
@@ -3012,7 +3012,9 @@ def main(argv: Optional[List[str]] = None) -> None:
                 if args.agent == "copilot":
                     # Copilot CLI reads permissionDecision from stdout; exit 2 is ignored.
                     sys.stdout.write(json.dumps({"permissionDecision": "deny", "permissionDecisionReason": reason}) + "\n")
-                elif args.agent == "qwen":
+                elif args.agent in ("qwen", "muse"):
+                    # Muse Code validates the same nested shape (and rejects a
+                    # deny without a non-empty permissionDecisionReason).
                     # Qwen Code reads hookSpecificOutput.permissionDecision from
                     # stdout (Claude-Code-shaped, but nested unlike Copilot's flat
                     # shape). Verified live: exit code is not the deny signal here
@@ -4982,7 +4984,7 @@ def build_parser() -> argparse.ArgumentParser:
     # ── scan ──────────────────────────────────────────────────────────
     scan_parser = subparsers.add_parser("scan", help="Scan all MCP servers and skills for security risks")
     scan_parser.add_argument("--workspace", help="Workspace path")
-    scan_parser.add_argument("--agent", choices=["claude", "cursor", "windsurf", "openclaw", "hermes", "codex", "copilot", "grok", "kiro", "crush", "openhands", "qwen", "continue", "goose"], help="Only scan configs for this agent")
+    scan_parser.add_argument("--agent", choices=["claude", "cursor", "windsurf", "openclaw", "hermes", "codex", "copilot", "grok", "kiro", "crush", "openhands", "qwen", "continue", "goose", "muse"], help="Only scan configs for this agent")
     scan_parser.add_argument(
         "--scope",
         choices=["all", "project", "user"],

@@ -10,7 +10,7 @@ where they can intercept and what they can do there:
 
 | surface | what it governs | refuse | rewrite input | redact output |
 |---|---|:--:|:--:|:--:|
-| **Hooks** | an agent's entire tool surface | yes | Claude/Qwen only | no |
+| **Hooks** | an agent's entire tool surface | yes | Claude/Qwen/Muse only | no |
 | **MCP gateway** | every MCP server behind one connector | yes | yes | yes |
 | **Mirror** | the agent's own built-ins, served over MCP | yes | yes | yes |
 | **ACP proxy** | what an ACP editor (Zed, JetBrains) carries out for its agent: terminals, file reads/writes, permission prompts ([details](acp.md)) | yes | yes | yes |
@@ -96,6 +96,7 @@ is not there.
 | Kilocode | no | yes | **MCP mirror** | project |  |
 | Kimi Code (Moonshot AI) | yes | yes | **hooks** | machine |  |
 | Kiro CLI (AWS) | yes | yes | **hooks** | project | from docs, not live-tested |
+| Muse Code (Meta) | yes | unknown | **hooks** | machine | verified live on muse 0.2.1 (config load, prompt hook); a tool-call block not yet seen in a real turn |
 | OpenClaw | yes | unknown | **hooks** |  |  |
 | OpenCode | yes | yes (verified) | **hooks** | project | hooks are a plugin Prismor writes to `.opencode/plugins/` |
 | OpenHands | yes | no | **hooks** |  | include_default_tools is SDK-only, not exposed by the CLI |
