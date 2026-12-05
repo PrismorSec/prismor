@@ -21,6 +21,7 @@ X.509 certificate and the package keeps one runtime dependency.
 """
 from __future__ import annotations
 
+import io
 import os
 import secrets
 import shutil
@@ -30,7 +31,7 @@ import ssl
 import subprocess
 import sys
 import threading
-from http.client import HTTPConnection, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence
@@ -220,6 +221,25 @@ def _is_loopback(addr: str) -> bool:
     return addr == "::1" or addr.startswith("127.") or addr.startswith("::ffff:127.")
 
 
+class _Replay(io.RawIOBase):
+    """``head`` followed by the rest of ``sock``, for http.client to parse."""
+
+    def __init__(self, head: bytes, sock) -> None:
+        self._head, self._sock = head, sock
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buf) -> int:
+        data = self._head[:len(buf)] or self._sock.recv(len(buf))
+        self._head = self._head[len(data):]
+        buf[:len(data)] = data
+        return len(data)
+
+    def makefile(self, *_args):
+        return io.BufferedReader(self)
+
+
 class _Decrypted(BaseHTTPRequestHandler):
     """One decrypted connection to an intercepted host."""
 
@@ -334,9 +354,29 @@ class _Decrypted(BaseHTTPRequestHandler):
             return
         lines = [f"{self.command} {self.path} {self.request_version}"]
         lines += [f"{k}: {v}" for k, v in self.headers.items()]
-        up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + (body or b""))
-        _splice(self.connection, up)
         self.close_connection = True
+        try:
+            up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + (body or b""))
+            head = b""
+            while not head.endswith(b"\r\n\r\n") and len(head) < 65536:
+                byte = up.recv(1)
+                if not byte:
+                    break
+                head += byte
+            # Splice only once the server has switched protocols. Before that the
+            # connection is still HTTP, and the next request on it would reach
+            # the provider without being screened.
+            if head.split(b" ", 2)[1:2] == [b"101"]:
+                self.connection.sendall(head)
+                _splice(self.connection, up)
+                return
+            resp = HTTPResponse(_Replay(head, up), method=self.command)
+            resp.begin()
+            self._answer(resp)
+        except (OSError, HTTPException) as exc:
+            self.log_error("upgrade failed: %s", exc)
+        finally:
+            up.close()
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _relay
 

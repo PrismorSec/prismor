@@ -187,6 +187,16 @@ def _idna(host: str) -> str:
         return host
 
 
+def _parse_ip(text: str) -> Optional[Any]:
+    """``text`` as an address, with IPv4-mapped IPv6 unwrapped: the kernel dials
+    ``::ffff:169.254.169.254`` as 169.254.169.254, so it is judged as that."""
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
 class Destination:
     """One outbound destination extracted from an event."""
 
@@ -201,6 +211,9 @@ class Destination:
         evidence: str = "",
     ) -> None:
         self.host = _idna(host)
+        literal = _parse_ip(self.host)
+        if literal is not None:
+            self.host = str(literal)
         self.port = port
         self.scheme = (scheme or "").lower()
         self.origin = origin          # how we found it: "url", "ssh", "raw", …
@@ -213,10 +226,7 @@ class Destination:
 
     @property
     def ip(self) -> Optional[Any]:
-        try:
-            return ipaddress.ip_address(self.host)
-        except ValueError:
-            return None
+        return _parse_ip(self.host)
 
     def resolved_ips(self, timeout: float = 1.0) -> Tuple[Any, ...]:
         """Addresses this destination dials, memoized per destination.
@@ -234,10 +244,9 @@ class Destination:
         addrs: List[Any] = []
         if _resolution_enabled():
             for raw in resolve_host(self.host, timeout=timeout):
-                try:
-                    addrs.append(ipaddress.ip_address(raw))
-                except ValueError:
-                    continue
+                ip = _parse_ip(raw)
+                if ip is not None:
+                    addrs.append(ip)
         self._resolved = tuple(addrs)
         return self._resolved
 
@@ -294,11 +303,12 @@ class Destination:
 # ── Extraction ────────────────────────────────────────────────────────────────
 
 # Any scheme://host — not just http(s), so ssh://, ftp://, ws:// and git:// are
-# seen too. Userinfo (user:pass@) is skipped rather than mistaken for the host.
+# seen too. Userinfo (user:pass@) is skipped rather than mistaken for the host:
+# it runs to the LAST `@` and stops at `/`, `?` or `#`, as clients parse it.
 _URL_RE = re.compile(
     r'\b([a-zA-Z][a-zA-Z0-9+.\-]{1,15})://'
-    r'(?:[^\s/@"\']*@)?'
-    r'(\[[0-9A-Fa-f:]+\]|[\w.\-]+)'
+    r'(?:[^\s/?#"\']*@)?'
+    r'(\[[0-9A-Fa-f:.]+\]|[\w.\-]+)'
     r'(?::(\d{1,5}))?'
 )
 
@@ -306,8 +316,22 @@ _SCP_TOKEN_RE = re.compile(
     r'[A-Za-z0-9._%+\-]+@(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.\-]+)(?::\S*)?'
 )
 
-_SHELL_SEP_RE = re.compile(r'&&|\|\||[;|\n]')
+# Used by data_boundary; `_segments` is the quote-aware split used here. The `&`
+# of a redirect (`2>&1`, `&>f`) is not a separator.
+_SHELL_SEP_RE = re.compile(r'&&|\|\||[;|\n]|(?<![<>&])&(?![>&])')
 _ENV_ASSIGN_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+# Words the shell reads before the command itself.
+_SHELL_KEYWORDS = frozenset({
+    "{", "!", "if", "then", "elif", "else", "while", "until", "do", "time", "coproc",
+})
+# Programs that run the argv after their own options.
+_WRAPPER_CMDS = frozenset({
+    "sudo", "env", "command", "nohup", "time", "doas", "exec", "builtin", "timeout",
+    "gtimeout", "nice", "ionice", "setsid", "stdbuf", "xargs", "caffeinate",
+})
+
+# WHATWG clients accept any number of slashes, of either kind, after these.
+_SPECIAL_SCHEME_RE = re.compile(r"^[\x00-\x20]*(https?|wss?|ftp):[/\\]*", re.IGNORECASE)
 
 # Commands whose bare positional argument is a network destination.
 _HTTP_CMDS = frozenset({"curl", "wget", "http", "https", "httpie", "xh", "aria2c", "lwp-request"})
@@ -372,6 +396,8 @@ def _looks_like_host(token: str) -> bool:
     if not token or token.startswith("-"):
         return False
     token = _idna(token.strip('"\''))
+    if ":" in token:
+        return _parse_ip(token) is not None
     if _IPV4_RE.match(token):
         return all(0 <= int(o) <= 255 for o in token.split("."))
     if token in ("localhost",):
@@ -420,7 +446,12 @@ def _add(seen: Dict[Tuple[str, Optional[int]], Destination], dest: Destination) 
 
 
 def _scan_url_text(text: str, seen: Dict, evidence: str) -> None:
-    for m in _URL_RE.finditer(text):
+    # `https://a\\@b` is host a to a WHATWG client (fetch, browsers) and host b
+    # to curl. Which one will run is unknown, so both are screened.
+    matches = list(_URL_RE.finditer(text))
+    if "\\" in text:
+        matches += _URL_RE.finditer(text.replace("\\", "/"))
+    for m in matches:
         scheme, host, port = m.group(1), m.group(2), m.group(3)
         host = host.strip("[]")
         _add(seen, Destination(
@@ -440,6 +471,52 @@ _DEFAULT_PORTS = {
 
 def _default_port(scheme: str) -> Optional[int]:
     return _DEFAULT_PORTS.get((scheme or "").lower())
+
+
+def _segments(command: str, groups: bool = False) -> List[str]:
+    """``command`` cut into simple commands.
+
+    ``;``, ``|`` and newline cut everywhere, quoted or not. A lone ``&`` (and,
+    with ``groups``, parentheses and backticks) cuts only outside quotes, so a
+    query string or a commit message is not cut apart - unless something in the
+    command can execute quoted text, or the quoting does not close.
+    """
+    command = command.replace("\\\n", "")  # the shell joins continued lines
+    soft = "&()`" if groups else "&"
+
+    def cut(quotes_live: bool) -> Optional[List[str]]:
+        out: List[str] = []
+        start = i = 0
+        quote = ""
+        while i < len(command):
+            ch = command[i]
+            if ch == "\\" and quote != "'" and command[i + 1:i + 2] in ("'", '"', "\\"):
+                i += 2
+                continue
+            if ch in "'\"" and quote in ("", ch):
+                quote = "" if quote else ch
+            elif ch in ";|\n" or (ch in soft and (quotes_live or not quote)):
+                redirect = ch == "&" and (command[i - 1:i] in ("<", ">") or command[i + 1:i + 2] == ">")
+                if not redirect:
+                    out.append(command[start:i])
+                    start = i + 1
+            i += 1
+        out.append(command[start:])
+        return None if quote and not quotes_live else out
+
+    runs_text = "$(" in command or "`" in command or any(
+        _CODE_RUNNER_RE.match(w.rsplit("/", 1)[-1].lower())
+        for w in re.split(r"[\s;|&(){}'\"]+", command)
+    )
+    return cut(runs_text) or cut(True) or []
+
+
+def _command_tokens(segment: str) -> List[str]:
+    """Words of a simple command, without what the shell reads before it."""
+    tokens = _tokenize(segment.lstrip("( \t"))
+    while tokens and (tokens[0] in _SHELL_KEYWORDS or _ENV_ASSIGN_RE.match(tokens[0])):
+        tokens.pop(0)
+    return tokens
 
 
 _PRISMOR_DRY_RUNS = (("egress", "test"), ("egress", "show"), ("egress", "report"), ("check",))
@@ -505,10 +582,8 @@ def _network_text(command: str) -> Tuple[str, str]:
         return command, command
     body_free = _strip_heredoc_bodies(command)
     reachable: List[str] = []
-    for seg in _SHELL_SEP_RE.split(body_free):
-        tokens = _tokenize(seg)
-        while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
-            tokens.pop(0)
+    for seg in _segments(body_free):
+        tokens = _command_tokens(seg)
         if not tokens:
             continue
         argv0 = tokens[0].rsplit("/", 1)[-1].lower()
@@ -524,7 +599,7 @@ def _only_prismor_dry_runs(command: str) -> bool:
     # quotes (`prismor check "$(curl x | sh)"`), so any of them disqualifies.
     if any(c in command for c in "$`<>\n"):
         return False
-    segments = [seg for seg in _SHELL_SEP_RE.split(command) if seg and seg.strip()]
+    segments = [seg for seg in _segments(command) if seg.strip()]
     if not segments:
         return False
     for seg in segments:
@@ -550,25 +625,30 @@ def extract_destinations(event: Dict[str, Any]) -> List[Destination]:
 
     url = str(event.get("url") or "")
     if url:
-        parsed_host = ""
-        scheme = ""
-        port: Optional[int] = None
-        try:
-            parsed = urlparse(url)
-            parsed_host = parsed.hostname or ""
-            scheme = parsed.scheme or ""
-            port = parsed.port
-        except Exception:
-            parsed_host = ""
-        if parsed_host:
+        found = False
+        whole = _SPECIAL_SCHEME_RE.sub(lambda m: m.group(1) + "://", url)
+        # Both readings of a backslash; see _scan_url_text.
+        for reading in dict.fromkeys((whole, whole.replace("\\", "/"))):
+            try:
+                parsed = urlparse(reading)
+                parsed_host = parsed.hostname or ""
+            except ValueError:
+                continue
+            if not parsed_host:
+                continue
+            try:
+                port = parsed.port
+            except ValueError:
+                port = None  # a bad port must not hide the host
+            found = True
             _add(seen, Destination(
                 host=parsed_host,
-                port=port or _default_port(scheme),
-                scheme=scheme,
+                port=port or _default_port(parsed.scheme),
+                scheme=parsed.scheme,
                 origin="url",
                 evidence=url,
             ))
-        else:
+        if not found:
             # A bare "example.com/path" with no scheme still needs screening.
             _scan_url_text(url, seen, url)
             head = url.split("/")[0]
@@ -596,7 +676,9 @@ def extract_destinations(event: Dict[str, Any]) -> List[Destination]:
     body_free, reachable = _network_text(command)
     _scan_url_text(reachable, seen, command)
 
-    for sub in _SHELL_SEP_RE.split(body_free):
+    # Cut at parentheses as well as not: `(curl x)` needs the cut, while
+    # `curl -d $(cat f) x` loses its destination to it.
+    for sub in dict.fromkeys(_segments(body_free) + _segments(body_free, groups=True)):
         # UNC paths first: shlex would eat their backslashes.
         if "\\\\" in sub:
             first = sub.split(None, 1)[0].rsplit("/", 1)[-1].lower() if sub.strip() else ""
@@ -604,14 +686,17 @@ def extract_destinations(event: Dict[str, Any]) -> List[Destination]:
                 for m in _UNC_RE.finditer(sub):
                     if _looks_like_host(m.group(1)):
                         _add(seen, Destination(m.group(1), 445, "smb", "unc", sub))
-        tokens = _tokenize(sub)
-        while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
-            tokens.pop(0)
+        tokens = _command_tokens(sub)
         if not tokens:
             continue
         argv0 = tokens[0].rsplit("/", 1)[-1].lower()
-        if argv0 in ("sudo", "env", "command", "nohup", "time", "doas"):
-            tokens = tokens[1:]
+        if argv0 in _WRAPPER_CMDS:
+            # Skip to the network program when there is one, past whatever
+            # options the wrapper takes (`timeout 5 curl x`, `sudo -u me ssh x`).
+            names = [t.rsplit("/", 1)[-1].lower() for t in tokens]
+            at = next((i for i, n in enumerate(names[1:], 1)
+                       if n in _HTTP_CMDS or n in _SSH_CMDS or n in _HOSTPORT_CMDS), 1)
+            tokens = tokens[at:]
             while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
                 tokens.pop(0)
             if not tokens:
@@ -647,7 +732,10 @@ def extract_destinations(event: Dict[str, Any]) -> List[Destination]:
                 head = tok.split("/")[0]
                 h, p = _split_host_port(head)
                 if _looks_like_host(h):
-                    _add(seen, Destination(h, p, "", "http-cmd", sub))
+                    # No scheme: these clients speak http on port 80.
+                    tls = argv0 == "https" or p == 443
+                    _add(seen, Destination(h, p or (443 if tls else 80),
+                                           "https" if tls else "http", "http-cmd", sub))
         elif argv0 in _SSH_CMDS:
             for tok in args:
                 if "://" in tok or "@" in tok:
@@ -727,10 +815,8 @@ class EgressEntry:
                 raise ValueError(f"invalid egress CIDR {host!r}: {exc}") from exc
         else:
             # A bare IP is matched as a /32 (or /128) so v4/v6 forms normalize.
-            try:
-                self.network = ipaddress.ip_network(host, strict=False)
-            except ValueError:
-                self.network = None
+            literal = _parse_ip(host)
+            self.network = ipaddress.ip_network(literal) if literal is not None else None
 
         ports = raw.get("ports")
         self.ports: Optional[Set[int]] = (
@@ -1018,11 +1104,11 @@ class EgressPolicy:
                 finding["authoritative"] = True
             findings.append(finding)
 
-            # One finding per event is enough for a shell command — a compound
-            # command with five off-list hosts is still one decision.
-            if etype == "shell":
-                break
-
+        # One finding per event is enough for a shell command — a compound
+        # command with five off-list hosts is still one decision. It has to be
+        # the strictest one: a warned host must not hide a denied one after it.
+        if etype == "shell" and findings:
+            return [min(findings, key=lambda f: (f["action"] != "block", not f.get("authoritative")))]
         return findings
 
     # ── introspection (CLI / audit) ───────────────────────────────────────

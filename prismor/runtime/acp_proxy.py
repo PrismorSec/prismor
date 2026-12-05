@@ -132,17 +132,25 @@ def terminal_command_text(params: Dict[str, Any]) -> str:
     args = [str(a) for a in (params.get("args") or []) if a is not None]
     if not args:
         return cmd
-    if os.path.basename(cmd) in ("sh", "bash", "zsh", "dash", "fish") and len(args) >= 2 \
-            and args[0] in ("-c", "-lc", "-ic", "-cl"):
-        return args[1]
-    return shlex.join([cmd, *args])
+    from prismor.runtime.mirror import _argv_text
+    return _argv_text([cmd, *args])
+
+
+def _screened_command(params: Dict[str, Any]) -> str:
+    """The command plus the ``env`` values that can be shell code (``eval "$X"``,
+    ``BASH_ENV``). A value without a space, ``$`` or backtick is a plain word."""
+    from prismor.runtime.mirror import unquoted
+    env = params.get("env") or []
+    values = list(env.values()) if isinstance(env, dict) else [e.get("value") for e in env if isinstance(e, dict)]
+    code = [v for v in values if isinstance(v, str) and re.search(r"\S[\s$`]|[$`]", v)]
+    return "\n".join([unquoted(v) for v in code] + [terminal_command_text(params)] + code)
 
 
 def client_call_event(method: str, params: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
     """(native tool, event body) for a client method the agent asked the editor
     to carry out. Same shapes the hooks give Bash/Write/Read."""
     if method == "terminal/create":
-        return "Bash", {"type": "shell", "command": terminal_command_text(params)}
+        return "Bash", {"type": "shell", "command": _screened_command(params)}
     if method == "fs/write_text_file":
         return "Write", {"type": "file_write", "path": str(params.get("path") or ""),
                          "content": str(params.get("content") or "")}
@@ -200,6 +208,18 @@ def permission_event(params: Dict[str, Any]) -> Dict[str, Any]:
         text = str(raw)
     return {"type": "tool_result", "response": f"{title}\n{text}".strip(),
             "tool_name": tool_name or title or kind or "tool"}
+
+
+def permission_events(params: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """:func:`permission_event`, then the same call on each other file it names."""
+    first = permission_event(params)
+    out = [first]
+    if first["type"] in ("file_read", "file_write"):
+        locations = (params.get("toolCall") or {}).get("locations")
+        paths = [str(loc.get("path") or "") for loc in locations if isinstance(loc, dict)] \
+            if isinstance(locations, list) else []
+        out += [{**first, "path": p} for p in dict.fromkeys(paths) if p and p != first.get("path")]
+    return out
 
 
 def _resolve_known(text: str, secrets: Dict[str, str]) -> str:
@@ -355,7 +375,7 @@ class AcpProxy:
                     continue
                 try:
                     msg = json.loads(raw)
-                except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+                except (ValueError, RecursionError):  # bad JSON or UTF-8, or nested too deep
                     msg = None
                 try:
                     handler(msg, raw)
@@ -458,7 +478,8 @@ class AcpProxy:
                 self._from_agent(item, (json.dumps(item) + "\n").encode("utf-8"))
             return
         if not isinstance(msg, dict):
-            self._write_client(raw=raw)
+            # Not readable here may still be readable to a more lenient editor.
+            _log("dropped a line from the agent that is not a JSON-RPC message")
             return
         method = msg.get("method")
         req_id = msg.get("id")
@@ -471,6 +492,9 @@ class AcpProxy:
             self._write_client(raw=raw)
             if pending is not None:
                 self._on_agent_result(pending[0], pending[1], msg)
+            return
+        if req_id is None and method in _GUARDED_AGENT_REQUESTS:
+            _log(f"dropped {method} without a request id")
             return
         if method is not None and req_id is not None and method in _GUARDED_AGENT_REQUESTS:
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
@@ -686,12 +710,20 @@ class AcpProxy:
 
     def _guard_permission(self, msg: Dict[str, Any], params: Dict[str, Any]) -> None:
         session_id = params.get("sessionId")
-        shaped = permission_event(params)
-        tool_name = shaped.pop("tool_name", "tool")
-        event = self._event(session_id, "PermissionRequest", tool_name,
-                            "session/request_permission", shaped)
-        decision, err = self._evaluate(event, session_id)
-        if err is not None:
+        from prismor.runtime.contract import verdict_of
+        tool_name, decision, err = "tool", None, None
+        for shaped in permission_events(params):
+            tool_name = shaped.pop("tool_name", "tool")
+            got, failed = self._evaluate(self._event(session_id, "PermissionRequest", tool_name,
+                                                     "session/request_permission", shaped), session_id)
+            err = err or failed
+            if got is not None and got.blocking is not None and (
+                    decision is None or decision.blocking is None
+                    or (verdict_of(got.blocking) == "block" != verdict_of(decision.blocking))):
+                decision = got
+            elif decision is None:
+                decision = got
+        if err is not None and (decision is None or decision.blocking is None):
             # The human is about to be asked anyway, so a broken engine falls
             # back to their judgment rather than to a silent allow or a refusal.
             _log(err)
@@ -704,7 +736,6 @@ class AcpProxy:
         if blocking is None:
             self._forward_agent_request(msg, params)
             return
-        from prismor.runtime.contract import verdict_of
         verdict = verdict_of(blocking)
         if verdict in ("step_up", "modify", "defer", "warn"):
             # Step-up is exactly what this request is: let the human decide —
@@ -965,10 +996,12 @@ class AcpProxy:
         from prismor.runtime.redaction import redact_text
         # Reads: cloak-only (reversible on write-back, see module docstring).
         data_boundary = (method == "terminal/output") and not passthrough
+        unscanned = False
         try:
             text2, changed = redact_text(text, workspace=ws, data_boundary=data_boundary)
-        except Exception:
-            text2, changed = text, False
+        except Exception as exc:
+            _log(f"redaction error: {exc}")
+            text2, changed, unscanned = text, False, True
         if changed:
             _log(f"redacted sensitive values from {method} result")
         if changed and method == "fs/read_text_file":
@@ -987,10 +1020,13 @@ class AcpProxy:
             body = {"type": "tool_result", "response": text2, "command": cmd, "mcp_tool": "Bash"}
             tool = "Bash"
         event = self._event(session_id, "PostToolUse", tool, method, body)
-        decision, _err = self._evaluate(event, session_id, fail_open=True)
+        decision, err = self._evaluate(event, session_id)
         withhold = None
+        if (err is not None or unscanned) and self.mode == "enforce" and not passthrough:
+            withhold = {"ruleId": "result-not-scanned", "severity": "HIGH",
+                        "title": "Prismor could not check this output, so it was not passed on"}
         if decision is not None and not passthrough:
-            withhold = decision.blocking
+            withhold = withhold or decision.blocking
             if withhold is None and self.mode == "enforce":
                 from prismor.runtime.mcp_gateway import _result_withhold_finding
                 withhold = _result_withhold_finding(decision.findings)

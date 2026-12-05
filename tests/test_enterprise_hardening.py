@@ -68,7 +68,8 @@ def test_revocation_marker_roundtrip():
     assert identity.revoked_info() is None
     assert not identity.revoked_backoff_active()
 
-    identity.mark_revoked("telemetry upload rejected (401)")
+    identity.save_identity({"device_id": "d1", "device_key": "prism_dev_x"})
+    identity.mark_revoked("policy fetch rejected (401)", confirmed=True)
     info = identity.revoked_info()
     assert info and "401" in info["reason"]
     assert identity.revoked_backoff_active()
@@ -115,7 +116,7 @@ def test_enroll_status_reports_before_remote_check(tmp_path, monkeypatch, capsys
     identity.save_identity({"device_id": "d1", "org_id": "o1",
                             "device_key": "prism_dev_test", "api_base": "https://example.test"})
     if revoked:
-        identity.mark_revoked("rejected (401)")
+        identity.mark_revoked("rejected (401)", confirmed=True)
 
     def verify():
         assert not revoked, "a locally revoked device should report without a network call"

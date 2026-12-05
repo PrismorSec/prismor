@@ -397,12 +397,73 @@ _SHELLISH_NAME = re.compile(r"shell|exec|command|terminal|bash|cmd")
 # CommandLine: Antigravity's run_command (agy), next to Cwd and a model-written
 # toolSummary that must not be read as part of the command.
 _COMMAND_KEYS = ("command", "cmd", "script", "CommandLine", "commandLine", "command_line")
-_EXTRA_COMMAND_KEYS = ("commands", "input", "code", "argv", "args")
+_EXTRA_COMMAND_KEYS = ("commands", "input", "code", "argv", "args", "chars")
 _CODE_KEYS = ("code", "source", "script")
 # `source`/`script` mean code only on a code runner; elsewhere they can be a URL
 # or a name, which must keep the generic payload path.
 _CODE_RUNNER_NAME = re.compile(r"python|node|javascript|\bjs\b|code|script|eval|repl|interpreter|notebook")
 _PATCH_TARGET = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
+
+
+# Names too general to alias outright: they need the argument that identifies them.
+_TOOL_ALIASES_BY_ARG = {
+    "monitor": ("command", "Bash"),      # Claude Code
+    "write_stdin": ("chars", "Bash"),    # Codex: text typed into a running shell
+    "replace": ("file_path", "Edit"),    # Gemini CLI
+    "notebookedit": ("notebook_path", "Edit"),
+}
+_SHELL_BIN = re.compile(r"^(?:.*/)?(?:ba|z|da|k|fi)?sh$")
+
+
+def unquoted(text: str) -> str:
+    """``text`` without quotes, backslashes and redirects, so that it cannot wrap
+    what follows it in a string or a heredoc and make it read as data."""
+    return re.sub(r"[\"'\\<]", " ", text)
+
+
+def _argv_text(argv: List[Any]) -> str:
+    """An argv list as a shell line. ``["bash", "-lc", script]`` is the script:
+    quoted inside a ``bash -lc '...'`` line, the rules would not read it."""
+    import shlex
+    words = [str(c) for c in argv]
+    line = shlex.join(words)
+    if words and _SHELL_BIN.match(words[0]):
+        for i, word in enumerate(words[1:-1], 1):
+            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", word):
+                # `eval "$1"`: the arguments after the script can be what it runs.
+                script, rest = words[i + 1], words[i + 2:]
+                plain = all(w.startswith("-") for w in words[1:i])
+                return "\n".join([unquoted(w) for w in rest] + [script] + rest + ([] if plain else [line]))
+    return line
+
+
+def _with_args(command: Any, extra: List[Any]) -> List[Any]:
+    """``{"command": "bash", "args": ["-c", ...]}`` as the argv it stands for."""
+    if isinstance(command, list):
+        return [command + extra]
+    import shlex
+    try:
+        words = shlex.split(str(command))
+    except ValueError:
+        words = []
+    return [words + extra] if len(words) == 1 else [command, words + extra]
+
+
+def _command_text(values: List[Any]) -> str:
+    """The text to screen for a call's command arguments.
+
+    A call can carry several (``command`` and ``cmd``) and only the tool knows
+    which it runs, so when they differ all are screened. Each is first written
+    without quotes, backslashes and redirects, so one cannot wrap the next in a
+    string or a heredoc and make it read as data."""
+    texts: List[str] = []
+    for v in values:
+        text = _argv_text(v) if isinstance(v, list) else str(v)
+        if text.strip() and text not in texts:
+            texts.append(text)
+    if len(texts) < 2:
+        return "".join(texts)
+    return "\n".join([unquoted(t) for t in texts] + texts)
 
 
 def native_tool(tool_name: str, arguments: Any = None) -> Optional[str]:
@@ -417,6 +478,9 @@ def native_tool(tool_name: str, arguments: Any = None) -> Optional[str]:
     for candidate in (name, name.rsplit(".", 1)[-1], name.rsplit("__", 1)[-1]):
         if candidate in _TOOL_ALIASES:
             return _TOOL_ALIASES[candidate]
+        key, native = _TOOL_ALIASES_BY_ARG.get(candidate, ("", ""))
+        if key and isinstance(arguments, dict) and arguments.get(key):
+            return native
     if (isinstance(arguments, dict) and _SHELLISH_NAME.search(name)
             and any(isinstance(arguments.get(k), (str, list)) and arguments.get(k)
                     for k in _COMMAND_KEYS)):
@@ -436,8 +500,7 @@ def native_call(tool_name: str, arguments: Any) -> Tuple[str, Any]:
     if program:
         rest = next((args[k] for k in _COMMAND_KEYS + _EXTRA_COMMAND_KEYS if args.get(k)), "")
         if isinstance(rest, list):
-            import shlex
-            rest = shlex.join(str(c) for c in rest)
+            rest = _argv_text(rest)
         host = args.get("host") or args.get("hostname") or args.get("target") if program == "ssh" else ""
     if program and rest:
         return "Bash", {**args, "command": " ".join(str(x) for x in (program, host, rest) if x)}
@@ -448,7 +511,10 @@ def native_call(tool_name: str, arguments: Any) -> Tuple[str, Any]:
         shellish and any(args.get(key) for key in _EXTRA_COMMAND_KEYS)
     ):
         tool = "Bash"
-        cmd = next((args[k] for k in _COMMAND_KEYS if args.get(k) is not None), None)
+        given = [args[k] for k in _COMMAND_KEYS if args.get(k) is not None]
+        if given and isinstance(args.get("args"), list) and args["args"]:
+            given = [v for g in given for v in _with_args(g, args["args"])]
+        cmd = _command_text(given) or None
         if cmd is None:
             for key in _EXTRA_COMMAND_KEYS:
                 val = args.get(key)
@@ -459,14 +525,13 @@ def native_call(tool_name: str, arguments: Any) -> Tuple[str, Any]:
                     cmd = val
                     break
         if isinstance(cmd, list):
-            import shlex
-            cmd = shlex.join(str(c) for c in cmd)
-        if cmd is None:
+            cmd = _argv_text(cmd)
+        if cmd is None and not given:
             texts = [str(v) for v in args.values() if isinstance(v, str) and v.strip()]
             cmd = "\n".join(texts) if texts else None
         args["command"] = "" if cmd is None else str(cmd)
     elif tool in ("Read", "Write", "Edit"):
-        patch = args.get("input") or args.get("patch")
+        patch = args.get("input") or args.get("patch") or args.get("patchText")
         patch = patch if isinstance(patch, str) else ""
         target = _PATCH_TARGET.search(patch) if patch else None
         args.setdefault(
@@ -475,6 +540,7 @@ def native_call(tool_name: str, arguments: Any) -> Tuple[str, Any]:
             or args.get("filePath") or args.get("file_path")
             # Cursor's edit_file/read_file, and save-style tools
             or args.get("target_file") or args.get("filepath")
+            or args.get("absolute_path") or args.get("notebook_path")
             or (target.group(1).strip() if target else ""),
         )
         if tool == "Write":
@@ -482,7 +548,7 @@ def native_call(tool_name: str, arguments: Any) -> Tuple[str, Any]:
                             or args.get("file_text") or patch)
         if tool == "Edit" and "new_string" not in args:
             # text editor str_replace/insert (new_str), create (file_text), Cursor (code_edit)
-            for key in ("new_str", "file_text", "code_edit"):
+            for key in ("new_str", "file_text", "code_edit", "newString", "new_source"):
                 if isinstance(args.get(key), str):
                     args["new_string"] = args[key]
                     break
@@ -492,7 +558,9 @@ def native_call(tool_name: str, arguments: Any) -> Tuple[str, Any]:
                                            for e in args["edits"] if isinstance(e, dict))
     elif tool == "WebFetch":
         args.setdefault("url", args.get("uri") or args.get("href") or args.get("endpoint")
-                        or args.get("target") or args.get("address") or "")
+                        or args.get("target") or args.get("address")
+                        # Gemini's web_fetch takes its URLs inside the prompt.
+                        or " ".join(re.findall(r"https?://\S+", str(args.get("prompt") or ""))))
     keys = _CODE_KEYS if _CODE_RUNNER_NAME.search(str(tool_name or "").lower()) else ("code",)
     code = next((args[k] for k in keys if isinstance(args.get(k), str) and args[k].strip()), None)
     if (

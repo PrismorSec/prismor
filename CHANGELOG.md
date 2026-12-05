@@ -1,7 +1,37 @@
 ## [Unreleased]
 
+### Changed
+- **In a repo's own `.prismor/policy.yaml`, an allowlist entry for a safety-floor rule excuses only one complete statement, written out.** Wildcards and partial matches are ignored there: `patterns: ['.']` used to switch the rule off. Entries written by `prismor allow` keep working, and `~/.prismor/policy.yaml` is unchanged.
+- **`prismor trail verify` reports `unsigned` (exit 1) instead of `ok`** when some records carry no signature although the device can sign.
+- **`prismor pause --for` refuses a length under one second.** `--for 0m` used to pause for 24 hours.
+
 ### Fixed
 - **A fresh PyPI or uv release that drops its wheel now blocks.** A version under 7 days old of an established package, sdist only where the release before it shipped a wheel, gets the signal npm already had for a new install script. The install report also shows the version's age beside the package age, and the new-package signals say "first published".
+- **Shell syntax around a command no longer hides it from the safety floor.** `rm -rf /;true`, `(rm -rf /)`, `if ...; then ...; fi`, `nohup`, `time`, `!`, `case` and `$(...)` are judged like the plain command. Quoted text, comments and heredoc data stay text.
+- **An MCP server that crashed works again after its restart.** The gateway now repeats the handshake. A reply containing U+2028 is no longer lost, and a request whose `params` is not an object gets an error instead of ending the gateway.
+- **Egress screening sees through more shell and URL spellings.** A destination after a single `&`, in a subshell, behind `if`/`then` or a wrapper like `nohup` or `timeout`, after a second `@` in a URL, or in `https:/host` form is screened. IPv4-mapped IPv6 addresses are judged as the IPv4 address they reach, so `[::ffff:169.254.169.254]` is the metadata endpoint. The strictest verdict in a command wins.
+- **A 401 or 403 from a proxy or firewall no longer drops the org policy.** Only the console's own device-key error does, and a hand-written `device-revoked.json` is ignored. On a system install, revocation and the signing key come only from admin-owned files.
+- **A policy refresh cannot leave a device without an org policy.** A fetched policy this device would refuse (older, expired, for another device) no longer replaces the working one, and a hook that starts mid-refresh still finds a valid pair.
+- **`ssh localhost '...'` and `docker --volumes-from` payloads are no longer treated as another machine's.**
+- **An invalid Unicode escape in a tool call no longer skips the audit record.**
+- **Cloaking scrubs vault values saved with a trailing newline, and secrets used as object keys.**
+- **One decision with a malformed expiry no longer disables the others.**
+- **`prismor resume` sticks when it lands during a paused heartbeat.**
+- **The rate limiter recovers at once after the clock was set ahead** instead of refusing calls until real time caught up.
+- **Telemetry chain hashes match the console for long text with emoji.**
+- **A hook that crashes or times out on a device whose org policy enforces now blocks the call**, also when the hook was installed with `--mode observe`.
+- **A semantic judge can clear a text only if it read all of it.** A reply without a usable score counts as no answer, and windows overlap.
+- **An unreadable session label is read as the most restricted one**, not as unrestricted.
+- **Files saved with `curl -O` or a plain `wget URL` are tracked as untrusted downloads.**
+- **Commands given as `["bash", "-c", ...]` or as `command` plus `args` are screened as the script they run**, including the arguments after it.
+- **`prismor acp` screens environment values that can be shell code and every file a permission request names.** It drops messages it cannot read, and in enforce mode it withholds output it could not scan.
+- **The MCP gateway forwards only notifications when a message has no id.** Such a `tools/call` used to skip policy. Upstream error text is masked and scanned, and a tool definition that could not be scanned is held.
+- **`prismor mcp-gateway install` no longer overwrites servers.** It stops when the gateway config is unreadable, when two different servers share a name, or when another server is named `prismor`. The backup keeps the original's permissions.
+- **MCP tool scans read schema defaults, enums, constants and examples.**
+- **The MCP server allow list refuses a command that loads an `envFile`, and a package that sets `cwd`.**
+- **MCP OAuth tokens are never sent to a plain-http server** that is not on this machine.
+- **One malformed MCP server entry no longer hides the others from the inventory**, and a server is reported as governed only when it really runs the gateway.
+- **`prismor proxy -- <agent>` keeps screening a connection whose upgrade the provider refused.**
 - **A canary block no longer tells the agent it hit a canary.** The agent sees an ordinary "Access to a protected credential file" block with no rule id, marker or `prismor allow` steps (which never worked for canaries). Stored findings, the dashboard, telemetry and the webhook are unchanged.
 - **`prismor canary status` lists the last five hits**, as its help text said it did.
 - **The canary docs name the webhook events actually sent** (`canary-file_read`, `canary-file_write` and `canary-shell`, not `canary_read`).

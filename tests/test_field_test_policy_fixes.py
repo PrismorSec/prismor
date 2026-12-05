@@ -64,7 +64,8 @@ class TestAllowIsNotASubstring(unittest.TestCase):
             "  patterns: ['scratch']\n"))
         with _unmanaged():
             eng = PolicyEngine(workspace=ws)
-        self.assertNotIn("destructive-command", _shell(eng, f"{WW} ./scratch"))
+        # A repo's own file excuses a floor rule by whole statement only.
+        self.assertIn("destructive-command", _shell(eng, f"{WW} ./scratch"))
         self.assertIn("destructive-command", _shell(eng, f"{WW} /etc; echo scratch"))
 
     def test_path_rules_keep_substring_patterns(self):

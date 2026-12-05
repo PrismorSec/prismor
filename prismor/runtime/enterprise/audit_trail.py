@@ -115,9 +115,18 @@ def _read_state(path: Path) -> Dict[str, Any]:
 
 
 def _canonical(payload: Dict[str, Any]) -> bytes:
+    # A lone surrogate (an unpaired escape in a tool's JSON) has no UTF-8 form.
+    # It is written as its JSON escape, which reads back as the same string;
+    # raising here let the action run with no record and no gap.
     return json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    ).encode("utf-8", "backslashreplace")
+
+
+def _plain(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """``payload`` as it will read back from disk, so the hash taken now is the
+    hash recomputed later, and nothing a tool passes can fail to serialize."""
+    return json.loads(json.dumps(payload, default=str, skipkeys=True))
 
 
 def compute_hash(record: Dict[str, Any]) -> str:
@@ -141,6 +150,9 @@ def _append(record: Dict[str, Any]) -> Dict[str, Any]:
     # extension detail) — scrub once here, before the record is hashed and
     # signed, since a chained line can never be redacted afterwards.
     record.update(_scrub(record))
+    plain = _plain(record)
+    record.clear()
+    record.update(plain)
     state_file = state_path()
     with _locked(state_file):
         state = _read_state(state_file)
@@ -155,9 +167,7 @@ def _append(record: Dict[str, Any]) -> Dict[str, Any]:
         from prismor.runtime.winutil import replace_retry
         replace_retry(tmp, state_file)
         _signing.sign_record(record)  # no-op without `cryptography`
-        line = json.dumps(
-            record, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        )
+        line = _canonical(record).decode("utf-8")
         first = not trail_path().exists()
         with open(trail_path(), "a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -319,7 +329,7 @@ def append_action_record(
         # (kind/id/attr) — what `when: resource.*` rules were judged against.
         "resource": _scrub(meta.get("resource")) if isinstance(meta, dict) else None,
         "input_summary": _input_summary(view),
-        "evidence_hash": hashlib.sha256(_canonical(view)).hexdigest(),
+        "evidence_hash": hashlib.sha256(_canonical(_plain(view))).hexdigest(),
         "agent_stated_intent": _stated_intent(event),
         # What told the agent to do this, when an extension did (extensions.py).
         "extension_id": ((meta.get("extension") or {}).get("id") if isinstance(meta, dict) else None),
@@ -507,7 +517,10 @@ def verify_trail(
     key; records signed by any *other* key are counted in ``foreign_keys`` —
     a rewritten-and-re-signed history shows up there, not as a sig failure.
     Returns a report dict; ``status`` is ``ok`` | ``gaps`` | ``tampered`` |
-    ``empty``. Gaps mean skipped/missing records (crash and deletion look the
+    ``empty`` | ``unsigned``. ``unsigned`` means the chain is consistent but
+    some records carry no signature although this device can sign: anyone can
+    produce such a chain, so it proves order, not origin. It also covers
+    records written before the signing extra was installed. Gaps mean skipped/missing records (crash and deletion look the
     same locally — an anchored checkpoint disambiguates).
     """
     trail = path or trail_path()
@@ -630,7 +643,9 @@ def verify_trail(
             })
 
     tampered = bool(report["errors"] or report["sig_failures"] or report["foreign_keys"])
-    report["status"] = "tampered" if tampered else ("gaps" if report["gaps"] else "ok")
+    unproven = can_verify and report["unsigned"] > 0
+    report["status"] = ("tampered" if tampered else "gaps" if report["gaps"]
+                        else "unsigned" if unproven else "ok")
     report["ok"] = report["status"] in ("ok", "empty")
     return report
 

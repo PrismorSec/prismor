@@ -322,7 +322,7 @@ Observe mode blocks nothing — except the self-protection rules above. If actio
    ```
 
 2. **Check whether an org policy is in play.** `prismor enroll-status` shows whether this machine is enrolled and which org policy version is cached (the `policy:` line). If it says `Not enrolled`, no org policy can be blocking you — the block comes from the built-in or project rules. If it shows an org and a policy version, the org policy is merged in as an overlay on top of your local rules.
-3. **A revoked device stops getting org policy, but the local rules keep running.** If `enroll-status` says the control plane rejected this device's key, the org overlay no longer applies; the built-in and project rules still run. Re-link with `prismor enroll <token>`, or fully un-enroll with `prismor logout` (step 4).
+3. **A revoked device stops getting org policy, but the local rules keep running.** If `enroll-status` says the control plane rejected this device's key, the org overlay no longer applies; the built-in and project rules still run. A 401 or 403 from anything other than the console (a corporate proxy, a captive portal) does not count: the last org policy keeps applying. Re-link with `prismor enroll <token>`, or fully un-enroll with `prismor logout` (step 4).
 4. **Un-enroll when the org is gone.** You do not need the org, its console, or the old enterprise ID: `prismor logout` is local-only. It deletes the device identity (`~/.prismor/identity.json`), the cached org policy, the telemetry spool, and the heartbeat and scope state. Local protection stays on afterwards.
 
    ```bash

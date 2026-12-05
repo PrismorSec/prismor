@@ -350,6 +350,34 @@ _MARK_RE = re.compile("\x00(\\d+)\x00")
 _MAX_DEPTH = 4
 
 
+_REMOTE_NAME = re.compile(r"-[A-Za-z#]*O[A-Za-z#]*|--remote-name(?:-all)?")
+_NO_FILE = re.compile(r"-[A-Za-z]*O|--output-document|--spider")
+
+
+def _named_by_url(cmd: str, args: List[str]) -> List[str]:
+    """Files a fetch names after its URLs: ``curl -O URL``, and ``wget URL``
+    unless it is told where to write. ponytail: a server-chosen name (``curl
+    -J``, a redirect) is not followed."""
+    if cmd == "curl" and not any(_REMOTE_NAME.fullmatch(a) for a in args):
+        return []
+    if cmd == "wget" and any(_NO_FILE.match(a) for a in args):
+        return []
+    folder = ""
+    names: List[str] = []
+    for a, nxt in zip(args, args[1:] + [""]):
+        if a in ("--output-dir", "--directory-prefix") or (cmd == "wget" and a == "-P"):
+            folder = nxt
+        elif a.startswith(("--output-dir=", "--directory-prefix=")):
+            folder = a.split("=", 1)[1]
+        elif _word(a) and not a.startswith("-") and ("://" in a or "/" in a):
+            path = re.sub(r"^[A-Za-z][\w+.-]*://", "", a)
+            path = re.split(r"[?#]", path, maxsplit=1)[0] if cmd == "curl" else path.split("#", 1)[0]
+            name = path.rsplit("/", 1)[1] if "/" in path else ""
+            if name or cmd == "wget":
+                names.append(name or "index.html")
+    return [os.path.join(folder, n) for n in names]
+
+
 class ShellScan(NamedTuple):
     """What one shell command touches, as resolved artifact keys."""
 
@@ -699,6 +727,8 @@ class _Scanner:
                         skip_next = True
                     elif tok in _SKIP_NEXT:
                         skip_next = True
+                    elif tok == "-O" and cmd == "curl":
+                        pass  # takes no value; see _named_by_url
                     elif tok in _WRITE_FLAGS and cmd in _FETCH_CMDS:
                         seg_writes.add(self.path(nxt))
                         skip_next = True
@@ -712,6 +742,9 @@ class _Scanner:
                         skip_next = True
                     elif _word(tok) and not tok.startswith("-"):
                         positional.append(tok)
+
+                if cmd in _FETCH_CMDS:
+                    seg_writes |= {self.path(n) for n in _named_by_url(cmd, args)}
 
                 # Fetched content reaches this segment from a fetch it runs,
                 # from the pipe, or from a word that expands to one.

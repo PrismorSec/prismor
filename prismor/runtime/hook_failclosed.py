@@ -22,6 +22,26 @@ READ_ONLY_TOOLS = {"Read", "Grep", "Glob", "LS", "view", "read", "read_file", "g
 _JSON_DENY_EXIT0 = ("copilot", "qwen", "antigravity")
 
 
+def _org_enforces(agent: str) -> bool:
+    """Does the org policy force enforce over this hook's ``--mode observe``?
+
+    Read from the note ``remote_policy`` leaves after each policy load, because
+    nothing else of the package may work here. ponytail: one mode per device, so
+    a crash also denies in a personal repo the org policy does not cover.
+    """
+    home = os.environ.get("PRISMOR_HOME") or os.path.join("~", ".prismor")
+    for d in (os.path.expanduser(home), "/etc/prismor", "/Library/Application Support/Prismor",
+              "C:\\ProgramData\\Prismor"):
+        try:
+            with open(os.path.join(d, "remote-policy.mode.json"), encoding="utf-8") as f:
+                note = json.load(f)
+            if note.get("mode") == "enforce" or note["agents"].get(agent) == "enforce":
+                return True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return False
+
+
 def handle_crash(rest: List[str], crash: BaseException, data: Optional[str] = None) -> None:
     """Turn a crash into a deny when the hook enforces. Always raises SystemExit.
 
@@ -42,6 +62,8 @@ def handle_crash(rest: List[str], crash: BaseException, data: Optional[str] = No
         payload = {}
     agent = rest[rest.index("--agent") + 1] if "--agent" in rest[:-1] else ""
     mode = rest[rest.index("--mode") + 1] if "--mode" in rest[:-1] else "observe"
+    if mode != "enforce" and _org_enforces(agent):
+        mode = "enforce"
     event = str(payload.get("hook_event_name") or payload.get("hookEventName")
                 or payload.get("event")
                 or (rest[rest.index("--event") + 1] if "--event" in rest[:-1] else "")).lower()
