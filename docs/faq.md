@@ -276,7 +276,7 @@ prismor discover agents   # agents on this machine that Prismor does not cover
 
 Hooks can be installed for Claude Code, Codex, Grok Build (Cursor), Windsurf, Copilot,
 Gemini CLI, OpenClaw, Hermes, Grok Build CLI, Kiro, Crush, OpenHands, Qwen Code, Continue,
-Goose, OpenCode and Antigravity. Add one with:
+Goose, OpenCode, Antigravity and Muse Code. Add one with:
 
 ```bash
 prismor install-hooks --agent cursor

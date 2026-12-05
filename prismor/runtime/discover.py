@@ -148,6 +148,7 @@ _AGENT_BINARIES: Dict[str, Tuple[str, ...]] = {
     "kiro": ("kiro",),
     "crush": ("crush",),
     "qwen": ("qwen",),
+    "muse": ("muse",),
     "goose": ("goose",),
     "continue": ("cn",),
 }

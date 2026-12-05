@@ -37,6 +37,7 @@ _Generated from `prismor/runtime/integrations/registry.yaml` — do not edit by 
 | Crush (Charmbracelet) | coding-agent | hook-config | ✅ | `exit-2` | `shell`, `file_read`, `file_write`, `network`, `tool_result` |
 | OpenHands | coding-agent | hook-config | ✅ | `exit-2` | `prompt`, `shell`, `file_read`, `file_write`, `tool_result` |
 | Qwen Code (Alibaba) | coding-agent | hook-config | ✅ | `json-permission` | `prompt`, `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| Muse Code (Meta) | coding-agent | hook-config | ✅ | `json-permission` | — |
 | Continue CLI | coding-agent | hook-config | ✅ | `exit-2` | `prompt`, `shell`, `file_read`, `file_write`, `network` |
 | Goose (Agentic AI Foundation) | coding-agent | hook-config | ✅ | `exit-2` | `prompt`, `shell`, `file_write`, `tool_result` |
 | Gemini CLI (Google) | coding-agent | hook-config | ✅ | `exit-2` | `prompt`, `memory`, `shell`, `file_read`, `file_write`, `network`, `tool_result` |

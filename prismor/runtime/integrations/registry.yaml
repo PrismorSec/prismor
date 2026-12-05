@@ -295,6 +295,20 @@ agents:
       disable: "coreTools / excludeTools"
       notes: "from docs, not live-tested"
 
+  - id: muse
+    name: Muse Code (Meta)
+    kind: coding-agent
+    surface: hook-config
+    status: shipped
+    config_paths: { project: ".muse/hooks.json", user: "~/.config/muse/settings.json" }
+    events: [UserPromptSubmit, PreToolUse, PostToolUse]
+    event_types: [prompt, subagent_spawn, shell, file_read, file_write, network, tool_result]
+    blocking: json-permission
+    normalizer: _normalize_muse
+    sweep_dir: "~/.config/muse/"
+    notes: "Claude-shaped hooks and payloads. Verified live on muse 0.2.1 (2026-12-05): both config files load the nested matcher + hooks[] shape, and SessionStart/UserPromptSubmit payloads carry hook_event_name, session_id, turn_id, cwd, permission_mode. Deny is the nested hookSpecificOutput.permissionDecision envelope, read from the binary's own output validator: a deny needs a non-empty permissionDecisionReason, and a bare allow (no updatedInput) is rejected, so Prismor only prints allow alongside a rewrite. Tool ids come from the binary (bash, read_file, write_file, edit_file, apply_patch, search, web_fetch, subagent_spawn, mcp__*). A PreToolUse block has not been seen live yet: the test account's tool-using turns got HTTP 402 from Meta. settings.json must keep schema_version 1. Project hooks run only in a trusted workspace. Hooks run outside Muse's sandbox."
+    sources: ["https://dev.meta.ai/docs/muse-code/extending.md", "https://dev.meta.ai/docs/muse-code/configuration.md", "https://github.com/Ar9av/agent-manual/blob/main/tools/muse-code/README.md"]
+
   - id: continue
     name: Continue CLI
     kind: coding-agent

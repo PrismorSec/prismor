@@ -31,8 +31,9 @@ model:
 | Claude Code | yes | yes |
 | Codex | no SessionStart hook, so sent on the first prompt | yes |
 | Qwen Code | not installed, so sent on the first prompt | yes |
+| Muse Code | not installed, so sent on the first prompt | yes |
 
-Claude Code is verified end to end. Codex and Qwen Code get the same
+Claude Code is verified end to end. Codex, Qwen Code and Muse Code get the same
 `additionalContext` hook output but have not yet been verified in a live
 session.
 

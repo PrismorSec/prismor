@@ -158,7 +158,7 @@ def _sandbox_process_env() -> None:
 _REAL_AGENT_CONFIGS = (
     ".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json",
     ".codex/config.toml", ".cursor/hooks.json", ".gemini/settings.json",
-    ".qwen/settings.json", ".copilot/hooks.json",
+    ".qwen/settings.json", ".copilot/hooks.json", ".config/muse/settings.json",
 )
 _REAL_CONFIG_SNAPSHOT: Dict[Path, Optional[bytes]] = {}
 _REAL_HOMES_VAR = "_PYTEST_REAL_HOMES"

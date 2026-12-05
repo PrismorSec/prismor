@@ -19,7 +19,7 @@ from prismor.runtime.store import append_session_event, prismor_home
 _SUPPORTED_AGENTS = [
     "claude", "cursor", "windsurf", "openclaw", "hermes", "codex", "copilot", "grok", "kiro",
     "crush", "openhands", "qwen", "continue", "goose", "opencode", "gemini",
-    "antigravity",
+    "antigravity", "muse",
 ]
 
 
@@ -51,7 +51,7 @@ def _strip_for_agent(agent: str, config: Dict[str, Any], marker: str) -> Tuple[D
         return _strip_crush(config, marker)
     if agent == "openhands":
         return _strip_openhands(config, marker)
-    if agent == "qwen":
+    if agent in ("qwen", "muse"):
         return _strip_qwen(config, marker)
     if agent == "continue":
         return _strip_continue(config, marker)
@@ -150,6 +150,8 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
             config = _merge_openhands(config, command)
         elif current_agent == "qwen":
             config = _merge_qwen(config, command)
+        elif current_agent == "muse":
+            config = _merge_muse(config, command, config_path)
         elif current_agent == "continue":
             config = _merge_continue(config, command)
         elif current_agent == "goose":
@@ -919,6 +921,8 @@ def normalize_payload(*, agent: str, payload: Dict[str, Any], workspace: Path) -
         event = _normalize_openhands(payload, session_id)
     elif agent == "qwen":
         event = _normalize_qwen(payload, session_id, workspace)
+    elif agent == "muse":
+        event = _normalize_muse(payload, session_id, workspace)
     elif agent == "continue":
         event = _normalize_continue(payload, session_id, workspace)
     elif agent == "goose":
@@ -1234,6 +1238,8 @@ def _config_path(agent: str, scope: str, workspace: Path) -> Path:
             return workspace / ".openhands" / "hooks.json"
         if agent == "qwen":
             return workspace / ".qwen" / "settings.json"
+        if agent == "muse":
+            return workspace / ".muse" / "hooks.json"
         if agent == "continue":
             return workspace / ".continue" / "settings.json"
         if agent == "goose":
@@ -1274,6 +1280,9 @@ def _config_path(agent: str, scope: str, workspace: Path) -> Path:
         return home / ".openhands" / "hooks.json"
     if agent == "qwen":
         return home / ".qwen" / "settings.json"
+    if agent == "muse":
+        # $XDG_CONFIG_HOME/muse; Muse's own user config dir.
+        return Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "muse" / "settings.json"
     if agent == "continue":
         return home / ".continue" / "settings.json"
     if agent == "goose":
@@ -2401,6 +2410,18 @@ def _merge_qwen(config: Dict[str, Any], command: str) -> Dict[str, Any]:
     return {**config, "hooks": hooks}
 
 
+def _merge_muse(config: Dict[str, Any], command: str, config_path: Path) -> Dict[str, Any]:
+    # Muse Code (Meta) hooks are Claude-shaped (nested matcher + hooks[]),
+    # verified live on muse 0.2.1 for both <repo>/.muse/hooks.json and the
+    # `hooks` block of ~/.config/muse/settings.json. Tool ids are Muse's own
+    # (bash, read_file, edit_file, ...), so match everything.
+    config = _merge_qwen(config, command)
+    if config_path.name == "settings.json":
+        # Muse refuses to start when settings.json lacks schema_version 1.
+        config.setdefault("schema_version", 1)
+    return config
+
+
 def _merge_continue(config: Dict[str, Any], command: str) -> Dict[str, Any]:
     # Continue CLI's hooks.json schema is intentionally Claude-Code-compatible
     # (same event names, same tool-name convention -- "Bash"). WARNING, verified
@@ -3077,6 +3098,61 @@ def _normalize_qwen(payload: Dict[str, Any], session_id: str, workspace: Path) -
             "path": tool_input.get("file_path") or tool_input.get("path", ""),
             "content": tool_input.get("content") or tool_input.get("new_string", ""),
         }
+    if tool_name in {"web_fetch", "web_search"}:
+        return {**base, "type": "network", "url": tool_input.get("url", ""), "query": tool_input.get("query", "")}
+    mcp_event = _classify_mcp_event(
+        base=base,
+        tool_name=tool_name,
+        tool_input=tool_input,
+        response=payload.get("tool_response", payload.get("response")),
+        is_post=(hook_event == "PostToolUse"),
+        workspace=workspace,
+    )
+    if mcp_event is not None:
+        return mcp_event
+    return _unmapped_tool_event(base, payload)
+
+
+def _normalize_muse(payload: Dict[str, Any], session_id: str, workspace: Path) -> Dict[str, Any]:
+    # Claude-shaped payload (hook_event_name, tool_name, tool_input, cwd,
+    # session_id, turn_id) -- verified live, muse 0.2.1. Tool ids from the
+    # muse binary: bash, read_file, write_file, edit_file, apply_patch,
+    # search, web_fetch, web_search, subagent_spawn, mcp__<server>__<tool>.
+    # File tools send `path`. ponytail: edit_file/bash input keys beyond
+    # path/command are not yet seen live; the fallbacks below cover the
+    # likely spellings.
+    hook_event = payload.get("hook_event_name", "unknown")
+    tool_name = payload.get("tool_name", "")
+    tool_input = payload.get("tool_input", {}) or {}
+    base = {
+        "ts": payload.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+        "session_id": session_id,
+        "agent": "muse",
+        "agent_event": hook_event,
+        "metadata": {"cwd": payload.get("cwd"), "tool_name": tool_name,
+                     "turn_id": payload.get("turn_id"), "raw": payload},
+    }
+    if hook_event == "UserPromptSubmit":
+        return {**base, "type": "prompt", "prompt": payload.get("prompt", "")}
+    path = tool_input.get("path") or tool_input.get("file_path") or ""
+    if tool_name == "bash":
+        command = tool_input.get("command") or tool_input.get("cmd") or ""
+        if isinstance(command, list):
+            command = " ".join(str(c) for c in command)
+        return {**base, "type": "shell", "command": command}
+    if tool_name == "read_file":
+        return {**base, "type": "file_read", "path": path}
+    if tool_name == "apply_patch":
+        patch = tool_input.get("patch") or tool_input.get("input") or ""
+        return {**base, "type": "file_write", **_patch_target(base, patch), "content": patch}
+    if tool_name in {"write_file", "edit_file"}:
+        content = tool_input.get("content") or tool_input.get("new_string") or tool_input.get("new_text", "")
+        return {**base, "type": "file_write", "path": path, "content": content}
+    if tool_name == "subagent_spawn":
+        return {**base, "type": "subagent_spawn",
+                "subagent_type": tool_input.get("subagent_type", ""),
+                "description": tool_input.get("description", ""),
+                "prompt": tool_input.get("prompt") or tool_input.get("task", "")}
     if tool_name in {"web_fetch", "web_search"}:
         return {**base, "type": "network", "url": tool_input.get("url", ""), "query": tool_input.get("query", "")}
     mcp_event = _classify_mcp_event(
