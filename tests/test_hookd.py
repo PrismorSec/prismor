@@ -1,9 +1,10 @@
-"""The opt-in warm hook server (prismor/runtime/hookd.py).
+"""The warm hook server (prismor/runtime/hookd.py), on by default on POSIX.
 
 Same payloads through the server and in-process must give the same exit code,
 output, findings and audit records; anything wrong with the server must fall
 back to in-process screening; a policy edit applies on the next call.
 """
+import contextlib
 import glob
 import hashlib
 import hmac
@@ -59,8 +60,7 @@ class Box:
         env.pop("PYTHONPATH", None)
         env.update(PRISMOR_HOME=str(self.home), PRISMOR_SECRETS_DIR=str(self.home / "secrets"),
                    PRISMOR_WORKSPACE=str(self.ws), HOME=str(self.home))
-        if hookd:
-            env["PRISMOR_HOOKD"] = "1"
+        env["PRISMOR_HOOKD"] = "1" if hookd else "0"
         self.env = env
         from prismor.runtime import hooks
         self.shim = self.home / "hook-dispatch.py"
@@ -121,12 +121,31 @@ class Box:
             shutil.rmtree(self.ws, ignore_errors=True)
 
 
+# A server exits when a module it loaded changes on disk, and every xdist
+# worker's server loads the same checkout: the test that bumps an mtime takes
+# this lock exclusively so it cannot stop another test's server mid-test.
+_CODE_LOCK = Path(tempfile.gettempdir()) / "prismor-test-hookd-code.lock"
+
+
+@contextlib.contextmanager
+def _code_lock(mode):
+    import fcntl
+    with open(_CODE_LOCK, "a") as fh:
+        fcntl.flock(fh, mode)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 @pytest.fixture
 def served():
-    box = Box(hookd=True)
-    box.wait_for_server()
-    yield box
-    box.close()
+    import fcntl
+    with _code_lock(fcntl.LOCK_SH):
+        box = Box(hookd=True)
+        box.wait_for_server()
+        yield box
+        box.close()
 
 
 def test_mac_is_hmac_sha256():
@@ -208,7 +227,18 @@ def test_a_bad_server_falls_back_to_in_process_screening(served, reply):
         srv.close()
 
 
-def test_server_exits_when_its_code_changes(served):
+def test_server_exits_when_its_code_changes():
+    import fcntl
+    with _code_lock(fcntl.LOCK_EX):
+        served = Box(hookd=True)
+        try:
+            served.wait_for_server()
+            _check_server_exits_on_code_change(served)
+        finally:
+            served.close()
+
+
+def _check_server_exits_on_code_change(served):
     path = served.socket_path()
     mod = REPO / "prismor" / "runtime" / "perf.py"
     st = os.stat(mod)
@@ -223,14 +253,53 @@ def test_server_exits_when_its_code_changes(served):
         os.utime(mod, ns=(st.st_atime_ns, st.st_mtime_ns))
 
 
-def test_off_by_default_and_never_on_windows(monkeypatch):
+def test_on_by_default_off_with_zero_and_never_on_windows(monkeypatch):
     from prismor.runtime import hookd
     monkeypatch.delenv("PRISMOR_HOOKD", raising=False)
+    assert hookd.enabled()
+    monkeypatch.setenv("PRISMOR_HOOKD", "1")
+    assert hookd.enabled()
+    monkeypatch.setenv("PRISMOR_HOOKD", "0")
+    assert not hookd.enabled()
     monkeypatch.setattr(sys, "argv", ["x", "hook-dispatch"])
     assert hookd.run_client() is None
-    monkeypatch.setenv("PRISMOR_HOOKD", "1")
+    monkeypatch.delenv("PRISMOR_HOOKD")
     monkeypatch.delattr(os, "fork")
+    assert not hookd.enabled()
     assert hookd.run_client() is None
+
+
+@pytest.mark.parametrize("env,want", [
+    ({}, 10.0),                                              # default 8 s budget + 2 s
+    ({"PRISMOR_HOOK_BUDGET_MS": "3000"}, 5.0),
+    ({"PRISMOR_HOOK_BUDGET_MS": "0"}, 15.0),                 # watchdog off: the old fixed wait
+    ({"PRISMOR_HOOK_BUDGET_MS": "junk"}, 10.0),
+    ({"PRISMOR_HOOKD_TIMEOUT": "0.5", "PRISMOR_HOOK_BUDGET_MS": "3000"}, 0.5),
+])
+def test_reply_wait_follows_the_hook_budget(monkeypatch, env, want):
+    """A served call must give up in time for the in-process fallback to
+    answer inside the agent's own hook timeout (15 s for some agents)."""
+    from prismor.runtime import hookd
+    for k in ("PRISMOR_HOOK_BUDGET_MS", "PRISMOR_HOOKD_TIMEOUT"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    assert hookd._reply_timeout() == want
+
+
+def test_default_launcher_uses_the_server_without_the_env_var():
+    """The generated launcher serves calls with PRISMOR_HOOKD unset."""
+    import fcntl
+    with _code_lock(fcntl.LOCK_SH):
+        box = Box(hookd=False)
+        box.env.pop("PRISMOR_HOOKD")
+        try:
+            box.wait_for_server()
+            r = box.run(1, "PreToolUse", "Read", {"file_path": "README.md"}, script=box.client)
+            assert r.returncode != 99, "not served"
+            assert box.socket_path()
+        finally:
+            box.close()
 
 
 def test_only_hook_dispatch_is_served(served):
