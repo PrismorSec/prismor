@@ -1,6 +1,6 @@
 """Shared tool-call evaluation pipeline.
 
-Every adapter — coding-agent hooks (``cli.py hook-dispatch``), in-process
+Every adapter — coding-agent hooks (``hook_dispatch.py``), in-process
 framework SDK adapters (``adapters/``), and the MCP proxy — funnels a single
 normalized event through :func:`evaluate_tool_call`. It runs the policy engine,
 session-scoped rules, IAM, cross-call learning correlation, persists the event,
@@ -703,7 +703,7 @@ def evaluate_tool_call(
         sys.stderr.write(f"[prismor] agent control error: {_exc}\n")
 
     # Only the current event drives the real-time decision (stale prior findings
-    # must not block an unrelated event — see cli.py hook-dispatch rationale).
+    # must not block an unrelated event — see hook_dispatch.py rationale).
     # Timed from here through exemptions: the guard-evaluation duration reported
     # in telemetry (excludes session persistence/analysis above).
     perf.lap("agent_control")

@@ -105,7 +105,6 @@ from prismor.runtime.analysis import (  # noqa: F401  (re-exported: callers impo
 from prismor.runtime.feed import load_feed, match_advisories
 from prismor.runtime.hooks import _SUPPORTED_AGENTS, HookConfigError, install_hooks, normalize_payload, uninstall_hooks
 from prismor.runtime.policy_engine import PolicyEngine, drop_post_twin_findings, validate_policy
-from prismor.runtime.runtime import evaluate_tool_call
 from prismor.runtime import hook_dispatch as _hook_dispatch
 from prismor.runtime.hook_dispatch import (  # noqa: F401  (re-exported: callers import these from cli)
     _CURSOR_ASK_EVENTS, _HOOK_CLAIM_WINDOW_S, _MEMORY_POISONING_NOTICE, _SIBLING_EVENT_WAIT_S,

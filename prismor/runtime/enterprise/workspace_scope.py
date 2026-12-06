@@ -17,7 +17,7 @@ security followed:
 
 Concretely, "managed" gates two things at the runtime: the org policy overlay
 merge (see policy_engine) — which also carries the org telemetry sink — and the
-per-call heartbeat (see cli hook-dispatch). Personal workspaces therefore emit
+per-call heartbeat (see hook_dispatch.py). Personal workspaces therefore emit
 no findings, no volume, and apply no org policy; the org never sees them.
 
 **Deployed workloads.** Scope is inferred from the git remote, which a container
