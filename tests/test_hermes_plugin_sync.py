@@ -23,9 +23,10 @@ def test_install_writes_the_entry_module_as_the_plugin(tmp_path, monkeypatch):
 
 def test_plugin_module_does_not_import_prismor():
     tree = ast.parse((CLOAKING / "hermes_plugin_entry.py").read_text(encoding="utf-8"))
-    top_level = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
-    names = [a.name for n in top_level if isinstance(n, ast.Import) for a in n.names]
-    names += [n.module or "" for n in top_level if isinstance(n, ast.ImportFrom)]
+    # Every import, including ones inside functions: those fail at call time.
+    nodes = list(ast.walk(tree))
+    names = [a.name for n in nodes if isinstance(n, ast.Import) for a in n.names]
+    names += [n.module or "" for n in nodes if isinstance(n, ast.ImportFrom)]
     assert not [n for n in names if n.split(".")[0] == "prismor"]
 
 

@@ -1188,15 +1188,16 @@ def _remove_codex_requirements(path: Path) -> bool:
 _PLUGIN_DIR_NAME = "prismor"
 _OPENCODE_PLUGIN_FILE = "prismor.js"
 
-# agent -> (path under the workspace, path under the home directory).
-_HOOK_CONFIG_PATHS: Dict[str, Tuple[str, str]] = {
+# agent -> (path under the workspace, path under the home directory). A home
+# path of None is resolved in _config_path from the agent's own home variable.
+_HOOK_CONFIG_PATHS: Dict[str, Tuple[str, Optional[str]]] = {
     "claude": (".claude/settings.json", ".claude/settings.json"),
     "cursor": (".cursor/hooks.json", ".cursor/hooks.json"),
     "openclaw": (f".openclaw/extensions/{_PLUGIN_DIR_NAME}/index.js",) * 2,
     # Global: under _hermes_home().
-    "hermes": (f".hermes/plugins/{_PLUGIN_DIR_NAME}/__init__.py",) * 2,
+    "hermes": (f".hermes/plugins/{_PLUGIN_DIR_NAME}/__init__.py", None),
     # Global: Codex's config lives in $CODEX_HOME (#539), not always ~/.codex.
-    "codex": (".codex/hooks.json", ".codex/hooks.json"),
+    "codex": (".codex/hooks.json", None),
     # Copilot loads only .github/hooks/*.json and ~/.copilot/hooks/*.json;
     # the old .github/copilot/hooks.json + ~/.copilot/hooks.json were never read (#481).
     "copilot": (".github/hooks/prismor.json", ".copilot/hooks/prismor.json"),
@@ -1210,7 +1211,7 @@ _HOOK_CONFIG_PATHS: Dict[str, Tuple[str, str]] = {
     "openhands": (".openhands/hooks.json", ".openhands/hooks.json"),
     "qwen": (".qwen/settings.json", ".qwen/settings.json"),
     # Global: $XDG_CONFIG_HOME/muse, Muse's own user config dir.
-    "muse": (".muse/hooks.json", ".config/muse/settings.json"),
+    "muse": (".muse/hooks.json", None),
     "continue": (".continue/settings.json", ".continue/settings.json"),
     "goose": (".agents/plugins/prismor/hooks/hooks.json",) * 2,
     # OpenCode auto-loads every JS/TS module in .opencode/plugins/.
