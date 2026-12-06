@@ -103,7 +103,7 @@ class TestCredential(UnlockTestCase):
 
     def test_forgetting_the_password_closes_any_open_window(self):
         unlock.set_password(PASSWORD)
-        unlock.open_window(workspace=self.workspace)
+        unlock.open_window(password=PASSWORD, workspace=self.workspace)
         self.assertTrue(unlock.is_open(self.workspace))
         unlock.clear_password()
         self.assertFalse(unlock.is_open(self.workspace))
@@ -119,18 +119,18 @@ class TestWindow(UnlockTestCase):
         self.assertFalse(unlock.is_open(self.workspace))
 
     def test_opens_and_closes(self):
-        unlock.open_window(workspace=self.workspace)
+        unlock.open_window(password=PASSWORD, workspace=self.workspace)
         self.assertTrue(unlock.is_open(self.workspace))
         self.assertTrue(unlock.close_window())
         self.assertFalse(unlock.is_open(self.workspace))
 
     def test_default_window_is_three_minutes(self):
-        unlock.open_window(workspace=self.workspace)
+        unlock.open_window(password=PASSWORD, workspace=self.workspace)
         self.assertLessEqual(unlock.remaining_seconds(self.workspace), 180)
         self.assertGreater(unlock.remaining_seconds(self.workspace), 170)
 
     def test_expiry_heals_itself(self):
-        unlock.open_window(duration_seconds=60, workspace=self.workspace)
+        unlock.open_window(password=PASSWORD, duration_seconds=60, workspace=self.workspace)
         with mock.patch.object(unlock, "_now", return_value=unlock.time.time() + 3600):
             self.assertFalse(unlock.is_open(self.workspace))
         self.assertFalse(
@@ -139,7 +139,7 @@ class TestWindow(UnlockTestCase):
         )
 
     def test_window_is_scoped_to_its_workspace(self):
-        unlock.open_window(workspace=self.workspace)
+        unlock.open_window(password=PASSWORD, workspace=self.workspace)
         self.assertFalse(unlock.is_open(Path(tempfile.mkdtemp())))
 
     def test_forged_marker_is_rejected(self):
@@ -152,14 +152,14 @@ class TestWindow(UnlockTestCase):
 
     def test_tampering_with_the_expiry_is_rejected(self):
         import json
-        unlock.open_window(duration_seconds=60, workspace=self.workspace)
+        unlock.open_window(password=PASSWORD, duration_seconds=60, workspace=self.workspace)
         record = json.loads(unlock.grant_path().read_text())
         record["until"] = "2999-01-01T00:00:00Z"  # keep the old MAC
         unlock.grant_path().write_text(json.dumps(record))
         self.assertFalse(unlock.is_open(self.workspace))
 
     def test_grant_does_not_survive_a_password_change(self):
-        unlock.open_window(workspace=self.workspace)
+        unlock.open_window(password=PASSWORD, workspace=self.workspace)
         unlock.set_password("a different password", current=PASSWORD)
         self.assertFalse(
             unlock.is_open(self.workspace),
@@ -167,7 +167,7 @@ class TestWindow(UnlockTestCase):
         )
 
     def test_window_cannot_exceed_the_maximum(self):
-        unlock.open_window(duration_seconds=99999, workspace=self.workspace)
+        unlock.open_window(password=PASSWORD, duration_seconds=99999, workspace=self.workspace)
         self.assertLessEqual(unlock.remaining_seconds(self.workspace), unlock.MAX_WINDOW_SECONDS)
 
     def test_a_correctly_signed_but_over_long_window_is_rejected(self):
@@ -202,7 +202,7 @@ class TestOrgControls(UnlockTestCase):
         self._patch.start()
 
     def test_org_can_disable_self_edit_entirely(self):
-        unlock.open_window(workspace=self.workspace)
+        unlock.open_window(password=PASSWORD, workspace=self.workspace)
         self._org({"enabled": False})
         self.assertTrue(unlock.org_self_edit_disabled())
         self.assertFalse(
@@ -212,7 +212,7 @@ class TestOrgControls(UnlockTestCase):
 
     def test_org_caps_the_window(self):
         self._org({"enabled": True, "window_seconds": 60})
-        unlock.open_window(duration_seconds=600, workspace=self.workspace)
+        unlock.open_window(password=PASSWORD, duration_seconds=600, workspace=self.workspace)
         self.assertLessEqual(unlock.remaining_seconds(self.workspace), 60)
 
     def test_org_silence_leaves_local_settings_alone(self):
@@ -229,7 +229,7 @@ class TestSelfEditGate(UnlockTestCase):
     def setUp(self):
         super().setUp()
         unlock.set_password(PASSWORD)
-        unlock.open_window(workspace=self.workspace)
+        unlock.open_window(password=PASSWORD, workspace=self.workspace)
 
     def test_self_protection_rules_stay_refused_inside_an_open_window(self):
         from prismor.runtime import allow

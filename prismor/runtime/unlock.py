@@ -18,12 +18,12 @@ instead of quietly becoming a permanent hole (the same self-healing shape as
 ``pause.py``).
 
 **What this is and isn't.** The agent runs as the same user as the human, so
-file permissions stop nothing on their own and the grant MAC below is a
-speed bump, not a wall. The real boundary is that agent actions go through
-hooks, so the credential is unreadable to the agent (reading it is itself a
-blocked route) and the grant only means anything to code running on the hook
-path. An agent that bypasses hooks entirely was never governed by Prismor and
-is not governed by this either.
+file permissions stop nothing on their own. Grants are signed with a key
+derived from the password, so reading the credential is not enough to forge
+one; but a same-user writer could still replace the credential with a
+password of its own. `prismor unlock --harden` closes that: it anchors the
+public key in a root-owned file (one sudo), and from then on only that key
+counts. Without the anchor the boundary is the hook, as before.
 """
 from __future__ import annotations
 
@@ -152,8 +152,9 @@ def set_password(
     """Store the unlock credential.
 
     ``system=True`` records that unlocking should be verified against the
-    operating system's own account password instead — nothing derived from a
-    password is stored in that case, because there is nothing we should keep.
+    operating system's own account password instead — no password hash is
+    stored in that case, because there is nothing we should keep. Pass the OS
+    password as ``password`` anyway: it seeds the grant-signing key (below).
 
     Changing a credential that already exists requires ``current`` to verify
     against it. Setting the *first* credential needs no proof — there is no
@@ -183,6 +184,8 @@ def set_password(
             "salt": base64.b64encode(salt).decode(),
             "hash": base64.b64encode(_derive(password, salt)).decode(),
         })
+    if password:
+        _add_signing_key(record, password)
     _write_private(credential_path(), record)
     return record
 
@@ -262,8 +265,12 @@ def _verify_system_password(password: str) -> bool:
     return False
 
 
-def verify(password: str) -> Tuple[bool, str]:
-    """(ok, message). Never raises."""
+def verify(password: str, *, against_anchor: bool = True) -> Tuple[bool, str]:
+    """(ok, message). Never raises.
+
+    ``against_anchor=False`` checks the credential alone; only ``harden()``
+    uses it, to repair a stale anchor, and that path is gated by sudo.
+    """
     rec = _read(credential_path())
     if not rec or rec.get("schema") != _CRED_SCHEMA:
         return False, "No unlock password is set. Run: prismor unlock --set-password"
@@ -282,8 +289,212 @@ def verify(password: str) -> Tuple[bool, str]:
         except (KeyError, ValueError, TypeError):
             return False, "The unlock credential is unreadable. Re-run: prismor unlock --set-password"
 
+    # Once the signing key is anchored under root, the anchor is the authority
+    # on which password is the operator's: a credential file the agent rewrote
+    # for a password it knows still hashes fine, but derives the wrong key.
+    if (ok and against_anchor and anchored_public_key() is not None
+            and _public_key_for(password, rec) != anchored_public_key()):
+        _record_attempt(False)
+        return False, ("That password doesn't match your hardened unlock key. If you just changed "
+                       "it, update the anchor with: prismor unlock --harden")
+
     _record_attempt(ok)
     return (True, "") if ok else (False, "That password is not right.")
+
+
+# ── signing key + root anchor ────────────────────────────────────────────────
+#
+# Grants and floor-off records are Ed25519-signed with a key derived from the
+# unlock password, so writing one takes the password, not just a read of
+# unlock.json. That alone doesn't stop a same-user writer who replaces
+# unlock.json with a password of its own. The anchor does: `prismor unlock
+# --harden` copies the public key, once, into a root-owned file. From then on
+# only that key counts, and changing it takes sudo. Daily `prismor unlock`
+# still asks for the Prismor password only.
+
+# Constant on purpose: an anchor location an env var could move is no anchor.
+_ANCHOR_DIR = Path("/etc/prismor-unlock")
+_TRUSTED_UID = 0
+
+
+def _sign_seed(password: str, rec: Dict[str, Any]) -> Optional[bytes]:
+    try:
+        salt = base64.b64decode(rec["sign_salt"])
+    except (KeyError, ValueError, TypeError):
+        return None
+    return hashlib.scrypt(
+        ("prismor-unlock-sign:" + password).encode("utf-8"), salt=salt,
+        n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=32,
+    )
+
+
+def _private_key(password: str, rec: Dict[str, Any]):
+    seed = _sign_seed(password, rec)
+    if seed is None:
+        return None
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    return Ed25519PrivateKey.from_private_bytes(seed)
+
+
+def _public_key_for(password: str, rec: Dict[str, Any]) -> Optional[str]:
+    key = _private_key(password, rec)
+    if key is None:
+        return None
+    from cryptography.hazmat.primitives import serialization
+    raw = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return raw.hex()
+
+
+def _add_signing_key(rec: Dict[str, Any], password: str) -> None:
+    rec["sign_salt"] = base64.b64encode(secrets.token_bytes(16)).decode()
+    rec["sign_pub"] = _public_key_for(password, rec)
+
+
+def anchor_path() -> Optional[Path]:
+    """Where this user's anchored public key lives; None where unsupported."""
+    if sys.platform == "win32" or not hasattr(os, "getuid"):
+        return None
+    return _ANCHOR_DIR / f"{os.getuid()}.pub"
+
+
+def _root_only(path: Path) -> bool:
+    """True when ``path`` and every directory above it are owned by root and
+    writable by nobody else — so nothing running as the user could have put
+    it there or swapped a parent out from under it."""
+    try:
+        p = path.resolve(strict=True)
+        for part in (p, *p.parents):
+            st = os.stat(part)
+            if st.st_uid != _TRUSTED_UID or st.st_mode & 0o022:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+_UNTRUSTED_ANCHOR = "!untrusted"
+
+
+def anchored_public_key() -> Optional[str]:
+    """The root-anchored public key (hex), None when not hardened.
+
+    An anchor file that exists but isn't root-only returns a sentinel no key
+    matches, so a tampered anchor fails closed instead of reading as absent.
+    """
+    p = anchor_path()
+    if p is None or not os.path.lexists(p):
+        return None
+    if not _root_only(p):
+        return _UNTRUSTED_ANCHOR
+    try:
+        text = p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return _UNTRUSTED_ANCHOR
+    return text if re.fullmatch(r"[0-9a-f]{64}", text) else _UNTRUSTED_ANCHOR
+
+
+def trusted_public_key() -> Optional[str]:
+    """The key grants and floor-off records must be signed with, or None for
+    a legacy credential that has no signing key yet (MAC only)."""
+    anchored = anchored_public_key()
+    if anchored is not None:
+        return anchored
+    rec = _read(credential_path()) or {}
+    pub = rec.get("sign_pub")
+    return pub if isinstance(pub, str) and pub else None
+
+
+def sign(payload: Dict[str, Any], password: str) -> str:
+    """Sign ``payload`` with the operator's key. PermissionError if the
+    password doesn't derive the trusted key."""
+    rec = _read(credential_path()) or {}
+    key = _private_key(password or "", rec)
+    if key is None or _public_key_for(password, rec) != trusted_public_key():
+        raise PermissionError("That is not the Prismor unlock password.")
+    return key.sign(_canonical(payload)).hex()
+
+
+def signature_ok(payload: Dict[str, Any], sig: Any, pub: str) -> bool:
+    if not isinstance(sig, str) or pub == _UNTRUSTED_ANCHOR:
+        return False
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub)).verify(bytes.fromhex(sig), _canonical(payload))
+        return True
+    except Exception:
+        return False
+
+
+def _canonical(payload: Dict[str, Any]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+
+
+def ensure_signing_key(password: str) -> bool:
+    """Give a pre-signing credential its signing key. The password must have
+    just verified. True when the credential changed."""
+    rec = _read(credential_path())
+    if not rec or rec.get("sign_pub"):
+        return False
+    _add_signing_key(rec, password)
+    _write_private(credential_path(), rec)
+    return True
+
+
+def harden_offered() -> bool:
+    return bool((_read(credential_path()) or {}).get("harden_offered"))
+
+
+def mark_harden_offered() -> None:
+    rec = _read(credential_path())
+    if rec:
+        rec["harden_offered"] = True
+        _write_private(credential_path(), rec)
+
+
+def sudo_needs_password() -> bool:
+    """False when sudo runs without a password — then anything running as
+    the user, the agent included, can rewrite the anchor too."""
+    try:
+        return subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=10).returncode != 0
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
+def harden(password: str) -> Tuple[bool, str]:
+    """Anchor the signing key under root (prompts for sudo). (ok, message)."""
+    p = anchor_path()
+    if p is None:
+        return False, "Hardening needs a root-owned location; it isn't available on this platform yet."
+    # Checked against the credential only, not the anchor: this is also how a
+    # stale anchor gets repaired (a cancelled re-anchor, a changed OS
+    # password). sudo below is the gate that matters.
+    ok, msg = verify(password, against_anchor=False)
+    if not ok:
+        return False, msg
+    rec = _read(credential_path()) or {}
+    pub = _public_key_for(password, rec)
+    if not pub or pub != rec.get("sign_pub"):
+        # No key yet, or the OS password behind a system-method credential
+        # changed: derive a fresh key from the password that just verified.
+        _add_signing_key(rec, password)
+        _write_private(credential_path(), rec)
+        pub = rec["sign_pub"]
+    steps = [
+        (["sudo", "install", "-d", "-o", "root", "-m", "755", str(p.parent)], None),
+        (["sudo", "tee", str(p)], (pub + "\n").encode()),
+        (["sudo", "chown", "root", str(p)], None),
+        (["sudo", "chmod", "644", str(p)], None),
+    ]
+    for argv, stdin in steps:
+        try:
+            proc = subprocess.run(argv, input=stdin, stdout=subprocess.DEVNULL, timeout=120)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"Could not run sudo: {exc}"
+        if proc.returncode != 0:
+            return False, "sudo did not complete; nothing is anchored."
+    if anchored_public_key() != pub:
+        return False, f"Wrote {p}, but it isn't root-only, so Prismor won't trust it. Check the directory owners."
+    return True, str(p)
 
 
 # ── grant ────────────────────────────────────────────────────────────────────
@@ -313,11 +524,18 @@ def _mac(record: Dict[str, Any], key: bytes) -> str:
 
 def open_window(
     *,
+    password: Optional[str] = None,
     duration_seconds: Optional[int] = None,
     workspace: Optional[Path] = None,
     by: str = "",
 ) -> Dict[str, Any]:
-    """Open the self-edit window. Assumes the password has been verified."""
+    """Open the self-edit window.
+
+    With a signing key in place the grant is signed with ``password``, and a
+    wrong or missing one raises PermissionError, so importing this function
+    gets nothing without the password. Legacy credentials (no signing key
+    yet) fall back to the MAC.
+    """
     cred = _read(credential_path()) or {}
     configured = int(cred.get("window_seconds") or DEFAULT_WINDOW_SECONDS)
     seconds = int(duration_seconds) if duration_seconds else configured
@@ -331,11 +549,18 @@ def open_window(
         "by": (by or os.environ.get("USER") or "")[:120],
         "workspace": str(workspace.resolve()) if workspace else "",
     }
-    key = _grant_key()
-    if key:
-        record["mac"] = _mac(record, key)
+    if trusted_public_key() is not None:
+        record["sig"] = sign(_grant_payload(record), password or "")
+    else:
+        key = _grant_key()
+        if key:
+            record["mac"] = _mac(record, key)
     _write_private(grant_path(), record)
     return record
+
+
+def _grant_payload(record: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: record.get(k) for k in ("schema", "at", "until", "by", "workspace")}
 
 
 def close_window() -> bool:
@@ -382,12 +607,19 @@ def active_state(workspace: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     if until - _now() > MAX_WINDOW_SECONDS:
         return None
 
-    key = _grant_key()
-    if key is None:
-        return None
-    mac = rec.get("mac")
-    if not isinstance(mac, str) or not hmac.compare_digest(mac, _mac(rec, key)):
-        return None
+    # Signed once a signing key exists (anchored or not); the MAC is only for
+    # credentials from before signing, and never once an anchor is in place.
+    pub = trusted_public_key()
+    if pub is not None:
+        if not signature_ok(_grant_payload(rec), rec.get("sig"), pub):
+            return None
+    else:
+        key = _grant_key()
+        if key is None:
+            return None
+        mac = rec.get("mac")
+        if not isinstance(mac, str) or not hmac.compare_digest(mac, _mac(rec, key)):
+            return None
 
     scoped = str(rec.get("workspace") or "")
     if scoped and workspace is not None:

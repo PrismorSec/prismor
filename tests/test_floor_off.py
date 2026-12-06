@@ -20,21 +20,27 @@ def test_floor_rule_off_only_with_a_valid_record(tmp_path):
     with pytest.raises(ValueError):  # no password set yet: nothing to sign with
         floor_off.turn_off("destructive-command")
     unlock.set_password("correct horse battery staple")
-    floor_off.turn_off("destructive-command", by="tester")
+    floor_off.turn_off("destructive-command", by="tester", password="correct horse battery staple")
     assert "destructive-command" not in _ids(tmp_path)
 
-    # A record edited without the credential is ignored, so the rule is back.
+    # An entry added without the password is ignored; the signed one stands.
     rec = json.loads(floor_off.path().read_text())
     rec["rules"]["secret-exfiltration"] = {"at": "", "by": "agent"}
     floor_off.path().write_text(json.dumps(rec))
-    assert {"destructive-command", "secret-exfiltration"} <= _ids(tmp_path)
+    assert "secret-exfiltration" in _ids(tmp_path)
+    assert "destructive-command" not in _ids(tmp_path)
+
+    # A signed entry edited after the fact is ignored too.
+    rec["rules"]["destructive-command"]["by"] = "someone else"
+    floor_off.path().write_text(json.dumps(rec))
+    assert "destructive-command" in _ids(tmp_path)
 
 
 def test_self_protection_and_turn_on(tmp_path):
     unlock.set_password("correct horse battery staple")
     with pytest.raises(ValueError):
         floor_off.turn_off("prismor-self-edit")
-    floor_off.turn_off("privilege-escalation")
+    floor_off.turn_off("privilege-escalation", password="correct horse battery staple")
     assert "privilege-escalation" not in _ids(tmp_path)
     floor_off.turn_on("privilege-escalation")
     assert "privilege-escalation" in _ids(tmp_path)
@@ -68,3 +74,12 @@ def test_dashboard_endpoint_needs_the_password(tmp_path, monkeypatch):
         assert floor_off.active_ids() == set()
     finally:
         httpd.shutdown(); httpd.server_close()
+
+
+def test_floor_off_entry_needs_the_password(tmp_path):
+    unlock.set_password("correct horse battery staple")
+    with pytest.raises(PermissionError):
+        floor_off.turn_off("destructive-command", password="wrong")
+    with pytest.raises(PermissionError):
+        floor_off.turn_off("destructive-command")  # imported straight, no password
+    assert floor_off.active_ids() == set()

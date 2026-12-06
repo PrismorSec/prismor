@@ -1132,6 +1132,7 @@ def _prompt_unlock_password() -> bool:
                 continue
             _unlock.set_password(first)
             print(_w("  ✓ Set. Use `prismor unlock` when the agent needs it.", GRN))
+            print(_w("  To stop an agent replacing it: prismor unlock --harden (one sudo)", DIM))
             return True
         except (EOFError, KeyboardInterrupt):
             break
