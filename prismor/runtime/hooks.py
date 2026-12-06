@@ -3253,7 +3253,10 @@ def _normalize_goose(payload: Dict[str, Any], session_id: str) -> Dict[str, Any]
 def _merge_claude_entries(entries: List[Dict[str, Any]], new_entry: Dict[str, Any]) -> List[Dict[str, Any]]:
     next_entries = list(entries)
     new_commands = {hook.get("command") for hook in new_entry.get("hooks", [])}
-    existing = next((entry for entry in next_entries if entry.get("matcher") == new_entry["matcher"]), None)
+    # Some agents' events take no matcher (Qwen, Muse, OpenHands and Goose
+    # prompt hooks), so the key may be absent on either side.
+    matcher = new_entry.get("matcher")
+    existing = next((entry for entry in next_entries if entry.get("matcher") == matcher), None)
     if existing is None:
         # No entry has today's exact matcher, but an older install may already
         # carry our command(s) under a now-stale (narrower) matcher — e.g. a
@@ -3270,7 +3273,10 @@ def _merge_claude_entries(entries: List[Dict[str, Any]], new_entry: Dict[str, An
         if existing is None:
             next_entries.append(new_entry)
             return next_entries
-        existing["matcher"] = new_entry["matcher"]
+        if "matcher" in new_entry:
+            existing["matcher"] = matcher
+        else:
+            existing.pop("matcher", None)
 
     existing_commands = {hook.get("command") for hook in existing.get("hooks", [])}
     for hook in new_entry["hooks"]:
