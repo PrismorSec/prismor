@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 try:  # POSIX advisory locks; absent on Windows.
@@ -673,23 +674,121 @@ def _decode_welded_line(line: str) -> List[Dict[str, Any]]:
     return events
 
 
+def _parse_log_line(line: str) -> List[Dict[str, Any]]:
+    if not line.strip():
+        return []
+    try:
+        return [json.loads(line)]
+    except json.JSONDecodeError:
+        # A pre-existing welded or truncated line. Salvage what parses:
+        # this runs inside the hook path, so raising here would fail the
+        # tool call and leave the agent unguarded for the rest of the
+        # session.
+        return _decode_welded_line(line)
+
+
 def read_session_events(workspace: Path, session_id: str) -> List[Dict[str, Any]]:
     log_path = session_log_path(workspace, session_id)
     with log_path.open("r", encoding="utf-8") as handle:
         raw = handle.read()
     events: List[Dict[str, Any]] = []
     for line in raw.splitlines():
-        if not line.strip():
-            continue
-        try:
-            events.append(json.loads(line))
-        except json.JSONDecodeError:
-            # A pre-existing welded or truncated line. Salvage what parses:
-            # this runs inside the hook path, so raising here would fail the
-            # tool call and leave the agent unguarded for the rest of the
-            # session.
-            events.extend(_decode_welded_line(line))
+        events.extend(_parse_log_line(line))
     return events
+
+
+def session_analysis_path(workspace: Path, session_id: str) -> Path:
+    """Sidecar next to the session log where incremental analysis keeps state."""
+    return session_log_path(workspace, session_id).with_suffix(".analysis.json")
+
+
+class SessionEvents(Sequence):
+    """A session log read for one hook call (``read_session_events_since``).
+
+    Events in the trusted prefix -- bytes the last analysis found to hold
+    exactly one event per line -- are JSON-decoded only when indexed. A hook
+    call touches the new events and the few before them it looks back at, so
+    a long session (tens of MB of tool output) no longer costs a full decode
+    on every call. Indexes and contents match ``read_session_events``.
+
+    ``clean_end``/``clean_count``: how far one-event-per-line now holds from
+    the start of the log, for the next call to trust.
+    """
+
+    def __init__(self, raw: bytes, prefix_end: int, prefix_count: int,
+                 tail: List[Dict[str, Any]], clean_end: int, clean_count: int) -> None:
+        self._raw, self._prefix_end, self._n, self._tail = raw, prefix_end, prefix_count, tail
+        self._starts: Optional[List[int]] = None
+        self._cache: Dict[int, Dict[str, Any]] = {}
+        self.clean_end, self.clean_count = clean_end, clean_count
+
+    def __len__(self) -> int:
+        return self._n + len(self._tail)
+
+    def __getitem__(self, index):  # type: ignore[override]
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        if index >= self._n:
+            return self._tail[index - self._n]
+        event = self._cache.get(index)
+        if event is None:
+            if self._starts is None:
+                starts, pos = [0], 0
+                while True:
+                    pos = self._raw.find(b"\n", pos, self._prefix_end) + 1
+                    if not pos:
+                        break
+                    starts.append(pos)
+                self._starts = starts
+            event = self._cache[index] = json.loads(self._raw[self._starts[index]:self._starts[index + 1]])
+        return event
+
+
+def read_session_events_since(workspace: Path, session_id: str) -> SessionEvents:
+    """``read_session_events`` for the hook path: decodes only what changed
+    since the last analysis recorded a clean prefix in the sidecar.
+
+    The sidecar is a hint, checked against the log: the prefix must end on a
+    newline and hold exactly the recorded number of lines. Anything else (no
+    sidecar, a log that was replaced or truncated, a welded line) reads the
+    whole log the eager way.
+    """
+    raw = session_log_path(workspace, session_id).read_bytes()
+    offset = count = 0
+    try:
+        state = json.loads(session_analysis_path(workspace, session_id).read_text(encoding="utf-8"))
+        offset, count = state.get("offset"), state.get("events")
+        if not (type(offset) is int and type(count) is int and 0 < offset <= len(raw)
+                and raw[offset - 1:offset] == b"\n" and raw.count(b"\n", 0, offset) == count):
+            offset = count = 0
+    except (OSError, ValueError, AttributeError):
+        offset = count = 0
+    tail: List[Dict[str, Any]] = []
+    clean_end, clean_count, clean = offset, count, True
+    pos = offset
+    while pos < len(raw):
+        nl = raw.find(b"\n", pos)
+        end = len(raw) if nl == -1 else nl + 1
+        line = raw[pos:end].decode("utf-8")
+        parsed: List[Dict[str, Any]] = []
+        for piece in line.splitlines():  # same splitting as read_session_events
+            parsed.extend(_parse_log_line(piece))
+        tail.extend(parsed)
+        if clean and nl != -1 and len(parsed) == 1 and len(line.splitlines()) == 1:
+            try:
+                clean = json.loads(line) == parsed[0]  # one whole object, not a salvaged piece
+            except json.JSONDecodeError:
+                clean = False
+        else:
+            clean = False
+        if clean:
+            clean_end, clean_count = end, clean_count + 1
+        pos = end
+    return SessionEvents(raw, offset, count, tail, clean_end, clean_count)
 
 
 # Expected column set per managed table. NOT NULL is intentionally omitted —
@@ -1001,13 +1100,32 @@ def save_session_snapshot(
     append_only: bool = False,
 ) -> Path:
     db_path = initialize_database(workspace)
-    timestamps = sorted(event.get("ts") for event in events if event.get("ts"))
-    started_at = timestamps[0] if timestamps else None
-    updated_at = timestamps[-1] if timestamps else None
 
     connection = sqlite3.connect(db_path)
     try:
         cursor = connection.cursor()
+        # append_only: ``events`` is an append-only session log (hook, proxy), so
+        # only the rows not stored yet are inserted -- those callers snapshot
+        # after every event, and rewriting the whole session made each call
+        # O(session). Re-parsed sessions (ingest, replay) are rewritten in full,
+        # as is a log that no longer lines up with the stored rows.
+        stored = cursor.execute(
+            "SELECT COUNT(*) FROM events WHERE session_id = ?", (session_id,)
+        ).fetchone()[0] if append_only else 0
+        if stored > len(events):
+            stored = 0
+        # The session's first/last timestamps: stored rows already count in the
+        # session row, so only the new events are read (a lazily decoded log
+        # stays undecoded).
+        timestamps = [event.get("ts") for event in events[stored:] if event.get("ts")]
+        if stored:
+            row = cursor.execute(
+                "SELECT started_at, updated_at FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            timestamps += [ts for ts in (row or ()) if ts]
+        timestamps.sort()
+        started_at = timestamps[0] if timestamps else None
+        updated_at = timestamps[-1] if timestamps else None
         cursor.execute(
             """
             INSERT OR REPLACE INTO sessions (
@@ -1029,17 +1147,8 @@ def save_session_snapshot(
                 json.dumps(analysis["summary"]),
             ),
         )
-        # append_only: ``events`` is an append-only session log (hook, proxy), so
-        # only the rows not stored yet are inserted -- those callers snapshot
-        # after every event, and rewriting the whole session made each call
-        # O(session). Re-parsed sessions (ingest, replay) are rewritten in full,
-        # as is a log that no longer lines up with the stored rows.
-        stored = cursor.execute(
-            "SELECT COUNT(*) FROM events WHERE session_id = ?", (session_id,)
-        ).fetchone()[0] if append_only else 0
-        if not append_only or stored > len(events):
+        if not stored:
             cursor.execute("DELETE FROM events WHERE session_id = ?", (session_id,))
-            stored = 0
         # Defense in depth: ensure no raw secret value reaches the SQLite store,
         # even if a caller passes events that did not pass through append_session_event.
         new_events = [_recloak_event(e) for e in events[stored:]]
