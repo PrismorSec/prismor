@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 from prismor.runtime import store
-from prismor.runtime.hooks import _is_pre_action
+from prismor.runtime.contract import _is_pre_action
 from prismor.runtime.pricing import cost_usd, normalize_model, price_for, request_cost
 
 _TAIL_BYTES = 32_000

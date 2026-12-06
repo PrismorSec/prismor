@@ -152,7 +152,7 @@ class SweepResult:
 
 
 def _severity_weight() -> Dict[str, int]:
-    from prismor.runtime.cli import SEVERITY_WEIGHT
+    from prismor.runtime.analysis import SEVERITY_WEIGHT
 
     return SEVERITY_WEIGHT
 
@@ -165,13 +165,13 @@ def build_analysis(
 ) -> Dict[str, Any]:
     """Produce the analysis dict `save_session_snapshot` expects.
 
-    Mirrors `cli.analyze_events`'s output contract exactly. It is rebuilt here
+    Mirrors `analysis.analyze_events`'s output contract exactly. It is rebuilt here
     rather than called because a sweep needs one shared `PolicyEngine` across
     every session (`analyze_events` constructs its own per call, reloading and
     recompiling the policy each time) and needs the per-event `should_block`
     verdict, which that function does not return.
     """
-    from prismor.runtime.cli import severity_breakdown
+    from prismor.runtime.analysis import severity_breakdown
     from prismor.runtime.feed import load_feed, match_advisories
 
     weights = _severity_weight()

@@ -2286,7 +2286,7 @@ class Gateway:
         ``mcp-*`` sessions. Flagged or blocked connects stay in the audit trail.
         """
         try:
-            from prismor.runtime.cli import analyze_session_incremental
+            from prismor.runtime.analysis import analyze_session_incremental
             from prismor.runtime.store import (
                 append_session_event,
                 persist_runtime_findings,

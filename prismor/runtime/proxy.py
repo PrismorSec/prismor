@@ -1027,7 +1027,7 @@ class Screen:
 
     def _snapshot_one(self, sid: str) -> None:
         try:
-            from prismor.runtime.cli import analyze_session_incremental
+            from prismor.runtime.analysis import analyze_session_incremental
             from prismor.runtime.store import read_session_events, save_session_snapshot
             events = read_session_events(self.workspace, sid)
             save_session_snapshot(

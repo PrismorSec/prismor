@@ -198,7 +198,7 @@ def _prismor_version() -> Optional[str]:
 
 def _phase(agent_event: str) -> str:
     try:
-        from prismor.runtime.hooks import _is_pre_action
+        from prismor.runtime.contract import _is_pre_action
         return "pre" if _is_pre_action(agent_event) else "post"
     except Exception:
         return "pre" if "pre" in agent_event.lower() else "post"

@@ -5710,7 +5710,7 @@ def _extract_invoked_scripts(command: str) -> List[str]:
 def _is_pre_action_event(event: Dict[str, Any]) -> bool:
     """True when the event is still pre-action (the exec can still be stopped).
 
-    Mirrors ``hooks._is_pre_action`` (not imported: hooks imports this module),
+    Mirrors ``contract._is_pre_action``,
     with one addition — an event carrying no ``agent_event`` is an ad-hoc check
     (``check_command`` / ``prismor check``) rather than a live post-action hook,
     and should still be inspected.
@@ -5903,7 +5903,7 @@ def _instruction_file(path: str) -> bool:
     if not path:
         return False
     from fnmatch import fnmatch
-    from prismor.runtime.hooks import _MEMORY_BASENAMES, _MEMORY_GLOBS
+    from prismor.runtime.contract import _MEMORY_BASENAMES, _MEMORY_GLOBS
 
     p = path.replace("\\", "/")
     base = p.rsplit("/", 1)[-1]
@@ -6063,7 +6063,7 @@ def _extract_mcp_args(event: Dict[str, Any]) -> str:
         return ""
     agent_event = str(event.get("agent_event", ""))
     lower = agent_event.lower()
-    # Mirrors hooks._is_pre_action (not imported: hooks imports this module).
+    # Mirrors contract._is_pre_action.
     is_pre = (
         lower.startswith("pre")
         or lower.startswith("before")

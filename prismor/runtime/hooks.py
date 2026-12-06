@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from prismor.runtime.contract import _MEMORY_BASENAMES, _MEMORY_GLOBS, _is_pre_action  # noqa: F401  (re-exported)
 from prismor.runtime.store import append_session_event, prismor_home
 
 _SUPPORTED_AGENTS = [
@@ -42,7 +43,6 @@ def _strip_for_agent(agent: str, config: Dict[str, Any], marker: str) -> Tuple[D
     if agent in special:
         return special[agent](config, marker)
     return (_strip_nested if agent in _NESTED_STRIP_AGENTS else _strip_flat)(config, marker)
-
 
 
 def _record_installs(results: List[Dict[str, Any]], scope: str, workspace: Path, *, installed: bool) -> None:
@@ -1648,7 +1648,6 @@ def _strip_claude(config: Dict[str, Any], marker: str) -> tuple[Dict[str, Any], 
     return {**stripped, "env": env}, removed
 
 
-
 def _strip_cursor(config: Dict[str, Any], marker: str) -> tuple[Dict[str, Any], bool]:
     hooks = dict(config.get("hooks", {}))
     removed = False
@@ -2249,7 +2248,6 @@ def _merge_nested(
             entry = {"matcher": matcher, **entry}
         hooks[event_name] = _merge_claude_entries(hooks.get(event_name, []), entry)
     return {**config, "hooks": hooks}
-
 
 
 def _merge_codex(config: Dict[str, Any], command: str) -> Dict[str, Any]:
@@ -3253,36 +3251,6 @@ def _classify_mcp_event(
 
 import re as _re
 
-# Project-memory / agent-instruction files auto-loaded by the agent at session
-# start. Their directives are trusted implicitly by the model, so Prismor treats
-# them as an untrusted content source (issue #155). CLAUDE.md/AGENTS.md were the
-# original two; every entry below is an equally auto-loaded instruction surface
-# for *some* agent, so scanning only the first two left the rest unguarded (#153).
-#
-# Two shapes, handled differently by _discover_memory_files:
-#   - bare basenames, looked up directly in each search directory
-#   - globs, expanded relative to a search directory (rule/agent directories
-#     hold many files, and the set is not known ahead of time)
-_MEMORY_BASENAMES: Tuple[str, ...] = (
-    "CLAUDE.md",
-    "CLAUDE.local.md",
-    "AGENTS.md",
-    "GEMINI.md",
-    ".cursorrules",
-    ".windsurfrules",
-    ".clinerules",
-)
-_MEMORY_GLOBS: Tuple[str, ...] = (
-    ".claude/rules/*.md",
-    ".claude/agents/*.md",
-    ".codex/agents/*.toml",
-    ".cursor/rules/*.mdc",
-    ".github/copilot-instructions.md",
-    ".devin/rules/*.md",
-    ".windsurf/rules/*.md",
-    ".roo/rules/*.md",
-    ".augment/rules/*.md",
-)
 _MEMORY_PATH_PATTERNS: Tuple[str, ...] = _MEMORY_BASENAMES + _MEMORY_GLOBS
 # Cap total scanned memory content so a huge memory file can't blow the OS
 # argument limit / telemetry payload. Detection patterns fire on the leading
@@ -4380,14 +4348,3 @@ def _ephemeral_session_id(agent: str, workspace: Path) -> str:
 
 def _join_edits(edits: List[Dict[str, Any]]) -> str:
     return "\n".join(edit.get("new_string") or edit.get("newText") or "" for edit in edits if isinstance(edit, dict))
-
-
-def _is_pre_action(agent_event: str) -> bool:
-    lower = agent_event.lower()
-    return (
-        lower.startswith("pre")
-        or lower.startswith("before")
-        # OpenCode's plugin hook is `tool.execute.before`.
-        or lower.endswith(".before")
-        or agent_event in {"PreToolUse", "UserPromptSubmit", "PermissionRequest"}
-    )
