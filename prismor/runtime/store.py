@@ -3032,9 +3032,12 @@ def get_events_page(
     verdict: str = "",
     agent: str = "",
     since_hours: int = 0,
+    rule: str = "",
 ) -> Dict[str, Any]:
     """Return a paginated, filtered list of events across all registered workspaces,
-    limited to the last ``since_hours`` when set."""
+    limited to the last ``since_hours`` when set. ``rule`` narrows to events whose
+    ``policy.ruleId`` matches; ``rules`` lists the rule ids (with counts) among the
+    verdict-filtered events, for the dashboard's rule dropdown."""
     workspaces = _state_query_workspaces()
     rows: List[Dict[str, Any]] = []
 
@@ -3203,6 +3206,14 @@ def get_events_page(
     elif verdict == "allowed":
         deduped = [ev for ev in deduped if ev.get("verdict") == "allowed"]
 
+    rule_counts: Dict[str, int] = {}
+    for ev in deduped:
+        rid = ev["policy"]["ruleId"]
+        if rid:
+            rule_counts[rid] = rule_counts.get(rid, 0) + 1
+    if rule:
+        deduped = [ev for ev in deduped if ev["policy"]["ruleId"] == rule]
+
     all_agents = sorted({ev["agent"] for ev in deduped})
     total = len(deduped)
     pages = max(1, (total + limit - 1) // limit)
@@ -3215,6 +3226,7 @@ def get_events_page(
     return {
         "items": items, "total": total, "page": page, "pages": pages, "limit": limit,
         "agents": all_agents,
+        "rules": [{"id": k, "count": v} for k, v in sorted(rule_counts.items(), key=lambda kv: (-kv[1], kv[0]))],
     }
 
 

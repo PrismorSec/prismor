@@ -161,7 +161,15 @@ _FACETS = {
     "server": lambda x: x[1][6],
     "agent": lambda x: x[1][9],
     "session": lambda x: x[1][2],
+    # One event can trip several rules, so this facet is a set. A finding with
+    # no rule id falls back to its category.
+    "rule": lambda x: {f[5] or f[1] for f in x[3] if f[5] or f[1]},
 }
+
+
+def _vals(k, x) -> set:
+    v = _FACETS[k](x)
+    return v if isinstance(v, set) else {v}
 
 
 def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: int = 7, bucket_hours: int = 0) -> Dict[str, Any]:
@@ -179,17 +187,17 @@ def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: in
     base = [x for x in rows if base_ok(x)]
 
     def passes(x, skip=""):
-        return all(not v or k == skip or _FACETS[k](x) in v for k, v in want.items())
+        return all(not v or k == skip or v & _vals(k, x) for k, v in want.items())
 
     # Each facet counts what the OTHER filters leave, so its own boxes stay open.
     facets = {}
-    for k, fn in _FACETS.items():
+    for k in _FACETS:
         counts: Dict[str, int] = {}
         for x in base:
             if passes(x, k):
-                key = fn(x)
-                if key:
-                    counts[key] = counts.get(key, 0) + 1
+                for key in _vals(k, x):
+                    if key:
+                        counts[key] = counts.get(key, 0) + 1
         top = sorted(counts.items(), key=lambda kv: -kv[1])
         facets[k] = [{"value": v, "count": c} for v, c in (top if k == "status" else top[:300])]
 
@@ -235,7 +243,7 @@ def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: in
             "id": f"{wi}:{r[0]}", "ts": r[1], "rel": _relative_time_store(r[1]), "abs": _absolute_time_store(r[1]),
             "session": r[2], "type": r[3], "event": r[4], "tool": _tool_label(r), "server": r[6],
             "detail": r[7], "agent": r[9], "status": status,
-            "findings": [{"severity": f[0], "category": f[1], "title": f[2], "action": f[3], "mode": f[4]} for f in fs[:3]],
+            "findings": [{"severity": f[0], "category": f[1], "title": f[2], "action": f[3], "mode": f[4], "rule": f[5]} for f in fs[:3]],
         })
     return {"items": items, "total": len(hits), "page": page, "pages": pages, "limit": limit,
             "days": days, "hourly": hourly, "bucketHours": bucket_hours, "stats": stats, "histogram": buckets, "facets": facets}

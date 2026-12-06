@@ -75,3 +75,21 @@ def test_bucket_hours_gives_finer_histogram(monkeypatch, tmp_path):
     d = logs.query_logs({}, days=7, bucket_hours=6)
     assert len(d["histogram"]) == 28 and d["bucketHours"] == 6 and not d["hourly"]
     assert len(logs.query_logs({}, days=7)["histogram"]) == 7
+
+
+def test_rule_facet_matches_any_rule_an_event_tripped(monkeypatch):
+    now = datetime.now(timezone.utc).isoformat()
+    two = [("HIGH", "cat", "t", "block", "enforce", "rm-rf"), ("LOW", "cat", "t", "warn", "enforce", "shell-net")]
+    rows = [
+        (0, (1, now, "s1", "shell", "PreToolUse", "Bash", "", "rm -rf x", 0, "claude"), "blocked", two, None),
+        (0, (2, now, "s1", "shell", "PreToolUse", "Bash", "", "curl x", 1, "claude"), "flagged",
+         [("LOW", "net", "t", "warn", "enforce", None)], None),
+        (0, (3, now, "s1", "file_read", "PreToolUse", "Read", "", "/a", 2, "claude"), "allowed", [], None),
+    ]
+    monkeypatch.setattr(logs, "_all_rows", lambda days: rows)
+    d = logs.query_logs({"status": "blocked,flagged"}, days=7)
+    # No rule id falls back to the category.
+    assert {f["value"]: f["count"] for f in d["facets"]["rule"]} == {"rm-rf": 1, "shell-net": 1, "net": 1}
+    assert logs.query_logs({"status": "blocked,flagged", "rule": "shell-net"}, days=7)["total"] == 1
+    assert logs.query_logs({"rule": "net"}, days=7)["items"][0]["detail"] == "curl x"
+    assert logs.query_logs({"rule": "nope"}, days=7)["total"] == 0
