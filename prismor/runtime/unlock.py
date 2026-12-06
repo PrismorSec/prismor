@@ -60,7 +60,7 @@ _NEVER_LIFTED_TARGETS = re.compile(
 )
 
 
-def may_lift(rule_id: str, command: str = "", path: str = "") -> bool:
+def may_lift(rule_id: str, command: str = "", path: str = "", evidence: str = "") -> bool:
     """True when an open window may lift this self-protection block.
 
     Checked on the call's command and path in every spelling the engine
@@ -71,7 +71,7 @@ def may_lift(rule_id: str, command: str = "", path: str = "") -> bool:
         return False
     from prismor.runtime.policy_engine import _dequote_shell, _fold_confusables
     spellings = []
-    for text in (path or "", command or ""):
+    for text in (path or "", command or "", evidence or ""):
         folded = _fold_confusables(text)
         spellings += [text, folded, _dequote_shell(text) or "", _dequote_shell(folded) or ""]
     return not any(_NEVER_LIFTED_TARGETS.search(t) for t in spellings if t)

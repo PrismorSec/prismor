@@ -2722,7 +2722,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                 _rid = str(blocking.get("ruleId") or "")
                 from prismor.runtime import unlock as _unlock
                 if (_rid in _SELF_PROTECTION_RULE_IDS
-                        and _unlock.may_lift(_rid, str(event.get("command") or ""), str(event.get("path") or ""))
+                        and _unlock.may_lift(_rid, str(event.get("command") or ""), str(event.get("path") or ""),
+                                         str(blocking.get("evidence") or ""))
                         and _unlock.is_open(_unlock_ws)):
                     _left = _unlock.remaining_seconds(_unlock_ws)
                     sys.stderr.write(
