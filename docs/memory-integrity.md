@@ -96,6 +96,6 @@ Together they address the full ASI06 threat surface: content scanning stops the 
 
 ## See Also
 
-- [OWASP ASI06: Memory & Context Poisoning](https://genai.owasp.org/llmrisk/llm06-improper-sandboxing/)
+- [OWASP ASI06: Memory & Context Poisoning](https://genai.owasp.org/agentic-applications-2026/asi06-memory-context-poisoning/)
 - [Trojan Source / CVE-2021-42574](https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2021-42574)
 - Prismor #153 (content scanning hardening) and #154 (integrity framework)
