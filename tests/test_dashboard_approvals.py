@@ -50,7 +50,7 @@ def test_refused_while_an_unlock_window_is_open():
     try:
         rid = _pending()["id"]
         unlock.set_password("correct horse battery staple")
-        unlock.open_window()
+        unlock.open_window(password="correct horse battery staple")
         status, data = call("POST", "/api/approvals", {"id": rid, "approve": True})
         assert status == 403 and "terminal" in data["error"]
     finally:

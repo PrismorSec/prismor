@@ -25,7 +25,7 @@ def _open_window(tmp_path, monkeypatch):
     monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
     from prismor.runtime import unlock
     unlock.set_password("correct horse battery")
-    unlock.open_window(workspace=tmp_path)
+    unlock.open_window(password="correct horse battery", workspace=tmp_path)
     assert unlock.is_open(tmp_path)
 
 
@@ -75,7 +75,7 @@ def _open_from(tmp_path, monkeypatch, where):
     from prismor.runtime import unlock
     from prismor.runtime.store import infer_default_workspace
     unlock.set_password("correct horse battery")
-    unlock.open_window(workspace=infer_default_workspace(where))
+    unlock.open_window(password="correct horse battery", workspace=infer_default_workspace(where))
 
 
 def test_window_covers_subfolder_of_policy_dir_without_git(tmp_path, monkeypatch):

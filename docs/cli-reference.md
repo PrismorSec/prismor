@@ -379,6 +379,14 @@ ability for a few minutes, run `prismor unlock` and enter your password
 agent can adjust policy; it still cannot touch the self-protection rules or the
 password itself, and the window closes on its own.
 
+**Harden it once:** `prismor unlock --harden` stores the unlock key's public half
+in a root-owned file (`/etc/prismor-unlock/`, one `sudo`). After that, an agent
+running as you cannot swap in a password of its own, even by going around the
+hooks: only the anchored key opens a window. Daily `prismor unlock` is
+unchanged; changing the password asks for `sudo` once to update the anchor.
+`prismor unlock --status` shows whether it is on. Not yet available on Windows;
+system-wide installs are already covered (their unlock files are root-owned).
+
 ### Let your agent create or edit policy
 
 You can have your agent (Claude Code, Codex, Grok Build (Cursor), ...) write a policy for

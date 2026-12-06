@@ -566,3 +566,11 @@ def _no_module_state_leaks() -> Any:
                 pytrace=False,
             )
 
+
+
+@pytest.fixture(autouse=True)
+def _no_real_unlock_anchor(tmp_path_factory, monkeypatch) -> Any:
+    """Keep tests off the machine's real root-owned unlock anchor: a dev who ran
+    `prismor unlock --harden` would otherwise fail every password check here."""
+    from prismor.runtime import unlock
+    monkeypatch.setattr(unlock, "_ANCHOR_DIR", tmp_path_factory.mktemp("no-anchor") / "absent")

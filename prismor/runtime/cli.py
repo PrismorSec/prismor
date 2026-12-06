@@ -5800,6 +5800,9 @@ def build_parser() -> argparse.ArgumentParser:
                                "account password instead of storing a Prismor one")
     unlock_p.add_argument("--forget", action="store_true",
                           help="Remove the unlock password entirely (self-edit stays blocked)")
+    unlock_p.add_argument("--harden", action="store_true",
+                          help="Anchor the unlock key in a root-owned file (one sudo) so nothing "
+                               "running as you, an agent included, can replace the password")
     unlock_p.add_argument("--workspace", help="Workspace path")
     subparsers.add_parser("lock", help="Close the self-edit window opened by `prismor unlock`")
 
@@ -8024,6 +8027,7 @@ def _unlock_cmd(args, workspace: Path) -> int:
             print(f"Unlocked — {left}s left.  Close it early with: prismor lock")
         else:
             print(f"Locked  (method: {_unlock.method()}).  Open a window with: prismor unlock")
+        print(_unlock_hardening_line())
         return 0
 
     if getattr(args, "forget", False):
@@ -8052,7 +8056,8 @@ def _unlock_cmd(args, workspace: Path) -> int:
                 if not _unlock._verify_system_password(probe):
                     print("That password did not verify against your system account. Nothing changed.")
                     return 1
-                _unlock.set_password("", current=current, system=True)
+                first = probe  # seeds the signing key; never stored
+                _unlock.set_password(probe, current=current, system=True)
             else:
                 print("This password lets the agent edit Prismor's policy for a few minutes at a time.")
                 print("Use something other than your login password.")
@@ -8069,7 +8074,21 @@ def _unlock_cmd(args, workspace: Path) -> int:
             print(str(exc))
             return 1
         print(f"Set. Open a window with: prismor unlock  (default {_unlock.DEFAULT_WINDOW_SECONDS // 60}m)")
+        if _unlock.anchored_public_key() is not None:
+            # The old key is anchored, so every password check fails until the
+            # new one is. Re-anchor now, while the password is in hand.
+            print("Your unlock key is anchored under root; updating the anchor (sudo will ask)...")
+            return 0 if _do_harden(first) else 1
+        _offer_harden(first)
         return 0
+
+    if getattr(args, "harden", False):
+        if not _unlock.is_configured():
+            print("Set a password first: prismor unlock --set-password")
+            return 1
+        # harden() checks the password against the credential itself (not the
+        # anchor), so this also repairs a stale anchor.
+        return 0 if _do_harden(getpass.getpass("Prismor unlock password: ")) else 1
 
     if not _unlock.is_configured():
         print("No unlock password is set, so the agent cannot edit Prismor's policy at all.")
@@ -8095,10 +8114,12 @@ def _unlock_cmd(args, workspace: Path) -> int:
             print(f"Could not read duration '{args.duration}'. Use e.g. 5m.")
             return 2
 
-    ok, msg = _unlock.verify(getpass.getpass("Prismor unlock password: "))
+    password = getpass.getpass("Prismor unlock password: ")
+    ok, msg = _unlock.verify(password)
     if not ok:
         print(msg)
         return 1
+    _unlock.ensure_signing_key(password)
 
     by = ""
     try:
@@ -8108,11 +8129,58 @@ def _unlock_cmd(args, workspace: Path) -> int:
     except Exception:
         pass
 
-    rec = _unlock.open_window(duration_seconds=duration, workspace=workspace, by=by)
+    rec = _unlock.open_window(password=password, duration_seconds=duration, workspace=workspace, by=by)
     left = _unlock.remaining_seconds(workspace)
     print(f"Unlocked for {left}s — the agent may edit policy in {workspace} until {rec['until']}.")
     print("Close it early with: prismor lock")
+    _offer_harden(password)
     return 0
+
+
+def _unlock_hardening_line() -> str:
+    from prismor.runtime import unlock as _unlock
+    if _unlock.anchor_path() is None:
+        return "Hardening: not available on this platform."
+    anchored = _unlock.anchored_public_key()
+    if anchored is None:
+        return "Hardening: off. An agent running as you could replace the password. Turn on: prismor unlock --harden"
+    if anchored == _unlock._UNTRUSTED_ANCHOR:
+        return f"Hardening: anchor at {_unlock.anchor_path()} is not root-only, so every unlock is refused. Re-run: prismor unlock --harden"
+    if not _unlock.sudo_needs_password():
+        return "Hardening: on, but sudo here needs no password, so an agent could re-anchor. Require a sudo password to make it hold."
+    return f"Hardening: on (key anchored at {_unlock.anchor_path()})."
+
+
+def _do_harden(password: str) -> bool:
+    from prismor.runtime import unlock as _unlock
+    ok, msg = _unlock.harden(password)
+    if not ok:
+        print(msg)
+        return False
+    print(f"Hardened. Your unlock key is anchored at {msg}; changing the password now needs sudo.")
+    if not _unlock.sudo_needs_password():
+        print("Note: sudo here runs without a password, so an agent could re-anchor too.")
+    return True
+
+
+def _offer_harden(password: str) -> None:
+    """Ask once, while the password is in hand, whether to anchor the key."""
+    from prismor.runtime import unlock as _unlock
+    if (_unlock.anchor_path() is None or _unlock.anchored_public_key() is not None
+            or not sys.stdin.isatty() or _unlock.harden_offered()):
+        return
+    _unlock.mark_harden_offered()
+    print()
+    print("Harden unlock? An agent running as you can't read your password, but it could replace it.")
+    print("Anchoring the key under root (one sudo, now) stops that. Daily `prismor unlock` stays the same.")
+    try:
+        answer = input("Harden now? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer in ("y", "yes"):
+        _do_harden(password)
+    else:
+        print("Skipped. Turn it on any time: prismor unlock --harden")
 
 
 def _allow_cmd(args, workspace: Path) -> int:

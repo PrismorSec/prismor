@@ -1342,11 +1342,13 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Your organization manages this workspace, so its safety floor "
                                           "can only be changed by an org admin."}, status=403)
                 return
-            ok, msg = unlock.verify(str(body.get("password") or ""))
+            password = str(body.get("password") or "")
+            ok, msg = unlock.verify(password)
             if not ok:
                 self._send_json({"error": msg}, status=401)
                 return
-            floor_off.turn_off(rule_id, by=os.environ.get("USER", ""))
+            unlock.ensure_signing_key(password)
+            floor_off.turn_off(rule_id, by=os.environ.get("USER", ""), password=password)
             self._send_json({"ok": True, "rule": rule_id, "off": True})
             return
 
