@@ -3,7 +3,9 @@ screened.
 
 A leaf module (stdlib only). Setup and the cloak installer write these blocks;
 the hooks, the ACP proxy and the memory guard strip them before scanning, so
-none of those has to import another to agree on the text.
+none of those has to import another to agree on the text. Edit the blocks
+here: the strip list reads these constants, not the names re-exported from
+``setup_wizard`` and ``cloaking.installer``.
 """
 from __future__ import annotations
 

@@ -3250,8 +3250,6 @@ def _classify_mcp_event(
     return {**base, "type": "tool_result", "response": args_text, **mcp_meta}
 
 
-import re as _re
-
 _MEMORY_PATH_PATTERNS: Tuple[str, ...] = _MEMORY_BASENAMES + _MEMORY_GLOBS
 # Cap total scanned memory content so a huge memory file can't blow the OS
 # argument limit / telemetry payload. Detection patterns fire on the leading
@@ -3263,7 +3261,6 @@ _MEMORY_SCAN_LIMIT_MAX = 4_194_304
 # Cap the number of files a single scan opens. The rule/agent globs can expand
 # without bound in a large repo, and SessionStart is on the interactive path.
 _MEMORY_MAX_FILES = 64
-
 
 
 def _memory_scan_limit() -> int:

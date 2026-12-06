@@ -1300,9 +1300,7 @@ def _spinner_run(label: str, fn) -> None:
     sys.stdout.flush()
 
 
-
 _LEGACY_HEADING = "## Security (Prismor)"
-
 
 _AGENTS_MD_AGENTS = {"codex", "openclaw", "hermes", "copilot"}
 
