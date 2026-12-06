@@ -371,7 +371,7 @@ def _dispatch_s3(cfg: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
     import hashlib
     import secrets
     from urllib.parse import urlsplit
-    from prismor.runtime.proxy import sigv4_headers
+    from prismor.runtime.sigv4 import sigv4_headers
 
     access = cfg.get("access_key") or os.environ.get("AWS_ACCESS_KEY_ID")
     secret = cfg.get("secret_key") or os.environ.get("AWS_SECRET_ACCESS_KEY")

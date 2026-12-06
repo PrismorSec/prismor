@@ -558,7 +558,7 @@ def scan_memory_text(engine: Any, path: str, text: str) -> List[dict]:
     """Findings for one instruction file's decoded text, the way SessionStart
     screens it (a ``memory`` event) plus the structural checks the hook feeds
     in as facts: invisible/bidi/tag characters and base64 payload blocks."""
-    from prismor.runtime.hooks import strip_prismor_managed, _INVISIBLE_CONTROL_RE
+    from prismor.runtime.instruction_text import strip_prismor_managed, _INVISIBLE_CONTROL_RE
     findings = engine.evaluate(
         {"type": "memory", "path": path, "content": strip_prismor_managed(text),
          "metadata": {"has_invisible_controls": bool(_INVISIBLE_CONTROL_RE.search(text))}}, 0)

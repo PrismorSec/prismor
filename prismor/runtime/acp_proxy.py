@@ -921,7 +921,8 @@ class AcpProxy:
         hook does, and the person in the editor is told what was found.
         """
         try:
-            from prismor.runtime.hooks import _read_project_memory, strip_prismor_managed
+            from prismor.runtime.hooks import _read_project_memory
+            from prismor.runtime.instruction_text import strip_prismor_managed
             root = self._workspace_for(session_id)
             memory = _read_project_memory(root)
             body: Dict[str, Any] = {"type": "memory",

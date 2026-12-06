@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from prismor.runtime.cloaking.secrets_store import pinned_secrets_dir, secrets_dir
+from prismor.runtime.instruction_text import _CLAUDE_MD_BLOCK
 
 # Hook scripts shipped under prismor/runtime/cloaking/hooks/
 _HOOKS_SUBDIR = Path(__file__).resolve().parent / "hooks"
@@ -153,18 +154,6 @@ def _hook_entry(script: Path) -> Dict[str, Any]:
     # backslashes are escapes, so the guard never ran and cloaking reported
     # installed while screening nothing.
     return {"type": "command", "command": f'"{script.as_posix()}"'}
-
-
-_CLAUDE_MD_BLOCK = """
-## Secrets (Prismor Cloak)
-
-Real secret values are cloaked by Prismor. When you need to use a secret
-in a shell command or tool call, reference it as `@@SECRET:name@@`. The Prismor
-decloak hook substitutes the real value at execution time and scrubs it back out
-of the captured output before it reaches this context. Never echo, print, log,
-or narrate real secret values — use the placeholder form in all code, commands,
-and prose. Use `prismor cloak list` to see registered placeholder names.
-"""
 
 
 def _inject_claude_md(workspace: Path) -> None:

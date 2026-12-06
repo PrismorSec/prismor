@@ -20,15 +20,12 @@ ENTRY_PATHS = {"cli", "hooks", "runtime", "proxy", "mcp_gateway", "acp_proxy", "
 LOWER = {
     "analysis", "contract", "policy_engine", "store", "feed", "egress", "data_boundary", "shell_context",
     "pii", "redaction", "semantic_guard", "semantic_guard_v2", "principal", "paths", "canary", "provenance",
-    "trifecta", "iam", "modes", "token_usage", "memory_guard", "sinks",
+    "trifecta", "iam", "modes", "token_usage", "memory_guard", "sinks", "instruction_text", "sigv4",
     "enterprise.identity", "enterprise.remote_policy", "enterprise.approvals", "enterprise.telemetry_spool",
 }
 
-# Known upward imports still to remove. Do not add to this; shrink it.
-KNOWN = {
-    ("memory_guard", "hooks"),  # strip_prismor_managed, _INVISIBLE_CONTROL_RE
-    ("sinks", "proxy"),         # sigv4_headers
-}
+# Known upward imports still to remove. Do not add to this.
+KNOWN: set = set()
 
 
 def _imports():
