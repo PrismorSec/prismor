@@ -196,6 +196,7 @@ packages = [
 "docs/enterprise-tool-access.md" = "prismor/runtime/data/docs/enterprise-tool-access.md"
 "docs/event-types.md" = "prismor/runtime/data/docs/event-types.md"
 "docs/extensions.md" = "prismor/runtime/data/docs/extensions.md"
+"docs/extended-capture.md" = "prismor/runtime/data/docs/extended-capture.md"
 "docs/faq.md" = "prismor/runtime/data/docs/faq.md"
 "docs/frameworks-ag2.md" = "prismor/runtime/data/docs/frameworks-ag2.md"
 "docs/frameworks-agent-framework.md" = "prismor/runtime/data/docs/frameworks-agent-framework.md"
