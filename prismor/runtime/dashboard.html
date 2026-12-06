@@ -1270,6 +1270,8 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .dev-diff .a { background:rgba(34,197,94,.14); color:#15803d; }
   .dev-diff .d { background:rgba(239,68,68,.13); color:#b91c1c; }
   .dev-diff .h { background:rgba(59,130,246,.08); color:var(--gray-500); }
+  .tree-diff { flex-shrink:0; margin-left:6px; font-size:11px; }
+  .aui-tc-change { padding:8px 12px 0; }
   .dev-file { border:1px solid var(--gray-200); border-radius:8px; margin:8px 0; padding:6px 10px; }
   .dev-file > summary { cursor:pointer; display:flex; gap:10px; align-items:baseline; }
   .dev-pr { width:100%; min-height:150px; box-sizing:border-box; padding:8px; border:1px solid var(--gray-200); border-radius:6px; background:var(--gray-50); color:inherit; resize:vertical; }
@@ -8522,6 +8524,7 @@ function treeLeafEl(ev, idx){
     '<span class="tree-dot '+(v==='block'?'block':(v==='warn'?'warn':''))+'"></span>'+
     '<span class="tree-id">'+safe((taskNote(ev) ? 'task' : ev.type === 'assistant_response' ? 'reply' : (ev.toolTag||ev.type||'ev')).toString().slice(0,14))+'</span>'+
     '<span class="tree-text" title="'+safeAttr(text)+'">'+safe(text)+'</span>'+
+    (ev.diff && ev.diff.length ? '<span class="tree-diff">'+devCounts(diffCounts(ev.diff))+'</span>' : '')+
     originChip(ev)+extCauseChip(ev.extension)+precheckChip(ev)+hookChip(ev)+
     '<span class="tree-ts">'+safe(ev.ts||'')+((ev.hookMs != null || ev.postHookMs != null) ? ' &middot; '+fmtMs((ev.hookMs||0)+(ev.postHookMs||0)) : '')+'</span>';
   return btn;
@@ -8592,6 +8595,10 @@ function subagentCards(turn, lanes){
   return wrap;
 }
 let _flowVerdictFilter = 'all', _flowVisible = null;
+// A call that wrote a file: the "Changed" filter and the diff in the panel.
+function isEditEvent(ev) { return ev.type === 'file_write' || !!(ev.diff && ev.diff.length); }
+function diffCounts(lines) { return {added: lines.filter(l => l[0] === '+').length, removed: lines.filter(l => l[0] === '-').length,
+  removedUnknown: lines.some(l => l.startsWith('@@ previous content not recorded'))}; }
 function setFlowVerdictFilter(f) {
   _flowVerdictFilter = f;
   renderSessionFlow(_flowTrail || []);
@@ -8606,7 +8613,7 @@ function renderSessionFlow(trail){
     canvas.innerHTML = '<div class="flow-empty">Nothing recorded for this session yet.</div>';
     return;
   }
-  const counts = {all: trail.length, allow: 0, warn: 0, block: 0};
+  const counts = {all: trail.length, allow: 0, warn: 0, block: 0, edit: trail.filter(isEditEvent).length};
   let msSum = 0, msN = 0;
   trail.forEach(ev => {
     const v = flowVerdict(ev);
@@ -8619,6 +8626,7 @@ function renderSessionFlow(trail){
       ['all', 'All (' + counts.all + ')'],
       ['warn', 'Warned (' + counts.warn + ')'],
       ['block', 'Blocked (' + counts.block + ')'],
+      ['edit', 'Changed (' + counts.edit + ')'],
     ];
     bar.innerHTML = '<div class="aui-tcg">'
       + '<div class="aui-tcg-summary">'
@@ -8631,10 +8639,12 @@ function renderSessionFlow(trail){
       + pills.map(([k, lbl]) => '<button type="button" class="aui-tcg-pill' + (_flowVerdictFilter === k ? ' active' : '') + '" onclick="setFlowVerdictFilter(\'' + k + '\')">' + lbl + '</button>').join('')
       + '</div></div>';
   }
-  const visible = _flowVerdictFilter === 'all' ? trail : trail.filter(ev => flowVerdict(ev) === _flowVerdictFilter);
+  const visible = _flowVerdictFilter === 'all' ? trail
+    : _flowVerdictFilter === 'edit' ? trail.filter(isEditEvent)
+    : trail.filter(ev => flowVerdict(ev) === _flowVerdictFilter);
   _flowVisible = visible;
   if (!visible.length) {
-    canvas.innerHTML = '<div class="flow-empty">No ' + safe(_flowVerdictFilter) + ' calls in this session. <button class="inline-link-btn" onclick="setFlowVerdictFilter(\'all\')">Show all</button></div>';
+    canvas.innerHTML = '<div class="flow-empty">No ' + safe(_flowVerdictFilter === 'edit' ? 'file-changing' : _flowVerdictFilter) + ' calls in this session. <button class="inline-link-btn" onclick="setFlowVerdictFilter(\'all\')">Show all</button></div>';
     return;
   }
   const tree = document.createElement('div'); tree.className='sess-tree';
@@ -8728,6 +8738,9 @@ function renderNodePanel(ev){
       + '</div>'
       + '<span class="aui-tc-status ' + stCls + '">' + (v === 'allow' ? '&#10003; ' : v === 'warn' ? '&#9888; ' : '&#10005; ') + decLabel + safe(durStr) + '</span>'
     + '</div>'
+    + (ev.diff && ev.diff.length ? '<div class="aui-tc-change"><div class="dev-h">Change ' + devCounts(diffCounts(ev.diff))
+        + (a.path ? ' <span class="dev-quiet dev-mono">' + safe(String(a.path).split('/').slice(-2).join('/')) + '</span>' : '') + '</div>'
+        + devDiff(ev.diff, ev.diffTruncated) + '</div>' : '')
     + auiCodeBlockHtml('Arguments / Action', ev.action || '', 'aui-tc-arg')
     + (resultPayload ? auiCodeBlockHtml('Tool result', resultPayload, 'aui-tc-res') : '')
     + (ruleId ? '<div class="aui-tc-quickbar">'
