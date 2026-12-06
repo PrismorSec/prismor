@@ -120,14 +120,30 @@ def unprotected_entries(path: Path, vault: Set[str] | None = None) -> List[str]:
     if vault is None:
         vault = vault_values()
     try:
-        text = decode_bytes(path.read_bytes(), strict=True)   # BOM / UTF-16 files too
-    except (OSError, UnicodeDecodeError):
+        data = path.read_bytes()
+    except OSError:
         return []
+    # BOM / UTF-16 files too. Bytes that do not decode become U+FFFD so the
+    # lines around them are still checked (CK-16).
+    text = decode_bytes(data)
     names: List[str] = []
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         try:
             item = _parse_env_line(raw_line, line_no)
         except ValueError:
+            # A line the importer cannot parse (dotted name, `KEY: v`, bad
+            # quote or escape) may still hold a value (CK-16). Its candidate
+            # is the text after the first `=` or `:`, or a lone token that
+            # looks like a pasted key. Empty values and direnv words
+            # (`use flake`, `source_up`) carry none.
+            line = raw_line.strip()
+            sep = re.search(r"[=:]", line)
+            # ponytail: lone-token heuristic (>=16 chars with a digit); a short all-letter pasted value is missed.
+            lone = len(line) >= 16 and not re.search(r"\s", line) and re.search(r"\d", line)
+            cand = line[sep.end():] if sep else (line if lone else "")
+            cand = cand.strip().strip("\"'")
+            if len(cand) >= MIN_VALUE_LEN and not any(len(v) >= MIN_VALUE_LEN and v in cand for v in vault):
+                names.append(f"line {line_no}")
             continue
         if item is None:
             continue

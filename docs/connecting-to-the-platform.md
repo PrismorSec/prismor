@@ -46,7 +46,7 @@ sequenceDiagram
     Dev->>CP: POST /api/telemetry/ingest (count only)<br/>heartbeat.maybe_flush()
     end
 
-    Note over Dev,CP: on 401/403 from any call ⇒ mark_revoked()<br/>1h backoff — last good policy stays enforced
+    Note over Dev,CP: on 401/403: the console's own error code ⇒ revoked, org policy stops, 1h backoff<br/>any other 401/403 (a proxy, a firewall) ⇒ 5 min backoff, last good policy stays enforced
 ```
 
 The endpoints above are what the **client calls**; the server implementation

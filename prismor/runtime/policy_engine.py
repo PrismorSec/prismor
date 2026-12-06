@@ -331,6 +331,7 @@ _LINE_FIELDS = frozenset({"command", "path", "url"})
 _DEFAULT_FIELDS: Dict[str, List[str]] = {
     "rate_limit": ["content"],
     "mcp_repeat": ["content"],
+    "mcp_tools": ["content"],
     "spend_budget": ["content"],
     "model_policy": ["content"],
     "mcp_allowlist": ["content"],
@@ -1567,6 +1568,9 @@ class PolicyEngine:
         self.mcp_tool_repeat_limits: Dict[str, Dict[str, int]] = {}
         self.mcp_tool_repeat_limits_error: Optional[str] = None
         self.mcp_tool_repeat_limits_source = "default"
+        self.mcp_session_tool_limit: Optional[int] = None
+        self.mcp_session_tool_limit_error: Optional[str] = None
+        self.mcp_session_tool_limit_source = "default"
         self.rate_limit_source: str = "default"
         self.rate_limit_error: Optional[str] = None
         self.outputs: List[Dict[str, Any]] = []
@@ -1743,6 +1747,12 @@ class PolicyEngine:
             errors = validate_repeat_limits(_layer_settings["mcp_tool_repeat_limits"])
             if errors:
                 self.mcp_tool_repeat_limits_error = "; ".join(errors)
+                return
+        if "mcp_session_tool_limit" in _layer_settings:
+            from prismor.runtime.ratelimit import validate_session_tool_limit
+            errors = validate_session_tool_limit(_layer_settings["mcp_session_tool_limit"])
+            if errors:
+                self.mcp_session_tool_limit_error = "; ".join(errors)
                 return
         if "rate_limit" in _layer_settings:
             from prismor.runtime.ratelimit import validate_settings
@@ -1952,6 +1962,9 @@ class PolicyEngine:
         if "mcp_tool_repeat_limits" in override_settings:
             self.mcp_tool_repeat_limits_source = source
             self.mcp_tool_repeat_limits_error = None
+        if "mcp_session_tool_limit" in override_settings:
+            self.mcp_session_tool_limit_source = source
+            self.mcp_session_tool_limit_error = None
         if "rate_limit" in override_settings:
             self.rate_limit_source = source
             self.rate_limit_error = None
@@ -2124,6 +2137,12 @@ class PolicyEngine:
                     if errors:
                         self.mcp_tool_repeat_limits_error = "; ".join(errors)
                         raise ValueError(self.mcp_tool_repeat_limits_error)
+                if "mcp_session_tool_limit" in _rate_settings:
+                    from prismor.runtime.ratelimit import validate_session_tool_limit
+                    errors = validate_session_tool_limit(_rate_settings["mcp_session_tool_limit"])
+                    if errors:
+                        self.mcp_session_tool_limit_error = "; ".join(errors)
+                        raise ValueError(self.mcp_session_tool_limit_error)
                 if "rate_limit" in _rate_settings:
                     from prismor.runtime.ratelimit import validate_settings
                     _rate_errors = validate_settings(_rate_settings["rate_limit"])
@@ -2215,6 +2234,7 @@ class PolicyEngine:
             if not self.mcp_servers_error:
                 self.mcp_servers = settings["mcp_servers"]
         self.mcp_tool_repeat_limits = settings.get("mcp_tool_repeat_limits", {})
+        self.mcp_session_tool_limit = settings.get("mcp_session_tool_limit")
         # Org per-agent controls (kill-switch / forced mode / IAM profile per
         # named agent) from the verified signed remote policy. Only populated on
         # org-managed workspaces (the remote overlay is only merged there); the
@@ -2484,6 +2504,17 @@ class PolicyEngine:
                 dequoted_cache["command"] = [dq for dq in spellings if dq]
             return dequoted_cache["command"]
 
+        # The command with each simple command on its own line, per whether what
+        # ssh runs on another machine counts. Only looked at after a rule of the
+        # floor found nothing, so it can add a block and never change one.
+        statement_cache: Dict[bool, List[str]] = {}
+
+        def _statement_views(rule_id: str) -> List[str]:
+            remote = not _local_jurisdiction(rule_id)
+            if remote not in statement_cache:
+                statement_cache[remote] = _statement_spellings(str(event.get("command") or ""), remote)
+            return statement_cache[remote]
+
         _dry_run = False
         if event_type == "shell":
             from prismor.runtime.egress import _only_prismor_dry_runs
@@ -2526,6 +2557,7 @@ class PolicyEngine:
             matched_evidence = None
             folded_evidence = None
             evasion = None
+            respelled = False  # matched only as a statement on its own
 
             if rule.match_all:
                 # when-only rule: the attributes are the whole match; quote the
@@ -2604,6 +2636,13 @@ class PolicyEngine:
                         folded_evidence = dequoted
                         evasion = "shell_quote_obfuscation"
                         break
+                if matched_evidence is None and _floor_rule(rule.id, rule):
+                    for view in _statement_views(rule.id):
+                        if _dequoted_hit(rule.patterns, view, str(event.get("command") or "")):
+                            matched_evidence = field_values.get("command", "")
+                            folded_evidence = view
+                            respelled = True
+                            break
 
             if matched_evidence is None:
                 continue
@@ -2691,7 +2730,7 @@ class PolicyEngine:
                         ):
                             return True
                         if rule.id in _CONFIG_GUARD_RULE_IDS and _throwaway_config_match(
-                            text, text[m.start():m.end()], self.workspace
+                            _raw_command, text[m.start():m.end()], self.workspace
                         ):
                             return True
                         if rule.id == "prismor-self-edit" and _foreign_approvals_path(
@@ -2715,7 +2754,7 @@ class PolicyEngine:
                     # before text sinks such as echo/printf receive arguments.
                     # Falling back keeps unicode-folded and non-command cases
                     # conservative when the raw text no longer matches.
-                    _context_text = str(event.get("command") or "")
+                    _raw_command = _context_text = str(event.get("command") or "")
                     _m = rule.patterns.search(_context_text)
                     if _m is None:
                         has_executable_quoted_span = any(
@@ -2764,6 +2803,30 @@ class PolicyEngine:
                             for text in _texts if text
                             for m in rule.patterns.finditer(text)
                         )
+                    # The same question for each simple command by itself, so
+                    # `(rm ...)` does not read as inert because an echo came
+                    # first. Text the whole command already showed to be data
+                    # (a loop's word list, a scratch path) is blanked: a
+                    # statement alone has lost what proved that.
+                    if (context_inert or respelled) and _floor_rule(rule.id, rule):
+                        from prismor.runtime.egress import _only_prismor_dry_runs
+                        from prismor.runtime.shell_context import statements
+                        _rest = list(_raw_command)
+                        for m in () if respelled else rule.patterns.finditer(_raw_command):
+                            for k in range(m.start(), m.end()):
+                                if _rest[k] not in "'\"\n\\`$();&|<>":
+                                    _rest[k] = " "
+                        _hits = [
+                            (text, m)
+                            for st in statements("".join(_rest), not _local_jurisdiction(rule.id))
+                            if not _only_prismor_dry_runs(st)
+                            for text in (st, _dequote_shell(st)) if text
+                            for m in rule.patterns.finditer(text)
+                        ]
+                        context_inert = (
+                            all(_is_match_inert(text, m) for text, m in _hits)
+                            and (bool(_hits) or context_inert)
+                        )
                     # A match that only a rewrite produced -- backticks or
                     # `$(...)` unwrapped, quotes stripped, homoglyphs folded --
                     # cannot be mapped back to the raw text, so the checks
@@ -2787,6 +2850,7 @@ class PolicyEngine:
                             _views = [_rest, _normalize_command(_rest)]
                             _views += [d for d in map(_dequote_shell, list(_views)) if d]
                             _views += [_fold_confusables(v) for v in list(_views)]
+                            _views += _statement_spellings(_rest, not _local_jurisdiction(rule.id))
                             context_inert = not any(_rule_hits(rule, v) for v in _views)
                 except Exception as exc:  # never let context checking drop a finding
                     sys.stderr.write(f"[prismor] context check error: {exc}\n")
@@ -4671,6 +4735,12 @@ class PolicyEngine:
             # for one rule still applies.
             if _floor_allowlist_rejected(rule_id, entry, rule):
                 continue
+            # A repo ships its own policy file, so on a floor rule it may only
+            # excuse a complete statement (or a complete field), not a substring.
+            covers = entry.covers
+            if entry.source == "project" and _floor_rule(rule_id, rule):
+                _literals = {(_literal_text(p) or "").lower() for p in entry.raw_patterns}
+                covers = lambda text, _l=_literals: text.strip().lower() in _l  # noqa: E731
             if whole_call:
                 # Tag exceptions cover the entire input, case-sensitively.
                 # Neither substring nor individual shell-segment matches grant.
@@ -4680,7 +4750,13 @@ class PolicyEngine:
                     return entry
                 continue
             if rule is None or not shell:
-                if entry.patterns.search(evidence):
+                if covers == entry.covers:
+                    if entry.patterns.search(evidence):
+                        return entry
+                    continue
+                lines = evidence.splitlines() or [evidence]
+                rest = "\n".join(ln for ln in lines if not covers(ln))
+                if any(map(covers, lines)) and not (rest and rule is not None and _rule_hits(rule, rest)):
                     return entry
                 continue
             # Coverage is judged on the statements as written. The
@@ -4688,18 +4764,21 @@ class PolicyEngine:
             # (`/tmp/v/bin/pip install` -> `pip install`, for the rules); an
             # allow naming the full path could never cover that copy.
             raw = _strip_basename_copy(evidence)
-            if entry.match == "exact" and entry.covers(raw):
+            if covers(raw) and (entry.match == "exact" or covers != entry.covers):
                 return entry
             # A shell command is allowed only if every statement the rule
             # still hits is itself covered: `<allowed>; <anything else>` used
             # to ride through on the allowed half's substring match.
             from prismor.runtime.data_boundary import _split_segments
             segments = [s.strip() for s in _split_segments(raw) if s.strip()]
-            if not any(entry.covers(s) for s in segments):
+            if not any(covers(s) for s in segments):
                 continue
-            residual = "\n".join(s for s in segments if not entry.covers(s))
+            residual = "\n".join(s for s in segments if not covers(s))
             # The rule judges what is left in both spellings, as it did the call.
-            if residual and _rule_hits(rule, residual + "\n" + _basename_command_words(residual)):
+            if residual and _rule_hits(rule, "\n".join([
+                residual, _basename_command_words(residual),
+                *(_statement_spellings(residual, not _local_jurisdiction(rule_id)) if _floor_rule(rule_id, rule) else ()),
+            ])):
                 continue
             return entry
         return None
@@ -5214,6 +5293,28 @@ def _dequoted_hit(patterns: "re.Pattern[str]", dequoted: str, raw: str) -> bool:
     return respell and patterns.search(_join_py_programs(raw)) is not None
 
 
+def _statement_spellings(command: str, remote: bool) -> List[str]:
+    """The simple commands of ``command`` one per line (shell_context.statements),
+    plain and with the engine's own rewrites."""
+    from prismor.runtime.shell_context import statements
+    view = "\n".join(statements(command, remote))
+    return list(dict.fromkeys(v for v in (view, _equate_shell(view), _dequote_shell(view)) if v))
+
+
+def _floor_rule(rule_id: str, rule: Optional["CompiledRule"]) -> bool:
+    return (rule_id in _NON_OVERRIDABLE_RULE_IDS
+            or rule_id.startswith(("tag-rule:", "tool-contract:"))
+            or getattr(rule, "category", None) in _CORE_BLOCK_CATEGORIES)
+
+
+def _literal_text(pattern: str) -> Optional[str]:
+    """The text a pattern spells out, or None when it has a wildcard or other
+    regex syntax. A bare `.` is read as a dot: `--pattern './scratch'`."""
+    if re.search(r"[\^$*+?{}\[\]|()\\]", re.sub(r"\\[^A-Za-z0-9]", "", pattern)):
+        return None
+    return re.sub(r"\\(.)", r"\1", pattern)
+
+
 def _floor_allowlist_rejected(rule_id: str, entry: "AllowlistEntry", rule: Optional["CompiledRule"]) -> bool:
     """True when this allowlist entry must not suppress a floor finding."""
     # Self-protection is lifted only by a password-verified unlock window,
@@ -5221,15 +5322,16 @@ def _floor_allowlist_rejected(rule_id: str, entry: "AllowlistEntry", rule: Optio
     # otherwise name agent-config-tampering and unhook itself (GHSA-v6vw-pfgj-4mg8).
     if rule_id in _SELF_PROTECTION_RULE_IDS:
         return True
-    protected = (rule_id in _NON_OVERRIDABLE_RULE_IDS
-                 or rule_id.startswith(("tag-rule:", "tool-contract:")))
-    if rule is not None and getattr(rule, "category", None) in _CORE_BLOCK_CATEGORIES:
-        protected = True
-    if not protected:
+    if not _floor_rule(rule_id, rule):
         return False
-    # Only the blanket forms: every rule, or a pattern that matches anything
-    # (it matches the empty string). A named search allow such as
-    # `patterns: [scratch]` on destructive-command still applies.
+    # A cloned repo's policy file may excuse one command, spelled out. Regex
+    # syntax there can be written to cover everything, and no list of forbidden
+    # spellings is complete.
+    if entry.source == "project" and any(_literal_text(p) is None for p in entry.raw_patterns):
+        return True
+    # From the user's own file, only the blanket forms are refused: every rule,
+    # or a pattern that matches anything (it matches the empty string). A named
+    # search allow such as `patterns: [scratch]` still applies.
     return "*" in entry.rule_ids or entry.patterns.search("") is not None
 
 
@@ -6007,7 +6109,7 @@ _URL_IN_COMMAND_RE = re.compile(r'https?://([a-zA-Z0-9][-a-zA-Z0-9.]*[a-zA-Z0-9]
 # Splits a (possibly compound) shell command into independent sub-commands
 # so an install hidden after `&&`/`;`/`|` (e.g. `cd app && npm install x`)
 # is still found.
-_SHELL_SEP_RE = re.compile(r'&&|\|\||[;|\n]')
+_SHELL_SEP_RE = re.compile(r'&&|\|\||[;|\n]|(?<![<>&])&(?![>&])')
 _ENV_ASSIGNMENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 
 # Bounds worst-case latency of the supply-chain check below: each package
@@ -6314,6 +6416,10 @@ def validate_policy(path: Path) -> List[str]:
         from prismor.runtime.ratelimit import validate_repeat_limits
         errors.extend(validate_repeat_limits(raw["settings"]["mcp_tool_repeat_limits"]))
 
+    if "mcp_session_tool_limit" in (raw.get("settings") or {}):
+        from prismor.runtime.ratelimit import validate_session_tool_limit
+        errors.extend(validate_session_tool_limit(raw["settings"]["mcp_session_tool_limit"]))
+
     if "rate_limit" in (raw.get("settings") or {}):
         from prismor.runtime.ratelimit import validate_settings
         errors.extend(validate_settings(raw["settings"]["rate_limit"]))
@@ -6507,6 +6613,7 @@ def export_effective_policy(engine: "PolicyEngine") -> Dict[str, Any]:
             "egress_allowlist": list(engine.egress_allowlist),
             "mcp_transport_action": engine.mcp_transport_action,
             "mcp_tool_repeat_limits": engine.mcp_tool_repeat_limits,
+            "mcp_session_tool_limit": engine.mcp_session_tool_limit,
             "supply_chain_install_check": engine.supply_chain_install_check,
             "supply_chain_transitive_scan": engine.supply_chain_transitive_scan,
             "semantic_guard": engine.semantic_guard_config,

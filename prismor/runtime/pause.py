@@ -46,6 +46,13 @@ def pause_path() -> Path:
     return system_install.policy_home() / "pause.json"
 
 
+def _beat_path() -> Path:
+    """When the last "still paused" beat went out. Not in the marker: a beat
+    writing its copy of the marker back after a slow upload undid a `prismor
+    resume` that had removed it meanwhile."""
+    return prismor_home() / "pause-beat.json"
+
+
 def _key_path() -> Path:
     return pause_path().parent / "pause.key"
 
@@ -112,10 +119,12 @@ def parse_duration(text: str) -> int:
     if not s:
         raise ValueError("empty duration")
     units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-    if s[-1] in units:
-        value = float(s[:-1])  # raises ValueError on garbage like "abcm"
-        return int(value * units[s[-1]])
-    return int(float(s) * 60)  # bare number = minutes
+    unit = units.get(s[-1])
+    # float() raises ValueError on garbage like "abcm"; a bare number is minutes
+    seconds = float(s[:-1]) * unit if unit else float(s) * 60
+    if not 1 <= seconds < float("inf"):
+        raise ValueError("duration must be at least one second")
+    return int(seconds)
 
 
 def _now() -> float:
@@ -178,7 +187,7 @@ def set_paused(duration_seconds: Optional[int] = None, reason: str = "", by: str
     if hard:
         until = None
     else:
-        until = now + (duration_seconds if duration_seconds else _DEFAULT_DURATION_SECONDS)
+        until = now + (_DEFAULT_DURATION_SECONDS if duration_seconds is None else max(0, duration_seconds))
     record: Dict[str, Any] = {
         "schema": _SCHEMA,
         "paused": True,
@@ -187,7 +196,6 @@ def set_paused(duration_seconds: Optional[int] = None, reason: str = "", by: str
         "until": until,
         "reason": (reason or "")[:300],
         "by": (by or "")[:120],
-        "last_beat": 0.0,
     }
     if floor:
         # `prismor pause --hard`: floor rules are lifted too (see lifts_floor).
@@ -399,8 +407,9 @@ def beat(agent: Optional[str] = None, state: Optional[Dict[str, Any]] = None) ->
         return False
     now = _now()
     try:
-        last_beat = float(rec.get("last_beat") or 0)
-    except (TypeError, ValueError):
+        stamp = json.loads(_beat_path().read_text(encoding="utf-8"))
+        last_beat = float(stamp["last_beat"]) if stamp.get("at") == rec.get("at") else 0.0
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         last_beat = 0.0
     if now - last_beat < _BEAT_DEBOUNCE_SECONDS:
         return False
@@ -442,9 +451,8 @@ def beat(agent: Optional[str] = None, state: Optional[Dict[str, Any]] = None) ->
     # Note the beat so the next tool calls stay debounced. Best-effort: a write
     # failure just means we heartbeat again sooner, which is harmless.
     try:
-        rec["last_beat"] = now
         from prismor.runtime import system_install
-        system_install.write_shared(pause_path(), json.dumps(rec, indent=2))
+        system_install.write_shared(_beat_path(), json.dumps({"at": rec.get("at"), "last_beat": now}))
     except OSError:
         pass
     return True

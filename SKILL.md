@@ -156,6 +156,7 @@ Per-agent matrix (only one `--agent` value per invocation, or `all`):
 | Goose (Agentic AI Foundation) | `goose` | `.agents/plugins/prismor/hooks/hooks.json` |
 | Gemini CLI | `gemini` | `.gemini/settings.json` |
 | Google Antigravity | `antigravity` | `.agents/hooks.json` |
+| Muse Code (Meta) | `muse` | `.muse/hooks.json` (global: `~/.config/muse/settings.json`) |
 | OpenCode | `opencode` | `.opencode/plugins/prismor.js` (a plugin module OpenCode auto-loads) |
 
 Agents with no hook protocol at all (n8n, hosted bots, closed CLIs) go behind
@@ -325,6 +326,8 @@ For `mcp-repeat-limit-exceeded`, wait for the reported retry time; do not change
 arguments or sessions to evade it. For `mcp-repeat-limit-unavailable`, ask the
 operator to restore the store or configuration. Expected polling needs an
 operator-set limit: [`MCP circuit breaker`](./docs/mcp-gateway.md#identical-call-circuit-breaker).
+For `mcp-session-tool-limit-exceeded`, stay with the tools already used or start a
+new session; do not edit policy to raise it ([`distinct-tool limit`](./docs/mcp-gateway.md#distinct-tool-limit)).
 
 Prismor blocking is a signal, not a problem to route around. The recovery
 sequence is:

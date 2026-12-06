@@ -68,7 +68,7 @@ Each package is scored additively. IOC matches, known vulnerabilities and versio
 | Package published < 2 days ago | +50 |
 | Package published < 7 days ago | +35 |
 | Package published < 30 days ago | +15 |
-| Version being installed is < 7 days old and adds an install script the previous release did not have (package older than 30 days, npm) | +40 |
+| Version being installed is < 7 days old and adds an install script the previous release did not have, or on PyPI ships no wheel where the previous release did (package older than 30 days) | +40 |
 | Package not found on the public registry (no custom registry) | +30 |
 | Runs code at install: npm pre/postinstall script, or a PyPI release with no wheel | +20 |
 | Single maintainer | +10 |

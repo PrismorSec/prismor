@@ -32,8 +32,9 @@ class PackageMetadata:
     # package is days old even though the package is years old.
     version_age_days: Optional[int] = None
     not_found: bool = False          # registry answered 404: no such package
-    # The installed version has an install script and the release before it
-    # did not: the pattern of a hijacked publish (npm only).
+    # The installed version runs code at install and the release before it did
+    # not (npm: new lifecycle script; PyPI: wheel dropped for sdist only).
+    # The pattern of a hijacked publish.
     install_script_added: bool = False
 
 
@@ -246,12 +247,24 @@ def _fetch_pypi(name: str, ecosystem: str, requested: str = "") -> PackageMetada
 
     # No wheel for the version being installed: pip builds the sdist, which
     # runs the package's setup.py / build backend on this machine.
-    files = releases.get(latest_version) or []
-    sdist_only = bool(files) and not any(f.get("packagetype") == "bdist_wheel" for f in files)
+    def has_wheel(version: str) -> bool:
+        return any(f.get("packagetype") == "bdist_wheel" for f in releases[version])
+
+    sdist_only = bool(releases.get(latest_version)) and not has_wheel(latest_version)
+    # Previous release by upload time. ISO timestamps sort as strings.
+    uploaded = {
+        v: min((f.get("upload_time_iso_8601") or f.get("upload_time") or "" for f in files), default="")
+        for v, files in releases.items()
+    }
+    published = uploaded.get(latest_version, "")
+    earlier = [v for v, t in uploaded.items() if "" < t < published]
+    prev = max(earlier, key=uploaded.get) if earlier else None
+    install_script_added = sdist_only and bool(prev) and has_wheel(prev)
 
     return PackageMetadata(
         name=name, ecosystem=ecosystem, version=latest_version,
         age_days=age, maintainer_count=maintainer_count,
         has_install_script=sdist_only, source="registry",
         version_age_days=version_age,
+        install_script_added=install_script_added,
     )

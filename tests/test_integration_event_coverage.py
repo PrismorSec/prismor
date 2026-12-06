@@ -168,6 +168,15 @@ SAMPLES = {
         _claude_shape("PreToolUse", "web_fetch", url="https://example.com"),
         _claude_shape("PreToolUse", MCP, title="x"),
     ],
+    "muse": [
+        {"hook_event_name": "UserPromptSubmit", "prompt": "hi"},
+        _claude_shape("PreToolUse", "bash", command="ls"),
+        _claude_shape("PreToolUse", "read_file", path="a.py"),
+        _claude_shape("PreToolUse", "edit_file", path="a.py", new_string="y"),
+        _claude_shape("PreToolUse", "subagent_spawn", prompt="review"),
+        _claude_shape("PreToolUse", "web_fetch", url="https://example.com"),
+        _claude_shape("PreToolUse", MCP, title="x"),
+    ],
     # Only the tools in Continue's install matcher reach the hook.
     "continue": [
         {"hook_event_name": "UserPromptSubmit", "prompt": "hi"},

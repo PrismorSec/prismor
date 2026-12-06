@@ -321,7 +321,7 @@ def _default_rules() -> List[dict]:
 
 _AGENT_IDS = ("claude", "cursor", "windsurf", "openclaw", "hermes", "codex", "grok", "kiro",
               "crush", "openhands", "qwen", "continue", "goose", "antigravity", "copilot",
-              "gemini", "opencode")
+              "gemini", "opencode", "muse")
 
 
 def _prismor_hook_files(target: Path) -> set:
@@ -393,6 +393,7 @@ def _detect_agents(target: Path) -> dict:
         "qwen":     shutil.which("qwen") is not None or found_t(target / ".qwen") or found(home / ".qwen"),
         "continue": shutil.which("cn") is not None or found_t(target / ".continue") or found(home / ".continue"),
         "goose":    shutil.which("goose") is not None or found(home / ".config" / "goose"),
+        "muse":     shutil.which("muse") is not None or found_t(target / ".muse") or found(home / ".config" / "muse"),
         "antigravity": shutil.which("agy") is not None or found(home / ".antigravity") or found(home / ".gemini" / "antigravity"),
         # A bare .github is in most repos, so only Copilot's own hooks dir counts.
         "copilot":  shutil.which("copilot") is not None or found_t(target / ".github" / "hooks") or found(home / ".copilot"),
@@ -730,6 +731,7 @@ def _step_agents(target: Path, step: int = 2, total: int = 4) -> list:
         {"name": "antigravity", "label": "Antigravity", "on": "antigravity" in preselect},
         {"name": "copilot",   "label": "GitHub Copilot", "on": "copilot" in preselect},
         {"name": "gemini",    "label": "Gemini CLI",  "on": "gemini" in preselect},
+        {"name": "muse",      "label": "Muse Code",   "on": "muse" in preselect},
     ]
     if not any(a["on"] for a in agents):
         agents[0]["on"] = True

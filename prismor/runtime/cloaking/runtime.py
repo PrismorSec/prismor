@@ -113,7 +113,7 @@ def placeholder_names(text: str) -> List[str]:
     return out
 
 
-#: (directory, per-file (name, mtime_ns, size) signature) -> secret map. Masking
+#: (directory, per-file (name, mtime_ns, ctime_ns, size) signature) -> secret map. Masking
 #: reads the map once per *string*, and a model request holds dozens: re-reading
 #: every secret file each time cost ~4ms a string, a few hundred ms in front of
 #: every proxied turn. The signature is re-taken on every call, so an added,
@@ -127,7 +127,7 @@ def _read_secret_map() -> Dict[str, str]:
         return {}
     try:
         entries = sorted((e for e in os.scandir(sdir) if e.is_file()), key=lambda e: e.name)
-        signature = tuple((e.name, e.stat().st_mtime_ns, e.stat().st_size) for e in entries)
+        signature = tuple((e.name, e.stat().st_mtime_ns, e.stat().st_ctime_ns, e.stat().st_size) for e in entries)
     except OSError:
         signature = None
     cached = _SECRET_MAP_CACHE.get(str(sdir))
@@ -139,7 +139,7 @@ def _read_secret_map() -> Dict[str, str]:
             continue
         try:
             values[child.name] = child.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):   # skip a non-UTF-8 file, keep the rest (CK-7)
             continue
     if signature is not None:
         _SECRET_MAP_CACHE[str(sdir)] = (signature, dict(values))
@@ -206,7 +206,8 @@ def scrub_text(text: str, *, secrets: Optional[Dict[str, str]] = None) -> str:
     """Replace registered raw secret values with placeholders."""
     secrets = _read_secret_map() if secrets is None else secrets
     out = text
-    eligible = [(n, v) for n, v in secrets.items() if is_scrubbable_secret(v)]
+    # A vault file often ends in a newline that the text being scrubbed lacks.
+    eligible = [(n, v.strip()) for n, v in secrets.items() if is_scrubbable_secret(v.strip())]
     for name, value in sorted(eligible, key=lambda item: len(item[1]), reverse=True):
         out = out.replace(value, f"@@SECRET:{name}@@")
     # Then its base64 / hex / URL-encoded / reversed forms (encoded.py).
@@ -522,6 +523,7 @@ def scrub_bytes(raw: bytes, secrets: Dict[str, str]) -> str:
             pass
     codecs_ = ["utf-16-le", "utf-16-be", *dict.fromkeys(c for c in local if c)]
     for name, value in secrets.items():
+        value = value.strip()
         if is_scrubbable_secret(value):
             for codec in codecs_:
                 try:

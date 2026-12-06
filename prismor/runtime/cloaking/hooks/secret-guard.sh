@@ -71,11 +71,16 @@ esac
 # sent. Checked against the vault itself, so values with no known shape (a DB
 # password) count too.
 if [[ "$kind" != "bash" ]]; then
+  _json_esc_re='["\\[:cntrl:]]'
   for f in "$SECRETS_DIR"/*; do
     [[ -f "$f" ]] || continue
     v="$(<"$f")"
     prismor_scrubbable "$v" || continue
-    if [[ "$scan_text" == *"$v"* ]]; then
+    # scan_text is JSON: a quote, backslash or control character in the value
+    # appears there escaped, so look for the escaped form too (CK-14).
+    ev="$v"
+    [[ "$v" =~ $_json_esc_re ]] && { ev="$(jq -nr --arg v "$v" '$v | tojson')"; ev="${ev:1:${#ev}-2}"; }
+    if [[ "$scan_text" == *"$v"* || "$scan_text" == *"$ev"* ]]; then
       name="$(basename "$f")"
       prismor_cloak_event tool_input redacted "$session_id" "$name" vaulted "$tool_name"
       reason="Prismor cloaking: this ${tool_name} call holds the real value of a vaulted secret. It was NOT written or sent. Use @@SECRET"":${name}@@ (or an environment-variable reference) instead of the raw value."

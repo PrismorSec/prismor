@@ -144,6 +144,15 @@ def _touch_checked() -> None:
         pass
 
 
+def _rejected_message(code: int, confirmed: bool) -> str:
+    if confirmed:
+        return ("[prismor] this device was removed or revoked by your org admin "
+                f"({code}) — org policy no longer applies and nothing is reported to the org; "
+                "the built-in and project rules still run. Re-link with: prismor enroll <token>\n")
+    return (f"[prismor] the control plane request was refused ({code}), but not by the console itself "
+            "(a proxy or firewall?) — the last org policy keeps applying\n")
+
+
 def check_and_refresh(interval: Optional[float] = None) -> bool:
     """Hot-path policy freshness check, debounced and synchronous.
 
@@ -199,12 +208,9 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
         _spool.clear_backoff()
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
-            _identity.mark_revoked(f"policy version check rejected ({exc.code})")
-            sys.stderr.write(
-                "[prismor] this device was removed or revoked by your org admin "
-                f"({exc.code}) — org policy no longer applies and nothing is reported to the org; "
-                "the built-in and project rules still run. Re-link with: prismor enroll <token>\n"
-            )
+            confirmed = _identity.rejection_confirmed(exc)
+            _identity.mark_revoked(f"policy version check rejected ({exc.code})", confirmed=confirmed)
+            sys.stderr.write(_rejected_message(exc.code, confirmed))
         elif exc.code >= 500:
             _spool.note_upload_failure(now)
         return False
@@ -736,7 +742,7 @@ def _as_epoch(v: Any) -> Optional[float]:
         return None
 
 
-def _signed_binding_ok(parsed: Dict[str, Any]) -> bool:
+def _signed_binding_ok(parsed: Dict[str, Any], record: bool = True) -> bool:
     """Freshness and binding checks on fields INSIDE the signed bytes.
 
     A signature alone says "the org signed this once", so any older signed
@@ -746,6 +752,8 @@ def _signed_binding_ok(parsed: Dict[str, Any]) -> bool:
     in the future, and ``issued_at`` may never go backwards (high-water mark).
     The unsigned meta.json is never consulted. Absent block = legacy console:
     accepted, so existing deployments keep working.
+
+    ``record=False`` checks without moving the high-water mark.
     """
     signed = parsed.get("_signed")
     if signed is None:
@@ -785,7 +793,7 @@ def _signed_binding_ok(parsed: Dict[str, Any]) -> bool:
         if issued < hwm - _HWM_SKEW_SECONDS:
             sys.stderr.write("[prismor] remote policy is older than one already applied — ignoring\n")
             return False
-        if issued > hwm:
+        if record and issued > hwm:
             try:
                 tmp = _hwm_path().with_suffix(".tmp")
                 tmp.write_text(json.dumps({"issued_at": issued}), encoding="utf-8")
@@ -795,48 +803,113 @@ def _signed_binding_ok(parsed: Dict[str, Any]) -> bool:
     return True
 
 
+def _parse_policy(payload: bytes) -> Optional[Dict[str, Any]]:
+    try:
+        import yaml
+
+        # The server writes ISO times unquoted (device_pause.at). Stock
+        # safe_load turns them into datetimes, which pause.py can't parse
+        # and the *Sig helpers can't json.dumps, so an org pause was
+        # silently ignored and re-pulled forever. Keep the exact string.
+        class _Loader(yaml.SafeLoader):
+            pass
+
+        _Loader.add_constructor(
+            "tag:yaml.org,2002:timestamp", lambda loader, node: loader.construct_scalar(node)
+        )
+        # SafeLoader subclass; the timestamp tag stays a string so pause.py can parse it.
+        parsed = yaml.load(payload.decode("utf-8"), Loader=_Loader)  # nosec B506
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _read_cached_pair() -> Optional[tuple]:
+    """``(policy bytes, [signatures])``. The signature file briefly holds two
+    lines during a refresh; see :func:`_write_cached_pair`."""
+    try:
+        payload = cached_policy_path().read_bytes()
+        sigs = _cached_sig_path().read_text(encoding="utf-8").split()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return payload, sigs[:2]
+
+
+def _write_cached_pair(policy_yaml: str, signature: str) -> None:
+    """Replace the cached policy so that at every instant, and after a crash at
+    any point, the policy on disk matches a signature on disk: publish the new
+    signature next to the old one, swap the policy, then drop the old one."""
+    from prismor.runtime import system_install as _si
+    from prismor.runtime.store import file_lock
+    with file_lock(cached_policy_path()):
+        pair = _read_cached_pair()
+        old = next((s for s in (pair[1] if pair else []) if _verify_signature(pair[0], s)), None)
+        # write_shared: on a system install every user's hook reads this cache,
+        # whatever umask the admin's sync ran under.
+        _si.write_shared(_cached_sig_path(), "\n".join(s for s in (signature, old) if s))
+        _si.write_shared(cached_policy_path(), policy_yaml)
+        _si.write_shared(_cached_sig_path(), signature)
+
+
+def _mode_note_path() -> Path:
+    return _policy_home() / "remote-policy.mode.json"
+
+
+def _note_mode(policy: Optional[Dict[str, Any]]) -> None:
+    """Leave the org's mode where a crashed hook can read it without this
+    package (hook_failclosed._org_enforces). Best-effort."""
+    path = _mode_note_path()
+    try:
+        if policy is None:
+            if path.exists():
+                path.unlink()
+            return
+        settings = policy.get("settings")
+        settings = settings if isinstance(settings, dict) else {}
+        controls = settings.get("agent_controls")
+        note = json.dumps({
+            "mode": str(settings.get("device_mode") or settings.get("default_mode") or ""),
+            "agents": {str(k): str(c.get("mode") or "") for k, c in controls.items() if isinstance(c, dict)}
+            if isinstance(controls, dict) else {},
+        }, sort_keys=True)
+        if not path.exists() or path.read_text(encoding="utf-8") != note:
+            from prismor.runtime import system_install
+            system_install.write_shared(path, note)
+    except (OSError, ValueError):
+        pass
+
+
 def verify_and_load() -> Optional[Dict[str, Any]]:
     """Load and verify the cached remote policy. Returns the parsed policy dict
     (with a ``_remote_meta`` key) or None if absent / unverifiable.
 
     Called by the PolicyEngine on every load — must be cheap and never raise.
     """
-    if _identity.revoked_info():
-        return None
-    policy_path = cached_policy_path()
-    sig_path = _cached_sig_path()
-    if not policy_path.exists() or not sig_path.exists():
-        return None
-    try:
-        payload = policy_path.read_bytes()
-        sig_b64 = sig_path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
+    policy = _load_verified()
+    _note_mode(policy)
+    return policy
 
-    key = (str(_public_key_path()), payload, sig_b64)
+
+def _load_verified() -> Optional[Dict[str, Any]]:
+    if _identity.policy_revoked():
+        return None
+    pair = _read_cached_pair()
+    if pair is None:
+        return None
+    payload, sigs = pair
+    key = (str(_public_key_path()), payload, tuple(sigs))
     parsed = _VERIFIED.get(key)
     if parsed is None:
-        if not _verify_signature(payload, sig_b64):
-            sys.stderr.write("[prismor] remote policy signature INVALID — ignoring\n")
-            return None
-        try:
-            import yaml
-
-            # The server writes ISO times unquoted (device_pause.at). Stock
-            # safe_load turns them into datetimes, which pause.py can't parse
-            # and the *Sig helpers can't json.dumps, so an org pause was
-            # silently ignored and re-pulled forever. Keep the exact string.
-            class _Loader(yaml.SafeLoader):
-                pass
-
-            _Loader.add_constructor(
-                "tag:yaml.org,2002:timestamp", lambda loader, node: loader.construct_scalar(node)
-            )
-            # SafeLoader subclass; the timestamp tag stays a string so pause.py can parse it.
-            parsed = yaml.load(payload.decode("utf-8"), Loader=_Loader)  # nosec B506
-        except Exception:
-            return None
-        if not isinstance(parsed, dict):
+        if not any(_verify_signature(payload, s) for s in sigs):
+            # A refresh may have landed between the two reads: look once more.
+            again = _read_cached_pair()
+            if again is None or again == pair or not any(_verify_signature(again[0], s) for s in again[1]):
+                sys.stderr.write("[prismor] remote policy signature INVALID — ignoring\n")
+                return None
+            payload, sigs = again
+            key = (str(_public_key_path()), payload, tuple(sigs))
+        parsed = _parse_policy(payload)
+        if parsed is None:
             return None
         if not _signed_binding_ok(parsed):
             return None
@@ -897,12 +970,9 @@ def fetch(ttl: float = DEFAULT_TTL_SECONDS, force: bool = False) -> bool:
         _identity.clear_revoked()
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
-            _identity.mark_revoked(f"policy fetch rejected ({exc.code})")
-            sys.stderr.write(
-                "[prismor] this device was removed or revoked by your org admin "
-                f"({exc.code}) — org policy no longer applies and nothing is reported to the org; "
-                "the built-in and project rules still run. Re-link with: prismor enroll <token>\n"
-            )
+            confirmed = _identity.rejection_confirmed(exc)
+            _identity.mark_revoked(f"policy fetch rejected ({exc.code})", confirmed=confirmed)
+            sys.stderr.write(_rejected_message(exc.code, confirmed))
         else:
             sys.stderr.write(f"[prismor] remote policy fetch failed: {exc}\n")
         return False
@@ -916,6 +986,13 @@ def fetch(ttl: float = DEFAULT_TTL_SECONDS, force: bool = False) -> bool:
         return False
     if not _verify_signature(policy_yaml.encode("utf-8"), signature):
         sys.stderr.write("[prismor] fetched remote policy failed verification — discarding\n")
+        return False
+
+    # Correctly signed is not enough: a policy this device would then refuse
+    # (expired, older, for another device) must not replace one that works.
+    parsed = _parse_policy(policy_yaml.encode("utf-8"))
+    if parsed is None or not _signed_binding_ok(parsed, record=False):
+        sys.stderr.write("[prismor] fetched remote policy does not apply to this device — keeping the last one\n")
         return False
 
     # A signed but malformed quota must not replace the last good signed
@@ -962,10 +1039,7 @@ def fetch(ttl: float = DEFAULT_TTL_SECONDS, force: bool = False) -> bool:
             )
 
     from prismor.runtime import system_install as _si
-    # write_shared: on a system install every user's hook reads this cache,
-    # whatever umask the admin's sync ran under.
-    _si.write_shared(cached_policy_path(), policy_yaml)
-    _si.write_shared(_cached_sig_path(), signature)
+    _write_cached_pair(policy_yaml, signature)
     # The cloak hooks are bash and read pattern files, not this YAML: project
     # the org's secret patterns to a file they load. Verified policy only -
     # this runs after the signature check above. Best-effort, never fatal.

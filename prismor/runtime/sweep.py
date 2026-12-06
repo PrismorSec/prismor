@@ -67,6 +67,7 @@ TOOL_DIRS: dict[str, Path] = {
     "crush": Path.home() / ".config" / "crush",
     "openhands": Path.home() / ".openhands",
     "qwen": Path.home() / ".qwen",
+    "muse": Path.home() / ".config" / "muse",
     "continue": Path.home() / ".continue",
     "goose": Path.home() / ".config" / "goose",
 }

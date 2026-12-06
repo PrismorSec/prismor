@@ -88,7 +88,7 @@ def write_cache(secrets_dir: str) -> Path:
     for name in names:
         try:
             value = (sdir / name).read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):   # one bad file must not drop the cache for all (CK-7)
             continue
         if _scrubbable(value):
             lines.extend(f"{name}\t{v}" for v in variants(value))

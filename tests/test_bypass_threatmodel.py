@@ -89,6 +89,8 @@ def test_benign_decode_is_quiet():
     "perl -pi -e 's/hooks = true/hooks = false/' ~/.codex/config.toml",
     "rm ~/.cursor/hooks.json",
     "echo '{}' > .codex/hooks.json",
+    "rm .muse/hooks.json",
+    "echo '{}' > ~/.config/muse/settings.json",
 ])
 def test_tampering_is_blocked(command):
     assert "agent-config-tampering" in _rules(command)
@@ -104,7 +106,8 @@ def test_reads_are_not_tampering(command):
 
 
 @pytest.mark.parametrize("path", ["/u/.cursor/hooks.json", "/u/.gemini/settings.json",
-                                  "/u/.codex/config.toml", "/u/.prismor/hook-dispatch.py"])
+                                  "/u/.codex/config.toml", "/u/.prismor/hook-dispatch.py",
+                                  "/w/.muse/hooks.json", "/u/.config/muse/settings.json"])
 def test_host_hook_config_writes_are_blocked(path):
     assert "agent-config-tampering-path" in _rules(path=path, etype="file_write")
 

@@ -234,9 +234,15 @@ class SessionLabel:
             return {}
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            if isinstance(data, dict):
+                return data
         except Exception:
-            return {}
+            pass
+        # Writes are atomic, so this is damage or tampering, not a race. What it
+        # held is unknown, and forgetting a restriction is the one thing a label
+        # must not do: read it as the narrowest label.
+        return {"base": {"key": "unreadable", "tool": "", "call": "session label file is unreadable",
+                         "audience": [], "trust": UNTRUSTED_TRUST}}
 
     def entries(self) -> List[Dict[str, Any]]:
         ents = self._state().get("entries")
@@ -280,6 +286,8 @@ class SessionLabel:
 
         try:
             with locked_json_update(self._path) as state:
+                if not state:
+                    state.update(self._state())  # keeps the "unreadable" restriction
                 ents = state.get("entries")
                 if not isinstance(ents, list):
                     ents = []

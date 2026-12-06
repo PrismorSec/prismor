@@ -572,6 +572,15 @@ def parse_verdict(raw: str) -> Dict:
     return data
 
 
+def verdict_score(data: Dict) -> float:
+    """The judge's score, or ValueError. A reply without one (`{"error": ...}`)
+    is a judge that did not answer, not a judge that said 0."""
+    score = float(data["risk_score"]) if isinstance(data, dict) and "risk_score" in data else -1.0
+    if not 0.0 <= score <= 1.0:  # also false for NaN
+        raise ValueError("judge reply has no risk_score between 0 and 1")
+    return score
+
+
 def _api_analyze(text: str, model: str = "", system: str = "", user: str = "") -> SemanticRisk:
     t0 = time.perf_counter_ns()
     model = model or default_model()
@@ -580,9 +589,10 @@ def _api_analyze(text: str, model: str = "", system: str = "", user: str = "") -
             raise RuntimeError(f"no model configured (set {DEFAULT_MODEL_ENV} or settings.semantic_guard.model)")
         raw = _complete(system or _SYSTEM_PROMPT, user or f"Analyze this text:\n\n{text[:4000]}", model)
         data = parse_verdict(raw)
+        score = verdict_score(data)
         clear_judge_error()
         return SemanticRisk(
-            risk_score=float(data.get("risk_score", 0.0)),
+            risk_score=score,
             category=str(data.get("category", "unknown")),
             reason=str(data.get("reason", "")),
             recommended_action=str(data.get("recommended_action", "allow")),

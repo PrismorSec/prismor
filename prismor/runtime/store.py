@@ -129,7 +129,7 @@ def locked_json_update(path: Path) -> Iterator[Dict[str, Any]]:
                     loaded = json.loads(path.read_text(encoding="utf-8"))
                     if isinstance(loaded, dict):
                         state = loaded
-                except (json.JSONDecodeError, OSError):
+                except (ValueError, OSError):  # bad JSON or bad UTF-8
                     state = {}
             yield state
             tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
@@ -293,13 +293,14 @@ def _recloak_event(event: Dict[str, Any]) -> Dict[str, Any]:
                 if real in s:
                     s = s.replace(real, placeholder)
             return mask_secret_patterns(s)
-        if isinstance(obj, list):
+        if isinstance(obj, (list, tuple)):
             return [scrub(x) for x in obj]
         if isinstance(obj, dict):
-            return {k: scrub(v) for k, v in obj.items()}
+            return {scrub(k) if isinstance(k, str) and len(k) >= 8 else k: scrub(v) for k, v in obj.items()}
         return obj
 
-    return scrub(event)
+    # The event's own field names are ours, not data from the agent.
+    return {k: scrub(v) for k, v in event.items()} if isinstance(event, dict) else scrub(event)
 
 
 # ── Global workspace registry ────────────────────────────────────────────────

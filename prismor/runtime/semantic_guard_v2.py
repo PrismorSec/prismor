@@ -305,15 +305,7 @@ def _parse_verdict(stdout: str, t0: int) -> Optional[SemanticRisk]:
     # replaced a heuristic block with an allow.
     if not isinstance(data, dict) or "risk_score" not in data:
         return None
-    return SemanticRisk(
-        risk_score=float(data["risk_score"]),
-        category=str(data.get("category", "unknown")),
-        reason=str(data.get("reason", "")),
-        recommended_action=str(data.get("recommended_action", "allow")),
-        signals=[],
-        mode="local_llm",
-        latency_ms=(time.perf_counter_ns() - t0) / 1e6,
-    )
+    return _verdict_from_data(data, t0)
 
 
 # The ceiling for one CLI verdict where nothing tighter applies (`prismor
@@ -648,6 +640,7 @@ _CACHE_MAX = 2000
 
 
 _WINDOW = 3000   # one judge call's worth of text, matching the prompt's own cap
+_OVERLAP = 200   # so a sentence on a boundary is whole in one of the two windows
 
 
 def _windows(text: str, limit: int) -> List[str]:
@@ -662,7 +655,7 @@ def _windows(text: str, limit: int) -> List[str]:
     """
     if len(text) <= _WINDOW:
         return [text]
-    return [text[i:i + _WINDOW] for i in range(0, len(text), _WINDOW)][:limit]
+    return [text[i:i + _WINDOW] for i in range(0, len(text) - _OVERLAP, _WINDOW - _OVERLAP)][:limit]
 
 
 def _batch_prompt(windows: List[str], heuristic_score: float, signals: List[str]) -> str:
@@ -698,8 +691,9 @@ def _json_values(raw: str):
 
 
 def _verdict_from_data(data: dict, t0: int) -> SemanticRisk:
+    from prismor.runtime.semantic_guard import verdict_score
     return SemanticRisk(
-        risk_score=float(data.get("risk_score", 0.0)),
+        risk_score=verdict_score(data),
         category=str(data.get("category", "unknown")),
         reason=str(data.get("reason", "")),
         recommended_action=str(data.get("recommended_action", "allow")),
@@ -710,18 +704,22 @@ def _verdict_from_data(data: dict, t0: int) -> SemanticRisk:
 def _parse_verdicts(raw: str, count: int, t0: int) -> List[SemanticRisk]:
     """Every verdict object in a batched reply, in order.
 
-    Fewer than asked for is reported by the caller and discarded: a missing
-    object cannot be assigned to a later window without shifting the rest.
+    Any other number than asked for is reported by the caller and discarded: a
+    missing or extra object would shift the verdicts after it. An array of
+    exactly the right length wins over whatever surrounds it.
     """
     out: List[SemanticRisk] = []
     for data in _json_values(raw or ""):
-        items = data if isinstance(data, list) else [data]
-        for item in items:
-            if not isinstance(item, dict) or "risk_score" not in item:
-                continue
-            out.append(_verdict_from_data(item, t0))
-            if len(out) >= count:
-                return out
+        found: List[SemanticRisk] = []
+        for item in data if isinstance(data, list) else [data]:
+            if isinstance(item, dict) and "risk_score" in item:
+                try:
+                    found.append(_verdict_from_data(item, t0))
+                except (TypeError, ValueError):
+                    continue
+        if isinstance(data, list) and len(found) == len(data) == count:
+            return found
+        out += found
     return out
 
 
@@ -748,7 +746,7 @@ def _batch_analyze_ex(windows: List[str], heuristic_score: float, signals: List[
         _judge_note(provider, f"batch failed: {exc!r}")
         return [], False
     verdicts = _parse_verdicts(raw, len(windows), t0)
-    if len(verdicts) < len(windows):
+    if len(verdicts) != len(windows):
         _judge_note(provider, f"batch returned {len(verdicts)} of {len(windows)} verdicts (rc={rc})")
     return verdicts, False
 
@@ -957,6 +955,9 @@ class SemanticGuardV2:
                 # then cached under the wrong payload.
                 if len(answered) == len(missing):
                     batched = {missing[j]: v for j, v in enumerate(answered)}
+        # A judge may clear the text only if it read all of it.
+        read_all = wins[-1] == text[-len(wins[-1]):] and (
+            len(text) <= _WINDOW + (len(wins) - 1) * (_WINDOW - _OVERLAP))
         for index, window in enumerate(wins):
             key = keys[index]
             hit = cache.get(key)
@@ -977,6 +978,7 @@ class SemanticGuardV2:
                     cli=self._cli, model=self._model, allow_cli=self._allow_cli,
                     provider=self._provider,
                 )
+            read_all = read_all and verdict.mode in ("local_llm", "api")
             # CLI verdicts cost a process spawn, hosted ones a metered call, so
             # anything a judge just answered is kept -- batched replies included.
             if not hit and (verdict.mode == "local_llm"
@@ -993,7 +995,7 @@ class SemanticGuardV2:
         # half-saw, and it can clear a benign sentence that tripped an
         # authority-claim signal. A judge that failed (timeout, no login,
         # unparseable reply) leaves the heuristic verdict untouched.
-        judged = llm.mode in ("local_llm", "api")
+        judged = llm.mode in ("local_llm", "api") and (read_all or llm.risk_score >= h.risk_score)
         if judged:
             cleared = llm.risk_score < h.risk_score
             final = SemanticRisk(

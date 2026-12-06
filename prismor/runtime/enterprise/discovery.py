@@ -52,6 +52,7 @@ _AGENT_CLI_MARKERS = {
     "crush": [".config/crush"],
     "openhands": [".openhands"],
     "qwen": [".qwen"],
+    "muse": [".config/muse"],
     "continue": [".continue"],
     "goose": [".config/goose"],
 }

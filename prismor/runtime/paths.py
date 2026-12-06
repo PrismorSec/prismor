@@ -66,6 +66,18 @@ def feed_sig_path() -> Path:
 
 
 def public_key_path() -> Path:
+    """The trust root for the feed and the org policy. On a system install it
+    comes only from the installed package: users control ``$PRISMOR_HOME``, and
+    another key there would make the machine's real policy fail to verify."""
+    from prismor.runtime import system_install
+    if system_install.is_system_managed():
+        home = os.environ.get("PRISMOR_HOME")
+        own = Path(home).expanduser() if home else None
+        for root in _candidate_roots():
+            candidate = root / "keys" / "public.pub"
+            if root != own and candidate.exists():
+                return candidate
+        return _BUNDLED_DATA / "keys" / "public.pub"
     return _resolve("keys", "public.pub")
 
 

@@ -97,6 +97,7 @@ _deny_report() {
   file="$(printf '%s' "$report" | jq -r '.files | keys[0]')"
   names="$(printf '%s' "$report" | jq -r --arg f "$file" '.files[$f] | join(", ")')"
   reason="Prismor cloaking: $how '$file', which holds $total value(s) not yet in the cloak vault ($names) — its contents would enter the model context unprotected. First run: prismor cloak add --env-file '$file' — this imports every entry as an @@SECRET:name@@ placeholder without exposing any value (only names and byte counts are printed). Then reference values by placeholder; if you only need to know whether a key exists, use a presence check like: grep -q '^KEY=' '$file'"
+  [[ "$names" == *"line "[0-9]* ]] && reason+=" Entries named 'line N' are lines Prismor cannot parse as KEY=VALUE: ask the user to fix those lines, or to vault each value with prismor cloak add <name>."
   _deny "$reason" "$how '$file', which holds $total value(s) not in the cloak vault ($names)"
 }
 

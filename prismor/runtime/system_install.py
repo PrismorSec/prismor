@@ -219,11 +219,25 @@ def write_shared(path: Path, text: str) -> None:
         mkdir_public(path.parent)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    # Atomic: hooks read these files while a sync or another hook writes them.
+    from prismor.runtime.winutil import replace_retry
+    target = Path(os.path.realpath(path))  # keep a symlinked file a symlink
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     try:
-        path.chmod(shared_file_mode())
+        fd = os.open(str(tmp), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            tmp.chmod(shared_file_mode())
+        except OSError:
+            pass
+        replace_retry(tmp, target)
     except OSError:
-        pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def permission_hint(exc: BaseException) -> Optional[str]:

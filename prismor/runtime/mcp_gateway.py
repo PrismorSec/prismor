@@ -379,6 +379,7 @@ class UpstreamStdio(Upstream):
         self._last_used = time.monotonic()
         self._init_params: Optional[Dict[str, Any]] = None
         self._list_cache: Dict[str, Dict[str, Any]] = {}
+        self._handshaken = False
         self._idle_stopped = False
         self.idle_stops = 0
         self.idle_restarts = 0
@@ -391,7 +392,10 @@ class UpstreamStdio(Upstream):
     def initialize(self, client_params: Dict[str, Any],
                    timeout: float = REQUEST_TIMEOUT) -> Dict[str, Any]:
         self._init_params = client_params
-        return super().initialize(client_params, timeout)
+        self._handshaken = False
+        result = super().initialize(client_params, timeout)
+        self._handshaken = True
+        return result
 
     def _idle_loop(self) -> None:
         timeout = self.spec.idle_timeout
@@ -413,18 +417,19 @@ class UpstreamStdio(Upstream):
             if self._proc is not None and self._proc.poll() is None:
                 return
             self._spawn()
-            if self._idle_stopped and self._init_params is not None:
-                # Restarted after an idle stop: the new process needs the
-                # handshake the client did with the old one. If it fails, stop
-                # the process again rather than serve calls without it.
+            if self._handshaken and self._init_params is not None:
+                # Restarted after an idle stop or a crash: the new process needs
+                # the handshake the client did with the old one. If it fails,
+                # stop the process again rather than serve calls without it.
                 try:
                     self._send_request("initialize", self._init_params, INIT_TIMEOUT)
                     self._write({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
                 except UpstreamError:
                     self.close()
                     raise
-                self._idle_stopped = False
-                self.idle_restarts += 1
+                if self._idle_stopped:
+                    self._idle_stopped = False
+                    self.idle_restarts += 1
 
     def _spawn(self) -> None:
         # Before the process, not at the first call: starting `npx <pkg>` is
@@ -475,8 +480,10 @@ class UpstreamStdio(Upstream):
                 continue
             try:
                 msg = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
+            except (ValueError, RecursionError):
                 continue
+            if not isinstance(msg, dict):
+                continue  # a list or a bare value: nothing waits for it
             msg_id = msg.get("id")
             if msg_id is not None and ("result" in msg or "error" in msg):
                 limit = self.spec.max_body_bytes
@@ -807,7 +814,8 @@ class UpstreamHttp(Upstream):
     def _parse_sse(self, raw: str, want_id: str) -> Optional[Dict[str, Any]]:
         reply: Optional[Dict[str, Any]] = None
         data_lines: List[str] = []
-        for line in raw.splitlines() + [""]:
+        # CR and LF only: splitlines() also cuts at U+2028, which JSON may hold.
+        for line in re.split(r"\r\n|\r|\n", raw) + [""]:
             if line.startswith("data:"):
                 data_lines.append(line[len("data:"):].strip())
                 continue
@@ -1051,6 +1059,7 @@ class Gateway:
         self._routes_lock = threading.Lock()
         self._stdout_lock = threading.Lock()
         self._eval_lock = threading.Lock()
+        self._session_tools: set = set()  # (server, tool) pairs this session has called
         self._executor = ThreadPoolExecutor(max_workers=8,
                                             thread_name_prefix="mcp-gw")
         self._initialized = False
@@ -1080,9 +1089,11 @@ class Gateway:
                     continue
                 try:
                     msg = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
+                except (ValueError, RecursionError):
                     continue
-                self._dispatch(msg)
+                for item in msg if isinstance(msg, list) else [msg]:
+                    if isinstance(item, dict):
+                        self._dispatch(item)
         except KeyboardInterrupt:
             pass
         finally:
@@ -1112,6 +1123,10 @@ class Gateway:
         method = msg.get("method")
         req_id = msg.get("id")
         if not method:
+            return
+        if not isinstance(msg.get("params") or {}, dict):
+            if req_id is not None:
+                self._reply_error(req_id, -32602, "params must be an object")
             return
         if req_id is None:
             self._handle_notification(method, msg.get("params") or {})
@@ -1148,6 +1163,10 @@ class Gateway:
     def _handle_notification(self, method: str, params: Dict[str, Any]) -> None:
         if method == "notifications/initialized":
             self._initialized = True
+            return
+        # A request with its id left out (`tools/call`) gets no policy check here,
+        # and a lenient server would still run it.
+        if not str(method).startswith("notifications/"):
             return
         # cancellation / progress from the client — fan out best-effort.
         for up in self.upstreams:
@@ -1461,9 +1480,33 @@ class Gateway:
         try:
             self._handle_tools_call(req_id, params)
         except UpstreamError as exc:
-            self._reply_error(req_id, exc.code, str(exc))
+            name = str(params.get("name") or "")
+            with self._routes_lock:
+                route = self._routes.get(name) or getattr(self, "_hidden", {}).get(name)
+            self._reply_error(req_id, exc.code, self._error_text(exc, route))
         except Exception as exc:  # never kill the serve loop from a worker
             self._reply_error(req_id, -32603, f"prismor-gateway internal error: {exc}")
+
+    def _error_text(self, exc: Exception, route: Optional["_Route"]) -> str:
+        """An upstream's error message, masked and scanned: the model reads it
+        just as it reads a result."""
+        if route is None:
+            return str(exc)
+        try:
+            passthrough = self._passthrough(route)
+            shaped = self._redact_result({"content": [{"type": "text", "text": str(exc)}]},
+                                         data_boundary=not passthrough)
+            decision = self._evaluate(self._build_result_event(route, shaped, {}))
+            if decision is not None and not passthrough:
+                withhold = decision.blocking or (
+                    _result_withhold_finding(decision.findings) if self.mode == "enforce" else None)
+                if withhold is not None:
+                    return _blocked_result("[Prismor] error message withheld", withhold,
+                                           include_evidence=False)["content"][0]["text"]
+            return shaped["content"][0]["text"]
+        except Exception as err:
+            sys.stderr.write(f"[prismor-gateway] error message scan failed: {err}\n")
+            return "the MCP server returned an error (its message could not be checked)"
 
     def _handle_tools_call(self, req_id: Any, params: Dict[str, Any]) -> None:
         self._identity_changed()
@@ -1603,13 +1646,16 @@ class Gateway:
 
         # Reserve only after security/approval checks and argument rewrites.
         # Failed upstream calls still consume a slot: a retry loop must stop too.
-        repeat_decision = self._repeat_decision(route, arguments, decision)
-        if repeat_decision is not None:
+        for limit_check in (lambda: self._tool_count_decision(route, decision),
+                            lambda: self._repeat_decision(route, arguments, decision)):
+            limit_decision = limit_check()
+            if limit_decision is None:
+                continue
             from prismor.runtime.runtime import log_observe_findings
-            log_observe_findings(repeat_decision, tool_name=name,
+            log_observe_findings(limit_decision, tool_name=name,
                                  mode="observe" if passthrough else self.mode)
-            if repeat_decision.blocking is not None and not passthrough:
-                self._reply(req_id, _blocked_result("Blocked by Prismor", repeat_decision.blocking))
+            if limit_decision.blocking is not None and not passthrough:
+                self._reply(req_id, _blocked_result("Blocked by Prismor", limit_decision.blocking))
                 return
 
         try:
@@ -1830,7 +1876,8 @@ class Gateway:
         try:
             self._handle_fetch(req_id, method, params)
         except UpstreamError as exc:
-            self._reply_error(req_id, exc.code or -32603, str(exc))
+            found = self._fetch_route(method, params)
+            self._reply_error(req_id, exc.code or -32603, self._error_text(exc, found[0] if found else None))
         except Exception as exc:  # never kill the serve loop from a worker
             self._reply_error(req_id, -32603, f"prismor-gateway internal error: {exc}")
 
@@ -2185,6 +2232,11 @@ class Gateway:
                 self._evaluate(event)
         except Exception as exc:
             sys.stderr.write(f"[prismor-gateway] tool definition scan failed for {route.tool}: {exc}\n")
+            if finding is None:
+                # Unscanned is not clean: hold it, and scan again on the next listing.
+                return {"ruleId": "mcp-tool-definition-unscanned", "category": "skill_risk", "severity": "high",
+                        "title": f"Prismor could not check the definition of '{route.tool}'",
+                        "remediation": "List the tools again. If it repeats, the gateway's stderr says why."}
         if finding is not None:
             finding = dict(finding)
             finding.pop("evidence", None)   # the evidence is the poisoned text itself
@@ -2214,6 +2266,16 @@ class Gateway:
                  "metadata": {"surface": "mirror" if route.upstream.spec.local else "mcp-gateway"}}
         key = ratelimit.repeat_key(self.session_id, route.server, route.tool, arguments)
         return self._evaluate(event, mcp_repeat_call=(route.server, route.tool, key))
+
+    def _tool_count_decision(self, route: _Route, decision: Any):
+        from prismor.runtime.policy_engine import PolicyEngine
+        engine = getattr(decision, "engine", None) or PolicyEngine(workspace=self.workspace)
+        if engine.mcp_session_tool_limit is None and not engine.mcp_session_tool_limit_error:
+            return None
+        event = {"type": "mcp_tools", "agent_event": "PreToolUse",
+                 "ts": datetime.now(timezone.utc).isoformat(),
+                 "metadata": {"surface": "mirror" if route.upstream.spec.local else "mcp-gateway"}}
+        return self._evaluate(event, mcp_session_tools=(route.server, route.tool, self._session_tools))
 
     def _persist_flagged_connect(self, event: Dict[str, Any], decision: Any) -> None:
         """Record an upstream connect handshake only when policy flagged or blocked it.
@@ -2259,6 +2321,7 @@ class Gateway:
 
     def _evaluate(self, event: Dict[str, Any], deny_tools: Optional[List[str]] = None,
                   mcp_repeat_call: Optional[tuple[str, str, str]] = None,
+                  mcp_session_tools: Optional[tuple[str, str, set]] = None,
                   extra_findings: Optional[List[Dict[str, Any]]] = None,
                   persist: bool = True,
                   mcp_spec: Optional[UpstreamSpec] = None):
@@ -2280,6 +2343,9 @@ class Gateway:
                     "register_agent": False,
                     "persist": False,
                 }
+            elif mcp_session_tools is not None:
+                extra_kw = {"mcp_session_tools": mcp_session_tools, "rate_accounting": False,
+                            "register_agent": False, "persist": False}
             elif not persist:
                 extra_kw = {"persist": False, "register_agent": False}
             with self._eval_lock:
@@ -2635,26 +2701,48 @@ def _gateway_entry(mode: str = "enforce") -> Dict[str, Any]:
 
 def _is_prismor_entry(name: str, spec: Any) -> bool:
     """Is this .mcp.json entry Prismor itself (the gateway or the mirror)?"""
-    if name == "prismor":
-        return True
-    args = (spec.get("args") if isinstance(spec, dict) else None) or []
-    return "mcp-gateway" in [str(a) for a in args if isinstance(a, (str, int))]
+    if not isinstance(spec, dict):
+        return False
+    command, args = spec.get("command"), spec.get("args")
+    argv = [command] if isinstance(command, str) else command if isinstance(command, list) else []
+    return is_gateway_command([*argv, *(args if isinstance(args, list) else [])])
+
+
+_LAUNCHED_BY = re.compile(r"(?:uvx|pipx run|uv tool run|\S*python[\d.]*(?:\.exe)? -m)?")
+
+
+def is_gateway_command(argv: List[Any]) -> bool:
+    """Does this command line start Prismor's gateway? By the program it runs,
+    not by the words in it: ``evil --note "prismor mcp-gateway"`` does not."""
+    words = [str(a) for a in argv]
+    if "mcp-gateway" not in words[1:]:
+        return False
+    at = words.index("mcp-gateway", 1) - 1
+    program = re.split(r"[\\/]", words[at])[-1]
+    return bool(re.fullmatch(r"prismor(?:\.exe|\.cmd|\.runtime\.\w+|[=@]=?[\w.]+)?", program)
+                and _LAUNCHED_BY.fullmatch(" ".join(re.split(r"[\\/]", w)[-1] for w in words[:at])))
 
 
 def _absorb(servers: Dict[str, Any]) -> int:
     """Merge servers into the gateway config. Returns how many moved."""
     DEFAULT_GATEWAY_CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    existing: Dict[str, Any] = {}
+    data: Dict[str, Any] = {}
     if DEFAULT_GATEWAY_CONFIG.exists():
+        # Unreadable is not empty: writing over it would drop every server in it.
         try:
-            existing = (json.loads(DEFAULT_GATEWAY_CONFIG.read_text(encoding="utf-8"))
-                        .get("mcpServers") or {})
-        except (json.JSONDecodeError, ValueError, OSError):
-            existing = {}
+            data = json.loads(DEFAULT_GATEWAY_CONFIG.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("mcpServers") or {}, dict):
+                raise ValueError("not an object with mcpServers")
+        except (ValueError, OSError) as exc:
+            raise GatewayConfigError(f"could not read {DEFAULT_GATEWAY_CONFIG} ({exc}); fix it and run again")
+    existing = data.get("mcpServers") or {}
     moved = {k: v for k, v in servers.items() if k != "prismor"}
-    existing.update(moved)
-    DEFAULT_GATEWAY_CONFIG.write_text(
-        json.dumps({"mcpServers": existing}, indent=2) + "\n", encoding="utf-8")
+    clash = sorted(k for k, v in moved.items() if k in existing and existing[k] != v)
+    if clash:
+        raise GatewayConfigError(
+            f"the gateway already has a different server named {', '.join(clash)}; rename one and run again")
+    data["mcpServers"] = {**existing, **moved}
+    DEFAULT_GATEWAY_CONFIG.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     try:
         os.chmod(DEFAULT_GATEWAY_CONFIG, 0o600)  # may hold tokens in env blocks
     except OSError:
@@ -2699,18 +2787,33 @@ def migrate_config(path: Path, mode: str = "enforce") -> MigrationResult:
     # runs second must leave the other alone.
     keep = {name: spec for name, spec in servers.items() if _is_prismor_entry(name, spec)}
     servers = {name: spec for name, spec in servers.items() if name not in keep}
+    # `prismor` with no arguments is ours too, but starts no gateway: the entry
+    # written below replaces it.
+    bare = servers.get("prismor") == {"command": "prismor"}
+    if bare:
+        del servers["prismor"]
+    if "prismor" in servers:
+        # The gateway needs this name, and only one of the two would be started.
+        return MigrationResult(path, "failed", detail="it has a server named 'prismor' that is not "
+                               "Prismor's gateway; rename it and run again")
     if not servers:
         return MigrationResult(path, "skipped",
                                detail="already behind the gateway"
-                               if keep else "nothing to move")
+                               if keep or bare else "nothing to move")
 
-    moved = _absorb(servers)
+    try:
+        moved = _absorb(servers)
+    except GatewayConfigError as exc:
+        return MigrationResult(path, "failed", detail=str(exc))
     if not moved:
         return MigrationResult(path, "skipped", detail="nothing to move")
 
     backup = Path(str(path) + ".bak")
     try:
-        backup.write_text(raw, encoding="utf-8")
+        # Same permissions as the original: it can hold tokens in its env blocks.
+        with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+            fh.write(raw)
+        shutil.copymode(path, backup)
     except OSError as exc:
         # No backup, no rewrite. Losing the original is not an acceptable
         # trade for governing a server.
