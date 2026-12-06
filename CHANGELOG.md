@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.84.0] — 2026-12-06
+
 ### Added
 - **Sessions can be explained from what was recorded.** Each record now says whether Prismor asked, how the ask was answered and by whom, whether the check ran before or after the call, and which Prismor version and hook (global or project) decided. With full capture on, it also carries the text that matched and what the agent said between tool calls, with secrets stripped. When two installs screen one call, both decisions are recorded. On by default: `settings.telemetry.extended_capture`, or `PRISMOR_TELEMETRY_EXTENDED_CAPTURE=0`; an org's setting wins. See [Extended capture](docs/extended-capture.md).
 
