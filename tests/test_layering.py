@@ -20,8 +20,8 @@ ENTRY_PATHS = {"cli", "hooks", "runtime", "proxy", "mcp_gateway", "acp_proxy", "
 LOWER = {
     "analysis", "contract", "policy_engine", "store", "feed", "egress", "data_boundary", "shell_context",
     "pii", "redaction", "semantic_guard", "semantic_guard_v2", "principal", "paths", "canary", "provenance",
-    "trifecta", "iam", "modes", "token_usage", "telemetry_spool", "memory_guard", "sinks",
-    "enterprise.identity", "enterprise.remote_policy", "enterprise.approvals",
+    "trifecta", "iam", "modes", "token_usage", "memory_guard", "sinks",
+    "enterprise.identity", "enterprise.remote_policy", "enterprise.approvals", "enterprise.telemetry_spool",
 }
 
 # Known upward imports still to remove. Do not add to this; shrink it.
