@@ -642,9 +642,8 @@ def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
     conn = _db()
     if conn is not None and shell:
         try:
-            who = dict(conn.execute("SELECT session_id, agent FROM sessions WHERE session_id IN (%s)"
-                                    % ",".join("?" * len({w["sessionId"] for w in shell})),
-                                    list({w["sessionId"] for w in shell})).fetchall())
+            sids = {w["sessionId"] for w in shell}
+            who = {sid: agent for sid, agent in conn.execute("SELECT session_id, agent FROM sessions") if sid in sids}
         finally:
             conn.close()
     for w in shell:
