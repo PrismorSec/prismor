@@ -388,3011 +388,3172 @@ def main(argv: Optional[List[str]] = None) -> None:
                 "<dir> or set PRISMOR_WORKSPACE to choose explicitly.\n")
         workspace = infer_default_workspace(_cwd)
 
-    # ── eval-server: HTTP evaluation endpoint for non-Python adapters ────
-    if args.command == "eval-server":
-        from prismor.runtime.eval_server import run_eval_server
-        from pathlib import Path as _Path
-        run_eval_server(
-            host=args.host,
-            port=args.port,
-            workspace=_Path(args.workspace) if getattr(args, "workspace", None) else None,
-            api_key=getattr(args, "api_key", None),
-            identity=_identity_from_args(args),
-        )
-        return
+    if args.command == "audit" and getattr(args, "target", None) == "judge":
+        return _cmd_audit_judge(args=args, parser=parser, workspace=workspace, repo_root=repo_root, ws_value=ws_value)
+    if args.command == "sessions" and getattr(args, "shared", False):
+        return _cmd_sessions_shared(args=args, parser=parser, workspace=workspace, repo_root=repo_root, ws_value=ws_value)
+    handler = _COMMANDS.get(args.command)
+    if handler is None:
+        raise SystemExit(f"Unsupported command: {args.command}")
+    return handler(args=args, parser=parser, workspace=workspace, repo_root=repo_root, ws_value=ws_value)
 
-    # ── copilot-studio: setup values + in-process check ──────────────────
-    if args.command == "copilot-studio":
-        from pathlib import Path as _Path
-        from prismor.runtime import copilot_studio_cli as _csc
-        sub = getattr(args, "cs_command", None)
-        if sub == "setup":
-            sys.exit(_csc.cmd_setup(args.tenant, args.endpoint, args.app_id or "", bool(args.json)))
-        if sub == "test":
-            sys.exit(_csc.cmd_test(list(args.sample or []),
-                                   _Path(args.workspace) if args.workspace else None,
-                                   args.user_messages, bool(args.json)))
-        parser.parse_args(["copilot-studio", "--help"])
-        return
 
-    # ── chatgpt-logs: screen ChatGPT conversations from the compliance logs ──
-    if args.command == "chatgpt-logs":
-        from prismor.runtime import chatgpt_logs as _cgl
-        if getattr(args, "cgl_command", None) == "sync":
-            sys.exit(_cgl.cmd_sync(args.workspace_id, args.workspace, args.since_hours, args.api_base))
-        parser.parse_args(["chatgpt-logs", "--help"])
-        return
+# ── eval-server: HTTP evaluation endpoint for non-Python adapters ────
+def _cmd_eval_server(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime.eval_server import run_eval_server
+    from pathlib import Path as _Path
+    run_eval_server(
+        host=args.host,
+        port=args.port,
+        workspace=_Path(args.workspace) if getattr(args, "workspace", None) else None,
+        api_key=getattr(args, "api_key", None),
+        identity=_identity_from_args(args),
+    )
+    return
 
-    # ── proxy: the LLM lane ──────────────────────────────────────────────
-    if args.command == "proxy":
-        from pathlib import Path as _Path
-        warp_cmd = [a for a in (getattr(args, "warp_command", None) or [])]
-        if warp_cmd and warp_cmd[0] == "--":
-            warp_cmd = warp_cmd[1:]
-        if warp_cmd:
-            # `prismor proxy -- <agent>`: run the agent behind the proxy with no
-            # base URL, so first-party gates stay on (warp.py).
-            from prismor.runtime.warp import run_warp
-            sys.exit(run_warp(
-                warp_cmd, mode=args.mode,
-                workspace=_Path(args.workspace) if getattr(args, "workspace", None) else None,
-                config_path=_Path(args.config) if getattr(args, "config", None) else None,
-                session_id=getattr(args, "session_id", "") or "",
-                agent_name=getattr(args, "agent_name", "") or "",
-                judge=getattr(args, "judge", "") or "",
-                judge_budget_ms=int(getattr(args, "judge_budget_ms", 0) or 0)))
-        from prismor.runtime.proxy import run_proxy
-        run_proxy(
-            host=args.host,
-            port=args.port,
-            mode=args.mode,
+
+# ── copilot-studio: setup values + in-process check ──────────────────
+def _cmd_copilot_studio(args: argparse.Namespace, parser: argparse.ArgumentParser, **_: Any) -> Any:
+    from pathlib import Path as _Path
+    from prismor.runtime import copilot_studio_cli as _csc
+    sub = getattr(args, "cs_command", None)
+    if sub == "setup":
+        sys.exit(_csc.cmd_setup(args.tenant, args.endpoint, args.app_id or "", bool(args.json)))
+    if sub == "test":
+        sys.exit(_csc.cmd_test(list(args.sample or []),
+                               _Path(args.workspace) if args.workspace else None,
+                               args.user_messages, bool(args.json)))
+    parser.parse_args(["copilot-studio", "--help"])
+    return
+
+
+# ── chatgpt-logs: screen ChatGPT conversations from the compliance logs ──
+def _cmd_chatgpt_logs(args: argparse.Namespace, parser: argparse.ArgumentParser, **_: Any) -> Any:
+    from prismor.runtime import chatgpt_logs as _cgl
+    if getattr(args, "cgl_command", None) == "sync":
+        sys.exit(_cgl.cmd_sync(args.workspace_id, args.workspace, args.since_hours, args.api_base))
+    parser.parse_args(["chatgpt-logs", "--help"])
+    return
+
+
+# ── proxy: the LLM lane ──────────────────────────────────────────────
+def _cmd_proxy(args: argparse.Namespace, **_: Any) -> Any:
+    from pathlib import Path as _Path
+    warp_cmd = [a for a in (getattr(args, "warp_command", None) or [])]
+    if warp_cmd and warp_cmd[0] == "--":
+        warp_cmd = warp_cmd[1:]
+    if warp_cmd:
+        # `prismor proxy -- <agent>`: run the agent behind the proxy with no
+        # base URL, so first-party gates stay on (warp.py).
+        from prismor.runtime.warp import run_warp
+        sys.exit(run_warp(
+            warp_cmd, mode=args.mode,
             workspace=_Path(args.workspace) if getattr(args, "workspace", None) else None,
             config_path=_Path(args.config) if getattr(args, "config", None) else None,
             session_id=getattr(args, "session_id", "") or "",
             agent_name=getattr(args, "agent_name", "") or "",
-            judge_budget_ms=int(getattr(args, "judge_budget_ms", 0) or 0),
             judge=getattr(args, "judge", "") or "",
+            judge_budget_ms=int(getattr(args, "judge_budget_ms", 0) or 0)))
+    from prismor.runtime.proxy import run_proxy
+    run_proxy(
+        host=args.host,
+        port=args.port,
+        mode=args.mode,
+        workspace=_Path(args.workspace) if getattr(args, "workspace", None) else None,
+        config_path=_Path(args.config) if getattr(args, "config", None) else None,
+        session_id=getattr(args, "session_id", "") or "",
+        agent_name=getattr(args, "agent_name", "") or "",
+        judge_budget_ms=int(getattr(args, "judge_budget_ms", 0) or 0),
+        judge=getattr(args, "judge", "") or "",
+    )
+    return
+
+
+# ── inference-hook: Claude Inference Hooks AI-security server + tools ──
+# `inference-hook-server` is the pre-1.40 spelling, kept as an alias.
+def _cmd_inference_hook(args: argparse.Namespace, parser: argparse.ArgumentParser, **_: Any) -> Any:
+    from pathlib import Path as _Path
+    sub = getattr(args, "ih_command", None) or "serve"
+    if sub == "serve":
+        from prismor.runtime.inference_hook_server import run_inference_hook_server
+        run_inference_hook_server(
+            host=args.host,
+            port=args.port,
+            workspace=_Path(args.workspace) if getattr(args, "workspace", None) else None,
+            api_key=getattr(args, "api_key", None),
+            config_path=_Path(args.config) if getattr(args, "config", None) else None,
+            signing_secret=getattr(args, "signing_secret", None),
+            previous_signing_secret=getattr(args, "previous_signing_secret", None),
+            allow_unsigned=bool(getattr(args, "allow_unsigned", False)),
+            fail_open=bool(getattr(args, "fail_open", False)),
+            mode=getattr(args, "mode", None),
+            verbose=bool(getattr(args, "verbose", False)),
         )
         return
+    if sub == "test":
+        from prismor.runtime.inference_hook_cli import cmd_test
+        sys.exit(cmd_test(
+            url=args.url,
+            secret=args.secret or os.environ.get("PRISMOR_INFERENCE_HOOK_SECRET"),
+            samples=list(args.sample or []),
+            frame_path=args.frame,
+            tenant=args.tenant or "",
+            application=args.application,
+            bearer=args.bearer,
+            unsigned=bool(args.unsigned),
+            timeout=float(args.timeout),
+            workspace=_Path(args.workspace) if getattr(args, "workspace", None) else None,
+            as_json=bool(args.json),
+            expect=args.expect,
+        ))
+    if sub == "secret":
+        from prismor.runtime.inference_hook_cli import cmd_secret
+        sys.exit(cmd_secret())
+    parser.parse_args(["inference-hook", "--help"])
+    return
 
-    # ── inference-hook: Claude Inference Hooks AI-security server + tools ──
-    # `inference-hook-server` is the pre-1.40 spelling, kept as an alias.
-    if args.command in ("inference-hook", "inference-hook-server"):
-        from pathlib import Path as _Path
-        sub = getattr(args, "ih_command", None) or "serve"
-        if sub == "serve":
-            from prismor.runtime.inference_hook_server import run_inference_hook_server
-            run_inference_hook_server(
-                host=args.host,
-                port=args.port,
-                workspace=_Path(args.workspace) if getattr(args, "workspace", None) else None,
-                api_key=getattr(args, "api_key", None),
-                config_path=_Path(args.config) if getattr(args, "config", None) else None,
-                signing_secret=getattr(args, "signing_secret", None),
-                previous_signing_secret=getattr(args, "previous_signing_secret", None),
-                allow_unsigned=bool(getattr(args, "allow_unsigned", False)),
-                fail_open=bool(getattr(args, "fail_open", False)),
-                mode=getattr(args, "mode", None),
-                verbose=bool(getattr(args, "verbose", False)),
-            )
-            return
-        if sub == "test":
-            from prismor.runtime.inference_hook_cli import cmd_test
-            sys.exit(cmd_test(
-                url=args.url,
-                secret=args.secret or os.environ.get("PRISMOR_INFERENCE_HOOK_SECRET"),
-                samples=list(args.sample or []),
-                frame_path=args.frame,
-                tenant=args.tenant or "",
-                application=args.application,
-                bearer=args.bearer,
-                unsigned=bool(args.unsigned),
-                timeout=float(args.timeout),
-                workspace=_Path(args.workspace) if getattr(args, "workspace", None) else None,
-                as_json=bool(args.json),
-                expect=args.expect,
-            ))
-        if sub == "secret":
-            from prismor.runtime.inference_hook_cli import cmd_secret
-            sys.exit(cmd_secret())
-        parser.parse_args(["inference-hook", "--help"])
-        return
 
-    # ── dashboard / serve: local web dashboard (HTTP server) ─────────────
-    # `dashboard` starts the server and opens a browser tab. `serve` is the
-    # deprecated alias that defaults to headless (no browser).
-    if args.command in ("dashboard", "serve"):
-        from prismor.runtime.server import run_server
-        if args.command == "serve":
-            sys.stderr.write(
-                "Note: 'prismor serve' is a deprecated alias — use 'prismor dashboard --no-open'.\n"
-            )
-        registered = list_registered_workspaces()
-        if not registered:
-            sys.stderr.write(
-                "[prismor] Warning: no registered workspaces found.\n"
-                "         Run 'prismor install-hooks' in a project first to collect data.\n"
-            )
-        # dashboard opens a browser by default; serve stays headless. --no-open
-        # forces headless for dashboard too.
-        open_browser = args.command == "dashboard" and not getattr(args, "no_open", False)
-        run_server(host=args.host, port=args.port, open_browser=open_browser, workspace=workspace)
-        return
-
-    # ── info: deprecated alias of status ────────────────────────────────
-    if args.command == "info":
-        sys.stderr.write("Note: 'prismor info' is a deprecated alias — use 'prismor status'.\n")
-        _print_status_overview(workspace)
-        return
-
-    # ── enroll / device identity ────────────────────────────────────────
-    # ── login (device-authorization sign-in for the Prismor API) ───────
-    if args.command == "login":
-        from prismor.runtime.enterprise import cli_login as _login
-        from prismor.runtime.enterprise import identity as _identity
-
-        base = getattr(args, "api_base", None)
-        existing = _identity.load_identity()
-        if existing and not getattr(args, "force", False):
-            q = _login.quota(base=base)
-            print()
-            print("  This machine is already connected.")
-            print(f"    Organization  {existing.get('org_name') or existing.get('org_id') or 'unknown'}")
-            if q:
-                _limit = q.get("limit")
-                _left = "unlimited" if _limit is None else f"{q.get('remaining', 0):,} of {_limit:,} left"
-                print(f"    Prismor API   {_left} this month")
-            print()
-            print("  Connect it to a different account with:  prismor login --force")
-            print()
-            return 0
-
-        ok = _login.run_interactive(
-            base=base,
-            label=getattr(args, "label", None),
-            set_judge_for=workspace if getattr(args, "set_judge", False) else None,
-            open_browser=not getattr(args, "no_browser", False),
+# ── dashboard / serve: local web dashboard (HTTP server) ─────────────
+# `dashboard` starts the server and opens a browser tab. `serve` is the
+# deprecated alias that defaults to headless (no browser).
+def _cmd_dashboard(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.server import run_server
+    if args.command == "serve":
+        sys.stderr.write(
+            "Note: 'prismor serve' is a deprecated alias — use 'prismor dashboard --no-open'.\n"
         )
-        if not ok:
-            raise SystemExit(1)
-        if not getattr(args, "set_judge", False):
-            print("  Use it as this workspace's judge:")
-            print("    prismor login --set-judge      (or pick \"Prismor API\" in `prismor setup`)")
-            print()
-        print("  Check what is left any time:  prismor status")
+    registered = list_registered_workspaces()
+    if not registered:
+        sys.stderr.write(
+            "[prismor] Warning: no registered workspaces found.\n"
+            "         Run 'prismor install-hooks' in a project first to collect data.\n"
+        )
+    # dashboard opens a browser by default; serve stays headless. --no-open
+    # forces headless for dashboard too.
+    open_browser = args.command == "dashboard" and not getattr(args, "no_open", False)
+    run_server(host=args.host, port=args.port, open_browser=open_browser, workspace=workspace)
+    return
+
+
+# ── info: deprecated alias of status ────────────────────────────────
+def _cmd_info(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    sys.stderr.write("Note: 'prismor info' is a deprecated alias — use 'prismor status'.\n")
+    _print_status_overview(workspace)
+    return
+
+
+# ── enroll / device identity ────────────────────────────────────────
+# ── login (device-authorization sign-in for the Prismor API) ───────
+def _cmd_login(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.enterprise import cli_login as _login
+    from prismor.runtime.enterprise import identity as _identity
+
+    base = getattr(args, "api_base", None)
+    existing = _identity.load_identity()
+    if existing and not getattr(args, "force", False):
+        q = _login.quota(base=base)
+        print()
+        print("  This machine is already connected.")
+        print(f"    Organization  {existing.get('org_name') or existing.get('org_id') or 'unknown'}")
+        if q:
+            _limit = q.get("limit")
+            _left = "unlimited" if _limit is None else f"{q.get('remaining', 0):,} of {_limit:,} left"
+            print(f"    Prismor API   {_left} this month")
+        print()
+        print("  Connect it to a different account with:  prismor login --force")
         print()
         return 0
 
-    if args.command == "enroll":
-        from prismor.runtime.enterprise import identity as _identity
-        token = getattr(args, "token", None) or getattr(args, "token_flag", None)
-        token_file = getattr(args, "token_file", None)
-        if not token and token_file:
-            try:
-                token = Path(token_file).read_text(encoding="utf-8").strip()
-            except OSError as exc:
-                sys.stderr.write(f"error: cannot read --token-file: {exc}\n")
-                raise SystemExit(1)
-        # The env var keeps an org-wide fleet token out of argv and shell history.
-        token = token or os.environ.get("PRISMOR_ENROLL_TOKEN", "").strip()
-        if not token:
-            sys.stderr.write(
-                "error: enrollment token required\n"
-                "  Generate one in the Prismor dashboard (Admin → Devices → Enroll)\n"
-                "  then run:  prismor enroll <token>\n"
-                "  (or --token-file <path>, or set PRISMOR_ENROLL_TOKEN)\n"
-            )
+    ok = _login.run_interactive(
+        base=base,
+        label=getattr(args, "label", None),
+        set_judge_for=workspace if getattr(args, "set_judge", False) else None,
+        open_browser=not getattr(args, "no_browser", False),
+    )
+    if not ok:
+        raise SystemExit(1)
+    if not getattr(args, "set_judge", False):
+        print("  Use it as this workspace's judge:")
+        print("    prismor login --set-judge      (or pick \"Prismor API\" in `prismor setup`)")
+        print()
+    print("  Check what is left any time:  prismor status")
+    print()
+    return 0
+
+
+def _cmd_enroll(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.enterprise import identity as _identity
+    token = getattr(args, "token", None) or getattr(args, "token_flag", None)
+    token_file = getattr(args, "token_file", None)
+    if not token and token_file:
+        try:
+            token = Path(token_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            sys.stderr.write(f"error: cannot read --token-file: {exc}\n")
             raise SystemExit(1)
-        try:
-            ident = _identity.enroll(
-                token,
-                base=getattr(args, "api_base", None),
-                label=getattr(args, "label", None),
-            )
-        except RuntimeError as exc:
-            sys.stderr.write(f"Enrollment failed: {exc}\n")
-            raise SystemExit(1)
-        # Pull the org policy immediately so enforcement reflects admin intent now.
-        try:
-            from prismor.runtime.enterprise import remote_policy as _remote
-            _remote.fetch(force=True)
-        except Exception:
-            pass
-        # Seed the org's shadow-AI view with this machine's inventory. Without
-        # this the console shows the device as "never scanned" until somebody
-        # thinks to run `prismor discover --report` by hand, which is exactly
-        # the state the fleet view exists to eliminate. The scan is a few
-        # hundred milliseconds against an enrollment that just did a network
-        # round-trip, and it stamps the daily-refresh marker so the background
-        # refresh does not immediately repeat it.
-        try:
-            from prismor.runtime import discover as _discover
-            _discover.send_report(_discover.build_report(workspace, blind_spots=True))
-            _discover._stamp_report()
-        except Exception:
-            pass
-        org = ident.get("org_name") or ident.get("org_id") or "unknown"
-
-        # Gather local state (hooks/mode/cloak/rules) the same way `prismor status` does,
-        # so the confirmation box reflects what's actually installed on this machine.
-        agents_with_hooks: List[str] = []
-        mode: Optional[str] = None
-        for _scope_modes in _hooks_by_scope(workspace).values():
-            for agent_name, agent_mode in _scope_modes.items():
-                if agent_name not in agents_with_hooks:
-                    agents_with_hooks.append(agent_name)
-                if mode is None:
-                    mode = agent_mode
-
-        cloak_installed = False
-        cloak_secret_count = 0
-        try:
-            from prismor.runtime.cloaking import status as _cloak_status_fn, list_secrets as _list_secrets
-            cloak_installed = any(_cloak_status_fn(workspace=workspace, scope=sc).get("installed")
-                                  for sc in ("project", "user"))
-            cloak_secret_count = len(_list_secrets())
-        except Exception:
-            pass
-
-        rules_active = 0
-        try:
-            rules_active = len(PolicyEngine(workspace=workspace).rules)
-        except Exception:
-            pass
-
-        full_capture = False
-        try:
-            from prismor.runtime.enterprise import remote_policy as _remote2
-            meta_path = _remote2._meta_path()
-            if meta_path.exists():
-                import json as _json
-                full_capture = bool(_json.loads(meta_path.read_text(encoding="utf-8")).get("full_capture"))
-        except Exception:
-            pass
-
-        from prismor.runtime.tui_format import print_enroll_summary
-        print_enroll_summary(
-            workspace=workspace,
-            org=str(org),
-            device_label=str(ident.get("label")),
-            device_id=str(ident.get("device_id")),
-            mode=mode,
-            agents=agents_with_hooks,
-            rules_active=rules_active,
-            cloak_installed=cloak_installed,
-            cloak_secret_count=cloak_secret_count,
-            full_capture=full_capture,
+    # The env var keeps an org-wide fleet token out of argv and shell history.
+    token = token or os.environ.get("PRISMOR_ENROLL_TOKEN", "").strip()
+    if not token:
+        sys.stderr.write(
+            "error: enrollment token required\n"
+            "  Generate one in the Prismor dashboard (Admin → Devices → Enroll)\n"
+            "  then run:  prismor enroll <token>\n"
+            "  (or --token-file <path>, or set PRISMOR_ENROLL_TOKEN)\n"
         )
-        # One continuous flow: link the machine → guard it. Offer to install the
-        # agent hooks now. Enforcement is governed by the signed policy from here
-        # on, so the admin controls observe/enforce from the console with no
-        # further local change.
-        try:
-            _offer_post_enroll_install(workspace)
-        except Exception:
-            pass
-        # Report hook coverage now, after any install above. Otherwise it waits
-        # for the first hourly heartbeat, and the console showed a device it had
-        # just enrolled as "coverage not reported".
-        try:
-            from prismor.runtime.enterprise.heartbeat import status_record_once
-            from prismor.runtime.sinks import upload_telemetry
-            _status = status_record_once(workspace, force=True)
-            if _status:
-                upload_telemetry([_status], timeout=6.0)
-        except Exception:
-            pass
-        return
+        raise SystemExit(1)
+    try:
+        ident = _identity.enroll(
+            token,
+            base=getattr(args, "api_base", None),
+            label=getattr(args, "label", None),
+        )
+    except RuntimeError as exc:
+        sys.stderr.write(f"Enrollment failed: {exc}\n")
+        raise SystemExit(1)
+    # Pull the org policy immediately so enforcement reflects admin intent now.
+    try:
+        from prismor.runtime.enterprise import remote_policy as _remote
+        _remote.fetch(force=True)
+    except Exception:
+        pass
+    # Seed the org's shadow-AI view with this machine's inventory. Without
+    # this the console shows the device as "never scanned" until somebody
+    # thinks to run `prismor discover --report` by hand, which is exactly
+    # the state the fleet view exists to eliminate. The scan is a few
+    # hundred milliseconds against an enrollment that just did a network
+    # round-trip, and it stamps the daily-refresh marker so the background
+    # refresh does not immediately repeat it.
+    try:
+        from prismor.runtime import discover as _discover
+        _discover.send_report(_discover.build_report(workspace, blind_spots=True))
+        _discover._stamp_report()
+    except Exception:
+        pass
+    org = ident.get("org_name") or ident.get("org_id") or "unknown"
 
-    if args.command == "system-sync":
-        from prismor.runtime import system_install as _sys
-        if not _sys.is_admin():
-            sys.stderr.write("prismor system-sync runs as an administrator on a system install "
-                             "(sudo, an Administrator shell, or the scheduled task).\n")
-            raise SystemExit(1)
-        res = _sys.sync()
-        for err in res["errors"]:
-            sys.stderr.write(f"prismor system-sync: {err}\n")
-        if not getattr(args, "quiet", False):
-            print(f"policy pulled: {res['policy_pulled']}  homes: {res['homes']}  "
-                  f"telemetry pending: {res['pending_before']} -> {res['pending_after']}")
-        if res["errors"]:
-            raise SystemExit(1)
-        return
+    # Gather local state (hooks/mode/cloak/rules) the same way `prismor status` does,
+    # so the confirmation box reflects what's actually installed on this machine.
+    agents_with_hooks: List[str] = []
+    mode: Optional[str] = None
+    for _scope_modes in _hooks_by_scope(workspace).values():
+        for agent_name, agent_mode in _scope_modes.items():
+            if agent_name not in agents_with_hooks:
+                agents_with_hooks.append(agent_name)
+            if mode is None:
+                mode = agent_mode
 
-    if args.command == "enroll-status":
-        from prismor.runtime.enterprise import identity as _identity
-        ident = _identity.load_identity()
-        public = None if ident else _identity.keyless_identity()
-        if public and not _identity.revoked_info():
-            # System install, seen by a user: the key is the admin's, and the
-            # admin's `prismor system-sync` does all control-plane traffic.
-            print("Enrolled (system install — the device key is held by the administrator)")
-            print(f"  org:        {public.get('org_name') or public.get('org_id')}")
-            print(f"  device id:  {public.get('device_id')}")
-            print(f"  label:      {public.get('label')}")
-            try:
-                from prismor.runtime.enterprise import remote_policy as _remote
-                meta = json.loads(_remote._meta_path().read_text(encoding="utf-8"))
-                age = int(time.time() - float(meta.get("fetched_at") or 0))
-                print(f"  policy:     v{meta.get('version')} (pulled {age}s ago by system-sync)")
-            except Exception:
-                print("  policy:     not pulled yet (system-sync runs every minute)")
-            return
-        if not ident:
-            print("Not enrolled. Run `prismor enroll <token>` to link this machine to an org.")
-            # Non-zero so an MDM compliance / detection script can tell.
-            raise SystemExit(1)
-        revoked = _identity.revoked_info()
-        # An env key (PRISMOR_AGENT_KEY) carries no org/device/label, so the
-        # local view alone prints "org: None" on a perfectly healthy deployed
-        # agent - and prints "Enrolled" for a revoked one. Unless revocation is
-        # already recorded locally, ask the server so the headline reflects
-        # what the control plane says, not what a file on this machine claims.
-        if revoked:
-            verified = {"ok": False, "error": revoked.get("reason") or "device revoked"}
-        else:
-            print("Checking enrollment with the control plane...", flush=True)
-            verified = _identity.verify_remote()
-        if revoked:
-            print("Enrolled — but the control plane REJECTED this device's key")
-            print(f"  reason:     {revoked.get('reason') or 'rejected (401/403)'}")
-            # Be precise about what stops: once the revocation marker is set,
-            # workspace_scope resolves every workspace to local, so the engine
-            # no longer merges the org overlay at all. Saying "last good policy
-            # still applies" describes the unreachable-control-plane case, not
-            # this one, and overstates what is still protecting the machine.
-            print("  This device was removed or revoked by an org admin. Org policy no")
-            print("  longer applies here and nothing is reported to the org; the built-in")
-            print("  and project rules still run. Re-link with: prismor enroll <token>")
-        elif verified.get("ok"):
-            print("Enrolled and verified")
-        elif "unreachable" in str(verified.get("error", "")):
-            print("Enrolled — control plane unreachable, could not verify")
-            print("  Local protection continues on the last good policy; events spool.")
-        else:
-            print("NOT usable — the control plane refused this key")
-            print(f"  reason:     {verified.get('error')}")
-            print("  Nothing this machine does will reach the console. Re-mint the agent")
-            print("  key (console → Connections) or re-enroll with: prismor enroll <token>")
-        if verified.get("ok"):
-            print(f"  org:        {ident.get('org_name') or verified.get('org') or ident.get('org_id')}")
-            print(f"  device id:  {ident.get('device_id') or verified.get('device_id')}")
-            print(f"  label:      {ident.get('label') or '(from key)'}"
-                  + (f"  [{verified.get('kind')}]" if verified.get("kind") else ""))
-        else:
-            print(f"  org:        {ident.get('org_name') or ident.get('org_id')}")
-            print(f"  device id:  {ident.get('device_id')}")
-            print(f"  label:      {ident.get('label')}")
-        print(f"  api base:   {ident.get('api_base')}")
-        if verified.get("ok"):
-            print(f"  verified:   ✓ control plane accepted this key (policy v{verified.get('version')})")
-        else:
-            print(f"  verified:   ✗ {verified.get('error')}")
+    cloak_installed = False
+    cloak_secret_count = 0
+    try:
+        from prismor.runtime.cloaking import status as _cloak_status_fn, list_secrets as _list_secrets
+        cloak_installed = any(_cloak_status_fn(workspace=workspace, scope=sc).get("installed")
+                              for sc in ("project", "user"))
+        cloak_secret_count = len(_list_secrets())
+    except Exception:
+        pass
+
+    rules_active = 0
+    try:
+        rules_active = len(PolicyEngine(workspace=workspace).rules)
+    except Exception:
+        pass
+
+    full_capture = False
+    try:
+        from prismor.runtime.enterprise import remote_policy as _remote2
+        meta_path = _remote2._meta_path()
+        if meta_path.exists():
+            import json as _json
+            full_capture = bool(_json.loads(meta_path.read_text(encoding="utf-8")).get("full_capture"))
+    except Exception:
+        pass
+
+    from prismor.runtime.tui_format import print_enroll_summary
+    print_enroll_summary(
+        workspace=workspace,
+        org=str(org),
+        device_label=str(ident.get("label")),
+        device_id=str(ident.get("device_id")),
+        mode=mode,
+        agents=agents_with_hooks,
+        rules_active=rules_active,
+        cloak_installed=cloak_installed,
+        cloak_secret_count=cloak_secret_count,
+        full_capture=full_capture,
+    )
+    # One continuous flow: link the machine → guard it. Offer to install the
+    # agent hooks now. Enforcement is governed by the signed policy from here
+    # on, so the admin controls observe/enforce from the console with no
+    # further local change.
+    try:
+        _offer_post_enroll_install(workspace)
+    except Exception:
+        pass
+    # Report hook coverage now, after any install above. Otherwise it waits
+    # for the first hourly heartbeat, and the console showed a device it had
+    # just enrolled as "coverage not reported".
+    try:
+        from prismor.runtime.enterprise.heartbeat import status_record_once
+        from prismor.runtime.sinks import upload_telemetry
+        _status = status_record_once(workspace, force=True)
+        if _status:
+            upload_telemetry([_status], timeout=6.0)
+    except Exception:
+        pass
+    return
+
+
+def _cmd_system_sync(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime import system_install as _sys
+    if not _sys.is_admin():
+        sys.stderr.write("prismor system-sync runs as an administrator on a system install "
+                         "(sudo, an Administrator shell, or the scheduled task).\n")
+        raise SystemExit(1)
+    res = _sys.sync()
+    for err in res["errors"]:
+        sys.stderr.write(f"prismor system-sync: {err}\n")
+    if not getattr(args, "quiet", False):
+        print(f"policy pulled: {res['policy_pulled']}  homes: {res['homes']}  "
+              f"telemetry pending: {res['pending_before']} -> {res['pending_after']}")
+    if res["errors"]:
+        raise SystemExit(1)
+    return
+
+
+def _cmd_enroll_status(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.enterprise import identity as _identity
+    ident = _identity.load_identity()
+    public = None if ident else _identity.keyless_identity()
+    if public and not _identity.revoked_info():
+        # System install, seen by a user: the key is the admin's, and the
+        # admin's `prismor system-sync` does all control-plane traffic.
+        print("Enrolled (system install — the device key is held by the administrator)")
+        print(f"  org:        {public.get('org_name') or public.get('org_id')}")
+        print(f"  device id:  {public.get('device_id')}")
+        print(f"  label:      {public.get('label')}")
         try:
             from prismor.runtime.enterprise import remote_policy as _remote
-            meta_path = _remote._meta_path()
-            if meta_path.exists():
-                import json as _json
-                meta = _json.loads(meta_path.read_text(encoding="utf-8"))
-                print(f"  policy:     v{meta.get('version')} (scope: {meta.get('scope')})")
-                if meta.get("full_capture"):
-                    print("  capture:    FULL — flagged events include scrubbed content (org admin opt-in)")
+            meta = json.loads(_remote._meta_path().read_text(encoding="utf-8"))
+            age = int(time.time() - float(meta.get("fetched_at") or 0))
+            print(f"  policy:     v{meta.get('version')} (pulled {age}s ago by system-sync)")
+        except Exception:
+            print("  policy:     not pulled yet (system-sync runs every minute)")
+        return
+    if not ident:
+        print("Not enrolled. Run `prismor enroll <token>` to link this machine to an org.")
+        # Non-zero so an MDM compliance / detection script can tell.
+        raise SystemExit(1)
+    revoked = _identity.revoked_info()
+    # An env key (PRISMOR_AGENT_KEY) carries no org/device/label, so the
+    # local view alone prints "org: None" on a perfectly healthy deployed
+    # agent - and prints "Enrolled" for a revoked one. Unless revocation is
+    # already recorded locally, ask the server so the headline reflects
+    # what the control plane says, not what a file on this machine claims.
+    if revoked:
+        verified = {"ok": False, "error": revoked.get("reason") or "device revoked"}
+    else:
+        print("Checking enrollment with the control plane...", flush=True)
+        verified = _identity.verify_remote()
+    if revoked:
+        print("Enrolled — but the control plane REJECTED this device's key")
+        print(f"  reason:     {revoked.get('reason') or 'rejected (401/403)'}")
+        # Be precise about what stops: once the revocation marker is set,
+        # workspace_scope resolves every workspace to local, so the engine
+        # no longer merges the org overlay at all. Saying "last good policy
+        # still applies" describes the unreachable-control-plane case, not
+        # this one, and overstates what is still protecting the machine.
+        print("  This device was removed or revoked by an org admin. Org policy no")
+        print("  longer applies here and nothing is reported to the org; the built-in")
+        print("  and project rules still run. Re-link with: prismor enroll <token>")
+    elif verified.get("ok"):
+        print("Enrolled and verified")
+    elif "unreachable" in str(verified.get("error", "")):
+        print("Enrolled — control plane unreachable, could not verify")
+        print("  Local protection continues on the last good policy; events spool.")
+    else:
+        print("NOT usable — the control plane refused this key")
+        print(f"  reason:     {verified.get('error')}")
+        print("  Nothing this machine does will reach the console. Re-mint the agent")
+        print("  key (console → Connections) or re-enroll with: prismor enroll <token>")
+    if verified.get("ok"):
+        print(f"  org:        {ident.get('org_name') or verified.get('org') or ident.get('org_id')}")
+        print(f"  device id:  {ident.get('device_id') or verified.get('device_id')}")
+        print(f"  label:      {ident.get('label') or '(from key)'}"
+              + (f"  [{verified.get('kind')}]" if verified.get("kind") else ""))
+    else:
+        print(f"  org:        {ident.get('org_name') or ident.get('org_id')}")
+        print(f"  device id:  {ident.get('device_id')}")
+        print(f"  label:      {ident.get('label')}")
+    print(f"  api base:   {ident.get('api_base')}")
+    if verified.get("ok"):
+        print(f"  verified:   ✓ control plane accepted this key (policy v{verified.get('version')})")
+    else:
+        print(f"  verified:   ✗ {verified.get('error')}")
+    try:
+        from prismor.runtime.enterprise import remote_policy as _remote
+        meta_path = _remote._meta_path()
+        if meta_path.exists():
+            import json as _json
+            meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+            print(f"  policy:     v{meta.get('version')} (scope: {meta.get('scope')})")
+            if meta.get("full_capture"):
+                print("  capture:    FULL — flagged events include scrubbed content (org admin opt-in)")
+            else:
+                print("  capture:    redacted — only metadata + hashes leave this machine")
+    except Exception:
+        pass
+    try:
+        from prismor.runtime.enterprise import telemetry_spool as _spool
+        pending = _spool.pending_count()
+        if pending:
+            print(f"  telemetry:  {_spool_status_line(pending, _spool.upload_failures(), verified)}")
+    except Exception:
+        pass
+    # Hook coverage — an enrolled device with an unguarded agent is trivially
+    # bypassable (just work in that agent / an un-hooked directory).
+    try:
+        from prismor.runtime.hooks import coverage as _coverage
+        cov = _coverage(workspace)
+        if cov:
+            parts = []
+            unguarded = []
+            for agent, s in cov.items():
+                if s["global"] and not s.get("foreign"):
+                    parts.append(f"{agent} (all projects)")
+                elif s["global"] and s["project"]:
+                    parts.append(f"{agent} (this project only; the global hook is another Prismor install's)")
+                elif s["global"]:
+                    parts.append(f"{agent} (all projects, via another Prismor install — not this enrollment)")
+                elif s["project"]:
+                    parts.append(f"{agent} (this project only)")
                 else:
-                    print("  capture:    redacted — only metadata + hashes leave this machine")
-        except Exception:
-            pass
+                    parts.append(f"{agent} UNGUARDED")
+                    unguarded.append(agent)
+            print(f"  coverage:   {', '.join(parts)}")
+            if unguarded:
+                print(f"  ⚠ {', '.join(unguarded)} has no Prismor hook — guard the machine: "
+                      f"prismor setup --scope global")
+    except Exception:
+        pass
+    # Unreachable is still enrolled (it spools and retries); revoked or a
+    # refused key is not, and a compliance check must see that.
+    if revoked or (not verified.get("ok") and "unreachable" not in str(verified.get("error", ""))):
+        raise SystemExit(1)
+    return
+
+
+def _cmd_doctor(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    _run_doctor(workspace, as_json=bool(getattr(args, "json", False)),
+                self_test=bool(getattr(args, "self_test", False)))
+    return
+
+
+def _cmd_trail(args: argparse.Namespace, **_: Any) -> Any:
+    _run_trail(args)
+    return
+
+
+def _cmd_query(args: argparse.Namespace, **_: Any) -> Any:
+    _run_query(args)
+    return
+
+
+def _cmd_docs(args: argparse.Namespace, **_: Any) -> Any:
+    _run_docs(args)
+    return
+
+
+def _cmd_attest(args: argparse.Namespace, workspace: Path, repo_root: Path, **_: Any) -> Any:
+    _run_attest(args, workspace, repo_root)
+    return
+
+
+def _cmd_discover(args: argparse.Namespace, workspace: Path, repo_root: Path, **_: Any) -> Any:
+    _run_discover(args, workspace, repo_root)
+    return
+
+
+def _cmd_aibom(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime import aibom as _aibom
+    raise SystemExit(_aibom.run(workspace, fmt=args.format, output=args.output))
+
+
+def _cmd_logout(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime.enterprise import identity as _identity, remote_policy as _remote
+    had = _identity.clear_identity()
+    _identity.clear_revoked()
+    try:
+        from prismor.runtime.enterprise import telemetry_spool as _spool
+        _spool.spool_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+    # Clear all enrolled-state residue (audit #18): cached policy/sig/meta,
+    # plus the heartbeat counter (session metadata) and workspace-scope map.
+    _home = _identity.prismor_home()
+    for p in (_remote.cached_policy_path(), _remote._cached_sig_path(), _remote._meta_path(),
+              _home / "heartbeat.json", _home / "workspace-scopes.json",
+              _home / "cloak_patterns.org.txt"):
         try:
-            from prismor.runtime.enterprise import telemetry_spool as _spool
-            pending = _spool.pending_count()
-            if pending:
-                print(f"  telemetry:  {_spool_status_line(pending, _spool.upload_failures(), verified)}")
-        except Exception:
-            pass
-        # Hook coverage — an enrolled device with an unguarded agent is trivially
-        # bypassable (just work in that agent / an un-hooked directory).
-        try:
-            from prismor.runtime.hooks import coverage as _coverage
-            cov = _coverage(workspace)
-            if cov:
-                parts = []
-                unguarded = []
-                for agent, s in cov.items():
-                    if s["global"] and not s.get("foreign"):
-                        parts.append(f"{agent} (all projects)")
-                    elif s["global"] and s["project"]:
-                        parts.append(f"{agent} (this project only; the global hook is another Prismor install's)")
-                    elif s["global"]:
-                        parts.append(f"{agent} (all projects, via another Prismor install — not this enrollment)")
-                    elif s["project"]:
-                        parts.append(f"{agent} (this project only)")
-                    else:
-                        parts.append(f"{agent} UNGUARDED")
-                        unguarded.append(agent)
-                print(f"  coverage:   {', '.join(parts)}")
-                if unguarded:
-                    print(f"  ⚠ {', '.join(unguarded)} has no Prismor hook — guard the machine: "
-                          f"prismor setup --scope global")
-        except Exception:
-            pass
-        # Unreachable is still enrolled (it spools and retries); revoked or a
-        # refused key is not, and a compliance check must see that.
-        if revoked or (not verified.get("ok") and "unreachable" not in str(verified.get("error", ""))):
-            raise SystemExit(1)
-        return
-
-    if args.command == "doctor":
-        _run_doctor(workspace, as_json=bool(getattr(args, "json", False)),
-                    self_test=bool(getattr(args, "self_test", False)))
-        return
-
-    if args.command == "trail":
-        _run_trail(args)
-        return
-
-    if args.command == "query":
-        _run_query(args)
-        return
-
-    if args.command == "docs":
-        _run_docs(args)
-        return
-
-    if args.command == "attest":
-        _run_attest(args, workspace, repo_root)
-        return
-
-    if args.command == "discover":
-        _run_discover(args, workspace, repo_root)
-        return
-
-    if args.command == "aibom":
-        from prismor.runtime import aibom as _aibom
-        raise SystemExit(_aibom.run(workspace, fmt=args.format, output=args.output))
-
-    if args.command == "logout":
-        from prismor.runtime.enterprise import identity as _identity, remote_policy as _remote
-        had = _identity.clear_identity()
-        _identity.clear_revoked()
-        try:
-            from prismor.runtime.enterprise import telemetry_spool as _spool
-            _spool.spool_path().unlink(missing_ok=True)
+            if p.exists():
+                p.unlink()
         except OSError:
             pass
-        # Clear all enrolled-state residue (audit #18): cached policy/sig/meta,
-        # plus the heartbeat counter (session metadata) and workspace-scope map.
-        _home = _identity.prismor_home()
-        for p in (_remote.cached_policy_path(), _remote._cached_sig_path(), _remote._meta_path(),
-                  _home / "heartbeat.json", _home / "workspace-scopes.json",
-                  _home / "cloak_patterns.org.txt"):
-            try:
-                if p.exists():
-                    p.unlink()
-            except OSError:
-                pass
-        print("Un-enrolled." if had else "This machine was not enrolled.")
-        return
+    print("Un-enrolled." if had else "This machine was not enrolled.")
+    return
 
-    # ── pause / pause-hard / resume: suspend local ENFORCEMENT without ──────
-    # uninstalling hooks or touching observe-mode screening/telemetry.
-    if args.command in ("unlock", "lock"):
-        raise SystemExit(_unlock_cmd(args, workspace))
 
-    if args.command == "approvals":
-        raise SystemExit(_approvals_cmd(args))
+# ── pause / pause-hard / resume: suspend local ENFORCEMENT without ──────
+# uninstalling hooks or touching observe-mode screening/telemetry.
+def _cmd_unlock(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    raise SystemExit(_unlock_cmd(args, workspace))
 
-    if args.command in ("pause", "pause-hard"):
-        from prismor.runtime import pause as _pause
-        _floor = bool(getattr(args, "hard", False))
-        _typed: Dict[str, str] = {}
-        refused = _pause_refusal(args.command, workspace, floor=_floor, typed=_typed)
-        if not refused and _pause.needs_password() and not _typed.get("password"):
-            # An unlock window lets the agent in without the password, but a
-            # pause is signed with it now, so a person has to type it.
-            refused = (f"prismor {args.command} needs the unlock password typed at a terminal; "
-                       "an unlock window can't sign a pause. Ask the user to run it.")
-        if refused:
-            print(refused)
-            raise SystemExit(1)
-        hard = args.command == "pause-hard"
-        duration_s: Optional[int] = None
-        raw_duration = getattr(args, "duration", None)
-        if raw_duration:
-            try:
-                duration_s = _pause.parse_duration(raw_duration)
-            except ValueError:
-                print(f"  {_color('✗', _RED)} Could not read duration '{raw_duration}'. Use e.g. 30m, 2h, 1d.")
-                raise SystemExit(2)
-            if duration_s <= 0:
-                print(f"  {_color('✗', _RED)} Duration must be positive.")
-                raise SystemExit(2)
-        # Attribute the pause to the enrolled member when we know them.
-        by = ""
+
+def _cmd_approvals(args: argparse.Namespace, **_: Any) -> Any:
+    raise SystemExit(_approvals_cmd(args))
+
+
+def _cmd_pause(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime import pause as _pause
+    _floor = bool(getattr(args, "hard", False))
+    _typed: Dict[str, str] = {}
+    refused = _pause_refusal(args.command, workspace, floor=_floor, typed=_typed)
+    if not refused and _pause.needs_password() and not _typed.get("password"):
+        # An unlock window lets the agent in without the password, but a
+        # pause is signed with it now, so a person has to type it.
+        refused = (f"prismor {args.command} needs the unlock password typed at a terminal; "
+                   "an unlock window can't sign a pause. Ask the user to run it.")
+    if refused:
+        print(refused)
+        raise SystemExit(1)
+    hard = args.command == "pause-hard"
+    duration_s: Optional[int] = None
+    raw_duration = getattr(args, "duration", None)
+    if raw_duration:
         try:
-            from prismor.runtime.enterprise import identity as _identity
-            ident = _identity.load_identity() or {}
-            by = ident.get("user_id") or ident.get("label") or ""
-        except Exception:
-            pass
-        rec = _pause.set_paused(duration_seconds=duration_s, reason=getattr(args, "reason", "") or "", by=by, hard=hard,
-                                floor=_floor, password=_typed.get("password", ""))
-        # Fire one heartbeat now so the console flips to "paused" within ~30s.
-        try:
-            _pause.beat(agent="claude", state=rec)
-        except Exception:
-            pass
-        print()
-        print(f"  {_color('⏸  Prismor paused', _YELLOW)} — policy enforcement is off; observe-mode screening keeps running.")
-        if _floor:
-            print(f"  {_color(_pause.HARD_NOTE, _YELLOW)}")
-            if rec.get("floor_until") and rec.get("floor_until") != rec.get("until"):
-                _fu = datetime.fromtimestamp(float(rec["floor_until"])).strftime("%H:%M")
-                print(f"  {_color('Floor rules come back at ' + _fu + ' (24h at most); the pause itself stays.', _DIM)}")
-        else:
-            print(f"  {_pause.FLOOR_NOTE} To lift them too: prismor pause --hard")
-        if rec.get("until"):
-            until_local = datetime.fromtimestamp(float(rec["until"])).strftime("%H:%M")
-            print(f"  {_color('Auto-resumes at ' + until_local, _DIM)}" + (f" (in {raw_duration})." if raw_duration else " (24h)."))
-        else:
-            print(f"  {_color('Stays paused until you run', _DIM)} prismor resume.")
-        print(f"  {_color('Resume anytime:', _GREEN)} prismor resume")
-        print()
-        return
-
-    if args.command == "resume":
-        from prismor.runtime import pause as _pause
-        _prev_local = _pause._local_state()
-        _had_local_floor = bool(_prev_local and _prev_local.get("floor") is True)
-        existed = _pause.clear_paused()
-        # An org pause is not ours to lift — clearing the local marker above is
-        # still right (it stops a stale local pause outliving the org one, and
-        # turns floor rules back on if `pause --hard` was active), but
-        # enforcement stays off, so say so rather than printing "resumed" over a
-        # machine that is still paused.
-        _org = _pause.org_state()
-        if _org is not None and _org.get("paused"):
-            why = f' Reason: "{_org.get("reason")}".' if _org.get("reason") else ""
-            if _had_local_floor:
-                print(f"  {_color('▶  Floor rules are active again', _GREEN)} — cleared your local `pause --hard` floor lift.")
-            print(f"  {_color('⏸  Still paused by your organization', _YELLOW)} — this was pushed from the Prismor console.{why}")
-            print(f"  {_color('Ask an admin to resume it there; `prismor resume` cannot lift an org pause.', _DIM)}")
-            return
-        if existed:
-            # Push the resume immediately so the console clears its "paused"
-            # badge now, instead of waiting on the next real tool call.
-            try:
-                _pause.beat_resumed(agent="claude")
-            except Exception:
-                pass
-            print(f"  {_color('▶  Prismor resumed', _GREEN)} — enforcement is active again.")
-        else:
-            print("  Prismor was not paused.")
-        return
-
-    # ── workspace: show/set whether THIS workspace is org-managed or personal ──
-    if args.command == "workspace":
-        from prismor.runtime.enterprise import workspace_scope as _scope
+            duration_s = _pause.parse_duration(raw_duration)
+        except ValueError:
+            print(f"  {_color('✗', _RED)} Could not read duration '{raw_duration}'. Use e.g. 30m, 2h, 1d.")
+            raise SystemExit(2)
+        if duration_s <= 0:
+            print(f"  {_color('✗', _RED)} Duration must be positive.")
+            raise SystemExit(2)
+    # Attribute the pause to the enrolled member when we know them.
+    by = ""
+    try:
         from prismor.runtime.enterprise import identity as _identity
-        action = getattr(args, "action", None)
-        if action in ("managed", "personal") and not _identity.load_identity():
-            sys.stderr.write(f"prismor workspace {action}: this machine is not enrolled, so a scope override "
-                             "has no effect until it is. Run `prismor enroll <token>` first. Nothing was changed.\n")
-            raise SystemExit(1)
-        if action in ("managed", "personal", "auto"):
-            _scope.set_override(workspace, None if action == "auto" else action)
-            print(f"Set scope override for this workspace → {action}")
-        info = _scope.resolve_scope(workspace)
-        ident = _identity.load_identity()
-        print(f"Workspace:  {workspace}")
-        _in_git = any((p / ".git").exists() for p in (Path(workspace).resolve(), *Path(workspace).resolve().parents))
-        print(f"  git remote: {info.get('remote') or ('(none — this git repo has no remote)' if _in_git else '(not a git repo)')}")
-        if not ident:
-            print("  scope:      local-only (this machine is not enrolled)")
-            print("  → Local protection is active. Nothing is reported anywhere.")
-            return
-        scope = info.get("scope")
-        reason = info.get("reason")
-        if scope == "managed":
-            why = {"org_claimed": "matches an org-claimed repo pattern (cannot be downgraded)",
-                   "opt_in": "you opted this repo in",
-                   "org_no_personal": "your org has disabled personal workspaces on enrolled devices (cannot be downgraded)",
-                   "default_all": "your org governs all enrolled machines (no per-repo scoping set)"}.get(reason, reason)
-            print(f"  scope:      ORG-MANAGED — {why}")
-            print(f"  org:        {ident.get('org_name') or ident.get('org_id')}")
-            print("  → Org policy applies and redacted telemetry is reported to your org.")
-            # No "run `prismor workspace personal`" hint here: on an enrolled
-            # device that is advertising the way out of governance (same call
-            # as store.py's refusal message). It stays in `--help`, and orgs
-            # can forbid it outright with allow_personal_workspaces=false.
-        elif reason == "revoked":
-            print("  scope:      local-only — this device was removed or revoked by your org admin")
-            print("  → Org policy no longer applies and nothing is reported to the org;")
-            print("    the built-in and project rules still run.")
-            print("  → To rejoin, ask an admin for a new enrollment token: prismor enroll <token>")
-        else:
-            why = {"opt_out": "you marked it personal", "personal": "not an org-claimed repo",
-                   "env_opt_out": "PRISMOR_WORKSPACE_SCOPE opts this process out"}.get(reason, reason)
-            print(f"  scope:      personal / local-only — {why}")
-            print("  → Local protection is active, but NOTHING is reported to your org")
-            print("    and no org policy applies. Use `prismor workspace managed` to opt in.")
-        pats = _scope.org_managed_patterns()
-        if pats:
-            print(f"  org claims: {', '.join(pats)}")
-        return
+        ident = _identity.load_identity() or {}
+        by = ident.get("user_id") or ident.get("label") or ""
+    except Exception:
+        pass
+    rec = _pause.set_paused(duration_seconds=duration_s, reason=getattr(args, "reason", "") or "", by=by, hard=hard,
+                            floor=_floor, password=_typed.get("password", ""))
+    # Fire one heartbeat now so the console flips to "paused" within ~30s.
+    try:
+        _pause.beat(agent="claude", state=rec)
+    except Exception:
+        pass
+    print()
+    print(f"  {_color('⏸  Prismor paused', _YELLOW)} — policy enforcement is off; observe-mode screening keeps running.")
+    if _floor:
+        print(f"  {_color(_pause.HARD_NOTE, _YELLOW)}")
+        if rec.get("floor_until") and rec.get("floor_until") != rec.get("until"):
+            _fu = datetime.fromtimestamp(float(rec["floor_until"])).strftime("%H:%M")
+            print(f"  {_color('Floor rules come back at ' + _fu + ' (24h at most); the pause itself stays.', _DIM)}")
+    else:
+        print(f"  {_pause.FLOOR_NOTE} To lift them too: prismor pause --hard")
+    if rec.get("until"):
+        until_local = datetime.fromtimestamp(float(rec["until"])).strftime("%H:%M")
+        print(f"  {_color('Auto-resumes at ' + until_local, _DIM)}" + (f" (in {raw_duration})." if raw_duration else " (24h)."))
+    else:
+        print(f"  {_color('Stays paused until you run', _DIM)} prismor resume.")
+    print(f"  {_color('Resume anytime:', _GREEN)} prismor resume")
+    print()
+    return
 
-    if args.command == "hosted-proxy":
-        from prismor.runtime import hosted_proxy_cli
-        hosted_proxy_cli.connect(args.name, args.env_file, args.base_env, args.key_env,
-                                 args.endpoint, args.provider)
-        return
 
-    # ── report-fp: ask a human to review a block as a false positive ───
-    if args.command == "report-fp":
-        from prismor.runtime.enterprise import fp_report as _fp
-        res = _fp.report(args.event_id, args.reason)
-        if not res.get("ok"):
-            print(f"Report failed: {res.get('error')}")
-            if res.get("status") == 404:
-                # Warned/observed records ride the spool (up to ~60s); a report
-                # sent right after the call can beat its own event there.
-                print("If the block just happened, the event may not have reached the console yet. Try again in a minute.")
-            raise SystemExit(1)
-        if res.get("reported"):
-            print(f"Reported {args.event_id} as a likely false positive. Nothing is unblocked until a reviewer agrees.")
-        else:
-            label = str(res.get("label") or "").replace("_", " ")
-            print(f"A reviewer already marked {args.event_id} {label}; the report was not filed.")
-        if res.get("url"):
-            print(f"Give the user this link to confirm or reject it: {res['url']}")
+def _cmd_resume(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime import pause as _pause
+    _prev_local = _pause._local_state()
+    _had_local_floor = bool(_prev_local and _prev_local.get("floor") is True)
+    existed = _pause.clear_paused()
+    # An org pause is not ours to lift — clearing the local marker above is
+    # still right (it stops a stale local pause outliving the org one, and
+    # turns floor rules back on if `pause --hard` was active), but
+    # enforcement stays off, so say so rather than printing "resumed" over a
+    # machine that is still paused.
+    _org = _pause.org_state()
+    if _org is not None and _org.get("paused"):
+        why = f' Reason: "{_org.get("reason")}".' if _org.get("reason") else ""
+        if _had_local_floor:
+            print(f"  {_color('▶  Floor rules are active again', _GREEN)} — cleared your local `pause --hard` floor lift.")
+        print(f"  {_color('⏸  Still paused by your organization', _YELLOW)} — this was pushed from the Prismor console.{why}")
+        print(f"  {_color('Ask an admin to resume it there; `prismor resume` cannot lift an org pause.', _DIM)}")
         return
-
-    # ── exempt: request an admin exemption for THIS repo ───────────────
-    if args.command == "exempt":
-        from prismor.runtime.enterprise import identity as _identity, workspace_scope as _scope
-        ident = _identity.load_identity()
-        if not ident:
-            print("This machine is not enrolled. Run `prismor enroll <token>` first.")
-            raise SystemExit(1)
-        remote = _scope.detect_git_remote(workspace)
-        if not remote:
-            print("Not a git repo (no origin remote) — can't request an exemption here.")
-            raise SystemExit(1)
-        reason = getattr(args, "reason", None)
-        if not reason:
-            print("A reason is required: prismor exempt request --reason \"why this repo needs it\"")
-            raise SystemExit(1)
-        import json as _json, urllib.request, urllib.error
-        from prismor.runtime import http_ua as _http_ua
-        base = str(ident.get("api_base") or _identity.api_base()).rstrip("/")
-        payload = _json.dumps({"repo": remote, "reason": reason}).encode("utf-8")
-        req = urllib.request.Request(
-            f"{base}/api/devices/exemptions", data=payload, method="POST",
-            headers={"Content-Type": "application/json", "User-Agent": _http_ua.user_agent(),
-                     "Authorization": f"Bearer {ident.get('device_key')}"},
-        )
+    if existed:
+        # Push the resume immediately so the console clears its "paused"
+        # badge now, instead of waiting on the next real tool call.
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:  # fixed or operator-configured URL  # nosec B310
-                body = _json.loads(resp.read().decode("utf-8"))
-            print(f"Exemption requested for {remote}.")
-            print(f"  reason: {reason}")
-            print("  → An admin must approve it before any rule is relaxed. Until then,")
-            print("    this repo keeps full org policy. The request is visible in the admin console.")
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:200] if exc.fp else ""
-            print(f"Request failed ({exc.code}): {detail or exc.reason}")
-        except (urllib.error.URLError, ValueError, OSError) as exc:
-            print(f"Request failed: {exc}")
+            _pause.beat_resumed(agent="claude")
+        except Exception:
+            pass
+        print(f"  {_color('▶  Prismor resumed', _GREEN)} — enforcement is active again.")
+    else:
+        print("  Prismor was not paused.")
+    return
+
+
+# ── workspace: show/set whether THIS workspace is org-managed or personal ──
+def _cmd_workspace(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.enterprise import workspace_scope as _scope
+    from prismor.runtime.enterprise import identity as _identity
+    action = getattr(args, "action", None)
+    if action in ("managed", "personal") and not _identity.load_identity():
+        sys.stderr.write(f"prismor workspace {action}: this machine is not enrolled, so a scope override "
+                         "has no effect until it is. Run `prismor enroll <token>` first. Nothing was changed.\n")
+        raise SystemExit(1)
+    if action in ("managed", "personal", "auto"):
+        _scope.set_override(workspace, None if action == "auto" else action)
+        print(f"Set scope override for this workspace → {action}")
+    info = _scope.resolve_scope(workspace)
+    ident = _identity.load_identity()
+    print(f"Workspace:  {workspace}")
+    _in_git = any((p / ".git").exists() for p in (Path(workspace).resolve(), *Path(workspace).resolve().parents))
+    print(f"  git remote: {info.get('remote') or ('(none — this git repo has no remote)' if _in_git else '(not a git repo)')}")
+    if not ident:
+        print("  scope:      local-only (this machine is not enrolled)")
+        print("  → Local protection is active. Nothing is reported anywhere.")
         return
+    scope = info.get("scope")
+    reason = info.get("reason")
+    if scope == "managed":
+        why = {"org_claimed": "matches an org-claimed repo pattern (cannot be downgraded)",
+               "opt_in": "you opted this repo in",
+               "org_no_personal": "your org has disabled personal workspaces on enrolled devices (cannot be downgraded)",
+               "default_all": "your org governs all enrolled machines (no per-repo scoping set)"}.get(reason, reason)
+        print(f"  scope:      ORG-MANAGED — {why}")
+        print(f"  org:        {ident.get('org_name') or ident.get('org_id')}")
+        print("  → Org policy applies and redacted telemetry is reported to your org.")
+        # No "run `prismor workspace personal`" hint here: on an enrolled
+        # device that is advertising the way out of governance (same call
+        # as store.py's refusal message). It stays in `--help`, and orgs
+        # can forbid it outright with allow_personal_workspaces=false.
+    elif reason == "revoked":
+        print("  scope:      local-only — this device was removed or revoked by your org admin")
+        print("  → Org policy no longer applies and nothing is reported to the org;")
+        print("    the built-in and project rules still run.")
+        print("  → To rejoin, ask an admin for a new enrollment token: prismor enroll <token>")
+    else:
+        why = {"opt_out": "you marked it personal", "personal": "not an org-claimed repo",
+               "env_opt_out": "PRISMOR_WORKSPACE_SCOPE opts this process out"}.get(reason, reason)
+        print(f"  scope:      personal / local-only — {why}")
+        print("  → Local protection is active, but NOTHING is reported to your org")
+        print("    and no org policy applies. Use `prismor workspace managed` to opt in.")
+    pats = _scope.org_managed_patterns()
+    if pats:
+        print(f"  org claims: {', '.join(pats)}")
+    return
 
-    # ── check: quick pre-check a command or path ───────────────────────
-    if args.command == "check":
-        engine = PolicyEngine(workspace=workspace)
 
-        # --from-log: replay a session file through the current policy
-        if getattr(args, "from_log", None):
-            log_path = Path(args.from_log)
-            if not log_path.exists():
-                sys.stderr.write(f"error: log file not found: {log_path}\n")
-                raise SystemExit(1)
-            total_findings: List[Dict[str, Any]] = []
-            total_events = 0
-            for line in log_path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                total_events += 1
-                # Accept either already-normalised events or raw hook payloads.
-                if "type" not in event and "hook_event_name" in event:
-                    # map Claude-style hook to normalised event
-                    if "tool_input" in event and isinstance(event["tool_input"], dict):
-                        cmd = event["tool_input"].get("command")
-                        path_v = event["tool_input"].get("file_path")
-                        if cmd:
-                            event = {"type": "shell", "command": cmd}
-                        elif path_v:
-                            t = "file_read" if event.get("hook_event_name") == "PreToolUse" else "file_read"
-                            event = {"type": t, "path": path_v}
-                total_findings.extend(engine.evaluate(event, total_events))
-            print(f"Replayed {total_events} event(s) from {log_path}")
-            if not total_findings:
-                print(_color("PASS", _GREEN) + "  no findings")
-                return
-            _print_findings(total_findings, engine=engine,
-                            explain=args.explain, suggest=args.suggest_allowlist)
-            if any(_blocks(f) for f in total_findings):
-                raise SystemExit(2)
+def _cmd_hosted_proxy(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime import hosted_proxy_cli
+    hosted_proxy_cli.connect(args.name, args.env_file, args.base_env, args.key_env,
+                             args.endpoint, args.provider)
+    return
+
+
+# ── report-fp: ask a human to review a block as a false positive ───
+def _cmd_report_fp(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime.enterprise import fp_report as _fp
+    res = _fp.report(args.event_id, args.reason)
+    if not res.get("ok"):
+        print(f"Report failed: {res.get('error')}")
+        if res.get("status") == 404:
+            # Warned/observed records ride the spool (up to ~60s); a report
+            # sent right after the call can beat its own event there.
+            print("If the block just happened, the event may not have reached the console yet. Try again in a minute.")
+        raise SystemExit(1)
+    if res.get("reported"):
+        print(f"Reported {args.event_id} as a likely false positive. Nothing is unblocked until a reviewer agrees.")
+    else:
+        label = str(res.get("label") or "").replace("_", " ")
+        print(f"A reviewer already marked {args.event_id} {label}; the report was not filed.")
+    if res.get("url"):
+        print(f"Give the user this link to confirm or reject it: {res['url']}")
+    return
+
+
+# ── exempt: request an admin exemption for THIS repo ───────────────
+def _cmd_exempt(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.enterprise import identity as _identity, workspace_scope as _scope
+    ident = _identity.load_identity()
+    if not ident:
+        print("This machine is not enrolled. Run `prismor enroll <token>` first.")
+        raise SystemExit(1)
+    remote = _scope.detect_git_remote(workspace)
+    if not remote:
+        print("Not a git repo (no origin remote) — can't request an exemption here.")
+        raise SystemExit(1)
+    reason = getattr(args, "reason", None)
+    if not reason:
+        print("A reason is required: prismor exempt request --reason \"why this repo needs it\"")
+        raise SystemExit(1)
+    import json as _json, urllib.request, urllib.error
+    from prismor.runtime import http_ua as _http_ua
+    base = str(ident.get("api_base") or _identity.api_base()).rstrip("/")
+    payload = _json.dumps({"repo": remote, "reason": reason}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base}/api/devices/exemptions", data=payload, method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": _http_ua.user_agent(),
+                 "Authorization": f"Bearer {ident.get('device_key')}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:  # fixed or operator-configured URL  # nosec B310
+            body = _json.loads(resp.read().decode("utf-8"))
+        print(f"Exemption requested for {remote}.")
+        print(f"  reason: {reason}")
+        print("  → An admin must approve it before any rule is relaxed. Until then,")
+        print("    this repo keeps full org policy. The request is visible in the admin console.")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:200] if exc.fp else ""
+        print(f"Request failed ({exc.code}): {detail or exc.reason}")
+    except (urllib.error.URLError, ValueError, OSError) as exc:
+        print(f"Request failed: {exc}")
+    return
+
+
+# ── check: quick pre-check a command or path ───────────────────────
+def _cmd_check(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    engine = PolicyEngine(workspace=workspace)
+
+    # --from-log: replay a session file through the current policy
+    if getattr(args, "from_log", None):
+        log_path = Path(args.from_log)
+        if not log_path.exists():
+            sys.stderr.write(f"error: log file not found: {log_path}\n")
             raise SystemExit(1)
-
-        if not args.value:
-            sys.stderr.write("error: either a value or --from-log is required\n")
-            raise SystemExit(2)
-
-        if args.explain:
-            # Explaining means showing what an allowlist swallowed too, which
-            # check_command/check_path do not surface.
-            _etype = {"command": "shell", "read": "file_read",
-                      "write": "file_write", "text": "text"}[args.type]
-            _field = "path" if args.type in ("read", "write") else (
-                "text" if args.type == "text" else "command")
-            findings = engine.evaluate({"type": _etype, _field: args.value}, 1,
-                                       include_suppressed=True)
-        elif args.type == "command":
-            findings = engine.check_command(args.value)
-        elif args.type in ("read", "write"):
-            event_type = "file_read" if args.type == "read" else "file_write"
-            findings = engine.check_path(args.value, event_type=event_type)
-        elif args.type == "text":
-            findings = engine.check_text(args.value)
-        else:
-            findings = engine.check_command(args.value)
-
-        _align_check_with_hook(engine, findings, workspace, args.type)
-        _paused = _pause_note()
-        # The cloak guards (env files, the publish gate, raw secrets) are hooks,
-        # not policy: run the installed ones too, or PASS here meant nothing.
-        _cloak = ""
-        if args.type in ("command", "read"):
-            from prismor.runtime.cloaking.installer import precheck as _cloak_precheck
-            _cloak = _cloak_precheck(
-                "Bash" if args.type == "command" else "Read",
-                {"command": args.value} if args.type == "command" else {"file_path": args.value},
-                workspace=Path(workspace), cwd=os.getcwd())
-
-        if engine.project_policy_error and not engine.project_policy_fallback:
-            # The project's rules are not loaded: PASS here would be a verdict
-            # on the built-in floor alone. Say so and do not exit 0.
-            sys.stderr.write(
-                f"[prismor] WARNING: project policy is invalid, so only built-in and org rules "
-                f"were checked: {engine.project_policy_error}\n"
-                "          Fix it, then: prismor policy validate\n")
-            if not any(_blocks(f) for f in findings):
-                if findings:
-                    _print_findings(findings, engine=engine, explain=args.explain,
-                                    suggest=args.suggest_allowlist, input_value=args.value)
-                raise SystemExit(2)
-
-        if not findings and not _cloak:
-            print(_color("PASS", _GREEN) + f"  {args.value}")
-            if _paused:
-                print(_paused)
+        total_findings: List[Dict[str, Any]] = []
+        total_events = 0
+        for line in log_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            total_events += 1
+            # Accept either already-normalised events or raw hook payloads.
+            if "type" not in event and "hook_event_name" in event:
+                # map Claude-style hook to normalised event
+                if "tool_input" in event and isinstance(event["tool_input"], dict):
+                    cmd = event["tool_input"].get("command")
+                    path_v = event["tool_input"].get("file_path")
+                    if cmd:
+                        event = {"type": "shell", "command": cmd}
+                    elif path_v:
+                        t = "file_read" if event.get("hook_event_name") == "PreToolUse" else "file_read"
+                        event = {"type": t, "path": path_v}
+            total_findings.extend(engine.evaluate(event, total_events))
+        print(f"Replayed {total_events} event(s) from {log_path}")
+        if not total_findings:
+            print(_color("PASS", _GREEN) + "  no findings")
             return
+        _print_findings(total_findings, engine=engine,
+                        explain=args.explain, suggest=args.suggest_allowlist)
+        if any(_blocks(f) for f in total_findings):
+            raise SystemExit(2)
+        raise SystemExit(1)
 
-        if findings:
-            _print_findings(findings, engine=engine,
-                            explain=args.explain, suggest=args.suggest_allowlist,
-                            input_value=args.value)
-        if _cloak:
-            print(_color("BLOCK", _RED) + f"  [cloaking] {_cloak}")
+    if not args.value:
+        sys.stderr.write("error: either a value or --from-log is required\n")
+        raise SystemExit(2)
+
+    if args.explain:
+        # Explaining means showing what an allowlist swallowed too, which
+        # check_command/check_path do not surface.
+        _etype = {"command": "shell", "read": "file_read",
+                  "write": "file_write", "text": "text"}[args.type]
+        _field = "path" if args.type in ("read", "write") else (
+            "text" if args.type == "text" else "command")
+        findings = engine.evaluate({"type": _etype, _field: args.value}, 1,
+                                   include_suppressed=True)
+    elif args.type == "command":
+        findings = engine.check_command(args.value)
+    elif args.type in ("read", "write"):
+        event_type = "file_read" if args.type == "read" else "file_write"
+        findings = engine.check_path(args.value, event_type=event_type)
+    elif args.type == "text":
+        findings = engine.check_text(args.value)
+    else:
+        findings = engine.check_command(args.value)
+
+    _align_check_with_hook(engine, findings, workspace, args.type)
+    _paused = _pause_note()
+    # The cloak guards (env files, the publish gate, raw secrets) are hooks,
+    # not policy: run the installed ones too, or PASS here meant nothing.
+    _cloak = ""
+    if args.type in ("command", "read"):
+        from prismor.runtime.cloaking.installer import precheck as _cloak_precheck
+        _cloak = _cloak_precheck(
+            "Bash" if args.type == "command" else "Read",
+            {"command": args.value} if args.type == "command" else {"file_path": args.value},
+            workspace=Path(workspace), cwd=os.getcwd())
+
+    if engine.project_policy_error and not engine.project_policy_fallback:
+        # The project's rules are not loaded: PASS here would be a verdict
+        # on the built-in floor alone. Say so and do not exit 0.
+        sys.stderr.write(
+            f"[prismor] WARNING: project policy is invalid, so only built-in and org rules "
+            f"were checked: {engine.project_policy_error}\n"
+            "          Fix it, then: prismor policy validate\n")
+        if not any(_blocks(f) for f in findings):
+            if findings:
+                _print_findings(findings, engine=engine, explain=args.explain,
+                                suggest=args.suggest_allowlist, input_value=args.value)
+            raise SystemExit(2)
+
+    if not findings and not _cloak:
+        print(_color("PASS", _GREEN) + f"  {args.value}")
         if _paused:
-            print(_paused + (" Cloaking still applies while paused." if _cloak else ""))
-        if _cloak:
-            raise SystemExit(2)
-
-        # Exit 2 if a finding would actually block, 1 for warn-only, 0 for
-        # log-only — keyed on the effective verdict, so a CI gate reflects what
-        # this policy does rather than what its rules would like to do.
-        if any(_blocks(f) for f in findings):
-            _report_agent_precheck(engine, findings, workspace, args.type, args.value)
-            raise SystemExit(2)
-        if any(_effective_verdict(f) == "WARN" for f in findings):
-            raise SystemExit(1)
+            print(_paused)
         return
 
-    # ── semantic-check: run the hybrid semantic injection guard ──────
-    if args.command == "semantic-check":
-        text = args.text
-        if not text:
-            # Only fall back to stdin when something is actually piped in.
-            # On an interactive terminal `sys.stdin.read()` blocks forever, so
-            # a bare `prismor semantic-check` (or an empty-string argument)
-            # would hang with no prompt and no hint. Fail fast with usage.
-            if sys.stdin.isatty():
-                sys.stderr.write(
-                    "error: no text provided\n"
-                    "  pass it as an argument:  prismor semantic-check \"<text>\"\n"
-                    "  or pipe it via stdin:     echo \"<text>\" | prismor semantic-check\n"
-                )
-                raise SystemExit(1)
-            try:  # bytes, so a UTF-16 (PowerShell 5.1) pipe is decoded by its BOM
-                from prismor.runtime.winutil import decode_bytes
-                text = decode_bytes(sys.stdin.buffer.read())
-            except AttributeError:
-                text = sys.stdin.read()
-        if not text or not text.strip():
-            sys.stderr.write("error: no text provided (pass as an argument or pipe via stdin)\n")
-            raise SystemExit(1)
+    if findings:
+        _print_findings(findings, engine=engine,
+                        explain=args.explain, suggest=args.suggest_allowlist,
+                        input_value=args.value)
+    if _cloak:
+        print(_color("BLOCK", _RED) + f"  [cloaking] {_cloak}")
+    if _paused:
+        print(_paused + (" Cloaking still applies while paused." if _cloak else ""))
+    if _cloak:
+        raise SystemExit(2)
 
-        mode = args.mode
-        cli_path = getattr(args, "cli_path", None)
-        if mode == "hybrid":
-            from prismor.runtime.semantic_guard_v2 import SemanticGuardV2, from_config
-            provider = getattr(args, "provider", None)
-            if provider:
-                guard = SemanticGuardV2(cli_path=cli_path, model=args.model, provider=provider)
-            else:
-                # Same judge the hooks use here: the workspace policy's choice,
-                # else $PRISMOR_SEMANTIC_PROVIDER. A CLI judge is allowed because
-                # this command was asked to judge.
-                try:
-                    # Aliased: a bare `PolicyEngine` here would make the name
-                    # local to this whole function and break every other branch.
-                    from prismor.runtime.policy_engine import PolicyEngine as _Engine
-                    _sg = dict(_Engine(workspace=Path.cwd()).semantic_guard_config or {})
-                except Exception:
-                    _sg = {}
-                if str(_sg.get("mode", "hybrid")).lower() == "auto":
-                    _sg["mode"] = "hybrid"
-                _over = {"cli_path": cli_path} if cli_path else {}
-                if args.model:
-                    _over["model"] = args.model
-                guard = from_config(_sg, **_over)
-                if guard is None:  # the policy says heuristics only
-                    mode = "heuristic"
-        if mode == "hybrid":
-            result = guard.analyze(text)
-            payload = {
-                "mode": guard.mode,
-                "escalated": result.escalated,
-                "heuristic": result.heuristic.to_dict(),
-                "llm": result.llm.to_dict() if result.llm else None,
-                "final": result.final.to_dict(),
-            }
-        else:
-            from prismor.runtime.semantic_guard import SemanticGuard
-            guard = SemanticGuard(model=args.model, force_heuristic=(mode == "heuristic"))
-            payload = {"mode": guard.mode, "final": guard.analyze(text).to_dict()}
+    # Exit 2 if a finding would actually block, 1 for warn-only, 0 for
+    # log-only — keyed on the effective verdict, so a CI gate reflects what
+    # this policy does rather than what its rules would like to do.
+    if any(_blocks(f) for f in findings):
+        _report_agent_precheck(engine, findings, workspace, args.type, args.value)
+        raise SystemExit(2)
+    if any(_effective_verdict(f) == "WARN" for f in findings):
+        raise SystemExit(1)
+    return
 
-        if args.json:
-            print(json.dumps(payload, indent=2))
-        else:
-            final = payload["final"]
-            color = _RED if final["recommended_action"] == "block" else (
-                _YELLOW if final["recommended_action"] == "warn" else _GREEN
+
+# ── semantic-check: run the hybrid semantic injection guard ──────
+def _cmd_semantic_check(args: argparse.Namespace, **_: Any) -> Any:
+    text = args.text
+    if not text:
+        # Only fall back to stdin when something is actually piped in.
+        # On an interactive terminal `sys.stdin.read()` blocks forever, so
+        # a bare `prismor semantic-check` (or an empty-string argument)
+        # would hang with no prompt and no hint. Fail fast with usage.
+        if sys.stdin.isatty():
+            sys.stderr.write(
+                "error: no text provided\n"
+                "  pass it as an argument:  prismor semantic-check \"<text>\"\n"
+                "  or pipe it via stdin:     echo \"<text>\" | prismor semantic-check\n"
             )
-            print(f"Mode:   {payload['mode']}")
-            if "escalated" in payload:
-                print(f"LLM escalated: {payload['escalated']}")
-            print(f"Score:  {final['risk_score']}")
-            print(f"Category: {final['category']}")
-            print(f"Reason: {final['reason']}")
-            print(_color(f"Action: {final['recommended_action']}", color))
-        if payload["final"]["recommended_action"] == "block":
-            raise SystemExit(2)
-        if payload["final"]["recommended_action"] == "warn":
             raise SystemExit(1)
+        try:  # bytes, so a UTF-16 (PowerShell 5.1) pipe is decoded by its BOM
+            from prismor.runtime.winutil import decode_bytes
+            text = decode_bytes(sys.stdin.buffer.read())
+        except AttributeError:
+            text = sys.stdin.read()
+    if not text or not text.strip():
+        sys.stderr.write("error: no text provided (pass as an argument or pipe via stdin)\n")
+        raise SystemExit(1)
+
+    mode = args.mode
+    cli_path = getattr(args, "cli_path", None)
+    if mode == "hybrid":
+        from prismor.runtime.semantic_guard_v2 import SemanticGuardV2, from_config
+        provider = getattr(args, "provider", None)
+        if provider:
+            guard = SemanticGuardV2(cli_path=cli_path, model=args.model, provider=provider)
+        else:
+            # Same judge the hooks use here: the workspace policy's choice,
+            # else $PRISMOR_SEMANTIC_PROVIDER. A CLI judge is allowed because
+            # this command was asked to judge.
+            try:
+                # Aliased: a bare `PolicyEngine` here would make the name
+                # local to this whole function and break every other branch.
+                from prismor.runtime.policy_engine import PolicyEngine as _Engine
+                _sg = dict(_Engine(workspace=Path.cwd()).semantic_guard_config or {})
+            except Exception:
+                _sg = {}
+            if str(_sg.get("mode", "hybrid")).lower() == "auto":
+                _sg["mode"] = "hybrid"
+            _over = {"cli_path": cli_path} if cli_path else {}
+            if args.model:
+                _over["model"] = args.model
+            guard = from_config(_sg, **_over)
+            if guard is None:  # the policy says heuristics only
+                mode = "heuristic"
+    if mode == "hybrid":
+        result = guard.analyze(text)
+        payload = {
+            "mode": guard.mode,
+            "escalated": result.escalated,
+            "heuristic": result.heuristic.to_dict(),
+            "llm": result.llm.to_dict() if result.llm else None,
+            "final": result.final.to_dict(),
+        }
+    else:
+        from prismor.runtime.semantic_guard import SemanticGuard
+        guard = SemanticGuard(model=args.model, force_heuristic=(mode == "heuristic"))
+        payload = {"mode": guard.mode, "final": guard.analyze(text).to_dict()}
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        final = payload["final"]
+        color = _RED if final["recommended_action"] == "block" else (
+            _YELLOW if final["recommended_action"] == "warn" else _GREEN
+        )
+        print(f"Mode:   {payload['mode']}")
+        if "escalated" in payload:
+            print(f"LLM escalated: {payload['escalated']}")
+        print(f"Score:  {final['risk_score']}")
+        print(f"Category: {final['category']}")
+        print(f"Reason: {final['reason']}")
+        print(_color(f"Action: {final['recommended_action']}", color))
+    if payload["final"]["recommended_action"] == "block":
+        raise SystemExit(2)
+    if payload["final"]["recommended_action"] == "warn":
+        raise SystemExit(1)
+    return
+
+
+# ── scan: scan MCP servers and skills ────────────────────────────
+def _cmd_scan(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.scanner import scan_skills
+    result = scan_skills(
+        workspace=workspace,
+        agent=getattr(args, "agent", None),
+        scope=getattr(args, "scope", "all") or "all",
+    )
+
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+        # Same exit code as text mode: 2 when any finding blocks.
+        if any(f.get("action") == "block" for f in result["findings"]):
+            raise SystemExit(2)
         return
 
-    # ── scan: scan MCP servers and skills ────────────────────────────
-    if args.command == "scan":
-        from prismor.runtime.scanner import scan_skills
-        result = scan_skills(
-            workspace=workspace,
-            agent=getattr(args, "agent", None),
-            scope=getattr(args, "scope", "all") or "all",
+    configs = result["configs"]
+    findings = result["findings"]
+    n_entries = result["entries"]
+    summary = result["summary"]
+
+    print()
+    print(f"  {_color('PRISMOR', _BOLD)}  skill scanner")
+    print(f"  {_color('─' * 50, _DIM)}")
+    print()
+
+    if not configs:
+        print(f"  {_color('No agent configs found.', _DIM)}")
+        print(f"  Looked for MCP/skill configs in Claude Code, Cursor, Windsurf, OpenClaw, Hermes.")
+        print()
+        return
+
+    for cfg in configs:
+        scope = cfg.get("scope", "project")
+        print(
+            f"  {_color('Config:', _GREEN)}  [{cfg['agent']}] "
+            f"{_color(f'({scope})', _DIM)} {cfg['path']}"
+        )
+    print(f"  {_color('Entries:', _GREEN)} {n_entries} skill(s) / MCP server(s)")
+    print()
+
+    if not findings:
+        print(f"  {_color('PASS', _GREEN)}  No issues found across {n_entries} entries.")
+        print()
+        return
+
+    for f in findings:
+        sev = f["severity"]
+        color = _RED if sev == "CRITICAL" else _YELLOW if sev == "HIGH" else _DIM
+        action_label = f.get("action", "warn").upper()
+        scope = f.get("scope", "project")
+        print(f"  {_color(f'[{sev}]', color)}  {f['title']}")
+        print(
+            f"           skill: {_color(f['skillName'], _CYAN)}  "
+            f"({f['agent']}, {scope} scope)"
+        )
+        print(f"           rule: {f.get('ruleId', '?')}  ({action_label})")
+        evidence = f.get("evidence", "")
+        if evidence:
+            # Truncate long evidence lines for display
+            if len(evidence) > 100:
+                evidence = evidence[:97] + "..."
+            print(f"           evidence: {_color(safe_text(evidence), _DIM)}")
+        print()
+
+    # Summary line
+    parts = []
+    for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+        count = summary.get(sev, 0)
+        if count:
+            color = _RED if sev == "CRITICAL" else _YELLOW if sev == "HIGH" else _DIM
+            parts.append(_color(f"{count} {sev.lower()}", color))
+    print(f"  {_color('─' * 50, _DIM)}")
+    print(f"  {len(findings)} finding(s): {', '.join(parts)}")
+    n_user = sum(1 for f in findings if f.get("scope") == "user")
+    if n_user:
+        print(
+            f"  {_color(f'{n_user} of these come from user-level configs on this machine, ', _DIM)}"
+            f"{_color('not from the workspace (--scope project to exclude).', _DIM)}"
         )
 
-        if getattr(args, "json", False):
-            print(json.dumps(result, indent=2))
-            # Same exit code as text mode: 2 when any finding blocks.
-            if any(f.get("action") == "block" for f in result["findings"]):
-                raise SystemExit(2)
-            return
+    has_blocking = any(f.get("action") == "block" for f in findings)
+    if has_blocking:
+        print(f"  {_color('Recommendation: review blocking findings before using these skills.', _RED)}")
+    print()
 
-        configs = result["configs"]
-        findings = result["findings"]
-        n_entries = result["entries"]
-        summary = result["summary"]
+    if has_blocking:
+        raise SystemExit(2)
+    return
 
-        print()
-        print(f"  {_color('PRISMOR', _BOLD)}  skill scanner")
-        print(f"  {_color('─' * 50, _DIM)}")
-        print()
 
-        if not configs:
-            print(f"  {_color('No agent configs found.', _DIM)}")
-            print(f"  Looked for MCP/skill configs in Claude Code, Cursor, Windsurf, OpenClaw, Hermes.")
-            print()
-            return
+# ── deps: dependency-to-feed correlation ─────────────────────────
+def _cmd_deps(args: argparse.Namespace, workspace: Path, repo_root: Path, **_: Any) -> Any:
+    from prismor.runtime.deps import scan_workspace as deps_scan
+    feed = load_feed(repo_root)
+    result = deps_scan(workspace, feed, osv=not getattr(args, "offline", False))
+    # One exit code for text and JSON: 1 on a known-bad dependency, a HIGH
+    # integrity issue, or a manifest that could not be parsed.
+    _deps_exit = 1 if (
+        result["feed_matches"] or result.get("parse_errors")
+        or any(i["severity"] == "HIGH" for i in result.get("integrity_issues", []))
+    ) else 0
 
-        for cfg in configs:
-            scope = cfg.get("scope", "project")
-            print(
-                f"  {_color('Config:', _GREEN)}  [{cfg['agent']}] "
-                f"{_color(f'({scope})', _DIM)} {cfg['path']}"
-            )
-        print(f"  {_color('Entries:', _GREEN)} {n_entries} skill(s) / MCP server(s)")
-        print()
-
-        if not findings:
-            print(f"  {_color('PASS', _GREEN)}  No issues found across {n_entries} entries.")
-            print()
-            return
-
-        for f in findings:
-            sev = f["severity"]
-            color = _RED if sev == "CRITICAL" else _YELLOW if sev == "HIGH" else _DIM
-            action_label = f.get("action", "warn").upper()
-            scope = f.get("scope", "project")
-            print(f"  {_color(f'[{sev}]', color)}  {f['title']}")
-            print(
-                f"           skill: {_color(f['skillName'], _CYAN)}  "
-                f"({f['agent']}, {scope} scope)"
-            )
-            print(f"           rule: {f.get('ruleId', '?')}  ({action_label})")
-            evidence = f.get("evidence", "")
-            if evidence:
-                # Truncate long evidence lines for display
-                if len(evidence) > 100:
-                    evidence = evidence[:97] + "..."
-                print(f"           evidence: {_color(safe_text(evidence), _DIM)}")
-            print()
-
-        # Summary line
-        parts = []
-        for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
-            count = summary.get(sev, 0)
-            if count:
-                color = _RED if sev == "CRITICAL" else _YELLOW if sev == "HIGH" else _DIM
-                parts.append(_color(f"{count} {sev.lower()}", color))
-        print(f"  {_color('─' * 50, _DIM)}")
-        print(f"  {len(findings)} finding(s): {', '.join(parts)}")
-        n_user = sum(1 for f in findings if f.get("scope") == "user")
-        if n_user:
-            print(
-                f"  {_color(f'{n_user} of these come from user-level configs on this machine, ', _DIM)}"
-                f"{_color('not from the workspace (--scope project to exclude).', _DIM)}"
-            )
-
-        has_blocking = any(f.get("action") == "block" for f in findings)
-        if has_blocking:
-            print(f"  {_color('Recommendation: review blocking findings before using these skills.', _RED)}")
-        print()
-
-        if has_blocking:
-            raise SystemExit(2)
-        return
-
-    # ── deps: dependency-to-feed correlation ─────────────────────────
-    if args.command == "deps":
-        from prismor.runtime.deps import scan_workspace as deps_scan
-        feed = load_feed(repo_root)
-        result = deps_scan(workspace, feed, osv=not getattr(args, "offline", False))
-        # One exit code for text and JSON: 1 on a known-bad dependency, a HIGH
-        # integrity issue, or a manifest that could not be parsed.
-        _deps_exit = 1 if (
-            result["feed_matches"] or result.get("parse_errors")
-            or any(i["severity"] == "HIGH" for i in result.get("integrity_issues", []))
-        ) else 0
-
-        if getattr(args, "json", False):
-            print(json.dumps(result, indent=2))
-            raise SystemExit(_deps_exit)
-
-        print()
-        print(f"  {_color('PRISMOR', _BOLD)}  dependency check")
-        print(f"  {_color('─' * 50, _DIM)}")
-        print()
-
-        manifests = result["manifests"]
-        if not manifests:
-            print(f"  {_color('No dependency manifests or lockfiles found.', _DIM)}")
-            print()
-            return
-
-        for m in manifests:
-            print(f"  {_color('Manifest:', _GREEN)}  [{m['ecosystem']}] {m['path']}")
-        print(f"  {_color('Dependencies:', _GREEN)} {result['dependencies']} total")
-        print()
-        for pe in result.get("parse_errors", []):
-            print(f"  {_color('ERROR', _RED)}  could not parse {pe['path']}: {pe['error']}")
-        if result.get("parse_errors"):
-            print()
-
-        feed_matches = result["feed_matches"]
-        lockfile_issues = result["lockfile_issues"]
-        _src_label = {"feed": "advisory feed", "ioc": "IOC list", "osv": "OSV.dev"}
-        integrity_issues = result.get("integrity_issues", [])
-
-        if not feed_matches and not lockfile_issues and not integrity_issues:
-            if not result.get("parse_errors"):
-                print(f"  {_color('PASS', _GREEN)}  No known vulnerabilities or lockfile issues found.")
-                print()
-            raise SystemExit(_deps_exit)
-
-        if feed_matches:
-            print(f"  {_color('Known vulnerable or malicious dependencies:', _BOLD)}")
-            for match in feed_matches:
-                sev = match["severity"]
-                color = _RED if sev in ("critical", "high") else _YELLOW
-                print(f"    {_color(f'[{sev.upper()}]', color)}  {match['advisory_id']}: {match['title']}")
-                print(f"             affected: {match['affected']}  (source: {_src_label.get(match.get('source'), match.get('source', 'feed'))})")
-                if match.get("action"):
-                    print(f"             action: {match['action']}")
-            print()
-
-        if lockfile_issues:
-            print(f"  {_color('Lockfile issues:', _BOLD)}")
-            for issue in lockfile_issues:
-                sev = issue["severity"]
-                print(f"    {_color(f'[{sev}]', _YELLOW)}  {issue['message']}")
-            print()
-
-        if integrity_issues:
-            print(f"  {_color('Lockfile integrity issues:', _BOLD)}")
-            for issue in integrity_issues:
-                sev = issue["severity"]
-                color = _RED if sev == "HIGH" else _YELLOW
-                print(f"    {_color(f'[{sev}]', color)}  {issue['message']}")
-                print(f"             lockfile: {issue.get('lockfile','')}")
-            print()
-
-        # Summary
-        total_issues = len(feed_matches) + len(lockfile_issues) + len(integrity_issues)
-        print(f"  {_color('─' * 50, _DIM)}")
-        print(f"  {total_issues} issue(s) found")
-        print()
-
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
         raise SystemExit(_deps_exit)
 
-    # ── audit: full security posture check ──────────────────────────
-    if args.command == "audit" and getattr(args, "target", None) == "judge":
-        from prismor.runtime import judge_audit as _ja
-        try:
-            report = _ja.run(workspace, since=args.since, sample=args.sample,
-                             max_n=args.max_n, dry_run=args.dry_run)
-        except (_ja.JudgeNotConfigured, ValueError) as exc:
-            sys.stderr.write(f"prismor audit judge: {exc}\n")
-            raise SystemExit(2)
-        if args.json:
-            print(json.dumps(report, indent=2))
-        else:
-            print(f"Judge audit: {report['eligible']} allowed call(s) in the last {report['window']}, "
-                  f"{report['sampled']} sampled at {report['sample_rate']:g} (max {report['max']})")
-            if report["dry_run"]:
-                for ev in report["events"]:
-                    print(f"  would judge  {ev['event_id']}  {ev['ts']}  {ev['type']}")
-                print("Dry run: no judge calls made.")
-            else:
-                print(f"Judged {report['judged']}, flagged {len(report['flagged'])}"
-                      + (f", {report['unjudged']} unjudged (judge failed or over budget; retried next run)"
-                         if report["unjudged"] else ""))
-                for hit in report["flagged"]:
-                    print(_color(f"  FLAGGED  {hit['event_id']}  {hit['tool']}  "
-                                 f"{hit['category']} {hit['risk_score']:.2f}", _YELLOW))
-                    print(f"           {hit['reason']}")
-                if report["flagged"]:
-                    print("Allowed calls are never blocked retroactively. Inspect one with: "
-                          "prismor query \"SELECT * FROM judge_audit WHERE verdict='flagged'\"")
+    print()
+    print(f"  {_color('PRISMOR', _BOLD)}  dependency check")
+    print(f"  {_color('─' * 50, _DIM)}")
+    print()
+
+    manifests = result["manifests"]
+    if not manifests:
+        print(f"  {_color('No dependency manifests or lockfiles found.', _DIM)}")
+        print()
         return
 
-    if args.command == "audit":
-        from prismor.runtime.audit import run_audit, apply_fixes
-        findings = run_audit(workspace=workspace, repo_root=repo_root)
-
-        # Exit code, shared by text and JSON: 2 critical, 1 high/medium, 0 clean.
-        _audit_exit = 2 if any(f.severity == "CRITICAL" for f in findings) else (
-            1 if any(f.severity in ("HIGH", "MEDIUM") for f in findings) else 0)
-
-        if getattr(args, "json", False):
-            print(json.dumps([f.to_dict() for f in findings], indent=2))
-            raise SystemExit(_audit_exit)
-
-        print()
-        print(f"  {_color('PRISMOR', _BOLD)}  security audit")
-        print(f"  {_color('─' * 58, _DIM)}")
+    for m in manifests:
+        print(f"  {_color('Manifest:', _GREEN)}  [{m['ecosystem']}] {m['path']}")
+    print(f"  {_color('Dependencies:', _GREEN)} {result['dependencies']} total")
+    print()
+    for pe in result.get("parse_errors", []):
+        print(f"  {_color('ERROR', _RED)}  could not parse {pe['path']}: {pe['error']}")
+    if result.get("parse_errors"):
         print()
 
-        # Group findings by category for clean display
-        categories_seen: list[str] = []
-        grouped: dict[str, list] = {}
+    feed_matches = result["feed_matches"]
+    lockfile_issues = result["lockfile_issues"]
+    _src_label = {"feed": "advisory feed", "ioc": "IOC list", "osv": "OSV.dev"}
+    integrity_issues = result.get("integrity_issues", [])
+
+    if not feed_matches and not lockfile_issues and not integrity_issues:
+        if not result.get("parse_errors"):
+            print(f"  {_color('PASS', _GREEN)}  No known vulnerabilities or lockfile issues found.")
+            print()
+        raise SystemExit(_deps_exit)
+
+    if feed_matches:
+        print(f"  {_color('Known vulnerable or malicious dependencies:', _BOLD)}")
+        for match in feed_matches:
+            sev = match["severity"]
+            color = _RED if sev in ("critical", "high") else _YELLOW
+            print(f"    {_color(f'[{sev.upper()}]', color)}  {match['advisory_id']}: {match['title']}")
+            print(f"             affected: {match['affected']}  (source: {_src_label.get(match.get('source'), match.get('source', 'feed'))})")
+            if match.get("action"):
+                print(f"             action: {match['action']}")
+        print()
+
+    if lockfile_issues:
+        print(f"  {_color('Lockfile issues:', _BOLD)}")
+        for issue in lockfile_issues:
+            sev = issue["severity"]
+            print(f"    {_color(f'[{sev}]', _YELLOW)}  {issue['message']}")
+        print()
+
+    if integrity_issues:
+        print(f"  {_color('Lockfile integrity issues:', _BOLD)}")
+        for issue in integrity_issues:
+            sev = issue["severity"]
+            color = _RED if sev == "HIGH" else _YELLOW
+            print(f"    {_color(f'[{sev}]', color)}  {issue['message']}")
+            print(f"             lockfile: {issue.get('lockfile','')}")
+        print()
+
+    # Summary
+    total_issues = len(feed_matches) + len(lockfile_issues) + len(integrity_issues)
+    print(f"  {_color('─' * 50, _DIM)}")
+    print(f"  {total_issues} issue(s) found")
+    print()
+
+    raise SystemExit(_deps_exit)
+
+
+# ── audit: full security posture check ──────────────────────────
+def _cmd_audit_judge(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime import judge_audit as _ja
+    try:
+        report = _ja.run(workspace, since=args.since, sample=args.sample,
+                         max_n=args.max_n, dry_run=args.dry_run)
+    except (_ja.JudgeNotConfigured, ValueError) as exc:
+        sys.stderr.write(f"prismor audit judge: {exc}\n")
+        raise SystemExit(2)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Judge audit: {report['eligible']} allowed call(s) in the last {report['window']}, "
+              f"{report['sampled']} sampled at {report['sample_rate']:g} (max {report['max']})")
+        if report["dry_run"]:
+            for ev in report["events"]:
+                print(f"  would judge  {ev['event_id']}  {ev['ts']}  {ev['type']}")
+            print("Dry run: no judge calls made.")
+        else:
+            print(f"Judged {report['judged']}, flagged {len(report['flagged'])}"
+                  + (f", {report['unjudged']} unjudged (judge failed or over budget; retried next run)"
+                     if report["unjudged"] else ""))
+            for hit in report["flagged"]:
+                print(_color(f"  FLAGGED  {hit['event_id']}  {hit['tool']}  "
+                             f"{hit['category']} {hit['risk_score']:.2f}", _YELLOW))
+                print(f"           {hit['reason']}")
+            if report["flagged"]:
+                print("Allowed calls are never blocked retroactively. Inspect one with: "
+                      "prismor query \"SELECT * FROM judge_audit WHERE verdict='flagged'\"")
+    return
+
+
+def _cmd_audit(args: argparse.Namespace, workspace: Path, repo_root: Path, **_: Any) -> Any:
+    from prismor.runtime.audit import run_audit, apply_fixes
+    findings = run_audit(workspace=workspace, repo_root=repo_root)
+
+    # Exit code, shared by text and JSON: 2 critical, 1 high/medium, 0 clean.
+    _audit_exit = 2 if any(f.severity == "CRITICAL" for f in findings) else (
+        1 if any(f.severity in ("HIGH", "MEDIUM") for f in findings) else 0)
+
+    if getattr(args, "json", False):
+        print(json.dumps([f.to_dict() for f in findings], indent=2))
+        raise SystemExit(_audit_exit)
+
+    print()
+    print(f"  {_color('PRISMOR', _BOLD)}  security audit")
+    print(f"  {_color('─' * 58, _DIM)}")
+    print()
+
+    # Group findings by category for clean display
+    categories_seen: list[str] = []
+    grouped: dict[str, list] = {}
+    for f in findings:
+        if f.category not in grouped:
+            grouped[f.category] = []
+            categories_seen.append(f.category)
+        grouped[f.category].append(f)
+
+    # Category display labels
+    _CAT_LABELS = {
+        "hooks": "Hook Integrations",
+        "policy": "Policy Coverage",
+        "cloaking": "Cloaking (Secret Prevention)",
+        "permissions": "Secret Permissions",
+        "feed": "Threat Feed",
+        "network": "Network Isolation",
+        "sandbox": "Sandbox",
+        "supply_chain": "Supply Chain",
+    }
+
+    _SEV_ICON = {
+        "CRITICAL": _color("CRITICAL", _RED),
+        "HIGH":     _color("HIGH", _RED),
+        "MEDIUM":   _color("MEDIUM", _YELLOW),
+        "LOW":      _color("LOW", _DIM),
+        "INFO":     _color("INFO", _DIM),
+        "PASS":     _color("PASS", _GREEN),
+    }
+
+    for cat in categories_seen:
+        label = _CAT_LABELS.get(cat, cat.title())
+        print(f"  {_color(label, _BOLD)}")
+
+        for f in grouped[cat]:
+            icon = _SEV_ICON.get(f.severity, f.severity)
+            fix_hint = ""
+            if f.fixable:
+                fix_hint = f"  {_color('[fixable]', _CYAN)}"
+            print(f"    {icon}  {f.message}{fix_hint}")
+
+        print()
+
+    # Summary
+    total = len(findings)
+    passed = sum(1 for f in findings if f.severity == "PASS")
+    issues = total - passed
+    fixable = sum(1 for f in findings if f.fixable)
+
+    print(f"  {_color('─' * 58, _DIM)}")
+
+    if issues == 0:
+        print(f"  {_color('All checks passed.', _GREEN)}  ({passed} passed)")
+    else:
+        # Count by severity
+        sev_counts: dict[str, int] = {}
         for f in findings:
-            if f.category not in grouped:
-                grouped[f.category] = []
-                categories_seen.append(f.category)
-            grouped[f.category].append(f)
+            if f.severity != "PASS":
+                sev_counts[f.severity] = sev_counts.get(f.severity, 0) + 1
+        parts = []
+        for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+            count = sev_counts.get(sev, 0)
+            if count:
+                color = _RED if sev in ("CRITICAL", "HIGH") else _YELLOW if sev == "MEDIUM" else _DIM
+                parts.append(_color(f"{count} {sev.lower()}", color))
+        print(f"  {issues} issue(s): {', '.join(parts)}  |  {_color(f'{passed} passed', _GREEN)}")
 
-        # Category display labels
-        _CAT_LABELS = {
-            "hooks": "Hook Integrations",
-            "policy": "Policy Coverage",
-            "cloaking": "Cloaking (Secret Prevention)",
-            "permissions": "Secret Permissions",
-            "feed": "Threat Feed",
-            "network": "Network Isolation",
-            "sandbox": "Sandbox",
-            "supply_chain": "Supply Chain",
-        }
+        if fixable > 0:
+            print(f"  {_color(f'{fixable} issue(s) can be auto-fixed', _CYAN)} — run {_color('prismor audit --fix', _BOLD)}")
 
-        _SEV_ICON = {
-            "CRITICAL": _color("CRITICAL", _RED),
-            "HIGH":     _color("HIGH", _RED),
-            "MEDIUM":   _color("MEDIUM", _YELLOW),
-            "LOW":      _color("LOW", _DIM),
-            "INFO":     _color("INFO", _DIM),
-            "PASS":     _color("PASS", _GREEN),
-        }
+    print()
 
-        for cat in categories_seen:
-            label = _CAT_LABELS.get(cat, cat.title())
-            print(f"  {_color(label, _BOLD)}")
-
-            for f in grouped[cat]:
-                icon = _SEV_ICON.get(f.severity, f.severity)
-                fix_hint = ""
-                if f.fixable:
-                    fix_hint = f"  {_color('[fixable]', _CYAN)}"
-                print(f"    {icon}  {f.message}{fix_hint}")
-
-            print()
-
-        # Summary
-        total = len(findings)
-        passed = sum(1 for f in findings if f.severity == "PASS")
-        issues = total - passed
-        fixable = sum(1 for f in findings if f.fixable)
-
-        print(f"  {_color('─' * 58, _DIM)}")
-
-        if issues == 0:
-            print(f"  {_color('All checks passed.', _GREEN)}  ({passed} passed)")
-        else:
-            # Count by severity
-            sev_counts: dict[str, int] = {}
-            for f in findings:
-                if f.severity != "PASS":
-                    sev_counts[f.severity] = sev_counts.get(f.severity, 0) + 1
-            parts = []
-            for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
-                count = sev_counts.get(sev, 0)
-                if count:
-                    color = _RED if sev in ("CRITICAL", "HIGH") else _YELLOW if sev == "MEDIUM" else _DIM
-                    parts.append(_color(f"{count} {sev.lower()}", color))
-            print(f"  {issues} issue(s): {', '.join(parts)}  |  {_color(f'{passed} passed', _GREEN)}")
-
-            if fixable > 0:
-                print(f"  {_color(f'{fixable} issue(s) can be auto-fixed', _CYAN)} — run {_color('prismor audit --fix', _BOLD)}")
-
+    if getattr(args, "fix", False) and fixable == 0:
+        print(f"  {_color('Nothing to auto-fix:', _DIM)} none of these issues has an automatic fix.")
         print()
 
-        if getattr(args, "fix", False) and fixable == 0:
-            print(f"  {_color('Nothing to auto-fix:', _DIM)} none of these issues has an automatic fix.")
+    # Apply fixes if requested
+    if getattr(args, "fix", False) and fixable > 0:
+        print(f"  {_color('Applying fixes...', _BOLD)}")
+        print()
+        actions = apply_fixes(findings)
+        for action in actions:
+            print(f"    {_color('FIXED', _GREEN)}  {action}")
+        if actions:
             print()
+            print(f"  {_color(f'{len(actions)} fix(es) applied.', _GREEN)} Run {_color('prismor audit', _BOLD)} again to verify.")
+        else:
+            print(f"    {_color('No fixes were applied.', _DIM)}")
+        print()
 
-        # Apply fixes if requested
-        if getattr(args, "fix", False) and fixable > 0:
-            print(f"  {_color('Applying fixes...', _BOLD)}")
-            print()
-            actions = apply_fixes(findings)
-            for action in actions:
-                print(f"    {_color('FIXED', _GREEN)}  {action}")
-            if actions:
-                print()
-                print(f"  {_color(f'{len(actions)} fix(es) applied.', _GREEN)} Run {_color('prismor audit', _BOLD)} again to verify.")
-            else:
-                print(f"    {_color('No fixes were applied.', _DIM)}")
-            print()
+    if _audit_exit:
+        raise SystemExit(_audit_exit)
+    return
 
-        if _audit_exit:
-            raise SystemExit(_audit_exit)
+
+# ── status: one-shot health check (mode, hooks, cloak, latest session) ──
+def _cmd_surfaces(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    _print_surfaces(workspace)
+    return
+
+
+def _cmd_spend(args: argparse.Namespace, parser: argparse.ArgumentParser, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime import budgets
+    if args.spend_command != "status":
+        parser.parse_args(["spend", "--help"])
         return
-
-    # ── status: one-shot health check (mode, hooks, cloak, latest session) ──
-    if args.command == "surfaces":
-        _print_surfaces(workspace)
+    engine = PolicyEngine(workspace=workspace)
+    report = budgets.status(engine.spend_budgets, agent=args.agent or "")
+    report["models"] = engine.models
+    report["workspace"] = str(workspace.resolve())
+    report["modes"] = {r.id: engine._resolve_mode(r) if r.enabled else "disabled" for r in engine.rules
+                       if r.category == "spend_limit"}
+    if engine.spend_error:
+        report["error"] = engine.spend_error
+    if args.json:
+        emit(report, as_json=True)
         return
+    if not report["configured"] and report["models"] is None and not report["error"]:
+        print("Spend budgets and allowed models: not configured")
+        return
+    print(f"Workspace: {report['workspace']}")
+    print(f"Modes: {json.dumps(report['modes'], sort_keys=True)}")
+    if report["error"]:
+        print(f"Unavailable: {report['error']}")
+    if report["models"] is not None:
+        print(f"Models: allow {report['models'].get('allow', 'any')}, deny {report['models'].get('deny', [])}")
+    for b in report["budgets"]:
+        per = f" per {b['period'][:-2].replace('dai', 'day')}" if b["period"] else ""
+        head = f"{b['scope']}{' ' + b['match'] if b['match'] else ''}: ${b['limit']:.2f}{per}"
+        if "used" in b:
+            print(f"  {head}, ${b['used']:.2f} used")
+        else:
+            print(f"  {head}")
+            for t in b.get("top") or []:
+                print(f"    {t.get('session') or t.get('seat')}: ${t['used']:.2f}")
+    return
 
-    if args.command == "spend":
-        from prismor.runtime import budgets
-        if args.spend_command != "status":
-            parser.parse_args(["spend", "--help"])
-            return
-        engine = PolicyEngine(workspace=workspace)
-        report = budgets.status(engine.spend_budgets, agent=args.agent or "")
-        report["models"] = engine.models
-        report["workspace"] = str(workspace.resolve())
-        report["modes"] = {r.id: engine._resolve_mode(r) if r.enabled else "disabled" for r in engine.rules
-                           if r.category == "spend_limit"}
-        if engine.spend_error:
-            report["error"] = engine.spend_error
-        if args.json:
-            emit(report, as_json=True)
-            return
-        if not report["configured"] and report["models"] is None and not report["error"]:
-            print("Spend budgets and allowed models: not configured")
-            return
-        print(f"Workspace: {report['workspace']}")
-        print(f"Modes: {json.dumps(report['modes'], sort_keys=True)}")
+
+def _cmd_rate(args: argparse.Namespace, parser: argparse.ArgumentParser, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime import ratelimit
+    if args.rate_command != "status":
+        parser.parse_args(["rate", "--help"])
+        return
+    engine = PolicyEngine(workspace=workspace)
+    report = ratelimit.status(workspace, engine.rate_limit)
+    report["workspace"] = str(workspace.resolve())
+    report["policy_layer"] = engine.rate_limit_source
+    report["modes"] = {r.id: engine._resolve_mode(r) if r.enabled else "disabled" for r in engine.rules
+                       if r.id in {"rate-limit-exceeded", "rate-limit-unavailable"}}
+    if engine.rate_limit_error:
+        report["error"] = engine.rate_limit_error
+    if args.json:
+        emit(report, as_json=True)
+    elif not report["configured"] and not report["error"]:
+        print("Rate limiting: not configured")
+    else:
+        print(f"Rate limiting: {report.get('limit', 'unavailable')} admissions / 60 seconds")
+        print(f"  Workspace: {report['workspace']}")
+        print(f"  Modes: {json.dumps(report['modes'], sort_keys=True)}")
         if report["error"]:
-            print(f"Unavailable: {report['error']}")
-        if report["models"] is not None:
-            print(f"Models: allow {report['models'].get('allow', 'any')}, deny {report['models'].get('deny', [])}")
-        for b in report["budgets"]:
-            per = f" per {b['period'][:-2].replace('dai', 'day')}" if b["period"] else ""
-            head = f"{b['scope']}{' ' + b['match'] if b['match'] else ''}: ${b['limit']:.2f}{per}"
-            if "used" in b:
-                print(f"  {head}, ${b['used']:.2f} used")
-            else:
-                print(f"  {head}")
-                for t in b.get("top") or []:
-                    print(f"    {t.get('session') or t.get('seat')}: ${t['used']:.2f}")
-        return
+            print(f"  Accounting unavailable: {report['error']}")
+        for entry in report["identities"]:
+            print(f"  {entry['identity'][:12]}: {entry['used']} used, "
+                  f"{entry['remaining']} remaining; retry in {entry['retry_after']:.2f}s")
+        if not report["identities"]:
+            print("  No admissions in the current window")
+    return
 
-    if args.command == "rate":
-        from prismor.runtime import ratelimit
-        if args.rate_command != "status":
-            parser.parse_args(["rate", "--help"])
-            return
-        engine = PolicyEngine(workspace=workspace)
-        report = ratelimit.status(workspace, engine.rate_limit)
-        report["workspace"] = str(workspace.resolve())
-        report["policy_layer"] = engine.rate_limit_source
-        report["modes"] = {r.id: engine._resolve_mode(r) if r.enabled else "disabled" for r in engine.rules
-                           if r.id in {"rate-limit-exceeded", "rate-limit-unavailable"}}
-        if engine.rate_limit_error:
-            report["error"] = engine.rate_limit_error
+
+def _cmd_status(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    if getattr(args, "perf", None):
+        from prismor.runtime.store import get_hook_perf
+        perf = get_hook_perf(limit=args.perf)
         if args.json:
-            emit(report, as_json=True)
-        elif not report["configured"] and not report["error"]:
-            print("Rate limiting: not configured")
-        else:
-            print(f"Rate limiting: {report.get('limit', 'unavailable')} admissions / 60 seconds")
-            print(f"  Workspace: {report['workspace']}")
-            print(f"  Modes: {json.dumps(report['modes'], sort_keys=True)}")
-            if report["error"]:
-                print(f"  Accounting unavailable: {report['error']}")
-            for entry in report["identities"]:
-                print(f"  {entry['identity'][:12]}: {entry['used']} used, "
-                      f"{entry['remaining']} remaining; retry in {entry['retry_after']:.2f}s")
-            if not report["identities"]:
-                print("  No admissions in the current window")
-        return
-
-    if args.command == "status":
-        if getattr(args, "perf", None):
-            from prismor.runtime.store import get_hook_perf
-            perf = get_hook_perf(limit=args.perf)
-            if args.json:
-                print(json.dumps(perf, indent=2))
-                return
-            print(f"Hook latency, last {perf['calls']} calls ({perf['degraded']} degraded)")
-            for r in perf["byAgentEvent"]:
-                print(f"  {r['agent']:<10} {r['event']:<18} n={r['calls']:<5} p50={r['p50']}ms p95={r['p95']}ms")
-            if perf["slowestStages"]:
-                print("Slowest stages (total ms, p95 ms):")
-                for r in perf["slowestStages"]:
-                    print(f"  {r['stage']:<22} {r['totalMs']:>9} {r['p95']:>8}")
-            if perf["slowestRules"]:
-                print("Slowest rules (total ms, evals, matches, errors):")
-                for r in perf["slowestRules"]:
-                    print(f"  {r['rule']:<34} {r['totalMs']:>9} {r['evals']:>6} {r['matches']:>6} {r['errors']:>5}")
-            if perf["ruleErrors"]:
-                print("Rules that raised: " + ", ".join(perf["ruleErrors"]))
+            print(json.dumps(perf, indent=2))
             return
-        if getattr(args, "all", False):
-            _print_dashboard(days=getattr(args, "days", 7))
-        else:
-            _print_status_overview(workspace)
+        print(f"Hook latency, last {perf['calls']} calls ({perf['degraded']} degraded)")
+        for r in perf["byAgentEvent"]:
+            print(f"  {r['agent']:<10} {r['event']:<18} n={r['calls']:<5} p50={r['p50']}ms p95={r['p95']}ms")
+        if perf["slowestStages"]:
+            print("Slowest stages (total ms, p95 ms):")
+            for r in perf["slowestStages"]:
+                print(f"  {r['stage']:<22} {r['totalMs']:>9} {r['p95']:>8}")
+        if perf["slowestRules"]:
+            print("Slowest rules (total ms, evals, matches, errors):")
+            for r in perf["slowestRules"]:
+                print(f"  {r['rule']:<34} {r['totalMs']:>9} {r['evals']:>6} {r['matches']:>6} {r['errors']:>5}")
+        if perf["ruleErrors"]:
+            print("Rules that raised: " + ", ".join(perf["ruleErrors"]))
         return
+    if getattr(args, "all", False):
+        _print_dashboard(days=getattr(args, "days", 7))
+    else:
+        _print_status_overview(workspace)
+    return
 
-    # ── analyze ────────────────────────────────────────────────────────
-    if args.command == "analyze":
-        # Accept `analyze <file>` as shorthand for `analyze --input <file>`.
-        if not args.input and getattr(args, "file", None):
-            args.input = args.file
-        # If no input specified, use most recent session
-        if args.input:
-            events = load_input_events(args.input, workspace=workspace)
-        else:
-            # Find most recent session in current workspace
-            from prismor.runtime import devlog as _devlog
-            sessions = list_sessions(workspace, limit=50)
-            if not sessions:
-                raise SystemExit("No sessions found in this workspace. Use --input to analyze a file, or run a session first.")
-            _sid = _devlog.default_session_id(sessions)
-            sessions = [{"sessionId": _sid}]
-            session = get_session(workspace, sessions[0]["sessionId"])
-            if not session:
-                raise SystemExit(f"Could not load session {sessions[0]['sessionId']}")
-            events = session.get("events", [])
-            if not events:
-                print(_color("[analyze]", _CYAN) + f" No events in session {sessions[0]['sessionId']}")
-                return
 
-        result = analyze_events(events, repo_root=repo_root, workspace=workspace)
-        if getattr(args, "sarif", False):
-            print(json.dumps(format_sarif(result, workspace=workspace), indent=2))
-        else:
-            emit(result, as_json=args.json, formatter=format_analysis)
-        return
+# ── analyze ────────────────────────────────────────────────────────
+def _cmd_analyze(args: argparse.Namespace, workspace: Path, repo_root: Path, **_: Any) -> Any:
+    # Accept `analyze <file>` as shorthand for `analyze --input <file>`.
+    if not args.input and getattr(args, "file", None):
+        args.input = args.file
+    # If no input specified, use most recent session
+    if args.input:
+        events = load_input_events(args.input, workspace=workspace)
+    else:
+        # Find most recent session in current workspace
+        from prismor.runtime import devlog as _devlog
+        sessions = list_sessions(workspace, limit=50)
+        if not sessions:
+            raise SystemExit("No sessions found in this workspace. Use --input to analyze a file, or run a session first.")
+        _sid = _devlog.default_session_id(sessions)
+        sessions = [{"sessionId": _sid}]
+        session = get_session(workspace, sessions[0]["sessionId"])
+        if not session:
+            raise SystemExit(f"Could not load session {sessions[0]['sessionId']}")
+        events = session.get("events", [])
+        if not events:
+            print(_color("[analyze]", _CYAN) + f" No events in session {sessions[0]['sessionId']}")
+            return
 
-    # ── analyze-history ────────────────────────────────────────────────
-    if args.command == "analyze-history":
-        return _analyze_history(args, workspace=workspace, repo_root=repo_root)
+    result = analyze_events(events, repo_root=repo_root, workspace=workspace)
+    if getattr(args, "sarif", False):
+        print(json.dumps(format_sarif(result, workspace=workspace), indent=2))
+    else:
+        emit(result, as_json=args.json, formatter=format_analysis)
+    return
 
-    # ── sessions ───────────────────────────────────────────────────────
-    if args.command == "sessions" and getattr(args, "shared", False):
+
+# ── analyze-history ────────────────────────────────────────────────
+def _cmd_analyze_history(args: argparse.Namespace, workspace: Path, repo_root: Path, **_: Any) -> Any:
+    return _analyze_history(args, workspace=workspace, repo_root=repo_root)
+
+
+# ── sessions ───────────────────────────────────────────────────────
+def _cmd_sessions_shared(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime.enterprise import cli_login
+    try:
+        shares = cli_login.shared_with_me()
+    except RuntimeError as exc:
+        raise SystemExit(f"sessions: {exc}")
+    emit({"shares": shares}, as_json=args.json, formatter=format_shared_sessions)
+    return
+
+
+def _cmd_sessions(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    if getattr(args, "global_view", False):
+        # One shared DB: a single machine-wide query, labelled per session.
+        sessions = list_sessions(workspace, args.limit, all_workspaces=True)
+        for s in sessions:
+            s["_workspace"] = s.get("workspacePath") or ""
+    else:
+        sessions = list_sessions(workspace, args.limit)
+    if getattr(args, "findings_only", False):
+        sessions = [s for s in sessions if s.get("findingsCount", 0) > 0]
+        # Sort by risk score (highest first)
+        sessions.sort(key=lambda s: s.get("riskScore", 0), reverse=True)
+        # Enrich with actual findings for display
+        for s in sessions:
+            ws = Path(s.get("_workspace", s.get("workspacePath", str(workspace))))
+            full = get_session(ws, s["sessionId"])
+            if full:
+                s["findings"] = full.get("findings", [])
+    from prismor.runtime.token_usage import sessions_cost
+    costs = sessions_cost(workspace, [s["sessionId"] for s in sessions])
+    for s in sessions:
+        s["cost"] = costs[s["sessionId"]]
+    _payload: Dict[str, Any] = {"sessions": sessions}
+    if not sessions and not getattr(args, "global_view", False):
+        _payload["hint"] = _sessions_elsewhere_hint(workspace)
+    emit(_payload, as_json=args.json, formatter=format_sessions)
+    return
+
+
+def _cmd_session(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    # Accept `session <id>` as shorthand for `session --session-id <id>`.
+    session_id = args.session_id or getattr(args, "session_id_pos", None)
+    if not session_id:
+        raise SystemExit("session: --session-id or a positional session id is required")
+    if session_id == "share":
+        raise SystemExit(_session_share_cmd(args, workspace))
+    # A console link (or --remote) reads any session in the org, from any
+    # agent, as markdown an agent can take as context.
+    if getattr(args, "remote", False) or "://" in session_id:
         from prismor.runtime.enterprise import cli_login
         try:
-            shares = cli_login.shared_with_me()
+            print(cli_login.fetch_session(session_id, limit=getattr(args, "limit", None)))
         except RuntimeError as exc:
-            raise SystemExit(f"sessions: {exc}")
-        emit({"shares": shares}, as_json=args.json, formatter=format_shared_sessions)
+            raise SystemExit(f"session: {exc}")
         return
-
-    if args.command == "sessions":
-        if getattr(args, "global_view", False):
-            # One shared DB: a single machine-wide query, labelled per session.
-            sessions = list_sessions(workspace, args.limit, all_workspaces=True)
-            for s in sessions:
-                s["_workspace"] = s.get("workspacePath") or ""
-        else:
-            sessions = list_sessions(workspace, args.limit)
-        if getattr(args, "findings_only", False):
-            sessions = [s for s in sessions if s.get("findingsCount", 0) > 0]
-            # Sort by risk score (highest first)
-            sessions.sort(key=lambda s: s.get("riskScore", 0), reverse=True)
-            # Enrich with actual findings for display
-            for s in sessions:
-                ws = Path(s.get("_workspace", s.get("workspacePath", str(workspace))))
-                full = get_session(ws, s["sessionId"])
-                if full:
-                    s["findings"] = full.get("findings", [])
-        from prismor.runtime.token_usage import sessions_cost
-        costs = sessions_cost(workspace, [s["sessionId"] for s in sessions])
-        for s in sessions:
-            s["cost"] = costs[s["sessionId"]]
-        _payload: Dict[str, Any] = {"sessions": sessions}
-        if not sessions and not getattr(args, "global_view", False):
-            _payload["hint"] = _sessions_elsewhere_hint(workspace)
-        emit(_payload, as_json=args.json, formatter=format_sessions)
+    from prismor.runtime import devlog
+    session_id = devlog.resolve_session_id(session_id)
+    if getattr(args, "changes", False):
+        emit(devlog.changes(session_id), as_json=args.json, formatter=devlog.format_changes)
         return
+    session = get_session(workspace, session_id)
+    if session is None:
+        raise SystemExit(f"Session not found: {session_id}")
+    from prismor.runtime.token_usage import session_context, session_cost
+    session["cost"] = session_cost(workspace, session_id)
+    session["context"] = session_context(session_id)
+    emit(session, as_json=args.json, formatter=format_session)
+    return
 
-    if args.command == "session":
-        # Accept `session <id>` as shorthand for `session --session-id <id>`.
-        session_id = args.session_id or getattr(args, "session_id_pos", None)
-        if not session_id:
-            raise SystemExit("session: --session-id or a positional session id is required")
-        if session_id == "share":
-            raise SystemExit(_session_share_cmd(args, workspace))
-        # A console link (or --remote) reads any session in the org, from any
-        # agent, as markdown an agent can take as context.
-        if getattr(args, "remote", False) or "://" in session_id:
-            from prismor.runtime.enterprise import cli_login
-            try:
-                print(cli_login.fetch_session(session_id, limit=getattr(args, "limit", None)))
-            except RuntimeError as exc:
-                raise SystemExit(f"session: {exc}")
-            return
-        from prismor.runtime import devlog
-        session_id = devlog.resolve_session_id(session_id)
-        if getattr(args, "changes", False):
-            emit(devlog.changes(session_id), as_json=args.json, formatter=devlog.format_changes)
-            return
-        session = get_session(workspace, session_id)
-        if session is None:
-            raise SystemExit(f"Session not found: {session_id}")
-        from prismor.runtime.token_usage import session_context, session_cost
-        session["cost"] = session_cost(workspace, session_id)
-        session["context"] = session_context(session_id)
-        emit(session, as_json=args.json, formatter=format_session)
+
+def _cmd_explain(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime.explain_event import explain, format_explain
+    ws = Path(args.workspace).resolve() if getattr(args, "workspace", None) else Path.cwd()
+    try:
+        info = explain(ws, args.session_id, args.event)
+    except LookupError as exc:
+        print(f"prismor explain: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    print(json.dumps(info, indent=2, default=str) if args.json else format_explain(info))
+    return
+
+
+def _cmd_traces(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime import traces
+    raise SystemExit(traces.run(workspace, all_workspaces=args.global_view, limit=args.limit))
+
+
+def _cmd_rca(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime import devlog
+    if args.command == "rca":
+        sid = (devlog.resolve_session_id(args.session_id) if args.session_id
+               else devlog.default_session_id(list_sessions(workspace, 50)))
+        if not sid:
+            raise SystemExit("rca: " + (_sessions_elsewhere_hint(workspace)
+                                        or "no sessions recorded yet")
+                             + ("; or pass a session id: prismor rca <session-id>"
+                                if _sessions_elsewhere_hint(workspace) else ""))
+        emit(devlog.rca(sid), as_json=args.json, formatter=devlog.format_rca)
+    elif args.command == "blame":
+        path, _, line = args.target.rpartition(":") if re.search(r":\d+$", args.target) else (args.target, "", "")
+        emit(devlog.blame(path, int(line) if line else None), as_json=args.json, formatter=devlog.format_blame)
+    else:
+        from prismor.runtime.store import canonical_workspace_path
+        ws = None if args.all else canonical_workspace_path(workspace)
+        emit(devlog.friction(ws, args.days), as_json=args.json, formatter=devlog.format_friction)
+    return
+
+
+# ── tokens ─────────────────────────────────────────────────────────
+def _cmd_tokens(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    if getattr(args, "session", None):
+        from prismor.runtime.token_usage import session_cost
+        payload = {"sessionId": args.session, **session_cost(workspace, args.session)}
+        emit(payload, as_json=args.json, formatter=format_session_tokens)
         return
-
-    if args.command == "explain":
-        from prismor.runtime.explain_event import explain, format_explain
-        ws = Path(args.workspace).resolve() if getattr(args, "workspace", None) else Path.cwd()
+    show_all = getattr(args, "all", False)
+    if args.by or args.since or args.until:
+        from prismor.runtime.token_usage import token_breakdown
         try:
-            info = explain(ws, args.session_id, args.event)
-        except LookupError as exc:
-            print(f"prismor explain: {exc}", file=sys.stderr)
-            raise SystemExit(1)
-        print(json.dumps(info, indent=2, default=str) if args.json else format_explain(info))
+            payload = token_breakdown(args.by or "day", since=args.since, until=args.until,
+                                      workspace=None if show_all else workspace)
+        except ValueError as exc:
+            print(f"prismor tokens: {exc}", file=sys.stderr)
+            sys.exit(2)
+        payload["scope"] = "all workspaces" if show_all else "this workspace"
+        emit(payload, as_json=args.json, formatter=format_token_breakdown)
         return
+    from prismor.runtime.token_usage import token_stats
+    payload = token_stats(None if show_all else workspace, hours=args.hours)
+    payload.update(hours=args.hours, scope="all workspaces" if show_all else "this workspace")
+    emit(payload, as_json=args.json, formatter=format_tokens)
+    return
 
-    if args.command == "traces":
-        from prismor.runtime import traces
-        raise SystemExit(traces.run(workspace, all_workspaces=args.global_view, limit=args.limit))
 
-    if args.command in ("rca", "blame", "friction"):
-        from prismor.runtime import devlog
-        if args.command == "rca":
-            sid = (devlog.resolve_session_id(args.session_id) if args.session_id
-                   else devlog.default_session_id(list_sessions(workspace, 50)))
-            if not sid:
-                raise SystemExit("rca: " + (_sessions_elsewhere_hint(workspace)
-                                            or "no sessions recorded yet")
-                                 + ("; or pass a session id: prismor rca <session-id>"
-                                    if _sessions_elsewhere_hint(workspace) else ""))
-            emit(devlog.rca(sid), as_json=args.json, formatter=devlog.format_rca)
-        elif args.command == "blame":
-            path, _, line = args.target.rpartition(":") if re.search(r":\d+$", args.target) else (args.target, "", "")
-            emit(devlog.blame(path, int(line) if line else None), as_json=args.json, formatter=devlog.format_blame)
-        else:
-            from prismor.runtime.store import canonical_workspace_path
-            ws = None if args.all else canonical_workspace_path(workspace)
-            emit(devlog.friction(ws, args.days), as_json=args.json, formatter=devlog.format_friction)
-        return
-
-    # ── tokens ─────────────────────────────────────────────────────────
-    if args.command == "tokens":
-        if getattr(args, "session", None):
-            from prismor.runtime.token_usage import session_cost
-            payload = {"sessionId": args.session, **session_cost(workspace, args.session)}
-            emit(payload, as_json=args.json, formatter=format_session_tokens)
-            return
-        show_all = getattr(args, "all", False)
-        if args.by or args.since or args.until:
-            from prismor.runtime.token_usage import token_breakdown
-            try:
-                payload = token_breakdown(args.by or "day", since=args.since, until=args.until,
-                                          workspace=None if show_all else workspace)
-            except ValueError as exc:
-                print(f"prismor tokens: {exc}", file=sys.stderr)
-                sys.exit(2)
-            payload["scope"] = "all workspaces" if show_all else "this workspace"
-            emit(payload, as_json=args.json, formatter=format_token_breakdown)
-            return
-        from prismor.runtime.token_usage import token_stats
-        payload = token_stats(None if show_all else workspace, hours=args.hours)
-        payload.update(hours=args.hours, scope="all workspaces" if show_all else "this workspace")
-        emit(payload, as_json=args.json, formatter=format_tokens)
-        return
-
-    # ── install-hooks ──────────────────────────────────────────────────
-    if args.command == "install-hooks":
-        try:
-            results = install_hooks(
-                repo_root=repo_root,
-                workspace=workspace,
-                agent=args.agent,
-                scope=args.scope,
-                mode=args.mode,
-                portable=getattr(args, "portable", False),
-            )
-        except (HookConfigError, OSError) as exc:
-            print(f"prismor install-hooks: {exc}\nNothing was changed. Fix or remove that file, then run it again.", file=sys.stderr)
-            raise SystemExit(1)
-        register_workspace(workspace)
-        for item in results:
-            if item.get("loadWarning"):
-                print(f"Wrote {item['agent']} hooks at {item['configPath']}, but they are NOT active: {item['loadWarning']}")
-            else:
-                print(f"Installed {item['agent']} hooks at {item['configPath']}")
-        if getattr(args, "portable", False):
-            print("Portable: the hook finds `prismor` at run time, so this file is safe to commit. "
-                  "Install prismor in the cloud environment's setup script.")
-        _print_codex_trust_note([item["agent"] for item in results], workspace)
-        if any(item["agent"] == "copilot" for item in results):
-            _cp_line = copilot_trust_line(workspace)
-            if _cp_line:
-                print(f"  {_cp_line}")
-        _warn_other_scope_hooks(workspace, args.scope, [item["agent"] for item in results], installed=True)
-        return
-
-    # ── uninstall-hooks ────────────────────────────────────────────────
-    if args.command == "uninstall-hooks":
-        if args.scope == "system":
-            from prismor.runtime import system_install as _sys
-            if (why := _sys.check_supported()):
-                sys.stderr.write(f"prismor uninstall-hooks --scope system: {why}\n")
-                raise SystemExit(1)
-        elif not sys.stdin.isatty():
-            sys.stderr.write(
-                "prismor uninstall-hooks needs a terminal. Run it yourself, not through an agent.\n"
-            )
-            raise SystemExit(2)
-        results = uninstall_hooks(
+# ── install-hooks ──────────────────────────────────────────────────
+def _cmd_install_hooks(args: argparse.Namespace, workspace: Path, repo_root: Path, **_: Any) -> Any:
+    try:
+        results = install_hooks(
             repo_root=repo_root,
             workspace=workspace,
             agent=args.agent,
             scope=args.scope,
+            mode=args.mode,
+            portable=getattr(args, "portable", False),
         )
-        if args.scope == "system" and args.agent == "all":
-            from prismor.runtime import system_install as _sys
-            _sys.remove_sync_schedule()
-        for item in results:
-            path = str(item["configPath"]).replace(str(Path.home()), "~")
-            if item["removed"]:
-                print(f"\n  {_color('✓', _GREEN)} Removed {_color(item['agent'], _BOLD)} hooks")
-                print(f"    {_color(path, _DIM)}")
-                if item.get("cloakRemoved"):
-                    print(f"    {_color('Cloaking hooks removed too: secrets are no longer protected.', _YELLOW)}")
-                    print(f"    Re-enable:  {_color('prismor cloak install', _CYAN)}")
+    except (HookConfigError, OSError) as exc:
+        print(f"prismor install-hooks: {exc}\nNothing was changed. Fix or remove that file, then run it again.", file=sys.stderr)
+        raise SystemExit(1)
+    register_workspace(workspace)
+    for item in results:
+        if item.get("loadWarning"):
+            print(f"Wrote {item['agent']} hooks at {item['configPath']}, but they are NOT active: {item['loadWarning']}")
+        else:
+            print(f"Installed {item['agent']} hooks at {item['configPath']}")
+    if getattr(args, "portable", False):
+        print("Portable: the hook finds `prismor` at run time, so this file is safe to commit. "
+              "Install prismor in the cloud environment's setup script.")
+    _print_codex_trust_note([item["agent"] for item in results], workspace)
+    if any(item["agent"] == "copilot" for item in results):
+        _cp_line = copilot_trust_line(workspace)
+        if _cp_line:
+            print(f"  {_cp_line}")
+    _warn_other_scope_hooks(workspace, args.scope, [item["agent"] for item in results], installed=True)
+    return
+
+
+# ── uninstall-hooks ────────────────────────────────────────────────
+def _cmd_uninstall_hooks(args: argparse.Namespace, workspace: Path, repo_root: Path, **_: Any) -> Any:
+    if args.scope == "system":
+        from prismor.runtime import system_install as _sys
+        if (why := _sys.check_supported()):
+            sys.stderr.write(f"prismor uninstall-hooks --scope system: {why}\n")
+            raise SystemExit(1)
+    elif not sys.stdin.isatty():
+        sys.stderr.write(
+            "prismor uninstall-hooks needs a terminal. Run it yourself, not through an agent.\n"
+        )
+        raise SystemExit(2)
+    results = uninstall_hooks(
+        repo_root=repo_root,
+        workspace=workspace,
+        agent=args.agent,
+        scope=args.scope,
+    )
+    if args.scope == "system" and args.agent == "all":
+        from prismor.runtime import system_install as _sys
+        _sys.remove_sync_schedule()
+    for item in results:
+        path = str(item["configPath"]).replace(str(Path.home()), "~")
+        if item["removed"]:
+            print(f"\n  {_color('✓', _GREEN)} Removed {_color(item['agent'], _BOLD)} hooks")
+            print(f"    {_color(path, _DIM)}")
+            if item.get("cloakRemoved"):
+                print(f"    {_color('Cloaking hooks removed too: secrets are no longer protected.', _YELLOW)}")
+                print(f"    Re-enable:  {_color('prismor cloak install', _CYAN)}")
+        else:
+            print(f"\n  {_color('–', _DIM)} No Prismor hooks found for {_color(item['agent'], _BOLD)}")
+            print(f"    {_color(path, _DIM)}")
+    _warn_other_scope_hooks(workspace, args.scope, [item["agent"] for item in results], installed=False)
+    return
+
+
+# ── mcp-gateway (single MCP connector for all downstream servers) ──
+def _cmd_mcp_gateway(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    register_workspace(workspace)
+    _cfg = _identity_from_args(args)
+    if _cfg:
+        from prismor.runtime.identity_token import set_server_config
+        set_server_config(_cfg)
+        sys.stderr.write(f"[prismor-gateway] identity: {_cfg['mode']} — tokens from {_cfg['issuer']} "
+                         f"via PRISMOR_IDENTITY_TOKEN_FILE / PRISMOR_IDENTITY_TOKEN\n")
+    from prismor.runtime.mcp_gateway import run_gateway, GatewayConfigError
+    try:
+        sys.exit(run_gateway(args, workspace))
+    except GatewayConfigError as exc:
+        sys.stderr.write(f"[prismor] {exc}\n")
+        sys.exit(2)
+
+
+# ── acp (Agent Client Protocol stdio proxy for Zed/JetBrains agents) ──
+def _cmd_acp(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    register_workspace(workspace)
+    from prismor.runtime.acp_proxy import run_acp
+    sys.exit(run_acp(args, workspace))
+
+
+# ── hook-dispatch (called by IDE hooks) ────────────────────────────
+def _cmd_hook_dispatch(args: argparse.Namespace, workspace: Path, repo_root: Path, ws_value: Optional[str], **_: Any) -> Any:
+    return _hook_dispatch.run(args, workspace, repo_root, ws_value, _HOOK_T0)
+
+
+# ── sandbox ────────────────────────────────────────────────────────
+def _cmd_sandbox(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime import sandbox as _sandbox
+    engine = PolicyEngine(workspace=workspace)
+    cfg = _sandbox.effective_config(getattr(engine, "sandbox_config", {}))
+    subcmd = getattr(args, "sandbox_command", None) or "status"
+    _engine_names = {"seatbelt": "Seatbelt (macOS)", "bubblewrap": "bubblewrap (Linux)"}
+
+    if subcmd in ("run", "try"):
+        # `run` is what the hook rewrite calls: the command arrives on fd 3
+        # as a heredoc. People pass it after `--` instead.
+        pieces = list(getattr(args, "sandbox_args", None) or [])
+        if pieces[:1] == ["--"]:
+            pieces = pieces[1:]
+        if pieces:
+            import shlex
+            cmd = pieces[0] if len(pieces) == 1 else shlex.join(pieces)
+        else:
+            cmd = _sandbox.read_command_fd()
+        if not cmd.strip():
+            sys.stderr.write(f"error: command required (prismor sandbox {subcmd} -- <command>)\n")
+            raise SystemExit(2)
+        if subcmd == "try":
+            _st = _sandbox.backend_status()
+            sys.stderr.write(_color("[prismor] sandbox ", _BOLD)
+                             + f"{_engine_names.get(_st['engine'], 'unavailable')}: "
+                             + _sandbox.describe(cfg) + "\n")
+        exit_code = _sandbox.run(cmd, root=workspace, config=cfg, engine=engine,
+                                 wait=subcmd == "try")
+        if subcmd == "try" and exit_code != 0:
+            sys.stderr.write(_color("[prismor] ", _YELLOW) + f"exited {exit_code} inside the sandbox. "
+                             "An \"Operation not permitted\" above means it touched a path the "
+                             "sandbox does not allow: add it to settings.sandbox.writable, or "
+                             "see docs/sandbox.md for rings.\n")
+        raise SystemExit(exit_code)
+
+    report = _sandbox.status_report(cfg, egress_enabled=bool(getattr(engine.egress, "enabled", False)))
+    engine_st = report["engine"]
+    engine_name = _engine_names.get(engine_st.get("engine"), "none")
+
+    if subcmd == "status":
+        if getattr(args, "json", False):
+            print(json.dumps(report, indent=2))
+            return
+        ctl = report["controls"]
+        colour = {"enforced": _GREEN, "open": _YELLOW, "unavailable": _RED}
+        on = (f"on ({report['mode']})" if report["enabled"] else "off")
+        print()
+        print(f"  {_color('PRISMOR', _BOLD)}  sandbox status")
+        print(f"  {_color('─' * 50, _DIM)}")
+        print()
+        print(f"  {_color('Sandbox:', _GREEN)}      {on}")
+        if report["nested"]:
+            print(f"  {_color('Engine:', _YELLOW)}       not used: this runs inside an outer sandbox")
+            if report["enabled"] and report["mode"] == "enforce":
+                print(f"  {_color('Outer:', _YELLOW)}        " + (
+                    "trusted: shell commands run without Prismor confinement"
+                    if report["outer"] == "trust" else
+                    "refused: shell commands are blocked (see docs/sandbox.md)"))
+            # Ring, files and network below describe limits Prismor is not applying.
+            print()
+            return
+        if engine_st["available"]:
+            print(f"  {_color('Engine:', _GREEN)}       {engine_name}")
+        else:
+            print(f"  {_color('Engine:', _RED)}       unavailable — {engine_st.get('error')}")
+            if report["enabled"] and report["mode"] == "enforce":
+                print(_color("                agent shell commands are blocked until the engine "
+                             "works, or you run `prismor sandbox off`", _RED))
+        if report.get("ring") is not None:
+            print(f"  {_color('Ring:', _GREEN)}         {report['ring']} ({report['ring_label']})")
+        writes = ("tmp only" if report["workspace_mount"] == "ro"
+                  else "project, tmp, package caches")
+        extra = f" + {', '.join(report['writable'])}" if report["writable"] else ""
+        print(f"  {_color('Files:', colour[ctl['files']])}        {ctl['files']} — writes: {writes}{extra}")
+        hidden = f" + {', '.join(report['hide'])}" if report["hide"] else ""
+        print(f"  {_color('Credentials:', colour[ctl['credentials']])}  {ctl['credentials']} — "
+              f"cloud, registry and Prismor key stores hidden{hidden}")
+        net = report["network"]
+        if net == "proxy":
+            if not report["egress_allowlist"]:
+                allow = "egress allowlist off, so HTTP(S) reaches any host"
+            elif engine.egress.effective_mode(
+                    "off-allowlist", None, default_mode=getattr(engine, "default_mode", "observe"),
+                    device_mode=getattr(engine, "device_mode", None)) != "enforce":
+                allow = "egress allowlist in observe mode, so off-list hosts are logged, not blocked"
             else:
-                print(f"\n  {_color('–', _DIM)} No Prismor hooks found for {_color(item['agent'], _BOLD)}")
-                print(f"    {_color(path, _DIM)}")
-        _warn_other_scope_hooks(workspace, args.scope, [item["agent"] for item in results], installed=False)
+                allow = "egress allowlist on"
+            ports = ", ".join(str(p) for p in report["direct_ports"])
+            net_line = f"HTTP(S) through the proxy ({allow})" + (f"; direct ports {ports}" if ports else "")
+        else:
+            net_line = {"none": "no network", "open": "open, not restricted"}[net]
+        print(f"  {_color('Network:', colour[ctl['network']])}      {ctl['network']} — {net_line}")
+        if report["legacy_keys"]:
+            print(_color(f"  Ignored:      {', '.join(report['legacy_keys'])} "
+                         "(Docker-only settings, no longer used)", _DIM))
+        print()
         return
 
-    # ── mcp-gateway (single MCP connector for all downstream servers) ──
-    if args.command == "mcp-gateway":
-        register_workspace(workspace)
-        _cfg = _identity_from_args(args)
-        if _cfg:
-            from prismor.runtime.identity_token import set_server_config
-            set_server_config(_cfg)
-            sys.stderr.write(f"[prismor-gateway] identity: {_cfg['mode']} — tokens from {_cfg['issuer']} "
-                             f"via PRISMOR_IDENTITY_TOKEN_FILE / PRISMOR_IDENTITY_TOKEN\n")
-        from prismor.runtime.mcp_gateway import run_gateway, GatewayConfigError
-        try:
-            sys.exit(run_gateway(args, workspace))
-        except GatewayConfigError as exc:
-            sys.stderr.write(f"[prismor] {exc}\n")
-            sys.exit(2)
+    if subcmd in ("on", "off"):
+        from prismor.runtime.egress_cli import _org_managed_hint
 
-    # ── acp (Agent Client Protocol stdio proxy for Zed/JetBrains agents) ──
-    if args.command == "acp":
-        register_workspace(workspace)
-        from prismor.runtime.acp_proxy import run_acp
-        sys.exit(run_acp(args, workspace))
-
-    # ── hook-dispatch (called by IDE hooks) ────────────────────────────
-    if args.command == "hook-dispatch":
-        return _hook_dispatch.run(args, workspace, repo_root, ws_value, _HOOK_T0)
-
-    # ── sandbox ────────────────────────────────────────────────────────
-    if args.command == "sandbox":
-        from prismor.runtime import sandbox as _sandbox
-        engine = PolicyEngine(workspace=workspace)
-        cfg = _sandbox.effective_config(getattr(engine, "sandbox_config", {}))
-        subcmd = getattr(args, "sandbox_command", None) or "status"
-        _engine_names = {"seatbelt": "Seatbelt (macOS)", "bubblewrap": "bubblewrap (Linux)"}
-
-        if subcmd in ("run", "try"):
-            # `run` is what the hook rewrite calls: the command arrives on fd 3
-            # as a heredoc. People pass it after `--` instead.
-            pieces = list(getattr(args, "sandbox_args", None) or [])
-            if pieces[:1] == ["--"]:
-                pieces = pieces[1:]
-            if pieces:
-                import shlex
-                cmd = pieces[0] if len(pieces) == 1 else shlex.join(pieces)
-            else:
-                cmd = _sandbox.read_command_fd()
-            if not cmd.strip():
-                sys.stderr.write(f"error: command required (prismor sandbox {subcmd} -- <command>)\n")
-                raise SystemExit(2)
-            if subcmd == "try":
-                _st = _sandbox.backend_status()
-                sys.stderr.write(_color("[prismor] sandbox ", _BOLD)
-                                 + f"{_engine_names.get(_st['engine'], 'unavailable')}: "
-                                 + _sandbox.describe(cfg) + "\n")
-            exit_code = _sandbox.run(cmd, root=workspace, config=cfg, engine=engine,
-                                     wait=subcmd == "try")
-            if subcmd == "try" and exit_code != 0:
-                sys.stderr.write(_color("[prismor] ", _YELLOW) + f"exited {exit_code} inside the sandbox. "
-                                 "An \"Operation not permitted\" above means it touched a path the "
-                                 "sandbox does not allow: add it to settings.sandbox.writable, or "
-                                 "see docs/sandbox.md for rings.\n")
-            raise SystemExit(exit_code)
-
-        report = _sandbox.status_report(cfg, egress_enabled=bool(getattr(engine.egress, "enabled", False)))
-        engine_st = report["engine"]
-        engine_name = _engine_names.get(engine_st.get("engine"), "none")
-
-        if subcmd == "status":
-            if getattr(args, "json", False):
-                print(json.dumps(report, indent=2))
-                return
-            ctl = report["controls"]
-            colour = {"enforced": _GREEN, "open": _YELLOW, "unavailable": _RED}
-            on = (f"on ({report['mode']})" if report["enabled"] else "off")
-            print()
-            print(f"  {_color('PRISMOR', _BOLD)}  sandbox status")
-            print(f"  {_color('─' * 50, _DIM)}")
-            print()
-            print(f"  {_color('Sandbox:', _GREEN)}      {on}")
-            if report["nested"]:
-                print(f"  {_color('Engine:', _YELLOW)}       not used: this runs inside an outer sandbox")
-                if report["enabled"] and report["mode"] == "enforce":
-                    print(f"  {_color('Outer:', _YELLOW)}        " + (
-                        "trusted: shell commands run without Prismor confinement"
-                        if report["outer"] == "trust" else
-                        "refused: shell commands are blocked (see docs/sandbox.md)"))
-                # Ring, files and network below describe limits Prismor is not applying.
-                print()
-                return
-            if engine_st["available"]:
-                print(f"  {_color('Engine:', _GREEN)}       {engine_name}")
-            else:
-                print(f"  {_color('Engine:', _RED)}       unavailable — {engine_st.get('error')}")
-                if report["enabled"] and report["mode"] == "enforce":
-                    print(_color("                agent shell commands are blocked until the engine "
-                                 "works, or you run `prismor sandbox off`", _RED))
-            if report.get("ring") is not None:
-                print(f"  {_color('Ring:', _GREEN)}         {report['ring']} ({report['ring_label']})")
-            writes = ("tmp only" if report["workspace_mount"] == "ro"
-                      else "project, tmp, package caches")
-            extra = f" + {', '.join(report['writable'])}" if report["writable"] else ""
-            print(f"  {_color('Files:', colour[ctl['files']])}        {ctl['files']} — writes: {writes}{extra}")
-            hidden = f" + {', '.join(report['hide'])}" if report["hide"] else ""
-            print(f"  {_color('Credentials:', colour[ctl['credentials']])}  {ctl['credentials']} — "
-                  f"cloud, registry and Prismor key stores hidden{hidden}")
-            net = report["network"]
-            if net == "proxy":
-                if not report["egress_allowlist"]:
-                    allow = "egress allowlist off, so HTTP(S) reaches any host"
-                elif engine.egress.effective_mode(
-                        "off-allowlist", None, default_mode=getattr(engine, "default_mode", "observe"),
-                        device_mode=getattr(engine, "device_mode", None)) != "enforce":
-                    allow = "egress allowlist in observe mode, so off-list hosts are logged, not blocked"
-                else:
-                    allow = "egress allowlist on"
-                ports = ", ".join(str(p) for p in report["direct_ports"])
-                net_line = f"HTTP(S) through the proxy ({allow})" + (f"; direct ports {ports}" if ports else "")
-            else:
-                net_line = {"none": "no network", "open": "open, not restricted"}[net]
-            print(f"  {_color('Network:', colour[ctl['network']])}      {ctl['network']} — {net_line}")
-            if report["legacy_keys"]:
-                print(_color(f"  Ignored:      {', '.join(report['legacy_keys'])} "
-                             "(Docker-only settings, no longer used)", _DIM))
-            print()
-            return
-
-        if subcmd in ("on", "off"):
-            from prismor.runtime.egress_cli import _org_managed_hint
-
-            want = subcmd == "on"
-            if want and not _sandbox.supported():
+        want = subcmd == "on"
+        if want and not _sandbox.supported():
+            sys.stderr.write(
+                f"prismor sandbox on: no OS sandbox exists for {sys.platform} (macOS and "
+                "Linux only). Nothing was changed; commands keep running as before, "
+                "with policy screening, egress and cloaking in force.\n")
+            raise SystemExit(1)
+        if not want and not sys.stdin.isatty():
+            # Turning containment off is a person's call: an agent's shell has
+            # no terminal. An open `prismor unlock` window also counts.
+            from prismor.runtime import unlock as _unlock
+            if not _unlock.is_open(workspace):
                 sys.stderr.write(
-                    f"prismor sandbox on: no OS sandbox exists for {sys.platform} (macOS and "
-                    "Linux only). Nothing was changed; commands keep running as before, "
-                    "with policy screening, egress and cloaking in force.\n")
-                raise SystemExit(1)
-            if not want and not sys.stdin.isatty():
-                # Turning containment off is a person's call: an agent's shell has
-                # no terminal. An open `prismor unlock` window also counts.
-                from prismor.runtime import unlock as _unlock
-                if not _unlock.is_open(workspace):
-                    sys.stderr.write(
-                        "prismor sandbox off needs a terminal. Run it yourself, not through an "
-                        "agent (or open a window first with `prismor unlock`).\n")
-                    raise SystemExit(2)
-            path = _sandbox.set_enabled(workspace, want)
-            # The hook keeps this in step on every call; doing it here too makes
-            # the next command sandboxed rather than the one after.
-            _sandbox.set_index_entry(str(workspace), _sandbox.runner(workspace)
-                                     if want and _sandbox.decloak_wraps(str(workspace)) else None)
-            state = _color("on", _GREEN) if want else _color("off", _YELLOW)
-            print(f"sandbox {state}  ({path})")
-            if not want:
-                print(_color("commands now run unconfined. Policy screening, egress "
-                             "and cloaking are unaffected.", _DIM))
-            elif not engine_st["available"]:
-                print(_color(f"the sandbox cannot start here ({engine_st.get('error')}): agent shell "
-                             "commands are blocked until it can, or until you run `prismor sandbox off`.",
-                             _YELLOW))
-            else:
-                print(f"  {engine_name} · {_sandbox.describe({**cfg, 'enabled': True})}")
-                if report["network"] == "proxy" and not report["egress_allowlist"]:
-                    print(_color("  egress allowlist is off, so HTTP(S) may reach any host. To hold "
-                                 "commands to an allowlist: prismor egress enable, then prismor egress mode enforce", _DIM))
-            _org_managed_hint(workspace)
-            return
-
-        if subcmd == "check":
-            if getattr(args, "stray", None):
-                sys.stderr.write(
-                    "prismor sandbox check takes no command: it checks that the OS sandbox can start.\n"
-                    "  Run a command in the sandbox:   prismor sandbox try -- <command>\n"
-                    "  Pre-check it against policy:    prismor check '<command>'\n")
+                    "prismor sandbox off needs a terminal. Run it yourself, not through an "
+                    "agent (or open a window first with `prismor unlock`).\n")
                 raise SystemExit(2)
-            if engine_st["available"]:
-                print(_color("PASS", _GREEN) + f"  {engine_name} is available")
-                return
-            print(_color("FAIL", _RED) + f"  no native sandbox: {engine_st.get('error')}")
+        path = _sandbox.set_enabled(workspace, want)
+        # The hook keeps this in step on every call; doing it here too makes
+        # the next command sandboxed rather than the one after.
+        _sandbox.set_index_entry(str(workspace), _sandbox.runner(workspace)
+                                 if want and _sandbox.decloak_wraps(str(workspace)) else None)
+        state = _color("on", _GREEN) if want else _color("off", _YELLOW)
+        print(f"sandbox {state}  ({path})")
+        if not want:
+            print(_color("commands now run unconfined. Policy screening, egress "
+                         "and cloaking are unaffected.", _DIM))
+        elif not engine_st["available"]:
+            print(_color(f"the sandbox cannot start here ({engine_st.get('error')}): agent shell "
+                         "commands are blocked until it can, or until you run `prismor sandbox off`.",
+                         _YELLOW))
+        else:
+            print(f"  {engine_name} · {_sandbox.describe({**cfg, 'enabled': True})}")
+            if report["network"] == "proxy" and not report["egress_allowlist"]:
+                print(_color("  egress allowlist is off, so HTTP(S) may reach any host. To hold "
+                             "commands to an allowlist: prismor egress enable, then prismor egress mode enforce", _DIM))
+        _org_managed_hint(workspace)
+        return
+
+    if subcmd == "check":
+        if getattr(args, "stray", None):
+            sys.stderr.write(
+                "prismor sandbox check takes no command: it checks that the OS sandbox can start.\n"
+                "  Run a command in the sandbox:   prismor sandbox try -- <command>\n"
+                "  Pre-check it against policy:    prismor check '<command>'\n")
+            raise SystemExit(2)
+        if engine_st["available"]:
+            print(_color("PASS", _GREEN) + f"  {engine_name} is available")
+            return
+        print(_color("FAIL", _RED) + f"  no native sandbox: {engine_st.get('error')}")
+        raise SystemExit(1)
+
+    raise SystemExit(f"Unsupported sandbox command: {subcmd}")
+
+
+# ── setup ──────────────────────────────────────────────────────────
+def _cmd_setup(args: argparse.Namespace, repo_root: Path, **_: Any) -> Any:
+    from prismor.runtime.setup_wizard import run_wizard, run_non_interactive
+    target = Path(getattr(args, "target", None) or ".").resolve()
+    if getattr(args, "system", False):
+        from prismor.runtime.setup_wizard import run_system_install
+        agents_str = getattr(args, "agents", None)
+        rules_str = getattr(args, "enforce_rules", None)
+        run_system_install(
+            repo_root=repo_root,
+            mode=getattr(args, "mode", None) or os.environ.get("PRISMOR_MODE", "observe"),
+            agents=[a.strip() for a in agents_str.split(",")] if agents_str else None,
+            enforce_rules=[r.strip() for r in rules_str.split(",") if r.strip()] if rules_str else None,
+            recommended=bool(getattr(args, "recommended", False)),
+        )
+        return
+    scope = getattr(args, "scope", None) or os.environ.get("PRISMOR_SCOPE", "project")
+    if scope not in ("project", "global"):
+        scope = "project"
+    non_interactive = getattr(args, "non_interactive", False) or not sys.stdin.isatty()
+    # A bare `prismor setup` from an agent's shell has no TTY for the wizard.
+    # Installing log-only defaults there looks like success but protects
+    # nothing, so hand the agent the wizard's questions to put to the user.
+    # Any explicit choice (flag or env) means someone already decided.
+    chose = any(getattr(args, k, None) not in (None, False) for k in (
+        "non_interactive", "mode", "agents", "enforce_rules", "recommended", "judge", "scope",
+    )) or getattr(args, "cloak", None) is not None or any(os.environ.get(k) for k in ("PRISMOR_MODE", "PRISMOR_CLOAK", "PRISMOR_SCOPE"))
+    from prismor.runtime.setup_wizard import running_under_agent, print_agent_questions
+    if not sys.stdin.isatty() and not chose and running_under_agent():
+        print_agent_questions(target)
+        return
+    if non_interactive:
+        mode = getattr(args, "mode", None) or os.environ.get("PRISMOR_MODE", "observe")
+        agents_str = getattr(args, "agents", None)
+        agents = [a.strip() for a in agents_str.split(",")] if agents_str else None
+        cloak_flag = getattr(args, "cloak", None)
+        cloak = (
+            cloak_flag
+            if cloak_flag is not None
+            else os.environ.get("PRISMOR_CLOAK", "").lower() in {"1", "true", "yes", "on"}
+        )
+        rules_str = getattr(args, "enforce_rules", None)
+        enforce_rules = [r.strip() for r in rules_str.split(",") if r.strip()] if rules_str else None
+        run_non_interactive(
+            target, mode=mode, agents=agents, cloak=cloak, scope=scope,
+            enforce_rules=enforce_rules,
+            recommended=bool(getattr(args, "recommended", False)),
+            judge=(getattr(args, "judge", None) or os.environ.get("PRISMOR_JUDGE", ""),
+                   getattr(args, "judge_model", None) or os.environ.get("PRISMOR_JUDGE_MODEL", "")),
+        )
+    elif getattr(args, "scope", None) == "global":
+        # Explicit `--scope global` skips the TUI scope step and guards the
+        # whole machine directly — the recommended install for an enrolled
+        # device (no unguarded directories).
+        det_agents = None
+        run_non_interactive(target, scope="global", agents=det_agents)
+    else:
+        run_wizard(target)
+
+    backfill = getattr(args, "backfill", None)
+    _offer_transcript_backfill(
+        workspace=target,
+        repo_root=repo_root,
+        choice=backfill,
+        interactive=not non_interactive,
+    )
+    return
+
+
+# ── iam ────────────────────────────────────────────────────────────
+def _cmd_iam(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.iam import (
+        load_iam_config as _load_iam,
+        get_active_agent_id as _get_agent_id,
+        list_agent_ids as _list_agent_ids,
+        resolve_agent_profile as _resolve_profile,
+        format_iam_profile_box as _fmt_iam,
+        check_iam as _check_iam_cmd,
+        init_global_iam as _init_global_iam,
+        init_project_iam as _init_project_iam,
+    )
+    subcmd = getattr(args, "iam_subcommand", None)
+
+    if subcmd == "init":
+        scope = getattr(args, "scope", "global")
+        if scope == "project":
+            path = _init_project_iam(workspace)
+        else:
+            path = _init_global_iam()
+        print(f"Created IAM config: {path}")
+        print("Edit it to define your agent identities, then set PRISMOR_AGENT_ID=<name>.")
+        return
+
+    cfg = _load_iam(workspace)
+    agent_ids = _list_agent_ids(cfg)
+
+    if subcmd == "list" or subcmd is None:
+        active = _get_agent_id()
+        print(f"\n  {_color('PRISMOR', _BOLD)}  agent identities\n")
+        if not agent_ids:
+            print(f"  {_color('No agents defined.', _DIM)}")
+            print(f"  Run: prismor iam init\n")
+            return
+        for aid in agent_ids:
+            marker = _color(" ← active", _GREEN) if aid == active else ""
+            print(f"  {_color(aid, _CYAN)}{marker}")
+        if not active:
+            print(f"\n  {_color('Tip:', _DIM)} set PRISMOR_AGENT_ID=<name> to activate a profile.")
+        print()
+        return
+
+    if subcmd == "show":
+        agent_id = getattr(args, "agent_id", None)
+        if not agent_id:
+            sys.stderr.write("error: agent_id is required for 'iam show'\n")
+            raise SystemExit(1)
+        profile = _resolve_profile(agent_id, cfg)
+        if profile is None:
+            sys.stderr.write(f"error: agent '{agent_id}' not found in IAM config\n")
+            raise SystemExit(1)
+        print(_fmt_iam(agent_id, profile))
+        return
+
+    if subcmd == "check":
+        agent_id = getattr(args, "agent_id", None)
+        check_type = getattr(args, "type", "command")
+        check_value = getattr(args, "value", None)
+        if not agent_id or not check_value:
+            sys.stderr.write("error: agent_id and --value are required for 'iam check'\n")
             raise SystemExit(1)
 
-        raise SystemExit(f"Unsupported sandbox command: {subcmd}")
+        profile = _resolve_profile(agent_id, cfg)
+        if profile is None:
+            sys.stderr.write(f"error: agent '{agent_id}' not found in IAM config\n")
+            raise SystemExit(1)
 
-    # ── setup ──────────────────────────────────────────────────────────
-    if args.command == "setup":
-        from prismor.runtime.setup_wizard import run_wizard, run_non_interactive
-        target = Path(getattr(args, "target", None) or ".").resolve()
-        if getattr(args, "system", False):
-            from prismor.runtime.setup_wizard import run_system_install
-            agents_str = getattr(args, "agents", None)
-            rules_str = getattr(args, "enforce_rules", None)
-            run_system_install(
-                repo_root=repo_root,
-                mode=getattr(args, "mode", None) or os.environ.get("PRISMOR_MODE", "observe"),
-                agents=[a.strip() for a in agents_str.split(",")] if agents_str else None,
-                enforce_rules=[r.strip() for r in rules_str.split(",") if r.strip()] if rules_str else None,
-                recommended=bool(getattr(args, "recommended", False)),
-            )
-            return
-        scope = getattr(args, "scope", None) or os.environ.get("PRISMOR_SCOPE", "project")
-        if scope not in ("project", "global"):
-            scope = "project"
-        non_interactive = getattr(args, "non_interactive", False) or not sys.stdin.isatty()
-        # A bare `prismor setup` from an agent's shell has no TTY for the wizard.
-        # Installing log-only defaults there looks like success but protects
-        # nothing, so hand the agent the wizard's questions to put to the user.
-        # Any explicit choice (flag or env) means someone already decided.
-        chose = any(getattr(args, k, None) not in (None, False) for k in (
-            "non_interactive", "mode", "agents", "enforce_rules", "recommended", "judge", "scope",
-        )) or getattr(args, "cloak", None) is not None or any(os.environ.get(k) for k in ("PRISMOR_MODE", "PRISMOR_CLOAK", "PRISMOR_SCOPE"))
-        from prismor.runtime.setup_wizard import running_under_agent, print_agent_questions
-        if not sys.stdin.isatty() and not chose and running_under_agent():
-            print_agent_questions(target)
-            return
-        if non_interactive:
-            mode = getattr(args, "mode", None) or os.environ.get("PRISMOR_MODE", "observe")
-            agents_str = getattr(args, "agents", None)
-            agents = [a.strip() for a in agents_str.split(",")] if agents_str else None
-            cloak_flag = getattr(args, "cloak", None)
-            cloak = (
-                cloak_flag
-                if cloak_flag is not None
-                else os.environ.get("PRISMOR_CLOAK", "").lower() in {"1", "true", "yes", "on"}
-            )
-            rules_str = getattr(args, "enforce_rules", None)
-            enforce_rules = [r.strip() for r in rules_str.split(",") if r.strip()] if rules_str else None
-            run_non_interactive(
-                target, mode=mode, agents=agents, cloak=cloak, scope=scope,
-                enforce_rules=enforce_rules,
-                recommended=bool(getattr(args, "recommended", False)),
-                judge=(getattr(args, "judge", None) or os.environ.get("PRISMOR_JUDGE", ""),
-                       getattr(args, "judge_model", None) or os.environ.get("PRISMOR_JUDGE_MODEL", "")),
-            )
-        elif getattr(args, "scope", None) == "global":
-            # Explicit `--scope global` skips the TUI scope step and guards the
-            # whole machine directly — the recommended install for an enrolled
-            # device (no unguarded directories).
-            det_agents = None
-            run_non_interactive(target, scope="global", agents=det_agents)
+        if check_type == "command":
+            event_under_test = {"type": "shell", "command": check_value}
+        elif check_type == "read":
+            event_under_test = {"type": "file_read", "path": check_value}
+        elif check_type == "write":
+            event_under_test = {"type": "file_write", "path": check_value}
+        elif check_type == "network":
+            event_under_test = {"type": "network", "url": check_value}
         else:
-            run_wizard(target)
+            event_under_test = {"type": "shell", "command": check_value}
 
-        backfill = getattr(args, "backfill", None)
-        _offer_transcript_backfill(
-            workspace=target,
-            repo_root=repo_root,
-            choice=backfill,
-            interactive=not non_interactive,
-        )
+        import os as _os
+        old_val = _os.environ.get("PRISMOR_AGENT_ID")
+        _os.environ["PRISMOR_AGENT_ID"] = agent_id
+        try:
+            finding = _check_iam_cmd(workspace=workspace, event=event_under_test)
+        finally:
+            if old_val is None:
+                _os.environ.pop("PRISMOR_AGENT_ID", None)
+            else:
+                _os.environ["PRISMOR_AGENT_ID"] = old_val
+
+        if finding:
+            print(_color("BLOCK", _RED) + safe_text(f"  [{finding['severity']}] {finding['title']}"))
+            print(f"  {safe_text(finding.get('evidence', ''))}")
+            raise SystemExit(2)
+        else:
+            print(_color("ALLOW", _GREEN) + f"  agent '{agent_id}' may perform: {check_type} {check_value}")
         return
 
-    # ── iam ────────────────────────────────────────────────────────────
-    if args.command == "iam":
-        from prismor.runtime.iam import (
-            load_iam_config as _load_iam,
-            get_active_agent_id as _get_agent_id,
-            list_agent_ids as _list_agent_ids,
-            resolve_agent_profile as _resolve_profile,
-            format_iam_profile_box as _fmt_iam,
-            check_iam as _check_iam_cmd,
-            init_global_iam as _init_global_iam,
-            init_project_iam as _init_project_iam,
-        )
-        subcmd = getattr(args, "iam_subcommand", None)
+    return
 
-        if subcmd == "init":
-            scope = getattr(args, "scope", "global")
-            if scope == "project":
-                path = _init_project_iam(workspace)
-            else:
-                path = _init_global_iam()
-            print(f"Created IAM config: {path}")
-            print("Edit it to define your agent identities, then set PRISMOR_AGENT_ID=<name>.")
-            return
 
-        cfg = _load_iam(workspace)
-        agent_ids = _list_agent_ids(cfg)
+# ── agents ─────────────────────────────────────────────────────────
+def _cmd_agents(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.agents import (
+        list_agents as _list_agents,
+        resolve_agent_control as _resolve_agent_ctl,
+        upsert_agent as _upsert_agent,
+        format_agent_table as _fmt_agent_table,
+    )
+    subcmd = getattr(args, "agents_subcommand", None)
 
-        if subcmd == "list" or subcmd is None:
-            active = _get_agent_id()
-            print(f"\n  {_color('PRISMOR', _BOLD)}  agent identities\n")
-            if not agent_ids:
-                print(f"  {_color('No agents defined.', _DIM)}")
-                print(f"  Run: prismor iam init\n")
-                return
-            for aid in agent_ids:
-                marker = _color(" ← active", _GREEN) if aid == active else ""
-                print(f"  {_color(aid, _CYAN)}{marker}")
-            if not active:
-                print(f"\n  {_color('Tip:', _DIM)} set PRISMOR_AGENT_ID=<name> to activate a profile.")
-            print()
-            return
-
-        if subcmd == "show":
-            agent_id = getattr(args, "agent_id", None)
-            if not agent_id:
-                sys.stderr.write("error: agent_id is required for 'iam show'\n")
-                raise SystemExit(1)
-            profile = _resolve_profile(agent_id, cfg)
-            if profile is None:
-                sys.stderr.write(f"error: agent '{agent_id}' not found in IAM config\n")
-                raise SystemExit(1)
-            print(_fmt_iam(agent_id, profile))
-            return
-
-        if subcmd == "check":
-            agent_id = getattr(args, "agent_id", None)
-            check_type = getattr(args, "type", "command")
-            check_value = getattr(args, "value", None)
-            if not agent_id or not check_value:
-                sys.stderr.write("error: agent_id and --value are required for 'iam check'\n")
-                raise SystemExit(1)
-
-            profile = _resolve_profile(agent_id, cfg)
-            if profile is None:
-                sys.stderr.write(f"error: agent '{agent_id}' not found in IAM config\n")
-                raise SystemExit(1)
-
-            if check_type == "command":
-                event_under_test = {"type": "shell", "command": check_value}
-            elif check_type == "read":
-                event_under_test = {"type": "file_read", "path": check_value}
-            elif check_type == "write":
-                event_under_test = {"type": "file_write", "path": check_value}
-            elif check_type == "network":
-                event_under_test = {"type": "network", "url": check_value}
-            else:
-                event_under_test = {"type": "shell", "command": check_value}
-
-            import os as _os
-            old_val = _os.environ.get("PRISMOR_AGENT_ID")
-            _os.environ["PRISMOR_AGENT_ID"] = agent_id
-            try:
-                finding = _check_iam_cmd(workspace=workspace, event=event_under_test)
-            finally:
-                if old_val is None:
-                    _os.environ.pop("PRISMOR_AGENT_ID", None)
-                else:
-                    _os.environ["PRISMOR_AGENT_ID"] = old_val
-
-            if finding:
-                print(_color("BLOCK", _RED) + safe_text(f"  [{finding['severity']}] {finding['title']}"))
-                print(f"  {safe_text(finding.get('evidence', ''))}")
-                raise SystemExit(2)
-            else:
-                print(_color("ALLOW", _GREEN) + f"  agent '{agent_id}' may perform: {check_type} {check_value}")
-            return
-
-        return
-
-    # ── agents ─────────────────────────────────────────────────────────
-    if args.command == "agents":
-        from prismor.runtime.agents import (
-            list_agents as _list_agents,
-            resolve_agent_control as _resolve_agent_ctl,
-            upsert_agent as _upsert_agent,
-            format_agent_table as _fmt_agent_table,
-        )
-        subcmd = getattr(args, "agents_subcommand", None)
-
-        if subcmd == "list" or subcmd is None:
-            # Merge org controls (from the cached verified policy) so the table
-            # shows org-pushed pauses, not just local ones.
+    if subcmd == "list" or subcmd is None:
+        # Merge org controls (from the cached verified policy) so the table
+        # shows org-pushed pauses, not just local ones.
+        _remote_ctl = None
+        try:
+            from prismor.runtime.enterprise import remote_policy as _rp
+            _pol = _rp.verify_and_load()
+            _remote_ctl = ((_pol or {}).get("settings") or {}).get("agent_controls")
+        except Exception:
             _remote_ctl = None
-            try:
-                from prismor.runtime.enterprise import remote_policy as _rp
-                _pol = _rp.verify_and_load()
-                _remote_ctl = ((_pol or {}).get("settings") or {}).get("agent_controls")
-            except Exception:
-                _remote_ctl = None
-            agents = _list_agents(workspace, remote_controls=_remote_ctl)
-            print(f"\n  {_color('PRISMOR', _BOLD)}  named agents\n")
-            print(_fmt_agent_table(agents))
-            print()
-            return
-
-        if subcmd == "show":
-            agent_name_arg = getattr(args, "agent_name", None)
-            if not agent_name_arg:
-                sys.stderr.write("error: agent name required for 'agents show'\n")
-                raise SystemExit(1)
-            # Same org merge as `list`: without it an org observe pin printed as
-            # the local mode while the runtime enforced nothing (#256).
-            _remote_ctl = None
-            try:
-                from prismor.runtime.enterprise import remote_policy as _rp
-                _pol = _rp.verify_and_load()
-                _remote_ctl = ((_pol or {}).get("settings") or {}).get("agent_controls")
-            except Exception:
-                _remote_ctl = None
-            ctl = _resolve_agent_ctl(agent_name_arg, workspace, remote_controls=_remote_ctl)
-            _origin = "org" if ctl.org_mode else "local" if ctl.mode else "hook/device"
-            print(f"\n  name:        {ctl.name}")
-            print(f"  framework:   {ctl.framework or '(unknown)'}")
-            print(f"  enabled:     {'yes' if ctl.enabled else _color('NO (paused)', _RED)}")
-            print(f"  mode:        {ctl.mode or '(global)'}  ({_origin})")
-            print(f"  iam_profile: {ctl.iam_profile or '(none)'}")
-            print(f"  last_seen:   {ctl.last_seen or '(never)'}")
-            print()
-            return
-
-        if subcmd == "set":
-            agent_name_arg = getattr(args, "agent_name", None)
-            if not agent_name_arg:
-                sys.stderr.write("error: agent name required for 'agents set'\n")
-                raise SystemExit(1)
-            fields = {}
-            if getattr(args, "enabled", False):
-                fields["enabled"] = True
-            if getattr(args, "disabled", False):
-                fields["enabled"] = False
-            mode_val = getattr(args, "mode", None)
-            if mode_val:
-                fields["mode"] = mode_val
-            iam_val = getattr(args, "iam_profile", None)
-            if getattr(args, "clear_iam_profile", False):
-                # PowerShell 5.1 drops an empty-string argument, so `--iam-profile ""` cannot clear.
-                fields["iam_profile"] = None
-            elif iam_val is not None:
-                fields["iam_profile"] = iam_val or None
-            if not fields:
-                sys.stderr.write("error: specify at least one of --enabled, --disabled, --mode, --iam-profile, --clear-iam-profile\n")
-                raise SystemExit(1)
-            # The name becomes a YAML key and shows up in paths and logs.
-            if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", agent_name_arg)
-                    or ".." in agent_name_arg):
-                sys.stderr.write(f"error: invalid agent name {agent_name_arg!r}: use letters, digits, '.', '_' and '-' "
-                                 "(no path separators or '..')\n")
-                raise SystemExit(2)
-            if fields.get("iam_profile"):
-                _known = _list_agent_ids_for_check(workspace)
-                if fields["iam_profile"] not in _known:
-                    sys.stderr.write(
-                        f"error: IAM profile {fields['iam_profile']!r} is not defined "
-                        f"(known: {', '.join(_known) or 'none'}). Define it in iam.yaml (prismor iam init) first.\n")
-                    raise SystemExit(2)
-            ctl = _upsert_agent(agent_name_arg, workspace, **fields)
-            print(f"Updated '{agent_name_arg}': enabled={ctl.enabled}, mode={ctl.mode or '(global)'}, iam_profile={ctl.iam_profile or '(none)'}")
-            return
-
-        return
-
-    # ── sweep ──────────────────────────────────────────────────────────
-    if args.command == "sweep":
-        from prismor.runtime.sweep import (
-            scan, report_findings, redact, restore, clean, show_vault,
-            _vault_exists, _prompt_passphrase, info as sweep_info,
-            ok as sweep_ok, warn as sweep_warn,
-        )
-
-        def _need_passphrase(confirm: bool = False) -> str:
-            """Wrap _prompt_passphrase with a clean error when no TTY is
-            available. Prevents an unhandled RuntimeError traceback in
-            CI / hook contexts."""
-            try:
-                return _prompt_passphrase(confirm=confirm)
-            except RuntimeError as exc:
-                sys.stderr.write(
-                    _color("[sweep] ", _RED)
-                    + f"{exc}\n"
-                    + "        Set the PRISMOR_SWEEP_PASS environment variable\n"
-                    + "        (non-interactive) or re-run from a terminal.\n"
-                )
-                raise SystemExit(1)
-
-        # Show vault contents
-        if getattr(args, "show_vault", False):
-            passphrase = _need_passphrase()
-            show_vault(passphrase)
-            return
-
-        # Restore mode
-        if getattr(args, "restore", False):
-            passphrase = _need_passphrase()
-            restore(passphrase, target_file=getattr(args, "file", None), all_entries=getattr(args, "all", False))
-            return
-
-        # Merge positional paths + --dirs
-        custom_dirs = (getattr(args, "paths", None) or []) + (getattr(args, "dirs", None) or [])
-        custom_dirs = custom_dirs or None
-
-        # Scan first (needed for redact, clean, and dry-run)
-        findings = scan(custom_dirs=custom_dirs)
-        if not findings:
-            return
-
-        # Clean mode (delete residue files)
-        if getattr(args, "clean", False):
-            sweep_info("Passphrase required to authorize deletion and update vault.")
-            if _vault_exists():
-                passphrase = _need_passphrase()
-            else:
-                passphrase = _need_passphrase(confirm=True)
-            clean(findings, passphrase)
-            return
-
-        # Redact mode
-        if getattr(args, "redact", False):
-            purge = getattr(args, "purge", False)
-            if purge:
-                sweep_warn("Purge mode — secrets will be redacted with NO vault backup.")
-                report_findings(findings)
-                print()
-                passphrase = ""
-            elif _vault_exists():
-                report_findings(findings)
-                print()
-                sweep_info("Passphrase required to update the vault.")
-                passphrase = _need_passphrase()
-            else:
-                report_findings(findings)
-                print()
-                sweep_info("First-time vault setup — creating encrypted vault for secret recovery.")
-                passphrase = _need_passphrase(confirm=True)
-
-            count = redact(findings, passphrase, purge=purge)
-            if count:
-                print()
-                sweep_ok(f"Redacted {count} secret(s)")
-            return
-
-        # Default: dry-run scan and report
-        report_findings(findings)
+        agents = _list_agents(workspace, remote_controls=_remote_ctl)
+        print(f"\n  {_color('PRISMOR', _BOLD)}  named agents\n")
+        print(_fmt_agent_table(agents))
         print()
-        sweep_warn("Dry run — no files modified. Use --redact or --clean to take action.")
         return
 
-    # ── cloak ──────────────────────────────────────────────────────────
-    if args.command == "cloak":
-        from prismor.runtime.cloaking import (
-            install as cloak_install,
-            uninstall as cloak_uninstall,
-            status as cloak_status,
-            hermes_install,
-            hermes_uninstall,
-            hermes_status,
-            add_env_secrets,
-            add_secret,
-            list_secrets,
-            remove_secret,
-            secrets_dir,
-        )
+    if subcmd == "show":
+        agent_name_arg = getattr(args, "agent_name", None)
+        if not agent_name_arg:
+            sys.stderr.write("error: agent name required for 'agents show'\n")
+            raise SystemExit(1)
+        # Same org merge as `list`: without it an org observe pin printed as
+        # the local mode while the runtime enforced nothing (#256).
+        _remote_ctl = None
+        try:
+            from prismor.runtime.enterprise import remote_policy as _rp
+            _pol = _rp.verify_and_load()
+            _remote_ctl = ((_pol or {}).get("settings") or {}).get("agent_controls")
+        except Exception:
+            _remote_ctl = None
+        ctl = _resolve_agent_ctl(agent_name_arg, workspace, remote_controls=_remote_ctl)
+        _origin = "org" if ctl.org_mode else "local" if ctl.mode else "hook/device"
+        print(f"\n  name:        {ctl.name}")
+        print(f"  framework:   {ctl.framework or '(unknown)'}")
+        print(f"  enabled:     {'yes' if ctl.enabled else _color('NO (paused)', _RED)}")
+        print(f"  mode:        {ctl.mode or '(global)'}  ({_origin})")
+        print(f"  iam_profile: {ctl.iam_profile or '(none)'}")
+        print(f"  last_seen:   {ctl.last_seen or '(never)'}")
+        print()
+        return
 
-        sub = getattr(args, "cloak_command", None)
-
-        if sub == "install":
-            cloak_agent = getattr(args, "agent", "claude")
-            if cloak_agent in ("claude", "all"):
-                result = cloak_install(
-                    workspace=workspace,
-                    scope=args.scope,
-                    enable_userprompt_guard=not args.no_userprompt_guard,
-                    enable_secret_guard=not args.no_secret_guard,
-                    enable_read_guard=not args.no_read_guard,
-                    enable_env_guard=not args.no_env_guard,
-                    enable_sweep_on_stop=args.sweep_on_stop,
-                )
-                print(f"Installed Claude Code cloaking hooks at {result['configPath']}")
-                for label in result["hooksInstalled"]:
-                    print(f"  + {label}")
-            if cloak_agent in ("hermes", "all"):
-                h_result = hermes_install(
-                    workspace=workspace,
-                    scope=args.scope,
-                )
-                from prismor.runtime.hooks import plugin_load_warning
-                _why = plugin_load_warning("hermes", args.scope, workspace, plugin="prismor-cloak")
-                if _why:
-                    print(f"Wrote the Hermes Agent cloaking plugin at {h_result['pluginDir']}, but it is NOT active: {_why}")
-                else:
-                    print(f"Installed Hermes Agent cloaking plugin at {h_result['pluginDir']}")
-                for label in h_result["hooksInstalled"]:
-                    print(f"  + {label}")
-            if not shutil.which("jq"):
-                _fix = ("winget install jqlang.jq   (or: scoop install jq)" if os.name == "nt"
-                        else "brew install jq   (or: apt install jq)")
-                sys.stderr.write("warning: jq is not on PATH. The cloaking hooks need it and will BLOCK every "
-                                 f"guarded tool call until it is installed: {_fix}\n")
-            _sdir = (result if cloak_agent in ("claude", "all") else h_result).get("secretsDir", str(Path.home() / ".prismor" / "secrets"))
-            print(f"Secrets directory: {_sdir}")
-            print()
-            _n = len(list_secrets())
-            if _n:
-                print(f"{_n} secret(s) already registered — see {_color('prismor cloak list', _CYAN)}")
-            else:
-                print("Next step: register your first secret with")
-                print(f"  {_color('prismor cloak add <name>', _CYAN)}  (reads the value from stdin)")
-            return
-
-        if sub == "uninstall":
-            cloak_agent = getattr(args, "agent", "claude")
-            if cloak_agent in ("claude", "all"):
-                result = cloak_uninstall(workspace=workspace, scope=args.scope)
-                if result["removed"]:
-                    print(f"Removed Claude Code cloaking hooks from {result['configPath']}")
-                else:
-                    print(f"No Claude Code cloaking hooks found at {result['configPath']}")
-            if cloak_agent in ("hermes", "all"):
-                h_result = hermes_uninstall(workspace=workspace, scope=args.scope)
-                if h_result["removed"]:
-                    print(f"Removed Hermes Agent cloaking plugin from {h_result['pluginDir']}")
-                else:
-                    print(f"No Hermes Agent cloaking plugin found at {h_result['pluginDir']}")
-            return
-
-        if sub == "status":
-            print()
-            print(f"  {_color('CLOAKING', _BOLD)}")
-            print(f"  {_color('─' * 50, _DIM)}")
-            # Claude Code cloaking status. With no explicit --scope, report the
-            # scope the hooks actually live in: `prismor setup` with global scope
-            # writes them to ~/.claude, and a project-only lookup called that
-            # "not installed" while `prismor status` said the opposite.
-            scopes = [args.scope] if args.scope else ["project", "user"]
-            for _sc in scopes:
-                result = cloak_status(workspace=workspace, scope=_sc)
-                if result["installed"]:
-                    break
-            else:  # nowhere installed: show the scope the user would install into
-                result = cloak_status(workspace=workspace, scope=scopes[0])
-                _sc = scopes[0]
-            state = "installed" if result["installed"] else "not installed"
-            if result["installed"] and not args.scope:
-                state += " (project)" if _sc == "project" else " (global)"
-            installed_color = _GREEN if result["installed"] else _YELLOW
-            print(f"  {_color('Claude Code:', _GREEN)} {_color(state, installed_color)}")
-            if result.get("configPath"):
-                print(f"  {_color('Config:', _GREEN)}     {result['configPath']}")
-            if result.get("events"):
-                print(f"  {_color('Events:', _GREEN)}    {', '.join(result['events'])}")
-            # Hermes Agent cloaking status
-            h_result = hermes_status(workspace=workspace, scope=args.scope or "project")
-            h_state = "installed" if h_result["installed"] else "not installed"
-            h_color = _GREEN if h_result["installed"] else _YELLOW
-            print(f"  {_color('Hermes Agent:', _GREEN)} {_color(h_state, h_color)}")
-            if h_result.get("pluginDir"):
-                print(f"  {_color('Plugin dir:', _GREEN)} {h_result['pluginDir']}")
-            if h_result.get("hooks"):
-                print(f"  {_color('Hooks:', _GREEN)}     {', '.join(h_result['hooks'])}")
-            print(f"  {_color('Codex:', _GREEN)}       block-only; automatic decloak/output scrub unavailable")
-            print(f"  {_color('Codex runner:', _GREEN)} prismor cloak run -- <command>")
-            print(f"  {_color('Secrets dir:', _GREEN)} {result.get('secretsDir', h_result.get('secretsDir', str(Path.home() / '.prismor' / 'secrets')))}")
-            secrets = list_secrets()
-            if secrets:
-                print(f"  {_color('Registered:', _GREEN)}  {len(secrets)} placeholder(s)")
-            else:
-                print(f"  {_color('Registered:', _GREEN)}  {_color('none', _DIM)}")
-            print()
-            return
-
-        if sub == "run":
-            from prismor.runtime.cloaking.runtime import run_decloaked_command
-            try:
-                code = run_decloaked_command(getattr(args, "cloak_run_command", []))
-            except ValueError as exc:
-                sys.stderr.write(f"error: {exc}\n")
+    if subcmd == "set":
+        agent_name_arg = getattr(args, "agent_name", None)
+        if not agent_name_arg:
+            sys.stderr.write("error: agent name required for 'agents set'\n")
+            raise SystemExit(1)
+        fields = {}
+        if getattr(args, "enabled", False):
+            fields["enabled"] = True
+        if getattr(args, "disabled", False):
+            fields["enabled"] = False
+        mode_val = getattr(args, "mode", None)
+        if mode_val:
+            fields["mode"] = mode_val
+        iam_val = getattr(args, "iam_profile", None)
+        if getattr(args, "clear_iam_profile", False):
+            # PowerShell 5.1 drops an empty-string argument, so `--iam-profile ""` cannot clear.
+            fields["iam_profile"] = None
+        elif iam_val is not None:
+            fields["iam_profile"] = iam_val or None
+        if not fields:
+            sys.stderr.write("error: specify at least one of --enabled, --disabled, --mode, --iam-profile, --clear-iam-profile\n")
+            raise SystemExit(1)
+        # The name becomes a YAML key and shows up in paths and logs.
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", agent_name_arg)
+                or ".." in agent_name_arg):
+            sys.stderr.write(f"error: invalid agent name {agent_name_arg!r}: use letters, digits, '.', '_' and '-' "
+                             "(no path separators or '..')\n")
+            raise SystemExit(2)
+        if fields.get("iam_profile"):
+            _known = _list_agent_ids_for_check(workspace)
+            if fields["iam_profile"] not in _known:
+                sys.stderr.write(
+                    f"error: IAM profile {fields['iam_profile']!r} is not defined "
+                    f"(known: {', '.join(_known) or 'none'}). Define it in iam.yaml (prismor iam init) first.\n")
                 raise SystemExit(2)
-            except OSError as exc:
-                sys.stderr.write(f"error: cannot run command: {exc}\n")
-                raise SystemExit(127)
-            raise SystemExit(code)
+        ctl = _upsert_agent(agent_name_arg, workspace, **fields)
+        print(f"Updated '{agent_name_arg}': enabled={ctl.enabled}, mode={ctl.mode or '(global)'}, iam_profile={ctl.iam_profile or '(none)'}")
+        return
 
-        if sub == "add":
-            if args.env_file:
-                if args.name or args.value_file:
-                    sys.stderr.write("error: --env-file cannot be combined with a placeholder name or --from-file\n")
-                    raise SystemExit(1)
-                try:
-                    created = add_env_secrets(Path(args.env_file))
-                except (OSError, ValueError) as exc:
-                    sys.stderr.write(f"error: {exc}\n")
-                    raise SystemExit(1)
-                print(f"Imported {len(created)} secret(s) from {args.env_file}:")
-                print()
-                for entry in created:
-                    placeholder = f"@@SECRET:{entry['name']}@@"
-                    print(f"  {_color(placeholder, _CYAN)} ({entry['bytes']} bytes)")
-                    try:
-                        _warn_unscrubbable(entry["name"], Path(entry["path"]).read_text(encoding="utf-8"))
-                    except OSError:
-                        pass
-                print()
-                print("The model can now reference these values by placeholder name.")
-                return
+    return
 
-            if not args.name:
-                sys.stderr.write("error: cloak add requires either NAME or --env-file\n")
-                raise SystemExit(1)
-            name = args.name
-            if args.hosts:
-                from prismor.runtime.cloaking import bindings
-                try:
-                    hosts = [bindings.normalize_host(h) for h in args.hosts]
-                except ValueError as exc:
-                    sys.stderr.write(f"error: {exc}\n")
-                    raise SystemExit(1)
-                _check_hosts_change(name, hosts)
-            if args.ref:
-                from prismor.runtime.cloaking.sources import SourceError, add_from_ref
-                if args.value_file:
-                    sys.stderr.write("error: --from-ref cannot be combined with --from-file\n")
-                    raise SystemExit(1)
-                try:
-                    path = add_from_ref(name, args.ref)
-                except (SourceError, ValueError) as exc:
-                    sys.stderr.write(f"error: {exc}\n")
-                    raise SystemExit(1)
-                print(f"Registered @@SECRET:{name}@@ from {args.ref.split('://')[0]} at {path}")
-                print(f"  `prismor cloak sync {name}` fetches it again after a rotation.")
-                _save_hosts(name, args.hosts)
-                return
-            if args.value_file:
-                try:
-                    from prismor.runtime.cloaking.secrets_store import strip_one_newline
-                    from prismor.runtime.winutil import decode_bytes
-                    value = strip_one_newline(decode_bytes(Path(args.value_file).read_bytes(), strict=True))
-                except (OSError, ValueError) as exc:
-                    sys.stderr.write(f"error: {exc}\n")
-                    raise SystemExit(1)
+
+# ── sweep ──────────────────────────────────────────────────────────
+def _cmd_sweep(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime.sweep import (
+        scan, report_findings, redact, restore, clean, show_vault,
+        _vault_exists, _prompt_passphrase, info as sweep_info,
+        ok as sweep_ok, warn as sweep_warn,
+    )
+
+    def _need_passphrase(confirm: bool = False) -> str:
+        """Wrap _prompt_passphrase with a clean error when no TTY is
+        available. Prevents an unhandled RuntimeError traceback in
+        CI / hook contexts."""
+        try:
+            return _prompt_passphrase(confirm=confirm)
+        except RuntimeError as exc:
+            sys.stderr.write(
+                _color("[sweep] ", _RED)
+                + f"{exc}\n"
+                + "        Set the PRISMOR_SWEEP_PASS environment variable\n"
+                + "        (non-interactive) or re-run from a terminal.\n"
+            )
+            raise SystemExit(1)
+
+    # Show vault contents
+    if getattr(args, "show_vault", False):
+        passphrase = _need_passphrase()
+        show_vault(passphrase)
+        return
+
+    # Restore mode
+    if getattr(args, "restore", False):
+        passphrase = _need_passphrase()
+        restore(passphrase, target_file=getattr(args, "file", None), all_entries=getattr(args, "all", False))
+        return
+
+    # Merge positional paths + --dirs
+    custom_dirs = (getattr(args, "paths", None) or []) + (getattr(args, "dirs", None) or [])
+    custom_dirs = custom_dirs or None
+
+    # Scan first (needed for redact, clean, and dry-run)
+    findings = scan(custom_dirs=custom_dirs)
+    if not findings:
+        return
+
+    # Clean mode (delete residue files)
+    if getattr(args, "clean", False):
+        sweep_info("Passphrase required to authorize deletion and update vault.")
+        if _vault_exists():
+            passphrase = _need_passphrase()
+        else:
+            passphrase = _need_passphrase(confirm=True)
+        clean(findings, passphrase)
+        return
+
+    # Redact mode
+    if getattr(args, "redact", False):
+        purge = getattr(args, "purge", False)
+        if purge:
+            sweep_warn("Purge mode — secrets will be redacted with NO vault backup.")
+            report_findings(findings)
+            print()
+            passphrase = ""
+        elif _vault_exists():
+            report_findings(findings)
+            print()
+            sweep_info("Passphrase required to update the vault.")
+            passphrase = _need_passphrase()
+        else:
+            report_findings(findings)
+            print()
+            sweep_info("First-time vault setup — creating encrypted vault for secret recovery.")
+            passphrase = _need_passphrase(confirm=True)
+
+        count = redact(findings, passphrase, purge=purge)
+        if count:
+            print()
+            sweep_ok(f"Redacted {count} secret(s)")
+        return
+
+    # Default: dry-run scan and report
+    report_findings(findings)
+    print()
+    sweep_warn("Dry run — no files modified. Use --redact or --clean to take action.")
+    return
+
+
+# ── cloak ──────────────────────────────────────────────────────────
+def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.cloaking import (
+        install as cloak_install,
+        uninstall as cloak_uninstall,
+        status as cloak_status,
+        hermes_install,
+        hermes_uninstall,
+        hermes_status,
+        add_env_secrets,
+        add_secret,
+        list_secrets,
+        remove_secret,
+        secrets_dir,
+    )
+
+    sub = getattr(args, "cloak_command", None)
+
+    if sub == "install":
+        cloak_agent = getattr(args, "agent", "claude")
+        if cloak_agent in ("claude", "all"):
+            result = cloak_install(
+                workspace=workspace,
+                scope=args.scope,
+                enable_userprompt_guard=not args.no_userprompt_guard,
+                enable_secret_guard=not args.no_secret_guard,
+                enable_read_guard=not args.no_read_guard,
+                enable_env_guard=not args.no_env_guard,
+                enable_sweep_on_stop=args.sweep_on_stop,
+            )
+            print(f"Installed Claude Code cloaking hooks at {result['configPath']}")
+            for label in result["hooksInstalled"]:
+                print(f"  + {label}")
+        if cloak_agent in ("hermes", "all"):
+            h_result = hermes_install(
+                workspace=workspace,
+                scope=args.scope,
+            )
+            from prismor.runtime.hooks import plugin_load_warning
+            _why = plugin_load_warning("hermes", args.scope, workspace, plugin="prismor-cloak")
+            if _why:
+                print(f"Wrote the Hermes Agent cloaking plugin at {h_result['pluginDir']}, but it is NOT active: {_why}")
             else:
-                # Read from stdin (so the value never appears in argv / history).
-                from prismor.runtime.cloaking.secrets_store import is_console, strip_one_newline
-                if is_console(sys.stdin):
-                    from getpass import getpass
-                    value = getpass(f"Enter value for @@SECRET:{name}@@ (input hidden): ")
-                else:
-                    from prismor.runtime.winutil import read_stdin_text
-                    value = strip_one_newline(read_stdin_text())
-                    if "\ufffd" in value or re.search(r"\?{3,}", value):
-                        sys.stderr.write("warning: the piped value has U+FFFD or a run of '?': the shell likely "
-                                         "re-encoded non-ASCII text (PowerShell 5.1). Use --from-file instead.\n")
+                print(f"Installed Hermes Agent cloaking plugin at {h_result['pluginDir']}")
+            for label in h_result["hooksInstalled"]:
+                print(f"  + {label}")
+        if not shutil.which("jq"):
+            _fix = ("winget install jqlang.jq   (or: scoop install jq)" if os.name == "nt"
+                    else "brew install jq   (or: apt install jq)")
+            sys.stderr.write("warning: jq is not on PATH. The cloaking hooks need it and will BLOCK every "
+                             f"guarded tool call until it is installed: {_fix}\n")
+        _sdir = (result if cloak_agent in ("claude", "all") else h_result).get("secretsDir", str(Path.home() / ".prismor" / "secrets"))
+        print(f"Secrets directory: {_sdir}")
+        print()
+        _n = len(list_secrets())
+        if _n:
+            print(f"{_n} secret(s) already registered — see {_color('prismor cloak list', _CYAN)}")
+        else:
+            print("Next step: register your first secret with")
+            print(f"  {_color('prismor cloak add <name>', _CYAN)}  (reads the value from stdin)")
+        return
+
+    if sub == "uninstall":
+        cloak_agent = getattr(args, "agent", "claude")
+        if cloak_agent in ("claude", "all"):
+            result = cloak_uninstall(workspace=workspace, scope=args.scope)
+            if result["removed"]:
+                print(f"Removed Claude Code cloaking hooks from {result['configPath']}")
+            else:
+                print(f"No Claude Code cloaking hooks found at {result['configPath']}")
+        if cloak_agent in ("hermes", "all"):
+            h_result = hermes_uninstall(workspace=workspace, scope=args.scope)
+            if h_result["removed"]:
+                print(f"Removed Hermes Agent cloaking plugin from {h_result['pluginDir']}")
+            else:
+                print(f"No Hermes Agent cloaking plugin found at {h_result['pluginDir']}")
+        return
+
+    if sub == "status":
+        print()
+        print(f"  {_color('CLOAKING', _BOLD)}")
+        print(f"  {_color('─' * 50, _DIM)}")
+        # Claude Code cloaking status. With no explicit --scope, report the
+        # scope the hooks actually live in: `prismor setup` with global scope
+        # writes them to ~/.claude, and a project-only lookup called that
+        # "not installed" while `prismor status` said the opposite.
+        scopes = [args.scope] if args.scope else ["project", "user"]
+        for _sc in scopes:
+            result = cloak_status(workspace=workspace, scope=_sc)
+            if result["installed"]:
+                break
+        else:  # nowhere installed: show the scope the user would install into
+            result = cloak_status(workspace=workspace, scope=scopes[0])
+            _sc = scopes[0]
+        state = "installed" if result["installed"] else "not installed"
+        if result["installed"] and not args.scope:
+            state += " (project)" if _sc == "project" else " (global)"
+        installed_color = _GREEN if result["installed"] else _YELLOW
+        print(f"  {_color('Claude Code:', _GREEN)} {_color(state, installed_color)}")
+        if result.get("configPath"):
+            print(f"  {_color('Config:', _GREEN)}     {result['configPath']}")
+        if result.get("events"):
+            print(f"  {_color('Events:', _GREEN)}    {', '.join(result['events'])}")
+        # Hermes Agent cloaking status
+        h_result = hermes_status(workspace=workspace, scope=args.scope or "project")
+        h_state = "installed" if h_result["installed"] else "not installed"
+        h_color = _GREEN if h_result["installed"] else _YELLOW
+        print(f"  {_color('Hermes Agent:', _GREEN)} {_color(h_state, h_color)}")
+        if h_result.get("pluginDir"):
+            print(f"  {_color('Plugin dir:', _GREEN)} {h_result['pluginDir']}")
+        if h_result.get("hooks"):
+            print(f"  {_color('Hooks:', _GREEN)}     {', '.join(h_result['hooks'])}")
+        print(f"  {_color('Codex:', _GREEN)}       block-only; automatic decloak/output scrub unavailable")
+        print(f"  {_color('Codex runner:', _GREEN)} prismor cloak run -- <command>")
+        print(f"  {_color('Secrets dir:', _GREEN)} {result.get('secretsDir', h_result.get('secretsDir', str(Path.home() / '.prismor' / 'secrets')))}")
+        secrets = list_secrets()
+        if secrets:
+            print(f"  {_color('Registered:', _GREEN)}  {len(secrets)} placeholder(s)")
+        else:
+            print(f"  {_color('Registered:', _GREEN)}  {_color('none', _DIM)}")
+        print()
+        return
+
+    if sub == "run":
+        from prismor.runtime.cloaking.runtime import run_decloaked_command
+        try:
+            code = run_decloaked_command(getattr(args, "cloak_run_command", []))
+        except ValueError as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            raise SystemExit(2)
+        except OSError as exc:
+            sys.stderr.write(f"error: cannot run command: {exc}\n")
+            raise SystemExit(127)
+        raise SystemExit(code)
+
+    if sub == "add":
+        if args.env_file:
+            if args.name or args.value_file:
+                sys.stderr.write("error: --env-file cannot be combined with a placeholder name or --from-file\n")
+                raise SystemExit(1)
             try:
-                path = add_secret(name, value)
+                created = add_env_secrets(Path(args.env_file))
             except (OSError, ValueError) as exc:
                 sys.stderr.write(f"error: {exc}\n")
                 raise SystemExit(1)
-            print(f"Registered @@SECRET:{name}@@ ({len(value.encode('utf-8'))} bytes) at {path}")
-            print("The model can now reference this secret in tool calls as:")
-            print(f"  {_color(f'@@SECRET:{name}@@', _CYAN)}")
-            _warn_unscrubbable(name, value)
-            _save_hosts(name, args.hosts)
+            print(f"Imported {len(created)} secret(s) from {args.env_file}:")
+            print()
+            for entry in created:
+                placeholder = f"@@SECRET:{entry['name']}@@"
+                print(f"  {_color(placeholder, _CYAN)} ({entry['bytes']} bytes)")
+                try:
+                    _warn_unscrubbable(entry["name"], Path(entry["path"]).read_text(encoding="utf-8"))
+                except OSError:
+                    pass
+            print()
+            print("The model can now reference these values by placeholder name.")
             return
 
-        if sub == "hosts":
+        if not args.name:
+            sys.stderr.write("error: cloak add requires either NAME or --env-file\n")
+            raise SystemExit(1)
+        name = args.name
+        if args.hosts:
             from prismor.runtime.cloaking import bindings
-            from prismor.runtime.cloaking.sources import load_sources
-            name = args.name
-            if not args.set_hosts and not args.any:
-                hosts = bindings.load(secrets_dir()).get(name)
-                print(f"@@SECRET:{name}@@ may be sent to: {', '.join(hosts)}" if hosts
-                      else f"@@SECRET:{name}@@ is not bound: any command may use it")
-                return
-            if not (secrets_dir() / name).is_file():
-                sys.stderr.write(f"error: no secret named {name!r}\n")
-                raise SystemExit(1)
-            if str(load_sources().get(name, {}).get("ref", "")).startswith("prismor://"):
-                sys.stderr.write(f"error: @@SECRET:{name}@@ comes from your org vault; its hosts are set "
-                                 "in the org console\n")
-                raise SystemExit(1)
             try:
-                hosts = [] if args.any else [bindings.normalize_host(h) for h in args.set_hosts]
+                hosts = [bindings.normalize_host(h) for h in args.hosts]
             except ValueError as exc:
                 sys.stderr.write(f"error: {exc}\n")
                 raise SystemExit(1)
             _check_hosts_change(name, hosts)
-            bindings.save(secrets_dir(), name, hosts)
-            print(f"@@SECRET:{name}@@ may be sent to: {', '.join(sorted(set(hosts)))}" if hosts
-                  else f"@@SECRET:{name}@@ is no longer bound: any command may use it")
-            return
-
-        if sub == "list":
-            secrets = list_secrets()
-            if not secrets:
-                print(f"No secrets registered at {secrets_dir()}")
-                return
-            from prismor.runtime.cloaking.sources import load_sources
-            sources = load_sources()
-            from prismor.runtime.cloaking.runtime import is_scrubbable_secret
-            from prismor.runtime.cloaking import bindings
-            try:
-                bound = bindings.load(secrets_dir())
-            except (OSError, ValueError):
-                bound = {}
-            print(f"Registered secrets at {secrets_dir()}:")
-            print()
-            weak = 0
-            for entry in secrets:
-                ts = datetime.fromtimestamp(entry["modified"]).strftime("%Y-%m-%d %H:%M")
-                tag = _color("[auto]", _DIM) + " " if entry["auto"] else ""
-                src = sources.get(entry["name"], {}).get("ref")
-                if src and src.startswith("prismor://"):
-                    src = f"org vault, v{sources[entry['name']].get('version', '?')}"
-                try:  # the value is checked in-process, never printed
-                    raw = (secrets_dir() / entry["name"]).read_text(encoding="utf-8", errors="replace").rstrip("\n")
-                except OSError:
-                    raw = None
-                masked = raw is None or is_scrubbable_secret(raw)
-                weak += not masked
-                hosts = bound.get(entry["name"])
-                print(f"  {tag}@@SECRET:{entry['name']}@@"
-                      f"  ({entry['bytes']} bytes, updated {ts}{', from ' + src if src else ''}"
-                      f"{', only to ' + ', '.join(hosts) if hosts else ''})"
-                      + ("" if masked else "  " + _color("[not masked]", _YELLOW)))
-            print()
-            if weak:
-                print(f"{weak} value(s) marked [not masked] look like config (too short, a common word, or a "
-                      "bare URL), so Prismor never masks them in output or blocks reads of them. "
-                      "Remove any that are not real secrets: prismor cloak remove <name>")
-            return
-
-        if sub == "sync":
-            from prismor.runtime.cloaking.sources import sync as sync_sources
-            from prismor.runtime.cloaking import managed
-            from prismor.runtime.enterprise.identity import load_identity
-            results = sync_sources(args.names or None)
-            failed = any(r["status"] in ("error", "unknown") for r in results)
-            vault: list = []
-            if load_identity() and not args.names:
-                try:
-                    vault = managed.sync()
-                except managed.ManagedError as exc:
-                    print(f"  org vault: not synced: {exc}")
-                    failed = True
-            if not results and not vault and not failed:
-                print("No secrets were added with --from-ref or granted by your org console.")
-                return
-            for r in results:
-                line = f"  @@SECRET:{r['name']}@@  {r['status']}"
-                print(line + (f": {r['error']}" if r.get("error") else ""))
-            for r in vault:
-                note = {"conflict": ": this machine has its own secret with this name, kept it",
-                        "removed": ": no longer granted by the org console, deleted"}.get(r["status"], "")
-                ver = f" v{r['version']}" if r.get("version") else ""
-                print(f"  @@SECRET:{r['name']}@@  {r['status']} (org vault{ver}){note}")
-            if failed:
+        if args.ref:
+            from prismor.runtime.cloaking.sources import SourceError, add_from_ref
+            if args.value_file:
+                sys.stderr.write("error: --from-ref cannot be combined with --from-file\n")
                 raise SystemExit(1)
-            return
-
-        if sub == "remove":
-            from prismor.runtime.cloaking.sources import forget, load_sources
-            if str(load_sources().get(args.name, {}).get("ref", "")).startswith("prismor://"):
-                print(f"@@SECRET:{args.name}@@ comes from your org vault. It comes back on the next sync "
-                      "unless an admin removes your access in the console.")
             try:
-                removed = remove_secret(args.name)
-            except ValueError as exc:
+                path = add_from_ref(name, args.ref)
+            except (SourceError, ValueError) as exc:
                 sys.stderr.write(f"error: {exc}\n")
                 raise SystemExit(1)
-            forget(args.name)
-            from prismor.runtime.cloaking import bindings
-            if args.name in bindings.load(secrets_dir()):
-                bindings.save(secrets_dir(), args.name, None)
-            if removed:
-                print(f"Removed @@SECRET:{args.name}@@")
-            else:
-                print(f"No secret named {args.name!r}")
+            print(f"Registered @@SECRET:{name}@@ from {args.ref.split('://')[0]} at {path}")
+            print(f"  `prismor cloak sync {name}` fetches it again after a rotation.")
+            _save_hosts(name, args.hosts)
             return
-
-        if sub == "pattern":
-            from prismor.runtime.cloaking import (
-                add_pattern,
-                builtin_patterns,
-                custom_patterns_file,
-                list_custom_patterns,
-                list_org_patterns,
-                org_patterns_file,
-                remove_pattern,
-            )
-
-            psub = getattr(args, "pattern_command", None)
-
-            if psub == "add":
-                try:
-                    added = add_pattern(args.regex)
-                except ValueError as exc:
-                    sys.stderr.write(f"error: {exc}\n")
-                    raise SystemExit(1)
-                if added:
-                    print(f"Added custom pattern: {args.regex}")
-                    print(f"  stored in {custom_patterns_file()}")
-                else:
-                    print(f"Pattern already present (built-in or custom): {args.regex}")
-                return
-
-            if psub == "remove":
-                try:
-                    removed = remove_pattern(args.regex)
-                except ValueError as exc:
-                    sys.stderr.write(f"error: {exc}\n")
-                    raise SystemExit(1)
-                print(
-                    f"Removed custom pattern: {args.regex}" if removed
-                    else f"No custom pattern matching: {args.regex}"
-                )
-                return
-
-            # Default / "list": show built-ins and custom patterns.
-            builtins = builtin_patterns()
-            custom = list_custom_patterns()
-            print(f"  {_color('BUILT-IN PATTERNS', _BOLD)} ({len(builtins)})")
-            print(f"  {_color('─' * 50, _DIM)}")
-            for p in builtins:
-                print(f"  {_color('•', _DIM)} {p}")
-            print()
-            label = _color("CUSTOM PATTERNS", _BOLD)
-            print(f"  {label} ({len(custom)})  {_color(str(custom_patterns_file()), _DIM)}")
-            print(f"  {_color('─' * 50, _DIM)}")
-            if custom:
-                for p in custom:
-                    print(f"  {_color('•', _CYAN)} {p}")
-            else:
-                print(f"  {_color('none — add with: prismor cloak pattern add <regex>', _DIM)}")
-            print()
-            org = list_org_patterns()
-            if org:
-                label = _color("ORG PATTERNS", _BOLD)
-                print(f"  {label} ({len(org)})  {_color(str(org_patterns_file()), _DIM)}")
-                print(f"  {_color('─' * 50, _DIM)}")
-                for p in org:
-                    print(f"  {_color('•', _CYAN)} {p}")
-                print(f"  {_color('pushed by your org policy; managed in the Prismor console', _DIM)}")
-                print()
-            return
-
-        raise SystemExit("Usage: prismor cloak {install|uninstall|add|list|remove|status|run|pattern}")
-
-    # ── canary subcommands ─────────────────────────────────────────────
-    if args.command == "canary":
-        from prismor.runtime import canary as canary_mod
-        sub = getattr(args, "canary_command", None)
-        if sub == "plant":
+        if args.value_file:
             try:
-                entry = canary_mod.plant(
-                    Path(args.path),
-                    template=args.type,
-                    webhook=args.webhook,
-                    force=args.force,
-                )
-            except FileExistsError as exc:
+                from prismor.runtime.cloaking.secrets_store import strip_one_newline
+                from prismor.runtime.winutil import decode_bytes
+                value = strip_one_newline(decode_bytes(Path(args.value_file).read_bytes(), strict=True))
+            except (OSError, ValueError) as exc:
                 sys.stderr.write(f"error: {exc}\n")
                 raise SystemExit(1)
-            except ValueError as exc:
-                sys.stderr.write(f"error: {exc}\n")
-                raise SystemExit(1)
-            print(_color(f"Planted {args.type} canary", _GREEN) + f" at {entry['path']}")
-            print(f"  id:     {entry['id']}")
-            print(f"  type:   {entry['type']}")
-            if entry.get("webhook"):
-                print(f"  beacon: {entry['webhook']}")
-            print(f"  marker: {entry['marker']}  " + _color("(keep private)", _DIM))
-            print()
-            print(_color("Any read of this file by any agent will raise a CRITICAL finding.", _YELLOW))
-            return
-        if sub == "list" or sub is None:
-            entries = canary_mod.list_canaries()
-            if not entries:
-                print("No canaries planted. Try:  prismor canary plant ~/.aws/credentials.canary --type aws")
-                return
-            print(f"  {_color('PRISMOR', _BOLD)}  canaries")
-            print(f"  {_color('─' * 50, _DIM)}")
-            for e in entries:
-                print(f"  {e['id']}  {e['type']:7s}  {e['path']}")
-                if e.get("webhook"):
-                    print(f"     beacon: {e['webhook']}")
-            return
-        if sub == "remove":
-            removed = canary_mod.unplant(args.identifier)
-            if removed is None:
-                sys.stderr.write(f"No canary matching '{args.identifier}'\n")
-                raise SystemExit(1)
-            print(_color("Removed canary", _GREEN) + f" {removed['id']} at {removed['path']}")
-            return
-        if sub == "status":
-            entries = canary_mod.list_canaries()
-            markers = len(canary_mod.get_markers())
-            print(f"  Canaries planted: {len(entries)}")
-            print(f"  Active markers:   {markers}")
-            if entries:
-                by_type: Dict[str, int] = {}
-                for e in entries:
-                    by_type[e["type"]] = by_type.get(e["type"], 0) + 1
-                for t, n in sorted(by_type.items()):
-                    print(f"    {t:8s}  {n}")
-            from prismor.runtime.store import prismor_home
-            try:
-                hits = canary_mod.recent_hits(prismor_home() / "prismor.db")
-            except Exception as exc:
-                print(f"  Recent hits:      unavailable ({exc})")
-                return
-            print(f"  Recent hits:      {'' if hits else 'none recorded'}".rstrip())
-            for h in hits:
-                what = " ".join(str(h["evidence"] or "").split())[:100]
-                print(safe_text(f"    {h['ts'] or '-'}  {h['agent'] or '-'}  {what}"))
-            return
-
-    # ── egress subcommands ─────────────────────────────────────────────
-    if args.command == "mirror":
-        from prismor.runtime import mirror_cli
-        sys.exit(mirror_cli.run(args, workspace))
-
-    if args.command == "elevenlabs":
-        from prismor.runtime import elevenlabs_cli
-        sys.exit(elevenlabs_cli.run(args))
-
-    if args.command == "egress":
-        from prismor.runtime import egress_cli
-
-        ec = getattr(args, "egress_command", None)
-        if ec == "show":
-            egress_cli.egress_show(workspace)
-            return
-        if ec == "report":
-            egress_cli.egress_report(workspace, last=args.last,
-                                     fail_on_block=args.fail_on_block)
-            return
-        if ec == "test":
-            egress_cli.egress_test(workspace, args.target, agent=args.agent)
-            return
-        if ec == "allow":
-            egress_cli.egress_allow(workspace, args.host, reason=args.reason)
-            return
-        if ec == "deny":
-            egress_cli.egress_deny(workspace, args.host, reason=args.reason)
-            return
-        if ec == "rm":
-            egress_cli.egress_rm(workspace, args.host)
-            return
-        if ec in ("enable", "disable"):
-            egress_cli.egress_set(workspace, "enabled", ec == "enable")
-            return
-        if ec in ("mode", "default"):
-            egress_cli.egress_set(workspace, ec, args.value)
-            return
-        if ec == "migrate":
-            egress_cli.egress_migrate(workspace)
-            return
-        if ec == "request":
-            egress_cli.egress_request(workspace, args.host, reason=args.reason)
-            return
-        parser.parse_args(["egress", "--help"])
-        return
-
-    # ── tags subcommands ───────────────────────────────────────────────
-    if args.command == "tags":
-        from prismor.runtime import tags_cli
-
-        tc = getattr(args, "tags_command", None)
-        if tc == "list":
-            tags_cli.tags_list(workspace, last=args.last)
-            return
-        if tc == "set":
-            tags_cli.tags_set(workspace, args.tool, args.tag)
-            return
-        if tc == "rm":
-            tags_cli.tags_rm(workspace, args.tool, args.tag)
-            return
-        if tc == "rules":
-            if args.rules_action == "add":
-                if not args.expr:
-                    print("usage: prismor tags rules add \"<expr>\"")
-                    sys.exit(2)
-                tags_cli.rules_add(workspace, args.expr)
-            elif args.rules_action == "rm":
-                if not args.expr:
-                    print("usage: prismor tags rules rm <index|expr>")
-                    sys.exit(2)
-                tags_cli.rules_rm(workspace, args.expr)
+        else:
+            # Read from stdin (so the value never appears in argv / history).
+            from prismor.runtime.cloaking.secrets_store import is_console, strip_one_newline
+            if is_console(sys.stdin):
+                from getpass import getpass
+                value = getpass(f"Enter value for @@SECRET:{name}@@ (input hidden): ")
             else:
-                tags_cli.rules_list(workspace)
-            return
-        if tc == "provenance":
-            tags_cli.tags_provenance(workspace, getattr(args, "path", None))
-            return
-        if tc == "edit":
-            tags_cli.tags_edit(workspace)
-            return
-        if tc == "lint":
-            tags_cli.tags_lint(workspace, getattr(args, "file", None))
-            return
-        if tc == "contracts":
-            tags_cli.tags_contracts(workspace)
-            return
-        if tc == "label":
-            tags_cli.tags_label(workspace, getattr(args, "session", None))
-            return
-        if tc == "coverage":
-            tags_cli.tags_coverage(workspace, last=args.last, as_json=args.json)
-            return
-        if tc == "test":
-            tags_cli.tags_test(workspace, session=args.session, last=args.last,
-                               extra_rules=args.rule,
-                               fail_on_hit=args.fail_on_hit)
-            return
-        parser.parse_args(["tags", "--help"])
-        return
-
-    # ── allow ──────────────────────────────────────────────────────────
-    if args.command == "allow":
-        raise SystemExit(_allow_cmd(args, workspace))
-
-    # ── policy subcommands ─────────────────────────────────────────────
-    if args.command == "policy":
-        if args.policy_command == "init":
-            _policy_init(workspace)
-            return
-        if args.policy_command == "validate":
-            _policy_validate(Path(args.file) if args.file else workspace / ".prismor" / "policy.yaml")
-            return
-        if args.policy_command == "show":
-            _policy_show(workspace)
-            return
-        if args.policy_command == "export":
-            _policy_export(workspace, output=getattr(args, "output", None))
-            return
-        if args.policy_command == "edit":
-            _policy_edit(workspace)
-            return
-        if args.policy_command == "pack":
-            raise SystemExit(_policy_pack(args))
-        if args.policy_command == "test":
-            _policy_test(workspace, test_file=getattr(args, "file", None),
-                         policy_file=getattr(args, "policy", None),
-                         name_filter=getattr(args, "filter", None),
-                         as_json=getattr(args, "json", False))
-            return
-        # No action given → print usage instead of the cryptic
-        # "Unsupported command: policy" (the command IS supported; it needs an action).
-        sys.stderr.write(
-            "Usage: prismor policy {init|validate|show|export|edit|test|pack}\n"
-            "  init      Write a starter .prismor/policy.yaml\n"
-            "  validate  Check a policy file against the schema + floor\n"
-            "  show      Print the effective policy for this workspace\n"
-            "  export    Print the effective policy as JSON (for non-Python consumers)\n"
-            "  edit      Open the policy in $EDITOR\n"
-            "  test      Run policy-tests.yaml against the engine\n"
-            "  pack      Add, update or remove shared policy packs from GitHub\n"
-        )
-        raise SystemExit(2)
-
-    # ── mode subcommands (governance mode templates) ────────────────────
-    if args.command == "mode":
-        from prismor.runtime.modes import (
-            ModeError, apply_mode, active_mode, has_drifted, is_observe_build,
-            compile_mode, get_mode, format_list, format_explain, coverage,
-            sandbox_preflight,
-        )
-        sub = getattr(args, "mode_command", None)
+                from prismor.runtime.winutil import read_stdin_text
+                value = strip_one_newline(read_stdin_text())
+                if "\ufffd" in value or re.search(r"\?{3,}", value):
+                    sys.stderr.write("warning: the piped value has U+FFFD or a run of '?': the shell likely "
+                                     "re-encoded non-ASCII text (PowerShell 5.1). Use --from-file instead.\n")
         try:
-            if sub == "list":
-                print(format_list(workspace))
-                return
-            if sub == "explain":
-                print(format_explain(get_mode(args.mode_id)))
-                return
-            if sub == "show":
-                mode_id = active_mode(workspace)
-                if mode_id is None:
-                    print("No governance mode applied to this workspace.")
-                    print("  prismor mode list   see the modes and what each costs")
-                    return
-                mode = get_mode(mode_id)
-                blocking, total = coverage(mode)
-                print(f"  {_color('Mode', _BOLD)}      {mode_id}  ({mode.get('name', '')})")
-                previewing = is_observe_build(workspace)
-                if previewing:
-                    print(_color("  Preview", _YELLOW) +
-                          f"   --observe build: nothing blocks. {blocking} of "
-                          f"{total} rules would block without it.")
-                else:
-                    print(f"  Rules     {blocking} of {total} block")
-                # Apply-time degradation cannot see an engine that went away
-                # afterwards, so check the live host too. Commands still run and
-                # are still screened — what is missing is OS containment, and
-                # that is what this line has to say, precisely.
-                if not previewing:
-                    problem = sandbox_preflight(mode)
-                    if problem is not None:
-                        print(_color("  Sandbox", _YELLOW) +
-                              f"   skipped — no native sandbox here ({problem})")
-                        print("            commands run unsandboxed; rules, egress "
-                              "and tag rules still apply")
-                print(f"  Policy    {workspace / '.prismor' / 'policy.yaml'}")
-                if has_drifted(workspace):
-                    print(_color("  Drift", _YELLOW) +
-                          "     the policy has been hand-edited since this mode was applied")
-                    print(f"            re-apply with `prismor mode apply {mode_id} --force` to reset")
-                return
-            if sub == "apply":
-                mode = get_mode(args.mode_id)
-                observe = getattr(args, "observe", False)
-                if observe and not sys.stdin.isatty():
-                    sys.stderr.write(
-                        "prismor mode apply --observe needs a terminal. "
-                        "Run it yourself, not through an agent.\n"
-                    )
-                    raise SystemExit(2)
-                if getattr(args, "dry_run", False):
-                    sys.stdout.write(compile_mode(mode, observe=observe))
-                    return
-                path, notes = apply_mode(
-                    workspace, args.mode_id, force=args.force, observe=observe
-                )
-                label = "Applied (preview)" if observe else "Applied"
-                print(_color(label, _GREEN) + f" mode '{args.mode_id}' → {path}")
-                for note in notes:
-                    print(f"  {_color('·', _DIM)} {note}")
-                print(f"\n  What it does not stop:  prismor mode explain {args.mode_id}")
-                return
-        except ModeError as exc:
-            sys.stderr.write(f"prismor mode: {exc}\n")
+            path = add_secret(name, value)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"error: {exc}\n")
             raise SystemExit(1)
-        sys.stderr.write(
-            "Usage: prismor mode {list|explain|apply|show}\n"
-            "  list             The governance modes, with coverage and friction\n"
-            "  explain <id>     Risk/reward preview — including what the mode does NOT stop\n"
-            "  apply <id>       Compile the mode into .prismor/policy.yaml (--dry-run to preview)\n"
-            "                   --observe compiles the same posture with nothing blocking\n"
-            "  show             Which mode this workspace runs, and whether it has drifted\n"
-        )
-        raise SystemExit(2)
+        print(f"Registered @@SECRET:{name}@@ ({len(value.encode('utf-8'))} bytes) at {path}")
+        print("The model can now reference this secret in tool calls as:")
+        print(f"  {_color(f'@@SECRET:{name}@@', _CYAN)}")
+        _warn_unscrubbable(name, value)
+        _save_hosts(name, args.hosts)
+        return
 
-    # ── scope subcommands ───────────────────────────────────────────────
-    if args.command == "scope":
-        from prismor.runtime.scoped_agent import (
-            load_scoped_rules, clear_scoped_rules,
-            list_scoped_sessions, format_scoped_rules_box, resolve_session_ref,
-        )
-        from datetime import datetime as _dt
-
-        def _print_scoped_list(sessions):
-            for s in sessions:
-                tools = ", ".join(s["rules"].get("allowed_tools", []))
-                when = _dt.fromtimestamp(s["updated"]).strftime("%b %d %H:%M")
-                flags = []
-                if s["rules"].get("cleared"):
-                    flags.append("cleared")
-                if s["rules"].get("paused"):
-                    flags.append("paused")
-                if s["rules"].get("operator_edited") and not s["rules"].get("cleared"):
-                    flags.append("hand-edited")
-                if s["rules"].get("prompts_seen"):
-                    flags.append(f"{s['rules']['prompts_seen']} prompts")
-                extra = f"  ({'; '.join(flags)})" if flags else ""
-                print(f"  {when}  {s['session_id']}  tools: [{tools}]{extra}")
-
-        sub = getattr(args, "scope_command", None)
-        if getattr(args, "session_id", None):
-            args.session_id = resolve_session_ref(workspace, args.session_id)
-        if getattr(args, "session_id_pos", None):
-            args.session_id_pos = resolve_session_ref(workspace, args.session_id_pos)
-        if sub == "show":
-            sid = getattr(args, "session_id", None) or getattr(args, "session_id_pos", None)
-            if sid:
-                rules = load_scoped_rules(workspace, sid)
-                if rules is None:
-                    print(f"No scoped rules for session '{sid}'")
-                    return
-                print(format_scoped_rules_box(rules))
-            else:
-                # No session id → a compact list (not a wall of full boxes for
-                # every session). Pass an id to see one session's rules in full.
-                sessions = list_scoped_sessions(workspace)
-                if not sessions:
-                    print("No active scoped sessions.")
-                    return
-                print("Showing all scoped sessions (newest first) — full rules: prismor scope show <session-id|latest>")
-                _print_scoped_list(sessions)
+    if sub == "hosts":
+        from prismor.runtime.cloaking import bindings
+        from prismor.runtime.cloaking.sources import load_sources
+        name = args.name
+        if not args.set_hosts and not args.any:
+            hosts = bindings.load(secrets_dir()).get(name)
+            print(f"@@SECRET:{name}@@ may be sent to: {', '.join(hosts)}" if hosts
+                  else f"@@SECRET:{name}@@ is not bound: any command may use it")
             return
+        if not (secrets_dir() / name).is_file():
+            sys.stderr.write(f"error: no secret named {name!r}\n")
+            raise SystemExit(1)
+        if str(load_sources().get(name, {}).get("ref", "")).startswith("prismor://"):
+            sys.stderr.write(f"error: @@SECRET:{name}@@ comes from your org vault; its hosts are set "
+                             "in the org console\n")
+            raise SystemExit(1)
+        try:
+            hosts = [] if args.any else [bindings.normalize_host(h) for h in args.set_hosts]
+        except ValueError as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            raise SystemExit(1)
+        _check_hosts_change(name, hosts)
+        bindings.save(secrets_dir(), name, hosts)
+        print(f"@@SECRET:{name}@@ may be sent to: {', '.join(sorted(set(hosts)))}" if hosts
+              else f"@@SECRET:{name}@@ is no longer bound: any command may use it")
+        return
+
+    if sub == "list":
+        secrets = list_secrets()
+        if not secrets:
+            print(f"No secrets registered at {secrets_dir()}")
+            return
+        from prismor.runtime.cloaking.sources import load_sources
+        sources = load_sources()
+        from prismor.runtime.cloaking.runtime import is_scrubbable_secret
+        from prismor.runtime.cloaking import bindings
+        try:
+            bound = bindings.load(secrets_dir())
+        except (OSError, ValueError):
+            bound = {}
+        print(f"Registered secrets at {secrets_dir()}:")
+        print()
+        weak = 0
+        for entry in secrets:
+            ts = datetime.fromtimestamp(entry["modified"]).strftime("%Y-%m-%d %H:%M")
+            tag = _color("[auto]", _DIM) + " " if entry["auto"] else ""
+            src = sources.get(entry["name"], {}).get("ref")
+            if src and src.startswith("prismor://"):
+                src = f"org vault, v{sources[entry['name']].get('version', '?')}"
+            try:  # the value is checked in-process, never printed
+                raw = (secrets_dir() / entry["name"]).read_text(encoding="utf-8", errors="replace").rstrip("\n")
+            except OSError:
+                raw = None
+            masked = raw is None or is_scrubbable_secret(raw)
+            weak += not masked
+            hosts = bound.get(entry["name"])
+            print(f"  {tag}@@SECRET:{entry['name']}@@"
+                  f"  ({entry['bytes']} bytes, updated {ts}{', from ' + src if src else ''}"
+                  f"{', only to ' + ', '.join(hosts) if hosts else ''})"
+                  + ("" if masked else "  " + _color("[not masked]", _YELLOW)))
+        print()
+        if weak:
+            print(f"{weak} value(s) marked [not masked] look like config (too short, a common word, or a "
+                  "bare URL), so Prismor never masks them in output or blocks reads of them. "
+                  "Remove any that are not real secrets: prismor cloak remove <name>")
+        return
+
+    if sub == "sync":
+        from prismor.runtime.cloaking.sources import sync as sync_sources
+        from prismor.runtime.cloaking import managed
+        from prismor.runtime.enterprise.identity import load_identity
+        results = sync_sources(args.names or None)
+        failed = any(r["status"] in ("error", "unknown") for r in results)
+        vault: list = []
+        if load_identity() and not args.names:
+            try:
+                vault = managed.sync()
+            except managed.ManagedError as exc:
+                print(f"  org vault: not synced: {exc}")
+                failed = True
+        if not results and not vault and not failed:
+            print("No secrets were added with --from-ref or granted by your org console.")
+            return
+        for r in results:
+            line = f"  @@SECRET:{r['name']}@@  {r['status']}"
+            print(line + (f": {r['error']}" if r.get("error") else ""))
+        for r in vault:
+            note = {"conflict": ": this machine has its own secret with this name, kept it",
+                    "removed": ": no longer granted by the org console, deleted"}.get(r["status"], "")
+            ver = f" v{r['version']}" if r.get("version") else ""
+            print(f"  @@SECRET:{r['name']}@@  {r['status']} (org vault{ver}){note}")
+        if failed:
+            raise SystemExit(1)
+        return
+
+    if sub == "remove":
+        from prismor.runtime.cloaking.sources import forget, load_sources
+        if str(load_sources().get(args.name, {}).get("ref", "")).startswith("prismor://"):
+            print(f"@@SECRET:{args.name}@@ comes from your org vault. It comes back on the next sync "
+                  "unless an admin removes your access in the console.")
+        try:
+            removed = remove_secret(args.name)
+        except ValueError as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            raise SystemExit(1)
+        forget(args.name)
+        from prismor.runtime.cloaking import bindings
+        if args.name in bindings.load(secrets_dir()):
+            bindings.save(secrets_dir(), args.name, None)
+        if removed:
+            print(f"Removed @@SECRET:{args.name}@@")
+        else:
+            print(f"No secret named {args.name!r}")
+        return
+
+    if sub == "pattern":
+        from prismor.runtime.cloaking import (
+            add_pattern,
+            builtin_patterns,
+            custom_patterns_file,
+            list_custom_patterns,
+            list_org_patterns,
+            org_patterns_file,
+            remove_pattern,
+        )
+
+        psub = getattr(args, "pattern_command", None)
+
+        if psub == "add":
+            try:
+                added = add_pattern(args.regex)
+            except ValueError as exc:
+                sys.stderr.write(f"error: {exc}\n")
+                raise SystemExit(1)
+            if added:
+                print(f"Added custom pattern: {args.regex}")
+                print(f"  stored in {custom_patterns_file()}")
+            else:
+                print(f"Pattern already present (built-in or custom): {args.regex}")
+            return
+
+        if psub == "remove":
+            try:
+                removed = remove_pattern(args.regex)
+            except ValueError as exc:
+                sys.stderr.write(f"error: {exc}\n")
+                raise SystemExit(1)
+            print(
+                f"Removed custom pattern: {args.regex}" if removed
+                else f"No custom pattern matching: {args.regex}"
+            )
+            return
+
+        # Default / "list": show built-ins and custom patterns.
+        builtins = builtin_patterns()
+        custom = list_custom_patterns()
+        print(f"  {_color('BUILT-IN PATTERNS', _BOLD)} ({len(builtins)})")
+        print(f"  {_color('─' * 50, _DIM)}")
+        for p in builtins:
+            print(f"  {_color('•', _DIM)} {p}")
+        print()
+        label = _color("CUSTOM PATTERNS", _BOLD)
+        print(f"  {label} ({len(custom)})  {_color(str(custom_patterns_file()), _DIM)}")
+        print(f"  {_color('─' * 50, _DIM)}")
+        if custom:
+            for p in custom:
+                print(f"  {_color('•', _CYAN)} {p}")
+        else:
+            print(f"  {_color('none — add with: prismor cloak pattern add <regex>', _DIM)}")
+        print()
+        org = list_org_patterns()
+        if org:
+            label = _color("ORG PATTERNS", _BOLD)
+            print(f"  {label} ({len(org)})  {_color(str(org_patterns_file()), _DIM)}")
+            print(f"  {_color('─' * 50, _DIM)}")
+            for p in org:
+                print(f"  {_color('•', _CYAN)} {p}")
+            print(f"  {_color('pushed by your org policy; managed in the Prismor console', _DIM)}")
+            print()
+        return
+
+    raise SystemExit("Usage: prismor cloak {install|uninstall|add|list|remove|status|run|pattern}")
+
+
+# ── canary subcommands ─────────────────────────────────────────────
+def _cmd_canary(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime import canary as canary_mod
+    sub = getattr(args, "canary_command", None)
+    if sub == "plant":
+        try:
+            entry = canary_mod.plant(
+                Path(args.path),
+                template=args.type,
+                webhook=args.webhook,
+                force=args.force,
+            )
+        except FileExistsError as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            raise SystemExit(1)
+        except ValueError as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            raise SystemExit(1)
+        print(_color(f"Planted {args.type} canary", _GREEN) + f" at {entry['path']}")
+        print(f"  id:     {entry['id']}")
+        print(f"  type:   {entry['type']}")
+        if entry.get("webhook"):
+            print(f"  beacon: {entry['webhook']}")
+        print(f"  marker: {entry['marker']}  " + _color("(keep private)", _DIM))
+        print()
+        print(_color("Any read of this file by any agent will raise a CRITICAL finding.", _YELLOW))
+        return
+    if sub == "list" or sub is None:
+        entries = canary_mod.list_canaries()
+        if not entries:
+            print("No canaries planted. Try:  prismor canary plant ~/.aws/credentials.canary --type aws")
+            return
+        print(f"  {_color('PRISMOR', _BOLD)}  canaries")
+        print(f"  {_color('─' * 50, _DIM)}")
+        for e in entries:
+            print(f"  {e['id']}  {e['type']:7s}  {e['path']}")
+            if e.get("webhook"):
+                print(f"     beacon: {e['webhook']}")
+        return
+    if sub == "remove":
+        removed = canary_mod.unplant(args.identifier)
+        if removed is None:
+            sys.stderr.write(f"No canary matching '{args.identifier}'\n")
+            raise SystemExit(1)
+        print(_color("Removed canary", _GREEN) + f" {removed['id']} at {removed['path']}")
+        return
+    if sub == "status":
+        entries = canary_mod.list_canaries()
+        markers = len(canary_mod.get_markers())
+        print(f"  Canaries planted: {len(entries)}")
+        print(f"  Active markers:   {markers}")
+        if entries:
+            by_type: Dict[str, int] = {}
+            for e in entries:
+                by_type[e["type"]] = by_type.get(e["type"], 0) + 1
+            for t, n in sorted(by_type.items()):
+                print(f"    {t:8s}  {n}")
+        from prismor.runtime.store import prismor_home
+        try:
+            hits = canary_mod.recent_hits(prismor_home() / "prismor.db")
+        except Exception as exc:
+            print(f"  Recent hits:      unavailable ({exc})")
+            return
+        print(f"  Recent hits:      {'' if hits else 'none recorded'}".rstrip())
+        for h in hits:
+            what = " ".join(str(h["evidence"] or "").split())[:100]
+            print(safe_text(f"    {h['ts'] or '-'}  {h['agent'] or '-'}  {what}"))
+        return
+    raise SystemExit(f"Unsupported command: {args.command}")
+
+
+# ── egress subcommands ─────────────────────────────────────────────
+def _cmd_mirror(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime import mirror_cli
+    sys.exit(mirror_cli.run(args, workspace))
+
+
+def _cmd_elevenlabs(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime import elevenlabs_cli
+    sys.exit(elevenlabs_cli.run(args))
+
+
+def _cmd_egress(args: argparse.Namespace, parser: argparse.ArgumentParser, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime import egress_cli
+
+    ec = getattr(args, "egress_command", None)
+    if ec == "show":
+        egress_cli.egress_show(workspace)
+        return
+    if ec == "report":
+        egress_cli.egress_report(workspace, last=args.last,
+                                 fail_on_block=args.fail_on_block)
+        return
+    if ec == "test":
+        egress_cli.egress_test(workspace, args.target, agent=args.agent)
+        return
+    if ec == "allow":
+        egress_cli.egress_allow(workspace, args.host, reason=args.reason)
+        return
+    if ec == "deny":
+        egress_cli.egress_deny(workspace, args.host, reason=args.reason)
+        return
+    if ec == "rm":
+        egress_cli.egress_rm(workspace, args.host)
+        return
+    if ec in ("enable", "disable"):
+        egress_cli.egress_set(workspace, "enabled", ec == "enable")
+        return
+    if ec in ("mode", "default"):
+        egress_cli.egress_set(workspace, ec, args.value)
+        return
+    if ec == "migrate":
+        egress_cli.egress_migrate(workspace)
+        return
+    if ec == "request":
+        egress_cli.egress_request(workspace, args.host, reason=args.reason)
+        return
+    parser.parse_args(["egress", "--help"])
+    return
+
+
+# ── tags subcommands ───────────────────────────────────────────────
+def _cmd_tags(args: argparse.Namespace, parser: argparse.ArgumentParser, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime import tags_cli
+
+    tc = getattr(args, "tags_command", None)
+    if tc == "list":
+        tags_cli.tags_list(workspace, last=args.last)
+        return
+    if tc == "set":
+        tags_cli.tags_set(workspace, args.tool, args.tag)
+        return
+    if tc == "rm":
+        tags_cli.tags_rm(workspace, args.tool, args.tag)
+        return
+    if tc == "rules":
+        if args.rules_action == "add":
+            if not args.expr:
+                print("usage: prismor tags rules add \"<expr>\"")
+                sys.exit(2)
+            tags_cli.rules_add(workspace, args.expr)
+        elif args.rules_action == "rm":
+            if not args.expr:
+                print("usage: prismor tags rules rm <index|expr>")
+                sys.exit(2)
+            tags_cli.rules_rm(workspace, args.expr)
+        else:
+            tags_cli.rules_list(workspace)
+        return
+    if tc == "provenance":
+        tags_cli.tags_provenance(workspace, getattr(args, "path", None))
+        return
+    if tc == "edit":
+        tags_cli.tags_edit(workspace)
+        return
+    if tc == "lint":
+        tags_cli.tags_lint(workspace, getattr(args, "file", None))
+        return
+    if tc == "contracts":
+        tags_cli.tags_contracts(workspace)
+        return
+    if tc == "label":
+        tags_cli.tags_label(workspace, getattr(args, "session", None))
+        return
+    if tc == "coverage":
+        tags_cli.tags_coverage(workspace, last=args.last, as_json=args.json)
+        return
+    if tc == "test":
+        tags_cli.tags_test(workspace, session=args.session, last=args.last,
+                           extra_rules=args.rule,
+                           fail_on_hit=args.fail_on_hit)
+        return
+    parser.parse_args(["tags", "--help"])
+    return
+
+
+# ── allow ──────────────────────────────────────────────────────────
+def _cmd_allow(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    raise SystemExit(_allow_cmd(args, workspace))
+
+
+# ── policy subcommands ─────────────────────────────────────────────
+def _cmd_policy(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    if args.policy_command == "init":
+        _policy_init(workspace)
+        return
+    if args.policy_command == "validate":
+        _policy_validate(Path(args.file) if args.file else workspace / ".prismor" / "policy.yaml")
+        return
+    if args.policy_command == "show":
+        _policy_show(workspace)
+        return
+    if args.policy_command == "export":
+        _policy_export(workspace, output=getattr(args, "output", None))
+        return
+    if args.policy_command == "edit":
+        _policy_edit(workspace)
+        return
+    if args.policy_command == "pack":
+        raise SystemExit(_policy_pack(args))
+    if args.policy_command == "test":
+        _policy_test(workspace, test_file=getattr(args, "file", None),
+                     policy_file=getattr(args, "policy", None),
+                     name_filter=getattr(args, "filter", None),
+                     as_json=getattr(args, "json", False))
+        return
+    # No action given → print usage instead of the cryptic
+    # "Unsupported command: policy" (the command IS supported; it needs an action).
+    sys.stderr.write(
+        "Usage: prismor policy {init|validate|show|export|edit|test|pack}\n"
+        "  init      Write a starter .prismor/policy.yaml\n"
+        "  validate  Check a policy file against the schema + floor\n"
+        "  show      Print the effective policy for this workspace\n"
+        "  export    Print the effective policy as JSON (for non-Python consumers)\n"
+        "  edit      Open the policy in $EDITOR\n"
+        "  test      Run policy-tests.yaml against the engine\n"
+        "  pack      Add, update or remove shared policy packs from GitHub\n"
+    )
+    raise SystemExit(2)
+
+
+# ── mode subcommands (governance mode templates) ────────────────────
+def _cmd_mode(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.modes import (
+        ModeError, apply_mode, active_mode, has_drifted, is_observe_build,
+        compile_mode, get_mode, format_list, format_explain, coverage,
+        sandbox_preflight,
+    )
+    sub = getattr(args, "mode_command", None)
+    try:
         if sub == "list":
+            print(format_list(workspace))
+            return
+        if sub == "explain":
+            print(format_explain(get_mode(args.mode_id)))
+            return
+        if sub == "show":
+            mode_id = active_mode(workspace)
+            if mode_id is None:
+                print("No governance mode applied to this workspace.")
+                print("  prismor mode list   see the modes and what each costs")
+                return
+            mode = get_mode(mode_id)
+            blocking, total = coverage(mode)
+            print(f"  {_color('Mode', _BOLD)}      {mode_id}  ({mode.get('name', '')})")
+            previewing = is_observe_build(workspace)
+            if previewing:
+                print(_color("  Preview", _YELLOW) +
+                      f"   --observe build: nothing blocks. {blocking} of "
+                      f"{total} rules would block without it.")
+            else:
+                print(f"  Rules     {blocking} of {total} block")
+            # Apply-time degradation cannot see an engine that went away
+            # afterwards, so check the live host too. Commands still run and
+            # are still screened — what is missing is OS containment, and
+            # that is what this line has to say, precisely.
+            if not previewing:
+                problem = sandbox_preflight(mode)
+                if problem is not None:
+                    print(_color("  Sandbox", _YELLOW) +
+                          f"   skipped — no native sandbox here ({problem})")
+                    print("            commands run unsandboxed; rules, egress "
+                          "and tag rules still apply")
+            print(f"  Policy    {workspace / '.prismor' / 'policy.yaml'}")
+            if has_drifted(workspace):
+                print(_color("  Drift", _YELLOW) +
+                      "     the policy has been hand-edited since this mode was applied")
+                print(f"            re-apply with `prismor mode apply {mode_id} --force` to reset")
+            return
+        if sub == "apply":
+            mode = get_mode(args.mode_id)
+            observe = getattr(args, "observe", False)
+            if observe and not sys.stdin.isatty():
+                sys.stderr.write(
+                    "prismor mode apply --observe needs a terminal. "
+                    "Run it yourself, not through an agent.\n"
+                )
+                raise SystemExit(2)
+            if getattr(args, "dry_run", False):
+                sys.stdout.write(compile_mode(mode, observe=observe))
+                return
+            path, notes = apply_mode(
+                workspace, args.mode_id, force=args.force, observe=observe
+            )
+            label = "Applied (preview)" if observe else "Applied"
+            print(_color(label, _GREEN) + f" mode '{args.mode_id}' → {path}")
+            for note in notes:
+                print(f"  {_color('·', _DIM)} {note}")
+            print(f"\n  What it does not stop:  prismor mode explain {args.mode_id}")
+            return
+    except ModeError as exc:
+        sys.stderr.write(f"prismor mode: {exc}\n")
+        raise SystemExit(1)
+    sys.stderr.write(
+        "Usage: prismor mode {list|explain|apply|show}\n"
+        "  list             The governance modes, with coverage and friction\n"
+        "  explain <id>     Risk/reward preview — including what the mode does NOT stop\n"
+        "  apply <id>       Compile the mode into .prismor/policy.yaml (--dry-run to preview)\n"
+        "                   --observe compiles the same posture with nothing blocking\n"
+        "  show             Which mode this workspace runs, and whether it has drifted\n"
+    )
+    raise SystemExit(2)
+
+
+# ── scope subcommands ───────────────────────────────────────────────
+def _cmd_scope(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.scoped_agent import (
+        load_scoped_rules, clear_scoped_rules,
+        list_scoped_sessions, format_scoped_rules_box, resolve_session_ref,
+    )
+    from datetime import datetime as _dt
+
+    def _print_scoped_list(sessions):
+        for s in sessions:
+            tools = ", ".join(s["rules"].get("allowed_tools", []))
+            when = _dt.fromtimestamp(s["updated"]).strftime("%b %d %H:%M")
+            flags = []
+            if s["rules"].get("cleared"):
+                flags.append("cleared")
+            if s["rules"].get("paused"):
+                flags.append("paused")
+            if s["rules"].get("operator_edited") and not s["rules"].get("cleared"):
+                flags.append("hand-edited")
+            if s["rules"].get("prompts_seen"):
+                flags.append(f"{s['rules']['prompts_seen']} prompts")
+            extra = f"  ({'; '.join(flags)})" if flags else ""
+            print(f"  {when}  {s['session_id']}  tools: [{tools}]{extra}")
+
+    sub = getattr(args, "scope_command", None)
+    if getattr(args, "session_id", None):
+        args.session_id = resolve_session_ref(workspace, args.session_id)
+    if getattr(args, "session_id_pos", None):
+        args.session_id_pos = resolve_session_ref(workspace, args.session_id_pos)
+    if sub == "show":
+        sid = getattr(args, "session_id", None) or getattr(args, "session_id_pos", None)
+        if sid:
+            rules = load_scoped_rules(workspace, sid)
+            if rules is None:
+                print(f"No scoped rules for session '{sid}'")
+                return
+            print(format_scoped_rules_box(rules))
+        else:
+            # No session id → a compact list (not a wall of full boxes for
+            # every session). Pass an id to see one session's rules in full.
             sessions = list_scoped_sessions(workspace)
             if not sessions:
                 print("No active scoped sessions.")
                 return
-            print(f"  {_color('PRISMOR', _BOLD)}  scoped sessions  (newest first; `latest` or a unique id prefix works everywhere)")
-            print(f"  {_color('─' * 50, _DIM)}")
+            print("Showing all scoped sessions (newest first) — full rules: prismor scope show <session-id|latest>")
             _print_scoped_list(sessions)
+        return
+    if sub == "list":
+        sessions = list_scoped_sessions(workspace)
+        if not sessions:
+            print("No active scoped sessions.")
             return
-        if sub == "edit":
-            sid = args.session_id
-            from prismor.runtime.scoped_agent import _scoped_path
-            path = _scoped_path(workspace, sid)
-            if not path.exists():
-                sys.stderr.write(f"No scoped rules for session '{sid}'\n")
-                raise SystemExit(1)
-            editor = os.environ.get("EDITOR", "vi")
-            _before = path.read_text(encoding="utf-8")
-            subprocess.run([editor, str(path)])
-            try:
-                _after = path.read_text(encoding="utf-8")
-                _rules = json.loads(_after)
-            except (OSError, json.JSONDecodeError) as _exc:
-                sys.stderr.write(f"prismor scope edit: {path} is not valid JSON after editing ({_exc}). "
-                                 f"Restoring the previous rules.\n")
-                path.write_text(_before, encoding="utf-8")
-                raise SystemExit(1)
-            if _after != _before:
-                # A hand-edited scope is authoritative: stop auto-widening it.
-                _rules["operator_edited"] = True
-                path.write_text(json.dumps(_rules, indent=2) + "\n", encoding="utf-8")
-                print(_color("Saved", _GREEN) + f" scoped rules for session '{sid}' (auto-widening off for this session)")
-            return
-        if sub == "clear":
-            sid = args.session_id
-            if clear_scoped_rules(workspace, sid):
-                print(_color("Cleared", _GREEN) + f" scoped rules for session '{sid}' "
-                      "— every tool is allowed and auto-scoping is off for the rest of this session.")
-            else:
-                print(f"Session '{sid}' had no active scope; recorded it as cleared so none is synthesized later.")
-            return
-        # No action → print usage instead of dumping every session's full box.
-        sys.stderr.write(
-            "Usage: prismor scope {list|show|edit|clear} [session-id|latest]\n"
-            "  list             List active scoped sessions (newest first)\n"
-            "  show [session]   Show rules — compact for all, full for one session\n"
-            "  edit <session>   Edit a session's scoped rules in $EDITOR (turns off auto-widening)\n"
-            "  clear <session>  Stop scoping a session (all tools allowed; auto-scoping off)\n"
-            "  A session may be given as `latest` or any unique prefix of its id.\n"
-        )
-        raise SystemExit(2)
-
-    # ── learn subcommand ──────────────────────────────────────────────
-    if args.command == "learn":
-        from prismor.runtime.learning import (
-            mine_patterns, track_false_positives, propose_rule_refinements,
-            save_candidate_rules, list_candidate_rules,
-            accept_candidate_rule, reject_candidate_rule,
-            format_learning_report,
-        )
-
-        # Accept a candidate
-        if getattr(args, "apply", None) is not None:
-            rule = accept_candidate_rule(workspace, args.apply)
-            if rule is None:
-                sys.stderr.write(f"No pending candidate with id {args.apply}\n")
-                raise SystemExit(1)
-            # Append to project policy
-            import yaml
-            policy_path = workspace / ".prismor" / "policy.yaml"
-            policy: Dict[str, Any] = {}
-            if policy_path.exists():
-                policy = yaml.safe_load(policy_path.read_text(encoding="utf-8")) or {}
-            # A freshly-created file needs the same required `version` field
-            # `prismor policy init` stamps — otherwise the very next step the
-            # docs recommend (`prismor policy validate`) fails immediately.
-            # See PrismorSec/prismor#147.
-            policy.setdefault("version", "1.0")
-            rules_list = policy.setdefault("rules", [])
-            rules_list.append(rule)
-            policy_path.parent.mkdir(parents=True, exist_ok=True)
-            policy_path.write_text(yaml.dump(policy, default_flow_style=False, sort_keys=False), encoding="utf-8")
-            print(_color("Accepted", _GREEN) + f" candidate rule '{rule['id']}' → .prismor/policy.yaml")
-            return
-
-        # Reject a candidate
-        if getattr(args, "reject", None) is not None:
-            if reject_candidate_rule(workspace, args.reject):
-                print(_color("Rejected", _YELLOW) + f" candidate #{args.reject}")
-            else:
-                sys.stderr.write(f"No pending candidate with id {args.reject}\n")
-                raise SystemExit(1)
-            return
-
-        # List candidates
-        if getattr(args, "candidates", False):
-            pending = list_candidate_rules(workspace, status="pending")
-            if not pending:
-                print("No pending candidate rules.")
-                return
-            print(f"  {_color('PRISMOR', _BOLD)}  candidate rules")
-            print(f"  {_color('─' * 50, _DIM)}")
-            for c in pending:
-                rule = c["rule"]
-                print(f"  [{c['id']}] {rule.get('title', rule.get('id', '?'))}")
-                print(f"       Confidence: {c['confidence']:.0%}  |  Support: {c['support_count']}  |  Source: {c['source']}")
-                if c.get("sample_evidence"):
-                    print(f"       Sample: {safe_text(c['sample_evidence'][:100])}")
-                print()
-            print(f"Use {_color('prismor learn --apply ID', _BOLD)} to accept a rule.")
-            return
-
-        # Human verdicts from the console first: they outrank local dismissals.
-        if getattr(args, "console", False):
-            from prismor.runtime.enterprise import fp_report as _fp
-            pulled = _fp.pull_labels(workspace)
-            if pulled.get("ok"):
-                sys.stderr.write(f"[prismor] pulled {pulled['saved']} label(s) from the console\n")
-            else:
-                sys.stderr.write(f"[prismor] could not pull console labels: {pulled.get('error')}\n")
-
-        # Run full learning analysis
-        candidates = mine_patterns(workspace, min_support=args.min_support)
-        false_pos = track_false_positives(workspace, threshold=args.fp_threshold)
-        refinements = propose_rule_refinements(workspace)
-
-        # Save mined candidates
-        if candidates:
-            saved = save_candidate_rules(workspace, candidates)
-            if saved:
-                sys.stderr.write(f"[prismor] saved {saved} candidate rule(s) to database\n")
-
-        if getattr(args, "json_output", False):
-            print(json.dumps({
-                "candidates": [{"id": c.get("id"), "rule": c["rule"], "confidence": c["confidence"],
-                                "support_count": c["support_count"], "source": c["source"]}
-                               for c in candidates],
-                "false_positives": false_pos,
-                "refinements": refinements,
-            }, indent=2))
+        print(f"  {_color('PRISMOR', _BOLD)}  scoped sessions  (newest first; `latest` or a unique id prefix works everywhere)")
+        print(f"  {_color('─' * 50, _DIM)}")
+        _print_scoped_list(sessions)
+        return
+    if sub == "edit":
+        sid = args.session_id
+        from prismor.runtime.scoped_agent import _scoped_path
+        path = _scoped_path(workspace, sid)
+        if not path.exists():
+            sys.stderr.write(f"No scoped rules for session '{sid}'\n")
+            raise SystemExit(1)
+        editor = os.environ.get("EDITOR", "vi")
+        _before = path.read_text(encoding="utf-8")
+        subprocess.run([editor, str(path)])
+        try:
+            _after = path.read_text(encoding="utf-8")
+            _rules = json.loads(_after)
+        except (OSError, json.JSONDecodeError) as _exc:
+            sys.stderr.write(f"prismor scope edit: {path} is not valid JSON after editing ({_exc}). "
+                             f"Restoring the previous rules.\n")
+            path.write_text(_before, encoding="utf-8")
+            raise SystemExit(1)
+        if _after != _before:
+            # A hand-edited scope is authoritative: stop auto-widening it.
+            _rules["operator_edited"] = True
+            path.write_text(json.dumps(_rules, indent=2) + "\n", encoding="utf-8")
+            print(_color("Saved", _GREEN) + f" scoped rules for session '{sid}' (auto-widening off for this session)")
+        return
+    if sub == "clear":
+        sid = args.session_id
+        if clear_scoped_rules(workspace, sid):
+            print(_color("Cleared", _GREEN) + f" scoped rules for session '{sid}' "
+                  "— every tool is allowed and auto-scoping is off for the rest of this session.")
         else:
-            print(format_learning_report(candidates, false_pos, refinements))
+            print(f"Session '{sid}' had no active scope; recorded it as cleared so none is synthesized later.")
+        return
+    # No action → print usage instead of dumping every session's full box.
+    sys.stderr.write(
+        "Usage: prismor scope {list|show|edit|clear} [session-id|latest]\n"
+        "  list             List active scoped sessions (newest first)\n"
+        "  show [session]   Show rules — compact for all, full for one session\n"
+        "  edit <session>   Edit a session's scoped rules in $EDITOR (turns off auto-widening)\n"
+        "  clear <session>  Stop scoping a session (all tools allowed; auto-scoping off)\n"
+        "  A session may be given as `latest` or any unique prefix of its id.\n"
+    )
+    raise SystemExit(2)
+
+
+# ── learn subcommand ──────────────────────────────────────────────
+def _cmd_learn(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    from prismor.runtime.learning import (
+        mine_patterns, track_false_positives, propose_rule_refinements,
+        save_candidate_rules, list_candidate_rules,
+        accept_candidate_rule, reject_candidate_rule,
+        format_learning_report,
+    )
+
+    # Accept a candidate
+    if getattr(args, "apply", None) is not None:
+        rule = accept_candidate_rule(workspace, args.apply)
+        if rule is None:
+            sys.stderr.write(f"No pending candidate with id {args.apply}\n")
+            raise SystemExit(1)
+        # Append to project policy
+        import yaml
+        policy_path = workspace / ".prismor" / "policy.yaml"
+        policy: Dict[str, Any] = {}
+        if policy_path.exists():
+            policy = yaml.safe_load(policy_path.read_text(encoding="utf-8")) or {}
+        # A freshly-created file needs the same required `version` field
+        # `prismor policy init` stamps — otherwise the very next step the
+        # docs recommend (`prismor policy validate`) fails immediately.
+        # See PrismorSec/prismor#147.
+        policy.setdefault("version", "1.0")
+        rules_list = policy.setdefault("rules", [])
+        rules_list.append(rule)
+        policy_path.parent.mkdir(parents=True, exist_ok=True)
+        policy_path.write_text(yaml.dump(policy, default_flow_style=False, sort_keys=False), encoding="utf-8")
+        print(_color("Accepted", _GREEN) + f" candidate rule '{rule['id']}' → .prismor/policy.yaml")
         return
 
-    if args.command == "update":
-        from prismor.runtime import __version__ as _current
-        from prismor.runtime.version_check import fetch_latest, record_latest
-        check_only = getattr(args, "check_only", False)
-        latest = fetch_latest(timeout=10)
-        if latest is None:
-            sys.stderr.write("prismor update: could not reach PyPI\n")
+    # Reject a candidate
+    if getattr(args, "reject", None) is not None:
+        if reject_candidate_rule(workspace, args.reject):
+            print(_color("Rejected", _YELLOW) + f" candidate #{args.reject}")
+        else:
+            sys.stderr.write(f"No pending candidate with id {args.reject}\n")
             raise SystemExit(1)
-        record_latest(latest)
+        return
 
-        if latest == _current:
-            print(f"prismor {_current} is already the latest version.")
+    # List candidates
+    if getattr(args, "candidates", False):
+        pending = list_candidate_rules(workspace, status="pending")
+        if not pending:
+            print("No pending candidate rules.")
             return
+        print(f"  {_color('PRISMOR', _BOLD)}  candidate rules")
+        print(f"  {_color('─' * 50, _DIM)}")
+        for c in pending:
+            rule = c["rule"]
+            print(f"  [{c['id']}] {rule.get('title', rule.get('id', '?'))}")
+            print(f"       Confidence: {c['confidence']:.0%}  |  Support: {c['support_count']}  |  Source: {c['source']}")
+            if c.get("sample_evidence"):
+                print(f"       Sample: {safe_text(c['sample_evidence'][:100])}")
+            print()
+        print(f"Use {_color('prismor learn --apply ID', _BOLD)} to accept a rule.")
+        return
 
-        print(f"Update available: {_current} → {latest}")
-        if check_only:
-            print("Run 'prismor update' (without --check) to install.")
-            return
+    # Human verdicts from the console first: they outrank local dismissals.
+    if getattr(args, "console", False):
+        from prismor.runtime.enterprise import fp_report as _fp
+        pulled = _fp.pull_labels(workspace)
+        if pulled.get("ok"):
+            sys.stderr.write(f"[prismor] pulled {pulled['saved']} label(s) from the console\n")
+        else:
+            sys.stderr.write(f"[prismor] could not pull console labels: {pulled.get('error')}\n")
 
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--upgrade", "prismor"],
+    # Run full learning analysis
+    candidates = mine_patterns(workspace, min_support=args.min_support)
+    false_pos = track_false_positives(workspace, threshold=args.fp_threshold)
+    refinements = propose_rule_refinements(workspace)
+
+    # Save mined candidates
+    if candidates:
+        saved = save_candidate_rules(workspace, candidates)
+        if saved:
+            sys.stderr.write(f"[prismor] saved {saved} candidate rule(s) to database\n")
+
+    if getattr(args, "json_output", False):
+        print(json.dumps({
+            "candidates": [{"id": c.get("id"), "rule": c["rule"], "confidence": c["confidence"],
+                            "support_count": c["support_count"], "source": c["source"]}
+                           for c in candidates],
+            "false_positives": false_pos,
+            "refinements": refinements,
+        }, indent=2))
+    else:
+        print(format_learning_report(candidates, false_pos, refinements))
+    return
+
+
+def _cmd_update(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime import __version__ as _current
+    from prismor.runtime.version_check import fetch_latest, record_latest
+    check_only = getattr(args, "check_only", False)
+    latest = fetch_latest(timeout=10)
+    if latest is None:
+        sys.stderr.write("prismor update: could not reach PyPI\n")
+        raise SystemExit(1)
+    record_latest(latest)
+
+    if latest == _current:
+        print(f"prismor {_current} is already the latest version.")
+        return
+
+    print(f"Update available: {_current} → {latest}")
+    if check_only:
+        print("Run 'prismor update' (without --check) to install.")
+        return
+
+    result = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--upgrade", "prismor"],
+        check=False,
+    )
+    if result.returncode == 0:
+        print(f"Updated to prismor {latest}. Restart your shell or agent to use the new version.")
+        # The new code is on disk now; a fresh interpreter runs it, so the
+        # agent guidance setup wrote follows the upgrade.
+        subprocess.run(
+            [sys.executable, "-c",
+             "from prismor.runtime.setup_wizard import refresh_guidance as r\n"
+             "for line in r(): print('Refreshed agent guidance in ' + line)"],
             check=False,
         )
-        if result.returncode == 0:
-            print(f"Updated to prismor {latest}. Restart your shell or agent to use the new version.")
-            # The new code is on disk now; a fresh interpreter runs it, so the
-            # agent guidance setup wrote follows the upgrade.
-            subprocess.run(
-                [sys.executable, "-c",
-                 "from prismor.runtime.setup_wizard import refresh_guidance as r\n"
-                 "for line in r(): print('Refreshed agent guidance in ' + line)"],
-                check=False,
-            )
-        else:
-            sys.stderr.write("pip upgrade failed — check the output above.\n")
-            raise SystemExit(result.returncode)
-        return
+    else:
+        sys.stderr.write("pip upgrade failed — check the output above.\n")
+        raise SystemExit(result.returncode)
+    return
 
-    if args.command == "memory":
-        _run_memory(args)
-        return
 
-    if args.command == "skills":
-        _run_skills(args)
-        return
+def _cmd_memory(args: argparse.Namespace, **_: Any) -> Any:
+    _run_memory(args)
+    return
 
-    if args.command == "extensions":
-        _run_extensions(args)
-        return
 
-    if args.command == "exec-hook":
-        from prismor.runtime.extensions import run_wrapped_hook
-        _hc = args.hook_command[1:] if args.hook_command[:1] == ["--"] else args.hook_command
-        raise SystemExit(run_wrapped_hook(args.id, " ".join(_hc)))
+def _cmd_skills(args: argparse.Namespace, **_: Any) -> Any:
+    _run_skills(args)
+    return
 
-    raise SystemExit(f"Unsupported command: {args.command}")
+
+def _cmd_extensions(args: argparse.Namespace, **_: Any) -> Any:
+    _run_extensions(args)
+    return
+
+
+def _cmd_exec_hook(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime.extensions import run_wrapped_hook
+    _hc = args.hook_command[1:] if args.hook_command[:1] == ["--"] else args.hook_command
+    raise SystemExit(run_wrapped_hook(args.id, " ".join(_hc)))
+
+
+# Command name -> handler. main() resolves the workspace, then calls one of these.
+_COMMANDS: Dict[str, Any] = {
+    "eval-server": _cmd_eval_server,
+    "copilot-studio": _cmd_copilot_studio,
+    "chatgpt-logs": _cmd_chatgpt_logs,
+    "proxy": _cmd_proxy,
+    "inference-hook": _cmd_inference_hook,
+    "inference-hook-server": _cmd_inference_hook,
+    "dashboard": _cmd_dashboard,
+    "serve": _cmd_dashboard,
+    "info": _cmd_info,
+    "login": _cmd_login,
+    "enroll": _cmd_enroll,
+    "system-sync": _cmd_system_sync,
+    "enroll-status": _cmd_enroll_status,
+    "doctor": _cmd_doctor,
+    "trail": _cmd_trail,
+    "query": _cmd_query,
+    "docs": _cmd_docs,
+    "attest": _cmd_attest,
+    "discover": _cmd_discover,
+    "aibom": _cmd_aibom,
+    "logout": _cmd_logout,
+    "unlock": _cmd_unlock,
+    "lock": _cmd_unlock,
+    "approvals": _cmd_approvals,
+    "pause": _cmd_pause,
+    "pause-hard": _cmd_pause,
+    "resume": _cmd_resume,
+    "workspace": _cmd_workspace,
+    "hosted-proxy": _cmd_hosted_proxy,
+    "report-fp": _cmd_report_fp,
+    "exempt": _cmd_exempt,
+    "check": _cmd_check,
+    "semantic-check": _cmd_semantic_check,
+    "scan": _cmd_scan,
+    "deps": _cmd_deps,
+    "audit": _cmd_audit,
+    "surfaces": _cmd_surfaces,
+    "spend": _cmd_spend,
+    "rate": _cmd_rate,
+    "status": _cmd_status,
+    "analyze": _cmd_analyze,
+    "analyze-history": _cmd_analyze_history,
+    "sessions": _cmd_sessions,
+    "session": _cmd_session,
+    "explain": _cmd_explain,
+    "traces": _cmd_traces,
+    "rca": _cmd_rca,
+    "blame": _cmd_rca,
+    "friction": _cmd_rca,
+    "tokens": _cmd_tokens,
+    "install-hooks": _cmd_install_hooks,
+    "uninstall-hooks": _cmd_uninstall_hooks,
+    "mcp-gateway": _cmd_mcp_gateway,
+    "acp": _cmd_acp,
+    "hook-dispatch": _cmd_hook_dispatch,
+    "sandbox": _cmd_sandbox,
+    "setup": _cmd_setup,
+    "iam": _cmd_iam,
+    "agents": _cmd_agents,
+    "sweep": _cmd_sweep,
+    "cloak": _cmd_cloak,
+    "canary": _cmd_canary,
+    "mirror": _cmd_mirror,
+    "elevenlabs": _cmd_elevenlabs,
+    "egress": _cmd_egress,
+    "tags": _cmd_tags,
+    "allow": _cmd_allow,
+    "policy": _cmd_policy,
+    "mode": _cmd_mode,
+    "scope": _cmd_scope,
+    "learn": _cmd_learn,
+    "update": _cmd_update,
+    "memory": _cmd_memory,
+    "skills": _cmd_skills,
+    "extensions": _cmd_extensions,
+    "exec-hook": _cmd_exec_hook,
+}
 
 
 def _add_hook_dispatch_parser(subparsers: Any) -> None:
