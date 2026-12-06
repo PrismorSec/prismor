@@ -143,3 +143,24 @@ def print_enroll_summary(
     ]
     sys.stdout.write("\n".join(lines) + "\n")
     sys.stdout.flush()
+
+
+# ANSI colors for plain CLI output (the CLI and hook dispatch share these).
+_RED = "\033[0;31m"
+_YELLOW = "\033[1;33m"
+_GREEN = "\033[0;32m"
+_CYAN = "\033[0;36m"
+_DIM = "\033[37m"  # light gray — \033[2m is invisible on dark terminals
+_BOLD = "\033[1m"
+_NC = "\033[0m"
+
+
+def _color(text: str, color: str) -> str:
+    """Apply ANSI color only when writing to an interactive terminal.
+
+    Checks stdout (where most colored output goes) and honors NO_COLOR, so
+    piped/redirected/CI output never leaks raw escape sequences as literal text.
+    """
+    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+        return text
+    return f"{color}{text}{_NC}"

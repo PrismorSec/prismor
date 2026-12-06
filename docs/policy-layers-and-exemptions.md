@@ -169,7 +169,7 @@ event type can arrive pre-action on one surface and post-action on another.
   non-expired exemption matching the repo from the signed bundle's
   `settings.repo_exemptions`, and applies its `overlay` via `_apply_override`
   (floor-enforcing). Records `engine.active_exemption`.
-- `cli.py` hook-dispatch — tags telemetry `extra` with `policy_scope` (`org` vs
+- `hook_dispatch.py` — tags telemetry `extra` with `policy_scope` (`org` vs
   `repo_exemption:<id>`) + `repo`.
 - `telemetry.build_record` — carries `repo` + `policy_scope` on every record (not
   sensitive: only managed/company repos report, so the repo id is org context).
