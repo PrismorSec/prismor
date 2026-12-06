@@ -161,7 +161,6 @@ packages = [
 "templates/policy-tests-owasp.yaml" = "prismor/runtime/data/templates/policy-tests-owasp.yaml"
 "templates/CLAUDE.md.template" = "prismor/runtime/data/templates/CLAUDE.md.template"
 "prismor/runtime/cloaking/hermes-plugin/plugin.yaml" = "prismor/runtime/data/cloaking/hermes-plugin/plugin.yaml"
-"prismor/runtime/cloaking/hermes-plugin/__init__.py" = "prismor/runtime/data/cloaking/hermes-plugin/__init__.py"
 # Bundle the immunity-agent Claude skill (SKILL.md + its docs/) so `prismor setup`
 # can install it into a workspace's .claude/skills/ directory. Files are listed
 # explicitly — a `docs/` directory mapping would drag in the doc images
