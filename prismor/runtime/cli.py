@@ -8880,8 +8880,8 @@ def analyze_session_incremental(
     that has its own decision): their verdict cannot block anything now, and
     judging them spent the live call's time budget. One slow verdict in the
     backlog refused every later call in the session this way."""
-    from prismor.runtime.store import locked_json_update, session_log_path
-    sidecar = session_log_path(workspace, session_id).with_suffix(".analysis.json")
+    from prismor.runtime.store import locked_json_update, session_analysis_path
+    sidecar = session_analysis_path(workspace, session_id)
     with locked_json_update(sidecar) as state:
         done = state.get("events")
         prior = state.get("findings")
@@ -8897,6 +8897,12 @@ def analyze_session_incremental(
                                   judge_from=len(events) - 1)
         state["events"] = len(events)
         state["findings"] = analysis["findings"]
+        # Bytes of the log that hold exactly these events, one per line: the
+        # next hook call decodes only what comes after (read_session_events_since).
+        if getattr(events, "clean_count", None) == len(events):
+            state["offset"] = events.clean_end  # type: ignore[attr-defined]
+        else:
+            state.pop("offset", None)
     return analysis
 
 
