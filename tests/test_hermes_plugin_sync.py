@@ -1,6 +1,5 @@
-"""The Hermes filesystem plugin (hermes-plugin/__init__.py) is a standalone copy
-of cloaking/hermes_plugin_entry.py so it loads without prismor importable. A
-stale copy once let already-vaulted raw secrets through; keep them identical."""
+"""The Hermes filesystem plugin is cloaking/hermes_plugin_entry.py, written by the
+installer as the plugin's __init__.py so it loads without prismor importable."""
 
 import ast
 import importlib.util
@@ -11,21 +10,29 @@ from pathlib import Path
 CLOAKING = Path(__file__).resolve().parent.parent / "prismor" / "runtime" / "cloaking"
 
 
-def _code_after_docstring(path: Path) -> str:
-    src = path.read_text(encoding="utf-8")
-    end = ast.parse(src).body[0].end_lineno
-    return "".join(src.splitlines(keepends=True)[end:])
+def test_install_writes_the_entry_module_as_the_plugin(tmp_path, monkeypatch):
+    from prismor.runtime.cloaking import hermes_installer
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setenv("PRISMOR_SECRETS_DIR", str(tmp_path / "secrets"))
+    hermes_installer.install(scope="user")
+    plugin = tmp_path / "hermes" / "plugins" / "prismor-cloak"
+    assert (plugin / "__init__.py").read_bytes() == (CLOAKING / "hermes_plugin_entry.py").read_bytes()
+    assert (plugin / "plugin.yaml").is_file()
 
 
-def test_filesystem_plugin_matches_canonical():
-    assert _code_after_docstring(CLOAKING / "hermes-plugin" / "__init__.py") == _code_after_docstring(
-        CLOAKING / "hermes_plugin_entry.py"
-    ), "hermes-plugin/__init__.py drifted from hermes_plugin_entry.py; copy the code below the docstring across"
+def test_plugin_module_does_not_import_prismor():
+    tree = ast.parse((CLOAKING / "hermes_plugin_entry.py").read_text(encoding="utf-8"))
+    # Every import, including ones inside functions: those fail at call time.
+    nodes = list(ast.walk(tree))
+    names = [a.name for n in nodes if isinstance(n, ast.Import) for a in n.names]
+    names += [n.module or "" for n in nodes if isinstance(n, ast.ImportFrom)]
+    assert not [n for n in names if n.split(".")[0] == "prismor"]
 
 
 def test_filesystem_plugin_blocks_already_vaulted_secret(tmp_path, monkeypatch):
     monkeypatch.setenv("PRISMOR_SECRETS_DIR", str(tmp_path))
-    spec = importlib.util.spec_from_file_location("hermes_fs_plugin", CLOAKING / "hermes-plugin" / "__init__.py")
+    spec = importlib.util.spec_from_file_location("hermes_fs_plugin", CLOAKING / "hermes_plugin_entry.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
@@ -64,7 +71,7 @@ def test_filesystem_plugin_blocks_already_vaulted_secret(tmp_path, monkeypatch):
 
 def _plugin(tmp_path, monkeypatch):
     monkeypatch.setenv("PRISMOR_SECRETS_DIR", str(tmp_path))
-    spec = importlib.util.spec_from_file_location("hermes_fs_plugin2", CLOAKING / "hermes-plugin" / "__init__.py")
+    spec = importlib.util.spec_from_file_location("hermes_fs_plugin2", CLOAKING / "hermes_plugin_entry.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     mod._CAN_DECLOAK = True

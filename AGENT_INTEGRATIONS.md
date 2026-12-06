@@ -177,7 +177,7 @@ Prismor integrates with Hermes at two layers, both Python plugins Hermes loads i
 - **Minimum version: `codex-cli` ≥ `0.141.0-alpha.1`.** Earlier versions, including the `0.140.0` stable release, have an upstream bug ([openai/codex#26383](https://github.com/openai/codex/issues/26383), [#26452](https://github.com/openai/codex/issues/26452)) where `codex exec` never dispatches *any* hook — not because of config shape, matcher syntax, or hook trust, but because `--dangerously-bypass-hook-trust` silently failed to propagate to the exec thread, so hooks (which require persisted trust) were dropped before dispatch even without `exec` printing an error. Fixed in [openai/codex#26434](https://github.com/openai/codex/pull/26434), merged 2026-06-16, first shipped in `rust-v0.141.0-alpha.1`. As of this writing that fix has not yet reached a stable release tag — pin to an alpha ≥ that build if you need working Codex hooks today, and watch for the next `0.141.x` (or later) stable release.
 - **Required feature flag:** Codex's hook dispatcher additionally requires `[features].hooks = true` (previously `codex_hooks`, deprecated in current stable) in the **user-level** `~/.codex/config.toml` — read from nowhere else, not even a project-scoped `.codex/config.toml`. Without it, hooks are silent no-ops: no error, no warning, every tool call passes straight through. `install_hooks()` now sets/migrates this automatically as of PrismorSec/prismor#149 (verified live against `codex-cli 0.142.5`: a destructive command that should have been blocked instead ran and deleted its target file before this fix).
 - **Input rewrite (MODIFY verdicts, sandbox):** Codex only applies `updatedInput` next to `permissionDecision: "allow"`, which also skips Codex's own approval prompt for that call. So rewriting is opt-in via `PRISMOR_REWRITE_AUTO_APPROVE=1`; without it a MODIFY verdict fails closed to a deny. Qwen Code behaves the same way. See `prismor/runtime/hook_caps.py`.
-- **Code:** `prismor/runtime/hooks.py` `_merge_codex()`, `_strip_codex()`, `_normalize_codex()`, `_ensure_codex_hooks_feature_enabled()`.
+- **Code:** `prismor/runtime/hooks.py` `_merge_codex()`, `_strip_nested()`, `_normalize_codex()`, `_ensure_codex_hooks_feature_enabled()`.
 
 ### Grok Build (xAI)
 
@@ -259,7 +259,7 @@ Prismor integrates with Hermes at two layers, both Python plugins Hermes loads i
 - **Blocking:** exit 2 from `BeforeTool` blocks the call; stderr is the rejection reason.
 - **Verified live (2026-10, gemini-cli 0.63.0):** hooks fire for `SessionStart`, `BeforeTool` and `AfterTool`. A lockfile deletion and a secret read were blocked. The post-tool injection notice and the `GEMINI.md` memory-poisoning notice reached the model. Built from the [hooks reference](https://geminicli.com/docs/hooks/reference/).
 - **Project hooks need a trusted folder.** Gemini loads no project-scope hooks in an untrusted folder (`--skip-trust` alone is not enough; the debug log shows "Hook registry initialized with 0 hook entries"). Trust the folder, set `GEMINI_CLI_TRUST_WORKSPACE=true`, or install at user scope.
-- **Code:** `prismor/runtime/hooks.py` `_merge_gemini()`, `_strip_gemini()`, `_normalize_gemini()`.
+- **Code:** `prismor/runtime/hooks.py` `_merge_gemini()`, `_strip_nested()`, `_normalize_gemini()`.
 
 ### OpenCode
 
