@@ -36,7 +36,7 @@ from prismor.runtime.principal import (
 from prismor.runtime.store import (
     append_session_event,
     persist_runtime_findings,
-    read_session_events,
+    read_session_events_since,
     save_session_snapshot,
 )
 
@@ -577,7 +577,7 @@ def evaluate_tool_call(
     if persist:
         try:
             append_session_event(workspace, session_id, event)
-            events = read_session_events(workspace, session_id) or [event]
+            events = read_session_events_since(workspace, session_id) or [event]
             from prismor.runtime.cli import analyze_session_incremental  # lazy: avoid import cycle
             analysis = analyze_session_incremental(
                 events, repo_root=repo_root, workspace=workspace, session_id=session_id
