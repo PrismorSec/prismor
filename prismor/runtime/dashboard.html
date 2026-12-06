@@ -4423,6 +4423,8 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
         <div class="bar-sep"></div>
         <label>Agent</label>
         <select id="evtAgent" class="fsel"><option value="">All</option></select>
+        <label id="evtRuleLabel" hidden>Rule</label>
+        <select id="evtRule" class="fsel" hidden><option value="">All rules</option></select>
         <div class="bar-right">
           <span id="evtCount" class="result-count"></span>
           <label>Per page</label>
@@ -9340,12 +9342,12 @@ document.getElementById('findLimit').addEventListener('change',e=>{
 });
 
 // ── Events ────────────────────────────────────────────────────────────────
-const evtState={page:1,limit:30,verdict:'',agent:'',total:0,pages:1};
+const evtState={page:1,limit:30,verdict:'',agent:'',rule:'',total:0,pages:1};
 let _eventsAbort = null;
 let _eventsReqId = 0;
 async function loadEvents(){
-  const {page,limit,verdict,agent}=evtState;
-  const params=new URLSearchParams({page,limit,verdict,agent,days:windowDays()});
+  const {page,limit,verdict,agent,rule}=evtState;
+  const params=new URLSearchParams({page,limit,verdict,agent,rule,days:windowDays()});
   const reqId = ++_eventsReqId;
   if (_eventsAbort) _eventsAbort.abort();
   const controller = new AbortController();
@@ -9359,6 +9361,13 @@ async function loadEvents(){
     if(data.agents){
       const sel=document.getElementById('evtAgent'); const cur=sel.value;
       sel.innerHTML='<option value="">All</option>'+data.agents.map(a=>'<option value="'+a+'"'+(a===cur?' selected':'')+'>'+a+'</option>').join('');
+    }
+    // Rule dropdown: only under Blocked / Warned, listing the rules that fired.
+    const ruleSel=document.getElementById('evtRule');
+    const showRules=verdict==='blocked'||verdict==='warned';
+    ruleSel.hidden=document.getElementById('evtRuleLabel').hidden=!showRules;
+    if(showRules){
+      ruleSel.innerHTML='<option value="">All rules</option>'+(data.rules||[]).map(r=>'<option value="'+safeAttr(r.id)+'"'+(r.id===rule?' selected':'')+'>'+safe(r.id)+' ('+fmtNum(r.count)+')</option>').join('');
     }
     renderEvents(data.items);
     buildPager('evtPager',evtState,loadEvents);
@@ -9521,10 +9530,11 @@ document.querySelectorAll('.fbtn[data-verdict]').forEach(btn=>{
   btn.addEventListener('click',()=>{
     document.querySelectorAll('.fbtn[data-verdict]').forEach(b=>b.classList.remove('active'));
     btn.classList.add('active');
-    evtState.verdict=btn.dataset.verdict; evtState.page=1; loadEvents();
+    evtState.verdict=btn.dataset.verdict; evtState.rule=''; evtState.page=1; loadEvents();
   });
 });
 document.getElementById('evtAgent').addEventListener('change',e=>{evtState.agent=e.target.value;evtState.page=1;loadEvents();});
+document.getElementById('evtRule').addEventListener('change',e=>{evtState.rule=e.target.value;evtState.page=1;loadEvents();});
 document.getElementById('evtLimit').addEventListener('change',e=>{evtState.limit=parseInt(e.target.value,10);evtState.page=1;loadEvents();});
 
 // ── Stats ─────────────────────────────────────────────────────────────────
@@ -11099,14 +11109,14 @@ const _bootTasks = [
 // show what the other filters leave), outcome totals, a stacked volume chart,
 // a table and a side panel with the full record. Filters live in the URL.
 // ══════════════════════════════════════════════════════════════════════════
-const LOG_FACETS = [['status', 'Outcome'], ['type', 'Event type'], ['tool', 'Tool'], ['server', 'MCP server'], ['agent', 'Agent'], ['session', 'Session']];
+const LOG_FACETS = [['status', 'Outcome'], ['rule', 'Rule'], ['type', 'Event type'], ['tool', 'Tool'], ['server', 'MCP server'], ['agent', 'Agent'], ['session', 'Session']];
 const LOG_STATUS = {
   allowed: ['ok', 'Allowed', 'No rule matched; the call ran.'],
   blocked: ['danger', 'Blocked', 'A rule in enforce mode stopped it.'],
   asked: ['info', 'Asked', 'A person was asked to approve it first.'],
   flagged: ['warn', 'Flagged', 'A rule matched but did not stop it (observe mode, or a warn or log rule).'],
 };
-const _logs = { f: { status: [], type: [], tool: [], server: [], agent: [], session: [] }, q: '', page: 1, data: null, live: false, timer: null };
+const _logs = { f: { status: [], rule: [], type: [], tool: [], server: [], agent: [], session: [] }, q: '', page: 1, data: null, live: false, timer: null };
 let _logsPop = null;   // {k, q}: the open filter dropdown
 let _logSel = null, _logsChart = null, _logsReq = 0;
 function logsQuery() {
@@ -11129,6 +11139,9 @@ function openLogs(f) {
   document.getElementById('logsSearch').value = '';
   document.querySelector('.tab-btn[data-tab="logs"]')?.click();
 }
+// The Rule filter only makes sense once Outcome narrows to calls a rule matched.
+const LOG_RULE_STATUSES = ['blocked', 'flagged', 'asked'];
+function logsRuleOn() { return _logs.f.status.some(s => LOG_RULE_STATUSES.includes(s)); }
 function logsSet(k, v, on) {
   const a = _logs.f[k];
   _logs.f[k] = on ? [...new Set([...a, v])] : a.filter(x => x !== v);
@@ -11186,6 +11199,7 @@ async function loadLogsSpend() {
   el.hidden = false;
 }
 async function loadLogs(silent) {
+  if (!logsRuleOn() && _logs.f.rule.length) { _logs.f.rule = []; syncLogsHash(); }
   if (!silent) loadLogsSpend();
   const days = Math.min(windowDays(), 30);
   const p = new URLSearchParams(logsQuery().slice(1));
@@ -11277,7 +11291,7 @@ function logsOptLabel(k, v) {
 }
 function renderLogsFilterBar() {
   const active = LOG_FACETS.some(([k]) => _logs.f[k].length) || _logs.q;
-  document.getElementById('logsFilterBar').innerHTML = LOG_FACETS.map(([k, label]) => {
+  document.getElementById('logsFilterBar').innerHTML = LOG_FACETS.filter(([k]) => k !== 'rule' || logsRuleOn()).map(([k, label]) => {
     const sel = _logs.f[k];
     const val = !sel.length ? '' : sel.length === 1 ? logsOptLabel(k, sel[0]) : sel.length + ' selected';
     return '<button class="logs-fbtn' + (sel.length ? ' on' : '') + (_logsPop && _logsPop.k === k ? ' open' : '') + '" data-k="' + k + '" ' +
@@ -11403,7 +11417,7 @@ setInterval(() => {
   if (pg === 'page-overview') {
     loadSessions(); loadSupplyChain(); loadNetworkCalls(); loadTokens();
     if (findState.page===1 && !findState.agent && !findState.severity && !findState.category && !findState.q) loadFindings();
-    if (evtState.page===1 && !evtState.verdict && !evtState.agent) loadEvents();
+    if (evtState.page===1 && !evtState.verdict && !evtState.agent && !evtState.rule) loadEvents();
   }
   if (pg === 'page-sessions') { loadSessions(); loadSessionControl(); }
   if (pg === 'page-policy') loadPolicy();

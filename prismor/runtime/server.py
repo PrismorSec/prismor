@@ -13,7 +13,7 @@ Read endpoints:
     GET /api/stats         → aggregate stats for charts/KPIs
     GET /api/sessions      → paginated sessions  (?page&limit&sort&dir)
     GET /api/findings      → paginated findings  (?page&limit&agent&severity&category&q)
-    GET /api/events        → paginated events    (?page&limit&verdict&agent)
+    GET /api/events        → paginated events    (?page&limit&verdict&agent&rule)
     GET /api/logs          → every event, filtered (?days&status&type&tool&server&agent&session&q&page&limit)
                              with facet counts, outcome totals and a volume histogram (logs.py)
     GET /api/spend         → spend today / this month, per model, budgets (?days)
@@ -990,6 +990,7 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                     limit=qint("limit", 30),
                     verdict=qstr("verdict"),
                     agent=qstr("agent"),
+                    rule=qstr("rule"),
                     since_hours=qint("days", 0) * 24,
                 )
             except Exception as exc:
@@ -1002,7 +1003,7 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             try:
                 from prismor.runtime.logs import query_logs
                 self._send_json(query_logs(
-                    {k: qstr(k) for k in ("status", "type", "tool", "server", "agent", "session", "q")},
+                    {k: qstr(k) for k in ("status", "rule", "type", "tool", "server", "agent", "session", "q")},
                     page=qint("page", 1), limit=qint("limit", 50), days=qint("days", 7), bucket_hours=qint("bucket_hours", 0)))
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
