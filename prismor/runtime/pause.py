@@ -413,8 +413,9 @@ def active_state() -> Optional[Dict[str, Any]]:
         if rec is not None and rec.get("floor") is True:
             merged = dict(org)
             merged["local_floor"] = True
-            if rec.get("until") is not None:
-                merged["local_floor_until"] = rec.get("until")
+            floor_end = rec.get("floor_until", rec.get("until"))
+            if floor_end is not None:
+                merged["local_floor_until"] = floor_end
             return merged
         return org
 

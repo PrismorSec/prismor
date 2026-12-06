@@ -7,9 +7,9 @@
 - **Once an unlock password with a signing key is set, a local pause is signed with it.** The dashboard's Pause button asks for the password, and an agent can no longer pause from inside an unlock window: a person runs `prismor pause`. Markers written before this are ignored, so an existing pause ends. System installs are unchanged.
 - **`prismor pause --hard` lifts floor rules for 24 hours at most**, even when the pause itself has no end. The pause stays; the floor comes back.
 - **A safety-floor rule turned off with the unlock password comes back on after 30 days.** Turn it off again to extend. Entries written before this release are dropped, so those rules are back on after upgrading.
-- **An unlock window can lift a `gh issue`/`gh pr` or `git commit` whose title, body or message only names a protected Prismor file.** Reading or writing those files is still never lifted, and neither is a body built with `$(...)`.
 - **`blocked` in console telemetry means the call was prevented.** An ask, a hit found after the command had run, and a call let through by a pause used to be stored as `blocked` too. Expect blocked counts to drop. Enforcement is unchanged.
 ### Fixed
+- **An unlock window no longer lifts a respelled read of the files it must never lift.** Split quotes, a backslash, a homoglyph or a different case let `cat` of the unlock credential or the pause key through an open window; the check now sees every spelling the rule matches.
 - **Muse Code (Meta) support.** `prismor install-hooks --agent muse` writes `.muse/hooks.json` (or the `hooks` block of `~/.config/muse/settings.json` with `--scope global`), and `prismor setup` offers it when `muse` is installed. Shell, file, patch, web, subagent and MCP calls are screened, and a block uses Muse's own deny reply. Writes to either config file are blocked like other agents' hook configs.
 
 ### Changed
