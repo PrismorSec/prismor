@@ -4820,6 +4820,34 @@ def _merge_tool_phases(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return merged[:_TRAIL_ROWS]
 
 
+_EDIT_DIFF_LINES = 400
+
+
+def _attach_edit_diffs(events: List[Dict[str, Any]]) -> None:
+    """Give each file write a unified diff (``diff`` lines, ``diffTruncated``):
+    Claude's own patch from the tool result when present, else old/new text
+    from the tool input. Same rendering as the session's Changes summary."""
+    from prismor.runtime.devlog import _call_diff
+    for ev in events:
+        inp = ev.pop("_toolInput", None)
+        if ev.get("type") != "file_write" or not isinstance(inp, dict):
+            continue
+        result = None
+        resp = (ev.get("artifacts") or {}).get("response")
+        if isinstance(resp, str) and resp.startswith("{"):
+            try:
+                result = json.loads(resp)
+            except ValueError:
+                result = None
+        try:
+            lines = _call_diff({"tool": ev.get("toolTag") or "", "input": inp}, result)
+        except Exception:
+            continue
+        if lines:
+            ev["diff"] = lines[:_EDIT_DIFF_LINES]
+            ev["diffTruncated"] = len(lines) > _EDIT_DIFF_LINES
+
+
 def _slim_old_trail(events: List[Dict[str, Any]]) -> None:
     """Rows past the newest _TRAIL_FULL keep what a summary needs (when, what,
     verdict, which subagent) and lose the raw hook payloads and long output."""
@@ -5415,6 +5443,8 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
                     "toolUseId": hook_payload.get("tool_use_id") if isinstance(hook_payload, dict) else None,
                     # The JSON every hook of this event got on stdin.
                     "hookInput": json.dumps(hook_payload, indent=1, default=str)[:6000] if isinstance(hook_payload, dict) else "",
+                    # Full tool_input for _attach_edit_diffs; dropped before the response.
+                    "_toolInput": hook_payload.get("tool_input") if isinstance(hook_payload, dict) else None,
                     "action": (f"{row['type']}: {' '.join(str(detail).split())[:4000]}"
                                if detail else (row["type"] or "event")),
                     "verdict": verdict,
@@ -5438,6 +5468,7 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
             _attach_refusals(recent_events, transcript)
             _attach_matched_patterns(recent_events, workspace)
             _attach_prechecks(recent_events)
+            _attach_edit_diffs(recent_events)
             _slim_old_trail(recent_events)
             # Dedupe on the raw timestamp: recent_blocked carries it, while an
             # event's "ts" is relative ("1m ago"), so the two never matched and
