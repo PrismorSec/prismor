@@ -78,6 +78,10 @@ def step_up_finding(decision: Any) -> Optional[Dict[str, Any]]:
 
 # Per-attempt fields: a retry of the same call differs only in these.
 _VOLATILE_EVENT_KEYS = ("ts", "metadata", "session_id")
+# Metadata that is part of the call, not the attempt: arguments shapers leave
+# only in ``kwargs``/``args`` (an Edit's ``old_string``), the server, and the
+# principal. Everything else in metadata (raw hook payload, tool_use_id) is noise.
+_CALL_METADATA_KEYS = ("tool_name", "kwargs", "args", "mcp_server", "subject")
 
 
 def call_key(event: Optional[Dict[str, Any]], resource: Optional[Dict[str, Any]] = None) -> str:
@@ -87,8 +91,10 @@ def call_key(event: Optional[Dict[str, Any]], resource: Optional[Dict[str, Any]]
     with the same key, never another command or account in the same session."""
     view = {k: v for k, v in event.items() if k not in _VOLATILE_EVENT_KEYS} if isinstance(event, dict) else {}
     meta = event.get("metadata") if isinstance(event, dict) else None
-    if isinstance(meta, dict) and meta.get("tool_name"):
-        view["_tool"] = meta["tool_name"]
+    if isinstance(meta, dict):
+        for k in _CALL_METADATA_KEYS:
+            if meta.get(k):
+                view["_tool" if k == "tool_name" else f"_meta_{k}"] = meta[k]
     if isinstance(resource, dict) and (resource.get("kind") or resource.get("id")):
         view["_resource"] = [resource.get("kind"), resource.get("id")]
     if not view:
@@ -96,13 +102,14 @@ def call_key(event: Optional[Dict[str, Any]], resource: Optional[Dict[str, Any]]
     return hashlib.sha256(json.dumps(view, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:32]
 
 
-def _fingerprint(session_id: str, tool: str, evidence_hash: str, key: str = "") -> str:
+def _fingerprint(session_id: str, tool: str, evidence_hash: str, key: str = "", rule_id: Any = None) -> str:
     """Stable id for one logical action, so repeated attempts of the same call
     coalesce onto one approval request instead of spamming the queue. ``key``
     (:func:`call_key`) keeps two different calls of one tool apart: runtime
     findings carry no evidence hash, so without it every held call of a tool
-    in a session reused the first approval."""
-    raw = f"{session_id}\x1f{tool}\x1f{evidence_hash}\x1f{key}".encode("utf-8")
+    in a session reused the first approval. ``rule_id`` keeps an approval
+    given under one rule from answering a step-up raised by another."""
+    raw = f"{session_id}\x1f{tool}\x1f{evidence_hash}\x1f{key}\x1f{rule_id or ''}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
@@ -367,6 +374,7 @@ def enqueue_step_up(
     timeout: float = 2.0,
     tool: str = "",
     agent_name: str = "",
+    decision: Any = None,
 ) -> "ApprovalOutcome":
     """Post an approval request and return immediately with its outcome.
 
@@ -393,7 +401,8 @@ def enqueue_step_up(
         "fingerprint": _fingerprint(
             session_id, tool,
             str(finding.get("evidence_hash") or finding.get("evidenceHash") or ""),
-            call_key(event),
+            getattr(decision, "call_key", None) or call_key(event),
+            finding.get("ruleId"),
         ),
         "tool": tool,
         "reason": str(finding.get("title") or "policy step-up"),
@@ -458,6 +467,7 @@ def await_step_up(
         "fingerprint": _fingerprint(
             session_id, tool, str(finding.get("evidence_hash") or finding.get("evidenceHash") or ""),
             getattr(decision, "call_key", None) or call_key(event, resource),
+            finding.get("ruleId"),
         ),
         "tool": tool,
         "reason": str(finding.get("title") or "policy step-up"),

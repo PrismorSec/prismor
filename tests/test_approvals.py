@@ -355,5 +355,47 @@ class ApprovalConfig(ApprovalClient):
             os.environ.pop("PRISMOR_APPROVALS", None)
 
 
+class FingerprintBinding(ApprovalClient):
+    """#1094: one approval must answer only the call it was raised for."""
+
+    def _fp(self, tool="refund_order", rule_id="org-tool-step-up", kwargs=None, subject=None, ts=0, **extra):
+        from prismor.runtime.agents import make_agent_tool_step_up_finding
+        from prismor.runtime.inference_hook import _enqueue
+        meta = {"tool_name": tool, "kwargs": kwargs or {"id": 1}, **extra}
+        if subject:
+            meta["subject"] = subject
+        event = {"type": "mcp", "command": tool, "ts": ts, "metadata": meta}
+        with mock.patch.object(approvals, "_audit_outcome"):
+            _enqueue(make_agent_tool_step_up_finding("h", tool, "s1", rule_id=rule_id), session_id="s1", event=event)
+        return self._posts[-1]["fingerprint"]
+
+    def test_real_finding_without_event_names_the_tool(self):
+        from prismor.runtime.agents import make_agent_tool_step_up_finding
+        from prismor.runtime.inference_hook import _enqueue
+        with mock.patch.object(approvals, "_audit_outcome"):
+            for tool in ("refund_order", "delete_account"):
+                _enqueue(make_agent_tool_step_up_finding("h", tool, "s1"), session_id="s1")
+        self.assertEqual([p["tool"] for p in self._posts], ["refund_order", "delete_account"])
+        self.assertNotEqual(self._posts[0]["fingerprint"], self._posts[1]["fingerprint"])
+
+    def test_distinct_calls_get_distinct_fingerprints(self):
+        base = self._fp()
+        self.assertNotEqual(self._fp(tool="delete_account"), base)
+        self.assertNotEqual(self._fp(kwargs={"id": 2}), base)               # args only in metadata.kwargs
+        self.assertNotEqual(self._fp(rule_id="other-rule"), base)
+        self.assertNotEqual(self._fp(subject={"source": "x", "user_id": "bob"}), base)
+
+    def test_exact_retry_coalesces(self):
+        base = self._fp()
+        self.assertEqual(self._fp(ts=99, raw={"tool_use_id": "t2"}), base)
+
+    def test_decision_call_key_wins_over_event(self):
+        d = _decision()
+        d.call_key = "k1"
+        approvals.enqueue_step_up(d.blocking, decision=d, session_id="s1")
+        approvals.enqueue_step_up(d.blocking, decision=types.SimpleNamespace(call_key="k2"), session_id="s1")
+        self.assertNotEqual(self._posts[0]["fingerprint"], self._posts[1]["fingerprint"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
