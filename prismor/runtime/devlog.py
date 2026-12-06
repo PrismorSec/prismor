@@ -495,7 +495,7 @@ def blame(path: str, line: Optional[int] = None, limit: int = 20) -> Dict[str, A
             except OSError:
                 needle = ""
         for eid, sid, ts, raw, agent in conn.execute(
-            "SELECT e.id, e.session_id, e.ts, e.raw_json, s.agent FROM events e "
+            "SELECT e.id, e.session_id, e.ts, e.raw_json, s.agent FROM events e "  # nosec B608 - _RECORDED is a module constant; values are bound
             "LEFT JOIN sessions s USING(session_id) WHERE " + _RECORDED +
             " AND (e.path_text IN (?, ?) OR (e.raw_json LIKE '%patch_paths%' AND e.raw_json LIKE ?)) "
             "ORDER BY e.id DESC LIMIT 500",
@@ -611,14 +611,14 @@ def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
         return {"files": []}
     try:
         rows = conn.execute(
-            "SELECT e.path_text, COUNT(DISTINCT e.session_id), MAX(e.ts), MIN(s.agent) FROM events e "
+            "SELECT e.path_text, COUNT(DISTINCT e.session_id), MAX(e.ts), MIN(s.agent) FROM events e "  # nosec B608 - _RECORDED is a module constant; values are bound
             "LEFT JOIN sessions s USING(session_id) WHERE " + _RECORDED + " AND e.path_text LIKE ? "
             "GROUP BY e.path_text ORDER BY MAX(e.ts) DESC LIMIT ?",
             (f"%{query}%", limit),
         ).fetchall()
         # A multi-file patch stores only its first path in path_text; the rest are in the raw event.
         extra = conn.execute(
-            "SELECT e.session_id, e.ts, e.raw_json, s.agent FROM events e LEFT JOIN sessions s USING(session_id) "
+            "SELECT e.session_id, e.ts, e.raw_json, s.agent FROM events e LEFT JOIN sessions s USING(session_id) "  # nosec B608 - _RECORDED is a module constant; values are bound
             "WHERE " + _RECORDED + " AND e.raw_json LIKE '%patch_paths%'").fetchall()
     finally:
         conn.close()
