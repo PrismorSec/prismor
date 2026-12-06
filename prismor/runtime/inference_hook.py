@@ -929,6 +929,8 @@ def evaluate_turn(
 
     all_findings: List[Dict[str, Any]] = []
     blocking: Optional[Dict[str, Any]] = None
+    blocking_event: Optional[Dict[str, Any]] = None
+    blocking_decision: Any = None
 
     for event in fan.events:
         decision = evaluate_tool_call(
@@ -960,7 +962,7 @@ def evaluate_turn(
         # just the first thing — the operator reviewing a block wants the
         # whole picture.
         if blocking is None and decision.blocking is not None:
-            blocking = decision.blocking
+            blocking, blocking_event, blocking_decision = decision.blocking, event, decision
 
     if config.screen_secrets:
         secret_findings = screen_secrets(fan.events)
@@ -997,7 +999,7 @@ def evaluate_turn(
                     f"(rule {blocking.get('ruleId')})\n"
                 )
         if action in ("step_up", "defer") and config.enqueue_approvals:
-            outcome = _enqueue(blocking, session_id=sid)
+            outcome = _enqueue(blocking, session_id=sid, event=blocking_event, decision=blocking_decision)
             verdict.approval_id = outcome.approval_id if outcome else None
             if outcome:  # the user's retry, and an approver already said yes
                 verdict.allow = True
@@ -1030,14 +1032,16 @@ def _map_action(action: str, config: ChannelConfig) -> str:
     return "deny"  # block, and anything unrecognized: enforce means stop
 
 
-def _enqueue(finding: Dict[str, Any], *, session_id: str) -> Any:
+def _enqueue(finding: Dict[str, Any], *, session_id: str,
+             event: Optional[Dict[str, Any]] = None, decision: Any = None) -> Any:
     """Queue a step_up/defer for out-of-band approval. Best-effort by design:
     the turn is already denied, so a failed enqueue costs the user a retry, not
     their safety."""
     try:
         from prismor.runtime.enterprise import approvals
         return approvals.enqueue_step_up(
-            finding, agent=AGENT_ID, session_id=session_id, timeout=1.0,
+            finding, event=event, decision=decision, agent=AGENT_ID,
+            session_id=session_id, timeout=1.0,
         )
     except Exception as exc:
         sys.stderr.write(f"[prismor] inference-hook: approval enqueue failed: {exc}\n")

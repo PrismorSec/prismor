@@ -649,6 +649,7 @@ def make_agent_tool_step_up_finding(
     return {
         "id": f"{session_id}:{rule_id}:{name}:{tool}",
         "ruleId": rule_id,
+        "toolName": tool,
         "action": "step_up",
         "severity": "high",
         "category": "agent-control",  # applies regardless of observe/enforce

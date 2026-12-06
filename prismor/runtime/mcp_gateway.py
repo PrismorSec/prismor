@@ -1627,6 +1627,7 @@ class Gateway:
                     from prismor.runtime.enterprise import approvals as _approvals
                     outcome = _approvals.await_step_up(
                         decision, event=call_event, agent=GATEWAY_AGENT, session_id=self.session_id, tool=name,
+                        agent_name=self.agent_name,
                     )
                     approval_id = getattr(outcome, "approval_id", None)
                     answer = getattr(outcome, "message", "")
