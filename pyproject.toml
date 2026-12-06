@@ -162,10 +162,10 @@ packages = [
 "templates/CLAUDE.md.template" = "prismor/runtime/data/templates/CLAUDE.md.template"
 "prismor/runtime/cloaking/hermes-plugin/plugin.yaml" = "prismor/runtime/data/cloaking/hermes-plugin/plugin.yaml"
 "prismor/runtime/cloaking/hermes-plugin/__init__.py" = "prismor/runtime/data/cloaking/hermes-plugin/__init__.py"
-# Bundle the immunity-agent Claude skill (SKILL.md + its docs/, minus the heavy
-# unreferenced demo.gif) so `prismor setup` can install it into a workspace's
-# .claude/skills/ directory. Files are listed explicitly — a `docs/` directory
-# mapping would drag in demo.gif (force-include ignores wheel `exclude`).
+# Bundle the immunity-agent Claude skill (SKILL.md + its docs/) so `prismor setup`
+# can install it into a workspace's .claude/skills/ directory. Files are listed
+# explicitly — a `docs/` directory mapping would drag in the doc images
+# (force-include ignores wheel `exclude`).
 "SKILL.md" = "prismor/runtime/data/SKILL.md"
 "docs/acp.md" = "prismor/runtime/data/docs/acp.md"
 "docs/agentic-architecture-review.md" = "prismor/runtime/data/docs/agentic-architecture-review.md"
@@ -279,7 +279,7 @@ include = [
     "templates/",
     # Bundled Claude skill — needed in the sdist so the wheel's force-include
     # (build_wheel runs from the unpacked sdist) can find them. Only the .md
-    # files; the heavy unreferenced docs/demo.gif stays out.
+    # files; doc images stay out.
     "SKILL.md",
     "docs/*.md",
     "PYPI.md",

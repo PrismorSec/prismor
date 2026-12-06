@@ -57,16 +57,6 @@ def read_stdin_text() -> str:
     return decode_bytes(buf.read())
 
 
-def force_utf8_stdio() -> None:
-    """Make stdout/stderr UTF-8 (``replace`` on error) so printing non-ASCII
-    never raises UnicodeEncodeError under cp1252 or a redirect."""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
-        except Exception:
-            pass
-
-
 def replace_retry(src: Any, dst: Any, attempts: int = 40, delay: float = 0.01) -> None:
     """``os.replace`` that retries on Windows sharing violations
     (WinError 5 / 32 while another process holds the target)."""

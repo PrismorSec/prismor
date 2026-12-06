@@ -219,10 +219,6 @@ def _drop_line_comments(command: str) -> str:
     return _LINE_COMMENT.sub(blank, command)
 
 
-def local_text_main() -> None:
-    sys.stdout.write(local_text(sys.stdin.read()))
-
-
 _CMD_SEP = {"&&", "||", ";", "|", "&", "\n", "(", ")", "|&", ";;"}
 UNKNOWN = "?"
 _PUNCT = ";&|()<>\n"
@@ -447,11 +443,6 @@ def candidate_paths(command: str, cwd: str) -> List[str]:
             if path not in seen:
                 seen.append(path)
     return seen
-
-
-def candidate_paths_main() -> None:
-    cwd = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
-    sys.stdout.write("\n".join(candidate_paths(sys.stdin.read(), cwd)))
 
 
 # ── which env files a Bash command READS ────────────────────────────────────

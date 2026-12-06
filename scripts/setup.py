@@ -128,12 +128,6 @@ def term_width():
     except Exception:
         return 80
 
-def term_height():
-    try:
-        return os.get_terminal_size().lines
-    except Exception:
-        return 24
-
 def render(lines):
     """Clear screen and draw all lines at once."""
     buf = "\033[H\033[J" + HIDE  # cursor home, clear to end, hide cursor

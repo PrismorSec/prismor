@@ -29,8 +29,8 @@ jobs:
         # the published policy schema against the runtime settings.
         run: python3 -m pip install --quiet pytest cryptography "PyJWT[crypto]>=2.8" jsonschema
       - name: Verify integration registry
-        # Catches registry.yaml drift vs SURFACES/BLOCKING enums and matrix sync
-        # (see TODO.md: verify_registry.sh in CI). Needs PyYAML for the YAML load path.
+        # Catches registry.yaml drift vs SURFACES/BLOCKING enums and matrix sync.
+        # Needs PyYAML for the YAML load path.
         run: |
           python3 -m pip install --quiet pyyaml
           bash scripts/verify_registry.sh
