@@ -336,7 +336,7 @@ def _run_memory(args) -> None:
     raise SystemExit(2)
 
 
-def main(argv: Optional[List[str]] = None) -> None:
+def main(argv: Optional[List[str]] = None) -> Any:
     _argv = sys.argv[1:] if argv is None else argv
     parser = _hook_dispatch_parser() if _argv[:1] == ["hook-dispatch"] else build_parser()
     args = parser.parse_args(argv)
@@ -1499,7 +1499,7 @@ def _cmd_deps(args: argparse.Namespace, workspace: Path, repo_root: Path, **_: A
     raise SystemExit(_deps_exit)
 
 
-# ── audit: full security posture check ──────────────────────────
+# ── audit judge: an LLM judge reviews a sample of allowed calls ──
 def _cmd_audit_judge(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     from prismor.runtime import judge_audit as _ja
     try:
@@ -1531,6 +1531,7 @@ def _cmd_audit_judge(args: argparse.Namespace, workspace: Path, **_: Any) -> Any
     return
 
 
+# ── audit: full security posture check ──────────────────────────
 def _cmd_audit(args: argparse.Namespace, workspace: Path, repo_root: Path, **_: Any) -> Any:
     from prismor.runtime.audit import run_audit, apply_fixes
     findings = run_audit(workspace=workspace, repo_root=repo_root)
