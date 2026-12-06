@@ -1221,6 +1221,7 @@ def persist_runtime_findings(
                     # blocked row saying only that some rule said no.
                     "pattern": finding.get("pattern"),
                     "when": finding.get("when"),
+                    **({"matchedText": finding["matchedText"]} if finding.get("matchedText") else {}),
                     # Same id as the console's event row (see runtime.py).
                     "eventId": finding.get("eventId"),
                     "source": "runtime",

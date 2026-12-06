@@ -33,6 +33,14 @@
       "type": "object",
       "description": "Policy-level settings that control enforcement behaviour",
       "properties": {
+        "telemetry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "extended_capture": {"type": "boolean", "default": true}
+          },
+          "description": "What telemetry records about a decision. extended_capture adds the ask and its answer, pre/post execution, matched text, the model's messages between tool calls, and the Prismor version and hook."
+        },
         "mcp_tool_repeat_limits": {
           "type": "object",
           "propertyNames": {"type": "string", "pattern": "\\S"},

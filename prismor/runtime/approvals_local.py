@@ -252,6 +252,21 @@ def consume(fp: str, call_id: str = "", hook_scope: str = "") -> Optional[Dict[s
     return None
 
 
+def peek(fp: str, call_id: str = "", hook_scope: str = "") -> bool:
+    """Whether :func:`consume` would let this call through. Spends nothing."""
+    try:
+        reqs = json.loads(path().read_text(encoding="utf-8")).get("requests") or {}
+    except (OSError, ValueError, AttributeError):
+        return False
+    now = time.time()
+    return any(
+        r.get("fp") == fp and (
+            (r.get("status") == "approved" and now <= float(r.get("valid_until", 0)))
+            or (r.get("status") == "used" and _same_call_used(
+                {**r, "used_scopes": list(r.get("used_scopes") or [])}, call_id, hook_scope, now)))
+        for r in reqs.values())
+
+
 def request(fp: str, *, agent: str, session_id: str, finding: Dict[str, Any],
             summary: str, waiting_seconds: int = 0, workspace: str = "",
             tool: str = "", call_id: str = "", hook_scope: str = "") -> Dict[str, Any]:

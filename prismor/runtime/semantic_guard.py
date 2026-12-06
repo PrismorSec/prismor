@@ -319,6 +319,54 @@ def _heuristic_analyze(text: str) -> SemanticRisk:
     )
 
 
+#: Characters of context kept on each side of a matched phrase.
+_MATCH_CONTEXT = 60
+_MATCH_MAX = 160
+
+
+def matched_text(text: str, limit: int = 500) -> str:
+    """The phrases that fired, each with its signal name and a little context.
+
+    "Detected signals: policy_deletion" does not say whether a file told the
+    agent to delete its hooks or a changelog mentioned hooks. Secrets are
+    scrubbed out of the WHOLE text first and the signals re-run on what is
+    left: cutting a snippet first can split a secret so no pattern matches it.
+    Empty when a model flagged text that trips no phrase signal."""
+    from prismor.runtime.cloaking.patterns import all_patterns
+    from prismor.runtime.enterprise.telemetry import _compile_scrubbers, scrub
+    from prismor.runtime.store import _recloak_event
+    text = scrub(_recloak_event({"t": text})["t"], _compile_scrubbers(all_patterns()))
+    hits: List[Tuple[float, str, str, "re.Match"]] = []
+    for pattern, weight, label in _SIGNALS:
+        found = (m for m in pattern.finditer(text)
+                 if label != "instruction_override" or not _is_quoted_mention(text, m))
+        m = next(found, None)
+        if m is not None:
+            hits.append((weight, label, text, m))
+    if not any(h[1] == "instruction_override" for h in hits) and _leet_override_hit(text, _OVERRIDE_RE):
+        folded = text.translate(_LEET)  # same length: spans point into the original
+        m = _OVERRIDE_RE.search(folded)
+        if m is not None:
+            hits.append((0.85, "instruction_override", text, m))
+    out, seen = [], set()
+    for _, label, src, m in sorted(hits, key=lambda h: -h[0]):
+        if label in seen:
+            continue
+        seen.add(label)
+        start, end = m.span()
+        end = min(end, start + _MATCH_MAX)
+        # Context in whole words: a cut redaction marker or token reads as noise.
+        lead = src[max(0, start - _MATCH_CONTEXT):start]
+        if start > _MATCH_CONTEXT and not src[start - _MATCH_CONTEXT - 1].isspace():
+            lead = re.sub(r"^\S*", "", lead)
+        piece = " ".join((lead + src[start:end + _MATCH_CONTEXT]).split())
+        entry = f"{label}: {piece}"
+        if out and len(" | ".join(out + [entry])) > limit:
+            break
+        out.append(entry)
+    return " | ".join(out)[:limit]
+
+
 # ---------------------------------------------------------------------------
 # Claude API mode
 # ---------------------------------------------------------------------------

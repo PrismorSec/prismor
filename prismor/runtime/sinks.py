@@ -603,6 +603,8 @@ def _dropped_record(drops: Dict[str, Any], device_id: Any) -> Dict[str, Any]:
         "redacted": True,
         "detail": {"dropped": count, "first_ts": first, "last_ts": last},
     }
+    from prismor.runtime.enterprise.capture import stamp_version
+    stamp_version([rec])
     _seal(rec)
     return rec
 
@@ -704,7 +706,10 @@ def _dispatch_prismor(
 
     timeout = float(cfg.get("timeout_seconds", 6))
     try:
-        if any(r.get("verdict") == "blocked" for r in records):
+        # The finding counts too: under extended capture an ask or a hit found
+        # after the call ran is not recorded as "blocked", and is still an alert.
+        if (any(r.get("verdict") == "blocked" for r in records)
+                or any(_telemetry._verdict(f) == "blocked" for f in findings)):
             upload_telemetry(records, timeout=timeout)
         else:
             _spool.append(records)
@@ -774,6 +779,8 @@ def upload_telemetry(
     from prismor.runtime.enterprise import identity as _identity
     from prismor.runtime.enterprise import telemetry_spool as _spool
 
+    from prismor.runtime.enterprise.capture import stamp_version
+    stamp_version(records)
     ident = _identity.load_identity()
     if not ident and records and _identity.keyless_identity() is not None:
         _spool.append(records)  # system install: `prismor system-sync` uploads it

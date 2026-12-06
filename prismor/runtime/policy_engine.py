@@ -2391,6 +2391,11 @@ class PolicyEngine:
         _mcp_action = str(settings.get("mcp_transport_action", "warn")).lower()
         self.mcp_transport_action = _mcp_action if _mcp_action in ("warn", "block", "log") else "warn"
 
+        # settings.telemetry.extended_capture (on by default): what telemetry
+        # records about a decision. Never affects one.
+        from prismor.runtime.enterprise import capture as _capture
+        self.extended_capture = _capture.enabled(settings.get("telemetry"))
+
         # Hybrid semantic prompt-injection layer (opt-in).
         sg = settings.get("semantic_guard") or {}
         if isinstance(sg, dict):
@@ -4085,9 +4090,14 @@ class PolicyEngine:
         reason = getattr(risk, "reason", "")
         sem_cat = getattr(risk, "category", "unknown")
         evidence = f"category={sem_cat} score={score:.2f} reason={reason}"
+        matched = ""
+        if getattr(self, "extended_capture", False):
+            from prismor.runtime.semantic_guard import matched_text
+            matched = matched_text(text)
         # True only when an LLM judge answered; a heuristic-only verdict is a
         # keyword hit, not a judgement (taint marking keys off this).
         return {
+            **({"matchedText": matched} if matched else {}),
             "id": prefixed_id,
             "severity": severity,
             "category": category,

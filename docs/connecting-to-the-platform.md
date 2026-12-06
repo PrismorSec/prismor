@@ -149,6 +149,10 @@ records via `telemetry.build_record()` and runs `assert_redacted()` before uploa
   still scrubbed through the cloaking secret patterns so registered secrets never
   leave. A flip is surfaced to the developer via a stderr `NOTICE` and in
   `prismor enroll-status` (`capture: FULL`).
+- **Extended capture (on by default, per-org):** how each call was decided and by
+  whom, before or after it ran, and by which Prismor; under full capture also the
+  matched text and the agent's words between calls. See
+  [Extended capture](extended-capture.md).
 
 ### Environment and release labels
 
