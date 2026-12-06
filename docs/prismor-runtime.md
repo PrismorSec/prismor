@@ -132,6 +132,13 @@ and `action: step_up` on the rule to require approval. `npm pack`, help and
 explicit dry runs stay quiet. In `npm publish --dry-run && npm publish`, the
 second command requires approval. The rule reads options from the command line.
 
+### Approval before publishing a Ruby gem
+
+`gem-push` warns on explicit `gem push` commands, including pushes to a custom host.
+Set `mode: enforce` and `action: step_up` to require approval. Building a gem or
+showing help stays quiet. In `gem push --help && gem push pkg/example.gem`, only
+the second command triggers the rule.
+
 ### Custom guardrails for MCP tools
 
 Say you want a human to sign off before the agent merges a PR through the GitHub MCP, and you want the production database MCP off-limits entirely. Write a rule with the `mcp` event type and Prismor gates the call before it runs:

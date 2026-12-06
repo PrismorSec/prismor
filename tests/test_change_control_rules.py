@@ -13,6 +13,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from prismor.runtime.policy_engine import PolicyEngine
 
 HITS = {
+    "gem-push": [
+        "gem push pkg/example.gem",
+        'gem push --host https://gems.example "pkg/my gem.gem"',
+    ],
     "git-reset-hard": [
         "git reset --hard",
         "git reset --hard HEAD~3",
@@ -122,6 +126,11 @@ HITS = {
 }
 
 MISSES = {
+    "gem-push": [
+        "gem build example.gemspec", "gem help push", "gem push pkg/example.gem -h",
+        "gem push --host https://gems.example",
+        "git commit -m 'release: build && gem push pkg/example.gem'",
+    ],
     "git-reset-hard": [
         "git reset --soft HEAD~1", "git reset HEAD file.txt", "git reset --mixed",
         'git commit -m "never git reset --hard"', "git status", "git reset --hard-ish",
@@ -266,11 +275,12 @@ class ChangeControlRules(unittest.TestCase):
 
 
 @pytest.mark.parametrize("rule,command,safe_command", [
+    ("gem-push", "gem push --help && gem push pkg/example.gem", "gem push --help"),
     ("git-clean-force", "git clean -fdx", "git clean -ndx"),
     ("git-stash-delete", "git stash clear", "git stash list"),
     ("git-branch-force-delete", "git branch -D topic", "git branch -d topic"),
 ])
-def test_git_work_loss_approval_is_opt_in(tmp_path, rule, command, safe_command):
+def test_change_control_approval_is_opt_in(tmp_path, rule, command, safe_command):
     from prismor.runtime.runtime import evaluate_tool_call
 
     event = {"type": "shell", "agent_event": "PreToolUse", "command": command,
