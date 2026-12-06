@@ -59,6 +59,36 @@ def _key_path() -> Path:
 
 _MAC_FIELDS = ("schema", "paused", "hard", "at", "until", "reason", "by")
 
+# A floor lift in a signed marker ends here at the latest, even when the pause
+# itself is indefinite: `resume` deletes the marker, but a same-user writer that
+# kept a copy could put it back, and only a signed end date bounds that.
+FLOOR_LIFT_MAX_SECONDS = 86400
+
+
+def needs_password() -> bool:
+    """True when a new local marker must be signed with the unlock password.
+
+    That is once the unlock credential has a signing key, the same switch
+    grants and floor-off entries use, so a same-user writer that can read the
+    HMAC key can no longer forge a pause. A system install keeps the HMAC:
+    root writes the marker into a directory the user cannot write.
+    """
+    from prismor.runtime import system_install, unlock
+    if system_install.is_system_managed():
+        return False
+    try:
+        return unlock.trusted_public_key() is not None
+    except Exception:
+        return False
+
+
+def _signed_body(record: Dict[str, Any]) -> Dict[str, Any]:
+    body = {k: record.get(k) for k in _MAC_FIELDS}
+    for k in ("floor", "floor_until"):
+        if k in record:
+            body[k] = record.get(k)
+    return body
+
 
 def _existing_key() -> Optional[bytes]:
     """The pause MAC key, or None. Never creates one (a missing key means an
@@ -178,11 +208,12 @@ def lifts_block(state: Optional[Dict[str, Any]], blocking: Dict[str, Any]) -> bo
 
 
 def set_paused(duration_seconds: Optional[int] = None, reason: str = "", by: str = "", hard: bool = False,
-               floor: bool = False) -> Dict[str, Any]:
+               floor: bool = False, password: str = "") -> Dict[str, Any]:
     """Write the pause marker. ``hard=True`` (from `prismor pause-hard`) pauses
     indefinitely; otherwise defaults to 24h unless ``duration_seconds`` overrides
     it. Enforcement only — observe-mode screening/telemetry stays on regardless.
-    Returns the record written."""
+    When :func:`needs_password`, the marker is signed with ``password`` and a
+    wrong or missing one raises PermissionError. Returns the record written."""
     now = _now()
     if hard:
         until = None
@@ -200,7 +231,13 @@ def set_paused(duration_seconds: Optional[int] = None, reason: str = "", by: str
     if floor:
         # `prismor pause --hard`: floor rules are lifted too (see lifts_floor).
         record["floor"] = True
-    record["mac"] = _mac(record, _ensure_key())
+    if needs_password():
+        from prismor.runtime import unlock
+        if floor:
+            record["floor_until"] = min(until or float("inf"), now + FLOOR_LIFT_MAX_SECONDS)
+        record["sig"] = unlock.sign(_signed_body(record), password)
+    else:
+        record["mac"] = _mac(record, _ensure_key())
     from prismor.runtime import system_install
     system_install.write_shared(pause_path(), json.dumps(record, indent=2))
     return record
@@ -263,6 +300,20 @@ def _read_raw() -> Optional[Dict[str, Any]]:
     # A hand-written {"paused": true} used to skip the deny. Only a marker
     # set_paused signed with pause.key counts. A missing or swapped key does
     # not: we never create the key on read.
+    if needs_password():
+        # Once the unlock key exists only its signature counts: the HMAC key
+        # sits beside the marker, readable by the same user that could forge.
+        from prismor.runtime import unlock
+        pub = unlock.trusted_public_key()
+        if not pub or not unlock.signature_ok(_signed_body(data), data.get("sig"), pub):
+            return None
+        try:
+            floor_live = _now() < float(data.get("floor_until"))
+        except (TypeError, ValueError):
+            floor_live = False
+        if data.get("floor") and not floor_live:
+            data = {k: v for k, v in data.items() if k != "floor"}
+        return data
     key = _existing_key()
     mac = data.get("mac")
     if key is None or not isinstance(mac, str):
@@ -362,8 +413,9 @@ def active_state() -> Optional[Dict[str, Any]]:
         if rec is not None and rec.get("floor") is True:
             merged = dict(org)
             merged["local_floor"] = True
-            if rec.get("until") is not None:
-                merged["local_floor_until"] = rec.get("until")
+            floor_end = rec.get("floor_until", rec.get("until"))
+            if floor_end is not None:
+                merged["local_floor_until"] = floor_end
             return merged
         return org
 

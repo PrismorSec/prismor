@@ -55,13 +55,26 @@ MAX_WINDOW_SECONDS = 3600
 _NEVER_LIFTED_RULE_IDS = frozenset({"audit-trail-tampering"})
 _NEVER_LIFTED_TARGETS = re.compile(
     r"unlock(-grant)?\.json|pause\.(key|json)|identity\.json|receipt_signing_key"
-    r"|telemetry_chain\.json|\.prismor/audit\b"
+    r"|telemetry_chain\.json|\.prismor/audit\b",
+    re.IGNORECASE,  # the rule matches case-blind, and so does a macOS path
 )
 
 
-def may_lift(rule_id: str, text: str) -> bool:
-    """True when an open window may lift this self-protection block."""
-    return rule_id not in _NEVER_LIFTED_RULE_IDS and not _NEVER_LIFTED_TARGETS.search(text or "")
+def may_lift(rule_id: str, command: str = "", path: str = "", evidence: str = "") -> bool:
+    """True when an open window may lift this self-protection block.
+
+    Checked on the call's command and path in every spelling the engine
+    matches (split quotes, homoglyphs, ANSI-C, any case), so a window never
+    lifts a respelled read of what it must never lift.
+    """
+    if rule_id in _NEVER_LIFTED_RULE_IDS:
+        return False
+    from prismor.runtime.policy_engine import _dequote_shell, _fold_confusables
+    spellings = []
+    for text in (path or "", command or "", evidence or ""):
+        folded = _fold_confusables(text)
+        spellings += [text, folded, _dequote_shell(text) or "", _dequote_shell(folded) or ""]
+    return not any(_NEVER_LIFTED_TARGETS.search(t) for t in spellings if t)
 
 # scrypt, not a bare SHA-256: this is a human-chosen password, and the file it
 # lives in is readable by anything running as the user. Cost parameters are the

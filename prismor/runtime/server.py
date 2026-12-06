@@ -571,6 +571,7 @@ def _runtime_state() -> Dict[str, Any]:
         # An org pause can't be lifted from here, same as `prismor resume`.
         "paused_by_org": bool(state) and (_pause.org_state() or {}).get("paused") is True,
         "paused_until": state.get("until"),
+        "pause_needs_password": _pause.needs_password(),
     }
 
 
@@ -1349,8 +1350,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": msg}, status=401)
                 return
             unlock.ensure_signing_key(password)
-            floor_off.turn_off(rule_id, by=os.environ.get("USER", ""), password=password)
-            self._send_json({"ok": True, "rule": rule_id, "off": True})
+            entry = floor_off.turn_off(rule_id, by=os.environ.get("USER", ""), password=password)
+            self._send_json({"ok": True, "rule": rule_id, "off": True, "until": entry.get("until")})
             return
 
         # POST /api/vault {name, value, agents?} adds or replaces a secret;
@@ -1390,7 +1391,18 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "invalid JSON"}, status=400)
                 return
             if body.get("paused"):
-                _pause.beat(agent="claude", state=_pause.set_paused(reason="paused from the dashboard"))
+                password = str(body.get("password") or "")
+                try:
+                    if _pause.needs_password():
+                        from prismor.runtime import unlock as _unlock
+                        ok, msg = _unlock.verify(password)  # counts toward the lockout
+                        if not ok:
+                            raise PermissionError(msg)
+                    rec = _pause.set_paused(reason="paused from the dashboard", password=password)
+                except PermissionError as exc:
+                    self._send_json({"error": str(exc)}, status=401)
+                    return
+                _pause.beat(agent="claude", state=rec)
             elif _pause.clear_paused():
                 _pause.beat_resumed(agent="claude")
             self._send_json(_runtime_state())
