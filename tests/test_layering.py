@@ -14,7 +14,7 @@ RUNTIME = Path(__file__).resolve().parent.parent / "prismor" / "runtime"
 # layer, or host it: hookd runs cli.main in a warm process).
 CLI_LAYER = {"cli", "immunity_cli", "setup_wizard", "hookd"}
 
-ENTRY_PATHS = {"cli", "hooks", "runtime", "proxy", "mcp_gateway", "acp_proxy", "inference_hook", "server"}
+ENTRY_PATHS = {"cli", "hook_dispatch", "hooks", "runtime", "proxy", "mcp_gateway", "acp_proxy", "inference_hook", "server"}
 
 # Decision, detection and storage modules: nothing here may import an entry path.
 LOWER = {

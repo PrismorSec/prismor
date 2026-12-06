@@ -199,7 +199,7 @@ class HookDispatchForSubagents(unittest.TestCase):
         from prismor.runtime import cli
         with mock.patch("prismor.runtime.enterprise.telemetry_spool.clear_backoff") as clear, \
              mock.patch("prismor.runtime.enterprise.heartbeat.maybe_flush") as flush, \
-             mock.patch("prismor.runtime.cli.evaluate_tool_call") as evaluate, \
+             mock.patch("prismor.runtime.hook_dispatch.evaluate_tool_call") as evaluate, \
              mock.patch("sys.stdin", new=__import__("io").StringIO(json.dumps(
                  {"hook_event_name": "SessionEnd", "session_id": "s9", "cwd": str(self.ws)}))), \
              mock.patch.dict(os.environ, {"PRISMOR_HOME": str(self.root / "home" / ".prismor")}):

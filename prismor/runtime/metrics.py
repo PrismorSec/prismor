@@ -2,7 +2,7 @@
 
 Every number reported here is read back out of the session store rather than
 counted in memory. That is deliberate: the hook dispatcher
-(`prismor/runtime/cli.py`) runs as a short-lived process per tool call, so a
+(`prismor/runtime/hook_dispatch.py`) runs as a short-lived process per tool call, so a
 counter it incremented would die with the hook and never reach the long-lived
 `serve` process that answers the scrape. The store is the only state the two
 share.
