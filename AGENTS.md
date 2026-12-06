@@ -123,7 +123,6 @@ Prismor uses a **YAML-based policy engine**. All detection rules, enforcement se
 | `prismor/runtime/hooks.py` | IDE hook installation and event normalization for the 17 agents in `_SUPPORTED_AGENTS` (Claude, Cursor, Windsurf, Codex, Copilot, Gemini, Antigravity, OpenCode, …) |
 | `prismor/runtime/store.py` | SQLite + JSONL session storage |
 | `prismor/runtime/feed.py` | Correlates findings with threat advisories |
-| `prismor/runtime/policies.py` | Legacy hardcoded patterns — kept for backward compat with tests only |
 
 **Policy loading order:**
 

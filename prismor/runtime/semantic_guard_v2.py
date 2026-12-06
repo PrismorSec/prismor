@@ -751,13 +751,6 @@ def _batch_analyze_ex(windows: List[str], heuristic_score: float, signals: List[
     return verdicts, False
 
 
-def _batch_analyze(windows: List[str], heuristic_score: float, signals: List[str],
-                   cli: str, model: str, provider: str) -> List[SemanticRisk]:
-    """Judge every window of a long text in ONE CLI call."""
-    verdicts, _ = _batch_analyze_ex(windows, heuristic_score, signals, cli, model, provider)
-    return verdicts
-
-
 def _cache_path() -> Optional[str]:
     try:
         from prismor.runtime.store import prismor_home
@@ -854,7 +847,7 @@ class SemanticGuardV2:
             if is_enrolled():
                 provider = "prismor"
         self._low, self._high = low_threshold, high_threshold
-        # Every window of a text travels in one call now (see _batch_analyze), so a
+        # Every window of a text travels in one call now (see _batch_analyze_ex), so a
         # CLI judge no longer pays per window and gets the same budget as the rest.
         # The cap it used to have quietly hid anything past 6000 characters.
         self._max_windows = 8

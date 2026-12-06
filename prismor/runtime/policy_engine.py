@@ -2,7 +2,7 @@
 
 Loads detection rules from default_policy.yaml, merges with project-level
 overrides from .prismor/policy.yaml, compiles regex patterns, and
-evaluates events. Replaces the hardcoded patterns in policies.py.
+evaluates events.
 """
 from __future__ import annotations
 

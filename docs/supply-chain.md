@@ -2,7 +2,7 @@
 
 Prismor wraps your package manager so every install is evaluated before it runs. The `prismor` CLI intercepts the command, scores each package against live threat intelligence, then either passes through to the real package manager or blocks with a reason.
 
-See [LLM_FRAMEWORK_COVERAGE.md](../LLM_FRAMEWORK_COVERAGE.md) for which LLM app frameworks/libraries (LangChain, CrewAI, Langfuse, etc.) currently have NVD advisory tracking and typosquat protection.
+See [LLM frameworks without a runtime adapter](#llm-frameworks-without-a-runtime-adapter) for which LLM app frameworks and libraries have NVD advisory tracking and typosquat protection.
 
 ---
 
@@ -302,3 +302,35 @@ supplychain/scoring/engine.py        - additive signal scoring → allow/warn/bl
 ```
 
 The `prismor` binary at the repo root is a thin shebang wrapper over `supplychain/cli.py`. Non-install commands (`npm run build`, `pip freeze`, etc.) skip evaluation entirely and exec directly.
+
+## LLM frameworks without a runtime adapter
+
+For frameworks with no runtime adapter, coverage comes from two mechanisms in `supplychain/` and `pipeline/`:
+
+- **Vulnerability lookups at install time.** `prismor supplychain <pm> install <pkg>` checks the version being installed against OSV and the signed IOC feed. `pipeline/fetch_nvd_intel.py` also tracks NVD CVEs for the names in its `KEYWORDS` list.
+- **Typosquat checks** (`supplychain/scoring/typosquat.py`): an install name that is a near-miss of a popular package is flagged.
+
+| Framework | NVD keyword | Typosquat target (PyPI) |
+|---|---|---|
+| LlamaIndex | ✅ | ✅ `llama-index` |
+| AutoGen (classic) | ✅ | ✅ `pyautogen` |
+| smolagents | ✅ | ✅ `smolagents` |
+| Haystack | ✅ | ✅ `haystack-ai` |
+| LiteLLM | — | ✅ `litellm` |
+| Instructor | ✅ | ✅ `instructor` |
+| DSPy | ✅ | ✅ `dspy` |
+| Mirascope | ✅ | ✅ `mirascope` |
+| Ollama | ✅ | ✅ `ollama` |
+| Amazon Bedrock | ✅ | ✅ `boto3` |
+| Langflow | ✅ | ✅ `langflow` |
+| Promptfoo | ✅ | ✅ `promptfoo` |
+| Gradio | ✅ | ✅ `gradio` |
+| Flowise, Dify, OpenWebUI, LobeChat | ✅ | — (usually self-hosted, not installed with pip/npm) |
+| Vapi, Inferable | ✅ | — (hosted platforms) |
+| Goose | ✅ | — (ships as a binary) |
+
+CrewAI, LangChain and Mastra have supply-chain coverage on top of their adapters; the two layers are independent.
+
+**Deliberately not added:** `ai` (the Vercel AI SDK's npm package name) and `@mastra/core` are not typosquat targets. Both reduce to a 2–4 character comparison string (`ai`, `core`) after the scope is stripped, and checking names that short would flag many unrelated legitimate packages.
+
+Runtime adapters (LangChain, CrewAI, OpenAI Agents and the rest) are covered in [frameworks-overview.md](frameworks-overview.md).

@@ -63,7 +63,6 @@ Some parts of this repo are security-critical or machine-generated. Changes ther
 **Handle with care:**
 
 - [`prismor/runtime/cloaking/`](./prismor/runtime/cloaking/) — the secret-prevention layer. Never print, log, serialize, or narrate a real secret value. Use the `@@SECRET:<name>@@` placeholder form in code, tests, examples, and prose. Hook scripts are pure bash + `jq`; keep Python out of the hot path. Read [the cloaking README](./prismor/runtime/cloaking/README.md) before touching it.
-- [`prismor/runtime/policies.py`](./prismor/runtime/policies.py) — legacy hardcoded patterns, kept only for backward compatibility with tests. Do not add to it.
 - Security guidance in markdown is **product logic**, not documentation. `SKILL.md`, `AGENTS.md`, and `docs/` are consumed by agents. Keep them consistent with runtime behavior.
 
 **Never:**
