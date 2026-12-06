@@ -13,6 +13,11 @@ the key is anchored under root (``prismor unlock --harden``) that holds
 against a same-user writer too; before that, the hook is the boundary.
 Credentials from before signing still use the old whole-file MAC.
 
+Signed entries expire (``TTL_SECONDS``). ``turn_on`` deletes an entry, but a
+same-user writer that kept a copy could write it back, and nothing local can
+tell the copy from the original. An expiry is the one bound that holds: a
+replayed entry dies on the date it was signed with.
+
 Never honored for the self-protection rules (an agent free to rewrite Prismor's
 policy makes every other setting meaningless; ``prismor unlock`` covers the
 one-off case) or on an org-managed workspace, where the floor is the org's.
@@ -30,6 +35,9 @@ from prismor.runtime import unlock
 
 _SCHEMA = "prismor.floor-off.v1"
 
+# ponytail: fixed 30 days; make it a turn_off argument if people want longer.
+TTL_SECONDS = 30 * 86400
+
 
 def path() -> Path:
     return unlock.prismor_home() / "floor-off.json"
@@ -41,7 +49,13 @@ def _mac(rules: Dict[str, Any], key: bytes) -> str:
 
 
 def _entry_payload(rule_id: str, entry: Dict[str, Any]) -> Dict[str, Any]:
-    return {"schema": _SCHEMA, "rule": rule_id, "at": entry.get("at"), "by": entry.get("by")}
+    return {"schema": _SCHEMA, "rule": rule_id, "at": entry.get("at"), "by": entry.get("by"),
+            "until": entry.get("until")}
+
+
+def _unexpired(entry: Dict[str, Any]) -> bool:
+    until = unlock._parse_iso(entry.get("until"))
+    return until is not None and unlock._now() < until
 
 
 def _load() -> Dict[str, Any]:
@@ -57,7 +71,8 @@ def _load() -> Dict[str, Any]:
     pub = unlock.trusted_public_key()
     if pub is not None:
         return {rid: e for rid, e in rec["rules"].items()
-                if isinstance(e, dict) and unlock.signature_ok(_entry_payload(rid, e), e.get("sig"), pub)}
+                if isinstance(e, dict) and _unexpired(e)
+                and unlock.signature_ok(_entry_payload(rid, e), e.get("sig"), pub)}
     key = unlock._grant_key()
     if not key or not hmac.compare_digest(str(rec.get("mac") or ""), _mac(rec["rules"], key)):
         return {}
@@ -82,7 +97,7 @@ def active_ids() -> Set[str]:
         return set()
 
 
-def turn_off(rule_id: str, by: str = "", *, password: str = "") -> None:
+def turn_off(rule_id: str, by: str = "", *, password: str = "") -> Dict[str, Any]:
     """Record ``rule_id`` as off. With a signing key in place the entry is
     signed with ``password`` (PermissionError if it's wrong)."""
     from prismor.runtime.policy_engine import is_self_protection_rule
@@ -91,9 +106,11 @@ def turn_off(rule_id: str, by: str = "", *, password: str = "") -> None:
     rules = _load()
     entry: Dict[str, Any] = {"at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "by": by[:120]}
     if unlock.trusted_public_key() is not None:
+        entry["until"] = unlock._iso(unlock._now() + TTL_SECONDS)
         entry["sig"] = unlock.sign(_entry_payload(rule_id, entry), password)
     rules[rule_id] = entry
     _save(rules)
+    return entry
 
 
 def turn_on(rule_id: str) -> None:

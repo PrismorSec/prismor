@@ -1013,7 +1013,13 @@ def main(argv: Optional[List[str]] = None) -> None:
     if args.command in ("pause", "pause-hard"):
         from prismor.runtime import pause as _pause
         _floor = bool(getattr(args, "hard", False))
-        refused = _pause_refusal(args.command, workspace, floor=_floor)
+        _typed: Dict[str, str] = {}
+        refused = _pause_refusal(args.command, workspace, floor=_floor, typed=_typed)
+        if not refused and _pause.needs_password() and not _typed.get("password"):
+            # An unlock window lets the agent in without the password, but a
+            # pause is signed with it now, so a person has to type it.
+            refused = (f"prismor {args.command} needs the unlock password typed at a terminal; "
+                       "an unlock window can't sign a pause. Ask the user to run it.")
         if refused:
             print(refused)
             raise SystemExit(1)
@@ -1038,7 +1044,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         except Exception:
             pass
         rec = _pause.set_paused(duration_seconds=duration_s, reason=getattr(args, "reason", "") or "", by=by, hard=hard,
-                                floor=_floor)
+                                floor=_floor, password=_typed.get("password", ""))
         # Fire one heartbeat now so the console flips to "paused" within ~30s.
         try:
             _pause.beat(agent="claude", state=rec)
@@ -1048,6 +1054,9 @@ def main(argv: Optional[List[str]] = None) -> None:
         print(f"  {_color('⏸  Prismor paused', _YELLOW)} — policy enforcement is off; observe-mode screening keeps running.")
         if _floor:
             print(f"  {_color(_pause.HARD_NOTE, _YELLOW)}")
+            if rec.get("floor_until") and rec.get("floor_until") != rec.get("until"):
+                _fu = datetime.fromtimestamp(float(rec["floor_until"])).strftime("%H:%M")
+                print(f"  {_color('Floor rules come back at ' + _fu + ' (24h at most); the pause itself stays.', _DIM)}")
         else:
             print(f"  {_pause.FLOOR_NOTE} To lift them too: prismor pause --hard")
         if rec.get("until"):
@@ -2711,10 +2720,9 @@ def main(argv: Optional[List[str]] = None) -> None:
             try:
                 from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS
                 _rid = str(blocking.get("ruleId") or "")
-                _target = " ".join(str(x or "") for x in (
-                    blocking.get("evidence"), event.get("command"), event.get("path")))
                 from prismor.runtime import unlock as _unlock
-                if (_rid in _SELF_PROTECTION_RULE_IDS and _unlock.may_lift(_rid, _target)
+                if (_rid in _SELF_PROTECTION_RULE_IDS
+                        and _unlock.may_lift(_rid, str(event.get("command") or ""), str(event.get("path") or ""))
                         and _unlock.is_open(_unlock_ws)):
                     _left = _unlock.remaining_seconds(_unlock_ws)
                     sys.stderr.write(
@@ -7824,7 +7832,8 @@ def _policy_test(workspace: Path, test_file: Optional[str] = None, policy_file: 
         raise SystemExit(1)
 
 
-def _pause_refusal(command: str, workspace: Path, floor: bool = False) -> Optional[str]:
+def _pause_refusal(command: str, workspace: Path, floor: bool = False,
+                   typed: Optional[Dict[str, str]] = None) -> Optional[str]:
     """Why `prismor pause`/`pause-hard` may not run here, or None.
 
     Pausing turns enforcement off for every agent on the machine, so it gets
@@ -7858,7 +7867,10 @@ def _pause_refusal(command: str, workspace: Path, floor: bool = False) -> Option
         if not _unlock.is_configured():
             return ("prismor pause --hard needs the unlock password, and none is set.\n"
                     "Set one first: prismor unlock --set-password")
-        ok, msg = _unlock.verify(getpass.getpass("Prismor unlock password (lifts floor rules): "))
+        pw = getpass.getpass("Prismor unlock password (lifts floor rules): ")
+        ok, msg = _unlock.verify(pw)
+        if ok and typed is not None:
+            typed["password"] = pw
         return None if ok else msg
     try:
         if _unlock.remaining_seconds(workspace):
@@ -7869,9 +7881,12 @@ def _pause_refusal(command: str, workspace: Path, floor: bool = False) -> Option
         return (f"prismor {command} needs a terminal — run it yourself, not through an agent.\n"
                 "(An agent may pause only inside an open `prismor unlock` window.)")
     if _unlock.is_configured():
-        ok, msg = _unlock.verify(getpass.getpass("Prismor unlock password: "))
+        pw = getpass.getpass("Prismor unlock password: ")
+        ok, msg = _unlock.verify(pw)
         if not ok:
             return msg
+        if typed is not None:
+            typed["password"] = pw
     return None
 
 

@@ -59,9 +59,56 @@ _NEVER_LIFTED_TARGETS = re.compile(
 )
 
 
-def may_lift(rule_id: str, text: str) -> bool:
-    """True when an open window may lift this self-protection block."""
-    return rule_id not in _NEVER_LIFTED_RULE_IDS and not _NEVER_LIFTED_TARGETS.search(text or "")
+# Prose a command only carries, never acts on: the title/body of a gh issue or
+# PR, a git commit message. A filing that merely names a protected file must
+# stay possible inside a window (issue 1116). Only a quoted value with no
+# expansion counts as prose (`--body "$(cat ...)"` still reads the file), and
+# only in the command's first segment, so `...; cat <file>` is still seen.
+_PROSE_CMD = re.compile(r"^\s*(?:(gh)\s+(?:issue|pr|release)\s+(?:create|comment|edit)|git\s+(?:commit|tag))\b")
+_QUOTED = r"""('[^']*'|"[^"$`\\]*")"""
+_PROSE_ARG = {  # git commit -t is a template FILE, so -b/-t are gh-only
+    True: re.compile(r"(\s(?:--body|--title|--notes|-[btn])(?:\s+|=))" + _QUOTED),
+    False: re.compile(r"(\s(?:--message|-m)(?:\s+|=))" + _QUOTED),
+}
+_SEGMENT_BREAK = re.compile(r"[;&|\n]|\$\(|`")
+
+
+def _acted_on(command: str) -> str:
+    """``command`` with the prose arguments of a filing command blanked out."""
+    m = _PROSE_CMD.match(command or "")
+    # Any substitution runs code whose flags look like prose flags: leave it all.
+    if not m or "$(" in command or "`" in command or "<(" in command:
+        return command or ""
+    # The first segment ends at the first separator outside quotes.
+    quote, end, i = "", len(command), 0
+    while i < len(command):
+        ch = command[i]
+        if ch == "\\" and quote != "'":
+            i += 2  # an escaped quote or separator is neither
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+        elif _SEGMENT_BREAK.match(command, i):
+            end = i
+            break
+        i += 1
+    head = _PROSE_ARG[bool(m.group(1))].sub(lambda m: m.group(1) + "''", command[:end])
+    return head + command[end:]
+
+
+def may_lift(rule_id: str, command: str = "", path: str = "") -> bool:
+    """True when an open window may lift this self-protection block.
+
+    Looks at what the call acts on (its path, and its command minus prose
+    arguments), not the rule's evidence: that is the matched name itself.
+    """
+    if rule_id in _NEVER_LIFTED_RULE_IDS:
+        return False
+    return not (_NEVER_LIFTED_TARGETS.search(path or "")
+                or _NEVER_LIFTED_TARGETS.search(_acted_on(command)))
 
 # scrypt, not a bare SHA-256: this is a human-chosen password, and the file it
 # lives in is readable by anything running as the user. Cost parameters are the

@@ -5072,6 +5072,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     <div class="confirm-inner">
       <h3 id="confirmTitle"></h3>
       <p id="confirmBody"></p>
+      <input id="confirmPw" type="password" class="finput" autocomplete="current-password" placeholder="Unlock password" hidden />
       <div class="confirm-actions">
         <button class="btn-ghost" id="confirmCancel">Cancel</button>
         <button class="btn-primary" id="confirmOk">Continue</button>
@@ -10313,8 +10314,12 @@ labelControls();
 document.querySelectorAll('.tab-btn').forEach(t => t.addEventListener('click', () => setTimeout(() => labelControls(), 0)));
 
 // ── askConfirm: a styled, non-blocking replacement for window.confirm ─────
-// First line is the question, the rest the explanation. Resolves true/false.
-function askConfirm(message, okLabel) {
+// First line is the question, the rest the explanation. Resolves true/false,
+// or with {password: true} the typed password (false on cancel).
+function askConfirm(message, okLabel, opts) {
+  const pw = document.getElementById('confirmPw');
+  const wantPw = !!(opts && opts.password);
+  pw.hidden = !wantPw; pw.value = '';
   const [title, ...rest] = String(message).split('\n');
   const ov = document.getElementById('confirmOverlay');
   document.getElementById('confirmTitle').textContent = title;
@@ -10323,11 +10328,12 @@ function askConfirm(message, okLabel) {
   // The button names the action ("Block agent…?" -> Block), never a bare OK.
   ok.textContent = okLabel || (title.match(/^(\w+)/) || [, 'Continue'])[1];
   const prev = document.activeElement;
-  ov.classList.add('open'); cancel.focus();
+  ov.classList.add('open'); (wantPw ? pw : cancel).focus();
   return new Promise(resolve => {
     const done = v => { ov.classList.remove('open'); document.removeEventListener('keydown', key, true); ok.onclick = cancel.onclick = ov.onclick = null; prev?.focus?.(); resolve(v); };
-    const key = e => { if (e.key === 'Escape') { e.stopPropagation(); done(false); } };
-    ok.onclick = () => done(true); cancel.onclick = () => done(false);
+    const key = e => { if (e.key === 'Escape') { e.stopPropagation(); done(false); }
+                       else if (wantPw && e.key === 'Enter' && e.target === pw) ok.click(); };
+    ok.onclick = () => done(wantPw ? pw.value : true); cancel.onclick = () => done(false);
     ov.onclick = e => { if (e.target === ov) done(false); };
     document.addEventListener('keydown', key, true);
   });
@@ -10439,7 +10445,9 @@ window.addEventListener('beforeunload', e => {
 })();
 
 // ── Version + pause bar on the policy page ─────────────────────────────────
+let _runtime = {};
 function renderRuntime(r) {
+  _runtime = r || {};
   const v = document.getElementById('rtVersion');
   if (v) v.innerHTML = r.update_available
     ? '<button class="upgrade-btn rt-update" title="You have ' + safeAttr(r.version) + '. See what changed and update." onclick="openChangelog()">Update to ' + safe(r.latest) + '</button>'
@@ -10460,9 +10468,15 @@ async function loadRuntime() {
   try { renderRuntime(await apiFetch('/api/runtime')); } catch(e) { console.error('[prismor] runtime:', e); }
 }
 async function togglePause(paused) {
-  if (paused && !(await askConfirm('Pause Prismor on this machine?\n\nOnly floor rules block for 24 hours (or until you resume). Screening and telemetry keep running.'))) return;
+  let password;
+  if (paused) {
+    const msg = 'Pause Prismor on this machine?\n\nOnly floor rules block for 24 hours (or until you resume). Screening and telemetry keep running.';
+    const ans = await askConfirm(msg, 'Pause', {password: !!_runtime.pause_needs_password});
+    if (ans === false) return;
+    if (typeof ans === 'string') password = ans;
+  }
   try {
-    renderRuntime(await apiFetch('/api/pause', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({paused})}));
+    renderRuntime(await apiFetch('/api/pause', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({paused, password})}));
     toast(paused ? 'Prismor paused for 24 h' : 'Prismor resumed');
   } catch(e) { toast('Could not change pause: ' + e.message, true); }
 }
