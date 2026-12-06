@@ -5206,6 +5206,12 @@ def _evidence_around(text: str, start: int, end: int, width: int = 220) -> str:
     return ("..." if lo else "") + text[lo:hi] + ("..." if hi < len(text) else "")
 
 
+# A heredoc operator and its delimiter, in any form bash takes (`<<\\EOF`,
+# `<<'E-F'`); not `<<<`, whose word is re-spelled like any other.
+_HEREDOC_OPEN_RE = re.compile(
+    r"""(?<!<)<<(?!<)-?[ \t]*(?:'[^'\n]*'|"[^"\n]*"|\\?[^\s<>|&;]+)""")
+
+
 def _dequote_shell(cmd: str) -> Optional[str]:
     """Re-spell a shell command the way the shell will see each word.
 
@@ -5215,36 +5221,44 @@ def _dequote_shell(cmd: str) -> Optional[str]:
     ``echo 'chmod 777'; r''m -rf /`` becomes ``echo 'chmod 777' ; rm -rf /``
     and the context check can still tell the echo argument from the command.
 
-    Works line by line and leaves everything from ``<<`` on untouched, so a
-    heredoc body keeps the shape the context check recognizes as data. A line
-    that does not parse (a quote spanning lines) is kept as it is.
+    Works line by line. A heredoc operator and its delimiter are kept as
+    written, so the body still reads as data to the context check; the rest
+    of the opening line (redirect targets, a second command) is re-spelled,
+    so ``cat <<'EOF' >x'y'`` reaches the rules as ``> xy``. A part that does
+    not parse (a quote spanning lines) is kept as it is.
 
     Match-only text, like ``_fold_confusables``. Returns None when nothing
     changes.
     """
     if not cmd or not any(c in cmd for c in "'\"\\"):
         return None
-    out = []
-    for line in cmd.split("\n"):
-        cut = line.find("<<")
-        head, tail = (line, "") if cut < 0 else (line[:cut], line[cut:])
+
+    def respell(text: str) -> str:
         try:
             text = _ANSI_C_QUOTE_RE.sub(
                 lambda m: shlex.quote(
                     m.group(1).encode("latin-1", "backslashreplace").decode("unicode_escape")
                 ),
-                head,
+                text,
             )
             lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
             lexer.whitespace_split = True
             lexer.commenters = ""
-            head = " ".join(
+            return " ".join(
                 w if set(w) <= _SHELL_OPERATOR_CHARS else shlex.quote(w)
                 for w in lexer
             )
         except (ValueError, UnicodeError):
-            pass
-        out.append(f"{head} {tail}" if tail else head)
+            return text
+
+    out = []
+    for line in cmd.split("\n"):
+        parts, pos = [], 0
+        for heredoc in _HEREDOC_OPEN_RE.finditer(line):
+            parts += [respell(line[pos:heredoc.start()]), heredoc.group(0)]
+            pos = heredoc.end()
+        parts.append(respell(line[pos:]))
+        out.append(" ".join(p for p in parts if p))
     dequoted = "\n".join(out)
     if " ".join(dequoted.split()) == " ".join(cmd.split()):
         return None

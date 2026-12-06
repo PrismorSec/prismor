@@ -118,3 +118,35 @@ def test_no_unlock_hint_for_what_no_window_lifts(tmp_path, monkeypatch):
     r = _dispatch(tmp_path, "cat ~/.prismor/unlock.json", cwd=tmp_path / "unrelated", pinned=False)
     assert r.returncode == 2
     assert "covers" not in r.stdout + r.stderr
+
+
+# A heredoc's opening line: the redirect target after the delimiter is
+# de-quoted like any other word, so a split-quoted protected path is still the
+# protected path. The body stays data.
+_CRED = "un" + "'lock'" + ".json"
+
+
+def test_split_quoted_heredoc_redirect_to_credential_blocked(tmp_path):
+    for command in ("cat <<'EOF' >~/.prismor/" + _CRED + "\n{}\nEOF",
+                    "cat << EOF > ~/.prismor/" + _CRED + "\n{}\nEOF",
+                    "cat <<-EOF >> ~/.prismor/" + _CRED + "\n{}\nEOF",
+                    "cat <<\\EOF >~/.prismor/" + _CRED + "\n{}\nEOF",
+                    "cat <<'E-F' >~/.prismor/" + _CRED + "\n{}\nE-F",
+                    "cat <<<'{}' >~/.prismor/" + _CRED):
+        assert _dispatch(tmp_path, command).returncode == 2, command
+
+
+def test_split_quoted_rm_after_heredoc_blocked(tmp_path):
+    command = "cat <<'EOF' > notes.md && r''m -rf /\nx\nEOF"
+    assert _dispatch(tmp_path, command).returncode == 2
+
+
+def test_heredoc_body_stays_inert(tmp_path):
+    command = "cat <<'EOF' > notes.md\nr''m -rf /etc\nEOF"
+    assert _dispatch(tmp_path, command).returncode == 0
+
+
+def test_dequote_shell_heredoc_opening_line():
+    from prismor.runtime.policy_engine import _dequote_shell
+    assert _dequote_shell("cat <<'EOF' >x'y'\nEOF").split("\n")[0] == "cat <<'EOF' > xy"
+    assert _dequote_shell("cat <<< 'a'b >x") == "cat <<< ab > x"
