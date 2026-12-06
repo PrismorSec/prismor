@@ -793,7 +793,7 @@ class UpstreamHttp(Upstream):
         """SigV4 headers for one POST, from the environment overlaid with the
         entry's env. Missing credentials refuse the request: never unsigned."""
         from urllib.parse import urlsplit
-        from prismor.runtime.proxy import sigv4_headers
+        from prismor.runtime.sigv4 import sigv4_headers
         env = {**os.environ, **self.spec.env}
         key, secret = env.get("AWS_ACCESS_KEY_ID"), env.get("AWS_SECRET_ACCESS_KEY")
         if not key or not secret:

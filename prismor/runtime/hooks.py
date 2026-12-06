@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from prismor.runtime.contract import _MEMORY_BASENAMES, _MEMORY_GLOBS, _is_pre_action  # noqa: F401  (re-exported)
+from prismor.runtime.instruction_text import _INVISIBLE_CONTROL_RE, strip_prismor_managed  # noqa: F401  (re-exported)
 from prismor.runtime.store import append_session_event, prismor_home
 
 _SUPPORTED_AGENTS = [
@@ -3249,8 +3250,6 @@ def _classify_mcp_event(
     return {**base, "type": "tool_result", "response": args_text, **mcp_meta}
 
 
-import re as _re
-
 _MEMORY_PATH_PATTERNS: Tuple[str, ...] = _MEMORY_BASENAMES + _MEMORY_GLOBS
 # Cap total scanned memory content so a huge memory file can't blow the OS
 # argument limit / telemetry payload. Detection patterns fire on the leading
@@ -3262,32 +3261,6 @@ _MEMORY_SCAN_LIMIT_MAX = 4_194_304
 # Cap the number of files a single scan opens. The rule/agent globs can expand
 # without bound in a large repo, and SessionStart is on the interactive path.
 _MEMORY_MAX_FILES = 64
-
-# Invisible / formatting codepoints that carry no meaning in an instruction file
-# but do hide text from a human reviewer — the TrapDoor technique. Structural
-# signal only: presence is reported as metadata, the content is still scanned
-# normally (and _fold_confusables strips these before the rescan).
-#
-# Deliberately EXCLUDES U+200D (ZWJ), which is load-bearing in emoji sequences,
-# and every CJK/Hangul codepoint that renders as real text. The Hangul fillers
-# (U+115F/U+1160), Braille blank (U+2800), Hangul filler (U+3164) and halfwidth
-# Hangul filler (U+FFA0) ARE included: they live in CJK blocks but render as
-# nothing, which is exactly what makes them useful for hiding a directive.
-_INVISIBLE_CONTROL_RE = _re.compile(
-    "[\u202a-\u202e"    # bidi embedding/override controls (Trojan Source)
-    "\u2066-\u2069"    # bidi isolates
-    "\u200b\u200c\u200e\u200f"  # ZWSP, ZWNJ, LRM, RLM -- NOT U+200D (ZWJ),
-                                  # which is load-bearing in emoji sequences
-    "\u2060-\u2064"    # word joiner + invisible operators
-    "\ufeff\u00ad\u180e"  # BOM, soft hyphen, Mongolian vowel separator
-    "\ufff0-\ufffb"    # unassigned + interlinear annotation controls
-    "\u115f\u1160\u2800\u3164\uffa0"  # blank-rendering CJK/Braille fillers
-    "\U000e0000-\U000e007f"  # tag characters (ASCII smuggling)
-    "]"
-    # Variation-selector runs encode hidden bytes; one alone is a normal emoji
-    # presentation selector, so only a run of four or more counts.
-    "|[\ufe00-\ufe0f\U000e0100-\U000e01ef]{4,}"
-)
 
 
 def _memory_scan_limit() -> int:
@@ -3440,50 +3413,6 @@ def _read_memory_file(path: Path) -> Optional[str]:
         return path.read_text(encoding="utf-8", errors="replace")
     except Exception:
         return None
-
-
-def _norm_paragraph(text: str) -> str:
-    t = " ".join(text.split())
-    # Older installs wrote the same block under the product's previous name.
-    return t.replace("Prismor Warden", "Prismor").replace("The Warden decloak", "The Prismor decloak")
-
-
-def _prismor_managed_paragraphs() -> frozenset:
-    """Paragraphs Prismor itself writes into CLAUDE.md/AGENTS.md (setup and
-    cloak). Scanning them flagged Prismor's own instructions as prompt
-    injection on every session, which teaches people to ignore the finding."""
-    blocks: List[str] = []
-    try:
-        from prismor.runtime.cloaking.installer import _CLAUDE_MD_BLOCK
-        blocks.append(_CLAUDE_MD_BLOCK)
-    except Exception:
-        pass
-    try:
-        from prismor.runtime import setup_wizard as _sw
-        blocks.append(getattr(_sw, "_AGENT_CONTEXT_BLOCK", ""))
-    except Exception:
-        pass
-    paras = set()
-    for block in blocks:
-        for para in re.split(r"\n\s*\n", block or ""):
-            n = _norm_paragraph(para)
-            if n and not n.startswith("#"):
-                paras.add(n)
-    return frozenset(paras)
-
-
-def strip_prismor_managed(content: str) -> str:
-    """Drop paragraphs that are exactly Prismor's own managed text before the
-    memory content is scanned. Exact-paragraph matching only: anything added to
-    or around those paragraphs - including under a Prismor heading - is still
-    scanned, so the heading cannot be used to hide an injection."""
-    if not content:
-        return content
-    known = _prismor_managed_paragraphs()
-    if not known:
-        return content
-    parts = re.split(r"(\n\s*\n)", content)
-    return "".join(p for p in parts if _norm_paragraph(p) not in known)
 
 
 def _read_project_memory(workspace: Path) -> Dict[str, Any]:

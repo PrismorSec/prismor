@@ -2024,7 +2024,7 @@ rules:
 
   # ── MEDIUM: Invisible text in project-memory content (#153) ───────────
   # Structural, not lexical: fires on the `has_invisible_controls` fact the
-  # hook computes while reading the files (see hooks._INVISIBLE_CONTROL_RE),
+  # hook computes while reading the files (see instruction_text._INVISIBLE_CONTROL_RE),
   # so it catches a hidden payload whose WORDING no pattern anticipates.
   - id: memory-invisible-text
     severity: MEDIUM
