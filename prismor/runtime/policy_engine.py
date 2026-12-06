@@ -5903,7 +5903,7 @@ def _instruction_file(path: str) -> bool:
     if not path:
         return False
     from fnmatch import fnmatch
-    from prismor.runtime.hooks import _MEMORY_BASENAMES, _MEMORY_GLOBS
+    from prismor.runtime.memory_guard import _MEMORY_BASENAMES, _MEMORY_GLOBS
 
     p = path.replace("\\", "/")
     base = p.rsplit("/", 1)[-1]

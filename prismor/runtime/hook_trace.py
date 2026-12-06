@@ -166,7 +166,7 @@ def local_approval(blocking: Dict[str, Any], *, agent: str, workspace: Path, pay
     from prismor.runtime import approvals_local as appr, system_install
     from prismor.runtime.contract import verdict_of
     from prismor.runtime.enterprise import workspace_scope
-    from prismor.runtime.hooks import _is_pre_action
+    from prismor.runtime.contract import _is_pre_action
     from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS
     verdict = verdict_of(blocking)
     if (verdict not in ("block", "step_up") or (verdict == "step_up" and can_ask)

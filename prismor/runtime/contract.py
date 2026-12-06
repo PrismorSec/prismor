@@ -445,3 +445,15 @@ def new_event(
         TYPE_FIELD.get(etype, "command"): value,
         "metadata": meta,
     }
+
+
+def _is_pre_action(agent_event: str) -> bool:
+    """True for an agent hook event that fires before the action it describes."""
+    lower = agent_event.lower()
+    return (
+        lower.startswith("pre")
+        or lower.startswith("before")
+        # OpenCode's plugin hook is `tool.execute.before`.
+        or lower.endswith(".before")
+        or agent_event in {"PreToolUse", "UserPromptSubmit", "PermissionRequest"}
+    )

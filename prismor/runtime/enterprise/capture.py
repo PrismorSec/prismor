@@ -105,7 +105,7 @@ def stamp_version(records: List[Dict[str, Any]]) -> None:
 def phase_of(event: Dict[str, Any]) -> Optional[str]:
     """``pre``: the action had not run yet. ``post``: it had. None for events
     that are not checks on an action (a reply, a subagent finishing)."""
-    from prismor.runtime.hooks import _is_pre_action
+    from prismor.runtime.contract import _is_pre_action
     if event.get("type") in ("assistant_response", "subagent_stop", "memory") or event.get("type") in COMPANION_TYPES:
         return None
     name = str(event.get("agent_event") or "")

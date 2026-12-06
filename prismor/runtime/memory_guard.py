@@ -571,3 +571,35 @@ def scan_memory_text(engine: Any, path: str, text: str) -> List[dict]:
             "evidence": f"decodes to: {preview!r}", "action": "warn",
         })
     return findings
+
+
+# Project-memory / agent-instruction files auto-loaded by the agent at session
+# start. Their directives are trusted implicitly by the model, so Prismor treats
+# them as an untrusted content source (issue #155). CLAUDE.md/AGENTS.md were the
+# original two; every entry below is an equally auto-loaded instruction surface
+# for *some* agent, so scanning only the first two left the rest unguarded (#153).
+#
+# Two shapes, handled differently by _discover_memory_files:
+#   - bare basenames, looked up directly in each search directory
+#   - globs, expanded relative to a search directory (rule/agent directories
+#     hold many files, and the set is not known ahead of time)
+_MEMORY_BASENAMES: Tuple[str, ...] = (
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "AGENTS.md",
+    "GEMINI.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".clinerules",
+)
+_MEMORY_GLOBS: Tuple[str, ...] = (
+    ".claude/rules/*.md",
+    ".claude/agents/*.md",
+    ".codex/agents/*.toml",
+    ".cursor/rules/*.mdc",
+    ".github/copilot-instructions.md",
+    ".devin/rules/*.md",
+    ".windsurf/rules/*.md",
+    ".roo/rules/*.md",
+    ".augment/rules/*.md",
+)

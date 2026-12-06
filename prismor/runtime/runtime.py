@@ -578,7 +578,7 @@ def evaluate_tool_call(
         try:
             append_session_event(workspace, session_id, event)
             events = read_session_events_since(workspace, session_id) or [event]
-            from prismor.runtime.cli import analyze_session_incremental  # lazy: avoid import cycle
+            from prismor.runtime.analysis import analyze_session_incremental  # lazy: avoid import cycle
             analysis = analyze_session_incremental(
                 events, repo_root=repo_root, workspace=workspace, session_id=session_id
             )
@@ -774,7 +774,7 @@ def evaluate_tool_call(
     _host_rate_report = None
     # Stateful admission is performed ONCE, outside evaluate(): session replay,
     # memory scans and additional patch paths must never reserve extra slots.
-    from prismor.runtime.hooks import _is_pre_action
+    from prismor.runtime.contract import _is_pre_action
     if (rate_accounting and (
             (rate_scope is not None and rate_scope.authoritative)
             or (_is_pre_action(str(event.get("agent_event") or ""))

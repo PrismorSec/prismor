@@ -152,7 +152,7 @@ class SweepResult:
 
 
 def _severity_weight() -> Dict[str, int]:
-    from prismor.runtime.cli import SEVERITY_WEIGHT
+    from prismor.runtime.analysis import SEVERITY_WEIGHT
 
     return SEVERITY_WEIGHT
 
@@ -171,7 +171,7 @@ def build_analysis(
     recompiling the policy each time) and needs the per-event `should_block`
     verdict, which that function does not return.
     """
-    from prismor.runtime.cli import severity_breakdown
+    from prismor.runtime.analysis import severity_breakdown
     from prismor.runtime.feed import load_feed, match_advisories
 
     weights = _severity_weight()
