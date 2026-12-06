@@ -120,3 +120,47 @@ def test_default_session_skips_empty_replay(monkeypatch):
     assert devlog.default_session_id(sess) == "live1"
     assert devlog.default_session_id([{"sessionId": "replay:a"}]) == "replay:a"
     assert devlog.default_session_id([]) is None
+
+
+def test_files_covers_pre_only_agents_and_multi_file_patches(tmp_path):
+    initialize_database(tmp_path)
+    conn = sqlite3.connect(prismor_home() / "prismor.db")
+    for sid, agent in (("s-claude", "claude"), ("s-agy", "antigravity")):
+        conn.execute("INSERT INTO sessions (session_id, agent, source, started_at, updated_at) "
+                     "VALUES (?, ?, 'hook', datetime('now'), datetime('now'))", (sid, agent))
+    ins = lambda sid, ev, path, raw="{}": conn.execute(
+        "INSERT INTO events (session_id, ts, type, agent_event, path_text, raw_json) "
+        "VALUES (?, '2026-12-01T00:00:00Z', 'file_write', ?, ?, ?)", (sid, ev, path, raw))
+    ins("s-claude", "PreToolUse", "/r/denied.py")          # no Post: a denied write, not a change
+    ins("s-claude", "PostToolUse", "/r/a.py", json.dumps({"metadata": {"patch_paths": ["/r/a.py", "/r/b.py"]}}))
+    ins("s-agy", "PreToolUse", "/r/agy.py")                # Antigravity never sends a Post
+    conn.commit()
+    conn.close()
+    got = {f["path"]: f for f in devlog.files()["files"]}
+    assert set(got) == {"/r/a.py", "/r/b.py", "/r/agy.py"}
+    assert got["/r/agy.py"]["agents"] == ["antigravity"]
+
+
+def test_blame_and_changes_cover_patch_files_and_non_claude_writes(tmp_path):
+    initialize_database(tmp_path)
+    conn = sqlite3.connect(prismor_home() / "prismor.db")
+    conn.execute("INSERT INTO sessions (session_id, agent, source, started_at, updated_at) "
+                 "VALUES ('s-cx', 'codex', 'hook', datetime('now'), datetime('now'))")
+    conn.execute("INSERT INTO sessions (session_id, agent, source, started_at, updated_at) "
+                 "VALUES ('s-agy', 'antigravity', 'hook', datetime('now'), datetime('now'))")
+    patch = "*** Begin Patch\n*** Update File: a.py\n@@\n-x\n+y\n*** Add File: b.py\n+new\n*** End Patch"
+    raw = json.dumps({"metadata": {"patch_paths": ["a.py", "b.py"], "tool_name": "apply_patch",
+                                    "raw": {"tool_input": {"command": patch}}}})
+    for ev in ("PreToolUse", "PostToolUse"):
+        conn.execute("INSERT INTO events (session_id, ts, type, agent_event, path_text, raw_json) "
+                     "VALUES ('s-cx', '2026-12-01T00:00:00Z', 'file_write', ?, 'a.py', ?)", (ev, raw))
+    conn.execute("INSERT INTO events (session_id, ts, type, agent_event, path_text, raw_json) VALUES "
+                 "('s-agy', '2026-12-01T00:00:00Z', 'file_write', 'PreToolUse', '/r/c.py', ?)",
+                 (json.dumps({"metadata": {"tool_name": "edit_file"}}),))
+    conn.commit()
+    conn.close()
+    b = devlog.blame("b.py")["writes"]
+    assert len(b) == 1 and b[0]["added"] == 1 and b[0]["agent"] == "codex"
+    assert devlog.blame("a.py")["writes"][0]["removed"] == 1
+    assert {f["path"] for f in devlog.changes("s-cx")["files"]} == {"a.py", "b.py"}
+    assert [f["path"] for f in devlog.changes("s-agy")["files"]] == ["/r/c.py"]

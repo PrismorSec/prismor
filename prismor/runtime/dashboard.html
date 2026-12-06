@@ -6241,6 +6241,7 @@ async function loadFiles() {
 function fileRow(f, label) {
   return '<div class="file-item' + (f.path === _filesSel ? ' active' : '') + '" data-path="' + safeAttr(f.path) + '" onclick="openFile(this.dataset.path)">' +
     '<div class="dev-mono" title="' + safeAttr(f.path) + '">&lrm;' + safe(label) + '</div><div class="dev-quiet" style="margin:0">' +
+    (f.agents && f.agents.length ? safe(f.agents.join(', ')) + ' · ' : '') +
     f.sessions + ' session' + (f.sessions === 1 ? '' : 's') + ' · ' + safe(extWhen(f.last)) + '</div></div>';
 }
 function renderFiles() {
