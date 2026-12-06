@@ -1,4 +1,4 @@
-"""Opt-in warm hook server: ``PRISMOR_HOOKD=1`` in the agent's environment.
+"""Warm hook server, on by default on POSIX; ``PRISMOR_HOOKD=0`` in the agent's environment turns it off.
 
 A hook process spends most of its life getting ready: interpreter start,
 ~300 module imports and ~450 regex compiles, then ~20 ms deciding. This keeps
@@ -87,10 +87,30 @@ def _read_frame(conn) -> tuple:
 
 # ── client ──────────────────────────────────────────────────────────────────
 
+def enabled() -> bool:
+    """On unless ``PRISMOR_HOOKD=0``; never without fork (Windows)."""
+    return os.environ.get("PRISMOR_HOOKD") != "0" and hasattr(os, "fork")
+
+
+def _reply_timeout() -> float:
+    """How long to wait for the served call. The fork arms the same watchdog
+    as an in-process hook (``PRISMOR_HOOK_BUDGET_MS``, default 8000), so a
+    reply later than budget + 2 s means the server is stuck: fall back while
+    the agent's own hook timeout (15 s for some) still leaves room."""
+    raw = os.environ.get("PRISMOR_HOOKD_TIMEOUT")
+    if raw:
+        return float(raw)
+    try:
+        budget = max(int(os.environ.get("PRISMOR_HOOK_BUDGET_MS") or 8000), 0)
+    except ValueError:  # same fallback as hook_failclosed.hook_budget_ms
+        budget = 8000
+    return budget / 1000.0 + 2.0 if budget else 15.0
+
+
 def run_client():
     """Run this hook call on the warm server. Returns the exit code, or
     ``None`` (having written nothing) when the caller must run in-process."""
-    if os.environ.get("PRISMOR_HOOKD") != "1" or not hasattr(os, "fork") or sys.argv[1:2] != ["hook-dispatch"]:
+    if not enabled() or sys.argv[1:2] != ["hook-dispatch"]:
         return None
     import io
     enc, errs = "utf-8", "replace"  # never the locale codec (cp1252 on Windows)
@@ -139,7 +159,7 @@ def _call(data: bytes, enc: str, errs: str):
         os.umask(umask)
         payload = marshal.dumps((_V, nonce, sys.argv[1:], dict(os.environ), os.getcwd(), umask, data,
                                  enc, errs, sys.argv[0]))
-        conn.settimeout(float(os.environ.get("PRISMOR_HOOKD_TIMEOUT") or 15))
+        conn.settimeout(_reply_timeout())
         conn.sendall(_frame(_mac(key, payload), payload))
         mac, reply = _read_frame(conn)
     finally:

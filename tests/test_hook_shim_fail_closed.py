@@ -177,6 +177,7 @@ def _install(tmp_path, runtime_init="", immunity_cli_src='raise ImportError("boo
 
 def _run(shim, agent="claude", mode="enforce", payload=PRE, env_extra=None):
     env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
+    env["PRISMOR_HOOKD"] = "0"  # these fake installs test the main import, not the warm server
     env.update(env_extra or {})
     # -S: no site-packages, so the real prismor cannot stand in for the fake one.
     return subprocess.run([sys.executable, "-S", str(shim), "hook-dispatch", "--agent", agent, "--mode", mode],
@@ -317,6 +318,17 @@ def test_old_launcher_is_rewritten_with_the_same_root_and_mode(tmp_path):
     assert shim.read_text(encoding="utf-8") == hooks._SHIM_TEMPLATE.format(repo_root="/opt/prismor's root")
     assert (shim.stat().st_mode & 0o777) == 0o640
     assert [p.name for p in tmp_path.iterdir()] == ["hook-dispatch.py"]  # no temp file left
+
+
+def test_launcher_2_is_rewritten(tmp_path):
+    """Launcher 2 only used the warm server with PRISMOR_HOOKD=1; 3 uses it by default."""
+    shim = tmp_path / "hook-dispatch.py"
+    old = hooks._SHIM_TEMPLATE.format(repo_root="/x").replace("# launcher: 3", "# launcher: 2").replace(
+        "os.environ.get('PRISMOR_HOOKD') != '0' and hasattr(os, 'fork')", "os.environ.get('PRISMOR_HOOKD') == '1'")
+    assert old != hooks._SHIM_TEMPLATE.format(repo_root="/x")
+    shim.write_text(old, encoding="utf-8")
+    hooks.refresh_dispatch_shim(str(shim))
+    assert shim.read_text(encoding="utf-8") == hooks._SHIM_TEMPLATE.format(repo_root="/x")
 
 
 def test_current_launcher_is_not_touched(tmp_path):

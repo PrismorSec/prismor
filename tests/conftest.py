@@ -145,6 +145,9 @@ def _sandbox_process_env() -> None:
             del os.environ[key]
     for key in _ENV_EXTRA:
         os.environ[key] = _SESSION_HOME
+    # The warm hook server is on by default; a launcher run by a test would
+    # leave one behind per temp home. tests/test_hookd.py turns it back on.
+    os.environ["PRISMOR_HOOKD"] = "0"
     # These outrank $HOME for agent config dirs (Muse, Codex). CI runners set
     # XDG_CONFIG_HOME to the real ~/.config, so a sandboxed HOME was not enough.
     for key in ("XDG_CONFIG_HOME", "CODEX_HOME"):
