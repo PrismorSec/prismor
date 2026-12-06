@@ -35,10 +35,17 @@ def _imports():
     out = {}
     for path in RUNTIME.rglob("*.py"):
         mod = ".".join(path.relative_to(RUNTIME).with_suffix("").parts)
+        package = ("prismor", "runtime") + path.relative_to(RUNTIME).parent.parts
         found = set()
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("prismor.runtime"):
-                tail = node.module[len("prismor.runtime"):].lstrip(".")
+            if isinstance(node, ast.ImportFrom):
+                target = node.module or ""
+                if node.level:  # relative: resolve against this file's package
+                    base = package[:len(package) - node.level + 1]
+                    target = ".".join(base + ((target,) if target else ()))
+                if not target.startswith("prismor.runtime"):
+                    continue
+                tail = target[len("prismor.runtime"):].lstrip(".")
                 found.update([tail] if tail else [a.name for a in node.names])
             elif isinstance(node, ast.Import):
                 found.update(a.name[len("prismor.runtime."):] for a in node.names

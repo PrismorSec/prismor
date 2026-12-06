@@ -14,8 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from prismor.runtime.contract import _is_pre_action  # noqa: F401  (re-exported)
-from prismor.runtime.memory_guard import _MEMORY_BASENAMES, _MEMORY_GLOBS
+from prismor.runtime.contract import _MEMORY_BASENAMES, _MEMORY_GLOBS, _is_pre_action  # noqa: F401  (re-exported)
 from prismor.runtime.store import append_session_event, prismor_home
 
 _SUPPORTED_AGENTS = [
