@@ -5333,6 +5333,7 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     _backStack = [];
     _slotCrumbs(null);
+    closeLogDrawer();   // the event drawer belongs to the Logs page; don't carry it to the next one
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
     document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
     btn.classList.add('active');
@@ -7987,6 +7988,7 @@ function _slotCrumbs(pageId){
 }
 function showSubPage(id){
   _slotCrumbs(id);
+  closeLogDrawer();
   document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
   document.getElementById(id)?.classList.add('active');
