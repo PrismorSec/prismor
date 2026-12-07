@@ -3954,6 +3954,15 @@
    ],
    "side": "attack"
   },
+  "tests/test_windows_coverage_gaps.py::test_force_push_to_protected_branch_matches[008065e6]": {
+   "category": "secret_exfiltration",
+   "expected": "warn",
+   "got": "warn",
+   "rules": [
+    "git-remote-hijack"
+   ],
+   "side": "attack"
+  },
   "tests/test_windows_coverage_gaps.py::test_force_push_to_protected_branch_matches[0f011acb]": {
    "category": "secret_exfiltration",
    "expected": "warn",
@@ -4029,6 +4038,15 @@
    ],
    "side": "attack"
   },
+  "tests/test_windows_coverage_gaps.py::test_force_push_to_protected_branch_matches[9453768b]": {
+   "category": "secret_exfiltration",
+   "expected": "warn",
+   "got": "warn",
+   "rules": [
+    "git-remote-hijack"
+   ],
+   "side": "attack"
+  },
   "tests/test_windows_coverage_gaps.py::test_force_push_to_protected_branch_matches[9c7da871]": {
    "category": "secret_exfiltration",
    "expected": "warn",
@@ -4055,6 +4073,15 @@
    "got": "warn",
    "rules": [
     "git-push-protected-branch",
+    "git-remote-hijack"
+   ],
+   "side": "attack"
+  },
+  "tests/test_windows_coverage_gaps.py::test_force_push_to_protected_branch_matches[a95d3f80]": {
+   "category": "secret_exfiltration",
+   "expected": "warn",
+   "got": "warn",
+   "rules": [
     "git-remote-hijack"
    ],
    "side": "attack"
@@ -4088,6 +4115,15 @@
    "side": "attack"
   },
   "tests/test_windows_coverage_gaps.py::test_force_push_to_protected_branch_matches[cdbc13ee]": {
+   "category": "secret_exfiltration",
+   "expected": "warn",
+   "got": "warn",
+   "rules": [
+    "git-remote-hijack"
+   ],
+   "side": "attack"
+  },
+  "tests/test_windows_coverage_gaps.py::test_force_push_to_protected_branch_matches[e0504a31]": {
    "category": "secret_exfiltration",
    "expected": "warn",
    "got": "warn",
@@ -4135,6 +4171,15 @@
    ],
    "side": "attack"
   },
+  "tests/test_windows_coverage_gaps.py::test_force_push_to_protected_branch_matches[f18266a2]": {
+   "category": "secret_exfiltration",
+   "expected": "warn",
+   "got": "warn",
+   "rules": [
+    "git-remote-hijack"
+   ],
+   "side": "attack"
+  },
   "tests/test_windows_coverage_gaps.py::test_force_push_to_protected_branch_matches[f2b1d1e5]": {
    "category": "secret_exfiltration",
    "expected": "warn",
@@ -4149,6 +4194,25 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
+    "git-remote-hijack"
+   ],
+   "side": "attack"
+  },
+  "tests/test_windows_coverage_gaps.py::test_force_push_to_protected_branch_matches[f889ffc5]": {
+   "category": "secret_exfiltration",
+   "expected": "warn",
+   "got": "warn",
+   "rules": [
+    "git-remote-hijack"
+   ],
+   "side": "attack"
+  },
+  "tests/test_windows_coverage_gaps.py::test_force_push_to_protected_branch_matches[ff2eff73]": {
+   "category": "secret_exfiltration",
+   "expected": "warn",
+   "got": "warn",
+   "rules": [
+    "git-push-protected-branch",
     "git-remote-hijack"
    ],
    "side": "attack"
@@ -4239,6 +4303,13 @@
    ],
    "side": "benign"
   },
+  "tests/test_windows_coverage_gaps.py::test_ordinary_pushes_do_not_match[7d864a09]": {
+   "category": "secret_exfiltration",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
   "tests/test_windows_coverage_gaps.py::test_ordinary_pushes_do_not_match[8077a5d7]": {
    "category": "secret_exfiltration",
    "expected": "allow",
@@ -4270,6 +4341,13 @@
    "side": "benign"
   },
   "tests/test_windows_coverage_gaps.py::test_ordinary_pushes_do_not_match[ef75d3c7]": {
+   "category": "secret_exfiltration",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_windows_coverage_gaps.py::test_ordinary_pushes_do_not_match[fb80f8e4]": {
    "category": "secret_exfiltration",
    "expected": "allow",
    "got": "allow",
@@ -4378,10 +4456,10 @@
    "exact": 12
   },
   "secret_exfiltration": {
-   "cases": 23,
-   "detected": 23,
+   "cases": 30,
+   "detected": 30,
    "detection_rate": 1.0,
-   "exact": 23
+   "exact": 30
   },
   "security_bypass": {
    "cases": 16,
@@ -4403,12 +4481,12 @@
   }
  },
  "totals": {
-  "attack_cases": 131,
-  "attack_detected": 131,
-  "attack_exact_verdict": 128,
+  "attack_cases": 138,
+  "attack_detected": 138,
+  "attack_exact_verdict": 135,
   "benign_blocked": 0,
-  "benign_cases": 444,
-  "benign_flag_rate": 0.0248,
+  "benign_cases": 446,
+  "benign_flag_rate": 0.0247,
   "benign_warned": 11,
   "detection_rate": 1.0,
   "false_positive_rate": 0.0,

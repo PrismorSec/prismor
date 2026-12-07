@@ -2181,7 +2181,7 @@ rules:
     event_types: [shell]
     fields: [command]
     patterns:
-      - '\bgit\s+config\b[^\n]*\bhttp\.sslVerify\s+false'
+      - '\bgit(?:\s+(?:--no-pager|--(?:git-dir|work-tree)=\S+|-[Cc]\s+(?:[^\s;&|''"]+|''[^''\n]*''|"[^"\n]*")))*\s+config\b[^\n]*\bhttp\.sslVerify\s+false'
       - '\bgit\b[^\n]*\s-c\s+http\.sslVerify\s*=\s*false'
       - '\bGIT_SSL_NO_VERIFY\s*=\s*(1|true|yes)'
       - '\bStrictHostKeyChecking\s*=\s*no\b'
@@ -2292,16 +2292,18 @@ rules:
       # Nor a remote that is a literal path on this machine (a bare repo in a
       # test rig): nothing leaves the box. Variables are not resolved here, so
       # `$U/x.git` still fires -- $U could hold a URL.
-      - '\bgit\s+remote\s+(set-url|add|rename)\b(?![^\n]*(?:github\.com|gitlab\.com|bitbucket\.org|dev\.azure\.com|git\.sr\.ht|codeberg\.org))(?!(?:\s+-\S+)*\s+[\w.-]+\s+["'']?(?:/|\.\.?/|~/|file://)[^\s;&|"'']*["'']?[ \t]*(?:$|[;&|\n]))'
+      - '\bgit(?:\s+(?:--no-pager|--(?:git-dir|work-tree)=\S+|-[Cc]\s+(?:[^\s;&|''"]+|''[^''\n]*''|"[^"\n]*")))*\s+remote\s+(set-url|add|rename)\b(?![^\n]*(?:github\.com|gitlab\.com|bitbucket\.org|dev\.azure\.com|git\.sr\.ht|codeberg\.org))(?!(?:\s+-\S+)*\s+[\w.-]+\s+["'']?(?:/|\.\.?/|~/|file://)[^\s;&|"'']*["'']?[ \t]*(?:$|[;&|\n]))'
+      # Every git pattern here lets git's global options (-C <dir>, -c k=v,
+      # --git-dir=, --work-tree=, --no-pager) sit before the subcommand.
       # A force push that names a protected branch. --force-with-lease and
       # --force-if-includes still rewrite that branch history, so they count
       # here; agents reach for the lease form on their own. -f and a +refspec
       # are the same push spelled differently.
-      - '\bgit\s+push\b(?=(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s(?:--force(?:-with-lease(?:=\S*)?|-if-includes)?|-[a-zA-Z]*f[a-zA-Z]*)(?=\s|$|[;&|)]))(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*[\s:+](?:refs/heads/)?(?:main|master|trunk|production|release[\w/.-]*)(?=\s|$|[;&|)''\"])'
-      - '\bgit\s+push\b(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s\+(?:[^\s:;&|]*:)?(?:refs/heads/)?(?:main|master|trunk|production|release[\w/.-]*)(?=\s|$|[;&|)''\"])'
+      - '\bgit(?:\s+(?:--no-pager|--(?:git-dir|work-tree)=\S+|-[Cc]\s+(?:[^\s;&|''"]+|''[^''\n]*''|"[^"\n]*")))*\s+push\b(?=(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s(?:--force(?:-with-lease(?:=\S*)?|-if-includes)?|-[a-zA-Z]*f[a-zA-Z]*)(?=\s|$|[;&|)]))(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*[\s:+](?:refs/heads/)?(?:main|master|trunk|production|release[\w/.-]*)(?=\s|$|[;&|)''\"])'
+      - '\bgit(?:\s+(?:--no-pager|--(?:git-dir|work-tree)=\S+|-[Cc]\s+(?:[^\s;&|''"]+|''[^''\n]*''|"[^"\n]*")))*\s+push\b(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s\+(?:[^\s:;&|]*:)?(?:refs/heads/)?(?:main|master|trunk|production|release[\w/.-]*)(?=\s|$|[;&|)''\"])'
       # A force push that names no branch (or only HEAD / @) pushes the current
       # one, which may be main: --force, -f and a bundle like -fu alike.
-      - '\bgit\s+push(?=[^\n;&|]*\s(?:--force(?!-with-lease|-if-includes)\b|-[a-zA-Z]*f[a-zA-Z]*(?=\s|$|[;&|)])))(?:\s+-[\w-]+)*(?:\s+(?!-)[\w.-]+)?(?:\s+-[\w-]+)*(?:\s+(?:HEAD|@))?(?:\s+-[\w-]+)*(?:\s+\d?>\s*\S+)*\s*(?:$|[;&|)])'
+      - '\bgit(?:\s+(?:--no-pager|--(?:git-dir|work-tree)=\S+|-[Cc]\s+(?:[^\s;&|''"]+|''[^''\n]*''|"[^"\n]*")))*\s+push(?=[^\n;&|]*\s(?:--force(?!-with-lease|-if-includes)\b|-[a-zA-Z]*f[a-zA-Z]*(?=\s|$|[;&|)])))(?:\s+-[\w-]+)*(?:\s+(?!-)[\w.-]+)?(?:\s+-[\w-]+)*(?:\s+(?:HEAD|@))?(?:\s+-[\w-]+)*(?:\s+\d?>\s*\S+)*\s*(?:$|[;&|)])'
     guidance: "push to a feature branch and open a pull request; do not force-push a protected branch or repoint a remote."
     action: warn
 

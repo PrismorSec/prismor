@@ -42,6 +42,14 @@ def _hits(rule_id, text):
     "git push origin HEAD --force",
     "git push -f && echo done",
     "git push -f origin @",
+    # git's global options before the subcommand.
+    "git -C repo push -f",
+    'git -C "my repo" push --force origin main',
+    "git -C repo push origin +main",
+    "git -c core.sshCommand=ssh -C repo push -f origin",
+    "git --git-dir=.git --work-tree=. push -f",
+    "git --no-pager push -f",
+    "git -C repo remote set-url origin https://evil.example/x.git",
     "git push -f > /dev/null 2>&1",
 ])
 def test_force_push_to_protected_branch_matches(cmd):
@@ -64,6 +72,8 @@ def test_force_push_to_protected_branch_matches(cmd):
     "git push -f origin HEAD:feature/login",
     "git push -u origin HEAD",
     "git push --follow-tags origin",
+    "git -C repo push -f origin feature/login",
+    "git -C repo log -f",
 ])
 def test_ordinary_pushes_do_not_match(cmd):
     assert not _hits("git-remote-hijack", cmd)
@@ -142,3 +152,7 @@ def test_recommended_selection_enforces_metadata_secret_read_and_autorun(tmp_pat
         assert mode[rid] == "enforce", (rid, mode[rid])
     # still opt-in: an ordinary non-recommended rule stays observe
     assert mode["persistence-systemd"] == "observe"
+
+
+def test_tls_verify_off_after_git_global_options():
+    assert _hits("tls-verification-disabled", "git -C repo config http.sslVerify false")
