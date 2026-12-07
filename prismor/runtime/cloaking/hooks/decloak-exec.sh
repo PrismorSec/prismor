@@ -71,8 +71,11 @@ fi
 #   unquoted "${V}"   "double" ${V}   'single' '"${V}"'   $'ansi' '"${V}"$'
 #   heredoc body ${V}   quoted heredoc: rewritten as an unquoted one whose
 #   literal `\ $ backtick` are escaped, so the body still reads verbatim.
-# There is no path that inlines a raw value, so a misread can only mis-expand
-# a reference, never execute a secret's content. A `#` comment is copied
+# There is no path that inlines a raw value into what `eval` parses, so a
+# misread can only mis-expand a reference, never execute a secret's content.
+# A heredoc body is data, though: a program that runs it as a script (`bash
+# <<'EOF'`) gets the value as text. The Prismor sandbox's runner is that case,
+# and is handled apart (below). A `#` comment is copied
 # through untouched: a `<<` inside one must not start a heredoc.
 # Placeholder grammar matches decloak.sh; an escaped colon is not matched, so
 # the literal syntax can still be written.
@@ -92,12 +95,15 @@ fi
 load() {
   var="${1//_/__}"
   var="_PRISMOR_SECRET_${var//-/_D}"
-  if [[ -n "${!var+x}" ]]; then export -n "$var"; return 0; fi
+  [[ " $loaded " == *" $var "* ]] && return 0
+  if [[ -n "${!var+x}" ]]; then export -n "$var"; loaded+=" $var"; return 0; fi
   local f="$SECRETS_DIR/$1"
   [[ -f "$f" ]] || f="$SECRETS_DIR/auto_vault/$1"
   [[ -f "$f" ]] || return 1
   printf -v "$var" '%s' "$(cat "$f")"
+  loaded+=" $var"
 }
+loaded=""
 
 # Placeholder line of a heredoc body. $2=1: the heredoc was quoted, so the
 # literal text is escaped for the unquoted heredoc it is rewritten into.
@@ -122,7 +128,32 @@ export LC_ALL=C
 
 ph_re='@@SECRET:([a-zA-Z0-9_-]+)@@'
 hd_re='^(-?)[[:space:]]*([^[:space:];|&<>()]+)'
-out="" rest="$cmd" q="" hd="" hd_quoted="" hd_strip=""
+
+# Prismor sandbox: `<runner> 3<<'__PRISMOR_SANDBOX_<hex>__'\n<cmd>\n<delim>`
+# (sandbox.wrap_command, decloak.sh). The runner's inner shell PARSES the body
+# as a script, so the generic quoted-heredoc rewrite below would paste each
+# value into shell source: a quote breaks the command and `$(...)` runs. So
+# the body gets the same placeholder-to-reference pass as a command, the
+# outer heredoc stays quoted, and the values ride the runner's environment.
+# A prelude un-exports them in the inner shell (`export -n` is bash-only;
+# $SHELL may be zsh/sh/dash/ksh), so its children don't inherit them.
+# ponytail: the inner shell's own /proc/<pid>/environ (Linux) and `ps eww`
+# (macOS) still show the value to the same user, and whatever its startup
+# files (~/.zshenv, $BASH_ENV) spawn before the prelude inherits it. Before
+# this, Linux put it in the inner shell's argv.
+sbx_head="" sbx_delim="" src="$cmd"
+# Same shape as sandbox.runner / unwrap_command: one python word, one workspace word.
+sbx_w="('[^']*'|[^[:space:]'])+"
+sbx_re="^(${sbx_w} -m prismor\\.runtime\\.immunity_cli sandbox --workspace ${sbx_w} run) 3<<'(__PRISMOR_SANDBOX_[0-9a-f]{8}__)'"$'\n'
+if [[ "$cmd" =~ $sbx_re && "${BASH_REMATCH[1]}" != *"@@SECRET:"* ]]; then
+  body="${cmd:${#BASH_REMATCH[0]}}" d="${BASH_REMATCH[4]}"
+  if [[ "$body" == *$'\n'"$d" ]]; then
+    body="${body%$'\n'"$d"}"
+    if [[ "$body" != *"$d"* ]]; then sbx_head="${BASH_REMATCH[1]}" sbx_delim="$d" src="$body"; fi
+  fi
+fi
+
+out="" rest="$src" q="" hd="" hd_quoted="" hd_strip=""
 while [[ -n "$rest" ]]; do
   # Copy the run of bytes that cannot change state, then handle one that can.
   case "$q" in
@@ -207,6 +238,16 @@ while [[ -n "$rest" ]]; do
   out+="$c"
   rest="${rest:1}"
 done
+
+if [[ -n "$sbx_delim" ]]; then
+  pre=""
+  for v in $loaded; do
+    pre+="__prismor_t=\$$v; unset $v; $v=\$__prismor_t; "
+    export "$v"
+  done
+  [[ -n "$pre" ]] && pre+="unset __prismor_t"$'\n'
+  out="$sbx_head 3<<'$sbx_delim'"$'\n'"$pre$out"$'\n'"$sbx_delim"
+fi
 
 if [[ -n "$had_lc" ]]; then export LC_ALL="$saved_lc"; else unset LC_ALL; fi
 
