@@ -68,6 +68,8 @@ def _scrubbable(v: str) -> bool:
     n = len(v)
     if n < 8 or n > 65536 or re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9.-]+(?::[0-9]+)?/?", v):
         return False
+    if re.fullmatch(r"(?:~|\.\.?)/[A-Za-z0-9._/ -]*|/(?:Users|home|root|tmp|var|etc|opt|usr|private|mnt|Volumes|srv|Library|Applications|nix|snap)(?:/[A-Za-z0-9._ -]*)*|[A-Za-z]:[\\/][A-Za-z0-9._\\/ -]*", v):
+        return False  # a filesystem path is config
     if n >= 16:
         return True
     return (any(c.isdigit() for c in v) or any(not c.isalnum() for c in v)

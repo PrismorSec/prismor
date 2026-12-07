@@ -68,6 +68,7 @@ _pairs() {
       # "session" and boolean in browser/MCP output.
       my $n = length $real;
       next if $real =~ m{\A[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9.-]+(?::[0-9]+)?/?\z};  # bare origin (#930)
+      next if $real =~ m{\A(?:(?:~|\.\.?)/[A-Za-z0-9._/ -]*|/(?:Users|home|root|tmp|var|etc|opt|usr|private|mnt|Volumes|srv|Library|Applications|nix|snap)(?:/[A-Za-z0-9._ -]*)*|[A-Za-z]:[\\/][A-Za-z0-9._\\/ -]*)\z};  # filesystem path is config
       next unless $n >= 16 || ($n >= 8 && ($real =~ /[[:digit:]]|[^[:alnum:]]/ || ($real =~ /[[:lower:]]/ && $real =~ /[[:upper:]]/)));
       (my $name = $f) =~ s{.*/}{};
       my $ph = "\@\@SECRET:$name\@\@";

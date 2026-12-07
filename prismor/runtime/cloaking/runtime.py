@@ -177,6 +177,12 @@ _MAX_SCRUB_LEN = 64 * 1024
 # it blocked reads of every test and doc that used the same base URL (#930).
 # A URL with a path stays eligible: webhook URLs hold their token there.
 _BARE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9.-]+(?::[0-9]+)?/?")
+# A filesystem path (`~/.claude`, `./data`, `/Users/me/x`, `C:\\tools`) is config
+# too: an env file's path values were masked in every command output and
+# blocked reads of files that mention them. Only home/relative paths, common
+# absolute roots and drive paths match, and `+`/`=` never do, so a base64 key
+# that happens to start with `/` stays eligible.
+_CONFIG_PATH = re.compile(r"(?:~|\.\.?)/[A-Za-z0-9._/ -]*|/(?:Users|home|root|tmp|var|etc|opt|usr|private|mnt|Volumes|srv|Library|Applications|nix|snap)(?:/[A-Za-z0-9._ -]*)*|[A-Za-z]:[\\/][A-Za-z0-9._\\/ -]*")
 
 
 def is_scrubbable_secret(value: str) -> bool:
@@ -192,7 +198,8 @@ def is_scrubbable_secret(value: str) -> bool:
     """
     v = value or ""
     n = len(v)
-    if n < _MIN_SCRUB_LEN or n > _MAX_SCRUB_LEN or _BARE_URL.fullmatch(v):
+    if (n < _MIN_SCRUB_LEN or n > _MAX_SCRUB_LEN or _BARE_URL.fullmatch(v)
+            or _CONFIG_PATH.fullmatch(v)):
         return False
     if n >= 16:
         return True

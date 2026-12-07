@@ -86,6 +86,8 @@ prismor_scrubbable() {
   local v="$1" n=${#1}
   (( n >= 8 )) || return 1
   [[ "$v" =~ ^[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] && return 1  # bare origin (#930)
+  local path_re='^((~|\.\.?)/[A-Za-z0-9._/ -]*|/(Users|home|root|tmp|var|etc|opt|usr|private|mnt|Volumes|srv|Library|Applications|nix|snap)(/[A-Za-z0-9._ -]*)*|[A-Za-z]:[\\/][A-Za-z0-9._\\/ -]*)$'
+  [[ "$v" =~ $path_re ]] && return 1  # filesystem path is config
   (( n >= 16 )) && return 0
   [[ "$v" == *[[:digit:]]* ]] && return 0
   [[ "$v" == *[![:alnum:]]* ]] && return 0
