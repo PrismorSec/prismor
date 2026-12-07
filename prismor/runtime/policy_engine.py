@@ -1551,6 +1551,7 @@ class PolicyEngine:
         # Which policy layer last set the egress config. "remote" means the org
         # signed it, which is what makes an enforce verdict authoritative.
         self._egress_source: str = "default"
+        self._second_check_source: str = "default"
         # Which policy layer set settings.default_mode (see decision_layer).
         self._default_mode_source: str = "default"
         # Set when the workspace's .prismor/policy.yaml could not be parsed. The
@@ -1921,6 +1922,16 @@ class PolicyEngine:
         if source == "project" and isinstance(override_settings.get("rule_exemptions"), list):
             override_settings["rule_exemptions"] = _without_exemptions(
                 override_settings["rule_exemptions"], self._project_locked_rule_ids)
+        # A second check can quiet a block, so a repo file (which any agent in
+        # the repo can write) may not turn it on. Runtime adds the enrolled
+        # rule: there only the signed org policy counts.
+        if "second_check" in override_settings:
+            if source == "project":
+                sys.stderr.write("[prismor] Ignoring settings.second_check from the project policy layer "
+                                 "(set it in ~/.prismor/policy.yaml)\n")
+                override_settings.pop("second_check")
+            else:
+                self._second_check_source = source
         # Admin-granted, from the signed bundle. A repo must not exempt itself.
         if source != "remote" and "repo_exemptions" in override_settings:
             sys.stderr.write(f"[prismor] Ignoring settings.repo_exemptions from the {source} policy layer "
@@ -2397,6 +2408,11 @@ class PolicyEngine:
         # headers/env). Either "warn" (default) or "block".
         _mcp_action = str(settings.get("mcp_transport_action", "warn")).lower()
         self.mcp_transport_action = _mcp_action if _mcp_action in ("warn", "block", "log") else "warn"
+
+        # settings.second_check (off by default): a local judge may quiet a
+        # pattern-rule block. See second_check.py.
+        from prismor.runtime import second_check as _second_check
+        self.second_check = _second_check.config(settings.get("second_check"), self._second_check_source)
 
         # settings.telemetry.extended_capture (on by default): what telemetry
         # records about a decision. Never affects one.
