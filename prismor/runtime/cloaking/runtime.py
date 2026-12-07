@@ -184,6 +184,12 @@ _BARE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9.-]+(?::[0-9]+)?/?"
 # that happens to start with `/` stays eligible.
 _CONFIG_PATH = re.compile(r"(?:~|\.\.?)/[A-Za-z0-9._/ -]*|/(?:Users|home|root|tmp|var|etc|opt|usr|private|mnt|Volumes|srv|Library|Applications|nix|snap)(?:/[A-Za-z0-9._ -]*)*|[A-Za-z]:[\\/][A-Za-z0-9._\\/ -]*")
 
+# A cloud region (`us-east-1`) or a deployment name (`test_mode`, `production`)
+# is config as well. Imported from an env file, `AWS_REGION` blocked the read of
+# every file that names the region. A closed list, so a real password that
+# happens to be two lowercase words stays eligible.
+_CONFIG_WORD = re.compile(r"(us|eu|ap|sa|ca|me|af|il|mx|cn)(-gov|-iso[a-z]?)?-(north|south|east|west|central|northeast|northwest|southeast|southwest)-[0-9]|(test|live|dev|prod|sandbox|staging|production|development|preview|local)([_-](mode|env|environment))?")
+
 
 def is_scrubbable_secret(value: str) -> bool:
     """Whether a registered secret VALUE is distinctive enough to mask by raw
@@ -199,7 +205,7 @@ def is_scrubbable_secret(value: str) -> bool:
     v = value or ""
     n = len(v)
     if (n < _MIN_SCRUB_LEN or n > _MAX_SCRUB_LEN or _BARE_URL.fullmatch(v)
-            or _CONFIG_PATH.fullmatch(v)):
+            or _CONFIG_PATH.fullmatch(v) or _CONFIG_WORD.fullmatch(v)):
         return False
     if n >= 16:
         return True
