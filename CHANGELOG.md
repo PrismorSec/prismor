@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Fixed
+- **An unattended Antigravity run is refused a step-up again.** Under `agy -p --dangerously-skip-permissions`, a rule that needs the user's OK is answered with a deny, because a `force_ask` there just runs. With the warm hook server on (the default), the check looked for agy above the server instead of above the hook, never found it, and answered `force_ask`, so the call ran. The hook now passes its own parent to the server. Verified live on agy 1.5.25.
+
 ## [1.85.0] — 2026-12-07
 
 ### Fixed

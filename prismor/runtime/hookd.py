@@ -184,7 +184,10 @@ def _call(data: bytes, enc: str, errs: str):
         nonce = os.urandom(16)
         umask = os.umask(0)
         os.umask(umask)
-        payload = marshal.dumps((_V, nonce, sys.argv[1:], dict(os.environ), os.getcwd(), umask, data,
+        # The fork's own parent is the server, so pass ours: agy_run.unattended()
+        # walks up from it to find the agent that launched this hook.
+        env = {**os.environ, "PRISMOR_HOOK_PPID": str(os.getppid())}
+        payload = marshal.dumps((_V, nonce, sys.argv[1:], env, os.getcwd(), umask, data,
                                  enc, errs, sys.argv[0]))
         conn.settimeout(_reply_timeout())
         conn.sendall(_frame(_mac(key, payload), payload))
