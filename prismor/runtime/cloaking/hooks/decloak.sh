@@ -85,8 +85,10 @@ fi
 # sandbox/active.tsv and this hook does the wrap instead. The runner goes
 # INSIDE the scrub wrapper below: placeholders resolve and output is scrubbed
 # outside the sandbox, where the vault is readable. The command rides a quoted
-# heredoc on fd 3, so decloak-exec.sh substitutes into it and no argv holds a
-# secret. A bare `cd` is left alone: it touches nothing.
+# heredoc on fd 3. decloak-exec.sh recognises this exact shape: placeholders
+# become variable references and the values reach the runner's environment,
+# so neither argv nor the script the inner shell parses holds a secret. Keep
+# the shape in step with sandbox.wrap_command. A bare `cd` is left alone.
 sandboxed=0
 sbx_index="${PRISMOR_HOME:-$HOME/.prismor}/sandbox/active.tsv"
 if [[ -n "${CLAUDE_PROJECT_DIR:-}" && -f "$sbx_index" ]]; then

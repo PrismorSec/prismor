@@ -427,6 +427,54 @@ class TestDecloakWraps(unittest.TestCase):
         self.assertEqual((self.project / "out.txt").read_text(), "s3cr3t-value")
         self.assertEqual((self.project / "flag.txt").read_text(), "1")
 
+    # The runner's inner shell parses the fd-3 body as a script. A value pasted
+    # into it as text broke on a quote and ran `$(...)` inside the sandbox.
+    # Output goes to files: stdout is scrubbed back to the placeholder.
+    HD_LIT = "echo \"$HOME\" `date` a\\b $(x) '"
+    BODY = (f"printf %s {PLACEHOLDER} > a.txt; printf %s '{PLACEHOLDER}' > b.txt; "
+            f"printf %s \"{PLACEHOLDER}\" > c.txt\n"
+            f"cat <<'EOF' > d.txt\n{HD_LIT}{PLACEHOLDER}\nEOF\n"
+            "sh -c 'printf %s \"${_PRISMOR_SECRET_demo-unset}\"' > e.txt")
+
+    def _hostile(self):
+        marker = self.project / "ran"
+        value = "p\\w$(touch " + str(marker) + ")`touch " + str(marker) + "`'\"x$HOME\\"
+        (self.secrets / "demo").write_text(value)
+        return value, marker
+
+    def _check_body_ran(self, rewritten, env, value, marker):
+        self.assertNotIn(value, rewritten)
+        r = subprocess.run(["bash", "-c", rewritten], cwd=self.project, env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for name in "abc":
+            self.assertEqual((self.project / f"{name}.txt").read_text(), value, name)
+        self.assertEqual((self.project / "d.txt").read_text(), self.HD_LIT + value + "\n",
+                         "a data heredoc reads verbatim and gets the value")
+        self.assertEqual((self.project / "e.txt").read_text(), "unset", "children don't inherit it")
+        self.assertFalse(marker.exists(), "the value ran as shell")
+
+    @needs_engine
+    def test_hostile_value_reaches_the_sandbox_as_data(self):
+        value, marker = self._hostile()
+        # macOS runs the body in $SHELL; Linux always in bash.
+        shells = [s for s in ("/bin/zsh", "/bin/bash", "/bin/sh") if os.path.exists(s)]
+        for sh in shells if sys.platform == "darwin" else ["/bin/bash"]:
+            with self.subTest(shell=sh):
+                env = dict(self.env, SHELL=sh)
+                out = _run_decloak(self._payload(self.BODY), env)
+                self._check_body_ran(out["hookSpecificOutput"]["updatedInput"]["command"], env, value, marker)
+
+    @needs_engine
+    def test_hostile_value_through_wrap_command(self):
+        # The path other agents take: sandbox.wrap_command, then the resolver.
+        value, marker = self._hostile()
+        hook = REPO / "prismor" / "runtime" / "cloaking" / "hooks" / "decloak-exec.sh"
+        cmd = sandbox.wrap_command(self.BODY, self.project)
+        rewritten = (f"PRISMOR_SECRETS_DIR={shlex.quote(str(self.secrets))} "
+                     f"PRISMOR_CLOAK_CMD={shlex.quote(cmd)} bash {shlex.quote(str(hook))}")
+        self._check_body_ran(rewritten, self.env, value, marker)
+
 
 class _Echo(BaseHTTPRequestHandler):
     def do_GET(self):
