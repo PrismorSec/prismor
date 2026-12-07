@@ -1444,18 +1444,25 @@ def _call_key(event: Dict[str, Any]) -> Tuple[Any, ...]:
     return ("call", event.get("type"), event.get("command"), event.get("path"), event.get("url"))
 
 
+def _hook_event(event: Dict[str, Any]) -> str:
+    """The hook event name, lower-cased. Live events carry ``agent_event``; a
+    session read back from the store carries ``agentEvent`` (`prismor analyze`
+    on a saved session counted every Pre/Post pair twice)."""
+    return str(event.get("agent_event") or event.get("agentEvent") or "").lower()
+
+
 def pre_twin_index(events: List[Dict[str, Any]], index: int) -> Optional[int]:
     """Index of the pre-action event of the same tool call as the post-action
     ``events[index]``, or None. A post event repeats the call's command/path, so
     every rule that matched the call fires on it again: one tool call, two
     findings (field test: each detect-only shell finding stored twice)."""
     event = events[index]
-    if str(event.get("agent_event") or "").lower() not in _POST_EVENTS:
+    if _hook_event(event) not in _POST_EVENTS:
         return None
     key = _call_key(event)
     for j in range(index - 1, max(-1, index - 50), -1):
         prev = events[j]
-        if str(prev.get("agent_event") or "").lower() in _PRE_EVENTS and _call_key(prev) == key:
+        if _hook_event(prev) in _PRE_EVENTS and _call_key(prev) == key:
             return j
     return None
 
