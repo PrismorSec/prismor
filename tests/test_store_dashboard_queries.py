@@ -115,6 +115,14 @@ class TestDashboardQueries(unittest.TestCase):
         self.assertIn("shell: rm -rf /", actions)
         self.assertNotIn("shell: ls -la", actions)
 
+    def test_events_page_rule_filter_and_rule_list(self):
+        blocked = get_events_page(verdict="blocked")
+        rule_id = blocked["items"][0]["policy"]["ruleId"]
+        self.assertTrue(rule_id)
+        self.assertEqual(blocked["rules"], [{"id": rule_id, "count": 1}])
+        self.assertEqual(get_events_page(verdict="blocked", rule=rule_id)["total"], 1)
+        self.assertEqual(get_events_page(verdict="blocked", rule="no-such-rule")["total"], 0)
+
     def test_events_page_infers_scoped_agent_blocks(self):
         session_id = "scoped-session"
         save_scoped_rules(

@@ -394,11 +394,29 @@ def test_background_report_never_raises_if_spawning_fails(fake_host, monkeypatch
 def test_coverage_is_none_when_nothing_governable(fake_host, monkeypatch):
     """A clean machine must read as 'nothing to govern', not a false 100%."""
     discover, home, ws = fake_host
-    monkeypatch.setattr(discover, "discover_agents", lambda w: [])
-    monkeypatch.setattr(discover, "discover_mcp", lambda w: [])
+    monkeypatch.setattr(discover, "discover_agents", lambda w, **kwargs: [])
+    monkeypatch.setattr(discover, "discover_mcp", lambda w, **kwargs: [])
     monkeypatch.setattr(discover, "discover_credentials",
-                        lambda w, scan_files=True: [])
+                        lambda w, **kwargs: [])
     assert discover.build_report(ws)["summary"]["coverage"] is None
+
+
+def test_report_marks_unreadable_or_disabled_collectors_incomplete(fake_host):
+    discover, home, ws = fake_host
+    (ws / ".mcp.json").write_text("{", encoding="utf-8")
+    report = discover.build_report(ws, scan_files=False)
+    scan = discover.report_payload(report)["scan"]
+    assert scan == report["scan"]
+    assert scan["scope"] == "workspace"
+    assert len(scan["workspace_key"]) == 64
+    assert scan["complete_kinds"] == ["agent"]
+
+
+def test_report_identifies_workspace_local_mcp_findings(fake_host):
+    discover, home, ws = fake_host
+    _write(ws / ".mcp.json", {"mcpServers": {"local": {"command": "npx"}}})
+    payload = discover.report_payload(discover.build_report(ws))
+    assert next(row for row in payload["findings"] if row["name"] == "local")["workspace_scoped"]
 
 
 def test_report_counts_shadow_across_all_three_surfaces(fake_host, monkeypatch):

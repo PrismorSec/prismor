@@ -56,7 +56,7 @@ def test_revoked_device_falls_back_to_local(tmp_path, monkeypatch):
     from prismor.runtime.enterprise import workspace_scope as ws
     from prismor.runtime.enterprise import identity
     _enroll()
-    identity.mark_revoked("device deleted by admin")
+    identity.mark_revoked("device deleted by admin", confirmed=True)
     monkeypatch.setattr(ws, "org_managed_patterns", lambda: ["github.com/acme/*"])
     info = ws.resolve_scope(_git_repo(tmp_path, "https://github.com/acme/payments"))
     assert info["scope"] == "local" and info["reason"] == "revoked"
@@ -66,7 +66,7 @@ def test_revoked_device_is_not_reported_as_enrolled():
     from prismor.runtime.enterprise import identity
     from prismor.runtime.store import get_enrollment
     _enroll()
-    identity.mark_revoked("device deleted by admin")
+    identity.mark_revoked("device deleted by admin", confirmed=True)
     assert identity.is_enrolled() is False
     assert get_enrollment() is None
 

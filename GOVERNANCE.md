@@ -121,7 +121,7 @@ If votes are tied, the proposal fails and the status quo stands.
 Changes to these paths follow the stricter approval rule above:
 
 - [`prismor/runtime/cloaking/`](./prismor/runtime/cloaking/) — secret prevention. Real secret values are never printed, logged, or committed; use the `@@SECRET:<name>@@` placeholder form.
-- [`prismor/runtime/policies.py`](./prismor/runtime/policies.py), [`default_policy.yaml`](./prismor/runtime/default_policy.yaml), and the policy engine — anything that changes what is blocked, warned, or allowed by default.
+- [`default_policy.yaml`](./prismor/runtime/default_policy.yaml), and the policy engine — anything that changes what is blocked, warned, or allowed by default.
 - [`prismor/runtime/hooks.py`](./prismor/runtime/hooks.py) and the hook dispatcher — the enforcement path.
 - [`pipeline/`](./pipeline/), [`keys/`](./keys/), and the signing scripts — the threat feed supply chain.
 - Anything under [`.github/workflows/`](./.github/workflows/) — CI is a security control here.

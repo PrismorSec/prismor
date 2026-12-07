@@ -40,6 +40,10 @@ _AGENT_CLI_MARKERS = {
     "gemini": [".gemini"],
     "opencode": [".config/opencode"],
     "kiro": [".kiro"],
+    "junie": [".junie"],
+    "jetbrains-ai": [".jetbrains", ".config/JetBrains", "AppData/Roaming/JetBrains"],
+    "copilot-jetbrains": [".config/github-copilot", "AppData/Local/github-copilot"],
+    "roo": [".roo"],
     "aider": [".aider"],
     "trae": [".trae"],
     "kilocode": [".kilocode"],
@@ -48,6 +52,7 @@ _AGENT_CLI_MARKERS = {
     "crush": [".config/crush"],
     "openhands": [".openhands"],
     "qwen": [".qwen"],
+    "muse": [".config/muse"],
     "continue": [".continue"],
     "goose": [".config/goose"],
 }

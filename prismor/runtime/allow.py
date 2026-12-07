@@ -25,6 +25,7 @@ a password-verified unlock window (`prismor unlock`).
 from __future__ import annotations
 
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -194,7 +195,37 @@ def check_allowed(
     if rule is None and rule_id in _DATA_BOUNDARY_RULES:
         from prismor.runtime.unblock import data_boundary_steps
         return "\n".join(data_boundary_steps({"ruleId": rule_id}, workspace))
-    if rule is None and (rule_id.startswith("tag-rule:") or rule_id == "tool-category-crossover"):
+    if rule is None and rule_id.startswith("tag-rule:"):
+        from prismor.runtime.policy_engine import PolicyEngine
+        from prismor.runtime.tag_rules import compile_tool_tag_rules
+        from prismor.runtime.trifecta import tool_tags_for_agent
+
+        tags = PolicyEngine(workspace=workspace).tool_tags
+        configs = [tags] + [
+            tool_tags_for_agent(tags, agent) for agent in (tags.get("agents") or {})
+        ]
+        if not any(
+            rule_id == f"tag-rule:{r.rule_id}"
+            for config in configs for r in compile_tool_tag_rules(config)
+            if r.source not in ("incompatible", "default")
+        ):
+            return f"No tag rule named '{rule_id}'. List them with: prismor tags rules"
+        if scope != "pattern":
+            return "Tag rules only support a scoped --pattern exception, not --off or --observe."
+        if not confirmed:
+            return "This would allow one case through a tag rule. Re-run with --yes to confirm."
+        return None
+    if rule is None and rule_id.startswith("tool-contract:"):
+        import re as _re
+        if not _re.fullmatch(r"tool-contract:[0-9a-f]{10}", rule_id):
+            return (f"No tool contract named '{rule_id}'. The id is in the block "
+                    "message; list contracts with: prismor tags contracts")
+        if scope != "pattern":
+            return "Tool contracts only support a scoped --pattern exception, not --off or --observe."
+        if not confirmed:
+            return "This would allow one call through a tool contract. Re-run with --yes to confirm."
+        return None
+    if rule is None and rule_id == "tool-category-crossover":
         return (
             f"{rule_id} is a tag-sequence rule (settings.tool_tags), not a policy "
             "rule. Manage it with `prismor tags rules` (list / rm <index>) or "
@@ -230,6 +261,17 @@ def check_allowed(
             "be reported. Re-run with --yes, or use --observe to keep the reporting."
         )
     return None
+
+
+def audit_policy_change(event: str, workspace: Optional[Path] = None, **detail: Any) -> None:
+    """Record a policy change in the signed audit trail. Best-effort: a failed
+    append must never undo or block the edit the person just made."""
+    try:
+        from prismor.runtime.enterprise import audit_trail
+        if audit_trail.enabled():
+            audit_trail.append_policy_record(event=event, workspace=workspace, **detail)
+    except Exception as exc:
+        sys.stderr.write(f"[prismor] policy audit error: {exc}\n")
 
 
 # ── the ladder ───────────────────────────────────────────────────────────────
@@ -282,6 +324,11 @@ def add_allowlist(
                     existing["patterns"] = pats
                     data["allowlists"] = entries
                     _save(policy_path(workspace), header, data)
+                    audit_policy_change(
+                        "allowlist_added", workspace, rule_id=rule_id,
+                        after={"id": existing.get("id"), "pattern": pattern},
+                        reason=default_reason,
+                    )
                 return existing
 
     entry: Dict[str, Any] = {
@@ -298,6 +345,9 @@ def add_allowlist(
     entries.append(entry)
     data["allowlists"] = entries
     _save(policy_path(workspace), header, data)
+    audit_policy_change(
+        "allowlist_added", workspace, rule_id=rule_id, after=entry, reason=entry["reason"],
+    )
     return entry
 
 
@@ -306,28 +356,40 @@ def set_rule_mode(workspace: Path, rule_id: str, mode: str) -> None:
     header, data = _load(policy_path(workspace))
     data.setdefault("version", "1.0")
     rules = list(data.get("rules") or [])
+    before = None
     for rule in rules:
         if isinstance(rule, dict) and rule.get("id") == rule_id:
+            before = rule.get("mode")
             rule["mode"] = mode
             break
     else:
         rules.append({"id": rule_id, "mode": mode})
     data["rules"] = rules
     _save(policy_path(workspace), header, data)
+    if before != mode:
+        audit_policy_change(
+            "rule_mode_changed", workspace, rule_id=rule_id, before=before, after=mode,
+        )
 
 
 def set_rule_enabled(workspace: Path, rule_id: str, enabled: bool) -> None:
     header, data = _load(policy_path(workspace))
     data.setdefault("version", "1.0")
     rules = list(data.get("rules") or [])
+    before = None
     for rule in rules:
         if isinstance(rule, dict) and rule.get("id") == rule_id:
+            before = rule.get("enabled")
             rule["enabled"] = enabled
             break
     else:
         rules.append({"id": rule_id, "enabled": enabled})
     data["rules"] = rules
     _save(policy_path(workspace), header, data)
+    if before != enabled:
+        audit_policy_change(
+            "rule_enabled_changed", workspace, rule_id=rule_id, before=before, after=enabled,
+        )
 
 
 def list_allows(workspace: Path) -> List[Dict[str, Any]]:
@@ -351,11 +413,18 @@ def undo(workspace: Path, target: str) -> bool:
 
     kept = [e for e in entries if not (isinstance(e, dict) and str(e.get("id")) == target)]
     if len(kept) != len(entries):
+        removed = [e for e in entries if isinstance(e, dict) and str(e.get("id")) == target]
         data["allowlists"] = kept
         _save(policy_path(workspace), header, data)
+        rule_ids = list(removed[0].get("rule_ids") or [])
+        audit_policy_change(
+            "allowlist_removed", workspace,
+            rule_id=rule_ids[0] if len(rule_ids) == 1 else None, before=removed[0],
+        )
         return True
 
     changed = False
+    removed_patterns: List[Dict[str, Any]] = []
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -364,6 +433,7 @@ def undo(workspace: Path, target: str) -> bool:
             patterns.remove(target)
             entry["patterns"] = patterns
             changed = True
+            removed_patterns.append(entry)
     if not changed:
         return False
     data["allowlists"] = [
@@ -371,6 +441,13 @@ def undo(workspace: Path, target: str) -> bool:
         if not (isinstance(e, dict) and not (e.get("patterns") or []))
     ]
     _save(policy_path(workspace), header, data)
+    for entry in removed_patterns:
+        rule_ids = list(entry.get("rule_ids") or [])
+        audit_policy_change(
+            "allowlist_removed", workspace,
+            rule_id=rule_ids[0] if len(rule_ids) == 1 else None,
+            before={"id": entry.get("id"), "pattern": target},
+        )
     return True
 
 

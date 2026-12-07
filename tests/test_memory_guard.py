@@ -355,7 +355,7 @@ def test_signed_mode_verify_invalid(tmp_path):
 
 def test_invisible_controls_regex_false_positives(tmp_path):
     """Emoji ZWJ sequences and CJK text should NOT be flagged as invisible controls."""
-    # This test verifies that _INVISIBLE_CONTROL_RE (defined in hooks.py, not
+    # This test verifies that _INVISIBLE_CONTROL_RE (defined in instruction_text.py, not
     # memory_guard.py) doesn't false-positive on legitimate Unicode sequences.
     # The memory_guard module itself doesn't do content scanning — it does
     # integrity. But the integrity framework feeds findings back through the

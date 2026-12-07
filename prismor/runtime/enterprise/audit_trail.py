@@ -66,6 +66,11 @@ _SUMMARY_CAP = 400
 CHECKPOINT_SCHEMA = "prismor.audit.checkpoint.v1"
 
 
+# ponytail: per-process map, so an approval recorded by another process has no
+# authority_hash; carry it on the Decision if that path ever matters.
+_LAST_AUTHORITY: Dict[str, str] = {}
+
+
 def enabled() -> bool:
     return os.environ.get("PRISMOR_AUDIT_TRAIL", "1").lower() not in (
         "0", "false", "no", "off",
@@ -110,9 +115,18 @@ def _read_state(path: Path) -> Dict[str, Any]:
 
 
 def _canonical(payload: Dict[str, Any]) -> bytes:
+    # A lone surrogate (an unpaired escape in a tool's JSON) has no UTF-8 form.
+    # It is written as its JSON escape, which reads back as the same string;
+    # raising here let the action run with no record and no gap.
     return json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    ).encode("utf-8", "backslashreplace")
+
+
+def _plain(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """``payload`` as it will read back from disk, so the hash taken now is the
+    hash recomputed later, and nothing a tool passes can fail to serialize."""
+    return json.loads(json.dumps(payload, default=str, skipkeys=True))
 
 
 def compute_hash(record: Dict[str, Any]) -> str:
@@ -136,26 +150,33 @@ def _append(record: Dict[str, Any]) -> Dict[str, Any]:
     # extension detail) — scrub once here, before the record is hashed and
     # signed, since a chained line can never be redacted afterwards.
     record.update(_scrub(record))
+    plain = _plain(record)
+    record.clear()
+    record.update(plain)
     state_file = state_path()
     with _locked(state_file):
         state = _read_state(state_file)
         record["seq"] = int(state["seq"]) + 1
         record["prev_hash"] = str(state.get("last_hash") or GENESIS)
         record["hash"] = compute_hash(record)
-        tmp = state_file.with_suffix(".tmp")
+        tmp = state_file.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(
             json.dumps({"seq": record["seq"], "last_hash": record["hash"]}),
             encoding="utf-8",
         )
-        tmp.replace(state_file)
+        from prismor.runtime.winutil import replace_retry
+        replace_retry(tmp, state_file)
         _signing.sign_record(record)  # no-op without `cryptography`
-        line = json.dumps(
-            record, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        )
+        line = _canonical(record).decode("utf-8")
+        first = not trail_path().exists()
         with open(trail_path(), "a", encoding="utf-8") as f:
             f.write(line + "\n")
             f.flush()
             os.fsync(f.fileno())
+        if first:  # Windows: drop inherited ACLs once, when the files appear
+            from prismor.runtime.winutil import restrict_to_current_user
+            restrict_to_current_user(trail_path())
+            restrict_to_current_user(state_file)
     return record
 
 
@@ -177,7 +198,7 @@ def _prismor_version() -> Optional[str]:
 
 def _phase(agent_event: str) -> str:
     try:
-        from prismor.runtime.hooks import _is_pre_action
+        from prismor.runtime.contract import _is_pre_action
         return "pre" if _is_pre_action(agent_event) else "post"
     except Exception:
         return "pre" if "pre" in agent_event.lower() else "post"
@@ -229,10 +250,23 @@ def _stated_intent(event: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _policy_ref() -> Dict[str, Any]:
+    """The signed org policy this decision was made under (None when the
+    device runs on local policy only)."""
+    try:
+        from prismor.runtime.enterprise import remote_policy as _rp
+        return {"policy_version": _rp.current_version(),
+                "policy_profile_id": _rp.current_profile_id()}
+    except Exception:
+        return {"policy_version": None, "policy_profile_id": None}
+
+
 def _verdict(findings: List[Dict[str, Any]], blocking: Optional[Dict[str, Any]]) -> str:
     if blocking is not None:
         action = str(blocking.get("action") or "").lower()
         return "step_up" if action == "step_up" else "blocked"
+    if any(f.get("suppressedBy") for f in findings):
+        return "suppressed"
     return "warned" if findings else "allowed"
 
 
@@ -264,6 +298,7 @@ def append_action_record(
     subject: Optional[Dict[str, Any]] = None,
     mode: str = "",
     eval_ms: Optional[int] = None,
+    authority_hash: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Append one signed record for an evaluated tool call (any verdict).
 
@@ -290,21 +325,30 @@ def append_action_record(
         "event_type": event.get("type"),
         "tool_name": _tool_name(event),
         "workspace": str(workspace),
+        # The resource the call acts on, as passed to evaluate_tool_call
+        # (kind/id/attr) — what `when: resource.*` rules were judged against.
+        "resource": _scrub(meta.get("resource")) if isinstance(meta, dict) else None,
         "input_summary": _input_summary(view),
-        "evidence_hash": hashlib.sha256(_canonical(view)).hexdigest(),
+        "evidence_hash": hashlib.sha256(_canonical(_plain(view))).hexdigest(),
         "agent_stated_intent": _stated_intent(event),
         # What told the agent to do this, when an extension did (extensions.py).
         "extension_id": ((meta.get("extension") or {}).get("id") if isinstance(meta, dict) else None),
         # Decision.
         "verdict": _verdict(findings, blocking),
+        "suppressed_by": next((f["suppressedBy"] for f in findings if f.get("suppressedBy")), None),
         "mode": mode,
         "eval_ms": eval_ms,
+        **_policy_ref(),
         "rules": sorted(
             {str(f.get("ruleId") or f.get("rule_id")) for f in findings
              if f.get("ruleId") or f.get("rule_id")}
         ),
         "reason": _reason(findings, blocking),
+        # The scope the agent held when it acted (enterprise/authority.py).
+        "authority_hash": authority_hash,
     }
+    if authority_hash and session_id:
+        _LAST_AUTHORITY[session_id] = authority_hash
     return _append(record)
 
 
@@ -319,6 +363,10 @@ def append_approval_record(
     fingerprint: str = "",
     agent: str = "",
     session_id: str = "",
+    approver: Optional[Dict[str, Any]] = None,
+    agent_name: str = "",
+    resource: Optional[Dict[str, Any]] = None,
+    rules: Optional[list] = None,
 ) -> Dict[str, Any]:
     """Append one signed record for a human-approval outcome
     (``approved | denied | expired | timeout | request_failed``)."""
@@ -327,18 +375,26 @@ def append_approval_record(
         "ts": datetime.now(timezone.utc).isoformat(),
         "device_id": _device_id(),
         "agent": agent,
-        "agent_name": agent,
+        "agent_name": agent_name or agent,
         "subagent_id": None,
         "subject": {},
         "prismor_version": _prismor_version(),
         "session_id": session_id,
         "tool_name": tool or None,
+        # The resource as it stood when this outcome was recorded, so a
+        # refusal on re-check shows the state that caused it.
+        "resource": _scrub(resource),
         "approval_id": approval_id,
         "status": status,
+        # Who decided, as the console reports it ({"id", "email", "via"}).
+        "approver": approver,
         "fingerprint": fingerprint or None,
-        "rules": [rule_id] if rule_id else [],
+        "rules": rules if rules is not None else ([rule_id] if rule_id else []),
         "severity": severity,
         "reason": reason or f"human approval {status}",
+        **_policy_ref(),
+        # Same scope as the action it resolves: the session's last decision.
+        "authority_hash": _LAST_AUTHORITY.get(session_id) if session_id else None,
     }
     return _append(record)
 
@@ -375,6 +431,79 @@ def append_extension_record(
     return _append(record)
 
 
+_POLICY_LIST_CAP = 10
+
+
+def _cap_policy_value(value: Any) -> Any:
+    """Keep ``before`` / ``after`` small, as the other record types do: strings
+    are cut at ``_SUMMARY_CAP`` and a long list keeps its first items plus a
+    count, so an allow entry that collected dozens of patterns does not end up
+    in the chained line in full."""
+    if isinstance(value, str):
+        return value[:_SUMMARY_CAP]
+    if isinstance(value, dict):
+        return {k: _cap_policy_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        items = [_cap_policy_value(v) for v in value[:_POLICY_LIST_CAP]]
+        if len(value) > _POLICY_LIST_CAP:
+            items.append(f"... +{len(value) - _POLICY_LIST_CAP} more")
+        return items
+    return value
+
+
+def _os_user() -> Optional[str]:
+    try:
+        import getpass
+        return getpass.getuser()
+    except Exception:
+        return None
+
+
+def append_policy_record(
+    *,
+    event: str,
+    source: str = "cli",
+    rule_id: Optional[str] = None,
+    workspace: Optional[Path] = None,
+    before: Any = None,
+    after: Any = None,
+    reason: str = "",
+) -> Dict[str, Any]:
+    """Append one signed record for a local policy change: who changed what,
+    when, and from where.
+
+    ``event`` names the change (``allowlist_added | allowlist_removed |
+    rule_mode_changed | rule_enabled_changed | decision_added |
+    decision_removed``); ``source`` says which surface made it (``cli`` or
+    ``dashboard``); ``before``/``after`` are the old and new value (``None`` when
+    there was none). ``changed_by`` is the OS user, ``subject`` the resolved
+    Prismor principal. Neither proves the actor was a human: an agent edit is
+    blocked by the self-protection rules before it reaches here.
+    """
+    try:
+        from prismor.runtime.principal import resolve_subject
+        subject = resolve_subject().as_dict()
+    except Exception:
+        subject = {}
+    record: Dict[str, Any] = {
+        "record_type": "policy",
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "device_id": _device_id(),
+        "prismor_version": _prismor_version(),
+        "event": event,
+        "source": source,
+        "changed_by": _os_user(),
+        "subject": subject,
+        "workspace": str(workspace) if workspace else None,
+        "rules": [rule_id] if rule_id else [],
+        # Scrub before the cap: a secret cut at the cap no longer matches.
+        "before": _cap_policy_value(_scrub(before)),
+        "after": _cap_policy_value(_scrub(after)),
+        "reason": reason or (event.replace("_", " ") + (f": {rule_id}" if rule_id else "")),
+    }
+    return _append(record)
+
+
 # ── Verification ─────────────────────────────────────────────────────────────
 
 def verify_trail(
@@ -388,7 +517,10 @@ def verify_trail(
     key; records signed by any *other* key are counted in ``foreign_keys`` —
     a rewritten-and-re-signed history shows up there, not as a sig failure.
     Returns a report dict; ``status`` is ``ok`` | ``gaps`` | ``tampered`` |
-    ``empty``. Gaps mean skipped/missing records (crash and deletion look the
+    ``empty`` | ``unsigned``. ``unsigned`` means the chain is consistent but
+    some records carry no signature although this device can sign: anyone can
+    produce such a chain, so it proves order, not origin. It also covers
+    records written before the signing extra was installed. Gaps mean skipped/missing records (crash and deletion look the
     same locally — an anchored checkpoint disambiguates).
     """
     trail = path or trail_path()
@@ -416,6 +548,14 @@ def verify_trail(
     can_verify = bool(getattr(_signing, "_HAVE_CRYPTO", False))
 
     if not trail.exists():
+        if report["state"]["seq"] >= 0:
+            report["errors"].append({
+                "line": None, "seq": None, "kind": "trail_missing",
+                "detail": f"trail missing, state says {report['state']['seq'] + 1} records",
+            })
+            report["status"] = "tampered"
+            report["ok"] = False
+            return report
         report["status"] = "empty"
         report["ok"] = True
         return report
@@ -425,7 +565,8 @@ def verify_trail(
     expected_prev: Optional[str] = GENESIS
     last: Optional[Dict[str, Any]] = None
 
-    with open(trail, "r", encoding="utf-8") as f:
+    # utf-8-sig: a BOM (PowerShell redirects, editors) is not tampering.
+    with open(trail, "r", encoding="utf-8-sig") as f:
         for line_no, line in enumerate(f, start=1):
             line = line.strip()
             if not line:
@@ -502,7 +643,9 @@ def verify_trail(
             })
 
     tampered = bool(report["errors"] or report["sig_failures"] or report["foreign_keys"])
-    report["status"] = "tampered" if tampered else ("gaps" if report["gaps"] else "ok")
+    unproven = can_verify and report["unsigned"] > 0
+    report["status"] = ("tampered" if tampered else "gaps" if report["gaps"]
+                        else "unsigned" if unproven else "ok")
     report["ok"] = report["status"] in ("ok", "empty")
     return report
 

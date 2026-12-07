@@ -49,7 +49,7 @@ class CorpusStats:
 
 
 def _secret_pattern():
-    from prismor.runtime.cli import _SECRET_PATTERNS
+    from prismor.runtime.analysis import _SECRET_PATTERNS
 
     return _SECRET_PATTERNS
 

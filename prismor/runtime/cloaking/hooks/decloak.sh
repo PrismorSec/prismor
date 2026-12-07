@@ -33,7 +33,7 @@ RESOLVER="$_HOOK_DIR/decloak-exec.sh"
 
 # Require jq — hook scripts are shell-only for speed. Fail closed if missing.
 if ! command -v jq >/dev/null 2>&1; then
-  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Prismor cloaking requires jq (brew install jq)"}}\n'
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Prismor cloaking requires jq. Install it: winget install jqlang.jq or scoop install jq (Windows), brew install jq (macOS), apt install jq (Linux)"}}\n'
   exit 0
 fi
 
@@ -68,6 +68,47 @@ if [[ -n "$placeholders" ]]; then
   done <<< "$placeholders"
 fi
 
+session_id="$(printf '%s' "$input" | jq -r '.session_id // empty' | tr -cd 'A-Za-z0-9._-')"
+if [[ -n "$placeholders" ]]; then
+  # shellcheck source=_ledger.sh
+  source "$_HOOK_DIR/_ledger.sh"
+  while IFS= read -r placeholder; do
+    name="${placeholder#@@SECRET:}"
+    prismor_cloak_event command used "$session_id" "${name%@@}" "" Bash
+  done <<< "$placeholders"
+fi
+
+# ── 1b. Prismor sandbox ─────────────────────────────────────────────────────
+# Claude Code runs PreToolUse hooks in parallel and keeps whichever rewrite
+# finishes last, so hook-dispatch cannot also rewrite this call. When
+# `prismor sandbox` is on for this project, hook-dispatch records its runner in
+# sandbox/active.tsv and this hook does the wrap instead. The runner goes
+# INSIDE the scrub wrapper below: placeholders resolve and output is scrubbed
+# outside the sandbox, where the vault is readable. The command rides a quoted
+# heredoc on fd 3, so decloak-exec.sh substitutes into it and no argv holds a
+# secret. A bare `cd` is left alone: it touches nothing.
+sandboxed=0
+sbx_index="${PRISMOR_HOME:-$HOME/.prismor}/sandbox/active.tsv"
+if [[ -n "${CLAUDE_PROJECT_DIR:-}" && -f "$sbx_index" ]]; then
+  sbx_runner=""
+  while IFS=$'\t' read -r sbx_key sbx_cmd; do
+    [[ "$sbx_key" == "$CLAUDE_PROJECT_DIR" ]] && { sbx_runner="$sbx_cmd"; break; }
+  done < "$sbx_index"
+  pure_cd=""
+  case "$cmd" in
+    *[\;\&\|\<\>\`\$\(\)\{\}\\\'\"\*\?$'\n']*) ;;
+    cd|"cd "*) pure_cd=1 ;;
+  esac
+  if [[ -n "$sbx_runner" && -z "$pure_cd" ]]; then
+    sbx_delim="__PRISMOR_SANDBOX_$(printf '%04x%04x' "$RANDOM" "$RANDOM")__"
+    while [[ "$cmd" == *"$sbx_delim"* ]]; do
+      sbx_delim="__PRISMOR_SANDBOX_$(printf '%04x%04x' "$RANDOM" "$RANDOM")__"
+    done
+    cmd="$sbx_runner 3<<'$sbx_delim'"$'\n'"$cmd"$'\n'"$sbx_delim"
+    sandboxed=1
+  fi
+fi
+
 # ── 2. Decide whether to wrap the command for output scrubbing ──────────────
 # Scrub whenever there is at least one registered secret to protect, OR a
 # placeholder substitution injected a real value into the command. If the
@@ -80,8 +121,20 @@ for _f in "$SECRETS_DIR"/*; do
 done
 
 if [[ "$have_secrets" -eq 0 && -z "$placeholders" ]]; then
+  [[ "$sandboxed" -eq 1 ]] || exit 0
+  new_input="$(printf '%s' "$input" | jq --arg c "$cmd" '.tool_input | .command = $c')"
+  jq -n --argjson ni "$new_input" '{hookSpecificOutput:{hookEventName:"PreToolUse",updatedInput:$ni}}'
   exit 0
 fi
+
+# Quote one word for the wrapper. Only ever call it as $(q ...): the locale
+# change stays in that subshell. Under a UTF-8 locale, macOS bash 3.2's
+# printf %q writes a multibyte character's lead byte raw and the rest as
+# octal (`—` -> raw 0xE2 then \200\224). jq then turns the lone byte into
+# U+FFFD, which mangles the command and stops unwrap_decloak from matching, so
+# prismor-vault-access judged the wrapper's vault path. In the C locale every
+# non-ASCII byte is octal-escaped and the word round-trips exactly.
+q() { LC_ALL=C; printf '%q' "$1"; }
 
 # Wrap: run the command in a brace group, merge stderr into stdout, pipe
 # through the scrubber, and re-raise the command's own exit status (not sed's)
@@ -91,21 +144,17 @@ fi
 if [[ -n "$placeholders" ]]; then
   # Placeholders present: hand the command over unresolved and let the child
   # resolve it, so the recorded string holds placeholders and not secrets.
-  runner="PRISMOR_SECRETS_DIR=$(printf '%q' "$SECRETS_DIR") PRISMOR_CLOAK_CMD=$(printf '%q' "$cmd") bash $(printf '%q' "$RESOLVER")"
+  runner="PRISMOR_SECRETS_DIR=$(q "$SECRETS_DIR") PRISMOR_CLOAK_CMD=$(q "$cmd") bash $(q "$RESOLVER")"
 else
-  # Wrapped in a multiline brace group so trailing comments (# ...) or heredocs
-  # (EOF) do not comment out or corrupt the closing brace.
-  # The leading `:` keeps a comment-only command from forming an empty
-  # (invalid) group; the blank line before `}` absorbs a trailing backslash
-  # continuation. Neither touches $? - `:` runs before the command, so the
-  # group still exits with the command's own status.
-  runner="{
-:
-$cmd
-
-}"
+  # The command text rides in ONE %q-quoted word and runs through `eval`, so
+  # nothing in it is parsed as the wrapper's own syntax: `true\n}\ncat f` used
+  # to close a `{ $cmd }` group and run outside the scrub pipe. eval keeps the
+  # tool shell's functions and aliases (a `bash -c` would lose them). The
+  # appended newline absorbs a trailing backslash continuation; a comment-only
+  # command evals to status 0; eval returns the command's own status.
+  runner="{ __prismor_cmd=$(q "$cmd"); eval \"\$__prismor_cmd\"\$'\\n'; }"
 fi
-wrapped="$runner 2>&1 | PRISMOR_SECRETS_DIR=$(printf '%q' "$SECRETS_DIR") $(printf '%q' "$SCRUBBER"); exit \${PIPESTATUS[0]}"
+wrapped="$runner 2>&1 | PRISMOR_SECRETS_DIR=$(q "$SECRETS_DIR") PRISMOR_CLOAK_SESSION=$(q "$session_id") $(q "$SCRUBBER"); exit \${PIPESTATUS[0]}"
 
 new_input="$(printf '%s' "$input" | jq --arg c "$wrapped" '.tool_input | .command = $c')"
 jq -n --argjson ni "$new_input" \

@@ -30,6 +30,45 @@ LOOP_MIN = 3        # same failing call this many times is a loop
 CHURN_MIN = 5       # one file written this many times in a session
 DIFF_MAX = 400      # diff lines kept per file
 _WRITE_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch"}
+
+
+def _is_write(c: Dict[str, Any]) -> bool:
+    """Claude's write tools, or any agent's call the hook typed `file_write`
+    (Antigravity `edit_file`, qwen `write_file`, proxy `str_replace_editor`...)."""
+    return c["tool"] in _WRITE_TOOLS or c.get("type") == "file_write"
+
+
+_PATCH_HEAD = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$")
+
+
+def _patch_sections(patch: str) -> Dict[str, List[str]]:
+    """{path: diff lines} for each file of a Codex `*** Begin Patch` block."""
+    out: Dict[str, List[str]] = {}
+    cur: Optional[List[str]] = None
+    for l in str(patch).splitlines():
+        m = _PATCH_HEAD.match(l)
+        if m:
+            cur = out.setdefault(m.group(1), [])
+        elif l.startswith("*** ") or cur is None:
+            continue  # Begin/End/Move markers, text before the first file
+        elif l.startswith("@@"):
+            cur.append("@@")
+        elif l[:1] in "+- ":
+            cur.append(l)
+    return out
+
+
+def _patch_of(call: Dict[str, Any]) -> str:
+    inp = call.get("input") or {}
+    return next((v for v in (inp.get("command"), inp.get("patch"), inp.get("input"))
+                 if isinstance(v, str) and "*** Begin Patch" in v), "")
+
+
+def _same_file(a: str, b: str) -> bool:
+    """A patch names files relative to the cwd; the event may hold either form."""
+    return a == b or a.endswith("/" + b.lstrip("./")) or b.endswith("/" + a.lstrip("./"))
+
+
 # A policy said no (a hook, the harness, the user), as opposed to the call failing.
 # A failure the exit code hid: agents pipe through `| tail`, so the shell reports
 # tail's 0 while the tests inside failed. Only unambiguous runner summaries count.
@@ -109,7 +148,9 @@ def _transcript_path(conn: sqlite3.Connection, session_id: str) -> str:
     return str(row[0]) if row and row[0] else ""
 
 
-def _from_transcript(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def _from_transcript(path: str, skip: frozenset = frozenset()) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Calls and prompts in a transcript; rows whose uuid is in ``skip`` (history
+    copied from the session this one continues) are not this session's work."""
     calls: Dict[str, Dict[str, Any]] = {}
     prompts: List[Dict[str, str]] = []
     branch = cwd = ""
@@ -126,7 +167,9 @@ def _from_transcript(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
             except ValueError:
                 continue
             msg = rec.get("message") if isinstance(rec, dict) else None
-            if not isinstance(msg, dict):
+            # api-request-blob / api-request-shape rows replay earlier messages
+            # to the API; only user/assistant rows are what happened.
+            if not isinstance(msg, dict) or rec.get("type") not in ("user", "assistant") or rec.get("uuid") in skip:
                 continue
             branch = branch or rec.get("gitBranch") or ""
             cwd = cwd or rec.get("cwd") or ""
@@ -182,7 +225,7 @@ def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[s
             continue
         inp = (meta.get("raw") or {}).get("tool_input") or {}
         tool = str(meta.get("tool_name") or typ)
-        calls.append({"id": "", "ts": ts, "tool": tool, "input": inp if isinstance(inp, dict) else {},
+        calls.append({"id": "", "ts": ts, "tool": tool, "type": typ, "input": inp if isinstance(inp, dict) else {},
                       "detail": " ".join(str(cmd or path or url or "").split())[:400],
                       "error": "", "denied": False})
     return calls, {"branch": "", "prompts": prompts}
@@ -193,17 +236,38 @@ def session_calls(session_id: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]
     conn = _db()
     if conn is None:
         return [], {}
+    from prismor.runtime.attribution import lineage, spawn_links
     try:
+        # Which session started this one, and which it started (desktop app).
+        spawn = spawn_links(session_id)
         transcript = _transcript_path(conn, session_id)
         if transcript:
-            calls, meta = _from_transcript(transcript)
-            if calls:
+            kin = lineage(transcript)
+            calls, meta = _from_transcript(transcript, frozenset(kin.pop("inherited", ())))
+            kin.update(spawn)
+            if kin:
+                meta["lineage"] = kin
+            if calls or kin.get("from"):
                 calls.sort(key=lambda c: c["ts"])
                 return calls, {**meta, "source": "transcript"}
         calls, meta = _from_events(conn, session_id)
+        if spawn:
+            meta["lineage"] = spawn
         return calls, {**meta, "source": "events"}
     finally:
         conn.close()
+
+
+def default_session_id(sessions: List[Dict[str, Any]]) -> Optional[str]:
+    """The session to act on when none is named: the newest live one with
+    calls; failing that the newest live one, else the newest of any kind (a
+    `replay:` run is a policy test and says nothing about real work)."""
+    ids = [s["sessionId"] for s in sessions]
+    live = [i for i in ids if not i.startswith("replay:")]
+    for sid in live[:20]:
+        if session_calls(sid)[0]:
+            return sid
+    return (live or ids or [None])[0]
 
 
 def _tokens_between(session_id: str, start: str, end: str) -> int:
@@ -303,7 +367,7 @@ def rca(session_id: str) -> Dict[str, Any]:
     reverts, done = [], defaultdict(set)
     writes: Counter = Counter()
     for c in calls:
-        if c["tool"] not in _WRITE_TOOLS or c["error"]:
+        if not _is_write(c) or c["error"]:
             continue
         path = c["detail"]
         writes[path] += 1
@@ -352,10 +416,12 @@ def changes(session_id: str) -> Dict[str, Any]:
     files: Counter = Counter()
     diffs: Dict[str, List[str]] = defaultdict(list)
     for c in calls:
-        if c["tool"] in _WRITE_TOOLS and not c["error"]:
-            f = c["detail"][len(root):] if root != "/" and c["detail"].startswith(root) else c["detail"]
-            files[f] += 1
-            diffs[f] += _call_diff(c, c.get("result"))
+        if _is_write(c) and not c["error"]:
+            patch = _patch_of(c)
+            for path, diff in (_patch_sections(patch).items() if patch else [(c["detail"], _call_diff(c, c.get("result")))]):
+                f = path[len(root):] if root != "/" and path.startswith(root) else path
+                files[f] += 1
+                diffs[f] += diff
         elif c["tool"] == "Bash" and not c["error"]:
             for path, diff in _shell_write_diffs(str(c["input"].get("command") or ""), meta.get("cwd")):
                 f = path[len(root):] if root != "/" and path.startswith(root) else path
@@ -376,7 +442,8 @@ def changes(session_id: str) -> Dict[str, Any]:
         md += ["", "## Tested with", *[f"- `{t[:160]}`" for t in tests[-5:]]]
     return _redact({"sessionId": session_id, "branch": meta.get("branch", ""),
                     "prompts": asks, "files": [{"path": f, "writes": n, **_diff_stats(diffs[f])} for f, n in files.most_common()],
-                    "commands": commands[-40:], "prDescription": "\n".join(md)})
+                    "commands": commands[-40:], "prDescription": "\n".join(md),
+                    "lineage": meta.get("lineage", {})})
 
 
 def _ensure_path_index() -> None:
@@ -394,6 +461,14 @@ def _ensure_path_index() -> None:
             conn.close()
     except sqlite3.Error:
         pass  # a busy store: blame still works, just slower
+
+
+# A write is on record once its PostToolUse fired. These agents' hooks log the
+# pre-call event for a file write and a separate tool_result afterwards, so for
+# them the pre-call row is the record.
+# ponytail: a denied write by one of these still shows; no result on the row to tell them apart.
+_PRE_ONLY = "('antigravity', 'prismor-proxy', 'mcp-gateway')"
+_RECORDED = ("e.type = 'file_write' AND (LOWER(e.agent_event) = 'posttooluse' OR s.agent IN " + _PRE_ONLY + ")")
 
 
 def blame(path: str, line: Optional[int] = None, limit: int = 20) -> Dict[str, Any]:
@@ -420,10 +495,11 @@ def blame(path: str, line: Optional[int] = None, limit: int = 20) -> Dict[str, A
             except OSError:
                 needle = ""
         for eid, sid, ts, raw, agent in conn.execute(
-            "SELECT e.id, e.session_id, e.ts, e.raw_json, s.agent FROM events e "
-            "LEFT JOIN sessions s USING(session_id) WHERE e.type = 'file_write' "
-            "AND e.agent_event = 'PostToolUse' AND e.path_text IN (?, ?) ORDER BY e.id DESC LIMIT 500",
-            (target, path),
+            "SELECT e.id, e.session_id, e.ts, e.raw_json, s.agent FROM events e "  # nosec B608 - _RECORDED is a module constant; values are bound
+            "LEFT JOIN sessions s USING(session_id) WHERE " + _RECORDED +
+            " AND (e.path_text IN (?, ?) OR (e.raw_json LIKE '%patch_paths%' AND e.raw_json LIKE ?)) "
+            "ORDER BY e.id DESC LIMIT 500",
+            (target, path, "%" + Path(path).name + "%"),
         ):
             try:
                 hook = (json.loads(raw or "{}").get("metadata") or {}).get("raw") or {}
@@ -431,7 +507,13 @@ def blame(path: str, line: Optional[int] = None, limit: int = 20) -> Dict[str, A
                 hook = {}
             inp = hook.get("tool_input") or {}
             call = hook.get("tool_use_id") or ts
-            text = "\n".join(str(v) for v in (inp.get("new_string"), inp.get("content"),
+            patch = _patch_of({"input": inp})
+            section = None
+            if patch:  # a multi-file patch: this file's part of it, or not our row at all
+                section = next((d for p, d in _patch_sections(patch).items() if _same_file(p, target) or _same_file(p, path)), None)
+                if section is None:
+                    continue
+            text = "\n".join(str(v) for v in (inp.get("new_string"), inp.get("content"), *(section or []),
                                               *[e.get("new_string") for e in inp.get("edits") or [] if isinstance(e, dict)])
                              if v)
             if (needle and len(needle) >= 4 and needle not in text) or call in seen:
@@ -439,7 +521,8 @@ def blame(path: str, line: Optional[int] = None, limit: int = 20) -> Dict[str, A
             seen.add(call)
             rows.append({"ts": ts, "sessionId": sid, "agent": agent or "",
                          "prompt": _asked(conn, sid, eid),
-                         **_diff_stats(_call_diff({"tool": str(hook.get("tool_name") or ""), "input": inp},
+                         **_diff_stats(section if section is not None else
+                                       _call_diff({"tool": str(hook.get("tool_name") or ""), "input": inp},
                                                   hook.get("tool_response")))})
             if len(rows) >= limit:
                 break
@@ -528,27 +611,55 @@ def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
         return {"files": []}
     try:
         rows = conn.execute(
-            "SELECT path_text, COUNT(DISTINCT session_id), MAX(ts) FROM events "
-            "WHERE type = 'file_write' AND agent_event = 'PostToolUse' AND path_text LIKE ? "
-            "GROUP BY path_text ORDER BY MAX(ts) DESC LIMIT ?",
+            "SELECT e.path_text, COUNT(DISTINCT e.session_id), MAX(e.ts), MIN(s.agent) FROM events e "  # nosec B608 - _RECORDED is a module constant; values are bound
+            "LEFT JOIN sessions s USING(session_id) WHERE " + _RECORDED + " AND e.path_text LIKE ? "
+            "GROUP BY e.path_text ORDER BY MAX(e.ts) DESC LIMIT ?",
             (f"%{query}%", limit),
         ).fetchall()
+        # A multi-file patch stores only its first path in path_text; the rest are in the raw event.
+        extra = conn.execute(
+            "SELECT e.session_id, e.ts, e.raw_json, s.agent FROM events e LEFT JOIN sessions s USING(session_id) "  # nosec B608 - _RECORDED is a module constant; values are bound
+            "WHERE " + _RECORDED + " AND e.raw_json LIKE '%patch_paths%'").fetchall()
     finally:
         conn.close()
-    merged: Dict[str, Dict[str, Any]] = {p: {"path": p, "sids": {None}, "n": n, "last": ts} for p, n, ts in rows if p}
-    for w in _shell_writes():
-        if query.lower() in w["path"].lower():
-            f = merged.setdefault(w["path"], {"path": w["path"], "sids": set(), "n": 0, "last": ""})
-            if w["sessionId"] not in f["sids"]:
-                f["sids"].add(w["sessionId"])
-                f["n"] += 1  # ponytail: may double-count a session that also used Edit on the file
-            f["last"] = max(f["last"], w["ts"] or "")
+    merged: Dict[str, Dict[str, Any]] = {p: {"path": p, "sids": {None}, "n": n, "last": ts or "", "agents": {a} if a else set()}
+                                         for p, n, ts, a in rows if p}
+    for sid, ts, raw, agent in extra:
+        try:
+            paths = (json.loads(raw or "{}").get("metadata") or {}).get("patch_paths") or []
+        except ValueError:
+            continue
+        for p in paths[1:]:  # the first is already in path_text
+            if query.lower() in p.lower():
+                f = merged.setdefault(p, {"path": p, "sids": set(), "n": 0, "last": "", "agents": set()})
+                if sid not in f["sids"]:
+                    f["sids"].add(sid)
+                    f["n"] += 1
+                f["last"] = max(f["last"], ts or "")
+                f["agents"].add(agent or "")
+    shell = [w for w in _shell_writes() if query.lower() in w["path"].lower()]
+    who: Dict[str, str] = {}
+    conn = _db()
+    if conn is not None and shell:
+        try:
+            sids = {w["sessionId"] for w in shell}
+            who = {sid: agent for sid, agent in conn.execute("SELECT session_id, agent FROM sessions") if sid in sids}
+        finally:
+            conn.close()
+    for w in shell:
+        f = merged.setdefault(w["path"], {"path": w["path"], "sids": set(), "n": 0, "last": "", "agents": set()})
+        f["agents"].add(who.get(w["sessionId"]) or "")
+        if w["sessionId"] not in f["sids"]:
+            f["sids"].add(w["sessionId"])
+            f["n"] += 1  # ponytail: may double-count a session that also used Edit on the file
+        f["last"] = max(f["last"], w["ts"] or "")
     if days > 0:
         from prismor.runtime.store import _since_filter
         keep = _since_filter(days * 24)
         merged = {k: f for k, f in merged.items() if keep(f["last"])}
     out = sorted(merged.values(), key=lambda f: f["last"], reverse=True)[:limit]
-    return _redact({"files": [{"path": f["path"], "sessions": f["n"], "last": f["last"]} for f in out]})
+    return _redact({"files": [{"path": f["path"], "sessions": f["n"], "last": f["last"],
+                               "agents": sorted(a for a in f["agents"] if a)} for f in out]})
 
 
 def _command_key(detail: str) -> str:

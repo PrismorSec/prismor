@@ -52,6 +52,13 @@ agent may edit policy (fully logged) but still cannot touch the self-protection
 rules or the unlock credential. Org admins can disable or cap that window per
 device from the console; the setting rides the signed bundle.
 
+Shared [policy packs](policy-packs.md) sit between the built-in defaults and
+the local layers. They can only add rules or tighten them.
+
+Overrides preserve each floor rule's category, so rules protected by a core
+category keep their protection against narrowing conditions and later overrides.
+Non-floor rules can still change category.
+
 ## Seeing which layer won
 
 Four layers merge into one rule table, so the useful question is not "what does
@@ -139,7 +146,7 @@ event type can arrive pre-action on one surface and post-action on another.
 1. **Dev requests** (in the repo): `prismor exempt request --reason "deploy.sh uses curl|sh"`.
    Posts `{device key, repo remote, reason}` → a **pending** `PolicyExemption`.
    The dev can only *ask* — they cannot relax anything locally.
-2. **Admin reviews** in the console (Admin → Policy → Exemptions): edits the
+2. **Admin reviews** in the console (Admin → Policies → Exemptions, `/admin/policies?section=exemptions`): edits the
    exact relaxation overlay, sets an expiry, approves → status `granted`.
 3. The granted exemption is **served in the signed policy bundle**; the device
    verifies the signature and applies it (through the floor-enforcing merge).
@@ -149,7 +156,7 @@ event type can arrive pre-action on one surface and post-action on another.
 
 | Guarantee | Mechanism |
 |---|---|
-| Dev can't forge a relaxation | Exemptions are server-authored + **Ed25519-signed**; the runtime applies only signed exemptions, and the managed-repo gate ignores local relaxation of a company repo. |
+| Dev can't forge a relaxation | Exemptions are server-authored + **Ed25519-signed**; the runtime applies only signed exemptions (`settings.repo_exemptions` in a local policy file is ignored), and the managed-repo gate ignores local relaxation of a company repo. |
 | Relaxation can never weaken core | The exemption overlay goes through the **same `_apply_override`** that enforces `_NON_OVERRIDABLE_RULE_IDS` + the core block-category clamp. Proven in `tests/test_exemptions.py::test_exemption_cannot_disable_core_floor`. |
 | Relaxations don't linger | Exemptions are **time-boxed**; after `expires` the repo snaps back to full org policy. The device and server both drop expired ones. |
 | **An exempted repo stays visible** | Every telemetry event from the repo is **tagged** `policy_scope = repo_exemption:<id>` + `repo = host/owner/repo`. The dashboard shows which repos run relaxed, by whom, until when — and a "N repos under exemption" surface so they're never forgotten. |
@@ -162,7 +169,7 @@ event type can arrive pre-action on one surface and post-action on another.
   non-expired exemption matching the repo from the signed bundle's
   `settings.repo_exemptions`, and applies its `overlay` via `_apply_override`
   (floor-enforcing). Records `engine.active_exemption`.
-- `cli.py` hook-dispatch — tags telemetry `extra` with `policy_scope` (`org` vs
+- `hook_dispatch.py` — tags telemetry `extra` with `policy_scope` (`org` vs
   `repo_exemption:<id>`) + `repo`.
 - `telemetry.build_record` — carries `repo` + `policy_scope` on every record (not
   sensitive: only managed/company repos report, so the repo id is org context).
@@ -190,9 +197,9 @@ Endpoints:
 - `/api/telemetry/ingest` — store `repo` + `policyScope`.
 
 UI:
-- Admin → Policy → **Exemptions**: pending requests + active exemptions (repo,
+- Admin → Policies → **Exemptions**: pending requests + active exemptions (repo,
   what's relaxed, requester, expiry, revoke).
-- Observability: a "repos under exemption" surface + per-event repo/scope tags.
+- Activity: a "repos under exemption" surface + per-event repo/scope tags.
 
 Project-level policy is expressed by **expanding a Project's repos into repo
 patterns server-side**, so the runtime only ever deals with repo patterns +

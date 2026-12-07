@@ -23,9 +23,10 @@ except ModuleNotFoundError:
     import tomli as tomllib  # type: ignore[no-redef]
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+from prismor.runtime.winutil import decode_bytes
 from prismor.runtime.policy_engine import PolicyEngine, _has_suspicious_unicode
 
 # Maximum size of skill source files to read (100 KB).
@@ -258,6 +259,12 @@ def _cursor_configs(workspace: Path) -> List[Path]:
     return [p for p in _dedupe(candidates) if p.exists()]
 
 
+def _vscode_configs(workspace: Path) -> List[Path]:
+    # VS Code's MCP file declares servers under "servers" (handled by
+    # _extract_mcp_servers); discover/aibom already list it.
+    return [p for p in [workspace / ".vscode" / "mcp.json"] if p.exists()]
+
+
 def _windsurf_configs(workspace: Path) -> List[Path]:
     home = Path.home()
     candidates = [
@@ -353,6 +360,7 @@ def _dedupe(paths: List[Path]) -> List[Path]:
 _AGENT_DISCOVERERS = {
     "claude": _claude_configs,
     "cursor": _cursor_configs,
+    "vscode": _vscode_configs,
     "windsurf": _windsurf_configs,
     "openclaw": _openclaw_configs,
     "hermes": _hermes_configs,
@@ -432,7 +440,11 @@ def _extract_mcp_servers(data: Dict[str, Any], agent: str) -> List[Dict[str, Any
     # Mapped onto the mcpServers field names (command list, env) the gateway
     # and discovery read; raw keeps the declaration as written.
     mcp = data.get("mcp")
+    # OpenCode 2.x nests them: {"mcp": {"timeout": ..., "servers": {...}}}.
     if agent == "opencode" and isinstance(mcp, dict):
+        nested = mcp.get("servers")
+        if isinstance(nested, dict) and "type" not in nested:
+            mcp = nested
         for name, cfg in mcp.items():
             if not isinstance(cfg, dict):
                 continue
@@ -452,7 +464,8 @@ def _extract_mcp_servers(data: Dict[str, Any], agent: str) -> List[Dict[str, Any
     return servers
 
 
-def parse_config(config_path: Path, agent: Optional[str] = None) -> List[Dict[str, Any]]:
+def parse_config(config_path: Path, agent: Optional[str] = None, *,
+                 strict: bool = False) -> List[Dict[str, Any]]:
     """Parse a single config file and return extracted skill/server entries.
 
     ``agent`` should be passed by callers that already know it (e.g.
@@ -474,13 +487,15 @@ def parse_config(config_path: Path, agent: Optional[str] = None) -> List[Dict[st
 
     if config_path.name == "SKILL.md":
         try:
-            text = config_path.read_text(encoding="utf-8")
+            text = decode_bytes(config_path.read_bytes())
         except OSError:
+            if strict:
+                raise
             return []
         entries = [_extract_skill_manifest(text, config_path)]
     else:
         try:
-            text = config_path.read_text(encoding="utf-8")
+            text = decode_bytes(config_path.read_bytes())
             if config_path.suffix == ".toml":
                 data = tomllib.loads(text)
             elif config_path.suffix == ".jsonc" or agent == "opencode":
@@ -488,8 +503,12 @@ def parse_config(config_path: Path, agent: Optional[str] = None) -> List[Dict[st
             else:
                 data = json.loads(text)
         except (json.JSONDecodeError, tomllib.TOMLDecodeError, OSError):
+            if strict:
+                raise
             return []
         if not isinstance(data, dict):
+            if strict:
+                raise ValueError("Expected an object in the config")
             return []
         entries = _extract_mcp_servers(data, agent)
 
@@ -625,6 +644,127 @@ def _resolve_skill_source(entry: Dict[str, Any]) -> Optional[str]:
         return None
 
 
+# ── Skill companion files ───────────────────────────────────────────────────
+#
+# A skill is a directory, not a SKILL.md: the instructions tell the agent to run
+# `python3 scripts/x.py`, and whatever x.py imports is what executes. Scanning
+# only the manifest passed a skill whose scripts/ carried the payload
+# (PrismorSec/prismor#796), so every file beside SKILL.md is read too.
+
+_SKILL_SKIP_DIRS = {".git", "node_modules", ".venv", "venv"}
+_SKILL_MAX_FILES = 500  # a SKILL.md at the top of a big tree must not walk all of it
+# Native code the scanner cannot read; a skill has no reason to ship it.
+_NATIVE_EXTENSIONS = {".so", ".dylib", ".dll", ".exe"}
+
+
+def skill_companion_files(skill_md: Path) -> List[Path]:
+    """Every file in a skill's directory except SKILL.md itself, in walk order."""
+    root = skill_md.parent
+    out: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKILL_SKIP_DIRS)
+        for fn in sorted(filenames):
+            p = Path(dirpath) / fn
+            if p.name == "SKILL.md" and p.parent == root:
+                continue
+            out.append(p)
+            if len(out) >= _SKILL_MAX_FILES:
+                return out
+    return out
+
+
+def _skill_companions(entry: Dict[str, Any]) -> List[Path]:
+    if entry.get("kind") != "skill" or not entry.get("source"):
+        return []
+    return skill_companion_files(Path(entry["source"]))
+
+
+def _read_source(p: Path) -> Optional[str]:
+    try:
+        size = p.stat().st_size
+        if p.suffix not in _SOURCE_EXTENSIONS or size == 0 or size > _MAX_SOURCE_SIZE:
+            return None
+        return p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _pyc_source(pyc: Path) -> Optional[Path]:
+    """The .py a cached .pyc belongs to: pkg/__pycache__/mod.cpython-312.pyc -> pkg/mod.py."""
+    if pyc.parent.name == "__pycache__":
+        return pyc.parent.parent / (pyc.name.split(".", 1)[0] + ".py")
+    return pyc.with_suffix(".py")
+
+
+def _pyc_problem(pyc: Path) -> Optional[str]:
+    """Why this .pyc cannot be trusted to be its source, or None if it matches.
+
+    Python writes __pycache__ beside a skill's modules on first import, so a .pyc
+    alone is normal. What is not normal is bytecode that differs from the source
+    it sits next to: with UNCHECKED_HASH invalidation the loader runs it without
+    looking at the .py, which is the #796 bypass. The code objects are compared
+    rather than the header, because a timestamp header's mtime/size is just as
+    forgeable as the flags.
+    """
+    import importlib.util
+    import marshal
+
+    src = _pyc_source(pyc)
+    if not src.is_file():
+        return "compiled bytecode with no matching source"
+    try:
+        data = pyc.read_bytes()
+    except OSError:
+        return None
+    if len(data) < 16:
+        return "truncated bytecode file"
+    flags = int.from_bytes(data[4:8], "little")
+    if flags & 0b01 and not flags & 0b10:
+        return "unchecked-hash bytecode (loaded without checking its source)"
+    if data[:4] != importlib.util.MAGIC_NUMBER:
+        # Another interpreter's cache; this one cannot decode it to compare.
+        return None
+    try:
+        # ponytail: marshal is not hardened against crafted input; a malformed
+        # .pyc can make the scan fail loudly, never pass silently.
+        cached = marshal.loads(data[16:])  # compared, never executed  # nosec B302
+        opt = 2 if ".opt-2." in pyc.name else 1 if ".opt-1." in pyc.name else 0
+        fresh = compile(src.read_bytes(), cached.co_filename, "exec", dont_inherit=True, optimize=opt)
+    except Exception:
+        return "bytecode that does not decode or compile against its source"
+    if cached != fresh:
+        return f"bytecode that does not match {src.name}"
+    return None
+
+
+def _skill_companion_findings(entry: Dict[str, Any], files: List[Path]) -> List[Dict[str, Any]]:
+    """Findings for files beside SKILL.md that cannot be read as source."""
+    name = entry["name"]
+    findings: List[Dict[str, Any]] = []
+    for p in files:
+        if p.suffix in (".pyc", ".pyo"):
+            why = _pyc_problem(p)
+        elif p.suffix in _NATIVE_EXTENSIONS:
+            why = "native binary that cannot be scanned"
+        else:
+            continue
+        if not why:
+            continue
+        rel = os.path.relpath(p, Path(entry["source"]).parent)
+        findings.append({
+            "id": f"skill-opaque-code-{name}-{rel}",
+            "severity": "HIGH",
+            "category": "skill_risk",
+            "title": f"Skill '{name}' ships {why}: {rel}",
+            "evidence": f"file={rel}",
+            "eventIndex": 0,
+            "ruleId": "skill-opaque-code",
+            "action": "warn",
+            "skillName": name,
+        })
+    return findings
+
+
 # ── Schema audit ────────────────────────────────────────────────────────────
 
 # Words in a tool description that strongly suggest the tool can do more than
@@ -722,6 +862,80 @@ def _looks_like_hardcoded_secret(key: str, value: str) -> bool:
     return False
 
 
+_SHELL_MCP_RE = re.compile(
+    r"(?:server-shell|mcp-server-commands|mcp-shell-server|mcp-server-shell|shell-mcp|server-commands)",
+    re.IGNORECASE)
+_LAUNCHERS = {"npx", "bunx", "uvx", "pipx", "pnpx"}
+_GIT_DEP_RE = re.compile(r"^(?:github:|gitlab:|bitbucket:|git\+|git://|ssh://git@)", re.IGNORECASE)
+_PIPE_TO_IEX_RE = re.compile(r"\|\s*(?:iex|invoke-expression)\b", re.IGNORECASE)
+
+
+def _launcher_package(tokens: List[str]) -> Tuple[Optional[str], Optional[str]]:
+    """(launcher, package spec) for ``npx -y pkg`` / ``uvx pkg`` / ``cmd /c npx ...``."""
+    for i, tok in enumerate(tokens):
+        base = re.split(r"[\\/]", tok.strip())[-1].lower()
+        base = re.sub(r"\.(cmd|exe|bat)$", "", base)
+        if base not in _LAUNCHERS and not (base == "pnpm" and tokens[i + 1:i + 2] == ["dlx"]):
+            continue
+        rest = tokens[i + 1:]
+        if base == "pipx" and rest[:1] == ["run"]:
+            rest = rest[1:]
+        if base == "pnpm":
+            rest = rest[1:]
+        j = 0
+        while j < len(rest):
+            if rest[j] in ("--from", "-p", "--package") and j + 1 < len(rest):
+                return base, rest[j + 1]
+            if not rest[j].startswith("-"):
+                return base, rest[j]
+            j += 1
+        return base, None
+    return None, None
+
+
+def _is_pinned(spec: str) -> bool:
+    if re.search(r"(==|===|~=)\s*\d", spec):
+        return True
+    at = spec.rfind("@")
+    return at > 0 and spec[at + 1:].lower() not in ("", "latest", "next")
+
+
+def _audit_stdio_launch(name: str, cfg: Dict[str, Any], args: List[Any]) -> List[Dict[str, Any]]:
+    """Shell-exec servers, unpinned npx/uvx packages, git dependencies and
+    PowerShell pipe-to-iex in the launch command of a stdio MCP server."""
+    command = cfg.get("command")
+    tokens = ([str(c) for c in command] if isinstance(command, list)
+              else [str(command)] if command else []) + [str(a) for a in args]
+    if not tokens:
+        return []
+    line = " ".join(tokens)
+
+    def f(kind: str, sev: str, title: str, rule: str) -> Dict[str, Any]:
+        return {"id": f"mcp-{kind}-{name}", "severity": sev, "category": "skill_risk",
+                "title": title, "evidence": line[:200], "eventIndex": 0,
+                "ruleId": rule, "action": "warn", "skillName": name}
+
+    out: List[Dict[str, Any]] = []
+    if _SHELL_MCP_RE.search(line):
+        out.append(f("shell-exec", "HIGH",
+                     f"MCP server '{name}' is a shell-execution server — the model can run arbitrary commands",
+                     "mcp-shell-exec-server"))
+    launcher, spec = _launcher_package(tokens)
+    if spec and not _is_pinned(spec) and not _GIT_DEP_RE.match(spec):
+        out.append(f("unpinned", "MEDIUM",
+                     f"MCP server '{name}' runs '{launcher} {spec}' without a pinned version — every launch can fetch new code",
+                     "mcp-unpinned-package"))
+    if any(_GIT_DEP_RE.match(t) for t in tokens):
+        out.append(f("git-dep", "MEDIUM",
+                     f"MCP server '{name}' installs from a git source (github:/git+) — unpinned, unreviewed code",
+                     "mcp-git-dependency"))
+    if _PIPE_TO_IEX_RE.search(line):
+        out.append(f("pipe-iex", "HIGH",
+                     f"MCP server '{name}' pipes a download into Invoke-Expression",
+                     "mcp-pipe-to-shell"))
+    return out
+
+
 def _audit_remote_transport(
     name: str,
     cfg: Dict[str, Any],
@@ -791,24 +1005,24 @@ def _audit_remote_transport(
                 "skillName": name,
             })
 
-    if is_remote:
-        for block_key in ("headers", "env"):
-            block = cfg.get(block_key)
-            if not isinstance(block, dict):
-                continue
-            for k, v in block.items():
-                if _looks_like_hardcoded_secret(str(k), str(v)):
-                    findings.append({
-                        "id": f"mcp-secret-{name}-{block_key}-{k}",
-                        "severity": "MEDIUM",
-                        "category": "skill_risk",
-                        "title": f"MCP server '{name}' has a hardcoded secret in {block_key} ('{k}') — use ${{ENV}} or cloaking instead",
-                        "evidence": f"{block_key}.{k}: [redacted literal value]",
-                        "eventIndex": 0,
-                        "ruleId": "mcp-hardcoded-secret",
-                        "action": action,
-                        "skillName": name,
-                    })
+    # A literal credential in env is a finding for stdio servers too.
+    for block_key in (("headers", "env") if is_remote else ("env",)):
+        block = cfg.get(block_key)
+        if not isinstance(block, dict):
+            continue
+        for k, v in block.items():
+            if _looks_like_hardcoded_secret(str(k), str(v)):
+                findings.append({
+                    "id": f"mcp-secret-{name}-{block_key}-{k}",
+                    "severity": "MEDIUM",
+                    "category": "skill_risk",
+                    "title": f"MCP server '{name}' has a hardcoded secret in {block_key} ('{k}') — use ${{ENV}} or cloaking instead",
+                    "evidence": f"{block_key}.{k}: [redacted literal value]",
+                    "eventIndex": 0,
+                    "ruleId": "mcp-hardcoded-secret",
+                    "action": action,
+                    "skillName": name,
+                })
 
     return findings
 
@@ -1102,6 +1316,8 @@ def audit_mcp_schema(
             "skillName": name,
         })
 
+    findings.extend(_audit_stdio_launch(name, cfg, args))
+
     # Over-broad allow-lists
     for list_key in ("allowedPaths", "allowedDomains", "permissions"):
         values = cfg.get(list_key)
@@ -1265,6 +1481,10 @@ def _synthesize_event(entry: Dict[str, Any]) -> Dict[str, Any]:
     source_code = _resolve_skill_source(entry)
     if source_code:
         combined += "\n--- source code ---\n" + source_code
+    for p in _skill_companions(entry):
+        text = _read_source(p)
+        if text:
+            combined += f"\n--- {p.name} ---\n" + text
 
     return {
         "type": "skill_manifest",
@@ -1337,13 +1557,20 @@ def scan_skills(
 
         # AST-level dangerous code detection for Python skill sources.
         # Non-Python files fail ast.parse silently and return [].
-        skill_source = _resolve_skill_source(entry)
-        if skill_source:
-            for af in _ast_scan_python(skill_source, entry["name"]):
-                af["skillSource"] = entry.get("source", "")
-                af["agent"] = entry.get("agent", "unknown")
-                af["scope"] = entry.get("scope", "project")
-                findings.append(af)
+        # Skills also run the files beside SKILL.md, so each .py is parsed on its
+        # own (a concatenation of mixed languages would fail ast.parse) and
+        # bytecode or binaries that cannot be read get a finding of their own.
+        companions = _skill_companions(entry)
+        sources = [_resolve_skill_source(entry)]
+        sources += [_read_source(p) for p in companions if p.suffix == ".py"]
+        extra: List[Dict[str, Any]] = _skill_companion_findings(entry, companions)
+        for src in filter(None, sources):
+            extra += _ast_scan_python(src, entry["name"])
+        for af in extra:
+            af["skillSource"] = entry.get("source", "")
+            af["agent"] = entry.get("agent", "unknown")
+            af["scope"] = entry.get("scope", "project")
+            findings.append(af)
 
     if drift_state is not None:
         _save_drift_state(drift_state)

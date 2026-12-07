@@ -31,6 +31,22 @@ BLU  = "\033[34m"
 WHT  = "\033[97m"
 
 
+# C0 controls except \t and \n, DEL, C1 controls, and bidi embeddings /
+# overrides / isolates. Any of these in agent- or tool-sourced text can repaint
+# or reorder what a human reads in a terminal.
+_UNSAFE_CHARS_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def _escape_char(m: "re.Match[str]") -> str:
+    c = ord(m.group())
+    return f"\\x{c:02x}" if c <= 0xFF else f"\\u{c:04x}"
+
+
+def safe_text(text: object) -> str:
+    """Render untrusted text for a terminal: unsafe control chars become visible escapes."""
+    return _UNSAFE_CHARS_RE.sub(_escape_char, str(text))
+
+
 def w(text: str, *codes: str) -> str:
     if not codes or codes == ("",):
         return str(text)
@@ -127,3 +143,24 @@ def print_enroll_summary(
     ]
     sys.stdout.write("\n".join(lines) + "\n")
     sys.stdout.flush()
+
+
+# ANSI colors for plain CLI output (the CLI and hook dispatch share these).
+_RED = "\033[0;31m"
+_YELLOW = "\033[1;33m"
+_GREEN = "\033[0;32m"
+_CYAN = "\033[0;36m"
+_DIM = "\033[37m"  # light gray — \033[2m is invisible on dark terminals
+_BOLD = "\033[1m"
+_NC = "\033[0m"
+
+
+def _color(text: str, color: str) -> str:
+    """Apply ANSI color only when writing to an interactive terminal.
+
+    Checks stdout (where most colored output goes) and honors NO_COLOR, so
+    piped/redirected/CI output never leaks raw escape sequences as literal text.
+    """
+    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+        return text
+    return f"{color}{text}{_NC}"

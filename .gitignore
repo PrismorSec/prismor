@@ -49,8 +49,14 @@ prismor/runtime/opencode-plugin/
 .DS_Store
 assets/*
 !assets/readme-demo.gif
-!assets/self-hosted-dashboard.png
 !assets/prismor-modes.png
+!assets/session-flow.png
 experiments/*
 .agents/*node_modules/
 node_modules/
+
+# Filled-in compose env: enrollment and SIEM tokens (the .example is the template)
+packaging/docker/prismor.env
+
+# testscope dependency map (pytest --testscope-record)
+.testscope/

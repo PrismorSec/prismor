@@ -16,8 +16,11 @@ so protection heals itself even if ``prismor resume`` is never run.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import time
 import uuid
 from datetime import datetime, timezone
@@ -43,6 +46,102 @@ def pause_path() -> Path:
     return system_install.policy_home() / "pause.json"
 
 
+def _beat_path() -> Path:
+    """When the last "still paused" beat went out. Not in the marker: a beat
+    writing its copy of the marker back after a slow upload undid a `prismor
+    resume` that had removed it meanwhile."""
+    return prismor_home() / "pause-beat.json"
+
+
+def _key_path() -> Path:
+    return pause_path().parent / "pause.key"
+
+
+_MAC_FIELDS = ("schema", "paused", "hard", "at", "until", "reason", "by")
+
+# A floor lift in a signed marker ends here at the latest, even when the pause
+# itself is indefinite: `resume` deletes the marker, but a same-user writer that
+# kept a copy could put it back, and only a signed end date bounds that.
+FLOOR_LIFT_MAX_SECONDS = 86400
+
+
+def needs_password() -> bool:
+    """True when a new local marker must be signed with the unlock password.
+
+    That is once the unlock credential has a signing key, the same switch
+    grants and floor-off entries use, so a same-user writer that can read the
+    HMAC key can no longer forge a pause. A system install keeps the HMAC:
+    root writes the marker into a directory the user cannot write.
+    """
+    from prismor.runtime import system_install, unlock
+    if system_install.is_system_managed():
+        return False
+    try:
+        return unlock.trusted_public_key() is not None
+    except Exception:
+        return False
+
+
+def _signed_body(record: Dict[str, Any]) -> Dict[str, Any]:
+    body = {k: record.get(k) for k in _MAC_FIELDS}
+    for k in ("floor", "floor_until"):
+        if k in record:
+            body[k] = record.get(k)
+    return body
+
+
+def _existing_key() -> Optional[bytes]:
+    """The pause MAC key, or None. Never creates one (a missing key means an
+    unsigned marker is ignored)."""
+    try:
+        raw = _key_path().read_bytes()
+    except OSError:
+        return None
+    return raw if len(raw) == 32 else None
+
+
+def _ensure_key() -> bytes:
+    key = _existing_key()
+    if key is not None:
+        return key
+    from prismor.runtime import system_install
+    path = _key_path()
+    # A system install writes the marker as root and the user's hook reads it,
+    # so the key takes the shared file mode there. The user still cannot write
+    # that directory, which is what keeps a marker from being forged.
+    if system_install.is_system_managed():
+        system_install.mkdir_public(path.parent)
+        mode = system_install.shared_file_mode()
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        mode = 0o600
+    fresh = secrets.token_bytes(32)
+    # O_EXCL so two writers don't each sign with a key the other just replaced.
+    try:
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+    except FileExistsError:
+        key = _existing_key()
+        if key is None:
+            raise
+        return key
+    try:
+        os.write(fd, fresh)
+        if hasattr(os, "fchmod"):  # the umask can strip bits from the open() mode
+            os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+    return fresh
+
+
+def _mac(record: Dict[str, Any], key: bytes) -> str:
+    body = {k: record.get(k) for k in _MAC_FIELDS}
+    # Signed only when present, so markers written before `--hard` still verify.
+    if "floor" in record:
+        body["floor"] = record.get("floor")
+    blob = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(key, blob, hashlib.sha256).hexdigest()
+
+
 def parse_duration(text: str) -> int:
     """Parse a human duration into seconds: ``30m`` / ``2h`` / ``90s`` / ``1d``.
     A bare number is read as minutes. Raises ``ValueError`` on anything else."""
@@ -50,10 +149,12 @@ def parse_duration(text: str) -> int:
     if not s:
         raise ValueError("empty duration")
     units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-    if s[-1] in units:
-        value = float(s[:-1])  # raises ValueError on garbage like "abcm"
-        return int(value * units[s[-1]])
-    return int(float(s) * 60)  # bare number = minutes
+    unit = units.get(s[-1])
+    # float() raises ValueError on garbage like "abcm"; a bare number is minutes
+    seconds = float(s[:-1]) * unit if unit else float(s) * 60
+    if not 1 <= seconds < float("inf"):
+        raise ValueError("duration must be at least one second")
+    return int(seconds)
 
 
 def _now() -> float:
@@ -64,19 +165,60 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+HARD_NOTE = ("Floor rules are off too, except the rules that protect Prismor itself "
+             "(its hooks, policy, pause marker and audit trail).")
+
+
+def lifts_floor(state: Optional[Dict[str, Any]]) -> bool:
+    """True when a signed local `prismor pause --hard` is lifting floor rules.
+
+    Only a signed local marker carries ``floor: True``; an org pause never lifts
+    the floor on its own (``{"source": "org", "floor": True}`` is ignored).
+    When a human runs `prismor pause --hard` on top of an active org pause,
+    :func:`active_state` attaches ``local_floor: True`` from the verified local
+    marker while keeping ``source == "org"``. Self-protection rules stay on
+    either way (checked by the caller).
+    """
+    if not state:
+        return False
+    if state.get("source", "local") == "local":
+        return state.get("floor") is True
+    return state.get("local_floor") is True
+
+
+# Shown wherever a pause is reported, so nobody reads "paused" as "all off".
+FLOOR_NOTE = ("Floor rules still block (destructive commands, secret exfiltration, "
+              "reverse shells, Prismor self-protection).")
+
 _DEFAULT_DURATION_SECONDS = 86400  # `prismor pause` auto-resumes after 24h unless --for overrides it
 
 
-def set_paused(duration_seconds: Optional[int] = None, reason: str = "", by: str = "", hard: bool = False) -> Dict[str, Any]:
+def lifts_block(state: Optional[Dict[str, Any]], blocking: Dict[str, Any]) -> bool:
+    """Whether an active pause lets this block through. Pause silences policy,
+    not the floor: a forged or stale pause marker must never let an agent run
+    ``rm -rf /`` or rewrite Prismor itself."""
+    if state is None:
+        return False
+    from prismor.runtime.policy_engine import _NON_OVERRIDABLE_RULE_IDS, _SELF_PROTECTION_RULE_IDS
+    rid = str(blocking.get("ruleId") or "")
+    if rid in _NON_OVERRIDABLE_RULE_IDS:
+        # `pause --hard` lifts the floor, never the rules guarding Prismor.
+        return lifts_floor(state) and rid not in _SELF_PROTECTION_RULE_IDS
+    return True
+
+
+def set_paused(duration_seconds: Optional[int] = None, reason: str = "", by: str = "", hard: bool = False,
+               floor: bool = False, password: str = "") -> Dict[str, Any]:
     """Write the pause marker. ``hard=True`` (from `prismor pause-hard`) pauses
     indefinitely; otherwise defaults to 24h unless ``duration_seconds`` overrides
     it. Enforcement only — observe-mode screening/telemetry stays on regardless.
-    Returns the record written."""
+    When :func:`needs_password`, the marker is signed with ``password`` and a
+    wrong or missing one raises PermissionError. Returns the record written."""
     now = _now()
     if hard:
         until = None
     else:
-        until = now + (duration_seconds if duration_seconds else _DEFAULT_DURATION_SECONDS)
+        until = now + (_DEFAULT_DURATION_SECONDS if duration_seconds is None else max(0, duration_seconds))
     record: Dict[str, Any] = {
         "schema": _SCHEMA,
         "paused": True,
@@ -85,8 +227,17 @@ def set_paused(duration_seconds: Optional[int] = None, reason: str = "", by: str
         "until": until,
         "reason": (reason or "")[:300],
         "by": (by or "")[:120],
-        "last_beat": 0.0,
     }
+    if floor:
+        # `prismor pause --hard`: floor rules are lifted too (see lifts_floor).
+        record["floor"] = True
+    if needs_password():
+        from prismor.runtime import unlock
+        if floor:
+            record["floor_until"] = min(until or float("inf"), now + FLOOR_LIFT_MAX_SECONDS)
+        record["sig"] = unlock.sign(_signed_body(record), password)
+    else:
+        record["mac"] = _mac(record, _ensure_key())
     from prismor.runtime import system_install
     system_install.write_shared(pause_path(), json.dumps(record, indent=2))
     return record
@@ -142,9 +293,36 @@ def beat_resumed(agent: Optional[str] = None) -> bool:
 def _read_raw() -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(pause_path().read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) and data.get("paused") else None
     except (OSError, ValueError):
         return None
+    if not isinstance(data, dict) or not data.get("paused"):
+        return None
+    # A hand-written {"paused": true} used to skip the deny. Only a marker
+    # set_paused signed with pause.key counts. A missing or swapped key does
+    # not: we never create the key on read.
+    if needs_password():
+        # Once the unlock key exists only its signature counts: the HMAC key
+        # sits beside the marker, readable by the same user that could forge.
+        from prismor.runtime import unlock
+        pub = unlock.trusted_public_key()
+        if not pub or not unlock.signature_ok(_signed_body(data), data.get("sig"), pub):
+            return None
+        try:
+            floor_live = _now() < float(data.get("floor_until"))
+        except (TypeError, ValueError):
+            floor_live = False
+        if data.get("floor") and not floor_live:
+            data = {k: v for k, v in data.items() if k != "floor"}
+        return data
+    key = _existing_key()
+    mac = data.get("mac")
+    if key is None or not isinstance(mac, str):
+        return None
+    try:
+        ok = hmac.compare_digest(mac, _mac(data, key))
+    except (TypeError, ValueError):
+        return None
+    return data if ok else None
 
 
 def _parse_iso(text: Any) -> Optional[float]:
@@ -193,27 +371,8 @@ def org_state() -> Optional[Dict[str, Any]]:
     }
 
 
-def active_state() -> Optional[Dict[str, Any]]:
-    """The pause record if enforcement is currently paused on this machine,
-    else None. Never raises.
-
-    Two sources, resolved by timestamp:
-
-    * An ORG pause (pushed from the console) wins outright. ``prismor resume``
-      cannot lift it — same precedence as the org agent kill switch, where a
-      local re-enable can't override a fleet-wide disable.
-    * An ORG resume clears a local pause marker OLDER than it, so an admin can
-      bring back a machine they have no shell access to. A later local
-      ``prismor pause`` still wins, so developers keep the ability to pause
-      their own box.
-
-    A local ``--for`` window that has elapsed clears the marker (auto-resume)
-    and returns None, so the caller falls through to normal screening.
-    """
-    org = org_state()
-    if org is not None and org.get("paused"):
-        return org
-
+def _local_state() -> Optional[Dict[str, Any]]:
+    """Verified, unexpired local pause marker, or None (clearing expired ones)."""
     rec = _read_raw()
     if rec is None:
         return None
@@ -225,6 +384,43 @@ def active_state() -> Optional[Dict[str, Any]]:
                 return None
         except (TypeError, ValueError):
             pass
+    return rec
+
+
+def active_state() -> Optional[Dict[str, Any]]:
+    """The pause record if enforcement is currently paused on this machine,
+    else None. Never raises.
+
+    Two sources, resolved by timestamp:
+
+    * An ORG pause (pushed from the console) wins outright. ``prismor resume``
+      cannot lift it — same precedence as the org agent kill switch, where a
+      local re-enable can't override a fleet-wide disable. If the user also ran
+      ``prismor pause --hard`` locally (verified HMAC + unexpired window), its
+      floor lift is preserved via ``local_floor: True`` without changing
+      ``source`` from ``"org"``.
+    * An ORG resume clears a local pause marker OLDER than it, so an admin can
+      bring back a machine they have no shell access to. A later local
+      ``prismor pause`` still wins, so developers keep the ability to pause
+      their own box.
+
+    A local ``--for`` window that has elapsed clears the marker (auto-resume)
+    and returns None, so the caller falls through to normal screening.
+    """
+    org = org_state()
+    rec = _local_state()
+    if org is not None and org.get("paused"):
+        if rec is not None and rec.get("floor") is True:
+            merged = dict(org)
+            merged["local_floor"] = True
+            floor_end = rec.get("floor_until", rec.get("until"))
+            if floor_end is not None:
+                merged["local_floor_until"] = floor_end
+            return merged
+        return org
+
+    if rec is None:
+        return None
 
     # An org resume issued after this marker was written overrides it. Clear the
     # marker rather than just ignoring it, so the machine converges on one
@@ -263,8 +459,9 @@ def beat(agent: Optional[str] = None, state: Optional[Dict[str, Any]] = None) ->
         return False
     now = _now()
     try:
-        last_beat = float(rec.get("last_beat") or 0)
-    except (TypeError, ValueError):
+        stamp = json.loads(_beat_path().read_text(encoding="utf-8"))
+        last_beat = float(stamp["last_beat"]) if stamp.get("at") == rec.get("at") else 0.0
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         last_beat = 0.0
     if now - last_beat < _BEAT_DEBOUNCE_SECONDS:
         return False
@@ -294,6 +491,7 @@ def beat(agent: Optional[str] = None, state: Optional[Dict[str, Any]] = None) ->
             "pausedAt": _iso(float(rec.get("at") or now)),
             "pausedUntil": _iso(float(until)) if until else None,
             "reason": rec.get("reason") or None,
+            "floorOff": rec.get("floor") is True,
         },
     }
     try:
@@ -305,9 +503,8 @@ def beat(agent: Optional[str] = None, state: Optional[Dict[str, Any]] = None) ->
     # Note the beat so the next tool calls stay debounced. Best-effort: a write
     # failure just means we heartbeat again sooner, which is harmless.
     try:
-        rec["last_beat"] = now
         from prismor.runtime import system_install
-        system_install.write_shared(pause_path(), json.dumps(rec, indent=2))
+        system_install.write_shared(_beat_path(), json.dumps({"at": rec.get("at"), "last_beat": now}))
     except OSError:
         pass
     return True

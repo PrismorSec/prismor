@@ -63,7 +63,6 @@ Some parts of this repo are security-critical or machine-generated. Changes ther
 **Handle with care:**
 
 - [`prismor/runtime/cloaking/`](./prismor/runtime/cloaking/) — the secret-prevention layer. Never print, log, serialize, or narrate a real secret value. Use the `@@SECRET:<name>@@` placeholder form in code, tests, examples, and prose. Hook scripts are pure bash + `jq`; keep Python out of the hot path. Read [the cloaking README](./prismor/runtime/cloaking/README.md) before touching it.
-- [`prismor/runtime/policies.py`](./prismor/runtime/policies.py) — legacy hardcoded patterns, kept only for backward compatibility with tests. Do not add to it.
 - Security guidance in markdown is **product logic**, not documentation. `SKILL.md`, `AGENTS.md`, and `docs/` are consumed by agents. Keep them consistent with runtime behavior.
 
 **Never:**
@@ -107,6 +106,11 @@ python3 -m pytest tests/ -q
 python3 -m pip install ruff bandit
 ruff check --select E9,F63,F7,F82 .
 bandit -r prismor adapters -ll -q
+
+# Type check (advisory, not a CI gate; scope lives in [tool.pyright] in pyproject.toml)
+python3 -m pip install pyright
+pyright                          # full: ~10s on a laptop
+pyright prismor/runtime/proxy.py # one file: ~1s
 
 # If you changed a policy rule
 prismor policy validate prismor/runtime/default_policy.yaml

@@ -20,10 +20,45 @@ import re
 import stat
 from collections import OrderedDict
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
+
+from prismor.runtime.winutil import decode_bytes, restrict_to_current_user
 
 # Valid placeholder names mirror the regex used by the decloak hook.
 _NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+
+_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
+)
+# A registered secret is matched against every hook payload; a huge one made
+# each hook hang. Real credentials are far smaller (private keys ~4 KB).
+MAX_SECRET_BYTES = 64 * 1024
+
+
+def is_console(stream) -> bool:
+    """True only for a real terminal. Windows isatty() is True for NUL."""
+    try:
+        if not stream.isatty():
+            return False
+        if os.name == "nt":
+            import ctypes
+            import msvcrt
+            mode = ctypes.c_uint32()
+            h = msvcrt.get_osfhandle(stream.fileno())
+            return bool(ctypes.windll.kernel32.GetConsoleMode(h, ctypes.byref(mode)))
+        return True
+    except Exception:
+        return False
+
+
+def strip_one_newline(value: str) -> str:
+    """Drop a single trailing CRLF or LF (what `echo` / a file adds)."""
+    for nl in ("\r\n", "\n"):
+        if value.endswith(nl):
+            return value[: -len(nl)]
+    return value
 
 
 def secrets_dir() -> Path:
@@ -34,13 +69,38 @@ def secrets_dir() -> Path:
     return Path(os.environ.get("PRISMOR_HOME", Path.home() / ".prismor")) / "secrets"
 
 
+def pinned_secrets_dir() -> Optional[Path]:
+    """The secrets dir to write into an agent's hook config, or None to let the
+    hooks resolve ``${PRISMOR_HOME:-$HOME/.prismor}/secrets`` themselves when
+    they run.
+
+    Pinned only when it was chosen on purpose. The default needs no pin, and a
+    pin is what broke a sandbox HOME: Prismor's own settings.json ``env`` block
+    exports PRISMOR_SECRETS_DIR into every agent shell, so an install run from
+    one copied that session's vault path into another HOME's hooks. Inside an
+    agent session the variable says where that session's vault is, not where
+    this install's should be.
+    """
+    from prismor.runtime.agent_env import running_under_agent
+
+    chosen = secrets_dir()
+    if chosen == Path.home() / ".prismor" / "secrets":
+        return None
+    if os.environ.get("PRISMOR_SECRETS_DIR") and running_under_agent():
+        return None
+    return chosen
+
+
 def _ensure_dir() -> Path:
     path = secrets_dir()
+    fresh = not path.exists()
     path.mkdir(parents=True, exist_ok=True)
     try:
         path.chmod(0o700)
     except PermissionError:
         pass
+    if fresh:
+        restrict_to_current_user(path)
     return path
 
 
@@ -49,6 +109,8 @@ def _validate_name(name: str) -> str:
         raise ValueError(
             f"Invalid secret name {name!r}: must match {_NAME_RE.pattern}"
         )
+    if name.lower() in _RESERVED_NAMES:
+        raise ValueError(f"Invalid secret name {name!r}: reserved Windows device name")
     return name
 
 
@@ -61,8 +123,12 @@ def add_secret(name: str, value: str) -> Path:
     _validate_name(name)
     if not value:
         raise ValueError("Secret value is empty — refusing to store.")
+    if len(value.encode("utf-8")) > MAX_SECRET_BYTES:
+        raise ValueError(f"Secret value is over {MAX_SECRET_BYTES} bytes — refusing to store "
+                         "(it would stall every hook). Store a path or a token instead.")
     path = _ensure_dir() / name
-    path.write_text(value, encoding="utf-8")
+    with open(path, "w", encoding="utf-8", newline="") as fh:  # no LF->CRLF rewrite on Windows
+        fh.write(value)
     try:
         path.chmod(0o600)
     except PermissionError:
@@ -104,7 +170,7 @@ def _parse_env_line(raw_line: str, line_no: int) -> tuple[str, str] | None:
 def parse_env_file(path: Path) -> Dict[str, str]:
     """Parse a dotenv-style file into placeholder -> secret mappings."""
     parsed: "OrderedDict[str, str]" = OrderedDict()
-    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_no, raw_line in enumerate(decode_bytes(path.read_bytes(), strict=True).splitlines(), start=1):
         item = _parse_env_line(raw_line, line_no)
         if item is None:
             continue
@@ -128,10 +194,63 @@ def remove_secret(name: str) -> bool:
     """Delete a registered secret. Returns True if something was removed."""
     _validate_name(name)
     path = secrets_dir() / name
+    set_agents(name, None)
     if path.exists():
         path.unlink()
         return True
     return False
+
+
+# Which agents may resolve a secret: one file per restricted secret under
+# .meta/agents/, one agent name per line. No file = every agent (the old
+# behavior). Plain lines so decloak-exec.sh can check with `grep -qxF`, no
+# Python or jq on that path.
+_AGENT_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
+
+
+def _agents_file(name: str) -> Path:
+    return secrets_dir() / ".meta" / "agents" / _validate_name(name)
+
+
+def get_agents(name: str) -> Optional[List[str]]:
+    """Agents allowed to use ``name``, or None when every agent may."""
+    path = _agents_file(name)
+    if not path.exists():
+        return None
+    return [a for a in path.read_text(encoding="utf-8").split() if a]
+
+
+def set_agents(name: str, agents: Optional[List[str]]) -> None:
+    """Limit ``name`` to ``agents``; None lifts the limit. [] means no agent."""
+    path = _agents_file(name)
+    if agents is None:
+        path.unlink(missing_ok=True)
+        return
+    clean = sorted({a.strip() for a in agents if a.strip()})
+    for a in clean:
+        if not _AGENT_RE.fullmatch(a):
+            raise ValueError(f"Invalid agent name {a!r}")
+    _ensure_dir()
+    for d in (path.parent.parent, path.parent):  # parents=True would leave .meta 0755
+        d.mkdir(mode=0o700, exist_ok=True)
+    tmp = path.with_name(f".{name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+        fh.write("".join(a + "\n" for a in clean))
+    os.replace(tmp, path)
+
+
+def _agents_quiet(name: str) -> Optional[List[str]]:
+    try:
+        return get_agents(name)
+    except (ValueError, OSError):
+        return None
+
+
+def agent_allowed(name: str, agents: List[str]) -> bool:
+    """True when any of ``agents`` (the caller's identities) may use ``name``."""
+    allowed = get_agents(name)
+    return allowed is None or any(a in allowed for a in agents if a)
 
 
 def list_secrets() -> List[dict]:
@@ -156,6 +275,7 @@ def list_secrets() -> List[dict]:
                 "bytes": st.st_size,
                 "modified": int(st.st_mtime),
                 "auto": child.name.startswith("auto_"),
+                "agents": _agents_quiet(child.name),
             }
         )
     return entries

@@ -37,6 +37,11 @@ fi
 _prismor_scrubbable() {
   local v="$1" n=${#1}
   (( n >= 8 )) || return 1
+  [[ "$v" =~ ^[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] && return 1  # bare origin (#930)
+  local path_re='^((~|\.\.?)/[A-Za-z0-9._/ -]*|/(Users|home|root|tmp|var|etc|opt|usr|private|mnt|Volumes|srv|Library|Applications|nix|snap)(/[A-Za-z0-9._ -]*)*|[A-Za-z]:[\\/][A-Za-z0-9._\\/ -]*)$'
+  [[ "$v" =~ $path_re ]] && return 1  # filesystem path is config
+  local word_re='^((us|eu|ap|sa|ca|me|af|il|mx|cn)(-gov|-iso[a-z]?)?-(north|south|east|west|central|northeast|northwest|southeast|southwest)-[0-9]|(test|live|dev|prod|sandbox|staging|production|development|preview|local)([_-](mode|env|environment))?)$'
+  [[ "$v" =~ $word_re ]] && return 1  # cloud region or deployment name is config
   (( n >= 16 )) && return 0
   [[ "$v" == *[[:digit:]]* ]] && return 0
   [[ "$v" == *[![:alnum:]]* ]] && return 0
@@ -59,13 +64,92 @@ _prismor_scrubbable() {
 data="$(cat; printf x)"
 data="${data%x}"
 
+# decloak.sh passes the session id so each scrub can be counted against it.
+# shellcheck source=_ledger.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_ledger.sh" 2>/dev/null \
+  || prismor_cloak_event() { :; }
+
+# Longest value first, like scrub_text() in ../runtime.py: when one secret is a
+# prefix of another, replacing the short one first would leave the long one's
+# tail in the output.
 shopt -s nullglob
+LC_COLLATE=C  # glob order must match encoded.py's sorted() for the cache header
+names=() reals=() all_names=""
 for secret_file in "$SECRETS_DIR"/*; do
   [[ -f "$secret_file" ]] || continue
-  name="$(basename "$secret_file")"
+  all_names+=" $(basename "$secret_file")"
   real="$(cat "$secret_file")"
   _prismor_scrubbable "$real" || continue
-  data="${data//"$real"/@@SECRET:${name}@@}"
+  names+=("$(basename "$secret_file")") reals+=("$real")
 done
+while read -r _ i; do
+  real="${reals[i]}" name="${names[i]}"
+  [[ "$data" == *"$real"* ]] || continue
+  data="${data//"$real"/@@SECRET:${name}@@}"
+  prismor_cloak_event output redacted "${PRISMOR_CLOAK_SESSION:-}" "$name" "" Bash
+done < <(for i in "${!reals[@]}"; do printf '%d %d\n' "${#reals[i]}" "$i"; done | sort -rn)
+
+# Encoded forms (base64 at each offset, hex, URL-encoded, reversed): otherwise
+# `printf %s @@SECRET:X@@ | base64` prints the value in a form the loop above
+# misses. encoded.py writes them to a 0600 cache inside the vault; it is
+# rebuilt only when the set of names changed or a secret file is newer, so an
+# unchanged vault costs no fork. No python3, or a failed rebuild: exact-match
+# scrubbing above still ran.
+cache="$SECRETS_DIR/.meta/encoded"
+if (( ${#reals[@]} )); then
+  stale=0
+  if [[ ! -f "$cache" ]]; then
+    stale=1
+  else
+    IFS= read -r header < "$cache" || header=""
+    [[ "$header" == "#names$all_names" ]] || stale=1
+    for secret_file in "$SECRETS_DIR"/*; do
+      [[ -f "$secret_file" && "$secret_file" -nt "$cache" ]] && { stale=1; break; }
+    done
+  fi
+  if (( stale )); then
+    _here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    _py="$(cat "$SECRETS_DIR/.meta/python" 2>/dev/null)"; [[ -x "$_py" ]] || _py=python3
+    "$_py" -I "$_here/../encoded.py" "$SECRETS_DIR" >/dev/null 2>&1 || true
+  fi
+  if [[ -f "$cache" ]]; then
+    {
+      IFS= read -r _header
+      while IFS=$'\t' read -r name variant; do
+        [[ -n "$variant" && "$data" == *"$variant"* ]] || continue
+        data="${data//"$variant"/@@SECRET:${name}@@}"
+        prismor_cloak_event output redacted "${PRISMOR_CLOAK_SESSION:-}" "$name" "" Bash
+      done
+    } < "$cache"
+  fi
+fi
+
+# Wrapped or spaced forms: `base64` breaks lines at 76 columns, `xxd -p` at 60,
+# `od -tx1` puts a space between bytes. Remove whitespace and look again; only
+# on a hit does python rewrite the text with whitespace allowed between
+# characters. If that cannot run, withhold the output rather than print it.
+if (( ${#reals[@]} )) && [[ "$data" == *[[:space:]]* ]]; then
+  flat="${data//[[:space:]]/}"
+  hit=0
+  for real in "${reals[@]}"; do
+    (( ${#real} >= 16 )) && [[ "$flat" == *"$real"* ]] && { hit=1; break; }
+  done
+  if (( ! hit )) && [[ -f "$cache" ]]; then
+    while IFS=$'\t' read -r _name variant; do
+      (( ${#variant} >= 16 )) && [[ "$flat" == *"$variant"* ]] && { hit=1; break; }
+    done < <(tail -n +2 "$cache")
+  fi
+  if (( hit )); then
+    _here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    _py="$(cat "$SECRETS_DIR/.meta/python" 2>/dev/null)"; [[ -x "$_py" ]] || _py=python3
+    scrubbed="$(printf '%s' "$data" | "$_py" -I "$_here/../encoded.py" --wrapped "$SECRETS_DIR" && printf x)"
+    if [[ "$scrubbed" == *x ]]; then
+      data="${scrubbed%x}"
+      prismor_cloak_event output redacted "${PRISMOR_CLOAK_SESSION:-}" "" "" Bash
+    else
+      data="[prismor] output withheld: it holds a registered secret split across lines, and the scrubber could not run."$'\n'
+    fi
+  fi
+fi
 
 printf '%s' "$data"

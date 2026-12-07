@@ -29,7 +29,7 @@ new surface) do not bump it.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime
     from prismor.runtime.policy_engine import PolicyEngine
@@ -66,6 +66,13 @@ TYPE_FIELD: Dict[str, str] = {
     "skill_manifest": "content",
     "subagent_spawn": "content",
     "ui_action": "control_label",
+    # Runtime-generated accounting context; supplied metadata cannot trigger it.
+    "rate_limit": "content",
+    "mcp_repeat": "content",
+    "mcp_tools": "content",
+    "spend_budget": "content",
+    "model_policy": "content",
+    "mcp_allowlist": "content",
 }
 
 EVENT_TYPES: Tuple[str, ...] = tuple(TYPE_FIELD)
@@ -93,6 +100,11 @@ BLOCK = "block"
 STEP_UP = "step_up"
 DEFER = "defer"
 MODIFY = "modify"
+#: Rule action, not a verdict: the call is allowed and the rule's ``guidance``
+#: goes to the agent as context. Its findings always resolve to observe
+#: (PolicyEngine.explain_mode), so they never govern a decision and can never
+#: outrank or soften a block from another finding.
+INSTRUCT = "instruct"
 
 #: Verdicts a rule may carry as its ``action``. ``warn``/``log`` are reporting
 #: actions: they produce findings but never a blocking decision, so they are
@@ -156,6 +168,22 @@ class Decision:
     # and how the subject was established. Absent from the wire form unless
     # asked for, so the contract stays additive.
     explain: Optional[Dict[str, Any]] = None
+    # Set on a ``step_up`` decision: re-runs the same evaluation (optionally
+    # against a fresh ``resource``) so an approval granted minutes later is
+    # checked against current policy and state before the tool runs.
+    # In-process only; never on the wire.
+    recheck: Optional[Callable[..., "Decision"]] = field(default=None, repr=False, compare=False)
+    # Set on a ``step_up`` decision: what this call does (event + resource id,
+    # see ``approvals.call_key``), so its approval is never reused for another
+    # call of the same tool. In-process only; never on the wire.
+    call_key: Optional[str] = field(default=None, repr=False, compare=False)
+    # Called with (status, refusing Decision) when this call loses its
+    # authority after the allow (inflight.py): sends the refusal to the
+    # console like any block. In-process only; never on the wire.
+    on_refused: Optional[Callable[[str, Any], None]] = field(default=None, repr=False, compare=False)
+    # What telemetry said happened to this call (enterprise/capture.py). None
+    # when extended capture is off. In-process only; never on the wire.
+    capture: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
 
     @property
     def verdict(self) -> str:
@@ -417,3 +445,47 @@ def new_event(
         TYPE_FIELD.get(etype, "command"): value,
         "metadata": meta,
     }
+
+
+def _is_pre_action(agent_event: str) -> bool:
+    """True for an agent hook event that fires before the action it describes."""
+    lower = agent_event.lower()
+    return (
+        lower.startswith("pre")
+        or lower.startswith("before")
+        # OpenCode's plugin hook is `tool.execute.before`.
+        or lower.endswith(".before")
+        or agent_event in {"PreToolUse", "UserPromptSubmit", "PermissionRequest"}
+    )
+
+
+# Project-memory / agent-instruction files auto-loaded by the agent at session
+# start. Their directives are trusted implicitly by the model, so Prismor treats
+# them as an untrusted content source (issue #155). CLAUDE.md/AGENTS.md were the
+# original two; every entry below is an equally auto-loaded instruction surface
+# for *some* agent, so scanning only the first two left the rest unguarded (#153).
+#
+# Two shapes, handled differently by _discover_memory_files:
+#   - bare basenames, looked up directly in each search directory
+#   - globs, expanded relative to a search directory (rule/agent directories
+#     hold many files, and the set is not known ahead of time)
+_MEMORY_BASENAMES: Tuple[str, ...] = (
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "AGENTS.md",
+    "GEMINI.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".clinerules",
+)
+_MEMORY_GLOBS: Tuple[str, ...] = (
+    ".claude/rules/*.md",
+    ".claude/agents/*.md",
+    ".codex/agents/*.toml",
+    ".cursor/rules/*.mdc",
+    ".github/copilot-instructions.md",
+    ".devin/rules/*.md",
+    ".windsurf/rules/*.md",
+    ".roo/rules/*.md",
+    ".augment/rules/*.md",
+)

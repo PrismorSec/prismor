@@ -35,8 +35,10 @@ web fetch, a shell it spawns itself because the editor did not advertise the
 agent's native Prismor hooks. The proxy says on stderr which capabilities the
 editor offered, so a gap is visible rather than assumed away.
 
-Cloaking: ``@@SECRET:name@@`` in a ``terminal/create`` (command, args, env) or
-``fs/write_text_file`` content is resolved just before the editor runs it, and
+Cloaking: a ``terminal/create`` whose command, args or env hold a secret
+placeholder is handed to the editor as ``bash decloak-exec.sh`` (the Claude
+hook's resolver), so no raw value crosses the pipe, and the resolved command is
+screened again; ``fs/write_text_file`` content is resolved before the write, and
 raw secret values in what comes back (terminal output, file reads) are masked to
 placeholders before the agent sees them. File reads get cloak masking only —
 the agent writes edited files back whole, and only a cloak placeholder can be
@@ -53,6 +55,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -62,6 +65,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from prismor.runtime.canary import agent_view
 
 ACP_AGENT = "acp"
 #: JSON-RPC error code for a policy refusal (implementation-defined server
@@ -127,17 +132,25 @@ def terminal_command_text(params: Dict[str, Any]) -> str:
     args = [str(a) for a in (params.get("args") or []) if a is not None]
     if not args:
         return cmd
-    if os.path.basename(cmd) in ("sh", "bash", "zsh", "dash", "fish") and len(args) >= 2 \
-            and args[0] in ("-c", "-lc", "-ic", "-cl"):
-        return args[1]
-    return shlex.join([cmd, *args])
+    from prismor.runtime.mirror import _argv_text
+    return _argv_text([cmd, *args])
+
+
+def _screened_command(params: Dict[str, Any]) -> str:
+    """The command plus the ``env`` values that can be shell code (``eval "$X"``,
+    ``BASH_ENV``). A value without a space, ``$`` or backtick is a plain word."""
+    from prismor.runtime.mirror import unquoted
+    env = params.get("env") or []
+    values = list(env.values()) if isinstance(env, dict) else [e.get("value") for e in env if isinstance(e, dict)]
+    code = [v for v in values if isinstance(v, str) and re.search(r"\S[\s$`]|[$`]", v)]
+    return "\n".join([unquoted(v) for v in code] + [terminal_command_text(params)] + code)
 
 
 def client_call_event(method: str, params: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
     """(native tool, event body) for a client method the agent asked the editor
     to carry out. Same shapes the hooks give Bash/Write/Read."""
     if method == "terminal/create":
-        return "Bash", {"type": "shell", "command": terminal_command_text(params)}
+        return "Bash", {"type": "shell", "command": _screened_command(params)}
     if method == "fs/write_text_file":
         return "Write", {"type": "file_write", "path": str(params.get("path") or ""),
                          "content": str(params.get("content") or "")}
@@ -197,6 +210,18 @@ def permission_event(params: Dict[str, Any]) -> Dict[str, Any]:
             "tool_name": tool_name or title or kind or "tool"}
 
 
+def permission_events(params: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """:func:`permission_event`, then the same call on each other file it names."""
+    first = permission_event(params)
+    out = [first]
+    if first["type"] in ("file_read", "file_write"):
+        locations = (params.get("toolCall") or {}).get("locations")
+        paths = [str(loc.get("path") or "") for loc in locations if isinstance(loc, dict)] \
+            if isinstance(locations, list) else []
+        out += [{**first, "path": p} for p in dict.fromkeys(paths) if p and p != first.get("path")]
+    return out
+
+
 def _resolve_known(text: str, secrets: Dict[str, str]) -> str:
     """Resolve the placeholders named in ``secrets``; leave every other one literal."""
     from prismor.runtime.cloaking.runtime import _PLACEHOLDER_RE
@@ -216,6 +241,7 @@ def _reject_option(options: Any) -> Optional[str]:
 
 def _block_text(prefix: str, blocking: Dict[str, Any], *, evidence: bool = True,
                 unblock: str = "") -> str:
+    blocking = agent_view(blocking)
     head = f"{prefix}: [{blocking.get('severity', 'HIGH')}] {blocking.get('title', 'policy violation')}"
     if blocking.get("ruleId"):
         head += f" (rule: {blocking['ruleId']})"
@@ -349,7 +375,7 @@ class AcpProxy:
                     continue
                 try:
                     msg = json.loads(raw)
-                except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+                except (ValueError, RecursionError):  # bad JSON or UTF-8, or nested too deep
                     msg = None
                 try:
                     handler(msg, raw)
@@ -452,7 +478,8 @@ class AcpProxy:
                 self._from_agent(item, (json.dumps(item) + "\n").encode("utf-8"))
             return
         if not isinstance(msg, dict):
-            self._write_client(raw=raw)
+            # Not readable here may still be readable to a more lenient editor.
+            _log("dropped a line from the agent that is not a JSON-RPC message")
             return
         method = msg.get("method")
         req_id = msg.get("id")
@@ -465,6 +492,9 @@ class AcpProxy:
             self._write_client(raw=raw)
             if pending is not None:
                 self._on_agent_result(pending[0], pending[1], msg)
+            return
+        if req_id is None and method in _GUARDED_AGENT_REQUESTS:
+            _log(f"dropped {method} without a request id")
             return
         if method is not None and req_id is not None and method in _GUARDED_AGENT_REQUESTS:
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
@@ -604,6 +634,11 @@ class AcpProxy:
                 f"Blocked by Prismor: unknown secret placeholder @@SECRET:{exc.args[0]}@@ — "
                 "register it with `prismor cloak add` (refusing to run the literal placeholder)."))
             return
+        except PermissionError as exc:
+            _log(f"blocked {method} after resolving placeholders: {exc}")
+            self._error_to_agent(msg["id"], (
+                f"Blocked by Prismor: the command with its secrets resolved is refused ({exc})."))
+            return
         if method == "terminal/create":
             # Command text for provenance on the output scan; stored with the
             # placeholder form, never the resolved value.
@@ -614,20 +649,7 @@ class AcpProxy:
     def _decloak(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
         from prismor.runtime.cloaking.runtime import decloak_text, placeholder_names
         if method == "terminal/create":
-            fields = [params.get("command")] + list(params.get("args") or []) + [
-                e.get("value") for e in (params.get("env") or []) if isinstance(e, dict)]
-            if not any(isinstance(f, str) and placeholder_names(f) for f in fields):
-                return params
-            out = dict(params)
-            out["command"] = decloak_text(str(params.get("command") or ""))
-            if params.get("args"):
-                out["args"] = [decloak_text(a) if isinstance(a, str) else a for a in params["args"]]
-            if params.get("env"):
-                out["env"] = [({**e, "value": decloak_text(e["value"])}
-                               if isinstance(e, dict) and isinstance(e.get("value"), str) else e)
-                              for e in params["env"]]
-            _log("resolved cloaked secret placeholder(s) for terminal/create")
-            return out
+            return self._decloak_terminal(params)
         if method == "fs/write_text_file":
             content = params.get("content")
             if not isinstance(content, str) or not placeholder_names(content):
@@ -646,14 +668,62 @@ class AcpProxy:
             return {**params, "content": _resolve_known(content, secrets)}
         return params
 
+    def _decloak_terminal(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """A ``terminal/create`` with placeholders, rewritten so no raw value
+        crosses the pipe: the editor runs ``bash decloak-exec.sh`` with the
+        placeholder-form script in ``PRISMOR_CLOAK_CMD``; the resolver reads the
+        vault itself and expands each placeholder as a quoted reference to a
+        non-exported shell variable, never as shell text. Placeholder ``env``
+        entries become ``export`` lines of that script. The resolved command is
+        screened again, as ``prismor cloak run`` does (a secret can carry what
+        the placeholder form hid). Raises KeyError on an unknown placeholder and
+        PermissionError when the resolved command is blocked."""
+        from prismor.runtime.cloaking.runtime import (
+            _read_secret_map, _resolved_command_block, decloak_text, placeholder_names)
+        from prismor.runtime.cloaking.secrets_store import secrets_dir
+        env = [e for e in (params.get("env") or []) if isinstance(e, dict)]
+        cloaked_env = [e for e in env if isinstance(e.get("value"), str) and placeholder_names(e["value"])]
+        args = [str(a) for a in (params.get("args") or []) if a is not None]
+        cmd = str(params.get("command") or "")
+        shell_c = (os.path.basename(cmd) in ("sh", "bash", "zsh", "dash") and len(args) == 2
+                   and args[0] in ("-c", "-lc", "-ic", "-cl"))
+        script = terminal_command_text(params) if (shell_c or not args) else shlex.join([cmd, *args])
+        if not cloaked_env and not placeholder_names(script):
+            return params
+        script = "".join(
+            f"export {e['name']}={shlex.quote(e['value'])}\n" for e in cloaked_env
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(e.get("name") or ""))) + script
+        secrets = _read_secret_map()
+        for name in placeholder_names(script):
+            if name not in secrets:
+                raise KeyError(name)
+        blocked = _resolved_command_block(["bash", "-c", decloak_text(script, secrets=secrets)])
+        if blocked is not None:
+            raise PermissionError(blocked)
+        resolver = Path(__file__).parent / "cloaking" / "hooks" / "decloak-exec.sh"
+        out_env = [e for e in env if e not in cloaked_env and e.get("name") not in (
+            "PRISMOR_CLOAK_CMD", "PRISMOR_SECRETS_DIR")]
+        out_env += [{"name": "PRISMOR_CLOAK_CMD", "value": script},
+                    {"name": "PRISMOR_SECRETS_DIR", "value": str(secrets_dir())}]
+        _log("routed cloaked terminal/create through the placeholder resolver")
+        return {**params, "command": "bash", "args": [str(resolver)], "env": out_env}
+
     def _guard_permission(self, msg: Dict[str, Any], params: Dict[str, Any]) -> None:
         session_id = params.get("sessionId")
-        shaped = permission_event(params)
-        tool_name = shaped.pop("tool_name", "tool")
-        event = self._event(session_id, "PermissionRequest", tool_name,
-                            "session/request_permission", shaped)
-        decision, err = self._evaluate(event, session_id)
-        if err is not None:
+        from prismor.runtime.contract import verdict_of
+        tool_name, decision, err = "tool", None, None
+        for shaped in permission_events(params):
+            tool_name = shaped.pop("tool_name", "tool")
+            got, failed = self._evaluate(self._event(session_id, "PermissionRequest", tool_name,
+                                                     "session/request_permission", shaped), session_id)
+            err = err or failed
+            if got is not None and got.blocking is not None and (
+                    decision is None or decision.blocking is None
+                    or (verdict_of(got.blocking) == "block" != verdict_of(decision.blocking))):
+                decision = got
+            elif decision is None:
+                decision = got
+        if err is not None and (decision is None or decision.blocking is None):
             # The human is about to be asked anyway, so a broken engine falls
             # back to their judgment rather than to a silent allow or a refusal.
             _log(err)
@@ -666,7 +736,6 @@ class AcpProxy:
         if blocking is None:
             self._forward_agent_request(msg, params)
             return
-        from prismor.runtime.contract import verdict_of
         verdict = verdict_of(blocking)
         if verdict in ("step_up", "modify", "defer", "warn"):
             # Step-up is exactly what this request is: let the human decide —
@@ -852,7 +921,8 @@ class AcpProxy:
         hook does, and the person in the editor is told what was found.
         """
         try:
-            from prismor.runtime.hooks import _read_project_memory, strip_prismor_managed
+            from prismor.runtime.hooks import _read_project_memory
+            from prismor.runtime.instruction_text import strip_prismor_managed
             root = self._workspace_for(session_id)
             memory = _read_project_memory(root)
             body: Dict[str, Any] = {"type": "memory",
@@ -927,10 +997,12 @@ class AcpProxy:
         from prismor.runtime.redaction import redact_text
         # Reads: cloak-only (reversible on write-back, see module docstring).
         data_boundary = (method == "terminal/output") and not passthrough
+        unscanned = False
         try:
             text2, changed = redact_text(text, workspace=ws, data_boundary=data_boundary)
-        except Exception:
-            text2, changed = text, False
+        except Exception as exc:
+            _log(f"redaction error: {exc}")
+            text2, changed, unscanned = text, False, True
         if changed:
             _log(f"redacted sensitive values from {method} result")
         if changed and method == "fs/read_text_file":
@@ -949,10 +1021,13 @@ class AcpProxy:
             body = {"type": "tool_result", "response": text2, "command": cmd, "mcp_tool": "Bash"}
             tool = "Bash"
         event = self._event(session_id, "PostToolUse", tool, method, body)
-        decision, _err = self._evaluate(event, session_id, fail_open=True)
+        decision, err = self._evaluate(event, session_id)
         withhold = None
+        if (err is not None or unscanned) and self.mode == "enforce" and not passthrough:
+            withhold = {"ruleId": "result-not-scanned", "severity": "HIGH",
+                        "title": "Prismor could not check this output, so it was not passed on"}
         if decision is not None and not passthrough:
-            withhold = decision.blocking
+            withhold = withhold or decision.blocking
             if withhold is None and self.mode == "enforce":
                 from prismor.runtime.mcp_gateway import _result_withhold_finding
                 withhold = _result_withhold_finding(decision.findings)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -400,7 +401,7 @@ def test_user_prompt_as_content_blocks_is_replayed(tmp_path, monkeypatch):
 def test_registry_rejects_unknown_agent():
     with pytest.raises(KeyError):
         get_adapters(["nope"])
-    assert set(ADAPTERS) == {"claude", "codex", "hermes"}
+    assert set(ADAPTERS) == {"claude", "codex", "copilot", "cursor", "gemini", "hermes"}
 
 
 # --------------------------------------------------------------------------
@@ -561,6 +562,37 @@ def test_would_block_uses_the_live_enforcement_decision(claude_home, tmp_path):
     assert any(b.get("ruleId") == "destructive-command" for b in blocked)
 
 
+@pytest.mark.parametrize("command,blocked", [
+    ("rm -rf / # @@SECRET:KEY@@", True),
+    ("printf 'hello\\n'", False),
+])
+def test_sweep_evaluates_cloaked_commands(tmp_path, monkeypatch, command, blocked):
+    """Replay the real hook's rewrite without executing the wrapped command."""
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "KEY").write_text("fake-value-for-transcript-test")
+    monkeypatch.setenv("PRISMOR_SECRETS_DIR", str(vault))
+    hook = Path(__file__).resolve().parents[1] / "prismor/runtime/cloaking/hooks/decloak.sh"
+    rewritten = subprocess.run(
+        ["bash", str(hook)],
+        input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}),
+        capture_output=True, text=True, check=True,
+    )
+    wrapped = json.loads(rewritten.stdout)["hookSpecificOutput"]["updatedInput"]["command"]
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    tool_use = {"type": "tool_use", "name": "Bash", "input": {"command": wrapped}}
+    _write_jsonl(tmp_path / "projects/demo/s1.jsonl", [
+        {"type": "assistant", "sessionId": "s1", "message": {"content": [tool_use]}},
+    ])
+
+    session, = sweep(_options(tmp_path, retain_events=True)).sessions
+    assert session.events[0]["command"] == command
+    if blocked:
+        assert any(f["ruleId"] == "destructive-command" for f in session.would_block)
+    else:
+        assert not session.findings
+
+
 def test_since_window_filters_and_is_reported(claude_home, tmp_path):
     """A transcript older than the window is skipped, and *reported* as skipped.
 
@@ -658,6 +690,27 @@ def test_coverage_recognizes_a_governed_session(claude_home, tmp_path):
     report = build_coverage(sweep(options), options.workspace)
     assert report.ungoverned == 0
     assert len(report.governed) == 1
+
+
+@pytest.mark.parametrize("parent_is_live", [True, False])
+def test_coverage_counts_a_subagent_with_its_parent(claude_home, tmp_path, monkeypatch, parent_is_live):
+    """A subagent file is not a session, but its calls ran as unwatched as its parent's."""
+    from prismor.runtime.transcripts import coverage
+
+    parent = claude_home / "projects" / "-tmp-demo" / f"{LIVE_SESSION_ID}.jsonl"
+    subagent = parent.with_suffix("") / "subagents" / "agent-1.jsonl"
+    subagent.parent.mkdir(parents=True)
+    subagent.write_text(parent.read_text(encoding="utf-8"), encoding="utf-8")
+    live = {LIVE_SESSION_ID: coverage.LiveSession(LIVE_SESSION_ID, "claude", None)}
+    monkeypatch.setattr(coverage, "load_live_sessions", lambda _w: live if parent_is_live else {})
+
+    options = _options(tmp_path)
+    result = sweep(options)
+    assert len(result.sessions) == 2, "the sweep itself still replays subagent calls"
+    report = coverage.build_coverage(result, options.workspace)
+    assert report.on_disk == 1
+    assert report.ungoverned == (0 if parent_is_live else 1)
+    assert report.ungoverned_would_block == (0 if parent_is_live else result.total_would_block)
 
 
 # --------------------------------------------------------------------------

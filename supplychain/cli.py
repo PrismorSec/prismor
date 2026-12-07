@@ -141,6 +141,9 @@ def _print_report(event, verdicts, feed_hits: list, recommendations=None) -> Non
         meta_parts: List[str] = []
         if v.meta.age_days is not None:
             meta_parts.append(f"age {v.meta.age_days}d")
+        va = v.meta.version_age_days
+        if va is not None and va != v.meta.age_days:
+            meta_parts.append(f"version {v.meta.version} age {va}d")
         if v.meta.maintainer_count is not None:
             n = v.meta.maintainer_count
             meta_parts.append(f"{n} maintainer{'s' if n != 1 else ''}")
@@ -177,7 +180,7 @@ def _print_report(event, verdicts, feed_hits: list, recommendations=None) -> Non
 
 # ── Process replacement ───────────────────────────────────────────────────────
 
-def _exec(argv: List[str]) -> None:
+def _exec(argv: List[str], scored: bool = False) -> None:
     """Replace the current process with the real command — transparent passthrough.
 
     For pip/pip3 installs on systems with PEP 668 externally-managed Python,
@@ -193,7 +196,8 @@ def _exec(argv: List[str]) -> None:
         # install couldn't proceed (instead of a bare exit 127).
         sys.stderr.write(
             f"  {_ce('Install skipped:', _YELLOW)} `{argv[0]}` is not installed on this system.\n"
-            f"  Scoring above is informational — install {argv[0]} to actually run this command.\n"
+            + (f"  Scoring above is informational — install {argv[0]} to actually run this command.\n"
+               if scored else f"  Install {argv[0]} to run this command.\n")
         )
         sys.exit(127)
 
@@ -261,10 +265,21 @@ def run_supply(argv: Optional[List[str]] = None) -> None:
         sys.path.insert(0, str(_REPO_ROOT))
 
     if argv[0] == "harden":
+        if "-h" in argv[1:] or "--help" in argv[1:]:
+            print("  Usage: prismor supplychain harden [--dry-run|-n] [PATH]\n"
+                  "  Write hardened settings into the package-manager configs under PATH\n"
+                  "  (default: the current directory). --dry-run shows the changes only.")
+            return
         _cmd_harden(argv[1:])
         return
 
-    from supplychain.ecosystems.detector import detect_install
+    from supplychain.ecosystems.detector import detect_install, is_known_manager
+    if not is_known_manager(argv):
+        sys.stderr.write(
+            f"prismor supplychain: unknown package manager `{argv[0]}` — "
+            "expected npm, pnpm, yarn, bun, pip, uv, poetry, cargo, go, gem, bundle, composer or mvn "
+            "(or `harden`).\n")
+        sys.exit(2)
     event = detect_install(argv)
 
     # Not a recognised install command — hand off transparently
@@ -330,7 +345,7 @@ def run_supply(argv: Optional[List[str]] = None) -> None:
     if warned:
         print(f"  {_c('Warning:', _YELLOW)} flagged packages above — proceeding.\n")
 
-    _exec(argv)
+    _exec(argv, scored=True)
 
 
 def _cmd_harden(args: List[str]) -> None:

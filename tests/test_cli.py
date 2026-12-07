@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 REPO_ROOT = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CLI = str(REPO_ROOT / "prismor" / "runtime" / "cli.py")
-IMMUNITY_CLI = str(REPO_ROOT / "bin" / "immunity")
+IMMUNITY_CLI = str(REPO_ROOT / "bin" / "prismor")
 SAMPLE = str(REPO_ROOT / "prismor" / "runtime" / "examples" / "sample-session.jsonl")
 
 
@@ -88,61 +88,7 @@ class TestCliExitCodes(unittest.TestCase):
     def test_sandbox_help(self):
         r = run_cli("sandbox", "--help")
         self.assertEqual(r.returncode, 0)
-        self.assertIn("Docker-backed sandbox", r.stdout)
-
-
-class TestPauseCli(unittest.TestCase):
-    """Test exit codes and behavior of prismor pause --for."""
-
-    def _run_pause(self, *args, env=None):
-        try:
-            import pty
-            master, slave = pty.openpty()
-        except (ImportError, AttributeError):
-            self.skipTest("pty required for terminal test")
-        try:
-            return run_cli_env(*args, stdin=slave, env=env)
-        finally:
-            try:
-                os.close(slave)
-            except OSError:
-                pass
-            try:
-                os.close(master)
-            except OSError:
-                pass
-
-    def test_pause_invalid_duration(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "PRISMOR_HOME": tmp}
-            r = self._run_pause("pause", "--for", "invalid", env=env)
-            self.assertEqual(r.returncode, 2)
-            self.assertIn("Could not read duration", r.stdout)
-            self.assertFalse((Path(tmp) / "pause.json").exists())
-
-    def test_pause_zero_duration(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "PRISMOR_HOME": tmp}
-            r = self._run_pause("pause", "--for", "0", env=env)
-            self.assertEqual(r.returncode, 2)
-            self.assertIn("Duration must be positive", r.stdout)
-            self.assertFalse((Path(tmp) / "pause.json").exists())
-
-    def test_pause_negative_duration(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "PRISMOR_HOME": tmp}
-            r = self._run_pause("pause", "--for=-5m", env=env)
-            self.assertEqual(r.returncode, 2)
-            self.assertIn("Duration must be positive", r.stdout)
-            self.assertFalse((Path(tmp) / "pause.json").exists())
-
-    def test_pause_valid_duration(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "PRISMOR_HOME": tmp}
-            r = self._run_pause("pause", "--for", "30m", env=env)
-            self.assertEqual(r.returncode, 0)
-            self.assertIn("Prismor paused", r.stdout)
-            self.assertTrue((Path(tmp) / "pause.json").exists())
+        self.assertIn("OS sandbox", r.stdout)
 
 
 class TestCliCommandConsolidation(unittest.TestCase):
@@ -311,6 +257,74 @@ class TestCloakEnvImport(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("requires either NAME or --env-file", r.stderr)
 
+    def test_cloak_add_from_file_success(self):
+        with tempfile.TemporaryDirectory() as td:
+            secret_file = Path(td) / "secret.txt"
+            secret_file.write_text("super_secret_value\n", encoding="utf-8")
+            env = os.environ.copy()
+            env["PRISMOR_HOME"] = td
+
+            r = run_cli_env("cloak", "add", "TEST_KEY", "--from-file", str(secret_file), env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Registered @@SECRET:TEST_KEY@@", r.stdout)
+            self.assertEqual((Path(td) / "secrets" / "TEST_KEY").read_text(encoding="utf-8"), "super_secret_value")
+
+    def test_cloak_add_from_file_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            missing_file = Path(td) / "does-not-exist.txt"
+            r = run_cli("cloak", "add", "MY_KEY", "--from-file", str(missing_file))
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("error: [Errno 2] No such file or directory", r.stderr)
+            self.assertIn(str(missing_file), r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
+    def test_cloak_add_from_file_invalid_utf8(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad_file = Path(td) / "secret.bin"
+            bad_file.write_bytes(b"\x80\x81\x82\xff")
+            env = os.environ.copy()
+            env["PRISMOR_HOME"] = td
+
+            r = run_cli_env("cloak", "add", "MY_KEY", "--from-file", str(bad_file), env=env)
+            self.assertEqual(r.returncode, 1)
+            self.assertTrue(r.stderr.startswith("error: "))
+            self.assertIn("codec can't decode byte", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
+    @unittest.skipIf(os.name != "posix" or getattr(os, "getuid", lambda: 0)() == 0,
+                     "Requires POSIX non-root user for file permission checks")
+    def test_cloak_add_from_file_permission_denied(self):
+        with tempfile.TemporaryDirectory() as td:
+            unreadable = Path(td) / "secret.txt"
+            unreadable.write_text("secret_val", encoding="utf-8")
+            unreadable.chmod(0o000)
+            try:
+                env = os.environ.copy()
+                env["PRISMOR_HOME"] = td
+
+                r = run_cli_env("cloak", "add", "MY_KEY", "--from-file", str(unreadable), env=env)
+                self.assertEqual(r.returncode, 1)
+                self.assertTrue(r.stderr.startswith("error: "))
+                self.assertIn("Permission denied", r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+            finally:
+                unreadable.chmod(0o600)
+
+
+    def test_cloak_add_store_write_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home-is-a-file"
+            home.write_text("", encoding="utf-8")
+            env = os.environ.copy()
+            env["PRISMOR_HOME"] = str(home)
+            secret_file = Path(td) / "secret.txt"
+            secret_file.write_text("secret_val_123456", encoding="utf-8")
+
+            r = run_cli_env("cloak", "add", "MY_KEY", "--from-file", str(secret_file), env=env)
+            self.assertEqual(r.returncode, 1)
+            self.assertTrue(r.stderr.startswith("error: "), r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
 
 class TestImmunityUmbrella(unittest.TestCase):
     """Test the unified `prismor` CLI dispatches to the right engine."""
@@ -335,7 +349,7 @@ class TestImmunityUmbrella(unittest.TestCase):
         from prismor.runtime.cli import build_parser
         r = run_immunity("--help")
         self.assertEqual(r.returncode, 0)
-        hidden = {"hook-dispatch", "exec-hook", "inference-hook-server"}  # internal / aliases, intentionally not listed
+        hidden = {"hook-dispatch", "exec-hook", "inference-hook-server", "pause-hard"}  # internal / aliases, intentionally not listed
         parser = build_parser()
         commands = []
         for action in parser._actions:

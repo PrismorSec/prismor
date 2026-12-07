@@ -2,7 +2,7 @@
 
 How Prismor integrates with each major AI coding agent — what ships today, what's planned, and what mechanism each agent exposes for runtime security monitoring.
 
-_Last updated: 2026-07-30._
+_Last updated: 2026-10-22._
 
 ---
 
@@ -19,66 +19,75 @@ _Generated from `prismor/runtime/integrations/registry.yaml` — do not edit by 
 
 **Coding agents**
 
-| Agent | Kind | Surface | Status | Blocking |
-|---|---|---|---|---|
-| Claude Code | coding-agent | hook-config | ✅ | `exit-2` |
-| Cursor | coding-agent | hook-config | ✅ | `json-permission` |
-| Windsurf (Codeium Cascade) | coding-agent | hook-config | ✅ | `json-permission` |
-| OpenClaw | coding-agent | sdk | ✅ | `return-block` |
-| Hermes Agent (Nous Research) | coding-agent | sdk | ✅ | `return-block` |
-| Codex (OpenAI) | coding-agent | hook-config | ✅ | `exit-2` |
-| GitHub Copilot CLI | coding-agent | hook-config | ✅ | `json-permission` |
-| Grok Build (xAI) | coding-agent | hook-config | ✅ | `exit-2` |
-| Kiro CLI (AWS) | coding-agent | hook-config | ✅ | `exit-2` |
-| Crush (Charmbracelet) | coding-agent | hook-config | ✅ | `exit-2` |
-| OpenHands | coding-agent | hook-config | ✅ | `exit-2` |
-| Qwen Code (Alibaba) | coding-agent | hook-config | ✅ | `json-permission` |
-| Continue CLI | coding-agent | hook-config | ✅ | `exit-2` |
-| Goose (Agentic AI Foundation) | coding-agent | hook-config | ✅ | `exit-2` |
-| Gemini CLI (Google) | coding-agent | hook-config | ✅ | `exit-2` |
-| OpenCode | coding-agent | sdk | ✅ | `throw` |
-| Factory Droid | coding-agent | hook-config | 🟡 | `json-permission` |
-| Pi Coding Agent | coding-agent | hook-config | 🟡 | `exit-2` |
-| Amazon Q Developer CLI (AWS) | coding-agent | hook-config | 🟡 | `exit-2` |
-| Amp (Sourcegraph spinoff) | coding-agent | sdk | 🟡 | `throw` |
-| Auggie CLI (Augment Code) | coding-agent | hook-config | 🟡 | `exit-2` |
-| Kimi Code (Moonshot AI) | coding-agent | hook-config | 🟡 | `exit-2` |
-| Devin CLI (Cognition AI) | coding-agent | hook-config | 🟡 | `exit-2` |
-| Google Antigravity | coding-agent | hook-config | ✅ | `json-permission` |
-| Aider | coding-agent | rules-only | — | — |
-| Trae / Trae CN (ByteDance) | coding-agent | rules-only | — | — |
-| Warp (Agent Mode) | coding-agent | rules-only | — | — |
-| Kilocode | coding-agent | rules-only | — | — |
+| Agent | Kind | Surface | Status | Blocking | Event types |
+|---|---|---|---|---|---|
+| Claude Code | coding-agent | hook-config | ✅ | `exit-2` | `prompt`, `memory`, `subagent_spawn`, `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| Cursor | coding-agent | hook-config | ✅ | `json-permission` | `prompt`, `memory`, `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| Windsurf (Codeium Cascade) | coding-agent | hook-config | ✅ | `json-permission` | `prompt`, `shell`, `file_read`, `file_write`, `tool_result` |
+| OpenClaw | coding-agent | sdk | ✅ | `return-block` | `prompt`, `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| Hermes Agent (Nous Research) | coding-agent | sdk | ✅ | `return-block` | `prompt`, `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| Codex (OpenAI) | coding-agent | hook-config | ✅ | `exit-2` | `prompt`, `shell` |
+| GitHub Copilot CLI | coding-agent | hook-config | ✅ | `json-permission` | `prompt`, `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| Grok Build (xAI) | coding-agent | hook-config | ✅ | `exit-2` | `prompt`, `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| Kiro CLI (AWS) | coding-agent | hook-config | ✅ | `exit-2` | `prompt`, `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| JetBrains AI Assistant | coding-agent | rules-only | — | — | — |
+| Junie | coding-agent | rules-only | — | — | — |
+| GitHub Copilot for JetBrains | coding-agent | rules-only | — | — | — |
+| Roo Code | coding-agent | rules-only | — | — | — |
+| Crush (Charmbracelet) | coding-agent | hook-config | ✅ | `exit-2` | `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| OpenHands | coding-agent | hook-config | ✅ | `exit-2` | `prompt`, `shell`, `file_read`, `file_write`, `tool_result` |
+| Qwen Code (Alibaba) | coding-agent | hook-config | ✅ | `json-permission` | `prompt`, `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| Muse Code (Meta) | coding-agent | hook-config | ✅ | `json-permission` | `prompt`, `subagent_spawn`, `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| Continue CLI | coding-agent | hook-config | ✅ | `exit-2` | `prompt`, `shell`, `file_read`, `file_write`, `network` |
+| Goose (Agentic AI Foundation) | coding-agent | hook-config | ✅ | `exit-2` | `prompt`, `shell`, `file_write`, `tool_result` |
+| Gemini CLI (Google) | coding-agent | hook-config | ✅ | `exit-2` | `prompt`, `memory`, `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| OpenCode | coding-agent | sdk | ✅ | `throw` | `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| Factory Droid | coding-agent | hook-config | 🟡 | `json-permission` | — |
+| Pi Coding Agent | coding-agent | hook-config | 🟡 | `exit-2` | — |
+| Amazon Q Developer CLI (AWS) | coding-agent | hook-config | 🟡 | `exit-2` | — |
+| Amp (Sourcegraph spinoff) | coding-agent | sdk | 🟡 | `throw` | — |
+| Auggie CLI (Augment Code) | coding-agent | hook-config | 🟡 | `exit-2` | — |
+| Kimi Code (Moonshot AI) | coding-agent | hook-config | 🟡 | `exit-2` | — |
+| Devin CLI (Cognition AI) | coding-agent | hook-config | 🟡 | `exit-2` | — |
+| Google Antigravity | coding-agent | hook-config | ✅ | `json-permission` | `shell`, `file_read`, `file_write`, `network`, `tool_result` |
+| Aider | coding-agent | rules-only | — | — | — |
+| Trae / Trae CN (ByteDance) | coding-agent | rules-only | — | — | — |
+| Warp (Agent Mode) | coding-agent | rules-only | — | — | — |
+| Kilocode | coding-agent | rules-only | — | — | — |
 
 **Production frameworks**
 
-| Framework | Kind | Surface | Status | Blocking |
-|---|---|---|---|---|
-| OpenAI Agents SDK | framework | sdk | ✅ | `throw` |
-| CrewAI | framework | sdk | ✅ | `throw` |
-| LangChain / LangGraph | framework | sdk | ✅ | `throw` |
-| browser-use | framework | sdk | ✅ | `throw` |
-| Pydantic AI | framework | sdk | ✅ | `throw` |
-| AutoGen (Microsoft) — Core runtime | framework | sdk | ✅ | `throw` |
-| Agno | framework | sdk | ✅ | `throw` |
-| Semantic Kernel (Microsoft) | framework | sdk | ✅ | `throw` |
-| Google Agent Development Kit (ADK) | framework | sdk | ✅ | `throw` |
-| Mastra (TypeScript) | framework | sdk | ✅ | `throw` |
-| BeeAI Framework (IBM Research / Linux Foundation) | framework | sdk | ✅ | `throw` |
-| Claude Code Agent SDK | framework | sdk | ✅ | `json-permission` |
-| Vercel AI SDK | framework | http | ✅ | `throw` |
-| HTTP Eval-Server (any language) | framework | http | ✅ | `client-side` |
-| MCP Gateway (any MCP-speaking agent) | framework | mcp | ✅ | `proxy-deny` |
-| Claude Inference Hooks (claude.ai · Claude Code · Cowork) | framework | http | ✅ | `proxy-deny` |
-| ElevenLabs Agents (voice) | framework | http | ✅ | `proxy-deny` |
+| Framework | Kind | Surface | Status | Blocking | Event types |
+|---|---|---|---|---|---|
+| OpenAI Agents SDK | framework | sdk | ✅ | `throw` | — |
+| CrewAI | framework | sdk | ✅ | `throw` | — |
+| LangChain / LangGraph | framework | sdk | ✅ | `throw` | — |
+| browser-use | framework | sdk | ✅ | `throw` | — |
+| Pydantic AI | framework | sdk | ✅ | `throw` | — |
+| AutoGen (Microsoft) — Core runtime | framework | sdk | ✅ | `throw` | — |
+| Agno | framework | sdk | ✅ | `throw` | — |
+| Semantic Kernel (Microsoft) | framework | sdk | ✅ | `throw` | — |
+| Google Agent Development Kit (ADK) | framework | sdk | ✅ | `throw` | — |
+| Microsoft Agent Framework | framework | sdk | ✅ | `throw` | — |
+| LlamaIndex | framework | sdk | ✅ | `return-block` | — |
+| Hugging Face smolagents | framework | sdk | ✅ | `return-block` | — |
+| AG2 | framework | sdk | ✅ | `return-block` | — |
+| Mastra (TypeScript) | framework | sdk | ✅ | `throw` | — |
+| BeeAI Framework (IBM Research / Linux Foundation) | framework | sdk | ✅ | `throw` | — |
+| Claude Code Agent SDK | framework | sdk | ✅ | `json-permission` | — |
+| Vercel AI SDK | framework | http | ✅ | `throw` | — |
+| HTTP Eval-Server (any language) | framework | http | ✅ | `client-side` | — |
+| MCP Gateway (any MCP-speaking agent) | framework | mcp | ✅ | `proxy-deny` | — |
+| Claude Inference Hooks (claude.ai · Claude Code · Cowork) | framework | http | ✅ | `proxy-deny` | — |
+| ElevenLabs Agents (voice) | framework | http | ✅ | `proxy-deny` | — |
 
 **Multiplexers**
 
-| Tool | Kind | Surface | Status | Blocking |
-|---|---|---|---|---|
-| Herdr | multiplexer | pass-through | — | — |
+| Tool | Kind | Surface | Status | Blocking | Event types |
+|---|---|---|---|---|---|
+| Herdr | multiplexer | pass-through | — | — | — |
 
-Legend: ✅ shipped · 🟡 roadmap · — sweep-only / not applicable. Surfaces: `hook-config` (config-file hooks) · `sdk` (in-process adapter) · `mcp` (proxy) · `http` (eval-server sidecar) · `rules-only` (static guardrails) · `pass-through` (spawns other agents; no interception surface of its own).
+Legend: ✅ shipped · 🟡 roadmap · — sweep-only / not applicable. Surfaces: `hook-config` (config-file hooks) · `sdk` (in-process adapter) · `mcp` (proxy) · `http` (eval-server sidecar) · `rules-only` (static guardrails) · `pass-through` (spawns other agents; no interception surface of its own). Event types: what the adapter produces from what the agent actually sends; a rule on any other type never fires for that agent (— = not declared).
 
 <!-- END GENERATED: coverage-matrix -->
 
@@ -91,7 +100,7 @@ Legend: ✅ shipped · 🟡 roadmap · — sweep-only / not applicable. Surfaces
 ### Claude Code (Anthropic)
 
 - **Config:** `.claude/settings.json` (project) or `~/.claude/settings.json` (user).
-- **Events hooked:** `UserPromptSubmit` (matcher `*`); `PreToolUse`, `PostToolUse` and `PostToolUseFailure` with matcher `Task|Agent|Skill|Bash|Read|Edit|MultiEdit|Write|WebFetch|WebSearch|mcp__.*` (`_CLAUDE_TOOL_MATCHER` — `Task`/`Agent` cover subagent spawns, `mcp__.*` every MCP tool); `SessionStart` (matcher `startup|resume|clear|compact`) to scan project-memory files. `Stop` is deliberately not hooked.
+- **Events hooked:** `UserPromptSubmit` (matcher `*`); `PreToolUse`, `PostToolUse` and `PostToolUseFailure` with `_CLAUDE_TOOL_MATCHER` (`Task`/`Agent` cover subagent spawns; `Monitor`, `TaskOutput`, `TaskStop`, `SendMessage`, `Workflow`, `Cron*` and `ScheduleWakeup` cover background work, a Monitor's command screened as shell; `mcp__.*` every MCP tool). A failed call (`PostToolUseFailure`) is recorded in observe mode with its error as stderr; `SessionStart` (matcher `startup|resume|clear|compact`) to scan project-memory files; `Stop` and `StopFailure` record the turn's reply (`last_assistant_message`) and this turn's thinking from the transcript, observe-only (`replies.py`). The same Stop also records each `<task-notification>` (a finished background agent, shell or Monitor) found in the transcript that no UserPromptSubmit carried: the desktop app queues these without firing the hook.
 - **Blocking:** exit 2 from hook → block; stderr → rejection reason.
 - **Sweep target:** `~/.claude/`.
 - **Cloaking:** `prismor/runtime/cloaking/` installs `PreToolUse:Bash` + `PostToolUse:mcp__.*` + `UserPromptSubmit` hooks for `@@SECRET:<name>@@` substitution and scrub-on-output.
@@ -100,7 +109,7 @@ Legend: ✅ shipped · 🟡 roadmap · — sweep-only / not applicable. Surfaces
 ### Cursor
 
 - **Config:** `.cursor/hooks.json` (schema-validated).
-- **Events hooked:** `sessionStart`, `beforeSubmitPrompt`, `beforeShellExecution`, `afterShellExecution`, `beforeMCPExecution`, `afterMCPExecution`, `beforeReadFile`, `afterFileEdit` ([Cursor hooks](https://cursor.com/docs/agent/hooks)). `preToolUse` is not registered: it fires for the same shell/MCP/read calls as the dedicated events, so each call would be screened twice. Reinstalling removes the `beforeShellCommand`/`afterShellCommand`/`beforeFileWrite`/`afterFileWrite` entries older releases wrote (Cursor has no such events, so they never fired).
+- **Events hooked:** `sessionStart`, `beforeSubmitPrompt`, `beforeShellExecution`, `afterShellExecution`, `beforeMCPExecution`, `afterMCPExecution`, `beforeReadFile`, `afterFileEdit`, plus `afterAgentResponse`/`afterAgentThought` to record the reply and reasoning ([Cursor hooks](https://cursor.com/docs/agent/hooks)). `preToolUse` is not registered: it fires for the same shell/MCP/read calls as the dedicated events, so each call would be screened twice. Reinstalling removes the `beforeShellCommand`/`afterShellCommand`/`beforeFileWrite`/`afterFileWrite` entries older releases wrote (Cursor has no such events, so they never fired).
 - **Blocking:** on a deny, exit 2 with a plain-text reason on stdout. On exit 2 Cursor does not parse stdout as JSON; it denies and shows the trimmed stdout verbatim (checked against the cursor-agent `2026.10.01` hook executor). Step-up is `{"permission": "ask"}` on `beforeShellExecution` / `beforeMCPExecution`; on `beforeReadFile` and `beforeSubmitPrompt`, which have no "ask", it fails closed to deny. `after*` and `sessionStart` are reported, never blocked.
 - **Sweep target:** `~/.config/Cursor/`.
 - **Code:** `prismor/runtime/hooks.py` `_merge_cursor()`, `_normalize_cursor()`.
@@ -108,7 +117,7 @@ Legend: ✅ shipped · 🟡 roadmap · — sweep-only / not applicable. Surfaces
 ### Windsurf (Codeium Cascade)
 
 - **Config:** `.windsurf/hooks.json` (project) or `~/.codeium/windsurf/hooks.json` (user).
-- **Events hooked:** `pre_user_prompt`, `pre_read_code`, `post_read_code`, `pre_write_code`, `post_write_code`, `pre_run_command`, `post_run_command`, `pre_mcp_tool_use`, `post_mcp_tool_use`, `post_cascade_response`.
+- **Events hooked:** `pre_user_prompt`, `pre_read_code`, `post_read_code`, `pre_write_code`, `post_write_code`, `pre_run_command`, `post_run_command`, `pre_mcp_tool_use`, `post_mcp_tool_use`, `post_cascade_response` (the turn's reply, `tool_info.response`, recorded observe-only).
 - **Sweep target:** `~/.codeium/`.
 - **Code:** `prismor/runtime/hooks.py` `_merge_windsurf()`, `_normalize_windsurf()`.
 
@@ -142,7 +151,7 @@ Prismor integrates with Hermes at two layers, both Python plugins Hermes loads i
 ### GitHub Copilot CLI
 
 - **Config:** `~/.copilot/hooks/prismor.json` (user) or `.github/hooks/prismor.json` (project). Copilot loads only `*.json` files in those directories.
-- **Events hooked:** `PreToolUse`, `PostToolUse`, `UserPromptSubmit`. With PascalCase event names Copilot sends Claude-shaped payloads.
+- **Events hooked:** `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`. With PascalCase event names Copilot sends Claude-shaped payloads. No hook carries the reply: `Stop` gives `transcript_path` (the session's `events.jsonl`), and the reply, reasoning and model are read from its last turn (verified live, CLI 1.0.90). camelCase `agentStop` names no event, so it is not used.
 - **Blocking:** hook emits `{"permissionDecision": "deny", "permissionDecisionReason": "..."}` on stdout. Exit-2 convention is not used — Copilot reads the JSON response instead.
 - **Static layer:** `--allow-tool` / `--deny-tool` / `--allow-all-tools` CLI flags apply before the hook fires (deny beats allow). Useful as defense-in-depth.
 - **Payload note:** arguments arrive in `tool_input` (PascalCase events) or `toolArgs` (camelCase events), as an object or as raw `apply_patch` text. File tools use Copilot's keys: `{path}`, `{path, file_text}`, `{path, old_str, new_str}`. Captured live on Copilot CLI 1.0.88; see `tests/test_copilot_normalizer.py`.
@@ -154,29 +163,30 @@ Prismor integrates with Hermes at two layers, both Python plugins Hermes loads i
 - **Events hooked:** `PreToolUse` with matcher `*`. `PostToolUse` carries no tool call (only `stepIdx`/`error`), so it is not registered.
 - **Blocking:** hook prints `{"decision": "deny", "reason": "..."}` on stdout; a step-up rule prints `force_ask` (prompts even if the user chose "Always Allow"). An allowed call prints nothing, which leaves Antigravity's own permission settings in charge: Prismor never auto-approves. Verified end to end on `agy` 2.19.1: a blocked `chmod -R 777` came back to the model as `tool call denied by pre-tool hook: Prismor blocked this action ...`.
 - **Payload note:** camelCase, `{toolCall: {name, args}, conversationId, workspacePaths, transcriptPath}`. Tool names are lowercased step types with PascalCase args: `run_command {CommandLine, Cwd}`, `view_file {AbsolutePath}`, `write_to_file {TargetFile, CodeContent}`, `call_mcp_tool {ServerName, ToolName, Arguments}` (captured live). The hook runs from the `hooks.json` directory, so the workspace comes from `workspacePaths`. Hook timeout is set to 60s (Antigravity's default is 30s).
+- **Tool output:** no Antigravity hook payload carries it. Prismor reads it from the conversation transcript (`transcriptPath`, `GENERIC` rows; background-command results from `SYSTEM_MESSAGE` rows) on `PostInvocation`, `Stop` and the next `PreToolUse`, and records each as a `tool_result`: scanned and redacted like other agents' output, after the call, so never blocked. `PostToolUse` is not registered because the row is written only after it returns ([antigravity-cli#1138](https://github.com/google-antigravity/antigravity-cli/issues/1138); confirmed on `agy` 1.5.17). Hooks installed earlier have no `PostInvocation`/`Stop` and miss the last results of a turn until `prismor install-hooks` is re-run.
 - **Install:** `prismor install-hooks --agent antigravity --scope global --mode enforce`, or pick Antigravity in `prismor setup`.
 - **Code:** `prismor/runtime/hooks.py` `_merge_antigravity()`, `_strip_antigravity()`, `_normalize_antigravity()`.
 
 ### Codex (OpenAI)
 
 - **Config:** `~/.codex/hooks.json` (user) or `<repo>/.codex/hooks.json` (project). MCP/skill scan also reads `~/.codex/config.toml` and `<repo>/.codex/config.toml` — both `hooks.json` and inline `[[hooks.PreToolUse]]`-style TOML hook declarations work identically.
-- **Events hooked:** `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`.
-- **Matchers installed:** `Bash|apply_patch|mcp__.*`. Verified against a real `codex exec` session: `Bash` is the actual tool name Codex reports to `PreToolUse`/`PostToolUse`.
+- **Events hooked:** `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `SubagentStop`, `Stop` (the turn's reply, plus any readable reasoning summary from the rollout).
+- **Matchers installed:** `Bash|apply_patch|spawn_agent|collaborationspawn_agent|webrun|mcp__.*` (`webrun` is the web tool; re-run `prismor install-hooks --agent codex` on older installs). Text typed into a running shell (`write_stdin`) fires no hook (codex-cli 0.171.0). Verified against a real `codex exec` session: `Bash` is the actual tool name Codex reports to `PreToolUse`/`PostToolUse`.
 - **Blocking:** exit 2 from hook → block; stderr → rejection reason. Verified end to end — a policy-blocked command (`rm package-lock.json`, matched by the `lockfile-deletion` rule) was actually denied by Codex's tool router before execution, with the file left untouched.
 - **Sweep target:** `~/.codex/`.
 - **Minimum version: `codex-cli` ≥ `0.141.0-alpha.1`.** Earlier versions, including the `0.140.0` stable release, have an upstream bug ([openai/codex#26383](https://github.com/openai/codex/issues/26383), [#26452](https://github.com/openai/codex/issues/26452)) where `codex exec` never dispatches *any* hook — not because of config shape, matcher syntax, or hook trust, but because `--dangerously-bypass-hook-trust` silently failed to propagate to the exec thread, so hooks (which require persisted trust) were dropped before dispatch even without `exec` printing an error. Fixed in [openai/codex#26434](https://github.com/openai/codex/pull/26434), merged 2026-06-16, first shipped in `rust-v0.141.0-alpha.1`. As of this writing that fix has not yet reached a stable release tag — pin to an alpha ≥ that build if you need working Codex hooks today, and watch for the next `0.141.x` (or later) stable release.
 - **Required feature flag:** Codex's hook dispatcher additionally requires `[features].hooks = true` (previously `codex_hooks`, deprecated in current stable) in the **user-level** `~/.codex/config.toml` — read from nowhere else, not even a project-scoped `.codex/config.toml`. Without it, hooks are silent no-ops: no error, no warning, every tool call passes straight through. `install_hooks()` now sets/migrates this automatically as of PrismorSec/prismor#149 (verified live against `codex-cli 0.142.5`: a destructive command that should have been blocked instead ran and deleted its target file before this fix).
 - **Input rewrite (MODIFY verdicts, sandbox):** Codex only applies `updatedInput` next to `permissionDecision: "allow"`, which also skips Codex's own approval prompt for that call. So rewriting is opt-in via `PRISMOR_REWRITE_AUTO_APPROVE=1`; without it a MODIFY verdict fails closed to a deny. Qwen Code behaves the same way. See `prismor/runtime/hook_caps.py`.
-- **Code:** `prismor/runtime/hooks.py` `_merge_codex()`, `_strip_codex()`, `_normalize_codex()`, `_ensure_codex_hooks_feature_enabled()`.
+- **Code:** `prismor/runtime/hooks.py` `_merge_codex()`, `_strip_nested()`, `_normalize_codex()`, `_ensure_codex_hooks_feature_enabled()`.
 
 ### Grok Build (xAI)
 
 - **Config:** `~/.grok/hooks/prismor.json` (user) or `<repo>/.grok/hooks/prismor.json` (project). Grok reads a directory of independent hook files (`~/.grok/hooks/*.json` / `<repo>/.grok/hooks/*.json`), so Prismor owns a dedicated file instead of merging into a shared one.
 - **Events hooked:** `UserPromptSubmit`, `PreToolUse`, `PostToolUse`. `PreToolUse` is Grok's only blocking event.
-- **Matchers installed:** `Bash|Read|Edit|MultiEdit|Write|WebFetch|WebSearch|mcp__.*`. Grok's matcher maps these Claude names to its own, but the payload carries Grok's real names (`run_terminal_command`, `read_file`, `search_replace`, `web_search`) and puts its snake_case event (`pre_tool_use`) in `hookEventName` with the PascalCase one in `hook_event_name` ([grok-build hooks guide](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/10-hooks.md)). `_normalize_grok()` maps both back; before that, Grok shell commands fell through unscreened.
+- **Matchers installed:** `PreToolUse` matches `Bash|monitor|Read|Edit|MultiEdit|Write|WebFetch|WebSearch|mcp__.*|.+__.+`; `PostToolUse` matches every tool (`""`). Grok's matcher maps the Claude names to its own, but the payload carries Grok's real names (`run_terminal_command`, `read_file`, `search_replace`, `web_search`) and puts its snake_case event (`pre_tool_use`) in `hookEventName` with the PascalCase one in `hook_event_name` ([grok-build hooks guide](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/10-hooks.md)).
 - **Blocking:** exit 2 from hook → block; stdout `{"decision": "deny", "reason": "..."}` supplies the reason shown to the user. Exit 0 → allow. Any other exit code, a crash, or a timeout fails **open** on Grok's side (documented behavior, not a Prismor choice).
 - **Sweep target:** `~/.grok/`.
-- **Not yet verified against a live `grok` install.** This integration is built entirely from [docs.x.ai/build/features/hooks](https://docs.x.ai/build/features/hooks) and [docs.x.ai/build/overview](https://docs.x.ai/build/overview) — no `grok` binary was available to smoke-test against at implementation time. Before relying on this in `enforce` mode, run `grok inspect` to confirm the real built-in tool names, and verify a deliberately blocked command is actually denied end to end (the same live check done for Codex above).
+- **Verified live (2026-11, grok 1.0.5 and 1.0.92):** tool output arrives in `toolResult`, with shell output and grep matches as byte arrays (Prismor decodes them). `monitor` runs a shell command, so `PreToolUse` screens it as one; a deny on it stops the command. `PreToolUse` does **not** match `list_dir` or `grep`.
 - **Project-hook trust:** Grok requires trust before running project-level hooks (`/hooks-trust` or `--trust` inside `grok`, recorded in `~/.grok/trusted_folders.toml`). This is a one-time manual step Prismor does not automate.
 - **Code:** `prismor/runtime/hooks.py` `_merge_grok()`, `_strip_grok()`, `_normalize_grok()`.
 
@@ -195,7 +205,7 @@ Prismor integrates with Hermes at two layers, both Python plugins Hermes loads i
 ### Crush (Charmbracelet)
 
 - **Config:** `crush.json` (project root) or `~/.config/crush/crush.json` (user).
-- **Events hooked:** `PreToolUse` only. Verified live (2026-07, crush v0.86.x): Crush's own SDK exposes a generic `HookConfig` schema, but no `PostToolUse`/`UserPromptSubmit` hook is actually dispatched at runtime — only `PreToolUse` fires.
+- **Events hooked:** `PreToolUse`, `PostToolUse`. `PostToolUse` carries the tool output in `tool_response` (verified live 2026-11, crush v0.102.0, including a shell command that exited non-zero). It was added in v0.99; v0.86 and v0.98 ignore the entry and start normally. There is no prompt-submit event.
 - **Matcher:** an empty-string matcher (`""`) is used for full coverage — verified it fires for a non-bash tool, not just the shell tool.
 - **Blocking:** exit 2 blocks the tool call, with the reason read from **stderr only**. A `{"decision":"block","reason":"..."}` stdout envelope — the convention several other agents in this table use — was tested live and silently ignored; do not copy that pattern here.
 - **Tool-name taxonomy:** shell tool is `bash`. `view` reads a file; `write`/`edit`/`multiedit` write; `fetch`/`download`/`sourcegraph` are network.
@@ -205,7 +215,7 @@ Prismor integrates with Hermes at two layers, both Python plugins Hermes loads i
 ### OpenHands
 
 - **Config:** `<repo>/.openhands/hooks.json` (project). No documented global path; a "global"-scope install falls back to `~/.openhands/hooks.json` (unverified — matches where OpenHands' other global state lives, but no official doc confirms a global hooks.json is ever read).
-- **Events hooked:** `PreToolUse`, `UserPromptSubmit`. Verified live (2026-07, openhands v1.21.0): a `PreToolUse` hook fires and a non-zero exit genuinely blocks the tool call (confirmed via the CLI's own `--headless` output).
+- **Events hooked:** `PreToolUse`, `PostToolUse`, `UserPromptSubmit`. Verified live (2026-07, openhands v1.21.0): a `PreToolUse` hook fires and a non-zero exit genuinely blocks the tool call (confirmed via the CLI's own `--headless` output). `PostToolUse` carries the observation in `tool_response` (verified live 2026-11, OpenHands CLI 1.16.0).
 - **Tool-name taxonomy:** shell tool is `terminal` — **not** `execute_bash`, which is the name used elsewhere in this codebase's own docs for other agents and is easy to copy by mistake.
 - **Payload shape note:** the event-name field in the hook's stdin JSON is `event_type`, not `hook_event_name` like the Claude/Codex-family agents — a real schema difference between OpenHands and most of this table, not a typo.
 - **Blocking:** exit 2 from the hook blocks the tool call; falls into the same fail-closed `else` branch as Cursor/Windsurf/Codex/Kiro.
@@ -227,14 +237,14 @@ Prismor integrates with Hermes at two layers, both Python plugins Hermes loads i
 - **Config:** `.continue/settings.json` (project) or `~/.continue/settings.json` (user). Continue CLI also reads `.claude/settings.json`/`~/.claude/settings.json` for cross-compatibility, but this integration targets its own native path.
 - **Events hooked:** `UserPromptSubmit`, `PreToolUse`, `PostToolUse` — schema is deliberately Claude-Code-compatible (same field names, same tool-name convention: `Bash`, `Read`, `Edit`, `MultiEdit`, `Write`).
 - **Blocking:** exit 2, same as Claude/Codex/Kiro — falls into the generic fail-closed `else` branch.
-- **⚠️ Known issue, not a Prismor bug:** verified live (2026-07, `cn` v1.5.47) that hooks configured exactly per this schema, in every documented config location (project/global, custom/default `--config` path), **did not fire at all in headless (`cn -p`) mode** — not just for `PreToolUse`, but for `UserPromptSubmit` too, which needs no tool call whatsoever to trigger. `runHeadlessMode()` in Continue's own source does call `initializeServices()` (which registers and eagerly initializes the hooks service) before running the prompt, so this isn't an obvious ordering bug — root cause not fully pinned down beyond that. **This integration is shipped anyway** because interactive-mode users may still be covered, and an installed-but-inert hook config does no harm — but **do not treat "hooks installed" as "hooks active" for Continue CLI** without testing your actual invocation mode first. Re-check this against newer `cn` releases before relying on it.
+- **⚠️ Installed hooks do not run:** verified live (2026-11, `cn` v1.5.47): no hook event fired in headless (`cn -p`) mode or in the interactive TUI. The published build defines a hook service whose `fireEvent` has no caller. Do not treat Continue CLI as protected.
 - **Sweep target:** `~/.continue/`.
 - **Code:** `prismor/runtime/hooks.py` `_merge_continue()`, `_strip_continue()`, `_normalize_continue()`.
 
 ### Goose (Agentic AI Foundation, formerly Block)
 
 - **Config:** a scaffolded plugin directory following goose's Open Plugins spec — `<repo>/.agents/plugins/prismor/hooks/hooks.json` (project) or `~/.agents/plugins/prismor/hooks/hooks.json` (user). Goose auto-discovers any directory under `.../plugins/<name>/` containing `hooks/hooks.json`; unlike OpenClaw/Hermes there's no central `"plugins": [...]` list to register — a static `plugin.json` manifest is scaffolded alongside the hooks file as a one-time side effect.
-- **Events hooked:** `PreToolUse`, `UserPromptSubmit`.
+- **Events hooked:** `PreToolUse`, `UserPromptSubmit`. Tool output is **not** captured: goose v1.61.1 fires `PostToolUse` but its payload has no output (`HookContext.tool_output` is declared and never set; verified live 2026-11), so it is not registered.
 - **Tool-name taxonomy:** the built-in shell tool's real name is `shell` — verified live (2026-07, goose v1.44.0) that this is **not** `developer__shell`, which is what goose's own official documentation example currently shows. A matcher copied straight from goose's docs would silently never fire; `".*"` is used here instead.
 - **Payload shape note:** the event-name field is `event`, not `hook_event_name`.
 - **Blocking:** exit 2 blocks (stderr reason), OR a `{"decision":"block","reason":"..."}` stdout envelope — both confirmed live. This fits the generic fail-closed `else` branch; no special-case needed in `cli.py`.
@@ -244,12 +254,12 @@ Prismor integrates with Hermes at two layers, both Python plugins Hermes loads i
 ### Gemini CLI (Google)
 
 - **Config:** `.gemini/settings.json` (project) or `~/.gemini/settings.json` (user). Gemini also layers `/etc/gemini-cli/settings.json` (system), which Prismor does not write. Same nested Claude-shape `hooks.<Event>[].matcher` + `.hooks[]` entries, each `{type: "command", name: "prismor", command}`.
-- **Events hooked:** `BeforeTool`, `AfterTool` with matcher `run_shell_command|read_file|read_many_files|write_file|replace|replace_in_file|web_fetch|google_web_search|web_search|mcp__.*` (gemini-cli 0.63 names its edit tool `replace` and web search `google_web_search`; the older names are kept); `SessionStart` (matcher `*`) to scan `GEMINI.md` / `AGENTS.md`. Gemini's other events (`BeforeAgent`, `AfterAgent`, `BeforeModel`, `BeforeToolSelection`, `AfterModel`, `SessionEnd`, `Notification`, `PreCompress`) are not hooked.
+- **Events hooked:** `BeforeTool`, `AfterTool` with matcher `run_shell_command|read_file|read_many_files|write_file|replace|replace_in_file|web_fetch|google_web_search|web_search|mcp__.*` (gemini-cli 0.63 names its edit tool `replace` and web search `google_web_search`; the older names are kept); `SessionStart` (matcher `*`) to scan `GEMINI.md` / `AGENTS.md`; `BeforeAgent` (the prompt) and `AfterAgent` (the reply, `prompt_response`, recorded only: exit 2 there makes Gemini retry). Gemini's other events (`BeforeModel`, `BeforeToolSelection`, `AfterModel`, `SessionEnd`, `Notification`, `PreCompress`) are not hooked.
 - **Payload:** JSON on stdin with `session_id`, `transcript_path`, `cwd`, `hook_event_name`, `timestamp`, `tool_name`, `tool_input`.
 - **Blocking:** exit 2 from `BeforeTool` blocks the call; stderr is the rejection reason.
 - **Verified live (2026-10, gemini-cli 0.63.0):** hooks fire for `SessionStart`, `BeforeTool` and `AfterTool`. A lockfile deletion and a secret read were blocked. The post-tool injection notice and the `GEMINI.md` memory-poisoning notice reached the model. Built from the [hooks reference](https://geminicli.com/docs/hooks/reference/).
 - **Project hooks need a trusted folder.** Gemini loads no project-scope hooks in an untrusted folder (`--skip-trust` alone is not enough; the debug log shows "Hook registry initialized with 0 hook entries"). Trust the folder, set `GEMINI_CLI_TRUST_WORKSPACE=true`, or install at user scope.
-- **Code:** `prismor/runtime/hooks.py` `_merge_gemini()`, `_strip_gemini()`, `_normalize_gemini()`.
+- **Code:** `prismor/runtime/hooks.py` `_merge_gemini()`, `_strip_nested()`, `_normalize_gemini()`.
 
 ### OpenCode
 
@@ -426,7 +436,7 @@ telemetry scope to the end-user.
 ### Mastra (TypeScript)
 
 - **Surface:** in-process tool wrapper, via the Prismor eval-server sidecar (`surface: sdk`).
-- **Package:** [`adapters/mastra/`](adapters/mastra/) → `prismor-mastra` (npm).
+- **Package:** [`adapters/mastra/`](adapters/mastra/) → `@prismor/mastra` (npm).
   `prismorTool("run_shell", runShell, { mode: "enforce", subject: "user:alice" })`.
 - **Hook:** wraps a tool's `execute` function directly — the same pattern
   the CrewAI/LangChain adapters use — calling the Prismor eval-server
@@ -580,11 +590,20 @@ in a **real PTY pane**, not a sandboxed or proxied environment. It also ships a 
 (`herdr` agents can spawn panes and coordinate with each other) and a community plugin
 marketplace.
 
-- **No dedicated adapter needed.** Herdr doesn't call tools itself and doesn't sit between
-  an agent and its config files — it just launches the agent binary in a pane. An agent
-  already integrated above (Claude Code, Codex, Cursor, etc.) keeps reading its own
-  `~/.claude/settings.json` / `~/.codex/hooks.json` / etc. and firing Prismor's existing
-  hooks identically whether it's run directly or inside a Herdr pane.
+- **No dedicated adapter needed.** Herdr doesn't call tools itself or proxy them — it just
+  launches the agent binary in a pane. An agent already integrated above (Claude Code,
+  Codex, Cursor, etc.) keeps reading its own `~/.claude/settings.json` /
+  `~/.codex/hooks.json` / etc. and firing Prismor's existing hooks identically whether it's
+  run directly or inside a Herdr pane.
+- **Herdr writes its own hook into agent configs (since ~0.8).** `herdr integration install
+  <agent>` (19 agents in 0.9.5; `herdr integration status` lists them) drops a
+  `herdr-agent-state.sh` script and appends one `SessionStart` entry to that agent's hook
+  config — e.g. `~/.claude/hooks/herdr-agent-state.sh` + `~/.claude/settings.json`, or
+  `~/.codex/herdr-agent-state.sh` + `~/.codex/hooks.json`. `herdr update` tells users to run
+  it, and Herdr's agent detection (`herdr agent list`) depends on it. The script exits unless
+  `HERDR_ENV=1`, only acts on `SessionStart`, and sends `session_id` + `transcript_path` to
+  Herdr's local unix socket (`pane.report_agent_session`) — no tool payloads, no network. It
+  coexists with Prismor's hooks; see the 0.9.5 re-test below.
 
 **Verified live** (Herdr `0.7.5`, `prismor` `1.32.1`, 2026-07-30): installed Claude Code
 enforcement hooks (`prismor install-hooks --agent claude --mode enforce`) in a scratch git
@@ -630,6 +649,38 @@ API.
   a `coding-agent` or `framework`. `scripts/gen_integration_matrix.py` gained a third
   generated table ("Multiplexers") to render it; run `scripts/verify_registry.sh` after
   editing `registry.yaml` to confirm the schema and generated doc stay in sync.
+
+**Re-verified live** (Herdr `0.9.5`, `prismor` `1.68.4`, Claude Code `2.1.314`, 2026-10-30):
+upgraded Herdr with `herdr update`, started a headless `herdr server`, created a workspace in
+a scratch git repo, launched Claude Code in the pane with `herdr pane run <pane> claude`, and
+drove it with `send-text` / `send-keys`. Global Prismor hooks (observe mode) and global
+cloaking were already installed.
+
+- **Hook dispatch:** still fires from inside the pane. The pane's Bash `PreToolUse` was
+  recorded in `~/.prismor/audit/trail.jsonl` under the pane's session id, with the Niti judge
+  and rule evaluation running as they do outside Herdr.
+- **Cloaking:** the agent ran `echo @@SECRET:DEMO_API_KEY@@`; its reply showed only the
+  placeholder.
+- **`herdr integration install` vs Prismor hooks:** ran `herdr integration install claude`
+  and `... codex` against a throwaway `HOME` seeded with copies of real configs. The only
+  change was one appended `SessionStart` entry per agent (codex's `hooks.json` was also
+  re-serialized with keys reordered). Every Prismor `PreToolUse` / `PostToolUse` /
+  `UserPromptSubmit` / `PermissionRequest` / `SubagentStop` entry survived; `config.toml`
+  was unchanged.
+- **Gap — `agent-config-tampering` doesn't see it:** `prismor check "herdr integration install
+  claude"` returns `PASS` even though that command rewrites `~/.claude/settings.json`. The
+  rule matches config paths in the command string, so a tool that writes hook config itself
+  is invisible to it. Benign for Herdr's current hook, but any third-party installer gets
+  the same pass.
+- **Gap — masked prefix in the pane:** when a placeholder is typed into the prompt, the
+  `UserPromptSubmit` rewrite renders it as `sk-d…[prismor:masked]`, so the first four
+  characters of the real value land in the PTY Herdr owns and in `herdr pane read`. Same
+  behavior outside Herdr; Herdr widens who can read the pane.
+- **Gap — `prismor discover` doesn't list Herdr** even with the binary on `PATH` and
+  `~/.config/herdr/` present, because the registry entry is `sweep-only`.
+- **Herdr quirk — Kiro shell integration:** `herdr agent start <name> --kind claude --pane
+  <id>` fails with `agent_pane_busy` when Kiro CLI's shell integration has renamed the pane's
+  shell to `zsh (kiro-cli-term)`. Use `herdr pane run <id> claude` instead.
 
 ---
 

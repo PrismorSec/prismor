@@ -233,15 +233,6 @@ def verify_feed_bytes(
     return result
 
 
-def clear_cache() -> None:
-    """Forget in-process and on-disk verification results."""
-    _MEMO.clear()
-    try:
-        _cache_path().unlink()
-    except OSError:
-        pass
-
-
 def verify_feed_file(
     feed_path: Path,
     sig_path: Optional[Path] = None,

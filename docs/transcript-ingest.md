@@ -62,6 +62,9 @@ run against real transcripts.
 |---|---|---|
 | Claude Code | `$CLAUDE_CONFIG_DIR/projects/**/*.jsonl` | Verified — 91 sessions / 101 MB |
 | Codex | `$CODEX_HOME/sessions/**/rollout-*.jsonl` | Verified — envelope and non-JSON tool arguments |
+| Cursor | `~/.cursor/projects/*/agent-transcripts/*/*.jsonl` | Verified: 16 sessions. Records carry no timestamps or workspace, so file times are used |
+| Copilot CLI | `$COPILOT_HOME/session-state/*/events.jsonl` | Verified: 15 sessions |
+| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.jsonl` (under `$GEMINI_CLI_HOME` when set) | Verified against a real Gemini CLI 0.72.0 session with a file read and a shell command. MCP calls and file edits were not in it |
 | Hermes | `$HERMES_HOME/sessions/**/*.jsonl` | **Unverified** — contract-tested only; no Hermes transcripts were available |
 | Everything else | — | Not yet implemented; see below |
 
@@ -116,14 +119,13 @@ pattern, and the raw upstream payload is dropped entirely.
 - **Coverage gaps are evidence, not intent.** A session with no live record is
   consistent with hooks being removed, a different workspace, or a re-install.
   The report says what is missing and when; it does not assert why.
-- **`--coverage` compares against one workspace's store.** Sessions captured
-  under a different workspace read as gaps.
+- **`--coverage` compares against this user's store** (`~/.prismor`). Sessions
+  captured by another user account, or before the store was reset, read as gaps.
 
 ## Flags
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--discover` | off | Sweep the machine instead of reading `--input` |
 | `--agent` | all | Comma-separated adapters to run |
 | `--since` | `30d` | Window by file mtime; `all` for everything |
 | `--max-events` | 50000 | Ceiling per sweep |

@@ -17,7 +17,7 @@ security followed:
 
 Concretely, "managed" gates two things at the runtime: the org policy overlay
 merge (see policy_engine) — which also carries the org telemetry sink — and the
-per-call heartbeat (see cli hook-dispatch). Personal workspaces therefore emit
+per-call heartbeat (see hook_dispatch.py). Personal workspaces therefore emit
 no findings, no volume, and apply no org policy; the org never sees them.
 
 **Deployed workloads.** Scope is inferred from the git remote, which a container
@@ -66,7 +66,9 @@ def _normalize_remote(url: str) -> Optional[str]:
     if url.endswith(".git"):
         url = url[:-4]
     # git@github.com:acme/repo  ·  https://github.com/acme/repo  ·  ssh://git@host/acme/repo
-    m = re.match(r"(?:git@|https?://|ssh://(?:git@)?)([^/:]+)[:/](.+)", url)
+    # Userinfo (https://user:TOKEN@host/...) is dropped: this value leaves the
+    # machine as `repo`, and must never carry a credential.
+    m = re.match(r"(?:(?:https?|ssh|git)://(?:[^@/]+@)?|[^@/:]+@)([^/:@]+)(?::\d+(?=/))?[:/](.+)", url)
     if m:
         return f"{m.group(1).lower()}/{m.group(2).lower()}"
     return None

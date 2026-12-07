@@ -54,6 +54,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
+from prismor.runtime.canary import agent_view
 from prismor.runtime.policy_engine import InMemoryTaintStore
 from prismor.runtime.principal import resolve_subject
 from prismor.runtime.runtime import evaluate_tool_call
@@ -871,6 +872,7 @@ def _reason_for(finding: Dict[str, Any]) -> str:
     deliberately left out — it is the matched secret or card number, and this
     string is shown to the end user and logged by the provider. The rule id
     rides along in brackets so an admin can find the rule from a screenshot."""
+    finding = agent_view(finding)
     category = str(finding.get("category") or "")
     rule = finding.get("ruleId")
     what, todo = _CATEGORY_TEXT.get(category, ("", ""))
@@ -927,6 +929,8 @@ def evaluate_turn(
 
     all_findings: List[Dict[str, Any]] = []
     blocking: Optional[Dict[str, Any]] = None
+    blocking_event: Optional[Dict[str, Any]] = None
+    blocking_decision: Any = None
 
     for event in fan.events:
         decision = evaluate_tool_call(
@@ -944,6 +948,7 @@ def evaluate_turn(
             # writing: the provider owns the session, and persisting here
             # would put another tenant's transcript on our disk.
             persist=False,
+            rate_accounting=False,  # transcript replay is not a new tool execution
             # The "workspace" here is shared server infrastructure, not one
             # developer's project: registering every tenant's agents into its
             # inventory would both mix them together and put a disk write on
@@ -957,7 +962,7 @@ def evaluate_turn(
         # just the first thing — the operator reviewing a block wants the
         # whole picture.
         if blocking is None and decision.blocking is not None:
-            blocking = decision.blocking
+            blocking, blocking_event, blocking_decision = decision.blocking, event, decision
 
     if config.screen_secrets:
         secret_findings = screen_secrets(fan.events)
@@ -994,7 +999,11 @@ def evaluate_turn(
                     f"(rule {blocking.get('ruleId')})\n"
                 )
         if action in ("step_up", "defer") and config.enqueue_approvals:
-            verdict.approval_id = _enqueue(blocking, session_id=sid)
+            outcome = _enqueue(blocking, session_id=sid, event=blocking_event, decision=blocking_decision)
+            verdict.approval_id = outcome.approval_id if outcome else None
+            if outcome:  # the user's retry, and an approver already said yes
+                verdict.allow = True
+                verdict.reason = None
 
     if config.mode == "observe" and not verdict.allow:
         # Shadow: report what we would have done, let the request through.
@@ -1023,14 +1032,16 @@ def _map_action(action: str, config: ChannelConfig) -> str:
     return "deny"  # block, and anything unrecognized: enforce means stop
 
 
-def _enqueue(finding: Dict[str, Any], *, session_id: str) -> Optional[str]:
+def _enqueue(finding: Dict[str, Any], *, session_id: str,
+             event: Optional[Dict[str, Any]] = None, decision: Any = None) -> Any:
     """Queue a step_up/defer for out-of-band approval. Best-effort by design:
     the turn is already denied, so a failed enqueue costs the user a retry, not
     their safety."""
     try:
         from prismor.runtime.enterprise import approvals
         return approvals.enqueue_step_up(
-            finding, agent=AGENT_ID, session_id=session_id, timeout=1.0,
+            finding, event=event, decision=decision, agent=AGENT_ID,
+            session_id=session_id, timeout=1.0,
         )
     except Exception as exc:
         sys.stderr.write(f"[prismor] inference-hook: approval enqueue failed: {exc}\n")

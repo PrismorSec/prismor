@@ -182,7 +182,7 @@ class TestCursorInstallMigration(unittest.TestCase):
 
     _REAL = ["sessionStart", "beforeSubmitPrompt", "beforeShellExecution",
              "afterShellExecution", "beforeMCPExecution", "afterMCPExecution",
-             "beforeReadFile", "afterFileEdit"]
+             "beforeReadFile", "afterFileEdit", "afterAgentResponse", "afterAgentThought"]
     _LEGACY = ["beforeShellCommand", "afterShellCommand", "beforeFileWrite", "afterFileWrite"]
 
     def setUp(self):
@@ -441,6 +441,8 @@ class TestInstallUninstallRoundtrip(unittest.TestCase):
             config_path = self.workspace / ".openhands" / "hooks.json"
         elif agent == "qwen":
             config_path = self.workspace / ".qwen" / "settings.json"
+        elif agent == "muse":
+            config_path = self.workspace / ".muse" / "hooks.json"
         elif agent == "continue":
             config_path = self.workspace / ".continue" / "settings.json"
         elif agent == "goose":
@@ -495,6 +497,9 @@ class TestInstallUninstallRoundtrip(unittest.TestCase):
 
     def test_qwen_roundtrip(self):
         self._roundtrip("qwen")
+
+    def test_muse_roundtrip(self):
+        self._roundtrip("muse")
 
     def test_continue_roundtrip(self):
         self._roundtrip("continue")
@@ -588,7 +593,7 @@ class TestInstallUninstallRoundtrip(unittest.TestCase):
         self.assertIn("js_repl = false", config_toml)  # unrelated settings preserved
         self.assertIn('model = "gpt-5.4"', config_toml)
 
-    def test_codex_install_leaves_already_correct_config_untouched(self):
+    def test_codex_install_keeps_config_and_only_adds_trust_records(self):
         codex_home = Path(os.environ["CODEX_HOME"])
         codex_home.mkdir(parents=True)
         original = "[features]\nhooks = true\njs_repl = false\n"
@@ -597,7 +602,9 @@ class TestInstallUninstallRoundtrip(unittest.TestCase):
             repo_root=self.repo_root, workspace=self.workspace,
             agent="codex", scope="project", mode="enforce",
         )
-        self.assertEqual((codex_home / "config.toml").read_text(), original)
+        text = (codex_home / "config.toml").read_text()
+        self.assertTrue(text.startswith(original))
+        self.assertIn("[hooks.state.", text[len(original):])
 
     def test_uninstall_nonexistent_config(self):
         results = uninstall_hooks(
@@ -1494,6 +1501,32 @@ class TestNormalizePayloadQwen(unittest.TestCase):
         self.assertEqual(result["event"]["type"], "prompt")
 
 
+class TestNormalizePayloadMuse(unittest.TestCase):
+    """Muse Code (Meta) payloads. The prompt payload is the one captured live
+    from muse 0.2.1; tool ids are Muse's own (bash, read_file, ...)."""
+
+    def _event(self, tool_name, tool_input):
+        payload = {"cwd": "/tmp", "hook_event_name": "PreToolUse", "permission_mode": "default",
+                   "session_id": "muse-1", "turn_id": "t1", "tool_name": tool_name, "tool_input": tool_input}
+        return normalize_payload(agent="muse", payload=payload, workspace=Path("/tmp"))["event"]
+
+    def test_user_prompt_live_shape(self):
+        payload = {"cwd": "/tmp", "hook_event_name": "UserPromptSubmit", "model": "muse-spark-1.3-contributor",
+                   "permission_mode": "default", "prompt": "Run: ls", "session_id": "muse-2",
+                   "transcript_path": None, "turn_id": "t2"}
+        event = normalize_payload(agent="muse", payload=payload, workspace=Path("/tmp"))["event"]
+        self.assertEqual((event["type"], event["prompt"]), ("prompt", "Run: ls"))
+
+    def test_tools(self):
+        self.assertEqual(self._event("bash", {"command": "rm -rf x"})["command"], "rm -rf x")
+        self.assertEqual(self._event("bash", {"command": ["ls", "-la"]})["command"], "ls -la")
+        self.assertEqual(self._event("read_file", {"path": "README.md"})["path"], "README.md")
+        edit = self._event("edit_file", {"path": ".env", "old_string": "a", "new_string": "b"})
+        self.assertEqual((edit["type"], edit["path"]), ("file_write", ".env"))
+        patch = self._event("apply_patch", {"patch": "*** Begin Patch\n*** Add File: a.py\n+x\n*** End Patch"})
+        self.assertEqual((patch["type"], patch["path"]), ("file_write", "a.py"))
+
+
 class TestNormalizePayloadContinue(unittest.TestCase):
     """Test Continue CLI payload normalization -- deliberately Claude-Code-
     compatible field names and tool-name convention ("Bash")."""
@@ -1548,15 +1581,15 @@ class TestUnmappedToolSignal(unittest.TestCase):
         )["event"]
 
     def test_unmapped_tool_is_flagged(self):
-        # NotebookEdit writes a file but has no branch in _normalize_claude.
+        # Workflow has no branch in _normalize_claude.
         event = self._event("claude", {
             "hook_event_name": "PreToolUse",
             "session_id": "c-1",
-            "tool_name": "NotebookEdit",
-            "tool_input": {"notebook_path": "/w/a.ipynb", "new_source": "x = 1"},
+            "tool_name": "Workflow",
+            "tool_input": {"script": "export const meta = {}"},
         })
         self.assertEqual(event["type"], "tool_result")
-        self.assertEqual(event["metadata"]["unmapped_tool"], "NotebookEdit")
+        self.assertEqual(event["metadata"]["unmapped_tool"], "Workflow")
 
     def test_mapped_tool_is_not_flagged(self):
         event = self._event("claude", {
@@ -1604,7 +1637,7 @@ class TestUnmappedToolSignal(unittest.TestCase):
         this signal — see the class docstring in hooks._unmapped_tool_event.
         """
         snake = ["claude", "codex", "copilot", "grok", "kiro", "crush",
-                 "openhands", "qwen", "continue", "goose", "gemini"]
+                 "openhands", "qwen", "continue", "goose", "gemini", "muse"]
         camel = ["hermes", "openclaw"]
         for agent in snake:
             with self.subTest(agent=agent):

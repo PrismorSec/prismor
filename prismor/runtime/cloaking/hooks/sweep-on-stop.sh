@@ -23,7 +23,7 @@ fi
 [[ -f "$PRISMOR_CLI" ]] || exit 0
 
 # Run sweep quietly in the background so we don't block the next turn.
-# Any findings will be visible in the next `prismor status` or `prismor info`.
+# Any findings will be visible in the next `prismor status`.
 (
   python3 "$PRISMOR_CLI" sweep "$HOME/.claude" >/dev/null 2>&1 || true
 ) &

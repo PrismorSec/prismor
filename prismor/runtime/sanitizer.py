@@ -1,8 +1,8 @@
-"""HTML content sanitizer — detects and strips injection vectors from fetched page content."""
+"""HTML content sanitizer — detects injection vectors in fetched page content."""
 from __future__ import annotations
 
 import re
-from typing import List, Tuple
+from typing import List
 
 
 # HTML comment blocks
@@ -98,31 +98,3 @@ def detect_injections(content: str) -> List[str]:
             break  # one report per page is enough
 
     return detections
-
-
-def sanitize(content: str) -> Tuple[str, List[str]]:
-    """Strip the most common injection vectors from HTML content.
-
-    Performs a best-effort in-place scrub. Returns the cleaned content
-    and a list of change descriptions. Does not require an HTML parser —
-    operates purely on the raw string, so it is safe to call on partial
-    or malformed HTML.
-    """
-    changes: List[str] = []
-
-    # Remove invisible/zero-width characters
-    cleaned = _INVISIBLE_RE.sub('', content)
-    if cleaned != content:
-        changes.append("stripped zero-width/invisible Unicode characters")
-    content = cleaned
-
-    # Replace HTML comments that contain injection signals with a safe placeholder
-    def _scrub_comment(m: re.Match) -> str:
-        if _INJECTION_SIGNALS_RE.search(m.group(0)):
-            changes.append("redacted HTML comment containing injection payload")
-            return '<!-- [redacted by Prismor] -->'
-        return m.group(0)
-
-    content = _HTML_COMMENT_RE.sub(_scrub_comment, content)
-
-    return content, changes

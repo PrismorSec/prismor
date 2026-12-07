@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -34,7 +35,9 @@ def _openssl_can_ed25519() -> bool:
     if not shutil.which("openssl"):
         return False
     out = subprocess.run(["openssl", "version"], capture_output=True, text=True)
-    return out.stdout.startswith("OpenSSL 3")
+    # 3 or later; LibreSSL prints its own name and does not match.
+    found = re.match(r"OpenSSL (\d+)\.", out.stdout)
+    return bool(found) and int(found.group(1)) >= 3
 
 
 @pytest.fixture

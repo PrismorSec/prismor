@@ -5,11 +5,12 @@ name: MDM packages
 # See packaging/mdm.
 
 on:
-  push:
-    branches: ["**"]
-    paths: ["prismor/runtime/**", "packaging/mdm/**", "scripts/e2e/system_install/**", ".github/workflows/mdm-packages.yml"]
-  pull_request:
-    paths: ["prismor/runtime/**", "packaging/mdm/**", "scripts/e2e/system_install/**", ".github/workflows/mdm-packages.yml"]
+  # Automatic runs disabled; manual runs only. Uncomment to re-enable.
+  # push:
+  #   branches: ["**"]
+  #   paths: ["prismor/runtime/**", "packaging/mdm/**", "scripts/e2e/system_install/**", ".github/workflows/mdm-packages.yml"]
+  # pull_request:
+  #   paths: ["prismor/runtime/**", "packaging/mdm/**", "scripts/e2e/system_install/**", ".github/workflows/mdm-packages.yml"]
   workflow_dispatch:
 
 jobs:

@@ -24,6 +24,8 @@ set -uo pipefail
 
 # shellcheck source=_patterns.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_patterns.sh"
+# shellcheck source=_ledger.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_ledger.sh"
 
 SECRETS_DIR="$(prismor_secrets_dir)"
 mkdir -p "$SECRETS_DIR"
@@ -35,7 +37,10 @@ STASH_DIR="${PRISMOR_PROMPT_STASH_DIR:-${PRISMOR_HOME:-$HOME/.prismor}/prompt_st
 # unrelated later conversation. Seconds; overridable for tests.
 STASH_TTL="${PRISMOR_PROMPT_STASH_TTL:-1800}"
 
-command -v jq >/dev/null 2>&1 || exit 0
+if ! command -v jq >/dev/null 2>&1; then   # fail closed
+  printf '{"decision":"block","reason":"Prismor cloaking requires jq and it is not on PATH, so this prompt was blocked. Install it: winget install jqlang.jq or scoop install jq (Windows), brew install jq (macOS), apt install jq (Linux)."}\n'
+  exit 0
+fi
 
 input="$(cat)"
 prompt="$(printf '%s' "$input" | jq -r '.prompt // empty')"
@@ -117,6 +122,7 @@ if [[ -n "$mentions" ]]; then
       prismor_scrubbable "$rv" || continue
       if grep -qF -- "$rv" "$fp" 2>/dev/null; then
         name="$(basename "$sf")"
+        prismor_cloak_event prompt_file blocked "$session_id" "$name"
         reason="Prismor cloaking: your prompt references @${mp}, and that file contains the registered secret '${name}'. Claude Code would attach its raw contents to the model context, bypassing cloaking. Remove the @-mention and reference @@SECRET:${name}@@ in a tool command instead — Prismor substitutes the real value at execution time and scrubs it from the output."
         jq -n --arg r "$reason" '{decision: "block", reason: $r}'
         exit 0
@@ -129,31 +135,47 @@ fi
 # Loaded from the shared single-source-of-truth file (builtin_patterns.txt)
 # plus any org-specific patterns the user added via `prismor cloak pattern add`.
 prismor_load_patterns
-[[ "${#PATTERNS[@]}" -gt 0 ]] || { prismor_emit_stash_context; exit 0; }
+
+# A value already in the vault, typed or pasted into the prompt. Patterns only
+# know the shapes of common keys; a registered database password or internal
+# token has none, so check the vault itself. It is already stored: replace it
+# with its own placeholder.
+sanitized="$prompt"
+reported_placeholders=""
+shopt -s nullglob
+for sf in "$SECRETS_DIR"/*; do
+  [[ -f "$sf" ]] || continue
+  real="$(cat "$sf" 2>/dev/null)" || continue
+  prismor_scrubbable "$real" || continue
+  [[ "$sanitized" == *"$real"* ]] || continue
+  vname="$(basename "$sf")"
+  sanitized="${sanitized//"$real"/@@SECRET:${vname}@@}"
+  reported_placeholders+="  • @@SECRET:${vname}@@"$'\n'
+  prismor_cloak_event prompt redacted "$session_id" "$vname" vaulted
+done
+shopt -u nullglob
 
 # Strip already-cloaked placeholders before scanning so that @@SECRET:name@@
 # syntax in the prompt never triggers a false positive match.
-scan_text="$(printf '%s' "$prompt" | sed 's/@@SECRET:[^@]*@@//g')"
+scan_text="$(printf '%s' "$sanitized" | sed 's/@@SECRET:[^@]*@@//g')"
 
 # Collect unique matches across all patterns.
-matches="$(
-  for pat in "${PATTERNS[@]}"; do
-    printf '%s' "$scan_text" | grep -oE "$pat" || true
-  done | awk 'NF && !seen[$0]++'
-)"
+matches=""
+[[ "${#PATTERNS[@]}" -gt 0 ]] && matches="$(prismor_find_matches "$scan_text")"
 
 # Clean prompt: pass through, reloading any stashed sanitized prompt first.
-[[ -n "$matches" ]] || { prismor_emit_stash_context; exit 0; }
+[[ -n "$matches" || -n "$reported_placeholders" ]] || { prismor_emit_stash_context; exit 0; }
 
 # ── Cloak each match ─────────────────────────────────────────────────────
-sanitized="$prompt"
-reported_placeholders=""
 while IFS= read -r real_value; do
   [[ -z "$real_value" ]] && continue
 
   # Deterministic placeholder name from value hash (first 8 hex chars).
   # Same value → same placeholder across sessions (no duplicate registration).
-  hash="$(printf '%s' "$real_value" | shasum -a 256 | awk '{print $1}' | cut -c1-8)"
+  hash="$(prismor_sha8 "$real_value")" || {
+    jq -n '{decision: "block", reason: "Prismor cloaking: a secret was detected in your prompt but no sha256 tool (sha256sum, shasum, openssl, python) is available to vault it, so the prompt was blocked. Install one and resubmit."}'
+    exit 0
+  }
   placeholder_name="auto_${hash}"
   placeholder="@@SECRET:${placeholder_name}@@"
   secret_file="$SECRETS_DIR/$placeholder_name"
@@ -163,6 +185,8 @@ while IFS= read -r real_value; do
     printf '%s' "$real_value" > "$secret_file"
     chmod 600 "$secret_file" 2>/dev/null || true
   fi
+
+  prismor_cloak_event prompt redacted "$session_id" "$placeholder_name" "$(prismor_pattern_for "$real_value")"
 
   # Substitute every occurrence of this value in the sanitized prompt.
   sanitized="${sanitized//"$real_value"/$placeholder}"

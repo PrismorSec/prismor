@@ -6,11 +6,41 @@ on:
       - "v*"
 
 permissions:
-  contents: write   # create GitHub Release
-  id-token: write   # OIDC token for PyPI trusted publishing
+  contents: write      # create GitHub Release
+  id-token: write      # OIDC token for PyPI trusted publishing and attestations
+  attestations: write  # build provenance: gh attestation verify <file> --repo PrismorSec/prismor
 
 jobs:
+  # A tag can point at any commit, so the publish below must not trust it.
+  # Only release a commit that is on main and already passed the checks
+  # branch protection requires there.
+  ci-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - name: Tagged commit is on main and green
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          status=$(gh api "repos/$REPO/compare/main...$SHA" --jq .status)
+          if [ "$status" != "identical" ] && [ "$status" != "behind" ]; then
+            echo "::error::$SHA is not on main (compare status: $status)"; exit 1
+          fi
+          for check in oss-safe lint-and-sast security; do
+            result=$(gh api "repos/$REPO/commits/$SHA/check-runs?check_name=$check" \
+              --jq '[.check_runs[] | select(.status == "completed")] | sort_by(.completed_at) | last | .conclusion')
+            if [ "$result" != "success" ]; then
+              echo "::error::required check '$check' is '${result:-missing}' on $SHA"; exit 1
+            fi
+            echo "$check: success"
+          done
+
   release:
+    needs: ci-gate
     runs-on: ubuntu-latest
     environment: pypi
 
@@ -43,6 +73,12 @@ jobs:
       - name: Build immunity-agent redirect package
         run: python -m build packaging/immunity-agent-shim --outdir dist-shim
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*
+            dist-shim/*
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -63,113 +99,296 @@ jobs:
           packages-dir: dist-shim
           skip-existing: true
 
-  # MDM installers (packaging/mdm), attached to the same GitHub Release. Each
-  # signs when its secrets exist and ships unsigned otherwise; see
-  # docs/deploy-jamf.md and docs/deploy-intune.md for what to configure.
-  mdm-macos:
+  # The service image (packaging/docker): ghcr.io/prismorsec/prismor, multi-arch.
+  # Only after the release job, so an image never exists for a version PyPI
+  # does not have. `latest` moves on final releases only (metadata-action's
+  # default for semver tags), never on a pre-release.
+  docker:
     needs: release
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     env:
-      HAS_SIGNING: ${{ secrets.MACOS_INSTALLER_CERT_P12 != '' && secrets.MACOS_APP_CERT_P12 != '' }}
-      HAS_NOTARY: ${{ secrets.APPLE_NOTARY_KEY_P8 != '' }}
+      IMAGE: ghcr.io/prismorsec/prismor
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - id: meta
+        uses: docker/metadata-action@v5
         with:
-          python-version: "3.12"
-      - name: Build the wheel
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - name: Build for the smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          load: true
+          tags: prismor:smoke
+          cache-to: type=gha,mode=max
+      # Healthy only means listening, so the policy is exercised too: a
+      # hardened container that cannot write its home still reports healthy.
+      - name: Smoke test — version, both surfaces healthy, a real allow and block
         run: |
-          python -m pip install --quiet build
-          python -m build --wheel --outdir dist >/dev/null
-      - name: Import signing identities
-        if: env.HAS_SIGNING == 'true'
-        env:
-          APP_P12: ${{ secrets.MACOS_APP_CERT_P12 }}
-          INSTALLER_P12: ${{ secrets.MACOS_INSTALLER_CERT_P12 }}
-          P12_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-        run: |
-          KC="$RUNNER_TEMP/signing.keychain-db"; KCPW=$(uuidgen)
-          security create-keychain -p "$KCPW" "$KC"
-          security set-keychain-settings -lut 3600 "$KC"
-          security unlock-keychain -p "$KCPW" "$KC"
-          for c in APP INSTALLER; do
-            v="${c}_P12"; printf '%s' "${!v}" | base64 --decode > "$RUNNER_TEMP/$c.p12"
-            security import "$RUNNER_TEMP/$c.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productbuild -T /usr/bin/pkgbuild
-            rm -f "$RUNNER_TEMP/$c.p12"
+          want="${GITHUB_REF_NAME#v}"
+          got=$(docker run --rm prismor:smoke --version | awk '{print $2}')
+          [ "$got" = "$want" ] || { echo "image reports $got, tag is $want"; exit 1; }
+          hardened=(--health-interval 2s --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges)
+          docker run -d --name proxy "${hardened[@]}" -v proxy_home:/var/lib/prismor prismor:smoke proxy
+          docker run -d --name eval "${hardened[@]}" -v eval_home:/var/lib/prismor \
+            -e PRISMOR_EVAL_KEY=smoke -p 127.0.0.1:7071:7071 prismor:smoke eval-server
+          for c in proxy eval; do
+            for _ in $(seq 30); do
+              s=$(docker inspect -f '{{.State.Health.Status}}' $c)
+              [ "$s" = healthy ] && break
+              sleep 2
+            done
+            [ "$s" = healthy ] || { docker logs $c; echo "$c: $s"; exit 1; }
           done
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPW" "$KC" >/dev/null
-          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
-          app=$(security find-identity -v -p codesigning "$KC" | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"')
-          inst=$(security find-identity -v "$KC" | grep -o '"Developer ID Installer: [^"]*"' | head -1 | tr -d '"')
-          [ -n "$app" ] && [ -n "$inst" ] || { echo "Developer ID Application/Installer identities not found"; exit 1; }
-          echo "PRISMOR_CODESIGN_IDENTITY=$app" >> "$GITHUB_ENV"
-          echo "PRISMOR_PKG_SIGN_IDENTITY=$inst" >> "$GITHUB_ENV"
-      - name: Build the package
-        run: bash packaging/mdm/macos/build_pkg.sh dist/*.whl out
-      - name: Notarize and staple
-        if: env.HAS_SIGNING == 'true' && env.HAS_NOTARY == 'true'
-        env:
-          KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-        run: |
-          export APPLE_NOTARY_KEY_PATH="$RUNNER_TEMP/notary.p8"
-          printf '%s' "$KEY_P8" | base64 --decode > "$APPLE_NOTARY_KEY_PATH"
-          bash packaging/mdm/macos/notarize.sh out/*.pkg
-          rm -f "$APPLE_NOTARY_KEY_PATH"
-      - name: Checksum
-        run: cd out && for f in *.pkg; do shasum -a 256 "$f" > "$f.sha256"; done
-      - name: Attach to the release
-        uses: softprops/action-gh-release@v2
+          verdict() {
+            curl -fsS -H 'Authorization: Bearer smoke' -H 'Content-Type: application/json' \
+              -d "$1" http://127.0.0.1:7071/v1/evaluate | jq -r .verdict
+          }
+          [ "$(verdict '{"tool_name":"Bash","arguments":{"command":"echo hi"}}')" = allow ]
+          [ "$(verdict '{"tool_name":"Read","event_type":"file_read","arguments":{"file_path":"/home/u/.ssh/id_rsa"}}')" = block ]
+          [ "$(curl -s -o /dev/null -w '%{http_code}' -d '{}' http://127.0.0.1:7071/v1/evaluate)" = 401 ]
+          if docker run --rm prismor:smoke eval-server; then
+            echo "eval-server started without a key"; exit 1
+          fi
+      - uses: docker/login-action@v3
         with:
-          files: |
-            out/*.pkg
-            out/*.pkg.sha256
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push linux/amd64 + linux/arm64
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          provenance: mode=max
+          sbom: true
 
-  mdm-windows:
+  # MDM jobs disabled. Uncomment to attach installers to releases again.
+#   # MDM installers (packaging/mdm), attached to the same GitHub Release. Each
+#   # signs when its secrets exist and ships unsigned otherwise; see
+#   # docs/deploy-jamf.md and docs/deploy-intune.md for what to configure.
+#   mdm-macos:
+#     needs: release
+#     runs-on: macos-latest
+#     env:
+#       HAS_SIGNING: ${{ secrets.MACOS_INSTALLER_CERT_P12 != '' && secrets.MACOS_APP_CERT_P12 != '' }}
+#       HAS_NOTARY: ${{ secrets.APPLE_NOTARY_KEY_P8 != '' }}
+#     steps:
+#       - uses: actions/checkout@v4
+#       - uses: actions/setup-python@v5
+#         with:
+#           python-version: "3.12"
+#       - name: Build the wheel
+#         run: |
+#           python -m pip install --quiet build
+#           python -m build --wheel --outdir dist >/dev/null
+#       - name: Import signing identities
+#         if: env.HAS_SIGNING == 'true'
+#         env:
+#           APP_P12: ${{ secrets.MACOS_APP_CERT_P12 }}
+#           INSTALLER_P12: ${{ secrets.MACOS_INSTALLER_CERT_P12 }}
+#           P12_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+#         run: |
+#           KC="$RUNNER_TEMP/signing.keychain-db"; KCPW=$(uuidgen)
+#           security create-keychain -p "$KCPW" "$KC"
+#           security set-keychain-settings -lut 3600 "$KC"
+#           security unlock-keychain -p "$KCPW" "$KC"
+#           for c in APP INSTALLER; do
+#             v="${c}_P12"; printf '%s' "${!v}" | base64 --decode > "$RUNNER_TEMP/$c.p12"
+#             security import "$RUNNER_TEMP/$c.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productbuild -T /usr/bin/pkgbuild
+#             rm -f "$RUNNER_TEMP/$c.p12"
+#           done
+#           security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPW" "$KC" >/dev/null
+#           security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+#           app=$(security find-identity -v -p codesigning "$KC" | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"')
+#           inst=$(security find-identity -v "$KC" | grep -o '"Developer ID Installer: [^"]*"' | head -1 | tr -d '"')
+#           [ -n "$app" ] && [ -n "$inst" ] || { echo "Developer ID Application/Installer identities not found"; exit 1; }
+#           echo "PRISMOR_CODESIGN_IDENTITY=$app" >> "$GITHUB_ENV"
+#           echo "PRISMOR_PKG_SIGN_IDENTITY=$inst" >> "$GITHUB_ENV"
+#       - name: Build the package
+#         run: bash packaging/mdm/macos/build_pkg.sh dist/*.whl out
+#       - name: Notarize and staple
+#         if: env.HAS_SIGNING == 'true' && env.HAS_NOTARY == 'true'
+#         env:
+#           KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+#           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+#           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+#         run: |
+#           export APPLE_NOTARY_KEY_PATH="$RUNNER_TEMP/notary.p8"
+#           printf '%s' "$KEY_P8" | base64 --decode > "$APPLE_NOTARY_KEY_PATH"
+#           bash packaging/mdm/macos/notarize.sh out/*.pkg
+#           rm -f "$APPLE_NOTARY_KEY_PATH"
+#       - name: Checksum
+#         run: cd out && for f in *.pkg; do shasum -a 256 "$f" > "$f.sha256"; done
+#       - name: Attest build provenance
+#         uses: actions/attest-build-provenance@v2
+#         with:
+#           subject-path: out/*.pkg
+#       - name: Attach to the release
+#         uses: softprops/action-gh-release@v2
+#         with:
+#           files: |
+#             out/*.pkg
+#             out/*.pkg.sha256
+
+#   mdm-windows:
+#     needs: release
+#     runs-on: windows-latest
+#     env:
+#       HAS_SIGNING: ${{ secrets.WINDOWS_CODESIGN_PFX != '' }}
+#     steps:
+#       - uses: actions/checkout@v4
+#       - uses: actions/setup-python@v5
+#         with:
+#           python-version: "3.12"
+#       - name: Build the wheel and the package
+#         shell: pwsh
+#         run: |
+#           python -m pip install --quiet build
+#           python -m build --wheel --outdir dist | Out-Null
+#           python packaging/mdm/windows/build_package.py (Get-ChildItem dist/*.whl).FullName out
+#       - name: Sign the scripts
+#         if: env.HAS_SIGNING == 'true'
+#         shell: powershell
+#         env:
+#           PFX_B64: ${{ secrets.WINDOWS_CODESIGN_PFX }}
+#           PFX_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
+#         run: |
+#           $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+#           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
+#           $pk = (Get-ChildItem out -Directory -Filter "prismor-*-windows").FullName
+#           & powershell -NoProfile -ExecutionPolicy Bypass -File packaging/mdm/windows/sign_package.ps1 -Package $pk -PfxPath $pfx -PfxPassword $env:PFX_PASSWORD
+#           $rc = $LASTEXITCODE; Remove-Item $pfx -Force
+#           if ($rc -ne 0) { throw "signing failed" }
+#       - name: Zip and wrap as .intunewin (after signing)
+#         shell: powershell
+#         run: |
+#           $pk = (Get-ChildItem out -Directory -Filter "prismor-*-windows").FullName
+#           Remove-Item "$pk.zip" -ErrorAction SilentlyContinue
+#           Compress-Archive -Path "$pk\*" -DestinationPath "$pk.zip"
+#           & powershell -NoProfile -ExecutionPolicy Bypass -File packaging/mdm/windows/make_intunewin.ps1 -Package $pk -Out out
+#           if ($LASTEXITCODE -ne 0) { throw "intunewin failed" }
+#           Get-ChildItem out -File -Include *.zip, *.intunewin -Recurse | ForEach-Object {
+#             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" | Set-Content -Encoding ascii "$($_.FullName).sha256"
+#           }
+#       - name: Attest build provenance
+#         uses: actions/attest-build-provenance@v2
+#         with:
+#           subject-path: |
+#             out/*.zip
+#             out/*.intunewin
+#       - name: Attach to the release
+#         uses: softprops/action-gh-release@v2
+#         with:
+#           files: |
+#             out/*.zip
+#             out/*.intunewin
+#             out/*.sha256
+
+  # Prismor's hosted proxy runs the newest release: tell its deploy workflow to
+  # ship this one. Skipped until the HOSTED_PROXY_REPO (owner/name) and
+  # HOSTED_PROXY_DISPATCH_TOKEN (Actions: read and write on that repo only)
+  # secrets are set; the deploy repo's scheduled check is the fallback.
+  hosted-proxy:
     needs: release
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
+    permissions: {}
     env:
-      HAS_SIGNING: ${{ secrets.WINDOWS_CODESIGN_PFX != '' }}
+      HAS_TARGET: ${{ secrets.HOSTED_PROXY_REPO != '' && secrets.HOSTED_PROXY_DISPATCH_TOKEN != '' }}
+    steps:
+      - name: Not configured
+        if: env.HAS_TARGET != 'true'
+        run: echo "::warning::hosted proxy not dispatched, secrets are not set"
+      - name: Dispatch the deploy
+        if: env.HAS_TARGET == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOSTED_PROXY_DISPATCH_TOKEN }}
+          TARGET: ${{ secrets.HOSTED_PROXY_REPO }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "pre-release $version: not deployed"; exit 0; }
+          # The dispatch endpoint itself: all an Actions-only token is sure to cover.
+          gh api -X POST "repos/$TARGET/actions/workflows/hosted-proxy.yml/dispatches" \
+            -f ref=main -f "inputs[version]=$version"
+
+  # Homebrew tap (packaging/homebrew). Points the formula at this version's
+  # PyPI sdist and pushes it to PrismorSec/homebrew-tap. Skipped until the
+  # HOMEBREW_TAP_TOKEN secret (contents:write on the tap repo) is set.
+  homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      HAS_TAP: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        if: env.HAS_TAP == 'true'
+      - name: Render the formula from the PyPI sdist
+        if: env.HAS_TAP == 'true'
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          meta=""
+          for i in $(seq 1 30); do
+            meta=$(curl -fsS "https://pypi.org/pypi/prismor/$version/json") && break
+            sleep 10   # PyPI's JSON API lags the upload by a little
+          done
+          [ -n "$meta" ] || { echo "prismor $version not on PyPI"; exit 1; }
+          url=$(jq -r '.urls[] | select(.packagetype == "sdist") | .url' <<<"$meta")
+          sha=$(jq -r '.urls[] | select(.packagetype == "sdist") | .digests.sha256' <<<"$meta")
+          [ -n "$url" ] && [ -n "$sha" ] || { echo "no sdist for $version"; exit 1; }
+          # Only the first url/sha256 pair is the formula's own; the rest are resources.
+          sed -i -E "0,/^  url \".*\"/s##  url \"$url\"#; 0,/^  sha256 \".*\"/s##  sha256 \"$sha\"#" packaging/homebrew/prismor.rb
+          grep -E '^  (url|sha256) ' packaging/homebrew/prismor.rb | head -2
+      - name: Push to the tap
+        if: env.HAS_TAP == 'true'
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/PrismorSec/homebrew-tap.git" tap
+          mkdir -p tap/Formula && cp packaging/homebrew/prismor.rb tap/Formula/prismor.rb
+          cd tap
+          git config user.name "prismor-release" && git config user.email "hello@prismor.dev"
+          git add Formula/prismor.rb
+          git diff --cached --quiet || { git commit -m "prismor ${GITHUB_REF_NAME#v}" && git push; }
+
+  # Claude Cowork plugin templates (packaging/cowork). Stable asset names so the
+  # console can fetch releases/latest/download/<name> and add an org agent key.
+  cowork-plugin:
+    needs: release
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build the wheel and the package
-        shell: pwsh
+      - name: Build the wheel and both plugins
         run: |
-          python -m pip install --quiet build
-          python -m build --wheel --outdir dist | Out-Null
-          python packaging/mdm/windows/build_package.py (Get-ChildItem dist/*.whl).FullName out
-      - name: Sign the scripts
-        if: env.HAS_SIGNING == 'true'
-        shell: powershell
-        env:
-          PFX_B64: ${{ secrets.WINDOWS_CODESIGN_PFX }}
-          PFX_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
-        run: |
-          $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
-          $pk = (Get-ChildItem out -Directory -Filter "prismor-*-windows").FullName
-          & powershell -NoProfile -ExecutionPolicy Bypass -File packaging/mdm/windows/sign_package.ps1 -Package $pk -PfxPath $pfx -PfxPassword $env:PFX_PASSWORD
-          $rc = $LASTEXITCODE; Remove-Item $pfx -Force
-          if ($rc -ne 0) { throw "signing failed" }
-      - name: Zip and wrap as .intunewin (after signing)
-        shell: powershell
-        run: |
-          $pk = (Get-ChildItem out -Directory -Filter "prismor-*-windows").FullName
-          Remove-Item "$pk.zip" -ErrorAction SilentlyContinue
-          Compress-Archive -Path "$pk\*" -DestinationPath "$pk.zip"
-          & powershell -NoProfile -ExecutionPolicy Bypass -File packaging/mdm/windows/make_intunewin.ps1 -Package $pk -Out out
-          if ($LASTEXITCODE -ne 0) { throw "intunewin failed" }
-          Get-ChildItem out -File -Include *.zip, *.intunewin -Recurse | ForEach-Object {
-            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" | Set-Content -Encoding ascii "$($_.FullName).sha256"
-          }
+          python -m pip install --quiet build pyyaml
+          python -m build --wheel --outdir dist >/dev/null
+          for arch in x86_64 aarch64; do
+            python packaging/cowork/build_plugin.py dist/*.whl out --arch "$arch"
+          done
+          cd out && for f in *.plugin; do sha256sum "$f" > "$f.sha256"; done
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/*.plugin
       - name: Attach to the release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            out/*.zip
-            out/*.intunewin
-            out/*.sha256
+            out/*.plugin
+            out/*.plugin.sha256

@@ -2,7 +2,7 @@
 
 Prismor wraps your package manager so every install is evaluated before it runs. The `prismor` CLI intercepts the command, scores each package against live threat intelligence, then either passes through to the real package manager or blocks with a reason.
 
-See [LLM_FRAMEWORK_COVERAGE.md](../LLM_FRAMEWORK_COVERAGE.md) for which LLM app frameworks/libraries (LangChain, CrewAI, Langfuse, etc.) currently have NVD advisory tracking and typosquat protection.
+See [LLM frameworks without a runtime adapter](#llm-frameworks-without-a-runtime-adapter) for which LLM app frameworks and libraries have NVD advisory tracking and typosquat protection.
 
 ---
 
@@ -21,8 +21,8 @@ Any command that isn't a recognised package install passes through transparently
 
 ```bash
 # Alias-based transparent wrapping
-alias npm="python3 /path/to/immunity-agent/prismor supplychain npm"
-alias pip="python3 /path/to/immunity-agent/prismor supplychain pip"
+alias npm="prismor supplychain npm"
+alias pip="prismor supplychain pip"
 ```
 
 ---
@@ -30,7 +30,7 @@ alias pip="python3 /path/to/immunity-agent/prismor supplychain pip"
 ## Output
 
 ```
-  IMMUNITY  supply chain  [npm]
+  PRISMOR  supply chain  [npm]
   ────────────────────────────────────────────────────
 
   BLOCK  score 100  @tanstack/react-router  age 1d, 3 maintainers
@@ -39,12 +39,12 @@ alias pip="python3 /path/to/immunity-agent/prismor supplychain pip"
              +100 known malicious payload referenced: router_init.js
              +50  Bun runtime execution in install script
 
-  WARN   score  35  github:user/pkg
-             +35 git/GitHub dependency bypasses registry
+  BLOCK  score  35  github:user/pkg
+             +35 git/GitHub dependency bypasses registry, no version OSV can check
 
   ALLOW  score   0  express  age 5612d, 5 maintainers
 
-  Blocked: @tanstack/react-router
+  Blocked: @tanstack/react-router, github:user/pkg
   To override: add to supply_chain.allowlist in .prismor/policy.yaml
 ```
 
@@ -52,7 +52,7 @@ alias pip="python3 /path/to/immunity-agent/prismor supplychain pip"
 
 ## Scoring
 
-Each package is scored additively. IOC matches bypass the threshold and force a block regardless of total score.
+Each package is scored additively. IOC matches, known vulnerabilities and versions that can't be checked bypass the threshold and force a block regardless of total score (see [Only CVE-free versions install](#only-cve-free-versions-install)).
 
 | Signal | Points |
 |---|---|
@@ -62,11 +62,15 @@ Each package is scored additively. IOC matches bypass the threshold and force a 
 | Bun runtime download in install script | +100 (force block) |
 | Credential env var access in install script (`AWS_SECRET`, `GITHUB_TOKEN`, etc.) | +50 |
 | Persistence write in install script (`.claude/settings.json`, `.vscode/tasks.json`) | +50 |
-| git / GitHub dependency bypasses registry | +35 |
-| tarball install bypasses registry | +25 |
-| Package published < 7 days ago | +25 |
+| Known vulnerability (OSV.dev) on the version being installed | +5 to +50 (force block) |
+| git / GitHub dependency bypasses registry | +35 (force block) |
+| tarball install bypasses registry | +25 (force block) |
+| Package published < 2 days ago | +50 |
+| Package published < 7 days ago | +35 |
 | Package published < 30 days ago | +15 |
-| Has postinstall/preinstall script | +20 |
+| Version being installed is < 7 days old and adds an install script the previous release did not have, or on PyPI ships no wheel where the previous release did (package older than 30 days) | +40 |
+| Package not found on the public registry (no custom registry) | +30 |
+| Runs code at install: npm pre/postinstall script, or a PyPI release with no wheel | +20 |
 | Single maintainer | +10 |
 | Custom `--registry` flag | +10 |
 | Local path dependency | +10 |
@@ -74,9 +78,17 @@ Each package is scored additively. IOC matches bypass the threshold and force a 
 
 **Verdicts:** `< 30` allow · `30–59` warn · `≥ 60` block
 
+**Registry signals by ecosystem.** Package age, maintainer count and install
+scripts come from the npm registry (npm, pnpm, yarn, bun). PyPI gives age and
+whether a release ships a wheel; its maintainer count is a guess (1 when an
+author is listed). For cargo, go, gem, composer and maven only the latest
+version is read, so those installs are scored on OSV, the IOC list and
+typosquatting. Install scripts are read for the version being installed.
+
 **Known vulnerabilities (OSV.dev).** The version being installed is checked
 against OSV: +50 critical, +30 high, +15 medium, +5 low, at most three
-advisories. Without a pinned version, the registry's latest version is used
+advisories. Any one of them blocks; the points rank how bad the version is.
+Without a pinned version, the registry's latest version is used
 (npm, PyPI, crates.io, RubyGems, Packagist and the Go proxy). When no version
 can be resolved (Maven), only malicious-package advisories count, since every
 historical advisory would otherwise score a current, patched package 100/100.
@@ -85,11 +97,43 @@ historical advisory would otherwise score a current, patched package 100/100.
 list or an OSV/GitHub malware advisory (`MAL-*`, CWE-506 "is malware") is the
 safety floor, like `curl | bash`: the hook blocks it whatever `default_mode`
 says, including under `prismor setup --recommended`. Merely vulnerable
-versions follow the policy mode (a warning unless you enforce the rule).
+versions follow the policy mode: the hook stops them in enforce mode and
+records them in observe mode.
 
 `prismor deps` runs the same OSV lookup over the exact versions in your
 manifests and lockfiles (`--offline` skips it) and names the source of each
 match: OSV.dev, the signed advisory feed, or the bundled IOC list.
+
+---
+
+## Only CVE-free versions install
+
+The score ranks risk, but it does not decide alone whether a version is safe
+to install. An install goes through only when OSV.dev confirms the exact
+version being installed has no known vulnerability. Whatever the score, it
+blocks when:
+
+| Case | Example |
+|---|---|
+| The version has a known vulnerability, any severity | `npm install lodash@4.17.4` |
+| OSV could not be reached, so the version is unverified | network down |
+| The exact version is unknown | `express@^4`, `requests>=2`, `serde@1`, or a bare name while the registry is unreachable |
+| The source is a git repo or tarball URL | `npm install github:user/repo` (a local path such as `pip install .` installs) |
+| The agent's command names more packages than the hook checks (8) | split the install |
+
+A bare package name is checked at the version the registry calls latest, which
+is what the package manager installs. A blocked install suggests the newest
+clean version where the registry lists versions (npm, PyPI).
+
+`prismor supplychain` always stops a blocked install. The agent hook stops it
+in enforce mode and records it in observe mode. To let a package through
+anyway, add it to `supply_chain.allowlist` (it installs with a warning);
+`settings.supply_chain_install_check: false` turns the hook's check off.
+
+This covers packages named on the command line and versions pinned by a
+manifest edit. Not yet: transitive dependencies before install, and bare
+`npm install` / `pip install -r requirements.txt`, which install from the
+manifest or lockfile.
 
 ---
 
@@ -229,7 +273,7 @@ Run `prismor supplychain harden` once when bootstrapping a project, and use the 
 
 ### Caveats
 
-- `pip.conf` is not auto-read from the project root. Activate with `export PIP_CONFIG_FILE=pip.conf` or place it at `$VIRTUAL_ENV/pip.conf` after creating the venv. The hardener prints this reminder.
+- `pip.conf` (`pip.ini` on Windows) is not auto-read from the project root. Activate with `export PIP_CONFIG_FILE=pip.conf` (PowerShell: `$env:PIP_CONFIG_FILE = "pip.ini"`) or place it at `$VIRTUAL_ENV/pip.conf` after creating the venv. The hardener prints this reminder.
 - `ignore-scripts` will break packages that legitimately need install scripts (e.g. `node-gyp` native modules). Allow them per-package via `npm rebuild <pkg> --foreground-scripts` or pnpm's `onlyBuiltDependencies` allowlist in `package.json`.
 
 ---
@@ -258,3 +302,35 @@ supplychain/scoring/engine.py        - additive signal scoring → allow/warn/bl
 ```
 
 The `prismor` binary at the repo root is a thin shebang wrapper over `supplychain/cli.py`. Non-install commands (`npm run build`, `pip freeze`, etc.) skip evaluation entirely and exec directly.
+
+## LLM frameworks without a runtime adapter
+
+For frameworks with no runtime adapter, coverage comes from two mechanisms in `supplychain/` and `pipeline/`:
+
+- **Vulnerability lookups at install time.** `prismor supplychain <pm> install <pkg>` checks the version being installed against OSV and the signed IOC feed. `pipeline/fetch_nvd_intel.py` also tracks NVD CVEs for the names in its `KEYWORDS` list.
+- **Typosquat checks** (`supplychain/scoring/typosquat.py`): an install name that is a near-miss of a popular package is flagged.
+
+| Framework | NVD keyword | Typosquat target (PyPI) |
+|---|---|---|
+| LlamaIndex | ✅ | ✅ `llama-index` |
+| AutoGen (classic) | ✅ | ✅ `pyautogen` |
+| smolagents | ✅ | ✅ `smolagents` |
+| Haystack | ✅ | ✅ `haystack-ai` |
+| LiteLLM | — | ✅ `litellm` |
+| Instructor | ✅ | ✅ `instructor` |
+| DSPy | ✅ | ✅ `dspy` |
+| Mirascope | ✅ | ✅ `mirascope` |
+| Ollama | ✅ | ✅ `ollama` |
+| Amazon Bedrock | ✅ | ✅ `boto3` |
+| Langflow | ✅ | ✅ `langflow` |
+| Promptfoo | ✅ | ✅ `promptfoo` |
+| Gradio | ✅ | ✅ `gradio` |
+| Flowise, Dify, OpenWebUI, LobeChat | ✅ | — (usually self-hosted, not installed with pip/npm) |
+| Vapi, Inferable | ✅ | — (hosted platforms) |
+| Goose | ✅ | — (ships as a binary) |
+
+CrewAI, LangChain and Mastra have supply-chain coverage on top of their adapters; the two layers are independent.
+
+**Deliberately not added:** `ai` (the Vercel AI SDK's npm package name) and `@mastra/core` are not typosquat targets. Both reduce to a 2–4 character comparison string (`ai`, `core`) after the scope is stripped, and checking names that short would flag many unrelated legitimate packages.
+
+Runtime adapters (LangChain, CrewAI, OpenAI Agents and the rest) are covered in [frameworks-overview.md](frameworks-overview.md).
