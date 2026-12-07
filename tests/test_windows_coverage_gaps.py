@@ -41,6 +41,8 @@ def _hits(rule_id, text):
     "git push -f origin HEAD",
     "git push origin HEAD --force",
     "git push -f && echo done",
+    "git push -f origin @",
+    "git push -f > /dev/null 2>&1",
 ])
 def test_force_push_to_protected_branch_matches(cmd):
     assert _hits("git-remote-hijack", cmd)
