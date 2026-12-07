@@ -88,6 +88,8 @@ prismor_scrubbable() {
   [[ "$v" =~ ^[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] && return 1  # bare origin (#930)
   local path_re='^((~|\.\.?)/[A-Za-z0-9._/ -]*|/(Users|home|root|tmp|var|etc|opt|usr|private|mnt|Volumes|srv|Library|Applications|nix|snap)(/[A-Za-z0-9._ -]*)*|[A-Za-z]:[\\/][A-Za-z0-9._\\/ -]*)$'
   [[ "$v" =~ $path_re ]] && return 1  # filesystem path is config
+  local word_re='^((us|eu|ap|sa|ca|me|af|il|mx|cn)(-gov|-iso[a-z]?)?-(north|south|east|west|central|northeast|northwest|southeast|southwest)-[0-9]|(test|live|dev|prod|sandbox|staging|production|development|preview|local)([_-](mode|env|environment))?)$'
+  [[ "$v" =~ $word_re ]] && return 1  # cloud region or deployment name is config
   (( n >= 16 )) && return 0
   [[ "$v" == *[[:digit:]]* ]] && return 0
   [[ "$v" == *[![:alnum:]]* ]] && return 0

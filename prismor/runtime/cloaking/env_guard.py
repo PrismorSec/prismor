@@ -32,7 +32,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Set
 
-from prismor.runtime.cloaking.runtime import is_scrubbable_secret
+from prismor.runtime.cloaking.runtime import _MAX_SCRUB_LEN, is_scrubbable_secret
 from prismor.runtime.cloaking.secrets_store import _parse_env_line, secrets_dir
 from prismor.runtime.winutil import decode_bytes
 
@@ -149,6 +149,11 @@ def unprotected_entries(path: Path, vault: Set[str] | None = None) -> List[str]:
             continue
         key, value = item
         if len(value) < MIN_VALUE_LEN:
+            continue
+        # A value no guard masks (a path, a bare origin, a region, a short plain
+        # word) is as exposed after the import as before it: demanding it only
+        # filled the vault with settings. Oversized values are still demanded.
+        if not is_scrubbable_secret(value) and len(value) <= _MAX_SCRUB_LEN:
             continue
         if value not in vault:
             names.append(key)
@@ -288,6 +293,113 @@ def _read_tokens(command: str):
             if t.startswith("--exclude=") or (name == "git" and _PATHSPEC_EXCLUDE.match(t)):
                 continue
         out.append(t)
+    return _resolve_vars(out)
+
+
+# Commands that set a variable named in their arguments, and commands that run
+# text which may set any variable.
+_VAR_SETTERS = {"read", "mapfile", "readarray", "getopts", "printf", "declare", "typeset", "local",
+                "export", "let", "unset", "env"}
+_VAR_RUNNERS = {"eval", "source", "."}
+_VAR_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_VAR_DEFAULT = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?[=?]")
+_VAR_MAX_WORDS = 64
+
+
+def _resolve_vars(tokens: List[str]) -> List[str]:
+    """``tokens`` with `$NAME` / `${NAME}` replaced by the fixed text the same
+    command gives NAME: `F=/tmp/out.txt; grep x $F | head` reads out.txt, not
+    "any file, so maybe .env". A `for NAME in a b c` variable becomes one word
+    per item.
+
+    A name is replaced only when the command alone fixes its value: every
+    assignment to it is a standalone, unconditional one (not `F=x cmd`, not in a
+    subshell, pipeline, background job, `if` or loop body, not after `&&`/`||`),
+    every assigned value is fixed text, and the use comes after the first of
+    them. Anything else leaves the word as it was, so it is still treated as
+    able to name an env file. `eval`, `source`, `((` and `${F:=x}` switch this
+    off for the whole command."""
+    if not any("$" in t for t in tokens):
+        return tokens
+    if any(_VAR_DEFAULT.search(t) for t in tokens) or any(a == b == "(" for a, b in zip(tokens, tokens[1:])):
+        return tokens
+    cmds, cur, start = [], [], 0          # (words, index of first token, separator before, separator after)
+    before = ""
+    for i, t in enumerate(tokens + [""]):
+        if t in _CMD_SEP or i == len(tokens):
+            cmds.append((cur, start, before, t))
+            cur, start, before = [], i + 1, t
+        else:
+            cur.append(t)
+    defs: Dict[str, List[str]] = {}
+    first: Dict[str, int] = {}
+    bad: Set[str] = set()
+    paren = ctrl = 0
+    for words, at, sep_before, sep_after in cmds:
+        if sep_before == "(":
+            paren += 1
+        elif sep_before == ")":
+            paren = max(paren - 1, 0)
+        k, name = _cmd_name(words)
+        lead = words[:k]
+        ctrl -= sum(w in ("fi", "done", "esac") for w in lead)
+        # `{ F=x; }` and `! F=x` are left out too: any keyword before the assignment.
+        plain = (paren == 0 and ctrl <= 0 and sep_before in ("", ";", "\n")
+                 and sep_after in ("", ";", "\n", "&&", "||") and not any(w in _PREFIX_WORDS for w in lead))
+        ctrl += sum(w in ("if", "while", "until") for w in lead) + (name in ("for", "case", "select"))
+        if name in ("fi", "done", "esac"):
+            ctrl -= 1
+        assigns = [w for w in lead if _ASSIGN_RE.match(w)]
+        if name in _VAR_RUNNERS or os.path.basename(name) in ("eval", "source"):
+            return tokens
+        if name == "for":
+            var = words[k + 1] if len(words) > k + 1 else ""
+            items = words[k + 3:] if words[k + 2:k + 3] == ["in"] else []
+            if plain and items and not any("$" in w or "`" in w for w in items):
+                defs.setdefault(var, []).extend(items)
+                first.setdefault(var, at + len(words))
+            else:
+                bad.add(var)
+        elif name in _VAR_SETTERS:
+            bad.update(w.split("=", 1)[0].rstrip("+") for w in words[k + 1:] if not w.startswith("-"))
+        for w in assigns:
+            var, _, value = w.partition("=")
+            if not name and plain and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var):
+                defs.setdefault(var, []).append(value)
+                first.setdefault(var, at + len(words))
+            else:   # `F=x cmd` sets it for cmd only; `F+=x`, `a[i]=x`, a conditional one: unknown
+                bad.add(re.split(r"[\[+=]", var, maxsplit=1)[0])
+
+    def expand(word: str, upto: int, known: Dict[str, List[str]]) -> List[str] | None:
+        """Every text ``word`` can be, or None if one of its names is not fixed."""
+        out = [word]
+        for var in dict.fromkeys(m.group(1) or m.group(2) for m in _VAR_REF.finditer(word)):
+            if var not in known or first[var] >= upto:
+                continue
+            # By match, not by text: `$F` must not rewrite the start of `$FOO`.
+            out = [_VAR_REF.sub(lambda m, v=v: v if (m.group(1) or m.group(2)) == var else m.group(0), w)
+                   for w in out for v in known[var]]
+            if len(out) > _VAR_MAX_WORDS:
+                return None
+        return out
+
+    known: Dict[str, List[str]] = {}
+    for var in sorted((v for v in defs if v not in bad), key=lambda v: first[v]):
+        values: List[str] = []
+        for value in defs[var]:
+            got = expand(value, first[var], known)
+            if got is None or any("$" in v or "`" in v for v in got):
+                values = []
+                break
+            values += got
+        if values:
+            known[var] = list(dict.fromkeys(values))
+    if not known:
+        return tokens
+    out: List[str] = []
+    for i, t in enumerate(tokens):
+        got = expand(t, i, known) if "$" in t else None
+        out.extend(got if got else [t])
     return out
 
 
@@ -539,6 +651,11 @@ def _pattern_hits(word: str, d: str, out: List[str], bare: bool) -> None:
     """Env files a word with a glob or an expansion could name."""
     import fnmatch
     head, _, base = word.rpartition("/")
+    # Whitespace in a word comes from quotes: an awk program (`{print $2,$9}`),
+    # a commit title, an SQL string. Those are text, not a glob over file names.
+    # A command substitution is not text: `"$(cat $F)"` runs.
+    if re.search(r"\s", base) and "$(" not in word and "`" not in word:
+        return
     # A bare variable becomes `*`, which matches every env file (#1052).
     if not bare and _BARE_VAR_RE.fullmatch(base):
         return
