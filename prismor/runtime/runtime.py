@@ -1432,6 +1432,7 @@ def evaluate_tool_call(
     # default (a skipped record is a detectable seq gap); PRISMOR_AUDIT_STRICT=1
     # fails the action closed when the record cannot be written.
     _audit_record: Optional[Dict[str, Any]] = None
+    _strict_block: Optional[Dict[str, Any]] = None
     try:
         from prismor.runtime.enterprise import audit_trail as _audit
         if record and _audit.enabled():
@@ -1459,22 +1460,15 @@ def evaluate_tool_call(
     except Exception as exc:
         sys.stderr.write(f"[prismor] audit trail error: {exc}\n")
         if os.environ.get("PRISMOR_AUDIT_STRICT", "").lower() in ("1", "true", "yes", "on"):
-            blocking = {
+            # Blocked below, after telemetry: the SIEM still sees the call
+            # (with no ``audit`` block, which is itself the gap signal).
+            _strict_block = {
                 "action": "block",
                 "severity": "critical",
                 "category": "agent-control",
                 "ruleId": "audit-trail-strict",
                 "title": "Audit trail write failed — action blocked (PRISMOR_AUDIT_STRICT=1)",
             }
-            _delegations.release(event, _scope)
-            return Decision(
-                allow=False,
-                findings=findings,
-                blocking=blocking,
-                reason=_block_reason(blocking),
-                subject=subject,
-                engine=engine,
-            )
 
     if record:
         _dispatch_telemetry(
@@ -1516,6 +1510,17 @@ def evaluate_tool_call(
                                session_id=session_id, subject=subject)
         _dispatch_cloak_ledger(engine=engine, workspace=workspace, agent=agent,
                                session_id=session_id, subject=subject)
+
+    if _strict_block is not None:
+        _delegations.release(event, _scope)
+        return Decision(
+            allow=False,
+            findings=findings,
+            blocking=_strict_block,
+            reason=_block_reason(_strict_block),
+            subject=subject,
+            engine=engine,
+        )
 
     _explain = None
     if explain:

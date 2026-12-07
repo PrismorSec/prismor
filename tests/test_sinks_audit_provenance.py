@@ -381,7 +381,7 @@ def test_disabled_audit_trail_omits_audit_block(tmp_path, monkeypatch, isolated_
     assert all("audit" not in ev for ev in posted)
 
 
-def test_strict_audit_failure_blocks_before_sink_dispatch(tmp_path, monkeypatch, isolated_home):
+def test_strict_audit_failure_still_reaches_siem_then_blocks(tmp_path, monkeypatch, isolated_home):
     monkeypatch.setenv("PRISMOR_AUDIT_STRICT", "1")
     ws = _setup_workspace(tmp_path, [{"type": "webhook", "url": "https://siem.example.test/ingest"}])
     posted = _capture_webhooks(monkeypatch)
@@ -404,7 +404,8 @@ def test_strict_audit_failure_blocks_before_sink_dispatch(tmp_path, monkeypatch,
 
     assert decision.allow is False
     assert decision.blocking["ruleId"] == "audit-trail-strict"
-    assert posted == []
+    # The SIEM still sees the call; the missing ``audit`` block marks the gap.
+    assert posted and all("audit" not in body for body in posted)
 
 
 def test_malformed_audit_record_is_safely_omitted():
