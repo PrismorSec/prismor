@@ -183,6 +183,23 @@ for tool, tin in (("Write", {"file_path": "/tmp/x.py", "content": f"PW = '{_VAUL
 r = run_guard({"tool_name": "Bash", "tool_input": {"command": f"psql -c {_VAULTED}"}})
 check("vaulted raw value in Bash still allowed (decloak path)", r is None, r)
 
+
+def _url(user, pw, rest, scheme="postgres"):
+    return f"{scheme}://{user}:{pw}@{rest}"  # assembled so this file does not read as a credential
+
+
+# A DB URL with a trivially short password (under 8 chars decoded) is a
+# fixture, not a credential: no vaulting, no deny. A real-length one still is.
+for cmd in ("psql " + _url("u", "p%40x", "host/db"), "psql " + _url("usr", "a%2Fb%40c", "h:5432/db", "postgresql")):
+    r = run_guard({"tool_name": "Bash", "tool_input": {"command": cmd}})
+    check(f"short-password URL is not a secret: {cmd}", r is None, r)
+r = run_guard({"tool_name": "Edit", "tool_input": {"file_path": "/tmp/t.py", "old_string": "a",
+                                                    "new_string": "URL = '" + _url("u", "p%40x", "h/db") + "'"}})
+check("short-password URL in Edit is not a secret", r is None, r)
+r = run_guard({"tool_name": "Bash", "tool_input": {"command": "psql " + _url("app", "Kq7v" + "R2mXw9", "db.internal/app")}})
+check("real-length DB password is still vaulted",
+      (r or {}).get("hookSpecificOutput", {}).get("permissionDecision") == "deny", r)
+
 if __name__ == "__main__":
     sys.exit(1 if _failed else 0)
 

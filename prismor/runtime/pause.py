@@ -283,7 +283,9 @@ def beat_resumed(agent: Optional[str] = None) -> bool:
         "detail": {"resumed": True},
     }
     try:
-        from prismor.runtime.sinks import upload_telemetry
+        from prismor.runtime.sinks import seal_if_uploadable, upload_telemetry
+        if not seal_if_uploadable(record):  # chained + signed: pause evidence must not be forgeable
+            return False
         upload_telemetry([record])
         return True
     except Exception:
@@ -495,7 +497,9 @@ def beat(agent: Optional[str] = None, state: Optional[Dict[str, Any]] = None) ->
         },
     }
     try:
-        from prismor.runtime.sinks import upload_telemetry
+        from prismor.runtime.sinks import seal_if_uploadable, upload_telemetry
+        if not seal_if_uploadable(record):  # chained + signed, like screening events
+            return False
         upload_telemetry([record])
     except Exception:
         return False
