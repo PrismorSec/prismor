@@ -2627,7 +2627,7 @@ LEFT JOIN findings f
        ON f.session_id = x.session_id AND f.event_index = x.rn
       AND (f.category = 'network_isolation' OR f.enrichment_json LIKE '%egressHost%')
 ORDER BY x.id DESC
-""".replace("{one_row_per_call}", _ONE_ROW_PER_CALL_SQL)
+""".replace("{one_row_per_call}", _ONE_ROW_PER_CALL_SQL)  # constant splice  # nosec B608
 
 
 def get_network_calls(hours: int = 24 * 7, limit: int = 50) -> Dict[str, Any]:
@@ -2727,7 +2727,7 @@ _DEP_SQL = """
         OR command_text LIKE '% get %')
     ORDER BY id DESC
     LIMIT 40000
-""".replace("{one_row_per_call}", _ONE_ROW_PER_CALL_SQL)
+""".replace("{one_row_per_call}", _ONE_ROW_PER_CALL_SQL)  # constant splice  # nosec B608
 
 
 def _installed_packages(command: str) -> List[Tuple[str, str, str]]:
