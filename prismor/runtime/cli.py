@@ -2687,6 +2687,12 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
             print(f"  {_color('Hooks:', _GREEN)}     {', '.join(h_result['hooks'])}")
         print(f"  {_color('Codex:', _GREEN)}       block-only; automatic decloak/output scrub unavailable")
         print(f"  {_color('Codex runner:', _GREEN)} prismor cloak run -- <command>")
+        from prismor.runtime.hooks import opencode_cloak_state
+        _oc = opencode_cloak_state(workspace)
+        if _oc == "masks":
+            print(f"  {_color('OpenCode:', _GREEN)}    masked by the Prismor plugin (output scrub; placeholders run via `prismor cloak run`)")
+        elif _oc == "old":
+            print(f"  {_color('OpenCode:', _GREEN)}    {_color('plugin predates masking', _YELLOW)}; re-run `prismor install-hooks --agent opencode`")
         print(f"  {_color('Secrets dir:', _GREEN)} {result.get('secretsDir', h_result.get('secretsDir', str(Path.home() / '.prismor' / 'secrets')))}")
         secrets = list_secrets()
         if secrets:
@@ -4409,12 +4415,13 @@ def build_parser() -> argparse.ArgumentParser:
         "workspace's mirror, indefinitely.",
     )
     mirror_sub = mirror_parser.add_subparsers(dest="mirror_command")
-    mirror_on_p = mirror_sub.add_parser("on", help="Wire the mirror into Claude Code (next session)")
+    mirror_on_p = mirror_sub.add_parser("on", help="Wire the mirror into the agent (next session)")
     mirror_on_p.add_argument("--mode", choices=["observe", "enforce"], default="enforce",
                              help="enforce=block policy violations (default); observe=log only")
     mirror_on_p.add_argument("--agent", choices=["claude", "codex", "opencode", "claude-desktop"],
-                             default="claude",
-                             help="Host to configure. claude: this project. codex: machine-wide "
+                             default=None,
+                             help="Host to configure (default: opencode in a workspace set up only for "
+                                  "OpenCode, else claude). claude: this project. codex: machine-wide "
                                   "(Codex reads MCP servers and features only from the user config). "
                                   "claude-desktop: the desktop app, machine-wide - adds the governed "
                                   "tools but cannot disable the app's own built-ins")
@@ -4424,8 +4431,8 @@ def build_parser() -> argparse.ArgumentParser:
                                   "(`claude -p`, CI), which cannot answer a permission prompt.")
     mirror_off_p = mirror_sub.add_parser("off", help="Hand the built-ins back to the agent (next session)")
     mirror_off_p.add_argument("--agent", choices=["claude", "codex", "opencode", "claude-desktop"],
-                              default="claude",
-                              help="Host to un-configure")
+                              default=None,
+                              help="Host to un-configure (default: as for `mirror on`)")
     mirror_sub.add_parser("status", help="Configured? governing, paused or passing through? live gateways?")
     mirror_pt = mirror_sub.add_parser("passthrough",
                                       help="Run mirrored built-ins ungoverned (on) or governed (off) — no restart")
@@ -6047,7 +6054,14 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
                                  f"remove one with prismor uninstall-hooks --scope project|global")
         else:
             state = "fail" if any(c["state"] == "fail" for c in hook_checks) else "warn"
-            add(state, "hooks", f"configured ({' · '.join(_parts)}); agent invocation not verified")
+            from prismor.runtime.store import agents_seen
+            _seen = agents_seen()
+            _unseen = [a for a in agents_with_hooks if a not in _seen]
+            if not _unseen and state == "warn":
+                state = "ok"
+            add(state, "hooks", f"configured ({' · '.join(_parts)}); "
+                                + (f"no session recorded yet from {', '.join(_unseen)}" if _unseen
+                                   else "sessions recorded from every hooked agent"))
     else:
         add("warn", "hooks", "no IDE hooks installed (run `prismor install-hooks`; SDK adapters are unaffected)")
     try:
@@ -6114,16 +6128,16 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
     if engine is not None:
         try:
             from prismor.runtime.policy_engine import (
-                _CORE_BLOCK_CATEGORIES,
                 _NON_OVERRIDABLE_RULE_IDS,
+                _SELF_PROTECTION_RULE_IDS,
             )
 
-            # Mirrors the effective-mode resolution in PolicyEngine.evaluate().
+            # The engine's own resolver, counted the way `prismor status` counts
+            # (self-protection aside). A hand-rolled copy here disagreed with
+            # status on the same install (28 vs 19).
             enforcing = [
                 r for r in engine.rules
-                if (r.id in _NON_OVERRIDABLE_RULE_IDS
-                    or r.category in _CORE_BLOCK_CATEGORIES
-                    or (getattr(engine, "device_mode", None) or r.mode or engine.default_mode) == "enforce")
+                if r.id not in _SELF_PROTECTION_RULE_IDS and engine._resolve_mode(r) == "enforce"
             ]
             total = len(engine.rules)
             n_enf = len(enforcing)
@@ -6447,7 +6461,12 @@ def _print_status_overview(workspace: Path) -> None:
         print(f"  {_color('MISSING:', _RED)}     {', '.join(_gone)} — installed by prismor setup, now gone "
               f"(another tool rewrote the agent config?). Reinstall: prismor setup")
     if agents_with_hooks:
-        print(f"  {_color('Note:', _DIM)}        agent invocation not verified; run prismor doctor for configuration checks")
+        from prismor.runtime.store import agents_seen
+        _seen = agents_seen()
+        _unseen = [a for a in agents_with_hooks if a not in _seen]
+        if _unseen:
+            print(f"  {_color('Note:', _DIM)}        no session recorded yet from {', '.join(_unseen)}; "
+                  "start one to confirm the hook runs (prismor doctor checks the configuration)")
 
     # Paused? Local enforcement is suspended without uninstalling the hooks
     # (observe-mode screening/telemetry keeps running).
@@ -6486,7 +6505,9 @@ def _print_status_overview(workspace: Path) -> None:
         _cl_scopes = [sc for sc in ("project", "user")
                       if cloak_status_fn(workspace=workspace, scope=sc).get("installed")]
         if _cl_scopes:
-            cloak_state = "installed" + ("" if _cl_scopes == ["project"] else
+            # This checks Claude Code's cloak hooks only; say so, or an
+            # opencode/Codex-only machine reads it as covered.
+            cloak_state = "installed for Claude Code" + ("" if _cl_scopes == ["project"] else
                                          " (global)" if _cl_scopes == ["user"] else " (project + global)")
         else:
             cloak_state = "not installed"
@@ -6499,6 +6520,12 @@ def _print_status_overview(workspace: Path) -> None:
     print(f"  {_color('Cloaking:', _GREEN)}    {_color(cloak_state, cloak_color)}{secrets_str}")
     if "codex" in agents_with_hooks and cloak_secret_count:
         print(f"  {_color('Codex cloak:', _GREEN)} block-only; use `prismor cloak run -- <command>` for placeholders")
+    if "opencode" in agents_with_hooks and cloak_secret_count:
+        from prismor.runtime.hooks import opencode_cloak_state
+        if opencode_cloak_state(workspace) == "old":
+            print(f"  {_color('OpenCode cloak:', _YELLOW)} plugin predates masking; re-run `prismor install-hooks --agent opencode`")
+        else:
+            print(f"  {_color('OpenCode cloak:', _GREEN)} plugin masks output and fills placeholders")
 
     # Rules
     blocking = None

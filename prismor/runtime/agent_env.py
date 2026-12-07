@@ -9,7 +9,8 @@ import os
 
 # Env vars agent CLIs set on the shells they spawn. ponytail: a known-names
 # list, not a general detector; add an agent here when it sets its own marker.
-_AGENT_ENV = ("AI_AGENT", "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CURSOR_AGENT", "GEMINI_CLI")
+_AGENT_ENV = ("AI_AGENT", "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CURSOR_AGENT", "GEMINI_CLI",
+              "OPENCODE")  # opencode sets OPENCODE=1 on itself (checked in 1.19.6)
 
 
 def running_under_agent() -> bool:

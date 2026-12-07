@@ -1409,7 +1409,8 @@ def _unwrap_one(workspace: Path, hook_sha: str) -> List[str]:
 
 
 # The tool each agent loads a skill with, and where the skill's name is.
-_SKILL_TOOLS = {"Skill": "skill", "load_skill": "name", "invoke_skill": "name", "skill_view": "name"}
+_SKILL_TOOLS = {"Skill": "skill", "load_skill": "name", "invoke_skill": "name", "skill_view": "name",
+                "skill": "name"}  # OpenCode
 
 
 def _tool_input(event: Dict[str, Any]) -> Dict[str, Any]:

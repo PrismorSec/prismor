@@ -1359,13 +1359,28 @@ def mirror_status(workspace: Path) -> int:
     return 0
 
 
+def _default_agent(workspace: Path) -> str:
+    """OpenCode when the workspace is only set up for it, else Claude Code.
+    Defaulting to Claude wired the mirror into an agent an opencode-only
+    project never runs."""
+    ws = Path(workspace)
+    opencode = (ws / ".opencode").is_dir() or (ws / "opencode.json").is_file()
+    if opencode and not (ws / ".claude").is_dir():
+        print(_c("  --agent not given; this workspace is set up for OpenCode, using it.", _DIM))
+        return "opencode"
+    return "claude"
+
+
 def run(args, workspace: Path) -> int:
     action = getattr(args, "mirror_command", None) or "status"
+    agent = getattr(args, "agent", None)
+    if action in ("on", "off") and not agent:
+        agent = _default_agent(workspace)
     if action == "on":
-        return mirror_on(workspace, mode=args.mode, agent=args.agent,
+        return mirror_on(workspace, mode=args.mode, agent=agent,
                          allow_tools=getattr(args, "allow_tools", False))
     if action == "off":
-        return mirror_off(workspace, agent=getattr(args, "agent", "claude"))
+        return mirror_off(workspace, agent=agent)
     if action == "passthrough":
         return mirror_passthrough(workspace, on=(args.state == "on"))
     return mirror_status(workspace)

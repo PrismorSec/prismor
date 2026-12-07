@@ -233,9 +233,13 @@ def egress_test(workspace: Path, targets: List[str], agent: str = "") -> None:
     engine = _engine(workspace)
     pol = engine.egress
     if not pol.enabled:
-        print(_c("egress screening is disabled — nothing would be screened.", _YELLOW))
-        print(_c("Run `prismor egress enable` first.", _DIM))
-        sys.exit(1)
+        # Preview the verdicts anyway: this is how a user decides whether to
+        # turn screening on, so refusing until it is on helped no one.
+        import copy
+        print(_c("egress screening is off; showing what it would do once enabled "
+                 "(`prismor egress enable`).", _YELLOW))
+        pol = copy.copy(pol)
+        pol.enabled = True
 
     exit_code = 0
     for target in targets:

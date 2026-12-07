@@ -496,6 +496,41 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
     except Exception:
         pass
 
+    # OpenCode has no output-scrub hook of its own: mask registered secret
+    # values in what the tool returned before anything records it, and hand
+    # the masked text back so the plugin replaces the output the model reads.
+    # Every install does it (not just the one that claims the call): which of
+    # a double install's plugins runs first is not known.
+    # The tool's metadata gets the same treatment: OpenCode keeps its own copy
+    # of the output there (bash `metadata.output`, read `metadata.preview`),
+    # which its UI shows and its session store keeps.
+    _scrubbed_out = None
+    _scrubbed_meta = None
+    if (args.agent == "opencode"
+            and str(payload.get("hookEvent") or "") in ("PostToolUse", "tool.execute.after")):
+        try:
+            from prismor.runtime.cloaking.runtime import scrub_text as _scrub_text
+            if isinstance(payload.get("result"), str):
+                _clean = _scrub_text(payload["result"])
+                if _clean != payload["result"]:
+                    _scrubbed_out = _clean
+                    payload = {**payload, "result": _clean}
+            if isinstance(payload.get("metadata"), dict):
+                def _deep(x):
+                    if isinstance(x, str):
+                        return _scrub_text(x)
+                    if isinstance(x, dict):
+                        return {k: _deep(v) for k, v in x.items()}
+                    if isinstance(x, list):
+                        return [_deep(v) for v in x]
+                    return x
+                _meta = _deep(payload["metadata"])
+                if _meta != payload["metadata"]:
+                    _scrubbed_meta = _meta
+                    payload = {**payload, "metadata": _meta}
+        except Exception as _scrub_exc:
+            sys.stderr.write(f"[prismor] output scrub error: {_scrub_exc}\n")
+
     normalized = normalize_payload(agent=args.agent, payload=payload, workspace=workspace)
     event = normalized["event"]
     _agent_event = str(event.get("agent_event") or "")
@@ -692,7 +727,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             _blocked, agent=args.agent, event=event, pstate=_pstate,
             dry_run=args.mode == "observe" and os.environ.get("PRISMOR_LOCAL_DRY_RUN", "").lower() in {"1", "true", "yes", "on"},
             can_ask=_can_ask(),
-            can_rewrite=_hook_caps.supports_rewrite(args.agent) and _hook_event == "PreToolUse",
+            can_rewrite=_hook_caps.supports_rewrite(args.agent, payload) and _hook_event == "PreToolUse",
             unlock_workspace=_unlock_ws,
             approval=lambda: _hook_trace.local_approval(
                 _blocked, agent=args.agent, workspace=workspace, payload=payload, event=event,
@@ -932,12 +967,19 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             pass
     if _sub_lines and _hook_event == "PostToolUse":
         _post_user = "\n".join(filter(None, [_post_user, _sub_lines]))
-    if (_post_ctx or _post_user) and _hook_claimed:
-        sys.stdout.write(json.dumps(_hook_caps.add_user_message(
-            args.agent,
-            _hook_caps.context_output(args.agent, "PostToolUse", "\n\n".join(_post_ctx))
-            if _post_ctx else None,
-            _post_user)) + "\n")
+    if ((_post_ctx or _post_user) and _hook_claimed) or _scrubbed_out is not None or _scrubbed_meta is not None:
+        _post_out = None
+        if _hook_claimed:
+            _post_out = _hook_caps.add_user_message(
+                args.agent,
+                _hook_caps.context_output(args.agent, "PostToolUse", "\n\n".join(_post_ctx))
+                if _post_ctx else None,
+                _post_user)
+        if _scrubbed_out is not None:
+            _post_out = {**(_post_out or {}), "updatedOutput": _scrubbed_out}
+        if _scrubbed_meta is not None:
+            _post_out = {**(_post_out or {}), "updatedMetadata": _scrubbed_meta}
+        sys.stdout.write(json.dumps(_post_out) + "\n")
 
     # A self-edit block lifts inside a password-verified unlock window: a
     # human ran `prismor unlock` and handed the agent a few minutes to fix
@@ -1249,7 +1291,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             and verdict in ("modify", "step_up")
             and blocking.get("category") == "data_boundary"
             and args.agent not in ("claude", "qwen", "muse", "copilot")
-            and not (verdict == "modify" and _hook_caps.supports_rewrite(args.agent))
+            and not (verdict == "modify" and _hook_caps.supports_rewrite(args.agent, payload))
         ):
             # Data-boundary verdicts degrade rather than deny on surfaces
             # that cannot rewrite input or ask inline: a redact/step_up
@@ -1270,7 +1312,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             transform = str(blocking.get("transform") or "")
             update = None
             if (
-                _hook_caps.supports_rewrite(args.agent)
+                _hook_caps.supports_rewrite(args.agent, payload)
                 and _hook_event == "PreToolUse"
                 and transform
             ):
@@ -1280,7 +1322,8 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
                     payload=_hook_caps.transform_payload(args.agent, payload, event),
                     workspace=workspace,
                     mode=str(args.mode),
-                ), reason=f"Rewritten by Prismor policy (rule: {blocking.get('ruleId') or 'unknown'}, transform: {transform})")
+                ), reason=f"Rewritten by Prismor policy (rule: {blocking.get('ruleId') or 'unknown'}, transform: {transform})",
+                   payload=payload)
             if update:
                 sys.stdout.write(json.dumps(update) + "\n")
                 return
@@ -1462,6 +1505,22 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
     # person, with `prismor sandbox off`, turns that into "run unconfined".
     # On Claude with the cloak hook installed, decloak.sh does the wrap
     # (sandbox.hand_off_to_decloak): two hooks rewriting one call race.
+    # OpenCode has no decloak shell hook: a shell call naming a secret
+    # placeholder is rewritten to run through `prismor cloak run`, which fills
+    # it in a subprocess and scrubs what it prints. That runner reads the
+    # vault, so it goes outside the sandbox's runner, never inside it.
+    def _opencode_cloak(_ti: Any) -> Optional[Dict[str, Any]]:
+        if not (args.agent == "opencode" and _hook_event == "PreToolUse"
+                and event.get("type") == "shell" and _hook_claimed
+                and _hook_caps.supports_rewrite(args.agent, payload)):
+            return None
+        if not isinstance(_ti, dict) or not isinstance(_ti.get("command"), str):
+            return None
+        from prismor.runtime.cloaking.runtime import cloak_run_wrap
+        _wrapped = cloak_run_wrap(_ti["command"])
+        return {**_ti, "command": _wrapped} if _wrapped else None
+
+    _cloak_handled = False
     _sandbox_gap = None
     _sandbox_strict = False
     try:
@@ -1490,17 +1549,22 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             elif _sandbox_strict and _decloak_wraps and not _decloak_fresh:
                 _sandbox_gap = ("the sandbox settings for this project just changed, so the cloak "
                                 "hook may not have wrapped this call. Run the command again")
-            elif (_sandbox_strict and not _decloak_wraps and not _hook_caps.supports_rewrite(args.agent)
+            elif (_sandbox_strict and not _decloak_wraps and not _hook_caps.supports_rewrite(args.agent, payload)
                   and not _sandbox.outer_trusted(_sandbox_cfg)):
                 _sandbox_gap = (f"{args.agent} hooks cannot rewrite a command to run it inside "
                                 "the sandbox")
-            if _sandbox_on and not _decloak_wraps and _hook_caps.supports_rewrite(args.agent):
+            if _sandbox_on and not _decloak_wraps and _hook_caps.supports_rewrite(args.agent, payload):
                 update = _hook_caps.rewrite_output(args.agent, _sandbox.claude_updated_input(
                     _hook_caps.transform_payload(args.agent, payload, event), root=_sandbox_root,
-                ), reason="Prismor sandbox: run under the OS sandbox")
+                ), reason="Prismor sandbox: run under the OS sandbox", payload=payload)
                 if not update and _sandbox_strict:
                     _sandbox_gap = "the command could not be rewritten to run inside the sandbox"
                 if update:
+                    _cloak_handled = True
+                    _sbx_hso = update.get("hookSpecificOutput") or {}
+                    _cloaked = _opencode_cloak(_sbx_hso.get("updatedInput"))
+                    if _cloaked:
+                        update = {**update, "hookSpecificOutput": {**_sbx_hso, "updatedInput": _cloaked}}
                     if _pre_out:
                         # One JSON object per hook call: carry the guidance
                         # in the rewrite's hookSpecificOutput.
@@ -1519,6 +1583,21 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
     if _sandbox_gap and args.mode != "observe" and not _paused:
         from prismor.runtime.sandbox import blocked_message as _sbx_blocked
         _hook_deny(args.agent, _sbx_blocked(_sandbox_gap))
+    if not _cloak_handled:
+        try:
+            _cloaked = _opencode_cloak(payload.get("toolInput"))
+        except Exception as _cloak_exc:
+            _cloaked = None
+            sys.stderr.write(f"[prismor] cloak rewrite error: {_cloak_exc}\n")
+        if _cloaked:
+            _cloak_out: Dict[str, Any] = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                                 "updatedInput": _cloaked}}
+            if _pre_out:
+                _cloak_out["hookSpecificOutput"].update(_pre_out.get("hookSpecificOutput") or {})
+                if "additionalContext" in _pre_out:
+                    _cloak_out["additionalContext"] = _pre_out["additionalContext"]
+                _pre_out = None
+            sys.stdout.write(json.dumps(_cloak_out) + "\n")
     if _pre_out:
         sys.stdout.write(json.dumps(_pre_out) + "\n")
     return

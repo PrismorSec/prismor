@@ -164,3 +164,22 @@ def test_blame_and_changes_cover_patch_files_and_non_claude_writes(tmp_path):
     assert devlog.blame("a.py")["writes"][0]["removed"] == 1
     assert {f["path"] for f in devlog.changes("s-cx")["files"]} == {"a.py", "b.py"}
     assert [f["path"] for f in devlog.changes("s-agy")["files"]] == ["/r/c.py"]
+
+
+def test_rca_pairs_opencode_post_results(tmp_path):
+    initialize_database(tmp_path)
+    conn = sqlite3.connect(prismor_home() / "prismor.db")
+    conn.execute("INSERT INTO sessions (session_id, agent, source, started_at, updated_at) "
+                 "VALUES ('s-oc', 'opencode', 'hook', datetime('now'), datetime('now'))")
+    ins = lambda ev, cid, extra: conn.execute(
+        "INSERT INTO events (session_id, ts, type, agent_event, command_text, raw_json) "
+        "VALUES ('s-oc', '2026-12-01T00:00:00Z', 'shell', ?, 'pytest', ?)",
+        (ev, json.dumps({"metadata": {"callId": cid, "tool_name": "bash", "raw": extra}})))
+    ins("PreToolUse", "c1", {"toolInput": {"command": "pytest"}})
+    ins("PostToolUse", "c1", {"result": "collected 3\nFAILED tests/test_x.py::test_a - assert 1 == 2"})
+    conn.commit()
+    conn.close()
+    calls, meta = devlog.session_calls("s-oc")
+    assert meta["outcomes"] is True
+    assert calls[0]["error"].startswith("FAILED tests/test_x.py")
+    assert "don't report outcomes" not in devlog.format_rca(devlog.rca("s-oc"))

@@ -91,16 +91,20 @@ the self-protection rules block an agent that runs them — including
 `prismor install-hooks --help`. Print the commands below and let the human run
 them.
 
-Preferred path (works for every supported agent):
+If `prismor` is not installed, print these two commands for the user, say
+that Prismor needs them, and then carry on with the task you were given. Do
+not start other work in its place.
 
 ```bash
-pip install prismor
-prismor setup            # interactive setup TUI
+curl -sSL https://prismor.dev/install | sh   # bare `pip install` fails on PEP 668 systems (Ubuntu 24.04, Debian 12, Homebrew Python)
+prismor setup                                # interactive setup TUI
 ```
 
-Run from your shell (no TTY), a bare `prismor setup` installs nothing and
-prints the wizard's questions with the flags for each answer. Put those
-questions to the user and run the `--non-interactive` command they choose.
+Run from an agent's shell (Claude Code, Codex, Cursor, Gemini CLI, OpenCode),
+a bare `prismor setup` installs nothing and prints the wizard's questions with
+the flags for each answer. Put those questions to the user and run the
+`--non-interactive` command they choose. From any other shell with no TTY (CI,
+a pipe) it installs observe-mode hooks for the agents it detects.
 
 The wizard is four steps in observe mode. Choosing **enforce** inserts a
 [governance mode](#3-governance-modes) step — three named postures, each shown
@@ -122,7 +126,7 @@ from the installed version.
 Non-interactive / CI / piped:
 
 ```bash
-pip install prismor
+curl -sSL https://prismor.dev/install | sh
 prismor install-hooks --agent claude --mode observe --workspace .
 # switch to enforce when the user is ready:
 prismor install-hooks --agent claude --mode enforce --workspace .

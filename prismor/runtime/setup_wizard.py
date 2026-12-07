@@ -338,6 +338,23 @@ def _prismor_hook_files(target: Path) -> set:
     return out
 
 
+_OUR_DIRS = ("prismor", "immunity-agent")
+# What `prismor mirror on` leaves in an agent's dir: a backup of the config it
+# changed, and Claude's local settings holding only the mirror's MCP server.
+_MIRROR_ONLY_SETTINGS = {"enabledMcpjsonServers": ["prismor-tools"]}
+
+
+def _prismor_written(p: Path) -> bool:
+    if p.name.endswith(".pre-mirror.bak"):
+        return True
+    if p.name == "settings.local.json":
+        try:
+            return json.loads(p.read_text(encoding="utf-8")) == _MIRROR_ONLY_SETTINGS
+        except (OSError, ValueError):
+            return False
+    return False
+
+
 def _holds_real_config(p: Path, ours: set) -> bool:
     """True when ``p`` exists and holds something Prismor did not write.
 
@@ -351,10 +368,13 @@ def _holds_real_config(p: Path, ours: set) -> bool:
         return p not in ours
     seen_ours = False
     for root, dirs, files in os.walk(p):
-        seen_ours = seen_ours or "prismor" in dirs
-        dirs[:] = [d for d in dirs if d != "prismor"]  # our plugin dirs (openclaw, hermes, goose)
+        # Our plugin dirs (openclaw, hermes, goose) and the skill setup writes
+        # to .claude/skills/: the skill made a second setup detect Claude Code
+        # on a machine that only runs OpenCode.
+        seen_ours = seen_ours or any(d in _OUR_DIRS for d in dirs)
+        dirs[:] = [d for d in dirs if d not in _OUR_DIRS]
         for f in files:
-            if Path(root, f) not in ours and f != "prismor.js":
+            if Path(root, f) not in ours and f != "prismor.js" and not _prismor_written(Path(root, f)):
                 return True
             seen_ours = True
     return not seen_ours  # an empty marker dir still counts, as it always has

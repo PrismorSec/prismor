@@ -56,7 +56,7 @@ _SKIP_DIR_NAMES = frozenset({
     ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".tox",
     ".next", ".nuxt", ".cache", ".terraform",
     "dist", "build",
-    ".claude", ".codex", ".cursor",
+    ".claude", ".codex", ".cursor", ".opencode",  # agent config dirs (.opencode holds Prismor's plugin deps)
 })
 
 
@@ -118,6 +118,23 @@ def find_manifests(workspace: Path) -> List[Dict[str, Any]]:
     return results
 
 
+def _unpinned_requirements(path: Path) -> List[str]:
+    """Names in a requirements file not pinned to one exact version or URL."""
+    out = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        req = line.split(" #", 1)[0].strip()
+        if not req or req.startswith(("#", "-")):
+            continue   # comments and options (-r, -e, --hash, -c)
+        if "==" in req or " @ " in req or "://" in req:
+            continue
+        out.append(re.split(r"[<>=!~;\[ ]", req, maxsplit=1)[0])
+    return out
+
+
 def check_lockfile_presence(workspace: Path) -> List[Dict[str, Any]]:
     """Check that lockfiles exist alongside manifests.
 
@@ -131,6 +148,19 @@ def check_lockfile_presence(workspace: Path) -> List[Dict[str, Any]]:
             if not manifest.is_file():
                 continue
             parent = manifest.parent
+            if pattern == "requirements.txt":
+                # It is its own lock only when every line pins an exact version;
+                # counting `requests>=2` as locked told audit all was pinned.
+                loose = _unpinned_requirements(manifest)
+                if loose:
+                    findings.append({
+                        "manifest": str(manifest),
+                        "missing_lockfiles": [],
+                        "severity": "MEDIUM",
+                        "message": (f"{manifest.name} has unpinned requirements ({', '.join(loose[:5])}"
+                                    f"{', …' if len(loose) > 5 else ''}) — pin with == or use a lock tool"),
+                    })
+                continue
             has_lock = any((parent / lf).exists() for lf in lockfiles)
             if not has_lock:
                 findings.append({

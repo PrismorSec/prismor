@@ -32,9 +32,9 @@ gh attestation verify prismor-<version>-macos.pkg --repo PrismorSec/prismor
 The PyPI upload is published through trusted publishing, so PyPI shows its
 provenance on the release page too.
 
-## Skill (zero-interrupt setup)
+## Skill (agent-guided setup)
 
-Point your agent at [`SKILL.md`](../SKILL.md). It is a standing instruction file: the agent reads it at session start, checks whether Prismor is installed, and follows the decision tree throughout the session without pausing your workflow.
+Point your agent at [`SKILL.md`](../SKILL.md). It is a standing instruction file: the agent reads it at session start, checks whether Prismor is installed, and follows the decision tree throughout the session. Installing and setting up Prismor stays your call: when Prismor is missing, the agent prints the install and `prismor setup` commands for you to run and goes on with its task. Once Prismor is installed, the agent puts the setup wizard's questions to you and runs the non-interactive command you choose.
 
 For Claude Code, add to your `CLAUDE.md`:
 

@@ -188,3 +188,19 @@ def test_push_deny_names_entry_file_and_line(home):
     git("commit", "-qm", "post")
     reason = publish_gate.check("git push origin main", str(repo), {value})
     assert "@@SECRET:db_password@@ (in 'posts/a.md' line 2)" in reason and value not in reason
+
+
+def test_publish_gate_follows_cd_to_the_build_context(tmp_path):
+    from prismor.runtime.cloaking import publish_gate
+    value = "tok_" + "Hv72" * 8
+    (tmp_path / "dump.csv").write_text(f"key={value}\n")   # in the session cwd, not the build
+    rig = tmp_path / "rig"
+    rig.mkdir()
+    (rig / "Dockerfile").write_text("FROM scratch\nCOPY . /app\n")
+    assert publish_gate.check("docker build .", str(tmp_path), {value})
+    assert publish_gate.check("cd rig && docker build .", str(tmp_path), {value}) is None
+    assert publish_gate.check("cd rig && cd - && docker build .", str(tmp_path), {value})
+    assert publish_gate.check("(cd rig) && docker build .", str(tmp_path), {value})
+    for cmd in ('cd "$PWD" && docker build .', "cd -P . && docker build .",
+                "cd -- rig && docker build .", "cd nope; docker build ."):
+        assert publish_gate.check(cmd, str(tmp_path), {value}), cmd

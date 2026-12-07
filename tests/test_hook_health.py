@@ -74,8 +74,20 @@ def test_opencode_plugin_is_configured_but_not_runtime_verified(tmp_path, scope)
     assert checks[0]["scope"] == scope
     assert checks[0]["configured"] is True
     assert checks[0]["state"] == "warn"
-    assert "invocation not verified" in checks[0]["detail"]
+    assert "no session recorded" in checks[0]["detail"]
     assert cli._hooks_by_scope(tmp_path)[scope] == {"opencode": "enforce"}
+
+
+def test_opencode_plugin_is_verified_once_a_session_is_recorded(tmp_path):
+    import os, sqlite3
+    path = hooks._config_path("opencode", "project", tmp_path)
+    hooks._write_opencode_plugin(path, launcher(tmp_path))
+    home = Path(os.environ["PRISMOR_HOME"]); home.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(home / "prismor.db") as con:
+        con.execute("CREATE TABLE sessions (session_id TEXT, agent TEXT)")
+        con.execute("INSERT INTO sessions VALUES ('s1', 'opencode')")
+    check = hooks.hook_health(tmp_path)[0]
+    assert check["state"] == "ok" and "sessions recorded" in check["detail"]
 
 
 def test_missing_dispatcher(tmp_path):
@@ -148,7 +160,7 @@ def test_status_surfaces_broken_hook(tmp_path, capsys):
     cli._print_status_overview(tmp_path)
     out = capsys.readouterr().out
     assert "interpreter is missing" in out
-    assert "agent invocation not verified" in out
+    assert "no session recorded yet from claude" in out
 
 
 def test_doctor_json_fails_for_broken_hook(tmp_path, capsys):

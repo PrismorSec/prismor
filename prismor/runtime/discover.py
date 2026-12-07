@@ -245,8 +245,9 @@ def discover_agents(workspace: Path, *, incomplete: Optional[Callable[[], None]]
                 hook_path=hook_path,
                 mode=mode,
                 # An agent with no hook surface cannot be governed by hooks, so
-                # it is reported but excluded from the shadow count.
-                coverable=getattr(entry, "surface", "hook-config") == "hook-config",
+                # it is reported but excluded from the shadow count. One Prismor
+                # already governs (OpenCode's plugin, surface "sdk") is covered.
+                coverable=managed or getattr(entry, "surface", "hook-config") == "hook-config",
             )
         )
     records.sort(key=lambda r: (r.managed, r.name.lower()))

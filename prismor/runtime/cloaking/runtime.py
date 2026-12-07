@@ -101,6 +101,35 @@ def unwrap_decloak(command: str) -> str:
         return command
 
 
+# How an agent whose hook can rewrite a call but has no decloak shell hook
+# (OpenCode's plugin) runs a command that names secrets: `prismor cloak run`
+# fills the placeholders in a subprocess and scrubs what it prints, so the
+# real value is never in the call's arguments or its output.
+_CLOAK_RUN_ARGV = ("-m", "prismor.runtime.immunity_cli", "cloak", "run", "--", "bash", "-c")
+
+
+def cloak_run_wrap(command: str) -> Optional[str]:
+    """``command`` rewritten to run through ``prismor cloak run``, or None when
+    it names no placeholder (or there is no bash to run it with)."""
+    if os.name == "nt" or not placeholder_names(command) or unwrap_cloak_run(command) != command:
+        return None
+    return shlex.join([sys.executable, *_CLOAK_RUN_ARGV, command])
+
+
+def unwrap_cloak_run(command: str) -> str:
+    """The command the agent asked for, if ``command`` is exactly
+    :func:`cloak_run_wrap`'s rewrite of it by this interpreter. Anything else
+    comes back unchanged: a look-alike naming another program is judged whole."""
+    try:
+        words = shlex.split(command or "")
+    except ValueError:
+        return command
+    if (len(words) == len(_CLOAK_RUN_ARGV) + 2 and words[0] == sys.executable
+            and tuple(words[1:-1]) == _CLOAK_RUN_ARGV):
+        return words[-1]
+    return command
+
+
 def placeholder_names(text: str) -> List[str]:
     """Return unique placeholder names in encounter order."""
     seen = set()

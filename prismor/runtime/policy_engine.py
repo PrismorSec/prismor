@@ -2872,6 +2872,14 @@ class PolicyEngine:
                 _wpath = str(event.get("path") or "")
                 context_inert = _throwaway_config_path(_wpath, {}, self.workspace)
 
+            # `prismor check "<cmd>"` only evaluates its argument. A match in it
+            # is the thing being checked, not this session's activity; recording
+            # it put CRITICAL findings on sessions that ran nothing.
+            if context_inert and event_type == "shell":
+                from prismor.runtime.egress import _only_prismor_dry_runs
+                if _only_prismor_dry_runs(str(event.get("command") or "")):
+                    continue
+
             finding_id = f"{rule.id}-{index}"
             prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
 
