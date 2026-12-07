@@ -6,7 +6,7 @@ name: System install e2e
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
     paths: ["prismor/runtime/**", "scripts/e2e/system_install/**", ".github/workflows/system-install-e2e.yml"]
   pull_request:
     paths: ["prismor/runtime/**", "scripts/e2e/system_install/**", ".github/workflows/system-install-e2e.yml"]
