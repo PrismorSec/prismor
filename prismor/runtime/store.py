@@ -1281,6 +1281,23 @@ _ENFORCED_SQL = (
 )
 
 
+# A hooked agent stores both phases of a tool call -- the pre-call row and the
+# post-call row -- with the same type and text, so counting rows counts every
+# call twice. Count a post-call row only for a session with no pre-call rows
+# (an agent that only reports after the fact). Needs alias `e` for events.
+# ponytail: a post row whose own pre row was lost still drops out; match on
+# tool_use_id if that ever shows up in the numbers.
+_POST_HOOK_EVENTS = ("PostToolUse", "PostToolUseFailure", "postToolUse", "AfterTool",
+                     "afterShellExecution", "afterMCPExecution")
+_PRE_HOOK_EVENTS = ("PreToolUse", "preToolUse", "BeforeTool",
+                    "beforeShellExecution", "beforeMCPExecution")
+_ONE_ROW_PER_CALL_SQL = (
+    "(COALESCE(e.agent_event, '') NOT IN ({post}) OR NOT EXISTS ("
+    "SELECT 1 FROM events pre WHERE pre.session_id = e.session_id "
+    "AND pre.agent_event IN ({pre})))"
+).format(post=", ".join(f"'{x}'" for x in _POST_HOOK_EVENTS),
+         pre=", ".join(f"'{x}'" for x in _PRE_HOOK_EVENTS))
+
 def persist_runtime_findings(
     workspace: Path,
     session_id: str,
@@ -1915,14 +1932,15 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             active_prev += (row[0] or 0)
 
             row = conn.execute(
-                "SELECT COUNT(*) FROM events WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)",
+                f"SELECT COUNT(*) FROM events e WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
+                f"AND {_ONE_ROW_PER_CALL_SQL}",  # module constant  # nosec B608
                 (f"-{hours} hours",),
             ).fetchone()
             tool_calls_24h += (row[0] or 0)
 
             row = conn.execute(
-                "SELECT COUNT(*) FROM events WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
-                "AND ts < datetime('now', ?)",
+                f"SELECT COUNT(*) FROM events e WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
+                f"AND ts < datetime('now', ?) AND {_ONE_ROW_PER_CALL_SQL}",  # module constant  # nosec B608
                 (f"-{hours * 2} hours", f"-{hours} hours"),
             ).fetchone()
             tool_calls_prev += (row[0] or 0)
@@ -2598,7 +2616,7 @@ FROM (
            (SELECT COUNT(*) FROM events e2
              WHERE e2.session_id = e.session_id AND e2.id < e.id) AS rn
     FROM events e INDEXED BY idx_events_ts
-    WHERE e.ts >= ?
+    WHERE e.ts >= ? AND """ + _ONE_ROW_PER_CALL_SQL + """
       AND ((e.url_text IS NOT NULL AND e.url_text != '')
        OR e.command_text LIKE '%://%' OR e.command_text LIKE '%curl%'
        OR e.command_text LIKE '%wget%' OR e.command_text LIKE '%git %'
@@ -2703,8 +2721,8 @@ _PKG_NAME_RE = re.compile(r"^(?:@[a-z0-9._-]+/)?[A-Za-z][A-Za-z0-9._-]{1,100}$")
 # order for the ORDER BY and reads the whole table (8s vs 1.6s on a 3GB store).
 _DEP_SQL = """
     SELECT session_id, ts, raw_json, command_text, url_text
-    FROM events INDEXED BY idx_events_ts
-    WHERE ts >= ? AND (
+    FROM events e INDEXED BY idx_events_ts
+    WHERE ts >= ? AND """ + _ONE_ROW_PER_CALL_SQL + """ AND (
         raw_json LIKE '%mcp__%' OR raw_json LIKE '%"Skill"%'
         OR command_text LIKE '%@@SECRET:%' OR url_text LIKE '%@@SECRET:%'
         OR command_text LIKE '%install%' OR command_text LIKE '%add %'
