@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **`prismor analyze` on a saved session counts each tool call's findings once.** A call's Pre and Post events were paired only in the live shape (`agent_event`); sessions read back from the store use `agentEvent`, so every finding was listed twice and the risk score doubled.
 - **`prismor help` groups every command.** `traces, explain, rca, blame, friction, report-fp, rate, spend, acp, hosted-proxy, copilot-studio, chatgpt-logs, system-sync` fell into "Other". `prismor pause --indefinite` is the spelling for a pause with no expiry; `pause-hard` still works as a hidden alias and is no longer confused with `pause --hard` (which lifts floor rules). `session share` and `logout` (which also undoes `login`) say so in their help; docs no longer point at the deprecated `info` and `serve`.
 - **`--workspace X` works after any subcommand.** `prismor sandbox status --workspace X`, `attest coverage --workspace X`, `setup ... --workspace X` and others exited with the whole top-level usage, while `sandbox on --workspace X` worked. Every command resolves `--workspace` the same way now.
 - **`prismor supplychain harden --help` prints help instead of hardening the project.** Bare `prismor inference-hook` prints help instead of crashing, and `prismor policy edit` without a terminal says it needs one instead of a termios traceback. The supplychain help lists every package manager it accepts (bun, poetry, bundle, mvn were missing), and a missing package manager no longer refers to scoring that never ran.
