@@ -3906,8 +3906,8 @@ def _normalize_opencode(payload: Dict[str, Any], session_id: str,
         # A call the plugin already rewrote to resolve placeholders (a
         # double install's second hook, or the post-call payload) is judged
         # as the command the agent asked for, not Prismor's runner.
-        from prismor.runtime.cloaking.runtime import unwrap_cloak_run
-        event["command"] = unwrap_cloak_run(str(event.get("command") or ""))
+        from prismor.runtime.cloaking.runtime import unwrap_decloak_exec
+        event["command"] = unwrap_decloak_exec(str(event.get("command") or ""))
     if workspace is None or event.get("type") != "tool_result":
         return event
     mcp_name = opencode_mcp_tool_name(str(payload.get("toolName") or ""), workspace)

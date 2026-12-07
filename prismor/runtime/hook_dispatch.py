@@ -1506,9 +1506,10 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
     # On Claude with the cloak hook installed, decloak.sh does the wrap
     # (sandbox.hand_off_to_decloak): two hooks rewriting one call race.
     # OpenCode has no decloak shell hook: a shell call naming a secret
-    # placeholder is rewritten to run through `prismor cloak run`, which fills
-    # it in a subprocess and scrubs what it prints. That runner reads the
-    # vault, so it goes outside the sandbox's runner, never inside it.
+    # placeholder is rewritten to run through decloak-exec.sh, the resolver
+    # Claude's hook uses, which fills it as a quoted variable reference; the
+    # post-call hook masks the output. The resolver reads the vault, so it
+    # goes outside the sandbox's runner, never inside it.
     def _opencode_cloak(_ti: Any) -> Optional[Dict[str, Any]]:
         if not (args.agent == "opencode" and _hook_event == "PreToolUse"
                 and event.get("type") == "shell" and _hook_claimed
@@ -1516,8 +1517,8 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             return None
         if not isinstance(_ti, dict) or not isinstance(_ti.get("command"), str):
             return None
-        from prismor.runtime.cloaking.runtime import cloak_run_wrap
-        _wrapped = cloak_run_wrap(_ti["command"])
+        from prismor.runtime.cloaking.runtime import decloak_exec_wrap
+        _wrapped = decloak_exec_wrap(_ti["command"])
         return {**_ti, "command": _wrapped} if _wrapped else None
 
     _cloak_handled = False

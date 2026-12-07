@@ -2690,7 +2690,7 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         from prismor.runtime.hooks import opencode_cloak_state
         _oc = opencode_cloak_state(workspace)
         if _oc == "masks":
-            print(f"  {_color('OpenCode:', _GREEN)}    masked by the Prismor plugin (output scrub; placeholders run via `prismor cloak run`)")
+            print(f"  {_color('OpenCode:', _GREEN)}    masked by the Prismor plugin (output scrub; placeholders resolve in the child shell)")
         elif _oc == "old":
             print(f"  {_color('OpenCode:', _GREEN)}    {_color('plugin predates masking', _YELLOW)}; re-run `prismor install-hooks --agent opencode`")
         print(f"  {_color('Secrets dir:', _GREEN)} {result.get('secretsDir', h_result.get('secretsDir', str(Path.home() / '.prismor' / 'secrets')))}")
@@ -6531,7 +6531,7 @@ def _print_status_overview(workspace: Path) -> None:
             cloak_state = "installed for Claude Code" + ("" if _cl_scopes == ["project"] else
                                          " (global)" if _cl_scopes == ["user"] else " (project + global)")
         else:
-            cloak_state = "not installed"
+            cloak_state = "not installed for Claude Code"
         cloak_secret_count = len(list_secrets())
     except Exception:
         cloak_state = "not installed"

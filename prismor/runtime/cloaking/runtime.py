@@ -102,31 +102,37 @@ def unwrap_decloak(command: str) -> str:
 
 
 # How an agent whose hook can rewrite a call but has no decloak shell hook
-# (OpenCode's plugin) runs a command that names secrets: `prismor cloak run`
-# fills the placeholders in a subprocess and scrubs what it prints, so the
-# real value is never in the call's arguments or its output.
-_CLOAK_RUN_ARGV = ("-m", "prismor.runtime.immunity_cli", "cloak", "run", "--", "bash", "-c")
+# (OpenCode's plugin) runs a command that names secrets: the same resolver
+# Claude Code's decloak hook uses. It turns each placeholder into a quoted
+# reference to a non-exported shell variable, so a value is never parsed as
+# shell text: `cloak run -- bash -c` pasted it in, which dropped a backslash
+# (the mangled value then escaped output masking) and would have executed a
+# `$(...)` inside one. The call's arguments keep the placeholders; the output
+# is masked by the post-call hook.
+_DECLOAK_EXEC = Path(__file__).resolve().parent / "hooks" / "decloak-exec.sh"
+_DIR_ENV, _CMD_ENV = "PRISMOR_SECRETS_DIR=", "PRISMOR_CLOAK_CMD="
 
 
-def cloak_run_wrap(command: str) -> Optional[str]:
-    """``command`` rewritten to run through ``prismor cloak run``, or None when
-    it names no placeholder (or there is no bash to run it with)."""
-    if os.name == "nt" or not placeholder_names(command) or unwrap_cloak_run(command) != command:
+def decloak_exec_wrap(command: str) -> Optional[str]:
+    """``command`` rewritten to resolve its placeholders in decloak-exec.sh, or
+    None when it names none (or there is no bash to run it with)."""
+    if os.name == "nt" or not placeholder_names(command) or unwrap_decloak_exec(command) != command:
         return None
-    return shlex.join([sys.executable, *_CLOAK_RUN_ARGV, command])
+    return (f"{_DIR_ENV}{shlex.quote(str(secrets_dir()))} {_CMD_ENV}{shlex.quote(command)} "
+            f"bash {shlex.quote(str(_DECLOAK_EXEC))}")
 
 
-def unwrap_cloak_run(command: str) -> str:
+def unwrap_decloak_exec(command: str) -> str:
     """The command the agent asked for, if ``command`` is exactly
-    :func:`cloak_run_wrap`'s rewrite of it by this interpreter. Anything else
-    comes back unchanged: a look-alike naming another program is judged whole."""
+    :func:`decloak_exec_wrap`'s rewrite of it. Anything else comes back
+    unchanged: a look-alike naming another script is judged whole."""
     try:
         words = shlex.split(command or "")
     except ValueError:
         return command
-    if (len(words) == len(_CLOAK_RUN_ARGV) + 2 and words[0] == sys.executable
-            and tuple(words[1:-1]) == _CLOAK_RUN_ARGV):
-        return words[-1]
+    if (len(words) == 4 and words[0].startswith(_DIR_ENV) and words[1].startswith(_CMD_ENV)
+            and words[2] == "bash" and words[3] == str(_DECLOAK_EXEC)):
+        return words[1][len(_CMD_ENV):]
     return command
 
 

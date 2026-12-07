@@ -249,6 +249,16 @@ def _check_policy(workspace: Path) -> List[AuditFinding]:
     return findings
 
 
+def _claude_present(workspace: Path) -> bool:
+    """Claude Code is installed or configured here (Prismor's own skill files
+    in .claude/ do not count)."""
+    try:
+        from prismor.runtime.setup_wizard import _detect_agents
+        return bool(_detect_agents(workspace).get("claude"))
+    except Exception:
+        return True
+
+
 def _check_cloaking(workspace: Path) -> List[AuditFinding]:
     """Check cloaking hook installation and secret registration."""
     findings: List[AuditFinding] = []
@@ -280,6 +290,8 @@ def _check_cloaking(workspace: Path) -> List[AuditFinding]:
             message="Claude Code cloaking hooks not installed — they are shell scripts and need Git Bash or sh on PATH "
                     "(not found), so `audit --fix` does not write them on this machine",
         ))
+    elif not result["installed"] and not _claude_present(workspace):
+        pass  # no Claude Code here: its cloak hooks guard nothing (an opencode-only setup)
     elif not result["installed"]:
         def _fix_install_cloak() -> str:
             from prismor.runtime.cloaking import install as cloak_install

@@ -1307,7 +1307,8 @@ def mirror_status(workspace: Path) -> int:
             configured = True
             how = "prismor mirror on" if rec else "by hand"
             mode = (rec or {}).get("mode") or "?"
-            print(f"  {_c('Claude Code', _DIM)}   server {', '.join(names) or (rec or {}).get('server')}"
+            label = {"opencode": "OpenCode   "}.get((rec or {}).get("agent"), "Claude Code")
+            print(f"  {_c(label, _DIM)}   server {', '.join(names) or (rec or {}).get('server')}"
                   f" · {mode} mode · {how}")
             if rec and rec.get("deny_added"):
                 print(f"  {_c('natives off', _DIM)}   {', '.join(rec['deny_added'])}")

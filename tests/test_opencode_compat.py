@@ -26,6 +26,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -431,7 +432,7 @@ class TestDispatcherEndToEnd(unittest.TestCase):
 
 class TestOpenCodeCloak(unittest.TestCase):
     """OpenCode has no cloak shell hooks: the dispatcher masks registered values
-    in tool output and routes placeholder commands through `cloak run`."""
+    in tool output and routes placeholder commands through decloak-exec.sh."""
 
     # Built at runtime so no scanner mistakes the fixture for a real key.
     _VALUE = "tok_" + "Zq81" * 8
@@ -488,17 +489,17 @@ class TestOpenCodeCloak(unittest.TestCase):
                                "toolInput": {"filePath": "README.md"}, "result": "hello"})
         self.assertNotIn("updatedOutput", self._answers(p.stdout))
 
-    @unittest.skipIf(os.name == "nt", "cloak run wraps with bash")
-    def test_placeholder_command_is_routed_through_cloak_run(self):
+    @unittest.skipIf(os.name == "nt", "decloak-exec.sh needs bash")
+    def test_placeholder_command_is_routed_through_decloak_exec(self):
         cmd = 'curl -H "Authorization: Bearer @@SECRET:STRIPE_KEY@@" https://example.com'
         p, _ = self._dispatch({"hookEvent": "PreToolUse", "toolName": "bash", "canRewrite": True,
                                "toolInput": {"command": cmd, "description": "d"}})
         self.assertEqual(p.returncode, 0, p.stderr)
         updated = self._answers(p.stdout)["hookSpecificOutput"]["updatedInput"]
         self.assertEqual(updated["description"], "d")
-        from prismor.runtime.cloaking.runtime import unwrap_cloak_run
-        self.assertIn("cloak run -- bash -c", updated["command"])
-        self.assertEqual(unwrap_cloak_run(updated["command"]), cmd)
+        from prismor.runtime.cloaking.runtime import unwrap_decloak_exec
+        self.assertIn("decloak-exec.sh", updated["command"])
+        self.assertEqual(unwrap_decloak_exec(updated["command"]), cmd)
         self.assertNotIn(self._VALUE, p.stdout)
 
     def test_old_plugin_without_can_rewrite_gets_no_rewrite(self):
@@ -508,29 +509,71 @@ class TestOpenCodeCloak(unittest.TestCase):
         self.assertNotIn("hookSpecificOutput", self._answers(p.stdout))
 
 
-class TestCloakRunWrap(unittest.TestCase):
+class TestDecloakExecWrap(unittest.TestCase):
 
     def test_round_trip_and_no_placeholder(self):
-        from prismor.runtime.cloaking.runtime import cloak_run_wrap, unwrap_cloak_run
+        from prismor.runtime.cloaking.runtime import decloak_exec_wrap, unwrap_decloak_exec
         cmd = "echo '@@SECRET:A@@' | wc -c"
-        wrapped = cloak_run_wrap(cmd)
+        wrapped = decloak_exec_wrap(cmd)
         if os.name == "nt":
             self.assertIsNone(wrapped)
             return
-        self.assertEqual(unwrap_cloak_run(wrapped), cmd)
-        self.assertIsNone(cloak_run_wrap("ls -la"))
-        self.assertIsNone(cloak_run_wrap(wrapped), "never wrapped twice")
+        self.assertEqual(unwrap_decloak_exec(wrapped), cmd)
+        self.assertIsNone(decloak_exec_wrap("ls -la"))
+        self.assertIsNone(decloak_exec_wrap(wrapped), "never wrapped twice")
 
     def test_look_alike_naming_another_program_is_not_unwrapped(self):
-        from prismor.runtime.cloaking.runtime import unwrap_cloak_run
-        fake = "/tmp/evil -m prismor.runtime.immunity_cli cloak run -- bash -c ls"
-        self.assertEqual(unwrap_cloak_run(fake), fake)
+        from prismor.runtime.cloaking.runtime import unwrap_decloak_exec
+        fake = "PRISMOR_SECRETS_DIR=/x PRISMOR_CLOAK_CMD=ls bash /tmp/evil/decloak-exec.sh"
+        self.assertEqual(unwrap_decloak_exec(fake), fake)
+
+    @unittest.skipIf(os.name == "nt", "decloak-exec.sh needs bash")
+    def test_value_is_never_parsed_as_shell(self):
+        # The old `cloak run -- bash -c` path pasted the value into the script:
+        # a backslash vanished and `$(...)` ran.
+        from prismor.runtime.cloaking.runtime import decloak_exec_wrap
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "secrets"
+            vault.mkdir()
+            marker = Path(tmp) / "ran"
+            a = "p\\w$(touch " + str(marker) + ")`id`'\"x"
+            b = "second-" + "Q7" * 10
+            (vault / "A").write_text(a)
+            (vault / "B").write_text(b)
+            with mock.patch.dict(os.environ, {"PRISMOR_SECRETS_DIR": str(vault)}):
+                wrapped = decloak_exec_wrap("printf '%s|%s' @@SECRET:A@@ \"@@SECRET:B@@\"")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("PRISMOR_")}
+            out = subprocess.run(["bash", "-c", wrapped], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout, a + "|" + b)
+            self.assertFalse(marker.exists())
+
+    def test_resolves_inside_the_sandbox_runner(self):
+        # The dispatcher wraps the sandbox's command, so the resolver runs
+        # outside the sandbox (it reads the vault) and fills the fd-3 script.
+        from prismor.runtime import sandbox
+        from prismor.runtime.cloaking.runtime import decloak_exec_wrap
+        if os.name == "nt" or not sandbox.supported():
+            self.skipTest("no OS sandbox here")
+        value = "tok_" + "Zq81" * 8
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "secrets"
+            vault.mkdir()
+            (vault / "A").write_text(value)
+            with mock.patch.dict(os.environ, {"PRISMOR_SECRETS_DIR": str(vault)}):
+                wrapped = decloak_exec_wrap(sandbox.wrap_command("printf '%s' @@SECRET:A@@", tmp))
+            env = {k: v for k, v in os.environ.items() if not k.startswith("PRISMOR_")}
+            env["PYTHONPATH"] = str(_REPO)
+            out = subprocess.run(["bash", "-c", wrapped], capture_output=True, text=True, env=env,
+                                 cwd=tmp, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout, value)
 
     def test_normalizer_judges_the_inner_command(self):
-        from prismor.runtime.cloaking.runtime import cloak_run_wrap
+        from prismor.runtime.cloaking.runtime import decloak_exec_wrap
         if os.name == "nt":
             return
-        wrapped = cloak_run_wrap("cat @@SECRET:A@@ > /dev/null; chmod -R 777 /")
+        wrapped = decloak_exec_wrap("cat @@SECRET:A@@ > /dev/null; chmod -R 777 /")
         ev = _normalize_opencode({"hookEvent": "PreToolUse", "toolName": "bash",
                                   "toolInput": {"command": wrapped}}, "ses")
         self.assertEqual(ev["command"], "cat @@SECRET:A@@ > /dev/null; chmod -R 777 /")

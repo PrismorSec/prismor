@@ -31,6 +31,7 @@ if [[ -d "$SECRETS_DIR/.meta/agents" && "$cmd" == *"@@SECRET:"* ]]; then
   elif [[ -n "${CODEX_THREAD_ID:-}${CODEX_SANDBOX:-}" ]]; then _kind=codex
   elif [[ -n "${CURSOR_AGENT:-}" ]]; then _kind=cursor
   elif [[ -n "${GEMINI_CLI:-}" ]]; then _kind=gemini
+  elif [[ -n "${OPENCODE:-}" ]]; then _kind=opencode
   fi
   _rest="$cmd"
   while [[ "$_rest" =~ @@SECRET:([a-zA-Z0-9_-]+)@@ ]]; do

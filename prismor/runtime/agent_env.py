@@ -20,7 +20,7 @@ def running_under_agent() -> bool:
 # Marker -> the agent name the store and dashboard use. Keep in step with
 # the same list in cloaking/hooks/decloak-exec.sh.
 _AGENT_NAMES = (("CLAUDECODE", "claude"), ("CODEX_THREAD_ID", "codex"), ("CODEX_SANDBOX", "codex"),
-                ("CURSOR_AGENT", "cursor"), ("GEMINI_CLI", "gemini"))
+                ("CURSOR_AGENT", "cursor"), ("GEMINI_CLI", "gemini"), ("OPENCODE", "opencode"))
 
 
 def caller_agents() -> list:
