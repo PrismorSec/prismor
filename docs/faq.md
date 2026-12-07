@@ -117,6 +117,18 @@ prismor mirror off
 prismor mcp-gateway uninstall
 ```
 
+Delete `~/.prismor` only after no agent config calls it. Hooks run
+`~/.prismor/hook-dispatch.py`, and when that file is gone Python exits with
+code 2, which Claude Code reads as "block": every prompt is refused with
+`can't open file ... hook-dispatch.py`. The usual cause is a repo with project
+hooks that was missed. To recover, run
+`prismor uninstall-hooks --scope project --agent all` in that repo, or, if the
+package is already gone, delete the entries that mention `hook-dispatch.py`
+from its agent config (`.claude/settings.json` for Claude Code).
+
+Removing only the package does not block anything: the leftover hooks report
+that the call was not screened and let it run.
+
 To also remove org enrollment, local state, and the CLI package:
 
 ```bash
