@@ -4461,7 +4461,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     <div class="ref-card"><div class="ref-card-h"><i class="ref-dot blue"></i><span>Agents</span></div><div class="ref-big" id="agStatAll">-</div><div class="ref-delta" id="agStatAllSub">&nbsp;</div></div>
     <div class="ref-card"><div class="ref-card-h"><i class="ref-dot ok"></i><span>Enabled</span></div><div class="ref-big" id="agStatOn">-</div><div class="ref-delta">allowed to run</div></div>
     <div class="ref-card"><div class="ref-card-h"><i class="ref-dot bad"></i><span title="Kill switch is on: every tool call is denied">Switched off</span></div><div class="ref-big" id="agStatOff">-</div><div class="ref-delta">every call denied</div></div>
-    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot warn"></i><span>Calls blocked</span></div><div class="ref-big" id="agStatBlocked">-</div><div class="ref-delta" id="agStatBlockedSub">&nbsp;</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot warn"></i><span title="Sessions in this window with at least one rule match">Sessions flagged</span></div><div class="ref-big" id="agStatBlocked">-</div><div class="ref-delta" id="agStatBlockedSub">&nbsp;</div></div>
   </div>
   <div class="ov-toolbar">
     <div class="ov-title">All agents <span class="ov-chip" id="agentsCount"></span></div>
@@ -4474,7 +4474,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     <table>
       <thead><tr>
         <th>Agent</th><th>Status</th><th>Mode</th>
-        <th title="Tool calls in the top-bar window">Calls</th><th title="Calls a rule stopped in the window">Blocked</th><th>Last seen</th>
+        <th title="Sessions in the top-bar window">Sessions</th><th title="Sessions in the window with at least one rule match">Flagged</th><th>Last seen</th>
         <th class="right" title="Off = kill switch: every tool call denied">Enabled</th>
       </tr></thead>
       <tbody id="agentsBody"><tr><td colspan="7" class="empty">Loading agents…</td></tr></tbody>
@@ -8054,8 +8054,8 @@ function renderAgentHero(agentName){
     sub.textContent = (a.framework && a.framework!==a.name ? a.framework+' · ' : '') +
       'mode: ' + (a.mode||'inherit') + ' · last seen ' + fmtLastSeen(a.last_seen);
     stats.innerHTML =
-      agentStat('Calls · ' + windowDays() + 'd', fmtNum(a.total_calls||0), 'blue') +
-      agentStat('Calls blocked', fmtNum(a.blocked_calls||0), 'bad', a.total_calls ? (Math.round((a.blocked_calls||0)/a.total_calls*1000)/10) + '% of calls' : '') +
+      agentStat('Sessions · ' + windowDays() + 'd', fmtNum(a.total_calls||0), 'blue') +
+      agentStat('Sessions flagged', fmtNum(a.blocked_calls||0), 'bad', a.total_calls ? (Math.round((a.blocked_calls||0)/a.total_calls*1000)/10) + '% of sessions' : '') +
       agentStat('Sessions', fmtNum(sessions.length), 'ok', 'recorded for this agent') +
       agentStat('Findings', fmtNum(findings), 'warn', 'rule matches across sessions');
     const sw = document.getElementById('agentHeroSwitch');
@@ -9976,7 +9976,7 @@ function renderAgents(data) {
   setT('agStatAll', fmtNum(all.length)); setT('agStatAllSub', fmtNum(all.length - idle) + ' active in this window');
   setT('agStatOn', fmtNum(all.filter(a => a.enabled).length)); setT('agStatOff', fmtNum(all.filter(a => !a.enabled).length));
   const totCalls = sum(all, 'total_calls'), totBlocked = sum(all, 'blocked_calls');
-  setT('agStatBlocked', fmtNum(totBlocked)); setT('agStatBlockedSub', totCalls ? (Math.round(totBlocked / totCalls * 1000) / 10) + '% of ' + fmtNum(totCalls) + ' calls' : ' ');
+  setT('agStatBlocked', fmtNum(totBlocked)); setT('agStatBlockedSub', totCalls ? (Math.round(totBlocked / totCalls * 1000) / 10) + '% of ' + fmtNum(totCalls) + ' sessions' : ' ');
   setT('agentsCount', fmtNum(shown.length) + (_showIdleAgents ? ' registered' : ' active'));
   const ib = document.getElementById('agentsIdleBtn'); if (ib) { ib.hidden = !idle && !_showIdleAgents; ib.textContent = _showIdleAgents ? 'Hide idle' : 'Show ' + idle + ' idle'; }
   const tbody = document.getElementById('agentsBody');
