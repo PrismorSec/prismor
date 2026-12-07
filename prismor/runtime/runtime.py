@@ -1326,6 +1326,17 @@ def evaluate_tool_call(
     if _cuts:
         findings.extend(payload_bounds.findings_for(_cuts, session_id, _session_seq))
 
+    # Second check (settings.second_check, off by default): when only pattern
+    # rules would block this call, a judge the owner runs locally may quiet
+    # them. Last, so it sees every finding and can never hide one it may not.
+    if getattr(engine, "second_check", None):
+        try:
+            from prismor.runtime import second_check as _second_check
+            findings = _second_check.apply(findings, event, engine.second_check,
+                                           agent=agent, session_id=session_id)
+        except Exception as exc:
+            sys.stderr.write(f"[prismor] second check error, the block stays: {exc}\n")
+
     _eval_ms = int((time.perf_counter() - _guard_t0) * 1000)
     perf.lap("scoped_iam_learning")
 

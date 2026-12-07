@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Added
+- **Second check: a judge you run locally can quiet a pattern-rule block.** With `settings.second_check.enabled: true` in your user policy, a call that only pattern rules would block is sent to a judge on `second-check.sock` in the Prismor home. `{"quiet": true}` turns those findings into recorded observe findings; any other answer, no answer in 3 seconds or no socket leaves the block. It never adds a block and never touches self-protection, agent-control, org decisions, limits or non-pattern findings; safety-floor rules need `floor: true`. A project policy file cannot turn it on, and an enrolled device needs the org policy to. Off by default; Prismor ships no judge. See [Second check](docs/second-check.md).
+
 ## [1.85.0] — 2026-12-07
 
 ### Fixed
