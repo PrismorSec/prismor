@@ -110,3 +110,27 @@ def test_a_cached_verdict_still_decides_when_no_time_is_left(tmp_path, monkeypat
     monkeypatch.setattr(hook_failclosed, "_DEADLINE", time.monotonic() + 1.0)
     assert layer() is None           # no time left: the cached verdict still decides
     assert runs.read_text().count("run") == 1
+
+
+def test_only_the_newest_event_looks_up_packages(tmp_path, monkeypatch):
+    # Registry lookups take seconds each. A backlog of installs outran the hook
+    # budget on every later call, the sidecar never advanced, and a real session
+    # was refused for two days.
+    import json
+    from supplychain.ecosystems import metadata
+    from prismor.runtime.store import session_log_path
+    looked_up = []
+
+    def fetch(spec, ecosystem):
+        looked_up.append(spec.name)
+        raise OSError("registry unreachable")
+    monkeypatch.setattr(metadata, "fetch_metadata", fetch)
+    events = [{"type": "shell", "agent_event": "PreToolUse", "command": f"pip install {name}==1.0.0",
+               "metadata": {"tool_name": "Bash"}} for name in ("backlogpkg", "livepkg")]
+
+    analysis = analyze_session_incremental(events, repo_root=tmp_path, workspace=tmp_path, session_id="pkg-backlog")
+
+    assert looked_up == ["livepkg"]
+    assert [f["eventIndex"] for f in analysis["findings"] if f["ruleId"] == "pkg-install-vulnerable-version"] == [1]
+    sidecar = session_log_path(tmp_path, "pkg-backlog").with_suffix(".analysis.json")
+    assert json.loads(sidecar.read_text())["events"] == 2

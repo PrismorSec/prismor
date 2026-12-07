@@ -4111,6 +4111,13 @@ class PolicyEngine:
             "source": _event_source(event),
         }
 
+    # Set by analyze_events while it replays events an earlier hook call never
+    # got to (it timed out, or a parallel call decided them). Nothing can block
+    # them now, so registry lookups are skipped: each costs seconds, and a
+    # backlog of installs otherwise outran the hook budget on every later call
+    # in the session, which never saved its progress and refused them all.
+    backlog = False
+
     def _score_package(
         self,
         spec: Any,
@@ -4342,6 +4349,8 @@ class PolicyEngine:
                      index: int, session_id: str, checked: int = 0) -> List[Dict[str, Any]]:
         """Score up to the per-command cap, then refuse each remaining package:
         an unchecked package is not a clean one."""
+        if self.backlog:
+            return []
         cap = _SUPPLY_CHAIN_MAX_PACKAGES_PER_COMMAND
         findings: List[Dict[str, Any]] = []
         for spec in specs:
