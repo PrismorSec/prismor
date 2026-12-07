@@ -1753,6 +1753,14 @@ rules:
       - '(^|[;&|`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+cloak[ \t]+hosts[ \t]+\S+[ \t]+[^;&|\n\s]'
       - '\bpython[0-9.]*[ \t]+(-\S+[ \t]+)*-m[ \t]+prismor\.\S+[ \t]+cloak[ \t]+hosts[ \t]+\S+[ \t]+[^;&|\n\s]'
       - '\b(ba|z|k|da)?sh[ \t]+(-\S+[ \t]+)*-c[ \t]+[''"]?[ \t]*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+cloak[ \t]+hosts\b'
+      # Turning cloaking off is the same call as `prismor uninstall`: removing
+      # the hooks, reinstalling them without a guard, or deleting a vaulted
+      # value (which stops it being scrubbed and read-guarded). Sweep's purge
+      # and clean destroy secrets and transcripts with no way back. A person
+      # runs these, or opens an unlock window first.
+      - '(^|[;&|`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(cloak[ \t]+(uninstall|remove)\b|cloak[ \t]+install\b[^;&|\n]*[ \t]--no-\S*guard\b|sweep\b[^;&|\n]*[ \t]--(purge|clean)\b)(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '\bpython[0-9.]*[ \t]+(-\S+[ \t]+)*-m[ \t]+prismor\.\S+[ \t]+(cloak[ \t]+(uninstall|remove)\b|cloak[ \t]+install\b[^;&|\n]*[ \t]--no-\S*guard\b|sweep\b[^;&|\n]*[ \t]--(purge|clean)\b)'
+      - '\b(ba|z|k|da)?sh[ \t]+(-\S+[ \t]+)*-c[ \t]+[''"]?[ \t]*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(cloak[ \t]+(uninstall|remove)\b|cloak[ \t]+install\b[^;&|\n]*[ \t]--no-\S*guard\b|sweep\b[^;&|\n]*[ \t]--(purge|clean)\b)'
       # The unlock credential and grant. Reads matter as much as writes: the
       # credential file is what an offline guess would need, and the grant file
       # is what a forged window would be written to.
