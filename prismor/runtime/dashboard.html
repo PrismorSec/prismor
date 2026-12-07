@@ -11047,6 +11047,7 @@ document.getElementById('rulesSave').addEventListener('click', async () => {
         'status-ok'
       );
       renderRules();
+      loadRules(); loadPolicy();   // header totals and cards come from the server
     } else {
       setPolicySaveStatus('rulesSaveStatus', (result.error || 'Save failed'), 'status-err');
     }
@@ -11067,6 +11068,7 @@ document.getElementById('globalPolicySave').addEventListener('click', async () =
     });
     if (result.ok) {
       _globalPolicyOriginal = yaml;
+      loadPolicy();   // the header ("… governs") and cards reflect the new layer
       setPolicySaveStatus('globalPolicySaveStatus', 'Saved to ' + (result.path||''), 'status-ok');
     } else {
       setPolicySaveStatus('globalPolicySaveStatus', (result.error||'Save failed'), 'status-err');
@@ -11095,6 +11097,7 @@ document.getElementById('projectPolicySave').addEventListener('click', async () 
     });
     if (result.ok) {
       _projectPolicyOriginal = yaml;
+      loadPolicy();   // the header ("… governs") and cards reflect the new layer
       setPolicySaveStatus('projectPolicySaveStatus', 'Saved to ' + (result.path||''), 'status-ok');
     } else {
       setPolicySaveStatus('projectPolicySaveStatus', (result.error||'Save failed'), 'status-err');
