@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **`prismor sweep` finds secrets in agent transcripts without gitleaks, and in UTF-16 files with it.** The basic scanner skipped `.jsonl` and extensionless files, so it missed every Claude and Codex transcript; gitleaks does not decode UTF-16, so those files are now read by the built-in patterns too. The vault file is created `0600` instead of following the umask, and a new vault needs a passphrase of at least 8 characters, also from `PRISMOR_SWEEP_PASS`.
 - **`prismor sweep --restore` gives back the original file.** A secret that appeared more than once in a file stayed masked after the first copy was restored, and two keys of the same type and length could be put back in each other's place if the file was edited in between. Each occurrence now gets its own mask and vault entry, and restored entries leave the vault. `--clean` no longer says the deleted files can be restored.
 - **Base64 and hex output split across lines is scrubbed.** `base64` wraps at 76 columns, `xxd -p` at 60 and `od -tx1` spaces every byte, so the default output of those tools printed a secret over about 57 bytes. Values and their encoded forms are now matched with whitespace between their characters.
 - **An agent can no longer turn cloaking off or destroy secrets through the CLI.** `prismor cloak uninstall`, `cloak remove`, `cloak install --no-...-guard`, `prismor sweep --purge` and `sweep --clean` are now covered by `prismor-self-edit`, like `prismor uninstall-hooks`. Run them yourself, or open an unlock window first.
