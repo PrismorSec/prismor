@@ -492,6 +492,17 @@ def report_findings(findings: list[dict]) -> None:
             print(f"    {_c(f'...and {len(config) - 5} more', _DIM)}")
 
 
+def _plain_mask(secret: str) -> str:
+    return secret[:4] + "*" * (len(secret) - 4) if len(secret) > 8 else "*" * len(secret)
+
+
+def _unique_mask(secret: str) -> str:
+    """A mask only one vault entry owns, so restore puts each value back in its own place."""
+    import secrets as _secrets
+    head = secret[:4] if len(secret) > 8 else ""
+    return f"{head}****[prismor-sweep:{_secrets.token_hex(4)}]"
+
+
 def redact(findings: list[dict], passphrase: str, purge: bool = False) -> int:
     """Redact secrets in residue files. Returns count of redacted secrets.
 
@@ -532,18 +543,21 @@ def redact(findings: list[dict], passphrase: str, purge: bool = False) -> int:
             secret = finding["Secret"]
             if not secret or secret not in modified:
                 continue
-
-            # Build mask
-            if len(secret) > 8:
-                mask = secret[:4] + "*" * (len(secret) - 4)
-            else:
-                mask = "*" * len(secret)
-
-            # Record in vault before redacting
-            if not purge:
+            if purge:
+                redacted_count += modified.count(secret)
+                modified = modified.replace(secret, _plain_mask(secret))
+                continue
+            # One vault entry and one unique mask per occurrence: a shared mask
+            # (first 4 chars + stars) made restore put back only the first
+            # copy, and put the wrong key back when two same-length keys of
+            # one type were in the file and it was edited in between.
+            parts = modified.split(secret)
+            out = [parts[0]]
+            for part in parts[1:]:
+                mask = _unique_mask(secret)
                 vault_entries.append({
                     "file": filepath,
-                    "line": finding["StartLine"],
+                    "line": "".join(out).count("\n") + 1,
                     "col": finding["StartColumn"],
                     "end_col": finding["EndColumn"],
                     "secret": secret,
@@ -551,9 +565,9 @@ def redact(findings: list[dict], passphrase: str, purge: bool = False) -> int:
                     "rule": finding["RuleID"],
                     "redacted_at": now,
                 })
-
-            modified = modified.replace(secret, mask)
-            redacted_count += 1
+                out += [mask, part]
+                redacted_count += 1
+            modified = "".join(out)
 
         if modified != content:
             pending.append((filepath, modified, len(file_findings)))
@@ -597,10 +611,11 @@ def restore(passphrase: str, target_file: Optional[str] = None, all_entries: boo
         err("No vault found. Nothing to restore.")
         return 0
 
-    entries = _read_vault(passphrase)
-    if not entries:
+    all_vault = _read_vault(passphrase)
+    if not all_vault:
         ok("Vault is empty.")
         return 0
+    entries = all_vault
 
     # Filter entries
     if target_file:
@@ -617,8 +632,13 @@ def restore(passphrase: str, target_file: Optional[str] = None, all_entries: boo
         return 0
 
     restored = 0
+    done: list[int] = []
+    deleted_files: set[str] = set()
     for entry in entries:
         filepath = entry["file"]
+        if entry.get("action") == "deleted" or not entry.get("mask"):
+            deleted_files.add(filepath)
+            continue
         if not Path(filepath).exists():
             warn(f"File gone: {filepath}")
             continue
@@ -637,10 +657,20 @@ def restore(passphrase: str, target_file: Optional[str] = None, all_entries: boo
             short = filepath.replace(str(Path.home()), "~")
             print(f"  {_c('✓', _GREEN)} Restored {entry['rule']} in {_c(short, _DIM)}:{entry['line']}")
             restored += 1
+            done.append(id(entry))
+
+    for filepath in sorted(deleted_files):
+        short = filepath.replace(str(Path.home()), "~")
+        warn(f"{short} was deleted by --clean: its secrets are kept in the vault, but the file cannot be rebuilt.")
+
+    if done:
+        # A restored entry has nothing left to restore; keeping it made later
+        # restores report it again and the vault grow without bound.
+        _write_vault([e for e in all_vault if id(e) not in set(done)], passphrase)
 
     if restored:
         ok(f"Restored {restored} secret(s)")
-    else:
+    elif not deleted_files:
         warn("No masks found in files — secrets may have already been restored or files changed.")
 
     return restored
@@ -694,7 +724,7 @@ def clean(findings: list[dict], passphrase: str) -> int:
             warn(f"Cannot delete {filepath}: {e}")
 
     if deleted:
-        ok(f"Deleted {deleted} file(s). Secrets saved to vault before deletion.")
+        ok(f"Deleted {deleted} file(s). Their secret values are kept in the vault; the files themselves cannot be restored.")
 
     return deleted
 
