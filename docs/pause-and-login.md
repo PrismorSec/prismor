@@ -10,7 +10,7 @@ for the hosted judge.
 prismor pause                    # stop blocking for 24h, keep screening and logging
 prismor pause --for 2h --reason "release hotfix"
 prismor pause --hard             # also lift the floor rules (needs the unlock password)
-prismor pause-hard               # stop blocking until you run prismor resume
+prismor pause --indefinite       # stop blocking until you run prismor resume
 prismor resume                   # start blocking again
 ```
 
@@ -49,14 +49,14 @@ back on) while leaving the org pause intact.
 - `pause` auto-resumes after 24 hours, or after `--for` (`30m`, `2h`, `1d`). The
   expiry is checked on every hook call, so protection comes back even if nobody
   runs `prismor resume`.
-- `pause-hard` (with a hyphen) has no expiry — it lasts until `prismor resume`,
-  and **floor rules stay on**. To lift floor rules, use `prismor pause --hard`
-  (flag, always timed).
+- `pause --indefinite` has no expiry — it lasts until `prismor resume`,
+  and **floor rules stay on**. The older spelling `pause-hard` still works.
+  To lift floor rules, use `prismor pause --hard` (always timed).
 - `--reason` is shown in the console next to the device.
 - `prismor status` shows `Paused: yes` while a pause is active.
 - State lives in `~/.prismor/pause.json` (or `$PRISMOR_HOME/pause.json`).
 
-**Agents can't pause Prismor.** `prismor pause`, `pause-hard` and `resume` are
+**Agents can't pause Prismor.** `prismor pause` (any form) and `resume` are
 self-protected: an agent that runs them is blocked, unless you have opened an
 unlock window with `prismor unlock`. Run them yourself in a terminal.
 

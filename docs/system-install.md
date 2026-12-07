@@ -71,7 +71,7 @@ Once the marker exists, everything that could weaken screening is the admin's:
 - **Rule selection:** a user's `~/.prismor/policy.yaml` is ignored, and so is
   a repo's `.prismor/policy.yaml` (anyone can write one), unless the admin's
   policy sets `settings.allow_project_policy: true`.
-- **Pause, unlock, floor-off:** `prismor pause` / `pause-hard` / `resume` and
+- **Pause, unlock, floor-off:** `prismor pause` / `pause --indefinite` / `resume` and
   the unlock password are admin-only; an admin pause applies to every user.
 - **Per-agent mode:** a local `agents.yaml` can tighten an agent but can't
   switch it to `observe`.

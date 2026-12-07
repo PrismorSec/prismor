@@ -973,7 +973,11 @@ def _cmd_pause(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     if refused:
         print(refused)
         raise SystemExit(1)
-    hard = args.command == "pause-hard"
+    # `pause --indefinite` is the spelling; `pause-hard` stays as an alias.
+    hard = args.command == "pause-hard" or bool(getattr(args, "indefinite", False))
+    if hard and getattr(args, "duration", None):
+        print(f"  {_color('✗', _RED)} --for and --indefinite contradict each other; pick one.")
+        raise SystemExit(2)
     duration_s: Optional[int] = None
     raw_duration = getattr(args, "duration", None)
     if raw_duration:
@@ -4221,7 +4225,10 @@ def build_parser() -> argparse.ArgumentParser:
                                  help="Sessions teammates shared with you (needs `prismor login`)")
 
     # ── session ────────────────────────────────────────────────────────
-    session_parser = subparsers.add_parser("session", help="Show a specific session")
+    session_parser = subparsers.add_parser(
+        "session", help="Show a specific session; `session share [SESSION]` links it on the console",
+        description="Show one session. `prismor session share [SESSION] [--org | --with EMAILS]` "
+                    "shares it on the Prismor console (needs `prismor login`).")
     session_parser.add_argument("session_id_pos", nargs="?", help="Session ID to view (same as --session-id)")
     session_parser.add_argument("--workspace", help="Workspace path")
     session_parser.add_argument("--session-id", help="Session ID to view")
@@ -4704,22 +4711,23 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_parser.add_argument("--self-test", action="store_true",
                                help="Run recognized dispatchers with synthetic allow/block events in disposable state")
 
-    subparsers.add_parser("logout", help="Un-enroll this machine (remove device identity + cached remote policy)")
+    subparsers.add_parser("logout", help="Sign out / un-enroll this machine (undoes `login` or `enroll`: device identity + cached remote policy)")
 
-    pause_p = subparsers.add_parser("pause", help="Pause local ENFORCEMENT for 24h (observe mode stays on); use pause-hard to pause indefinitely")
+    pause_p = subparsers.add_parser("pause", help="Pause local ENFORCEMENT for 24h (observe mode stays on); --indefinite until `prismor resume`")
     pause_p.add_argument("--for", dest="duration", metavar="DURATION",
                          help="Auto-resume after this long, e.g. 30m, 2h, 1d (default: 24h)")
     pause_p.add_argument("--reason", help="Why you're pausing — shown in the console next to the device")
+    pause_p.add_argument("--indefinite", action="store_true",
+                         help="Stay paused until `prismor resume` (floor rules stay on). Same as the older `pause-hard`.")
     pause_p.add_argument("--hard", action="store_true",
                          help="Lift the floor rules too (destructive commands, secret exfiltration, ...), "
                               "except Prismor's self-protection. Needs a terminal and the unlock password.")
     pause_hard_p = subparsers.add_parser(
         "pause-hard",
-        help="Pause local ENFORCEMENT indefinitely until `prismor resume` "
-             "(floor rules stay on; use `prismor pause --hard` to lift floor rules)",
+        help="(alias of `pause --indefinite`) Pause local ENFORCEMENT until `prismor resume`",
     )
     pause_hard_p.add_argument("--reason", help="Why you're pausing — shown in the console next to the device")
-    subparsers.add_parser("resume", help="Resume enforcement after `prismor pause` / `prismor pause-hard`")
+    subparsers.add_parser("resume", help="Resume enforcement after `prismor pause`")
 
     unlock_p = subparsers.add_parser(
         "unlock",
