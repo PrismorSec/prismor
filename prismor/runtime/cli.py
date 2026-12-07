@@ -524,7 +524,17 @@ def _cmd_dashboard(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         )
     registered = list_registered_workspaces()
     if not registered:
+        # list_registered_workspaces skips workspaces with no DB yet, and the DB
+        # appears only on the first hooked tool call: right after install-hooks
+        # the old warning told people to run the command they had just run.
+        from prismor.runtime.store import _registry_path
+        try:
+            hooked = bool(json.loads(_registry_path().read_text(encoding="utf-8")))
+        except Exception:
+            hooked = False
         sys.stderr.write(
+            "[prismor] No activity recorded yet. It appears after an agent's first tool call in a hooked project.\n"
+            if hooked else
             "[prismor] Warning: no registered workspaces found.\n"
             "         Run 'prismor install-hooks' in a project first to collect data.\n"
         )
