@@ -4446,6 +4446,13 @@ def write_policy_layer(scope: str, content: str, workspace: Optional[Path] = Non
     else:
         return {"ok": False, "error": f"unknown scope: {scope}"}
 
+    # The engine skips a layer it cannot load and only says so on stderr, so a
+    # broken save would read "Saved" while the old policy kept applying.
+    from prismor.runtime.policy_engine import policy_layer_error
+    problem = policy_layer_error(content) if content.strip() else None
+    if problem:
+        return {"ok": False, "error": f"Not saved: the policy is invalid ({problem})"}
+
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
