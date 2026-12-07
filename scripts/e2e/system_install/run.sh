@@ -123,6 +123,8 @@ as_dev "$PRISMOR enroll-status" >/tmp/o 2>&1; [ $? -eq 0 ] && grep -q "system in
 run_claude "blocked while keyless"
 as_dev "$RT_PY -c \"from prismor.runtime import sinks; sinks.upload_telemetry([{'id':'e-dev','verdict':'blocked'}])\""
 [ -s "$DH/.prismor/telemetry-spool.jsonl" ] && ok "dev telemetry spooled" || bad "nothing spooled"
+# The warm hook server keeps its key and socket in dev's own home, where dev could forge it: it must stay off here.
+ls "$DH/.prismor"/hookd* >/dev/null 2>&1 && bad "warm hook server used on a system install: $(ls "$DH/.prismor"/hookd*)" || ok "no warm hook server on a system install"
 $PRISMOR system-sync || true
 grep -q "auth=Bearer prism_dev_FAK" /tmp/cp.log 2>/dev/null && ok "admin sync uploaded with the key" || { bad "control plane got nothing"; cat /tmp/cp.log 2>/dev/null; }
 [ ! -s "$DH/.prismor/telemetry-spool.jsonl" ] && ok "dev spool drained" || bad "spool not drained"
