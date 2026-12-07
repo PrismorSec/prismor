@@ -1,6 +1,18 @@
 ## [Unreleased]
 
 ### Fixed
+- **`prismor trail verify` no longer reports tampering on a busy machine.** It read the chain head first, then walked the trail to its live end, so any hook writing during the walk showed as `state_mismatch`. It now takes the head and the trail size together under the writer's lock and checks only those bytes. A hook timeout between moving the chain head and writing the record left a permanent seq gap; the timeout now waits for that write. Records signed by other keys are listed with their seq and date range.
+- **A hook timeout leaves evidence.** A fail-closed timeout deny now writes a trail record and a telemetry event (`rule_id=hook-timeout`, `decision_basis=timeout`) instead of only a `hook_timings` row.
+- **Telemetry and the trail record the mode that governed the call.** Events said `mode=enforce` whenever the hook was installed with `--mode enforce`, even when the org policy, device override or rule observed. They now carry the device mode, else the policy default, and `enforce` whenever the call was blocked.
+- **Pause and resume heartbeats are chained and signed** like screening events, so a forged pause shows as a chain gap.
+- **A revoked device's `prismor status` and `doctor` say so.** They showed only the local `observe`; they now add "revoked by org on <date>, org policy no longer applies".
+- **`prismor rca` counts blocks in sessions with no transcript.** For SDK and hook-only sessions it read only the events and said "0 denied … Nothing went wrong"; it now counts enforced findings and lists the blocked calls.
+- **A database URL with a password under 8 characters is not vaulted.** Test fixtures with one- to seven-character passwords were taken for secrets; the length is counted after `%XX` decoding. A value already registered is still caught.
+- **Prismor's own tests cannot upload as the developer's device.** A test helper run outside pytest's conftest used the real enrolled home and sent thousands of session-less `shell` events to the org.
+
+### Added
+- **Switching a workspace to personal is reported once.** `prismor workspace personal` or `PRISMOR_WORKSPACE_SCOPE=personal` on an enrolled device sends one redacted `workspace_scope_change` event (reason only, no path), so the console can tell an opt-out from a device that went quiet.
+
 - **An unattended Antigravity run is refused a step-up again.** Under `agy -p --dangerously-skip-permissions`, a rule that needs the user's OK is answered with a deny, because a `force_ask` there just runs. With the warm hook server on (the default), the check looked for agy above the server instead of above the hook, never found it, and answered `force_ask`, so the call ran. The hook now passes its own parent to the server. Verified live on agy 1.5.25.
 
 ## [1.85.0] — 2026-12-07

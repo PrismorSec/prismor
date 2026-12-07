@@ -216,16 +216,30 @@ def _call_id(meta: Dict[str, Any]) -> str:
 
 def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     calls, prompts, results = [], [], {}
-    for ts, typ, cmd, path, url, raw, ev in conn.execute(
+    # A session with no transcript (an SDK or a replayed hook) still has its
+    # blocks: the findings a call raised, keyed by its position in the whole
+    # session. Reading only the events said "0 denied" for a blocked session.
+    from prismor.runtime.store import _enforced
+    blocked: Dict[int, str] = {}
+    for idx, title, enr in conn.execute(
+            "SELECT event_index, title, enrichment_json FROM findings WHERE session_id = ?", (session_id,)):
+        try:
+            if _enforced(json.loads(enr or "{}")):
+                blocked.setdefault(int(idx), str(title or "blocked by policy"))
+        except (TypeError, ValueError):
+            continue
+    for rn, (ts, typ, cmd, path, url, raw, agent_event) in enumerate(conn.execute(
         "SELECT ts, type, command_text, path_text, url_text, raw_json, agent_event FROM events "
-        "WHERE session_id = ? AND agent_event IN ('PreToolUse', 'PostToolUse', 'UserPromptSubmit') ORDER BY id",
+        "WHERE session_id = ? ORDER BY id",
         (session_id,),
-    ):
+    )):
+        if agent_event not in ("PreToolUse", "PostToolUse", "UserPromptSubmit"):
+            continue
         try:
             meta = (json.loads(raw or "{}").get("metadata") or {})
         except ValueError:
             meta = {}
-        if ev == "PostToolUse":
+        if agent_event == "PostToolUse":
             # Agents whose post hook carries the output (OpenCode's plugin)
             # report outcomes too; pair it with its call by id.
             _raw = meta.get("raw") if isinstance(meta.get("raw"), dict) else {}
@@ -240,13 +254,13 @@ def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[s
         tool = str(meta.get("tool_name") or typ)
         calls.append({"id": _call_id(meta), "ts": ts, "tool": tool, "type": typ, "input": inp if isinstance(inp, dict) else {},
                       "detail": " ".join(str(cmd or path or url or "").split())[:400],
-                      "error": "", "denied": False})
+                      "error": blocked.get(rn, ""), "denied": rn in blocked})
     for call in calls:
         body = results.get(call["id"]) if call["id"] else None
         if body is None:
             continue
         call["result"] = body
-        hit = _OUTPUT_FAIL.search(body) if call["type"] == "shell" else None
+        hit = _OUTPUT_FAIL.search(body) if call["type"] == "shell" and not call["denied"] else None
         if hit:
             call["error"] = body[hit.start():]
     return calls, {"branch": "", "prompts": prompts, "outcomes": bool(results)}
@@ -801,7 +815,11 @@ def format_rca(r: Dict[str, Any]) -> str:
         out.append(f"Reverted an earlier edit: {v['path']} at {v['ts'][11:19]}")
     for c in r.get("churn") or []:
         out.append(f"Rewritten {c['writes']}×: {c['path']}")
-    if not (f or r.get("loops") or r.get("reverts") or r.get("churn")):
+    denied = r.get("deniedCalls") or []
+    if denied:
+        out += ["", "Blocked"] + [f"  {(c.get('ts') or '')[:19]}  {c.get('tool')}: {_clip(c.get('detail') or '')}"
+                                  + (f"\n    → {c['error']}" if c.get("error") else "") for c in denied]
+    if not (f or denied or r.get("loops") or r.get("reverts") or r.get("churn")):
         out += ["", "Nothing went wrong that the record shows."]
     return "\n".join(out)
 

@@ -183,3 +183,29 @@ def test_rca_pairs_opencode_post_results(tmp_path):
     assert meta["outcomes"] is True
     assert calls[0]["error"].startswith("FAILED tests/test_x.py")
     assert "don't report outcomes" not in devlog.format_rca(devlog.rca("s-oc"))
+
+
+def test_rca_counts_blocks_in_a_session_without_a_transcript(tmp_path):
+    """Hook-only sessions (SDKs, replays) have no transcript: their blocks are
+    the enforced findings, or rca says "0 denied, nothing went wrong"."""
+    initialize_database(tmp_path)
+    conn = sqlite3.connect(prismor_home() / "prismor.db")
+    conn.execute("INSERT INTO sessions (session_id, agent, source, started_at, updated_at) "
+                 "VALUES ('s-sdk', 'codex', 'hook', datetime('now'), datetime('now'))")
+    for i, (ev, cmd) in enumerate([("PreToolUse", "terraform destroy"), ("PostToolUse", "ls"),
+                                   ("PreToolUse", "ls"), ("PreToolUse", "rm -rf /")]):
+        conn.execute("INSERT INTO events (session_id, ts, type, agent_event, command_text, raw_json) "
+                     "VALUES ('s-sdk', ?, 'shell', ?, ?, '{}')", (f"t{i}", ev, cmd))
+    finding = lambda fid, idx, mode: conn.execute(
+        "INSERT INTO findings (finding_id, session_id, event_index, title, enrichment_json) VALUES (?, 's-sdk', ?, ?, ?)",
+        (fid, idx, f"rule {fid}", json.dumps({"action": "block", "mode": mode})))
+    finding("a", 0, "enforce")
+    finding("b", 2, "observe")  # flagged only
+    finding("c", 3, "enforce")
+    conn.commit()
+    conn.close()
+    r = devlog.rca("s-sdk")
+    assert (r["calls"], r["denied"], r["failures"]) == (3, 2, 0)
+    assert [c["detail"] for c in r["deniedCalls"]] == ["terraform destroy", "rm -rf /"]
+    text = devlog.format_rca(r)
+    assert "Blocked" in text and "rule c" in text and "Nothing went wrong" not in text

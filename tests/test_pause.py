@@ -104,6 +104,7 @@ class TestBeatGating(unittest.TestCase):
         rec = pause.set_paused()
         uploads = []
         with patch("prismor.runtime.enterprise.identity.is_enrolled", return_value=True), \
+             patch("prismor.runtime.enterprise.identity.load_identity", return_value={"device_id": "d"}), \
              patch("prismor.runtime.sinks.upload_telemetry", side_effect=lambda recs, **k: uploads.append(recs)):
             self.assertTrue(pause.beat(agent="claude", state=rec))
             # Re-read state from disk: last_beat was persisted, so a second
@@ -113,6 +114,27 @@ class TestBeatGating(unittest.TestCase):
         sent = uploads[0][0]
         self.assertEqual(sent["type"], "paused_heartbeat")
         self.assertTrue(sent["detail"]["paused"])
+        # Chained like screening events, so a forged pause shows as a gap.
+        self.assertTrue(sent.get("hash") and sent.get("prev_hash") and "chain_seq" in sent)
+
+    def test_resumed_heartbeat_is_chained(self):
+        uploads = []
+        with patch("prismor.runtime.enterprise.identity.is_enrolled", return_value=True), \
+             patch("prismor.runtime.enterprise.identity.load_identity", return_value={"device_id": "d"}), \
+             patch("prismor.runtime.sinks.upload_telemetry", side_effect=lambda recs, **k: uploads.append(recs)):
+            self.assertTrue(pause.beat_resumed(agent="claude"))
+        sent = uploads[0][0]
+        self.assertEqual(sent["type"], "resumed_heartbeat")
+        self.assertTrue(sent.get("hash") and sent.get("prev_hash"))
+
+    def test_heartbeat_upload_would_drop_does_not_move_the_chain(self):
+        # Sealed then dropped by the revoked backoff = a chain gap the console reads as tampering.
+        from prismor.runtime.enterprise import chain
+        with patch("prismor.runtime.enterprise.identity.is_enrolled", return_value=True), \
+             patch("prismor.runtime.enterprise.identity.load_identity", return_value={"device_id": "d"}), \
+             patch("prismor.runtime.enterprise.identity.revoked_backoff_active", return_value=True):
+            self.assertFalse(pause.beat_resumed(agent="claude"))
+        self.assertFalse(chain.chain_path().exists())
 
 
 if __name__ == "__main__":

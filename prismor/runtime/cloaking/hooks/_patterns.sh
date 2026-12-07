@@ -132,11 +132,15 @@ prismor_sha8() {
 }
 
 # prismor_benign_match <value> — 0 for look-alikes of a secret that are really
-# documentation: a DB URL whose password is a placeholder word or template.
+# documentation: a DB URL whose password is a placeholder word or template, or
+# too short to be a real credential (under 8 characters once %XX is decoded,
+# as with the password p%40x). A registered value is checked before this.
 prismor_benign_match() {
-  local v="$1" pw
+  local v="$1" pw dec
   if [[ "$v" =~ ^[A-Za-z][A-Za-z0-9+.-]*://[^:/@[:space:]]*:([^@/[:space:]]*)@ ]]; then
     pw="${BASH_REMATCH[1]}"
+    dec="${pw//%[0-9A-Fa-f][0-9A-Fa-f]/x}"
+    [[ "${#dec}" -lt 8 ]] && return 0
     pw="$(printf '%s' "$pw" | tr 'A-Z' 'a-z')"
     case "$pw" in
       password|pass|passwd|pwd|secret|changeme|change-me|example|test|admin|root|postgres|123456|xxx*|\**|your*|\<*|\$*|\{*|%*|...) return 0 ;;

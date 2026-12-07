@@ -1461,6 +1461,12 @@ def evaluate_tool_call(
             except Exception as exc:
                 sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
 
+    # The mode this call was governed under, for telemetry and the audit
+    # record. The hook's --mode flag is only an install default: enforcement
+    # comes from each finding's mode (device_mode, rule, default_mode), so an
+    # enrolled device under an observe policy reported mode=enforce.
+    _event_mode = _effective_event_mode(engine, mode, _control, blocking)
+
     _cap = None
     if getattr(engine, "extended_capture", False):
         try:
@@ -1499,7 +1505,7 @@ def evaluate_tool_call(
                 agent_name=_agent_name,
                 session_id=session_id,
                 subject=subject.as_dict(),
-                mode=mode,
+                mode=_event_mode,
                 eval_ms=_eval_ms,
             )
     except Exception as exc:
@@ -1523,10 +1529,7 @@ def evaluate_tool_call(
             workspace=workspace,
             agent=agent,
             agent_name=_agent_name if _agent_name != agent else None,
-            # The effective mode, not the caller's: an enrolled device (or an
-            # always-enforced category) blocks even under a local observe, and
-            # the console reads mode=observe as "would block".
-            mode="enforce" if blocking is not None else mode,
+            mode=_event_mode,
             session_id=session_id,
             subject=subject,
             eval_ms=_eval_ms,
@@ -1547,7 +1550,7 @@ def evaluate_tool_call(
             _dispatch_telemetry(
                 engine=_owner, findings=_owner_findings, event=_summary_event,
                 workspace=_owner_scope.workspace, agent=_owner_scope.agent,
-                mode="enforce" if blocking is not None else mode,
+                mode=_event_mode,
                 session_id=_owner_sid, subject=_owner_subject, eval_ms=_eval_ms,
                 session_seq=_session_seq, outputs=_owner_outputs, capture=_cap)
         if event.get("agent_event") == "UserPromptSubmit":
@@ -1809,6 +1812,22 @@ def _capture_extra(engine: Any, cap: Optional[Dict[str, Any]]) -> Dict[str, Any]
     from prismor.runtime.enterprise import capture as _capture
     return {"capture": {**_capture.context(), **(cap or {})}}
 
+
+
+def _effective_event_mode(engine: Any, mode: str, control: Any, blocking: Any) -> str:
+    """Mode to record for this call: what actually governed it."""
+    if blocking is not None:
+        return "enforce"
+    if getattr(control, "org_mode", None) or getattr(engine, "is_legacy_policy", False):
+        return mode  # org per-agent pin, or a legacy policy the flag drives
+    if mode == "observe":
+        try:
+            from prismor.runtime.enterprise import identity as _identity
+            if not _identity.is_enrolled():
+                return "observe"  # local dry run suppresses every block
+        except Exception:
+            return "observe"
+    return getattr(engine, "device_mode", None) or getattr(engine, "default_mode", None) or mode
 
 def _dispatch_telemetry(
     *,

@@ -159,20 +159,25 @@ def _append(record: Dict[str, Any]) -> Dict[str, Any]:
         record["seq"] = int(state["seq"]) + 1
         record["prev_hash"] = str(state.get("last_hash") or GENESIS)
         record["hash"] = compute_hash(record)
+        # Everything slow or fallible (signing, serializing) happens before the
+        # head moves, and the hook watchdog may not exit between moving the
+        # head and writing the line: either cut left a seq gap with no crash.
+        _signing.sign_record(record)  # no-op without `cryptography`
+        line = _canonical(record).decode("utf-8")
         tmp = state_file.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(
             json.dumps({"seq": record["seq"], "last_hash": record["hash"]}),
             encoding="utf-8",
         )
+        from prismor.runtime.hook_failclosed import hold_expiry
         from prismor.runtime.winutil import replace_retry
-        replace_retry(tmp, state_file)
-        _signing.sign_record(record)  # no-op without `cryptography`
-        line = _canonical(record).decode("utf-8")
         first = not trail_path().exists()
-        with open(trail_path(), "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        with hold_expiry():
+            replace_retry(tmp, state_file)
+            with open(trail_path(), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+                f.flush()
+                os.fsync(f.fileno())
         if first:  # Windows: drop inherited ACLs once, when the files appear
             from prismor.runtime.winutil import restrict_to_current_user
             restrict_to_current_user(trail_path())
@@ -534,10 +539,13 @@ def verify_trail(
         "unsigned": 0,
         "sig_failures": [],
         "foreign_keys": {},
+        # key id -> [first seq, last seq, first ts, last ts], so a reader can
+        # tell a burst of old test records from a rewrite of recent history.
+        "foreign_spans": {},
         "gaps": [],
         "errors": [],
         "head": None,
-        "state": _read_state(state_path()),
+        "state": None,
         "pinned_key_id": pinned_key_id,
         # Signed records whose signature could not be checked because the
         # Ed25519 backend (`cryptography`) is not installed. Not checking is
@@ -547,7 +555,24 @@ def verify_trail(
     }
     can_verify = bool(getattr(_signing, "_HAVE_CRYPTO", False))
 
-    if not trail.exists():
+    # Snapshot the head and the trail's length under the writer's lock, then
+    # verify only those bytes. Hooks keep appending while a long verify runs;
+    # reading the state first and the trail to its live end reported every
+    # busy machine as "state was reset" (state_mismatch).
+    def _snapshot() -> Optional[int]:
+        report["state"] = _read_state(state_path())
+        try:
+            return trail.stat().st_size
+        except OSError:
+            return None
+
+    if state_path().parent.is_dir():  # verify never creates ~/.prismor/audit
+        with _locked(state_path()):
+            size = _snapshot()
+    else:
+        size = _snapshot()
+
+    if size is None:
         if report["state"]["seq"] >= 0:
             report["errors"].append({
                 "line": None, "seq": None, "kind": "trail_missing",
@@ -565,10 +590,24 @@ def verify_trail(
     expected_prev: Optional[str] = GENESIS
     last: Optional[Dict[str, Any]] = None
 
-    # utf-8-sig: a BOM (PowerShell redirects, editors) is not tampering.
-    with open(trail, "r", encoding="utf-8-sig") as f:
-        for line_no, line in enumerate(f, start=1):
-            line = line.strip()
+    with open(trail, "rb") as f:
+        line_no = 0
+        while f.tell() < size:
+            raw = f.readline()
+            if not raw:
+                break
+            line_no += 1
+            # utf-8-sig on the first line: a BOM (PowerShell redirects,
+            # editors) is not tampering.
+            try:
+                line = raw.decode("utf-8-sig" if line_no == 1 else "utf-8").strip()
+            except UnicodeDecodeError as exc:
+                report["records"] += 1
+                report["errors"].append(
+                    {"line": line_no, "seq": None, "kind": "parse_error", "detail": str(exc)}
+                )
+                expected_seq, expected_prev = None, None
+                continue
             if not line:
                 continue
             report["records"] += 1
@@ -620,6 +659,8 @@ def verify_trail(
                 key_id = record.get("signing_key_id")
                 if pinned and key_id != pinned_key_id:
                     report["foreign_keys"][key_id] = report["foreign_keys"].get(key_id, 0) + 1
+                    span = report["foreign_spans"].setdefault(key_id, [seq, seq, record.get("ts"), record.get("ts")])
+                    span[1], span[3] = seq, record.get("ts")
                 elif _signing.verify_record(record, pinned):
                     report["signed"] += 1
                 else:
