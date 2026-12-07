@@ -16,11 +16,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List
 
-#: Surfaces that govern one named agent. The gateway is machine-level (it
-#: fronts MCP servers, not an agent's own tools) so it is reported separately.
-AGENT_SURFACES = ("hook", "mirror")
-
-
 def _mirror_agents(workspace: Path) -> set:
     """Agents `prismor mirror on` currently governs, per its install records."""
     out = set()

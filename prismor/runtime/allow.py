@@ -70,16 +70,6 @@ def literal_pattern(evidence: str) -> Optional[str]:
     return re.escape(first_line)
 
 
-def yaml_single_quoted(value: str) -> str:
-    """Quote a regex for YAML single-quoted style.
-
-    Regexes are full of backslashes and YAML's double-quoted style would read
-    `\\.` as an unknown escape and refuse to parse. Single-quoted is literal —
-    only the quote itself needs doubling.
-    """
-    return "'" + value.replace("'", "''") + "'"
-
-
 def parse_duration(text: str) -> Optional[int]:
     """`30m` / `2h` / `7d` → seconds. None if unparseable."""
     m = _DURATION_RE.match(str(text or "").strip())

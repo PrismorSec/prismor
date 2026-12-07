@@ -102,12 +102,12 @@ def test_scope_clear_survives_the_next_prompt(home, tmp_path):
     r = _cli("scope", "clear", sid, cwd=ws)
     assert r.returncode == 0, r.stderr
     assert "Cleared" in r.stdout and "auto-scoping is off" in r.stdout
-    assert sa.is_cleared(sa.load_scoped_rules(ws, sid))
+    assert sa.load_scoped_rules(ws, sid).get("cleared")
 
     # The bug: this prompt used to re-synthesise a fresh restrictive scope.
     _prompt(ws, "Tell me data for signed-up users, what are they doing in the platform", sid)
     rules = sa.load_scoped_rules(ws, sid)
-    assert sa.is_cleared(rules), rules
+    assert rules.get("cleared"), rules
     assert rules["allowed_tools"] == ["*"]
     assert "prompts_seen" not in rules  # nothing was merged in
 
@@ -122,7 +122,7 @@ def test_scope_clear_on_unknown_session_still_prevents_later_scoping(home, tmp_p
     assert r.returncode == 0
     assert "recorded it as cleared" in r.stdout
     _prompt(ws, "fix the failing tests", sid)
-    assert sa.is_cleared(sa.load_scoped_rules(ws, sid))
+    assert sa.load_scoped_rules(ws, sid).get("cleared")
 
 
 # ── 2. The transcript, end to end ─────────────────────────────────────────

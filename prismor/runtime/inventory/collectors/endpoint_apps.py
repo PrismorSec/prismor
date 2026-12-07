@@ -21,7 +21,6 @@ from prismor.runtime.inventory.homes import Home, local_homes
 from prismor.runtime.inventory.schema import Governance, InventoryRecord, Location, diagnostic
 
 SURFACE = "endpoint.apps"
-REQUIRES = {"os": ["windows", "darwin", "linux"], "auth": None, "extras": []}
 
 _PLATFORMS = ("darwin", "windows")
 

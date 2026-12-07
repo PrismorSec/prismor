@@ -160,10 +160,6 @@ def _reduce_openrouter(raw: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return out
 
 
-def _fetch_litellm(cache: Path) -> Dict[str, Dict[str, float]]:
-    return _fetch_feed(PRICING_URL, cache, _reduce_litellm)
-
-
 def _fetch_feed(url: str, cache: Path, reduce: Any) -> Dict[str, Dict[str, Any]]:
     """Cached fetch: reuse the cache while it is younger than the TTL, refetch
     otherwise, and keep serving a stale cache when the network is down."""

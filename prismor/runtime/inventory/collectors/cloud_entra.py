@@ -25,7 +25,6 @@ from prismor.runtime.inventory.context import ScanContext
 from prismor.runtime.inventory.schema import Governance, InventoryRecord, Location, diagnostic
 
 SURFACE = "identity.entra"
-REQUIRES = {"os": ["windows", "darwin", "linux"], "auth": "entra-token", "extras": []}
 
 _FIRST = "https://graph.microsoft.com/v1.0/servicePrincipals/microsoft.graph.agentIdentity?$top=100"
 _MAX_PAGES = 20

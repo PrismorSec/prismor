@@ -21,11 +21,6 @@ KINDS = (
 SURFACES = (
     "endpoint", "repo", "ci", "k8s", "cloud", "identity", "saas", "network", "lowcode",
 )
-GOVERNED_BY = (
-    "prismor-hook", "prismor-gateway", "prismor-cloak",
-    "prismor-copilot-studio-provider", "prismor-proxy", "prismor-adapter",
-    "m365-agent365", "none",
-)
 
 
 def _opt(value: Optional[str]) -> Optional[str]:

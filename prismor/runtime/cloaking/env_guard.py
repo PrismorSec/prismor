@@ -525,38 +525,6 @@ def _grep_pattern_words(segs: Dict[int, List[str]]) -> set:
     return out
 
 
-def candidate_paths(command: str, cwd: str) -> List[str]:
-    """Every path ``command`` could name, resolved against the directory the
-    shell is in at that point. A relative path after an unresolvable ``cd`` is
-    returned as ``?<word>`` so the hook can fail closed instead of guessing.
-
-    Words of a ``prismor cloak ...`` simple command are skipped: the CLI
-    prints names and byte counts, never values, so the env file it names is
-    not read into context. Only that segment is exempt — a ``2>&1 | grep -v
-    note`` tail passes, a ``| cat .env`` tail does not — and never one
-    carrying `` ` `` or ``$`` (a substitution inside it runs its own reader)."""
-    words = word_dirs(command, cwd)
-    segs: Dict[int, List[str]] = {}
-    for word, _, seg in words:
-        segs.setdefault(seg, []).append(word)
-    cloak = {seg for seg, ws in segs.items()
-             if seg >= 0 and len(ws) >= 2 and os.path.basename(ws[0]) == "prismor"
-             and ws[1] == "cloak" and not any("`" in w or "$" in w for w in ws)}
-    patterns = _grep_pattern_words(segs)
-    seen: List[str] = []
-    for word, d, seg in words:
-        if seg in cloak or (seg, word) in patterns:
-            continue
-        for m in _WORD.finditer(word):
-            tok = m.group(0)
-            path = os.path.expanduser(tok)
-            if not os.path.isabs(path):
-                path = UNKNOWN + tok if d == UNKNOWN else os.path.join(d, path)
-            if path not in seen:
-                seen.append(path)
-    return seen
-
-
 # ── which env files a Bash command READS ────────────────────────────────────
 # Deny-by-default: any command that names an env file reads it, except these,
 # which only look at its name or metadata, or write it. A reader list (`cat`,

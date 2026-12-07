@@ -733,10 +733,6 @@ def clear_scoped_rules(workspace: Path, session_id: str) -> bool:
     return had_scope
 
 
-def is_cleared(rules: Optional[Dict[str, Any]]) -> bool:
-    return bool(rules and rules.get("cleared"))
-
-
 def list_scoped_sessions(workspace: Path) -> List[Dict[str, Any]]:
     """List all sessions that have active scoped rules."""
     scoped = _scoped_dir(workspace)

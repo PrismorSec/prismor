@@ -9,7 +9,6 @@ from prismor.runtime.inventory.homes import wsl_homes
 from prismor.runtime.inventory.schema import InventoryRecord, diagnostic
 
 SURFACE = "endpoint.wsl"
-REQUIRES = {"os": ["windows"], "auth": None, "extras": []}
 
 
 def collect(ctx: ScanContext) -> Iterable[InventoryRecord]:

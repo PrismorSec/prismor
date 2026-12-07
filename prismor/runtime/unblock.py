@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from prismor.runtime.canary import agent_view
-from prismor.runtime.allow import literal_pattern, yaml_single_quoted
+from prismor.runtime.allow import literal_pattern
 from prismor.runtime.policy_engine import (
     _CORE_BLOCK_CATEGORIES,
     _NON_OVERRIDABLE_RULE_IDS,
@@ -52,24 +52,6 @@ def _evidence_pattern(rule_id: str, finding: Dict[str, Any]) -> Optional[str]:
     if rule_id == "pii-ner":
         return None
     return literal_pattern(finding.get("evidence") or "")
-
-
-def _allowlist_yaml(rule_id: str, finding: Dict[str, Any]) -> List[str]:
-    """YAML for an allowlist entry suppressing this rule for this evidence only."""
-    pattern = _evidence_pattern(rule_id, finding)
-    if pattern is None:
-        pattern = "<regex matching only the case you want to allow>"
-    # Column 0 for the top-level key: these lines are meant to be pasted
-    # straight into policy.yaml, and a decorative indent makes them unparseable.
-    return [
-        "allowlists:",
-        f"  - id: allow-{rule_id}",
-        f"    rule_ids: [{yaml_single_quoted(rule_id)}]",
-        "    match: exact",
-        "    patterns:",
-        f"      - {yaml_single_quoted(pattern)}",
-        "    reason: '<why this specific case is safe>'",
-    ]
 
 
 def _shell_single_quoted(value: str) -> str:

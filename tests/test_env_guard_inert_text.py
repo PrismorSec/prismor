@@ -5,13 +5,24 @@ to a file were both treated as reading the workspace dotenv file.
 """
 import os
 
-from prismor.runtime.cloaking.env_guard import candidate_paths, local_text
+import pytest
+
+from prismor.runtime.cloaking.env_guard import env_reads, local_text
 
 ENV = "." + "env"
+_CWD = []
 
 
-def _names(command, cwd="/w"):
-    return {os.path.basename(p) for p in candidate_paths(local_text(command), cwd)}
+@pytest.fixture(autouse=True)
+def _workspace(tmp_path):
+    # env_reads only reports env files that exist, so a missing one would make
+    # every "is not a read" assertion pass for the wrong reason.
+    (tmp_path / ENV).write_text("")
+    _CWD[:] = [str(tmp_path)]
+
+
+def _names(command):
+    return {os.path.basename(p) for p in env_reads(local_text(command), _CWD[0])}
 
 
 def test_grep_pattern_is_not_a_file():

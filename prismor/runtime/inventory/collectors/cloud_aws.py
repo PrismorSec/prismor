@@ -22,7 +22,6 @@ from prismor.runtime.inventory.context import ScanContext
 from prismor.runtime.inventory.schema import Governance, InventoryRecord, Location, diagnostic
 
 SURFACE = "cloud.aws"
-REQUIRES = {"os": ["windows", "darwin", "linux"], "auth": "aws-cli", "extras": []}
 
 #: Records kept per service and region.
 _MAX_ITEMS = 2000

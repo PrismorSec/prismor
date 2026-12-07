@@ -66,13 +66,6 @@ class MetricsRegistry:
     def _key(labels: Optional[Dict[str, str]]) -> LabelKey:
         return tuple(sorted(labels.items())) if labels else ()
 
-    def inc_counter(self, name: str, value: float = 1.0,
-                    labels: Optional[Dict[str, str]] = None) -> None:
-        with self._lock:
-            if not self._claim(name, "counter"):
-                return
-            self.counters[(name, self._key(labels))] += value
-
     def set_counter(self, name: str, value: float,
                     labels: Optional[Dict[str, str]] = None) -> None:
         """Set a counter to an absolute total (store-derived, already cumulative)."""

@@ -383,10 +383,6 @@ class Frame:
     model: str = ""
 
     @property
-    def is_config_test(self) -> bool:
-        return self.application == SOURCE_CONFIG_TEST
-
-    @property
     def subject(self) -> Optional[str]:
         """A Prismor subject string so per-user IAM rules can apply."""
         user = self.actor_email or self.actor_id

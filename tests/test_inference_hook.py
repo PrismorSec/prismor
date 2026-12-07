@@ -375,7 +375,7 @@ class FrameTest(unittest.TestCase):
     def test_config_test_frame(self):
         from prismor.runtime.inference_hook import parse_frame, sample_frame
         f = parse_frame(sample_frame("config-test"))
-        self.assertTrue(f.is_config_test)
+        self.assertEqual(f.application, "config-test")
         self.assertIsNone(f.subject)
 
     def test_tool_name_alias_and_inline_attachment_blocks(self):

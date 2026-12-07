@@ -17,9 +17,7 @@ from prismor.runtime.transcripts.base import DiscoveredSession, ParseStats
 from prismor.runtime.transcripts.driver import (
     REPLAY_SOURCE,
     SweepOptions,
-    is_replay_session,
     replay_session_id,
-    split_replay_session_id,
     sweep,
 )
 
@@ -412,10 +410,6 @@ def test_registry_rejects_unknown_agent():
 def test_replay_session_ids_are_namespaced():
     replay = replay_session_id("claude", LIVE_SESSION_ID)
     assert replay == f"replay:claude:{LIVE_SESSION_ID}"
-    assert is_replay_session(replay)
-    assert not is_replay_session(LIVE_SESSION_ID)
-    assert split_replay_session_id(replay) == ("claude", LIVE_SESSION_ID)
-    assert split_replay_session_id(LIVE_SESSION_ID) is None
 
 
 def test_replay_does_not_overwrite_live_session_rows(claude_home, tmp_path):
@@ -710,7 +704,7 @@ def test_coverage_counts_a_subagent_with_its_parent(claude_home, tmp_path, monke
     report = coverage.build_coverage(result, options.workspace)
     assert report.on_disk == 1
     assert report.ungoverned == (0 if parent_is_live else 1)
-    assert report.ungoverned_would_block == (0 if parent_is_live else result.total_would_block)
+    assert report.ungoverned_would_block == (0 if parent_is_live else sum(len(s.would_block) for s in result.sessions))
 
 
 # --------------------------------------------------------------------------

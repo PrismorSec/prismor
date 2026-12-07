@@ -339,7 +339,6 @@ def test_plugin_collector_registers_alias(monkeypatch):
     monkeypatch.setattr(runner, "_COLLECTORS", dict(runner._COLLECTORS))
     monkeypatch.setattr(runner, "SURFACES", dict(runner.SURFACES))
     monkeypatch.setattr("importlib.metadata.entry_points", lambda group: [ep])
-    assert "example" in runner.known_surfaces()
     rows = [r.to_dict() for r in runner.run(["example"], _ctx())]
     assert [row["entity_key"] for row in rows] == ["example:bot"]
     assert rows[0]["record_id"].startswith("inv_")

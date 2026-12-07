@@ -22,7 +22,6 @@ from prismor.runtime.inventory.homes import Home, local_homes
 from prismor.runtime.inventory.schema import Governance, InventoryRecord, Location, diagnostic
 
 SURFACE = "endpoint.browser"
-REQUIRES = {"os": ["windows", "darwin", "linux"], "auth": None, "extras": []}
 
 #: (home-relative user-data directory, browser id). All three OS layouts are
 #: listed so a fixture or a WSL home needs no OS switch.

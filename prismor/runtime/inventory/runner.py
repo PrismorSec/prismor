@@ -79,11 +79,6 @@ def _load_plugins() -> None:
             continue
 
 
-def known_surfaces() -> List[str]:
-    _load_plugins()
-    return sorted(set(SURFACES) | set(_COLLECTORS))
-
-
 def surface_names(name: str, settings: Optional[dict] = None) -> List[str]:
     _load_plugins()
     if name == "inventory":
