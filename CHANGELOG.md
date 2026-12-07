@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Fixed
+- **A file path registered with cloak is no longer masked.** `prismor cloak add --env-file` imports every entry, so a value like `~/.claude` was replaced by its placeholder in all command output and blocked reads of any file that mentioned it. Home and relative paths, common absolute roots (`/Users`, `/home`, `/etc`, and others) and drive paths are now treated as config, like short words and bare URLs. `prismor cloak list` still shows them, marked `[not masked]`.
+
 ## [1.84.0] — 2026-12-06
 
 ### Added

@@ -170,6 +170,8 @@ def _is_scrubbable_secret(value: str) -> bool:
     n = len(value or "")
     if n < 8 or re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9.-]+(?::[0-9]+)?/?", value):
         return False  # a bare origin is config, not a credential (#930)
+    if re.fullmatch(r"(?:~|\.\.?)/[A-Za-z0-9._/ -]*|/(?:Users|home|root|tmp|var|etc|opt|usr|private|mnt|Volumes|srv|Library|Applications|nix|snap)(?:/[A-Za-z0-9._ -]*)*|[A-Za-z]:[\\/][A-Za-z0-9._\\/ -]*", value):
+        return False  # a filesystem path is config, not a credential
     if n >= 16:
         return True
     return (
