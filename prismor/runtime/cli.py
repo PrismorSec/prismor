@@ -336,10 +336,46 @@ def _run_memory(args) -> None:
     raise SystemExit(2)
 
 
+def _strip_workspace(argv: List[str]) -> tuple:
+    """(argv without any --workspace pairs, the tokens that were removed)."""
+    keep: List[str] = []
+    removed: List[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            keep += argv[i:]   # a command after `--` is someone else's argv
+            break
+        if tok.startswith("--workspace="):
+            removed.append(tok); i += 1; continue
+        if tok == "--workspace" and i + 1 < len(argv):
+            removed += argv[i:i + 2]; i += 2; continue
+        keep.append(tok); i += 1
+    return keep, removed
+
+
+def _parse_with_workspace_anywhere(parser: argparse.ArgumentParser, argv: List[str]) -> argparse.Namespace:
+    """parse_args, but `--workspace X` is accepted after any subcommand.
+
+    main() resolves --workspace for every command, yet only some subparsers
+    declare it, so `prismor sandbox status --workspace X` died with the whole
+    top-level usage while `prismor sandbox on --workspace X` worked. When the
+    only arguments argparse cannot place are --workspace pairs (or a value a
+    catch-all positional took from one), drop the pairs; main() reads the
+    value from argv afterwards.
+    """
+    args, extra = parser.parse_known_args(argv)
+    if not extra:
+        return args
+    keep, removed = _strip_workspace(argv)
+    if removed and all(t in removed for t in extra):
+        return parser.parse_args(keep)
+    return parser.parse_args(argv)   # the usual error for anything else
+
 def main(argv: Optional[List[str]] = None) -> Any:
     _argv = sys.argv[1:] if argv is None else argv
     parser = _hook_dispatch_parser() if _argv[:1] == ["hook-dispatch"] else build_parser()
-    args = parser.parse_args(argv)
+    args = _parse_with_workspace_anywhere(parser, list(_argv))
     # `--scope user` and `--scope global` are the same thing (hooks in $HOME);
     # both spellings are accepted everywhere so users need not remember which
     # command uses which. Setup/iam speak 'global', install-hooks/cloak 'user'.
@@ -473,7 +509,9 @@ def _cmd_proxy(args: argparse.Namespace, **_: Any) -> Any:
 # `inference-hook-server` is the pre-1.40 spelling, kept as an alias.
 def _cmd_inference_hook(args: argparse.Namespace, parser: argparse.ArgumentParser, **_: Any) -> Any:
     from pathlib import Path as _Path
-    sub = getattr(args, "ih_command", None) or "serve"
+    # Only the legacy alias means "serve" with no subcommand; bare
+    # `inference-hook` has no serve flags, so it prints help instead.
+    sub = getattr(args, "ih_command", None) or ("serve" if args.command == "inference-hook-server" else None)
     if sub == "serve":
         from prismor.runtime.inference_hook_server import run_inference_hook_server
         run_inference_hook_server(
@@ -524,7 +562,17 @@ def _cmd_dashboard(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         )
     registered = list_registered_workspaces()
     if not registered:
+        # list_registered_workspaces skips workspaces with no DB yet, and the DB
+        # appears only on the first hooked tool call: right after install-hooks
+        # the old warning told people to run the command they had just run.
+        from prismor.runtime.store import _registry_path
+        try:
+            hooked = bool(json.loads(_registry_path().read_text(encoding="utf-8")))
+        except Exception:
+            hooked = False
         sys.stderr.write(
+            "[prismor] No activity recorded yet. It appears after an agent's first tool call in a hooked project.\n"
+            if hooked else
             "[prismor] Warning: no registered workspaces found.\n"
             "         Run 'prismor install-hooks' in a project first to collect data.\n"
         )
@@ -925,7 +973,11 @@ def _cmd_pause(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     if refused:
         print(refused)
         raise SystemExit(1)
-    hard = args.command == "pause-hard"
+    # `pause --indefinite` is the spelling; `pause-hard` stays as an alias.
+    hard = args.command == "pause-hard" or bool(getattr(args, "indefinite", False))
+    if hard and getattr(args, "duration", None):
+        print(f"  {_color('✗', _RED)} --for and --indefinite contradict each other; pick one.")
+        raise SystemExit(2)
     duration_s: Optional[int] = None
     raw_duration = getattr(args, "duration", None)
     if raw_duration:
@@ -3117,6 +3169,10 @@ def _cmd_policy(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         _policy_export(workspace, output=getattr(args, "output", None))
         return
     if args.policy_command == "edit":
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            sys.stderr.write("prismor policy edit needs a terminal. In scripts, use "
+                             "`prismor allow <rule> --off` or edit .prismor/policy.yaml.\n")
+            raise SystemExit(2)
         _policy_edit(workspace)
         return
     if args.policy_command == "pack":
@@ -4169,7 +4225,10 @@ def build_parser() -> argparse.ArgumentParser:
                                  help="Sessions teammates shared with you (needs `prismor login`)")
 
     # ── session ────────────────────────────────────────────────────────
-    session_parser = subparsers.add_parser("session", help="Show a specific session")
+    session_parser = subparsers.add_parser(
+        "session", help="Show a specific session; `session share [SESSION]` links it on the console",
+        description="Show one session. `prismor session share [SESSION] [--org | --with EMAILS]` "
+                    "shares it on the Prismor console (needs `prismor login`).")
     session_parser.add_argument("session_id_pos", nargs="?", help="Session ID to view (same as --session-id)")
     session_parser.add_argument("--workspace", help="Workspace path")
     session_parser.add_argument("--session-id", help="Session ID to view")
@@ -4652,22 +4711,23 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_parser.add_argument("--self-test", action="store_true",
                                help="Run recognized dispatchers with synthetic allow/block events in disposable state")
 
-    subparsers.add_parser("logout", help="Un-enroll this machine (remove device identity + cached remote policy)")
+    subparsers.add_parser("logout", help="Sign out / un-enroll this machine (undoes `login` or `enroll`: device identity + cached remote policy)")
 
-    pause_p = subparsers.add_parser("pause", help="Pause local ENFORCEMENT for 24h (observe mode stays on); use pause-hard to pause indefinitely")
+    pause_p = subparsers.add_parser("pause", help="Pause local ENFORCEMENT for 24h (observe mode stays on); --indefinite until `prismor resume`")
     pause_p.add_argument("--for", dest="duration", metavar="DURATION",
                          help="Auto-resume after this long, e.g. 30m, 2h, 1d (default: 24h)")
     pause_p.add_argument("--reason", help="Why you're pausing — shown in the console next to the device")
+    pause_p.add_argument("--indefinite", action="store_true",
+                         help="Stay paused until `prismor resume` (floor rules stay on). Same as the older `pause-hard`.")
     pause_p.add_argument("--hard", action="store_true",
                          help="Lift the floor rules too (destructive commands, secret exfiltration, ...), "
                               "except Prismor's self-protection. Needs a terminal and the unlock password.")
     pause_hard_p = subparsers.add_parser(
         "pause-hard",
-        help="Pause local ENFORCEMENT indefinitely until `prismor resume` "
-             "(floor rules stay on; use `prismor pause --hard` to lift floor rules)",
+        help="(alias of `pause --indefinite`) Pause local ENFORCEMENT until `prismor resume`",
     )
     pause_hard_p.add_argument("--reason", help="Why you're pausing — shown in the console next to the device")
-    subparsers.add_parser("resume", help="Resume enforcement after `prismor pause` / `prismor pause-hard`")
+    subparsers.add_parser("resume", help="Resume enforcement after `prismor pause`")
 
     unlock_p = subparsers.add_parser(
         "unlock",

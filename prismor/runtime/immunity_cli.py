@@ -268,23 +268,26 @@ def main(argv: Optional[List[str]] = None) -> None:
 # so a new prismor.runtime.cli subcommand can never silently vanish from help.
 _HELP_GROUPS = [
     ("Get started",          ["setup", "status", "doctor", "discover", "dashboard", "login", "update", "docs"]),
-    ("Day to day",           ["check", "allow", "approvals", "pause", "pause-hard", "resume", "unlock", "lock", "mode"]),
-    ("Policy & scoping",     ["policy", "tags", "scope", "iam", "egress", "agents", "learn"]),
+    ("Day to day",           ["check", "allow", "approvals", "pause", "resume", "unlock", "lock", "mode"]),
+    ("Policy & scoping",     ["policy", "tags", "scope", "iam", "egress", "agents", "learn", "rate", "spend"]),
     ("Secrets",              ["cloak", "sweep", "canary"]),
     ("Scanning & audit",     ["audit", "aibom", "scan", "deps", "skills", "extensions", "memory", "semantic-check", "supplychain"]),
     ("Enforcement surfaces", ["surfaces", "install-hooks", "uninstall-hooks", "mirror", "mcp-gateway", "proxy", "elevenlabs",
-                              "sandbox", "inference-hook", "eval-server"]),
-    ("Sessions & evidence",  ["sessions", "session", "analyze", "analyze-history", "tokens", "trail", "attest", "query"]),
-    ("Org enrollment",       ["enroll", "enroll-status", "workspace", "exempt", "logout"]),
+                              "sandbox", "inference-hook", "eval-server", "acp", "hosted-proxy", "copilot-studio",
+                              "chatgpt-logs"]),
+    ("Sessions & evidence",  ["sessions", "session", "traces", "explain", "rca", "blame", "friction", "analyze",
+                              "analyze-history", "tokens", "trail", "attest", "query", "report-fp"]),
+    ("Org enrollment",       ["enroll", "enroll-status", "workspace", "exempt", "logout", "system-sync"]),
 ]
 
 # Internal plumbing and back-compat aliases: routable, never listed.
-_HELP_HIDDEN = {"hook-dispatch", "exec-hook", "inference-hook-server", "info", "serve"}
+_HELP_HIDDEN = {"hook-dispatch", "exec-hook", "inference-hook-server", "info", "serve", "pause-hard"}
 
 # supplychain is dispatched by this umbrella, not a prismor.runtime.cli subcommand, so it
 # is injected manually with its own help + sub-actions.
 _SUPPLY_HELP = ("Supply-chain install gating + project hardening", "supplychain")
-_SUPPLY_ACTIONS = ["npm", "pip", "pnpm", "yarn", "uv", "cargo", "go", "gem", "composer", "harden"]
+_SUPPLY_ACTIONS = ["npm", "pnpm", "yarn", "bun", "pip", "uv", "poetry", "cargo", "go", "gem", "bundle",
+                   "composer", "mvn", "harden"]   # what supplychain.cli.run_supply accepts
 
 
 def _command_table():
@@ -410,7 +413,7 @@ def _print_usage(query: str = "") -> None:
             print(f"  {b('prismor help')}             {d('browse interactively (this list when piped)')}")
         print(f"  {b('prismor --version')}        {d('show version')}")
         print()
-        print(d("  Renamed: info → status, serve → dashboard --no-open (old names still work)"))
+        print(d("  Renamed: info → status, serve → dashboard --no-open, pause-hard → pause --indefinite (old names still work)"))
     print()
 
 

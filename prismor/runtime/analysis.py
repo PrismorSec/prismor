@@ -41,7 +41,8 @@ def analyze_events(
     judge_from: int = 0,
 ) -> Dict[str, Any]:
     """Evaluate ``events[start:]``. Events before ``judge_from`` get no LLM judge
-    (the heuristic and the rules still run): see analyze_session_incremental."""
+    and no package registry lookup (the heuristic and the rules still run): see
+    analyze_session_incremental."""
     from contextlib import nullcontext
     no_judge: Any = nullcontext
     if start < judge_from:  # only then: the import costs ~10ms on a hook with no judge
@@ -50,7 +51,8 @@ def analyze_events(
     engine = PolicyEngine(workspace=workspace)
     findings: List[Dict[str, Any]] = list(prior_findings or [])
     for index in range(start, len(events)):
-        with no_judge() if index < judge_from else nullcontext():
+        engine.backlog = index < judge_from
+        with no_judge() if engine.backlog else nullcontext():
             found = engine.evaluate(events[index], index, session_id=session_id)
         findings.extend(drop_post_twin_findings(found, events, index, findings))
 
@@ -94,7 +96,9 @@ def analyze_session_incremental(
     are backlog (a hook that crashed or timed out, a parallel subagent's call
     that has its own decision): their verdict cannot block anything now, and
     judging them spent the live call's time budget. One slow verdict in the
-    backlog refused every later call in the session this way."""
+    backlog refused every later call in the session this way. The same holds
+    for package registry lookups: a backlog of install commands cost 88s on a
+    real session, so every call timed out before the sidecar could advance."""
     from prismor.runtime.store import locked_json_update, session_analysis_path
     sidecar = session_analysis_path(workspace, session_id)
     with locked_json_update(sidecar) as state:

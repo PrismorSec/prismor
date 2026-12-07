@@ -180,7 +180,7 @@ def _print_report(event, verdicts, feed_hits: list, recommendations=None) -> Non
 
 # ── Process replacement ───────────────────────────────────────────────────────
 
-def _exec(argv: List[str]) -> None:
+def _exec(argv: List[str], scored: bool = False) -> None:
     """Replace the current process with the real command — transparent passthrough.
 
     For pip/pip3 installs on systems with PEP 668 externally-managed Python,
@@ -196,7 +196,8 @@ def _exec(argv: List[str]) -> None:
         # install couldn't proceed (instead of a bare exit 127).
         sys.stderr.write(
             f"  {_ce('Install skipped:', _YELLOW)} `{argv[0]}` is not installed on this system.\n"
-            f"  Scoring above is informational — install {argv[0]} to actually run this command.\n"
+            + (f"  Scoring above is informational — install {argv[0]} to actually run this command.\n"
+               if scored else f"  Install {argv[0]} to run this command.\n")
         )
         sys.exit(127)
 
@@ -264,6 +265,11 @@ def run_supply(argv: Optional[List[str]] = None) -> None:
         sys.path.insert(0, str(_REPO_ROOT))
 
     if argv[0] == "harden":
+        if "-h" in argv[1:] or "--help" in argv[1:]:
+            print("  Usage: prismor supplychain harden [--dry-run|-n] [PATH]\n"
+                  "  Write hardened settings into the package-manager configs under PATH\n"
+                  "  (default: the current directory). --dry-run shows the changes only.")
+            return
         _cmd_harden(argv[1:])
         return
 
@@ -339,7 +345,7 @@ def run_supply(argv: Optional[List[str]] = None) -> None:
     if warned:
         print(f"  {_c('Warning:', _YELLOW)} flagged packages above — proceeding.\n")
 
-    _exec(argv)
+    _exec(argv, scored=True)
 
 
 def _cmd_harden(args: List[str]) -> None:

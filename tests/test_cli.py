@@ -349,7 +349,7 @@ class TestImmunityUmbrella(unittest.TestCase):
         from prismor.runtime.cli import build_parser
         r = run_immunity("--help")
         self.assertEqual(r.returncode, 0)
-        hidden = {"hook-dispatch", "exec-hook", "inference-hook-server"}  # internal / aliases, intentionally not listed
+        hidden = {"hook-dispatch", "exec-hook", "inference-hook-server", "pause-hard"}  # internal / aliases, intentionally not listed
         parser = build_parser()
         commands = []
         for action in parser._actions:

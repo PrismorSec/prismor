@@ -9,7 +9,7 @@ The dashboard server exposes a Prometheus text exposition at `/metrics`.
 Every metric is read back out of the session store on each scrape, not counted
 in memory. The hook dispatcher (`prismor/runtime/cli.py`) is a separate
 short-lived process per tool call — a counter incremented there would die with
-the hook and never reach the long-lived `prismor serve` process that answers the
+the hook and never reach the long-lived `prismor dashboard --no-open` process that answers the
 scrape. The store is the only state the two share.
 
 That has one consequence worth knowing: `/metrics` reflects what has been
@@ -21,7 +21,7 @@ registered does not appear.
 Start the server, then point Prometheus at it:
 
 ```bash
-prismor serve --port 7070
+prismor dashboard --no-open --port 7070
 ```
 
 ```yaml
@@ -98,7 +98,7 @@ The capture above came from a throwaway stack pointed at an isolated
 
 ```bash
 export PRISMOR_HOME=/tmp/obs-demo/home
-prismor serve --port 7079 &
+prismor dashboard --no-open --port 7079 &
 
 docker run -d --name prom --network host \
   -v $PWD/prometheus.yml:/etc/prometheus/prometheus.yml:ro \

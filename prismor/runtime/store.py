@@ -1281,6 +1281,26 @@ _ENFORCED_SQL = (
 )
 
 
+# A hooked agent stores both phases of a tool call -- the pre-call row and the
+# post-call row -- with the same type and text, so counting rows counts every
+# call twice. Count a post-call row only for a session with no pre-call rows
+# (an agent that only reports after the fact). Needs alias `e` for events.
+# ponytail: a post row whose own pre row was lost still drops out; match on
+# tool_use_id if that ever shows up in the numbers.
+# Written out literally, not built from tuples, so bandit (B608) has nothing to flag.
+_ONE_ROW_PER_CALL_SQL = (
+    "(COALESCE(e.agent_event, '') NOT IN ('PostToolUse', 'PostToolUseFailure', 'postToolUse',"
+    " 'AfterTool', 'afterShellExecution', 'afterMCPExecution')"
+    " OR NOT EXISTS (SELECT 1 FROM events pre WHERE pre.session_id = e.session_id"
+    " AND pre.agent_event IN ('PreToolUse', 'preToolUse', 'BeforeTool',"
+    " 'beforeShellExecution', 'beforeMCPExecution')))"
+)
+
+# A blocked call can carry several enforced findings (one per rule that
+# matched); counting findings would count that call once per rule. The pair
+# (session, event index) is the call.
+_BLOCKED_CALLS_SQL = "COUNT(DISTINCT f.session_id || ':' || COALESCE(f.event_index, f.finding_id))"
+
 def persist_runtime_findings(
     workspace: Path,
     session_id: str,
@@ -1915,21 +1935,22 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             active_prev += (row[0] or 0)
 
             row = conn.execute(
-                "SELECT COUNT(*) FROM events WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)",
+                f"SELECT COUNT(*) FROM events e WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
+                f"AND {_ONE_ROW_PER_CALL_SQL}",  # module constant  # nosec B608
                 (f"-{hours} hours",),
             ).fetchone()
             tool_calls_24h += (row[0] or 0)
 
             row = conn.execute(
-                "SELECT COUNT(*) FROM events WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
-                "AND ts < datetime('now', ?)",
+                f"SELECT COUNT(*) FROM events e WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
+                f"AND ts < datetime('now', ?) AND {_ONE_ROW_PER_CALL_SQL}",  # module constant  # nosec B608
                 (f"-{hours * 2} hours", f"-{hours} hours"),
             ).fetchone()
             tool_calls_prev += (row[0] or 0)
 
             row = conn.execute(
                 f"""
-                SELECT COUNT(*) FROM findings f
+                SELECT {_BLOCKED_CALLS_SQL} FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE {_ENFORCED_SQL}
                   AND s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
@@ -1940,7 +1961,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
 
             row = conn.execute(
                 f"""
-                SELECT COUNT(*) FROM findings f
+                SELECT {_BLOCKED_CALLS_SQL} FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE {_ENFORCED_SQL}
                   AND s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
@@ -1995,7 +2016,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
                 timeseries_acc[day][0] += row["total_events"] or 0
             for row in conn.execute(
                 f"""
-                SELECT date(s.updated_at) as day, COUNT(*) as flagged_events
+                SELECT date(s.updated_at) as day, {_BLOCKED_CALLS_SQL} as flagged_events
                 FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-30 days') AND {_ENFORCED_SQL}
@@ -2012,7 +2033,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             # event_index — older join double-counted across the session.
             for row in conn.execute(
                 f"""
-                SELECT s.agent, COUNT(*) as blocked
+                SELECT s.agent, {_BLOCKED_CALLS_SQL} as blocked
                 FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) AND {_ENFORCED_SQL}
@@ -2106,7 +2127,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             for row in conn.execute(
                 f"""
                 SELECT f.session_id as sid, s.agent, s.source,
-                       COUNT(f.finding_id) as blocked,
+                       {_BLOCKED_CALLS_SQL} as blocked,
                        MAX(s.updated_at) as last_seen_ts
                 FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
@@ -2598,7 +2619,7 @@ FROM (
            (SELECT COUNT(*) FROM events e2
              WHERE e2.session_id = e.session_id AND e2.id < e.id) AS rn
     FROM events e INDEXED BY idx_events_ts
-    WHERE e.ts >= ?
+    WHERE e.ts >= ? AND {one_row_per_call}
       AND ((e.url_text IS NOT NULL AND e.url_text != '')
        OR e.command_text LIKE '%://%' OR e.command_text LIKE '%curl%'
        OR e.command_text LIKE '%wget%' OR e.command_text LIKE '%git %'
@@ -2611,7 +2632,7 @@ LEFT JOIN findings f
        ON f.session_id = x.session_id AND f.event_index = x.rn
       AND (f.category = 'network_isolation' OR f.enrichment_json LIKE '%egressHost%')
 ORDER BY x.id DESC
-"""
+""".replace("{one_row_per_call}", _ONE_ROW_PER_CALL_SQL)  # constant splice  # nosec B608
 
 
 def get_network_calls(hours: int = 24 * 7, limit: int = 50) -> Dict[str, Any]:
@@ -2703,15 +2724,15 @@ _PKG_NAME_RE = re.compile(r"^(?:@[a-z0-9._-]+/)?[A-Za-z][A-Za-z0-9._-]{1,100}$")
 # order for the ORDER BY and reads the whole table (8s vs 1.6s on a 3GB store).
 _DEP_SQL = """
     SELECT session_id, ts, raw_json, command_text, url_text
-    FROM events INDEXED BY idx_events_ts
-    WHERE ts >= ? AND (
+    FROM events e INDEXED BY idx_events_ts
+    WHERE ts >= ? AND {one_row_per_call} AND (
         raw_json LIKE '%mcp__%' OR raw_json LIKE '%"Skill"%'
         OR command_text LIKE '%@@SECRET:%' OR url_text LIKE '%@@SECRET:%'
         OR command_text LIKE '%install%' OR command_text LIKE '%add %'
         OR command_text LIKE '% get %')
     ORDER BY id DESC
     LIMIT 40000
-"""
+""".replace("{one_row_per_call}", _ONE_ROW_PER_CALL_SQL)  # constant splice  # nosec B608
 
 
 def _installed_packages(command: str) -> List[Tuple[str, str, str]]:
@@ -4445,6 +4466,13 @@ def write_policy_layer(scope: str, content: str, workspace: Optional[Path] = Non
         path = _project_policy_path(workspace)
     else:
         return {"ok": False, "error": f"unknown scope: {scope}"}
+
+    # The engine skips a layer it cannot load and only says so on stderr, so a
+    # broken save would read "Saved" while the old policy kept applying.
+    from prismor.runtime.policy_engine import policy_layer_error
+    problem = policy_layer_error(content) if content.strip() else None
+    if problem:
+        return {"ok": False, "error": f"Not saved: the policy is invalid ({problem})"}
 
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

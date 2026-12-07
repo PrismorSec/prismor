@@ -172,6 +172,8 @@ def _is_scrubbable_secret(value: str) -> bool:
         return False  # a bare origin is config, not a credential (#930)
     if re.fullmatch(r"(?:~|\.\.?)/[A-Za-z0-9._/ -]*|/(?:Users|home|root|tmp|var|etc|opt|usr|private|mnt|Volumes|srv|Library|Applications|nix|snap)(?:/[A-Za-z0-9._ -]*)*|[A-Za-z]:[\\/][A-Za-z0-9._\\/ -]*", value):
         return False  # a filesystem path is config, not a credential
+    if re.fullmatch(r"(us|eu|ap|sa|ca|me|af|il|mx|cn)(-gov|-iso[a-z]?)?-(north|south|east|west|central|northeast|northwest|southeast|southwest)-[0-9]|(test|live|dev|prod|sandbox|staging|production|development|preview|local)([_-](mode|env|environment))?", value):
+        return False  # a cloud region or deployment name is config
     if n >= 16:
         return True
     return (
