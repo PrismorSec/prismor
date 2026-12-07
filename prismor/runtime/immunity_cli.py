@@ -204,6 +204,14 @@ def main(argv: Optional[List[str]] = None) -> None:
     if argv and argv[0] != "hook-dispatch":
         _update_notice()
 
+    # `prismor --workspace X <cmd>`, as the usage line shows it: cli.main reads
+    # the flag before the command, so carry it over instead of treating it as
+    # an unknown command.
+    lead: List[str] = []
+    while argv and (argv[0].startswith("--workspace=") or (argv[0] == "--workspace" and len(argv) > 1)):
+        n = 1 if argv[0].startswith("--workspace=") else 2
+        lead, argv = lead + argv[:n], argv[n:]
+
     if not argv:
         _print_usage()
         return
@@ -242,7 +250,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     if cmd in _prismor_commands():
         from prismor.runtime.cli import main as prismor_main
         try:
-            prismor_main([cmd, *rest])
+            prismor_main([*lead, cmd, *rest])
         except PermissionError as exc:
             from prismor.runtime.system_install import permission_hint
             hint = permission_hint(exc)

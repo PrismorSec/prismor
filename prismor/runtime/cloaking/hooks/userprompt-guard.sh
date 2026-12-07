@@ -135,21 +135,38 @@ fi
 # Loaded from the shared single-source-of-truth file (builtin_patterns.txt)
 # plus any org-specific patterns the user added via `prismor cloak pattern add`.
 prismor_load_patterns
-[[ "${#PATTERNS[@]}" -gt 0 ]] || { prismor_emit_stash_context; exit 0; }
+
+# A value already in the vault, typed or pasted into the prompt. Patterns only
+# know the shapes of common keys; a registered database password or internal
+# token has none, so check the vault itself. It is already stored: replace it
+# with its own placeholder.
+sanitized="$prompt"
+reported_placeholders=""
+shopt -s nullglob
+for sf in "$SECRETS_DIR"/*; do
+  [[ -f "$sf" ]] || continue
+  real="$(cat "$sf" 2>/dev/null)" || continue
+  prismor_scrubbable "$real" || continue
+  [[ "$sanitized" == *"$real"* ]] || continue
+  vname="$(basename "$sf")"
+  sanitized="${sanitized//"$real"/@@SECRET:${vname}@@}"
+  reported_placeholders+="  • @@SECRET:${vname}@@"$'\n'
+  prismor_cloak_event prompt redacted "$session_id" "$vname" vaulted
+done
+shopt -u nullglob
 
 # Strip already-cloaked placeholders before scanning so that @@SECRET:name@@
 # syntax in the prompt never triggers a false positive match.
-scan_text="$(printf '%s' "$prompt" | sed 's/@@SECRET:[^@]*@@//g')"
+scan_text="$(printf '%s' "$sanitized" | sed 's/@@SECRET:[^@]*@@//g')"
 
 # Collect unique matches across all patterns.
-matches="$(prismor_find_matches "$scan_text")"
+matches=""
+[[ "${#PATTERNS[@]}" -gt 0 ]] && matches="$(prismor_find_matches "$scan_text")"
 
 # Clean prompt: pass through, reloading any stashed sanitized prompt first.
-[[ -n "$matches" ]] || { prismor_emit_stash_context; exit 0; }
+[[ -n "$matches" || -n "$reported_placeholders" ]] || { prismor_emit_stash_context; exit 0; }
 
 # ── Cloak each match ─────────────────────────────────────────────────────
-sanitized="$prompt"
-reported_placeholders=""
 while IFS= read -r real_value; do
   [[ -z "$real_value" ]] && continue
 

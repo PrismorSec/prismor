@@ -6917,7 +6917,19 @@ def _unlock_cmd(args, workspace: Path) -> int:
         # Changing an existing credential is proven by the old password, which
         # set_password() re-checks — the function refuses otherwise, so an agent
         # that reaches it some other way can't silently replace the credential.
-        current = getpass.getpass("Current Prismor unlock password: ") if _unlock.is_configured() else None
+        current = None
+        if _unlock.is_configured():
+            # Check the current password before asking for a new one, and say
+            # so when a lockout is why it can't be checked.
+            wait = _unlock.lockout_remaining()
+            if wait:
+                print(f"Too many failed attempts — try again in {wait}s. Nothing changed.")
+                return 1
+            current = getpass.getpass("Current Prismor unlock password: ")
+            ok_cur, msg_cur = _unlock.verify(current)
+            if not ok_cur:
+                print(f"{msg_cur} Nothing changed.")
+                return 1
         try:
             if system:
                 print("Unlock will ask for your operating system account password.")
