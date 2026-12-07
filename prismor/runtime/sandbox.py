@@ -93,8 +93,14 @@ _DAEMON_SOCKETS = ("/var/run/docker.sock", "~/.docker/run/docker.sock",
 # Simple `prismor <cmd>` calls run unconfined (through this same install):
 # they read and write ~/.prismor, which the sandbox protects. `supplychain`
 # and `cloak run` start other programs, so they are not on this list.
-_EXEMPT_PRISMOR = frozenset({"status", "check", "query", "session", "doctor", "trail", "egress",
-                             "deps", "help", "version", "--version", "-V", "-h", "--help"})
+# A subcommand mapped to a set is exempt only with one of those verbs:
+# `trail export --out <path>` and `egress allow` write wherever they are told,
+# so they run in the sandbox like any other command.
+_EXEMPT_PRISMOR = {"status": None, "check": None, "query": None, "session": None, "doctor": None,
+                   "deps": None, "help": None, "version": None, "--version": None, "-V": None,
+                   "-h": None, "--help": None,
+                   "trail": frozenset({"verify", "show", "checkpoint"}),
+                   "egress": frozenset({"show", "report", "test"})}
 _PURE_CD = re.compile(r"\s*cd(?:\s+[^\s;&|<>`$(){}\\'\"*?]+)?\s*")
 _SHELLS = ("bash", "zsh", "sh", "dash", "ksh")
 _RUNNER_MODULE = "prismor.runtime.immunity_cli"
@@ -349,7 +355,14 @@ def is_exempt(command: str) -> bool:
         return False
     if any(w and all(c in "();<>|&" for c in w) for w in words):
         return False
-    return bool(words) and words[0] == "prismor" and (len(words) == 1 or words[1] in _EXEMPT_PRISMOR)
+    if not words or words[0] != "prismor":
+        return False
+    if len(words) == 1:
+        return True
+    if words[1] not in _EXEMPT_PRISMOR:
+        return False
+    verbs = _EXEMPT_PRISMOR[words[1]]
+    return verbs is None or len(words) == 2 or words[2] in verbs
 
 
 # ── run ────────────────────────────────────────────────────────────────────
