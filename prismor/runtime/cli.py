@@ -336,10 +336,46 @@ def _run_memory(args) -> None:
     raise SystemExit(2)
 
 
+def _strip_workspace(argv: List[str]) -> tuple:
+    """(argv without any --workspace pairs, the tokens that were removed)."""
+    keep: List[str] = []
+    removed: List[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            keep += argv[i:]   # a command after `--` is someone else's argv
+            break
+        if tok.startswith("--workspace="):
+            removed.append(tok); i += 1; continue
+        if tok == "--workspace" and i + 1 < len(argv):
+            removed += argv[i:i + 2]; i += 2; continue
+        keep.append(tok); i += 1
+    return keep, removed
+
+
+def _parse_with_workspace_anywhere(parser: argparse.ArgumentParser, argv: List[str]) -> argparse.Namespace:
+    """parse_args, but `--workspace X` is accepted after any subcommand.
+
+    main() resolves --workspace for every command, yet only some subparsers
+    declare it, so `prismor sandbox status --workspace X` died with the whole
+    top-level usage while `prismor sandbox on --workspace X` worked. When the
+    only arguments argparse cannot place are --workspace pairs (or a value a
+    catch-all positional took from one), drop the pairs; main() reads the
+    value from argv afterwards.
+    """
+    args, extra = parser.parse_known_args(argv)
+    if not extra:
+        return args
+    keep, removed = _strip_workspace(argv)
+    if removed and all(t in removed for t in extra):
+        return parser.parse_args(keep)
+    return parser.parse_args(argv)   # the usual error for anything else
+
 def main(argv: Optional[List[str]] = None) -> Any:
     _argv = sys.argv[1:] if argv is None else argv
     parser = _hook_dispatch_parser() if _argv[:1] == ["hook-dispatch"] else build_parser()
-    args = parser.parse_args(argv)
+    args = _parse_with_workspace_anywhere(parser, list(_argv))
     # `--scope user` and `--scope global` are the same thing (hooks in $HOME);
     # both spellings are accepted everywhere so users need not remember which
     # command uses which. Setup/iam speak 'global', install-hooks/cloak 'user'.
