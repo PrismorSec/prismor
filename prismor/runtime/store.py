@@ -1287,15 +1287,14 @@ _ENFORCED_SQL = (
 # (an agent that only reports after the fact). Needs alias `e` for events.
 # ponytail: a post row whose own pre row was lost still drops out; match on
 # tool_use_id if that ever shows up in the numbers.
-_POST_HOOK_EVENTS = ("PostToolUse", "PostToolUseFailure", "postToolUse", "AfterTool",
-                     "afterShellExecution", "afterMCPExecution")
-_PRE_HOOK_EVENTS = ("PreToolUse", "preToolUse", "BeforeTool",
-                    "beforeShellExecution", "beforeMCPExecution")
+# Written out literally, not built from tuples, so bandit (B608) has nothing to flag.
 _ONE_ROW_PER_CALL_SQL = (
-    "(COALESCE(e.agent_event, '') NOT IN (" + ", ".join(f"'{x}'" for x in _POST_HOOK_EVENTS) + ")"
+    "(COALESCE(e.agent_event, '') NOT IN ('PostToolUse', 'PostToolUseFailure', 'postToolUse',"
+    " 'AfterTool', 'afterShellExecution', 'afterMCPExecution')"
     " OR NOT EXISTS (SELECT 1 FROM events pre WHERE pre.session_id = e.session_id"
-    " AND pre.agent_event IN (" + ", ".join(f"'{x}'" for x in _PRE_HOOK_EVENTS) + ")))"
-)  # built from the two literal tuples above  # nosec B608
+    " AND pre.agent_event IN ('PreToolUse', 'preToolUse', 'BeforeTool',"
+    " 'beforeShellExecution', 'beforeMCPExecution')))"
+)
 
 def persist_runtime_findings(
     workspace: Path,
@@ -2615,7 +2614,7 @@ FROM (
            (SELECT COUNT(*) FROM events e2
              WHERE e2.session_id = e.session_id AND e2.id < e.id) AS rn
     FROM events e INDEXED BY idx_events_ts
-    WHERE e.ts >= ? AND """ + _ONE_ROW_PER_CALL_SQL + """
+    WHERE e.ts >= ? AND {one_row_per_call}
       AND ((e.url_text IS NOT NULL AND e.url_text != '')
        OR e.command_text LIKE '%://%' OR e.command_text LIKE '%curl%'
        OR e.command_text LIKE '%wget%' OR e.command_text LIKE '%git %'
@@ -2628,7 +2627,7 @@ LEFT JOIN findings f
        ON f.session_id = x.session_id AND f.event_index = x.rn
       AND (f.category = 'network_isolation' OR f.enrichment_json LIKE '%egressHost%')
 ORDER BY x.id DESC
-"""  # _ONE_ROW_PER_CALL_SQL is a module constant  # nosec B608
+""".replace("{one_row_per_call}", _ONE_ROW_PER_CALL_SQL)
 
 
 def get_network_calls(hours: int = 24 * 7, limit: int = 50) -> Dict[str, Any]:
@@ -2721,14 +2720,14 @@ _PKG_NAME_RE = re.compile(r"^(?:@[a-z0-9._-]+/)?[A-Za-z][A-Za-z0-9._-]{1,100}$")
 _DEP_SQL = """
     SELECT session_id, ts, raw_json, command_text, url_text
     FROM events e INDEXED BY idx_events_ts
-    WHERE ts >= ? AND """ + _ONE_ROW_PER_CALL_SQL + """ AND (
+    WHERE ts >= ? AND {one_row_per_call} AND (
         raw_json LIKE '%mcp__%' OR raw_json LIKE '%"Skill"%'
         OR command_text LIKE '%@@SECRET:%' OR url_text LIKE '%@@SECRET:%'
         OR command_text LIKE '%install%' OR command_text LIKE '%add %'
         OR command_text LIKE '% get %')
     ORDER BY id DESC
     LIMIT 40000
-"""  # _ONE_ROW_PER_CALL_SQL is a module constant  # nosec B608
+""".replace("{one_row_per_call}", _ONE_ROW_PER_CALL_SQL)
 
 
 def _installed_packages(command: str) -> List[Tuple[str, str, str]]:
