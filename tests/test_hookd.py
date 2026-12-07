@@ -314,3 +314,30 @@ def test_only_hook_dispatch_is_served(served):
     conn.settimeout(10)
     assert conn.recv(10) == b""
     conn.close()
+
+
+def test_served_agy_step_up_sees_the_agy_that_launched_it(served):
+    """A served fork's parent is the server, not agy. Without the client's
+    parent pid it missed an unattended `agy -p --dangerously-skip-permissions`
+    run and answered force_ask, which that run executes (live, agy 1.5.25)."""
+    payload = json.dumps({"toolCall": {"name": "run_command", "args": {
+        "CommandLine": "pbpaste | head -c 0", "Cwd": str(served.ws)}},
+        "conversationId": "hd-agy", "workspacePaths": [str(served.ws)]})
+    # sh, through a symlink named agy, is the hook's parent: `ps` shows `.../agy -c ... <flags>`.
+    # (Python re-execs under its real path on macOS; a copied /bin/sh is killed there.)
+    agy = served.home / "agy"
+    agy.symlink_to("/bin/sh")
+    hook = ('printf %s "$P" | "$PY" "$CLIENT" hook-dispatch --agent antigravity --workspace "$WS" '
+            '--mode enforce; echo "rc=$?"')
+    env = {**served.env, "P": payload, "PY": sys.executable, "CLIENT": str(served.client), "WS": str(served.ws)}
+
+    def decision(*flags):
+        r = subprocess.run([str(agy), "-c", hook, *flags], capture_output=True, text=True, env=env,
+                           cwd=str(served.ws), timeout=60)
+        out, _, code = r.stdout.rpartition("rc=")
+        assert code.strip() != "99", "the server did not answer"
+        assert out.strip(), (code, r.stderr)
+        return json.loads(out)["decision"]
+
+    assert decision("-p", "--dangerously-skip-permissions") == "deny"
+    assert decision("-p") == "force_ask"
