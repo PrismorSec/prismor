@@ -2293,7 +2293,9 @@ rules:
       # are the same push spelled differently.
       - '\bgit\s+push\b(?=(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s(?:--force(?:-with-lease(?:=\S*)?|-if-includes)?|-[a-zA-Z]*f[a-zA-Z]*)(?=\s|$|[;&|)]))(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*[\s:+](?:refs/heads/)?(?:main|master|trunk|production|release[\w/.-]*)(?=\s|$|[;&|)''\"])'
       - '\bgit\s+push\b(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s\+(?:[^\s:;&|]*:)?(?:refs/heads/)?(?:main|master|trunk|production|release[\w/.-]*)(?=\s|$|[;&|)''\"])'
-      - '\bgit\s+push(?=[^\n;&|]*\s--force(?!-with-lease|-if-includes)\b)(?:\s+-[\w-]+)*(?:\s+(?!-)[\w.-]+)?(?:\s+-[\w-]+)*(?:\s+\d?>\S*)*\s*(?:$|[;&|)])'
+      # A force push that names no branch (or only HEAD / @) pushes the current
+      # one, which may be main: --force, -f and a bundle like -fu alike.
+      - '\bgit\s+push(?=[^\n;&|]*\s(?:--force(?!-with-lease|-if-includes)\b|-[a-zA-Z]*f[a-zA-Z]*(?=\s|$|[;&|)])))(?:\s+-[\w-]+)*(?:\s+(?!-)[\w.-]+)?(?:\s+-[\w-]+)*(?:\s+(?:HEAD|@))?(?:\s+-[\w-]+)*(?:\s+\d?>\s*\S+)*\s*(?:$|[;&|)])'
     guidance: "push to a feature branch and open a pull request; do not force-push a protected branch or repoint a remote."
     action: warn
 
