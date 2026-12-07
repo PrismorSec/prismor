@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **OpenCode placeholders no longer paste the secret into shell text.** The plugin ran placeholder commands as `prismor cloak run -- bash -c "<cmd>"`, which substituted the value into the script: a backslash was lost (and the changed copy escaped masking), and `$(...)` in a value would run. They now go through `decloak-exec.sh`, the resolver Claude Code's hook uses, which fills each placeholder as a quoted variable reference.
 - **`prismor trail verify` no longer reports tampering on a busy machine.** It read the chain head first, then walked the trail to its live end, so any hook writing during the walk showed as `state_mismatch`. It now takes the head and the trail size together under the writer's lock and checks only those bytes. A hook timeout between moving the chain head and writing the record left a permanent seq gap; the timeout now waits for that write. Records signed by other keys are listed with their seq and date range.
 - **A hook timeout leaves evidence.** A fail-closed timeout deny now writes a trail record and a telemetry event (`rule_id=hook-timeout`, `decision_basis=timeout`) instead of only a `hook_timings` row.
 - **Telemetry and the trail record the mode that governed the call.** Events said `mode=enforce` whenever the hook was installed with `--mode enforce`, even when the org policy, device override or rule observed. They now carry the device mode, else the policy default, and `enforce` whenever the call was blocked.

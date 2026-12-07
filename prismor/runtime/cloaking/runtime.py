@@ -101,6 +101,44 @@ def unwrap_decloak(command: str) -> str:
         return command
 
 
+# How an agent whose hook can rewrite a call but has no decloak shell hook
+# (OpenCode's plugin) runs a command that names secrets: the same resolver
+# Claude Code's decloak hook uses. It turns each placeholder into a quoted
+# reference to a non-exported shell variable, so a value is never parsed as
+# shell text: `cloak run -- bash -c` pasted it in, which dropped a backslash
+# (the mangled value then escaped output masking) and would have executed a
+# `$(...)` inside one. The call's arguments keep the placeholders; the output
+# is masked by the post-call hook.
+_DECLOAK_EXEC = Path(__file__).resolve().parent / "hooks" / "decloak-exec.sh"
+_DIR_ENV, _CMD_ENV = "PRISMOR_SECRETS_DIR=", "PRISMOR_CLOAK_CMD="
+
+
+def decloak_exec_wrap(command: str) -> Optional[str]:
+    """``command`` rewritten to resolve its placeholders in decloak-exec.sh, or
+    None when it names none (or there is no bash to run it with)."""
+    if os.name == "nt" or not placeholder_names(command) or unwrap_decloak_exec(command) != command:
+        return None
+    from prismor.runtime.egress import _only_prismor_dry_runs
+    if _only_prismor_dry_runs(command):
+        return None  # `prismor check "<cmd>"` judges the placeholder; it needs no value
+    return (f"{_DIR_ENV}{shlex.quote(str(secrets_dir()))} {_CMD_ENV}{shlex.quote(command)} "
+            f"bash {shlex.quote(str(_DECLOAK_EXEC))}")
+
+
+def unwrap_decloak_exec(command: str) -> str:
+    """The command the agent asked for, if ``command`` is exactly
+    :func:`decloak_exec_wrap`'s rewrite of it. Anything else comes back
+    unchanged: a look-alike naming another script is judged whole."""
+    try:
+        words = shlex.split(command or "")
+    except ValueError:
+        return command
+    if (len(words) == 4 and words[0].startswith(_DIR_ENV) and words[1].startswith(_CMD_ENV)
+            and words[2] == "bash" and words[3] == str(_DECLOAK_EXEC)):
+        return words[1][len(_CMD_ENV):]
+    return command
+
+
 def placeholder_names(text: str) -> List[str]:
     """Return unique placeholder names in encounter order."""
     seen = set()

@@ -611,6 +611,19 @@ def existing_db_path() -> Optional[Path]:
     return None
 
 
+def agents_seen() -> set:
+    """Agents with at least one recorded session: proof their hook really ran.
+    Read-only; an empty set when there is no store yet or it can't be read."""
+    path = existing_db_path()
+    if not path:
+        return set()
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1) as con:
+            return {r[0] for r in con.execute("SELECT DISTINCT agent FROM sessions") if r[0]}
+    except sqlite3.Error:
+        return set()
+
+
 def get_sessions_dir(workspace: Path) -> Path:
     return get_data_dir(workspace) / "sessions"
 

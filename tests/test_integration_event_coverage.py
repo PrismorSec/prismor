@@ -108,6 +108,7 @@ SAMPLES = {
         _plugin("edit", filePath="a.py", newString="y"),
         _plugin("webfetch", url="https://example.com"),
         _plugin("grep", pattern="x"),
+        _plugin("skill", "PostToolUse", name="pdf"),
     ],
     "copilot": [
         {"hook_event_name": "UserPromptSubmit", "prompt": "hi"},

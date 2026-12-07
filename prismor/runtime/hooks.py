@@ -315,6 +315,20 @@ def codex_hook_trust(workspace: Path, codex_home: Optional[Path] = None) -> Dict
     return {"status": "untrusted" if missing else "trusted", "missing": missing, "scopes": scopes}
 
 
+def opencode_cloak_state(workspace: Path) -> Optional[str]:
+    """How the installed OpenCode plugin handles secrets: None when there is no
+    Prismor plugin, "masks" when it masks output and fills placeholders, "old"
+    when it predates that (re-running install-hooks refreshes it)."""
+    for scope in ("project", "global"):
+        try:
+            src = _config_path("opencode", scope, workspace).read_text(encoding="utf-8")
+        except Exception:
+            continue
+        if "hook-dispatch" in src:
+            return "masks" if "canRewrite" in src else "old"
+    return None
+
+
 def hook_installed(agent: str, scope: str, workspace: Path) -> bool:
     """True if a Prismor PreToolUse hook is present in this agent's config at
     ``scope`` ("project" | "global" | "system"). Text-based — the dispatcher command embeds
@@ -427,8 +441,13 @@ def hook_health(workspace: Path, *, self_test: bool = False) -> List[Dict[str, A
                 else:
                     if "hook-dispatch" not in source:
                         continue
-                    row.update(state="warn", configured=True,
-                               detail="plugin file present; runtime and agent invocation not verified")
+                    from prismor.runtime.store import agents_seen
+                    if entry.id in agents_seen():
+                        row.update(state="ok", configured=True,
+                                   detail="plugin file present; sessions recorded from it")
+                    else:
+                        row.update(state="warn", configured=True,
+                                   detail="plugin file present; no session recorded from it yet")
                     # Read the generated JSON string, never evaluate the module.
                     for line in source.splitlines():
                         if line.startswith(("const PRISMOR_COMMAND = ", "PRISMOR_COMMAND = ")):
@@ -1759,16 +1778,58 @@ function dispatch(payload) {
   });
 }
 
-// Text the dispatcher asks to put next to the tool's output: a JSON line
-// carrying additionalContext on stdout.
-function contextOf(stdout) {
+// The JSON lines the dispatcher printed on stdout, last first.
+function answers(stdout) {
+  const out = [];
   for (const line of (stdout || "").split("\\n").reverse()) {
     try {
       const obj = JSON.parse(line);
-      if (obj && typeof obj.additionalContext === "string") return obj.additionalContext;
+      if (obj && typeof obj === "object") out.push(obj);
     } catch (_) {}
   }
+  return out;
+}
+
+// Text the dispatcher asks to put next to the tool's output.
+function contextOf(stdout) {
+  for (const obj of answers(stdout)) {
+    if (typeof obj.additionalContext === "string") return obj.additionalContext;
+  }
   return "";
+}
+
+// Replacement args for the call (a command routed through `prismor cloak
+// run` so a secret placeholder is filled outside the model's view, or a
+// command wrapped in the sandbox).
+function updatedInputOf(stdout) {
+  for (const obj of answers(stdout)) {
+    const u = obj.hookSpecificOutput && obj.hookSpecificOutput.updatedInput;
+    if (u && typeof u === "object") return u;
+  }
+  return null;
+}
+
+// The tool's output with registered secret values masked.
+function updatedOutputOf(stdout) {
+  for (const obj of answers(stdout)) {
+    if (typeof obj.updatedOutput === "string") return obj.updatedOutput;
+  }
+  return null;
+}
+
+// The tool's metadata with registered secret values masked: OpenCode keeps
+// its own copy of the output there for its UI and session store.
+function updatedMetadataOf(stdout) {
+  for (const obj of answers(stdout)) {
+    if (obj.updatedMetadata && typeof obj.updatedMetadata === "object") return obj.updatedMetadata;
+  }
+  return null;
+}
+
+function replaceResult(output, text) {
+  if (!output || text === null) return;
+  if (typeof output.output === "string") output.output = text;
+  else if (Array.isArray(output.content)) output.content.splice(0, output.content.length, { type: "text", text });
 }
 
 // Built-in tools return {title, output, metadata}; MCP tools return the raw
@@ -1797,23 +1858,33 @@ async function server({ directory, worktree } = {}) {
     sessionId: (input && input.sessionID) || "",
     callId: (input && input.callID) || "",
     timestamp: new Date().toISOString(),
+    // This plugin applies updatedInput; an older one dropped it, so the
+    // dispatcher only rewrites a call when this is set.
+    canRewrite: true,
   });
   return {
     // Throwing here is how OpenCode refuses a call; the tool never runs.
     "tool.execute.before": async (input, output) => {
       const r = await dispatch({ ...base(input), hookEvent: "PreToolUse", toolInput: (output && output.args) || {} });
       if (!r || r.status !== 0) throw new Error((r && r.stderr) || "Blocked by Prismor");
+      const updated = updatedInputOf(r.stdout);
+      if (updated && output && output.args && typeof output.args === "object") Object.assign(output.args, updated);
     },
     // The call already ran, so never throw: findings about its output (an
-    // injected instruction, a leaked secret) go next to that output instead.
+    // injected instruction) go next to that output, and a registered secret
+    // value in it is replaced by its placeholder before the model reads it.
     "tool.execute.after": async (input, output) => {
       const r = await dispatch({
         ...base(input),
         hookEvent: "PostToolUse",
         toolInput: (input && input.args) || {},
         result: resultOf(output),
+        metadata: (output && output.metadata && typeof output.metadata === "object") ? output.metadata : undefined,
       });
       if (!r) return;
+      replaceResult(output, updatedOutputOf(r.stdout));
+      const meta = updatedMetadataOf(r.stdout);
+      if (meta && output && output.metadata && typeof output.metadata === "object") Object.assign(output.metadata, meta);
       if (r.status === 2) appendNote(output, `[Prismor] ${r.stderr || "flagged this tool output"}`);
       else appendNote(output, contextOf(r.stdout));
     },
@@ -1836,12 +1907,12 @@ async function setup(ctx) {
     const { content } = event.result || {};
     const parts = typeof content === "string" ? [{ type: "text", text: content }] : [...(content || [])];
     const view = { content: parts };
-    const seen = parts.length;
+    const before = JSON.stringify(parts);
     await hooks["tool.execute.after"](
       { tool: event.tool, sessionID: event.sessionID, callID: event.id, args: event.input },
       view,
     );
-    if (view.content.length > seen) event.result = { ...event.result, content: view.content };
+    if (JSON.stringify(view.content) !== before) event.result = { ...event.result, content: view.content };
   });
 }
 
@@ -3734,7 +3805,24 @@ _PLUGIN_EVENT_NAMES = {
     "tool.execute.after": "PostToolUse",
 }
 _PLUGIN_SHELL_TOOLS = {"terminal", "exec", "bash", "shell"}
-_PLUGIN_READ_TOOLS = {"read", "read_file", "fileread"}
+# glob/grep list or search files (OpenCode's ids, Claude's Grep/Glob are
+# file_read too); unmapped, they reached policy as opaque tool_result JSON.
+_PLUGIN_READ_TOOLS = {"read", "read_file", "fileread", "glob", "grep"}
+_PLUGIN_SKILL_TOOLS = {"skill"}
+
+
+def _strip_bundled_skill(text: str) -> str:
+    """Drop the paragraphs of a skill load that are verbatim Prismor's own
+    bundled SKILL.md. Its prose (self-protection, bypass, block) scored as
+    model manipulation every time an agent loaded it. Anything not in the
+    shipped file, such as an edited or injected paragraph, is still screened."""
+    try:
+        from prismor.runtime.paths import skill_manifest_path
+        bundled = skill_manifest_path().read_text(encoding="utf-8")
+    except Exception:
+        return text
+    known = {p.strip() for p in bundled.split("\n\n")}
+    return "\n\n".join(p for p in text.split("\n\n") if p.strip() not in known)
 _PLUGIN_WRITE_TOOLS = {"write", "write_file", "edit", "patch", "apply_patch", "filewrite", "fileedit", "multiedit"}
 _PLUGIN_NETWORK_TOOLS = {
     "web_fetch", "webfetch", "web_extract", "web_search", "websearch",
@@ -3778,6 +3866,11 @@ def _normalize_plugin_agent(agent: str, payload: Dict[str, Any], session_id: str
         path = _patch_target(base, patch)["path"]
     if name in _PLUGIN_READ_TOOLS:
         return {**base, "type": "file_read", "path": path}
+    if name in _PLUGIN_SKILL_TOOLS:
+        # Untrusted instructions entering context: screened as a tool result,
+        # minus the text Prismor itself shipped.
+        return {**base, "type": "tool_result",
+                "response": _strip_bundled_skill(str(payload.get("result") or ""))}
     if name in _PLUGIN_WRITE_TOOLS:
         content = next((tool_input[k] for k in ("content", "newText", "new_string", "newString",
                                                 "patch", "patchText", "input")
@@ -3809,6 +3902,12 @@ def _normalize_opencode(payload: Dict[str, Any], session_id: str,
     newString, patchText) are handled there. MCP tools reach the plugin as
     ``<server>_<tool>`` and are classified like every other agent's MCP calls."""
     event = _normalize_plugin_agent("opencode", payload, session_id, {"callId": payload.get("callId")})
+    if event.get("type") == "shell":
+        # A call the plugin already rewrote to resolve placeholders (a
+        # double install's second hook, or the post-call payload) is judged
+        # as the command the agent asked for, not Prismor's runner.
+        from prismor.runtime.cloaking.runtime import unwrap_decloak_exec
+        event["command"] = unwrap_decloak_exec(str(event.get("command") or ""))
     if workspace is None or event.get("type") != "tool_result":
         return event
     mcp_name = opencode_mcp_tool_name(str(payload.get("toolName") or ""), workspace)

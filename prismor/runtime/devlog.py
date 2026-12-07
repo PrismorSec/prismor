@@ -209,8 +209,13 @@ def _from_transcript(path: str, skip: frozenset = frozenset()) -> Tuple[List[Dic
     return list(calls.values()), {"branch": branch, "prompts": prompts, "cwd": cwd}
 
 
+def _call_id(meta: Dict[str, Any]) -> str:
+    raw = meta.get("raw") if isinstance(meta.get("raw"), dict) else {}
+    return str(meta.get("callId") or raw.get("callId") or raw.get("tool_use_id") or "")
+
+
 def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    calls, prompts = [], []
+    calls, prompts, results = [], [], {}
     # A session with no transcript (an SDK or a replayed hook) still has its
     # blocks: the findings a call raised, keyed by its position in the whole
     # session. Reading only the events said "0 denied" for a blocked session.
@@ -228,21 +233,37 @@ def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[s
         "WHERE session_id = ? ORDER BY id",
         (session_id,),
     )):
-        if agent_event not in ("PreToolUse", "UserPromptSubmit"):
+        if agent_event not in ("PreToolUse", "PostToolUse", "UserPromptSubmit"):
             continue
         try:
             meta = (json.loads(raw or "{}").get("metadata") or {})
         except ValueError:
             meta = {}
+        if agent_event == "PostToolUse":
+            # Agents whose post hook carries the output (OpenCode's plugin)
+            # report outcomes too; pair it with its call by id.
+            _raw = meta.get("raw") if isinstance(meta.get("raw"), dict) else {}
+            out = _raw.get("result") if _raw.get("result") is not None else _raw.get("tool_response")
+            if _call_id(meta) and out is not None:
+                results[_call_id(meta)] = out if isinstance(out, str) else json.dumps(out)
+            continue
         if typ == "prompt":
             prompts.append({"ts": ts, "text": str((meta.get("raw") or {}).get("prompt") or "")[:2000]})
             continue
         inp = (meta.get("raw") or {}).get("tool_input") or {}
         tool = str(meta.get("tool_name") or typ)
-        calls.append({"id": "", "ts": ts, "tool": tool, "type": typ, "input": inp if isinstance(inp, dict) else {},
+        calls.append({"id": _call_id(meta), "ts": ts, "tool": tool, "type": typ, "input": inp if isinstance(inp, dict) else {},
                       "detail": " ".join(str(cmd or path or url or "").split())[:400],
                       "error": blocked.get(rn, ""), "denied": rn in blocked})
-    return calls, {"branch": "", "prompts": prompts}
+    for call in calls:
+        body = results.get(call["id"]) if call["id"] else None
+        if body is None:
+            continue
+        call["result"] = body
+        hit = _OUTPUT_FAIL.search(body) if call["type"] == "shell" and not call["denied"] else None
+        if hit:
+            call["error"] = body[hit.start():]
+    return calls, {"branch": "", "prompts": prompts, "outcomes": bool(results)}
 
 
 def session_calls(session_id: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -397,7 +418,8 @@ def rca(session_id: str) -> Dict[str, Any]:
         first = {**_public(failed[0]), "before": [_public(c) for c in calls[max(0, i - 3):i]]}
 
     out = {
-        "sessionId": session_id, "source": meta.get("source", ""), "branch": meta.get("branch", ""),
+        "sessionId": session_id, "source": meta.get("source", ""), "outcomes": meta.get("outcomes", False),
+        "branch": meta.get("branch", ""),
         "calls": len(calls), "failures": len(failed), "denied": len(denied),
         "firstFailure": first, "loops": loops, "reverts": reverts, "churn": churn,
         "failed": [_public(c) for c in failed[-30:]],
@@ -778,7 +800,7 @@ def _clip(s: str, n: int = 110) -> str:
 def format_rca(r: Dict[str, Any]) -> str:
     out = [f"Session {r['sessionId']}" + (f"  (branch {r['branch']})" if r.get("branch") else ""),
            f"{r['calls']} calls · {r['failures']} failed · {r['denied']} denied"]
-    if r.get("source") == "events":
+    if r.get("source") == "events" and not r.get("outcomes"):
         out.append("(this agent's hooks don't report outcomes; failures are unknown)")
     f = r.get("firstFailure")
     if f and not any(l["detail"] == f["detail"] for l in r.get("loops") or []):

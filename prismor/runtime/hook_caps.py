@@ -115,7 +115,10 @@ CAPS: Dict[str, HookCaps] = {
     # top-level additionalContext from the dispatcher's stdout and appends it
     # to the tool's output, which tool.execute.after may mutate
     # (packages/plugin/src/index.ts, session/tools.ts in sst/opencode).
-    "opencode": HookCaps(post_context=FLAT),
+    # It applies hookSpecificOutput.updatedInput to the call's args, but only
+    # plugins written since that support say so (payload canRewrite): an
+    # older plugin would drop the rewrite and run the original call.
+    "opencode": HookCaps(post_context=FLAT, input_rewrite=REWRITE_CLAUDE),
     # https://docs.openhands.dev/sdk/guides/hooks: an exit-0 UserPromptSubmit
     # hook prints {"additionalContext": "..."} (the inject_git_context example).
     # SessionStart and PostToolUse semantics are not documented, so not listed.
@@ -192,12 +195,20 @@ def _rewrite_mode(caps: "HookCaps") -> Optional[str]:
     return caps.input_rewrite
 
 
-def supports_rewrite(agent: str) -> bool:
+# Agents whose rewrite support depends on the installed plugin's age: the
+# payload must carry this key, set by a plugin that applies updatedInput.
+_PAYLOAD_GATED_REWRITE = {"opencode": "canRewrite"}
+
+
+def supports_rewrite(agent: str, payload: Optional[Mapping[str, Any]] = None) -> bool:
+    key = _PAYLOAD_GATED_REWRITE.get(str(agent or ""))
+    if key and not (payload or {}).get(key):
+        return False
     return bool(_rewrite_mode(caps_for(agent)))
 
 
 def rewrite_output(agent: str, claude_update: Optional[Dict[str, Any]],
-                   reason: str = "") -> Optional[Dict[str, Any]]:
+                   reason: str = "", payload: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Translate a transform's Claude-shaped ``updatedInput`` output for ``agent``.
 
     Transforms (and the sandbox) return Claude hook JSON. Returns None when the
@@ -205,6 +216,8 @@ def rewrite_output(agent: str, claude_update: Optional[Dict[str, Any]],
     closed exactly as before.
     """
     caps = caps_for(agent)
+    if not supports_rewrite(agent, payload):
+        return None
     mode = _rewrite_mode(caps)
     if not mode or not isinstance(claude_update, dict):
         return None

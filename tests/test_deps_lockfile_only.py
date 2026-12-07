@@ -53,3 +53,13 @@ def test_cli_exit_code_matches_between_text_and_json(tmp_path, capsys):
         with pytest.raises(SystemExit) as e:
             main(["deps", "--offline", "--workspace", str(tmp_path), *extra])
         assert e.value.code == 1
+
+
+def test_requirements_with_loose_versions_is_not_locked(tmp_path):
+    from prismor.runtime.deps import check_lockfile_presence
+    req = tmp_path / "requirements.txt"
+    req.write_text("# deps\nflask==2.0\nrequests>=2.31\nrich\n-r base.txt\n", encoding="utf-8")
+    msgs = [f["message"] for f in check_lockfile_presence(tmp_path)]
+    assert len(msgs) == 1 and "requests" in msgs[0] and "rich" in msgs[0] and "flask" not in msgs[0]
+    req.write_text("flask==2.0\nmypkg @ https://example.com/mypkg.whl\n", encoding="utf-8")
+    assert check_lockfile_presence(tmp_path) == []
