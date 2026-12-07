@@ -11078,8 +11078,9 @@ document.getElementById('globalPolicyDiscard').addEventListener('click', () => {
   setPolicySaveStatus('globalPolicySaveStatus', 'Discarded changes', 'status-ok');
 });
 document.getElementById('globalPolicyReset').addEventListener('click', async () => {
-  if (!(await askConfirm('Reset global policy to empty (use built-in defaults)?'))) return;
+  if (!(await askConfirm('Clear the global policy editor?\nPress Save to apply it: until then the file is unchanged. An empty global policy uses the built-in defaults.', 'Clear'))) return;
   document.getElementById('globalPolicyEditor').value = '';
+  setPolicySaveStatus('globalPolicySaveStatus', 'Cleared. Press Save to apply.', 'status-saving');
 });
 
 // Project policy save / discard / reset
@@ -11106,8 +11107,9 @@ document.getElementById('projectPolicyDiscard').addEventListener('click', () => 
   setPolicySaveStatus('projectPolicySaveStatus', 'Discarded changes', 'status-ok');
 });
 document.getElementById('projectPolicyReset').addEventListener('click', async () => {
-  if (!(await askConfirm('Reset project policy? The file will be left empty.'))) return;
+  if (!(await askConfirm('Clear the project policy editor?\nPress Save to apply it: until then the file is unchanged. An empty project policy uses the global and built-in rules.', 'Clear'))) return;
   document.getElementById('projectPolicyEditor').value = '';
+  setPolicySaveStatus('projectPolicySaveStatus', 'Cleared. Press Save to apply.', 'status-saving');
 });
 
 // Keep mode toggle in sync when user edits YAML directly
