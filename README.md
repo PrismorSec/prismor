@@ -68,29 +68,20 @@ For the Skill, curl, and git-clone alternatives, plus PEP 668 systems and secret
 
 ![Prismor Architecture](assets/immunity-highlevel.png)
 
-- 🛡️ **Policy engine**: [Prismor runtime](docs/prismor-runtime.md) checks every tool call against your policy before it runs, each rule in observe or enforce, with session logs and a security audit. [Prompt Guardrails](docs/prompt-guardrails.md) add plain-language rules such as "never push to main" to the agent's context, set per agent in the console
-  - More: [Layered Policy & Exemptions](docs/policy-layers-and-exemptions.md) · [Choosing what blocks & the unlock window](docs/cli-reference.md#choosing-what-blocks) · [Learning](docs/learning.md)
-- 🔐 **Secrets & sensitive data**: [Sweep and Cloak](docs/sweep-and-cloak.md) keeps real secret values out of the agent's context, [Secret leak guards](docs/secret-leak-guards.md) stop secrets leaving through a pipe, file, build or push, [Data Boundary](docs/data-boundary.md) checks emails, cards and other personal data against where they are being sent, and [Canary](docs/canary.md) honeytokens catch an agent hunting for credentials
-  - More: [PII detection](docs/pii.md)
-- 🧠 **Prompt injection & memory poisoning**: [Semantic Guard](docs/semantic-guard.md) adds an opt-in LLM intent check for reworded injections the regex rules miss. [Memory Integrity](docs/memory-integrity.md) records a baseline of `CLAUDE.md`, `AGENTS.md` and other instruction files, flags embedded run or fetch directives, and warns when a file has changed since a human last approved it
-  - More: [Scoped Agent](docs/scoped-agent.md)
-- 📦 **Supply chain**: [Supply Chain](docs/supply-chain.md) screens packages at install time with IOC matching and risk scoring, and [Skill Scanner](docs/skill-scanner.md) risk-scans the skills and MCP servers your agents use
-  - More: [Extension Ledger](docs/extensions.md)
-- 🧱 **Sandbox & network**: [Sandbox](docs/sandbox.md) runs every allowed shell command, and everything it starts, inside macOS's Seatbelt sandbox, so writes stay in the project and credential stores stay hidden. [Network Isolation](docs/network-isolation.md) controls egress by policy, detects raw-IP connections and blocks tunnels
-  - More: [Docker and Containers](docs/docker.md)
-- 🚦 **Tool & MCP access**: [Tool Tags](docs/tool-tags.md) classify tools by capability (read, write, network, exec), so one rule such as "nothing that reads private data may also reach the network" covers every tool
-  - More: [MCP Guardrails](docs/prismor-runtime.md#custom-guardrails-for-mcp-tools) · [Allowed MCP Servers](docs/mcp-allowlist.md) · [MCP Gateway](docs/mcp-gateway.md) · [MCP Memory](docs/shadow-discovery.md) · [Tool Contracts](docs/tool-contracts.md)
-- 📊 **Visibility & operations**: the [Dashboard](docs/dashboard.md), in the terminal or a local web UI, shows each session and where its tokens went. [Host Discovery](docs/attestation-bundle.md#host-discovery) finds agents running without Prismor (shadow AI), [Transcript Ingest](docs/transcript-ingest.md) replays sessions from before Prismor was installed, and [Health and Recovery](docs/cli-reference.md) covers `prismor doctor` and pausing enforcement during an incident
-  - More: [Dev Insights](docs/dev-insights.md) · [Pause and Login](docs/pause-and-login.md)
-- 🪪 **Identity & subagents**: [IAM](docs/iam.md) gives each agent a named identity and a least-privilege permission profile, [Subagents](docs/subagents.md) applies the same policy inside Claude Code subagents, and [Limiting subagents](docs/subagent-limits.md) caps how many an agent launches and screens what each one is handed
-- ☁️ **Agent coverage**: [Hosted Agent VMs](docs/cloud-agents.md) covers cloud agents such as Claude Code on the web, Cursor cloud agents and Codex cloud, and [LLM Proxy](docs/llm-proxy.md) governs any agent Prismor can't hook by judging the tool calls in its model traffic
-  - More: [Framework Agents](docs/frameworks-overview.md) · [Claude Inference Hooks](docs/inference-hook.md) · [Microsoft Copilot Studio](docs/copilot-studio.md) · [OpenClaw](docs/openclaw.md) · [Hermes](docs/hermes.md)
-- 🧾 **Audit & compliance**: the [Signed Audit Trail](docs/audit-trail.md) hash-chains and signs every agent action so `prismor trail verify` can prove none was altered, [Signed Telemetry Receipts](docs/telemetry-receipts.md) let a SIEM or auditor check device records without Prismor, the [Attestation Bundle](docs/attestation-bundle.md) packs posture and OWASP, NIST AI RMF and EU AI Act coverage into one signed file, and the [Agentic AI Architecture Review](docs/agentic-architecture-review.md) is a design-time checklist mapped to real controls
-  - More: [Live Telemetry](docs/live-telemetry.md) · [Telemetry Sinks](docs/telemetry-sinks.md)
+- 🛡️ [Policy engine](docs/policy-engine.md): Checks every tool call against your policy before it runs, each rule in observe or enforce, with session logs and a security audit
+- 🔐 [Secrets & sensitive data](docs/secrets-and-sensitive-data.md): Keeps real secret values out of the agent's context and stops secrets and personal data leaving through pipes, files, pushes or requests
+- 🧠 [Prompt injection & memory poisoning](docs/prompt-injection-and-memory-poisoning.md): Catches reworded injections the regex rules miss and flags instruction files like `CLAUDE.md` that changed without a human approving them
+- 📦 [Supply chain & extensions](docs/supply-chain-and-extensions.md): Screens packages at install time and inventories the skills, plugins and MCP servers your agents load
+- 🧱 [Sandbox & network](docs/sandbox-and-network.md): Runs allowed shell commands inside an OS sandbox and holds network egress to your allowlist
+- 🚦 [Tool & MCP access](docs/tool-and-mcp-access.md): Decides which tools and MCP servers an agent may call, with rules written by capability instead of tool by tool
+- 📊 [Visibility & operations](docs/visibility-and-operations.md): A local dashboard of every session, discovery of agents running without Prismor, and health checks for when something breaks
+- 🪪 [Identity & subagents](docs/identity-and-subagents.md): Gives each agent a named identity with least-privilege permissions and applies the same policy inside the subagents it launches
+- ☁️ [Agent coverage](docs/agent-coverage.md): Extends the same policy to cloud agents, production agent frameworks, and agents Prismor can't hook directly, through their model traffic
+- 🧾 [Audit & compliance](docs/audit-and-compliance.md): A signed, tamper-evident trail of every agent action and an attestation bundle mapped to OWASP, NIST AI RMF and the EU AI Act
 
 Full command map across every capability: [CLI Reference](docs/cli-reference.md).
 
-These capabilities map to the [OWASP Top 10 for LLM Applications](https://genai.owasp.org/llm-top-10/) - covering prompt injection (LLM01), sensitive information disclosure (LLM02), supply chain (LLM03), improper output handling (LLM05), and excessive agency (LLM06). Memory Integrity also covers [memory and context poisoning (ASI06)](https://genai.owasp.org/agentic-applications-2026/asi06-memory-context-poisoning/) from the OWASP Top 10 for Agentic Applications.
+These capabilities map to the [OWASP Top 10 for LLM Applications](https://genai.owasp.org/llm-top-10/) - covering prompt injection (LLM01), sensitive information disclosure (LLM02), supply chain (LLM03), improper output handling (LLM05), and excessive agency (LLM06) - plus [memory and context poisoning (ASI06)](https://genai.owasp.org/agentic-applications-2026/asi06-memory-context-poisoning/) from the OWASP Top 10 for Agentic Applications.
 
 ---
 
