@@ -6356,6 +6356,35 @@ def _read_policy_text(path: Path) -> str:
     return raw.decode("utf-8-sig")
 
 
+def policy_layer_error(text: str) -> Optional[str]:
+    """Why the engine would skip this policy layer, or None if it loads.
+
+    Mirrors the checks the layer loop in ``PolicyEngine`` runs before applying
+    a global or project layer, so a writer can refuse what the engine would
+    otherwise drop (falling back to the last good version) with only a
+    stderr warning.
+    """
+    if yaml is None:
+        return None
+    try:
+        raw = (yaml.load(text, Loader=_SafeLoader) if _SafeLoader is not None  # nosec B506
+               else yaml.safe_load(text))
+        if raw is not None and not isinstance(raw, dict):
+            raise ValueError("the top level must be a mapping (version:, rules:, settings:)")
+        settings = (raw or {}).get("settings") or {}
+        from prismor.runtime import ratelimit
+        for key, check in (("mcp_tool_repeat_limits", ratelimit.validate_repeat_limits),
+                           ("mcp_session_tool_limit", ratelimit.validate_session_tool_limit),
+                           ("rate_limit", ratelimit.validate_settings)):
+            if key in settings:
+                errors = check(settings[key])
+                if errors:
+                    raise ValueError("; ".join(errors))
+    except Exception as exc:
+        return " ".join(str(exc).split())[:240]
+    return None
+
+
 def _load_yaml(path: Path) -> Optional[Dict[str, Any]]:
     """Load a YAML file. Falls back to basic parsing if PyYAML is missing.
 

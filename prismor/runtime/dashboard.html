@@ -34,7 +34,7 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
 .doc-group{font-size: 11px;font-weight: 600;text-transform: none;letter-spacing: 0;color:var(--gray-500);margin:14px 10px 4px}
 .doc-group:first-child{margin-top:0}
 .doc-row-hit em{font-style:normal;font-weight:600;color:var(--gray-700)}
-.doc-hit{background:var(--amber);border-radius:4px}
+.doc-hit{background:var(--amber);color:#1f2937;border-radius:4px}  /* fixed dark text: --amber is pale in both themes */
 .doc-row-hit{font-size: 12px;color:var(--gray-500);margin-top:3px;line-height:1.55;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .doc-row-hit mark{background:rgba(242,84,45,.18);color:inherit;border-radius:4px;padding:0 1px}
@@ -4461,7 +4461,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     <div class="ref-card"><div class="ref-card-h"><i class="ref-dot blue"></i><span>Agents</span></div><div class="ref-big" id="agStatAll">-</div><div class="ref-delta" id="agStatAllSub">&nbsp;</div></div>
     <div class="ref-card"><div class="ref-card-h"><i class="ref-dot ok"></i><span>Enabled</span></div><div class="ref-big" id="agStatOn">-</div><div class="ref-delta">allowed to run</div></div>
     <div class="ref-card"><div class="ref-card-h"><i class="ref-dot bad"></i><span title="Kill switch is on: every tool call is denied">Switched off</span></div><div class="ref-big" id="agStatOff">-</div><div class="ref-delta">every call denied</div></div>
-    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot warn"></i><span>Calls blocked</span></div><div class="ref-big" id="agStatBlocked">-</div><div class="ref-delta" id="agStatBlockedSub">&nbsp;</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot warn"></i><span title="Sessions in this window with at least one rule match">Sessions flagged</span></div><div class="ref-big" id="agStatBlocked">-</div><div class="ref-delta" id="agStatBlockedSub">&nbsp;</div></div>
   </div>
   <div class="ov-toolbar">
     <div class="ov-title">All agents <span class="ov-chip" id="agentsCount"></span></div>
@@ -4474,7 +4474,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     <table>
       <thead><tr>
         <th>Agent</th><th>Status</th><th>Mode</th>
-        <th title="Tool calls in the top-bar window">Calls</th><th title="Calls a rule stopped in the window">Blocked</th><th>Last seen</th>
+        <th title="Sessions in the top-bar window">Sessions</th><th title="Sessions in the window with at least one rule match">Flagged</th><th>Last seen</th>
         <th class="right" title="Off = kill switch: every tool call denied">Enabled</th>
       </tr></thead>
       <tbody id="agentsBody"><tr><td colspan="7" class="empty">Loading agents…</td></tr></tbody>
@@ -4524,7 +4524,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 
   <div class="stat-grid">
     <div class="ref-card"><div class="ref-card-h"><i class="ref-dot blue"></i><span>Sessions</span></div><div class="ref-big" id="ssTotal">-</div><div class="ref-delta" id="ssTotalSub">&nbsp;</div></div>
-    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot warn"></i><span>Awaiting approval</span></div><div class="ref-big" id="ssAwait">-</div><div class="ref-delta">calls held for a person</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot warn"></i><span>Awaiting approval</span></div><div class="ref-big" id="ssAwait">-</div><div class="ref-delta" title="Blocked calls you can let through once. Logs counts them as Blocked.">blocked calls you can let through</div></div>
     <div class="ref-card"><div class="ref-card-h"><i class="ref-dot bad"></i><span>Calls blocked</span></div><div class="ref-big" id="ssBlocked">-</div><div class="ref-delta" id="ssBlockedSub">&nbsp;</div></div>
     <div class="ref-card"><div class="ref-card-h"><i class="ref-dot ok"></i><span>Calls screened</span></div><div class="ref-big" id="ssCalls">-</div><div class="ref-delta" id="ssCallsSub">&nbsp;</div></div>
   </div>
@@ -5333,6 +5333,7 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     _backStack = [];
     _slotCrumbs(null);
+    closeLogDrawer();   // the event drawer belongs to the Logs page; don't carry it to the next one
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
     document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
     btn.classList.add('active');
@@ -6211,7 +6212,7 @@ async function vaultAdd(ev) {
   ev.preventDefault();
   const name = document.getElementById('vaultName'), value = document.getElementById('vaultValue');
   const agents = _vsel[''] === undefined ? null : _vsel[''];
-  if (_vault.secrets.some(s => s.name === name.value) && !confirm('Replace the value of ' + name.value + '?')) return;
+  if (_vault.secrets.some(s => s.name === name.value) && !(await askConfirm('Replace the value of ' + name.value + '?\nAgents that use it get the new value.', 'Replace'))) return;
   try {
     await apiFetch('/api/vault', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({name: name.value, value: value.value, agents})});
@@ -6223,7 +6224,7 @@ async function vaultAdd(ev) {
   } catch (e) { value.value = ''; toast(e.message, true); }
 }
 async function vaultRemove(name) {
-  if (!confirm('Remove ' + name + ' from the vault? Commands that use it will be refused. This cannot be undone.')) return;
+  if (!(await askConfirm('Remove ' + name + ' from the vault?\nCommands that use it will be refused. This cannot be undone.', 'Remove'))) return;
   try {
     await apiFetch('/api/vault/remove', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name})});
     toast('Removed ' + name);
@@ -6378,12 +6379,12 @@ async function allowAdd() {
   const v = id => document.getElementById(id).value;
   const body = {action: 'add', agent: v('addAgent'), kind: v('addKind'), project: v('addProject'), rule: v('addRuleText').trim()};
   if (!body.rule) return;
-  if (!confirm((body.kind === 'ask' ? 'Always ask' : 'Never allow') + ' for ' + body.agent + ' in ' + (body.project || 'all projects') + '?\n\n' + body.rule + '\n\nRestart the agent to apply it.')) return;
+  if (!(await askConfirm((body.kind === 'ask' ? 'Always ask' : 'Never allow') + ' for ' + body.agent + ' in ' + (body.project || 'all projects') + '?\n' + body.rule + '\n\nRestart the agent to apply it.', body.kind === 'ask' ? 'Always ask' : 'Never allow'))) return;
   if (await allowPost(body)) document.getElementById('addRuleText').value = '';
 }
 async function allowRemove(i) {
   const r = _allowAddedRows[i];
-  if (r && confirm('Remove this rule you added?\n\n' + r.agent + ': ' + r.rule)) await allowPost({action: 'remove', ids: [r.id]});
+  if (r && await askConfirm('Remove this rule you added?\n' + r.agent + ': ' + r.rule, 'Remove')) await allowPost({action: 'remove', ids: [r.id]});
 }
 async function allowAct(action, i, project) {
   const r = action === 'on' ? _allowOffRows[i] : _allowShown[i];
@@ -6393,7 +6394,7 @@ async function allowAct(action, i, project) {
     : action === 'off' ? 'Turn off this rule' + (n > 1 ? ' in ' + n + ' places' : '') + '? The agent will ask you again.'
     : action === 'on' ? 'Turn this rule back on? The agent will stop asking.'
     : 'Limit this rule to ' + project + '? Other projects will ask again. This cannot be widened again here.';
-  if (!confirm(ask + '\n\n' + r.agent + ': ' + r.rule + '\n\nRestart the agent to apply it.')) return;
+  if (!(await askConfirm(ask.replace('? ', '?\n') + '\n' + r.agent + ': ' + r.rule + '\n\nRestart the agent to apply it.', {ask: 'Always ask', off: 'Turn off', on: 'Turn on'}[action] || 'Limit'))) return;
   try {
     const res = await fetch('/api/allow-rules', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({action, ids: r.ids || [r.id], project: project || ''})});
@@ -7322,7 +7323,7 @@ function renderDrawerContent(sessId, ws, data) {
   // Status pills
   const pillEl = document.getElementById('sessDrawerPills');
   if (paused) {
-    pillEl.innerHTML = '<span class="status-pill status-paused"><span class="status-dot"></span>Immunity Paused</span>';
+    pillEl.innerHTML = '<span class="status-pill status-paused"><span class="status-dot"></span>Scoped rules paused</span>';
   } else if (scoped) {
     pillEl.innerHTML = '<span class="status-pill status-scoped"><span class="status-dot"></span>Scoped</span>' +
       (blocks.length ? '<span class="status-pill status-blocked" style="margin-left:4px"><span class="status-dot"></span>' + blocks.length + ' blocks</span>' : '');
@@ -7462,7 +7463,7 @@ function renderDrawerContent(sessId, ws, data) {
   const footerEl = document.getElementById('sessDrawerFooter');
   if (paused) {
     footerEl.innerHTML =
-      '<button class="drawer-toggle resume" onclick="drawerAction(\'resume\')"><svg class="icon"><use href="#i-play"/></svg> Resume Prismor</button>' +
+      '<button class="drawer-toggle resume" onclick="drawerAction(\'resume\')"><svg class="icon"><use href="#i-play"/></svg> Resume scoped rules</button>' +
       '<button class="drawer-toggle clear"  onclick="drawerAction(\'clear\')">Clear scope</button>' +
       '<div class="drawer-status" id="drawerActionStatus"></div>';
   } else {
@@ -7480,7 +7481,7 @@ function renderScopeView(container, scoped) {
   const netOk   = !scoped.deny_network;
   let html = '';
   if (scoped.paused) {
-    html += '<div style="margin-bottom:8px"><span class="scoped-tag" style="background:#fef9c3;color:#92400e;padding:3px 10px;border-radius:4px;font-size: 12px"><svg class="icon"><use href="#i-pause"/></svg> Immunity is paused</span></div>';
+    html += '<div style="margin-bottom:8px"><span class="scoped-tag" style="background:#fef9c3;color:#92400e;padding:3px 10px;border-radius:4px;font-size: 12px"><svg class="icon"><use href="#i-pause"/></svg> Scoped rules paused</span></div>';
   }
   if (allowed.length) html += '<div class="drawer-rule-row"><span class="drawer-rule-label">Allowed tools</span><div class="drawer-rule-tags">' + allowed.map(t => '<span class="scoped-tag tag-allow">' + safe(t) + '</span>').join('') + '</div></div>';
   if (denied.length)  html += '<div class="drawer-rule-row"><span class="drawer-rule-label">Denied tools</span><div class="drawer-rule-tags">'  + denied.map(t  => '<span class="scoped-tag tag-deny">'  + safe(t) + '</span>').join('') + '</div></div>';
@@ -7987,6 +7988,7 @@ function _slotCrumbs(pageId){
 }
 function showSubPage(id){
   _slotCrumbs(id);
+  closeLogDrawer();
   document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
   document.getElementById(id)?.classList.add('active');
@@ -8054,8 +8056,8 @@ function renderAgentHero(agentName){
     sub.textContent = (a.framework && a.framework!==a.name ? a.framework+' · ' : '') +
       'mode: ' + (a.mode||'inherit') + ' · last seen ' + fmtLastSeen(a.last_seen);
     stats.innerHTML =
-      agentStat('Calls · ' + windowDays() + 'd', fmtNum(a.total_calls||0), 'blue') +
-      agentStat('Calls blocked', fmtNum(a.blocked_calls||0), 'bad', a.total_calls ? (Math.round((a.blocked_calls||0)/a.total_calls*1000)/10) + '% of calls' : '') +
+      agentStat('Sessions · ' + windowDays() + 'd', fmtNum(a.total_calls||0), 'blue') +
+      agentStat('Sessions flagged', fmtNum(a.blocked_calls||0), 'bad', a.total_calls ? (Math.round((a.blocked_calls||0)/a.total_calls*1000)/10) + '% of sessions' : '') +
       agentStat('Sessions', fmtNum(sessions.length), 'ok', 'recorded for this agent') +
       agentStat('Findings', fmtNum(findings), 'warn', 'rule matches across sessions');
     const sw = document.getElementById('agentHeroSwitch');
@@ -8254,7 +8256,7 @@ function renderSessionView(data){
   const agent = _sessionViewState.agent;
   let pills = '';
   if (agent) pills += '<span class="agent-pill link" onclick="openAgentView(\''+safeJsArg(agent)+'\')">'+safe(agent)+'</span>';
-  if (paused) pills += '<span class="status-pill status-paused"><span class="status-dot"></span>Immunity Paused</span>';
+  if (paused) pills += '<span class="status-pill status-paused"><span class="status-dot"></span>Scoped rules paused</span>';
   else if (scoped) pills += '<span class="status-pill status-scoped" title="Prismor derived a tool scope from the prompt: only the tools, paths and hosts the task needs are allowed in this session."><span class="status-dot"></span>Scoped <i class="help">?</i></span>';
   else pills += '<span class="status-pill status-active"><span class="status-dot"></span>Active</span>';
   if (blocks.length) pills += '<span class="status-pill status-blocked"><span class="status-dot"></span>'+blocks.length+' block'+(blocks.length===1?'':'s')+'</span>';
@@ -8262,7 +8264,7 @@ function renderSessionView(data){
 
   const act = document.getElementById('sessFlowActions');
   if (paused){
-    act.innerHTML = '<button class="sess-act-btn resume" onclick="sessViewAction(\'resume\')">Resume Prismor</button>'+
+    act.innerHTML = '<button class="sess-act-btn resume" onclick="sessViewAction(\'resume\')">Resume scoped rules</button>'+
       '<button class="sess-act-btn clear" onclick="sessViewAction(\'clear\')">Clear scope</button>';
   } else {
     act.innerHTML = '<button class="sess-act-btn pause" onclick="sessViewAction(\'pause\')">Pause scoped rules</button>'+
@@ -9976,7 +9978,7 @@ function renderAgents(data) {
   setT('agStatAll', fmtNum(all.length)); setT('agStatAllSub', fmtNum(all.length - idle) + ' active in this window');
   setT('agStatOn', fmtNum(all.filter(a => a.enabled).length)); setT('agStatOff', fmtNum(all.filter(a => !a.enabled).length));
   const totCalls = sum(all, 'total_calls'), totBlocked = sum(all, 'blocked_calls');
-  setT('agStatBlocked', fmtNum(totBlocked)); setT('agStatBlockedSub', totCalls ? (Math.round(totBlocked / totCalls * 1000) / 10) + '% of ' + fmtNum(totCalls) + ' calls' : ' ');
+  setT('agStatBlocked', fmtNum(totBlocked)); setT('agStatBlockedSub', totCalls ? (Math.round(totBlocked / totCalls * 1000) / 10) + '% of ' + fmtNum(totCalls) + ' sessions' : ' ');
   setT('agentsCount', fmtNum(shown.length) + (_showIdleAgents ? ' registered' : ' active'));
   const ib = document.getElementById('agentsIdleBtn'); if (ib) { ib.hidden = !idle && !_showIdleAgents; ib.textContent = _showIdleAgents ? 'Hide idle' : 'Show ' + idle + ' idle'; }
   const tbody = document.getElementById('agentsBody');
@@ -10391,7 +10393,7 @@ function renderApprovals() {
       + (r.tool ? '<span>' + safe(r.tool) + '</span>' : '')
       + (r.rule ? '<code>' + safe(r.rule) + '</code>' : '')
       + (r.session_id ? '<a title="Open the session this call came from" onclick="closeApprovals();navigateToSession(\'' + safeJsArg(r.session_id) + '\',\'' + safeJsArg(r.workspace || '') + '\')">session ' + safe(String(r.session_id).slice(0, 8)) + '</a>' : '')
-      + '<span title="' + safeAttr(when.toLocaleString()) + '">' + safe(vselAgo(when.toISOString())) + '</span>'
+      + '<span title="' + safeAttr(when.toLocaleString()) + '">' + safe(fmtLastSeen(when.toISOString())) + '</span>'
       + (apprHeld(r) ? '<span class="appr-wait">Agent is waiting</span>' : '')
       + '</div>'
       + (r.summary ? '<pre class="appr-cmd"><span class="appr-cmd-in">' + safe(r.summary) + '</span></pre>' : '')
@@ -10603,7 +10605,9 @@ function renderPolicyTab(data) {
     const win = chain.find(e => e.winning) || chain.find(e => e.exists);
     const eff = data.effective || {};
     const text = !win ? 'No policy layers loaded yet.'
-      : (win.label || win.scope) + ' governs · ' + (win.mode || eff.mode || 'observe')
+      // Same mode as the topbar chip: enforce when any rule blocks. The layer's own
+      // mode is only the default for unlisted rules, so it contradicted the chip.
+      : (win.label || win.scope) + ' governs · ' + (eff.mode || win.mode || 'observe')
         + (eff.total ? ' · ' + (eff.blocking || 0) + ' of ' + eff.total + ' rules block' : '');
     const rt = document.getElementById('rtPolicy');
     if (rt) rt.innerHTML = safe(text) + (win ? ' <button class="btn-ghost" onclick="openPolicyScope(\'' + safeJsArg(policyScopeTarget(win.scope)) + '\')">Open</button>' : '');
@@ -11047,6 +11051,7 @@ document.getElementById('rulesSave').addEventListener('click', async () => {
         'status-ok'
       );
       renderRules();
+      loadRules(); loadPolicy();   // header totals and cards come from the server
     } else {
       setPolicySaveStatus('rulesSaveStatus', (result.error || 'Save failed'), 'status-err');
     }
@@ -11067,6 +11072,7 @@ document.getElementById('globalPolicySave').addEventListener('click', async () =
     });
     if (result.ok) {
       _globalPolicyOriginal = yaml;
+      loadPolicy();   // the header ("… governs") and cards reflect the new layer
       setPolicySaveStatus('globalPolicySaveStatus', 'Saved to ' + (result.path||''), 'status-ok');
     } else {
       setPolicySaveStatus('globalPolicySaveStatus', (result.error||'Save failed'), 'status-err');
@@ -11078,8 +11084,9 @@ document.getElementById('globalPolicyDiscard').addEventListener('click', () => {
   setPolicySaveStatus('globalPolicySaveStatus', 'Discarded changes', 'status-ok');
 });
 document.getElementById('globalPolicyReset').addEventListener('click', async () => {
-  if (!(await askConfirm('Reset global policy to empty (use built-in defaults)?'))) return;
+  if (!(await askConfirm('Clear the global policy editor?\nPress Save to apply it: until then the file is unchanged. An empty global policy uses the built-in defaults.', 'Clear'))) return;
   document.getElementById('globalPolicyEditor').value = '';
+  setPolicySaveStatus('globalPolicySaveStatus', 'Cleared. Press Save to apply.', 'status-saving');
 });
 
 // Project policy save / discard / reset
@@ -11095,6 +11102,7 @@ document.getElementById('projectPolicySave').addEventListener('click', async () 
     });
     if (result.ok) {
       _projectPolicyOriginal = yaml;
+      loadPolicy();   // the header ("… governs") and cards reflect the new layer
       setPolicySaveStatus('projectPolicySaveStatus', 'Saved to ' + (result.path||''), 'status-ok');
     } else {
       setPolicySaveStatus('projectPolicySaveStatus', (result.error||'Save failed'), 'status-err');
@@ -11106,8 +11114,9 @@ document.getElementById('projectPolicyDiscard').addEventListener('click', () => 
   setPolicySaveStatus('projectPolicySaveStatus', 'Discarded changes', 'status-ok');
 });
 document.getElementById('projectPolicyReset').addEventListener('click', async () => {
-  if (!(await askConfirm('Reset project policy? The file will be left empty.'))) return;
+  if (!(await askConfirm('Clear the project policy editor?\nPress Save to apply it: until then the file is unchanged. An empty project policy uses the global and built-in rules.', 'Clear'))) return;
   document.getElementById('projectPolicyEditor').value = '';
+  setPolicySaveStatus('projectPolicySaveStatus', 'Cleared. Press Save to apply.', 'status-saving');
 });
 
 // Keep mode toggle in sync when user edits YAML directly
@@ -11150,7 +11159,7 @@ const LOG_FACETS = [['status', 'Outcome'], ['rule', 'Rule'], ['type', 'Event typ
 const LOG_STATUS = {
   allowed: ['ok', 'Allowed', 'No rule matched; the call ran.'],
   blocked: ['danger', 'Blocked', 'A rule in enforce mode stopped it.'],
-  asked: ['info', 'Asked', 'A person was asked to approve it first.'],
+  asked: ['info', 'Asked', 'The agent asked a person to confirm it before running.'],
   flagged: ['warn', 'Flagged', 'A rule matched but did not stop it (observe mode, or a warn or log rule).'],
 };
 const _logs = { f: { status: [], rule: [], type: [], tool: [], server: [], agent: [], session: [] }, q: '', page: 1, data: null, live: false, timer: null };
@@ -11278,7 +11287,7 @@ function renderLogs() {
     stat('Events', fmtNum(s.total), fmtNum(s.sessions) + ' session' + (s.sessions === 1 ? '' : 's')) +
     stat('Blocked', fmtNum(s.blocked), rate + '% of events') +
     stat('Flagged', fmtNum(s.flagged), 'matched, not stopped') +
-    stat('Asked', fmtNum(s.asked), 'held for approval');
+    stat('Asked', fmtNum(s.asked), 'confirmed in the agent first');   // step_up; approve-once requests count as Blocked
 
   // Chart: stacked by outcome, colors from the status dots.
   const css = getComputedStyle(document.documentElement);
