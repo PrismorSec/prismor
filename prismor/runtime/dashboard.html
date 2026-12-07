@@ -10605,7 +10605,9 @@ function renderPolicyTab(data) {
     const win = chain.find(e => e.winning) || chain.find(e => e.exists);
     const eff = data.effective || {};
     const text = !win ? 'No policy layers loaded yet.'
-      : (win.label || win.scope) + ' governs · ' + (win.mode || eff.mode || 'observe')
+      // Same mode as the topbar chip: enforce when any rule blocks. The layer's own
+      // mode is only the default for unlisted rules, so it contradicted the chip.
+      : (win.label || win.scope) + ' governs · ' + (eff.mode || win.mode || 'observe')
         + (eff.total ? ' · ' + (eff.blocking || 0) + ' of ' + eff.total + ' rules block' : '');
     const rt = document.getElementById('rtPolicy');
     if (rt) rt.innerHTML = safe(text) + (win ? ' <button class="btn-ghost" onclick="openPolicyScope(\'' + safeJsArg(policyScopeTarget(win.scope)) + '\')">Open</button>' : '');
