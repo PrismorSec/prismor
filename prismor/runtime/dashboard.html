@@ -4524,7 +4524,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 
   <div class="stat-grid">
     <div class="ref-card"><div class="ref-card-h"><i class="ref-dot blue"></i><span>Sessions</span></div><div class="ref-big" id="ssTotal">-</div><div class="ref-delta" id="ssTotalSub">&nbsp;</div></div>
-    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot warn"></i><span>Awaiting approval</span></div><div class="ref-big" id="ssAwait">-</div><div class="ref-delta">calls held for a person</div></div>
+    <div class="ref-card"><div class="ref-card-h"><i class="ref-dot warn"></i><span>Awaiting approval</span></div><div class="ref-big" id="ssAwait">-</div><div class="ref-delta" title="Blocked calls you can let through once. Logs counts them as Blocked.">blocked calls you can let through</div></div>
     <div class="ref-card"><div class="ref-card-h"><i class="ref-dot bad"></i><span>Calls blocked</span></div><div class="ref-big" id="ssBlocked">-</div><div class="ref-delta" id="ssBlockedSub">&nbsp;</div></div>
     <div class="ref-card"><div class="ref-card-h"><i class="ref-dot ok"></i><span>Calls screened</span></div><div class="ref-big" id="ssCalls">-</div><div class="ref-delta" id="ssCallsSub">&nbsp;</div></div>
   </div>
@@ -11159,7 +11159,7 @@ const LOG_FACETS = [['status', 'Outcome'], ['rule', 'Rule'], ['type', 'Event typ
 const LOG_STATUS = {
   allowed: ['ok', 'Allowed', 'No rule matched; the call ran.'],
   blocked: ['danger', 'Blocked', 'A rule in enforce mode stopped it.'],
-  asked: ['info', 'Asked', 'A person was asked to approve it first.'],
+  asked: ['info', 'Asked', 'The agent asked a person to confirm it before running.'],
   flagged: ['warn', 'Flagged', 'A rule matched but did not stop it (observe mode, or a warn or log rule).'],
 };
 const _logs = { f: { status: [], rule: [], type: [], tool: [], server: [], agent: [], session: [] }, q: '', page: 1, data: null, live: false, timer: null };
@@ -11287,7 +11287,7 @@ function renderLogs() {
     stat('Events', fmtNum(s.total), fmtNum(s.sessions) + ' session' + (s.sessions === 1 ? '' : 's')) +
     stat('Blocked', fmtNum(s.blocked), rate + '% of events') +
     stat('Flagged', fmtNum(s.flagged), 'matched, not stopped') +
-    stat('Asked', fmtNum(s.asked), 'held for approval');
+    stat('Asked', fmtNum(s.asked), 'confirmed in the agent first');   // step_up; approve-once requests count as Blocked
 
   // Chart: stacked by outcome, colors from the status dots.
   const css = getComputedStyle(document.documentElement);
