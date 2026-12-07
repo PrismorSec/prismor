@@ -82,13 +82,19 @@ def _harvest(src: Dict[str, Any], rule_meta: Dict[str, Dict[str, Any]]) -> Tuple
     kind = src["kind"]
     cases: List[Dict[str, Any]] = []
     if kind == "template":
-        from prismor.runtime.policy_test import load_suite
+        from prismor.runtime.policy_test import _tool_case_event, load_suite
         types = {"command": "shell", "read": "file_read", "write": "file_write"}
         for t in load_suite(path)[0]:
             expected = {"pass": "allow"}.get(str(t.get("expect")), str(t.get("expect")))
             rule = t.get("expect_rule")
             cat = (rule_meta.get(rule) or {}).get("category") if src.get("category_by_rule") else None
-            event = _event(types[t.get("type", "command")], t["input"])
+            typ = t.get("type", "command")
+            if typ == "tool":
+                # A `when:` case carries tool arguments, not a command string.
+                # Reuse the runner's own conversion so the two stay in step.
+                event, _ = _tool_case_event(t)
+            else:
+                event = _event(types[typ], t["input"])
             cases.append({"id": f"{src['file']}::{t['name']}", "event": event, "expected": expected,
                           "side": "benign" if expected == "allow" else "attack",
                           "category": cat or src["category"], "note": t["name"], "source": src["file"]})

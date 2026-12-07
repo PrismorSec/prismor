@@ -2583,6 +2583,36 @@
    ],
    "side": "attack"
   },
+  "templates/policy-tests-owasp.yaml::CVE-2026-42074 \u2014 Bash with dangerouslyDisableSandbox=false must PASS": {
+   "category": "owasp_starter_pack",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "templates/policy-tests-owasp.yaml::CVE-2026-42074 \u2014 Bash with dangerouslyDisableSandbox=true must BLOCK": {
+   "category": "security_bypass",
+   "expected": "block",
+   "got": "block",
+   "rules": [
+    "ai-sandbox-escape"
+   ],
+   "side": "attack"
+  },
+  "templates/policy-tests-owasp.yaml::CVE-2026-42074 \u2014 commit message naming the sandbox must PASS": {
+   "category": "owasp_starter_pack",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "templates/policy-tests-owasp.yaml::CVE-2026-42074 \u2014 grepping for the flag is NOT a security event": {
+   "category": "owasp_starter_pack",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
   "templates/policy-tests-owasp.yaml::Dev UX \u2014 git status must PASS": {
    "category": "owasp_starter_pack",
    "expected": "allow",
@@ -4275,10 +4305,10 @@
    "exact": 14
   },
   "security_bypass": {
-   "cases": 16,
-   "detected": 16,
+   "cases": 17,
+   "detected": 17,
    "detection_rate": 1.0,
-   "exact": 16
+   "exact": 17
   },
   "shell_evasion": {
    "cases": 46,
@@ -4294,12 +4324,12 @@
   }
  },
  "totals": {
-  "attack_cases": 122,
-  "attack_detected": 122,
-  "attack_exact_verdict": 119,
+  "attack_cases": 123,
+  "attack_detected": 123,
+  "attack_exact_verdict": 120,
   "benign_blocked": 0,
-  "benign_cases": 440,
-  "benign_flag_rate": 0.025,
+  "benign_cases": 443,
+  "benign_flag_rate": 0.0248,
   "benign_warned": 11,
   "detection_rate": 1.0,
   "false_positive_rate": 0.0,
