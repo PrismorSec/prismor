@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.86.0] — 2026-12-07
+
 ### Fixed
 - **Windows hooks no longer crash while waiting on the LLM judge.** In a non-admin SSH, service or CI session, Python 3.12's WMI query times out and leaves a thread writing into freed memory, so a hook that then ran for a few seconds exited with an access violation (`0xC0000005`). Claude Code, Codex and Gemini treat that as a broken hook and run the call; OpenCode showed a bare "Blocked by Prismor". Prismor now keeps `platform` off WMI. Verified on Windows Server 2025: 56 of 56 slow hook runs exited cleanly.
 - **`prismor doctor --self-test` no longer fails every hook on Windows.** The probe runs with a trimmed environment, and without `SystemDrive` Windows cannot resolve ProgramData, so importing Prismor raised `OSError`. The drive is now read from the Windows directory when the variable is missing, which also covers any host that trims a hook's environment.
