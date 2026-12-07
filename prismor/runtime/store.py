@@ -1292,11 +1292,10 @@ _POST_HOOK_EVENTS = ("PostToolUse", "PostToolUseFailure", "postToolUse", "AfterT
 _PRE_HOOK_EVENTS = ("PreToolUse", "preToolUse", "BeforeTool",
                     "beforeShellExecution", "beforeMCPExecution")
 _ONE_ROW_PER_CALL_SQL = (
-    "(COALESCE(e.agent_event, '') NOT IN ({post}) OR NOT EXISTS ("
-    "SELECT 1 FROM events pre WHERE pre.session_id = e.session_id "
-    "AND pre.agent_event IN ({pre})))"
-).format(post=", ".join(f"'{x}'" for x in _POST_HOOK_EVENTS),
-         pre=", ".join(f"'{x}'" for x in _PRE_HOOK_EVENTS))
+    "(COALESCE(e.agent_event, '') NOT IN (" + ", ".join(f"'{x}'" for x in _POST_HOOK_EVENTS) + ")"
+    " OR NOT EXISTS (SELECT 1 FROM events pre WHERE pre.session_id = e.session_id"
+    " AND pre.agent_event IN (" + ", ".join(f"'{x}'" for x in _PRE_HOOK_EVENTS) + ")))"
+)  # built from the two literal tuples above  # nosec B608
 
 def persist_runtime_findings(
     workspace: Path,
@@ -2629,7 +2628,7 @@ LEFT JOIN findings f
        ON f.session_id = x.session_id AND f.event_index = x.rn
       AND (f.category = 'network_isolation' OR f.enrichment_json LIKE '%egressHost%')
 ORDER BY x.id DESC
-"""
+"""  # _ONE_ROW_PER_CALL_SQL is a module constant  # nosec B608
 
 
 def get_network_calls(hours: int = 24 * 7, limit: int = 50) -> Dict[str, Any]:
@@ -2729,7 +2728,7 @@ _DEP_SQL = """
         OR command_text LIKE '% get %')
     ORDER BY id DESC
     LIMIT 40000
-"""
+"""  # _ONE_ROW_PER_CALL_SQL is a module constant  # nosec B608
 
 
 def _installed_packages(command: str) -> List[Tuple[str, str, str]]:
