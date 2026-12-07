@@ -473,7 +473,9 @@ def _cmd_proxy(args: argparse.Namespace, **_: Any) -> Any:
 # `inference-hook-server` is the pre-1.40 spelling, kept as an alias.
 def _cmd_inference_hook(args: argparse.Namespace, parser: argparse.ArgumentParser, **_: Any) -> Any:
     from pathlib import Path as _Path
-    sub = getattr(args, "ih_command", None) or "serve"
+    # Only the legacy alias means "serve" with no subcommand; bare
+    # `inference-hook` has no serve flags, so it prints help instead.
+    sub = getattr(args, "ih_command", None) or ("serve" if args.command == "inference-hook-server" else None)
     if sub == "serve":
         from prismor.runtime.inference_hook_server import run_inference_hook_server
         run_inference_hook_server(
@@ -3127,6 +3129,10 @@ def _cmd_policy(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         _policy_export(workspace, output=getattr(args, "output", None))
         return
     if args.policy_command == "edit":
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            sys.stderr.write("prismor policy edit needs a terminal. In scripts, use "
+                             "`prismor allow <rule> --off` or edit .prismor/policy.yaml.\n")
+            raise SystemExit(2)
         _policy_edit(workspace)
         return
     if args.policy_command == "pack":
