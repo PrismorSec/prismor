@@ -2044,7 +2044,9 @@ def _cmd_sandbox(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
                              + _sandbox.describe(cfg) + "\n")
         exit_code = _sandbox.run(cmd, root=workspace, config=cfg, engine=engine,
                                  wait=subcmd == "try")
-        if subcmd == "try" and exit_code != 0:
+        if subcmd == "try" and exit_code == _sandbox.REFUSED:
+            pass  # refuse() already said nothing ran and why
+        elif subcmd == "try" and exit_code != 0:
             sys.stderr.write(_color("[prismor] ", _YELLOW) + f"exited {exit_code} inside the sandbox. "
                              "An \"Operation not permitted\" above means it touched a path the "
                              "sandbox does not allow: add it to settings.sandbox.writable, or "
