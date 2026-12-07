@@ -16,7 +16,7 @@ Reconstructs what your agents did before Prismor was installed. `prismor analyze
 
 ## [Health and Recovery](cli-reference.md)
 
-`prismor doctor` health-checks every subsystem (hooks, policy signature, enrollment, telemetry sink, chain state), and `prismor pause` / `pause-hard` suspends enforcement only, for a human during an incident, while observe-mode logging keeps running.
+`prismor doctor` health-checks every subsystem (hooks, policy signature, enrollment, telemetry sink, chain state), and `prismor pause` / `pause --indefinite` suspends enforcement only, for a human during an incident, while observe-mode logging keeps running.
 
 ## [Dev Insights](dev-insights.md)
 

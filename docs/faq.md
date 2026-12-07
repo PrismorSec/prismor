@@ -77,7 +77,7 @@ lifts the floor too, except self-protection; it needs your unlock password.
 prismor pause                                     # stop blocking for 24 hours (floor rules stay on)
 prismor pause --for 2h --reason "release hotfix"  # pick the length
 prismor pause --hard                              # also lift floor rules (needs unlock password; self-protection stays on)
-prismor pause-hard                                # stop blocking until you resume (floor rules stay on)
+prismor pause --indefinite                        # stop blocking until you resume (floor rules stay on)
 prismor resume                                    # start blocking again
 ```
 
