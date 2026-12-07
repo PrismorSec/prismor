@@ -362,9 +362,13 @@ calls in a session that read anything untrusted (see
 calls without evidence that the untrusted content influenced the action.
 To block actions influenced by untrusted content, prefer
 `critical_action with untrusted_influence -> block` and keep the sequence at
-`-> warn`, as the shipped defaults do. The warning
-respects an `{expr, action}` map's action override. It is advisory: valid
-rules still exit successfully, and lint does not change policy or enforcement.
+`-> warn`, as the shipped defaults do. It also warns when a blocking sequence
+rule referencing `untrusted_content` or `critical_action` is paired with
+`inference_enabled: true` (including when omitted, since inference defaults to
+`true`); set `inference_enabled: false` and tag tools explicitly in
+`tool_tags.tags` if you enforce blocking sequences. Both warnings respect an
+`{expr, action}` map's action override. They are advisory: valid rules still
+exit successfully, and lint does not change policy or enforcement.
 
 Invalid expressions fail with a caret diagnostic:
 
