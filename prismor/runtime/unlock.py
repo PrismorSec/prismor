@@ -515,23 +515,35 @@ def _uac_gates_admin() -> bool:
 
 
 # Run elevated. Any user can create folders and junctions under ProgramData,
-# so a folder already there may be an attacker's: refuse a junction, reset its
-# ACL (dropping explicit grants), lock it down, re-own it, and drop files in
-# it no admin owns. ASCII, because PowerShell 5.1 writes UTF-16 by default.
+# so a folder already there may be an attacker's: refuse it if it, or anything
+# in it, is a junction, link or folder (an elevated recursive delete would
+# follow it). Otherwise take it over, reset its ACL (dropping explicit
+# grants), lock it down, and delete plain files in it no admin owns. ASCII,
+# because PowerShell 5.1 writes UTF-16 by default.
 _WIN_HARDEN_PS = r"""
 $ErrorActionPreference = 'Stop'
 $d = '{dir}'; $f = '{file}'
+$link = [IO.FileAttributes]::ReparsePoint
 if (Test-Path -LiteralPath $d) {{
-  if ((Get-Item -LiteralPath $d -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{ exit 3 }}
+  if ((Get-Item -LiteralPath $d -Force).Attributes -band $link) {{ exit 3 }}
+  foreach ($c in Get-ChildItem -LiteralPath $d -Force) {{
+    if (($c.Attributes -band $link) -or $c.PSIsContainer) {{ exit 3 }}
+  }}
+  & takeown /F $d /A | Out-Null
+  if ($LASTEXITCODE) {{ exit 4 }}
 }} else {{ New-Item -ItemType Directory -Path $d | Out-Null }}
 & icacls $d /reset /Q | Out-Null
+if ($LASTEXITCODE) {{ exit 4 }}
 & icacls $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
+if ($LASTEXITCODE) {{ exit 4 }}
 & icacls $d /setowner '*S-1-5-32-544' /Q | Out-Null
+if ($LASTEXITCODE) {{ exit 4 }}
 $ok = @('S-1-5-18', 'S-1-5-32-544')
-Get-ChildItem -LiteralPath $d -Force | Where-Object {{
-  $ok -notcontains (Get-Acl -LiteralPath $_.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value
-}} | Remove-Item -Force -Recurse
-if (Test-Path -LiteralPath $f) {{ Remove-Item -LiteralPath $f -Force }}
+foreach ($c in Get-ChildItem -LiteralPath $d -Force) {{
+  $owner = (Get-Acl -LiteralPath $c.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value
+  if ($ok -notcontains $owner) {{ [IO.File]::Delete($c.FullName) }}
+}}
+if (Test-Path -LiteralPath $f) {{ [IO.File]::Delete($f) }}
 [IO.File]::WriteAllText($f, '{pub}' + [char]10, [Text.Encoding]::ASCII)
 & icacls $f /reset /Q | Out-Null
 & icacls $f /setowner '*S-1-5-32-544' /Q | Out-Null
@@ -556,7 +568,8 @@ def _harden_steps_windows(p: Path, pub: str) -> Optional[str]:
     except (OSError, subprocess.SubprocessError) as exc:
         return f"Could not start PowerShell: {exc}"
     if proc.returncode == 3:
-        return f"{p.parent} is a junction or link, so Prismor won't anchor there. An administrator should remove it."
+        return (f"{p.parent} is, or holds, a junction, link or folder, so Prismor won't anchor there. "
+                "An administrator should look at it and remove it.")
     if proc.returncode != 0:
         return "Elevation was declined or failed; nothing is anchored."
     return None
