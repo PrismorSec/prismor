@@ -135,7 +135,9 @@ These run without a terminal as an admin.
 
 ### Also remove any pre-existing per-user or per-project Prismor files
 
-If Prismor was previously installed at user/global or repo scope on the machine:
+If Prismor was previously installed at user/global or repo scope on the machine
+(remove every hook before deleting `~/.prismor`, or Claude Code will
+[refuse every prompt](faq.md#how-do-i-uninstall-prismor)):
 
 ```bash
 prismor uninstall-hooks --scope global --agent all
