@@ -1281,6 +1281,11 @@ _ENFORCED_SQL = (
 )
 
 
+# A blocked call can carry several enforced findings (one per rule that
+# matched); counting findings would count that call once per rule. The pair
+# (session, event index) is the call.
+_BLOCKED_CALLS_SQL = "COUNT(DISTINCT f.session_id || ':' || COALESCE(f.event_index, f.finding_id))"
+
 def persist_runtime_findings(
     workspace: Path,
     session_id: str,
@@ -1929,7 +1934,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
 
             row = conn.execute(
                 f"""
-                SELECT COUNT(*) FROM findings f
+                SELECT {_BLOCKED_CALLS_SQL} FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE {_ENFORCED_SQL}
                   AND s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
@@ -1940,7 +1945,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
 
             row = conn.execute(
                 f"""
-                SELECT COUNT(*) FROM findings f
+                SELECT {_BLOCKED_CALLS_SQL} FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE {_ENFORCED_SQL}
                   AND s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
@@ -1995,7 +2000,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
                 timeseries_acc[day][0] += row["total_events"] or 0
             for row in conn.execute(
                 f"""
-                SELECT date(s.updated_at) as day, COUNT(*) as flagged_events
+                SELECT date(s.updated_at) as day, {_BLOCKED_CALLS_SQL} as flagged_events
                 FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-30 days') AND {_ENFORCED_SQL}
@@ -2012,7 +2017,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             # event_index — older join double-counted across the session.
             for row in conn.execute(
                 f"""
-                SELECT s.agent, COUNT(*) as blocked
+                SELECT s.agent, {_BLOCKED_CALLS_SQL} as blocked
                 FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) AND {_ENFORCED_SQL}
@@ -2106,7 +2111,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             for row in conn.execute(
                 f"""
                 SELECT f.session_id as sid, s.agent, s.source,
-                       COUNT(f.finding_id) as blocked,
+                       {_BLOCKED_CALLS_SQL} as blocked,
                        MAX(s.updated_at) as last_seen_ts
                 FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
