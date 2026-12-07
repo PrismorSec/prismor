@@ -107,13 +107,7 @@ def _system_managed() -> bool:
     rules included. The client and the attacker are the same principal, so the
     warm-server trust has no secret it can keep: fall back to in-process.
     """
-    for marker in _SYSTEM_MARKERS:
-        try:
-            if os.path.isfile(marker):
-                return True
-        except OSError:  # pragma: no cover - stat refused, treat as absent
-            pass
-    return False
+    return any(os.path.isfile(marker) for marker in _SYSTEM_MARKERS)  # isfile swallows OSError itself
 
 
 def enabled() -> bool:

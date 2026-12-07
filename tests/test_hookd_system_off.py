@@ -26,7 +26,7 @@ def test_markers_match_system_install():
     If _MARKER or the macOS support dir move, this fails instead of drifting."""
     expected = {
         f"/etc/prismor/{system_install._MARKER}",
-        str(system_install.MAC_SUPPORT / "Prismor" / system_install._MARKER),
+        (system_install.MAC_SUPPORT / "Prismor" / system_install._MARKER).as_posix(),
     }
     assert set(hookd._SYSTEM_MARKERS) == expected
 
