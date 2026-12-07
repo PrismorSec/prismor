@@ -854,6 +854,42 @@ def upload_in_background() -> None:
     _bg_thread.start()
 
 
+
+def _own_tests_on_real_home() -> bool:
+    """True when Prismor's own test modules are loaded in a process that would
+    upload as the developer's real enrolled device. tests/conftest.py sandboxes
+    $HOME, but a test imported or run outside pytest (a script looping over a
+    test's helper, ``python tests/test_x.py``) skipped it and sent thousands of
+    session-less ``shell`` events from tempdir workspaces to the prod org."""
+    tests_dir = Path(__file__).resolve().parents[2] / "tests"
+    if not tests_dir.is_dir():
+        return False  # an installed wheel ships no tests
+    if not any(str(getattr(m, "__file__", "") or "").startswith(str(tests_dir))
+               for m in list(sys.modules.values())):
+        return False
+    try:
+        import pwd
+        real = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".prismor"
+    except (ImportError, KeyError):
+        return False
+    from prismor.runtime.enterprise import identity as _identity
+    return _identity.prismor_home().resolve() == real.resolve()
+
+def seal_if_uploadable(rec: Dict[str, Any]) -> bool:
+    """Chain and sign ``rec`` only if ``upload_telemetry`` will keep it.
+
+    A record sealed and then dropped (revoked backoff, no identity) moves the
+    chain seq with nothing behind it, and the console reads the gap as
+    tampering. Callers that send one record of their own use this first."""
+    from prismor.runtime.enterprise import identity as _identity
+    if _own_tests_on_real_home() or _identity.revoked_backoff_active():
+        return False
+    if not (_identity.load_identity() or _identity.keyless_identity()):
+        return False
+    _seal(rec)
+    return True
+
+
 def upload_telemetry(
     records: List[Dict[str, Any]],
     timeout: float = 6.0,
@@ -878,6 +914,8 @@ def upload_telemetry(
     from prismor.runtime.enterprise import identity as _identity
     from prismor.runtime.enterprise import telemetry_spool as _spool
 
+    if _own_tests_on_real_home():
+        return
     from prismor.runtime.enterprise.capture import stamp_version
     stamp_version(records)
     ident = _identity.load_identity()

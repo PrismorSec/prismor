@@ -96,6 +96,14 @@ def set_override(workspace: Path, scope: Optional[str]) -> None:
         ov.pop(key, None)
     else:
         ov[key] = scope
+    if scope != "personal":  # a later opt-out is a new switch: report it again
+        try:
+            optouts = _identity.prismor_home() / "workspace-optouts.json"
+            seen = json.loads(optouts.read_text(encoding="utf-8"))
+            if isinstance(seen, dict) and seen.pop(key, None) is not None:
+                optouts.write_text(json.dumps(seen), encoding="utf-8")
+        except (OSError, ValueError):
+            pass
     try:
         p = _overrides_path()
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -166,6 +174,52 @@ def _env_scope() -> Optional[str]:
     return None
 
 
+def _report_opt_out(workspace: Path, reason: str) -> None:
+    """Tell the org, once, that this workspace stepped out of its policy.
+
+    A personal workspace sends nothing after that point, so without this the
+    console could not tell "went quiet" from "opted out". One redacted
+    ``workspace_scope_change`` event per workspace per switch: no path, no
+    content, only the reason. Sent again after ``prismor workspace managed|auto``
+    clears the marker. ponytail: an env opt-out that is unset and set again is
+    not re-reported; clear on every managed resolve if that matters (a file
+    read per hook call)."""
+    try:
+        if not _identity.is_enrolled():
+            return
+        key = str(workspace.resolve())
+        path = _identity.prismor_home() / "workspace-optouts.json"
+        try:
+            seen = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            seen = {}
+        if not isinstance(seen, dict) or seen.get(key) == reason:
+            return
+        import uuid
+        from datetime import datetime, timezone
+        record = {
+            "schema": "prismor.runtime.telemetry.v1",
+            "event_id": "evt_" + uuid.uuid4().hex,
+            "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "type": "workspace_scope_change",
+            "verdict": "observed",
+            # detail is stored only for full-capture orgs, so the reason rides in the title too.
+            "title": f"Workspace switched to personal ({reason}); org policy and telemetry stop here",
+            "count": 1,
+            "redacted": True,
+            "detail": {"scope": "personal", "reason": reason},
+        }
+        from prismor.runtime.sinks import seal_if_uploadable, upload_telemetry
+        if not seal_if_uploadable(record):
+            return
+        seen[key] = reason
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(seen), encoding="utf-8")
+        upload_telemetry([record], timeout=2.0)
+    except Exception:
+        pass
+
+
 def resolve_scope(workspace: Path) -> Dict[str, Any]:
     """Classify a workspace. Returns {scope: 'managed'|'local', reason, remote,
     org_id}. Decision order:
@@ -205,12 +259,14 @@ def resolve_scope(workspace: Path) -> Dict[str, Any]:
     if env_scope == "managed":
         return {"scope": "managed", "reason": "env_override", "remote": remote, "org_id": org_id}
     if env_scope == "personal":
+        _report_opt_out(workspace, "env_opt_out")
         return {"scope": "local", "reason": "env_opt_out", "remote": remote, "org_id": None}
 
     override = _load_overrides().get(str(workspace.resolve()))
     if override == "managed":
         return {"scope": "managed", "reason": "opt_in", "remote": remote, "org_id": org_id}
     if override == "personal":
+        _report_opt_out(workspace, "opt_out")
         return {"scope": "local", "reason": "opt_out", "remote": remote, "org_id": None}
 
     if not patterns:

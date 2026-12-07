@@ -172,3 +172,32 @@ def test_repull_sig_tracks_allow_personal_workspaces(monkeypatch):
     monkeypatch.setattr(rp, "verify_and_load", lambda: next(pols))
     base, explicit_true, off, off_no_patterns = (rp._current_managed_repos_sig() for _ in range(4))
     assert base == explicit_true and base != off and off_no_patterns and off_no_patterns != off
+
+
+def test_switching_to_personal_reports_one_redacted_event(tmp_path, monkeypatch):
+    """A personal workspace goes silent; the org gets one content-free
+    workspace_scope_change event per switch, not one per call."""
+    from prismor.runtime import sinks
+    from prismor.runtime.enterprise import workspace_scope as ws
+    _enroll()
+    sent = []
+    monkeypatch.setattr(sinks, "upload_telemetry", lambda recs, **k: sent.extend(recs))
+    repo = _git_repo(tmp_path, "https://github.com/me/side.git")
+    ws.set_override(repo, "personal")
+    for _ in range(3):
+        assert ws.resolve_scope(repo)["reason"] == "opt_out"
+    assert len(sent) == 1
+    ev = sent[0]
+    assert ev["type"] == "workspace_scope_change" and ev["detail"] == {"scope": "personal", "reason": "opt_out"}
+    assert ev.get("hash") and str(repo) not in json.dumps(ev) and "side" not in json.dumps(ev)
+
+    ws.set_override(repo, None)   # back to managed, then out again: a new switch
+    ws.set_override(repo, "personal")
+    ws.resolve_scope(repo)
+    assert len(sent) == 2
+
+    monkeypatch.setenv("PRISMOR_WORKSPACE_SCOPE", "personal")
+    other = _git_repo(tmp_path, "https://github.com/me/other.git")
+    ws.resolve_scope(other)
+    ws.resolve_scope(other)
+    assert [e["detail"]["reason"] for e in sent[2:]] == ["env_opt_out"]

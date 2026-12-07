@@ -258,6 +258,25 @@ def test_verify_detects_state_reset(trail):
     assert any(e["kind"] == "state_mismatch" for e in report["errors"])
 
 
+def test_appends_during_verify_are_not_a_state_reset(trail, monkeypatch):
+    # Hooks keep appending while verify walks a large trail. Records written
+    # after verify started are outside its snapshot, not a reset state file.
+    _append_n(trail, 3)
+    real = trail.compute_hash
+    state = {"armed": True}
+
+    def hash_and_append(record):
+        if state["armed"]:  # first hash computed by verify's walk
+            state["armed"] = False
+            _append_n(trail, 2, session="live")
+        return real(record)
+
+    monkeypatch.setattr(trail, "compute_hash", hash_and_append)
+    report = trail.verify_trail()
+    assert not state["armed"] and report["records"] == 3
+    assert report["status"] in ("ok", "unsigned"), report["errors"]
+
+
 @pytest.mark.skipif(not _HAVE_CRYPTO, reason="cryptography not installed")
 def test_rechained_rewrite_without_key_fails_signatures(trail):
     """The core guarantee: an attacker who edits a record and carefully
@@ -317,6 +336,8 @@ def test_foreign_key_resign_detected(trail):
     report = trail.verify_trail()  # pins to this device's key by default
     assert report["status"] == "tampered"
     assert sum(report["foreign_keys"].values()) == 1
+    (span,) = report["foreign_spans"].values()
+    assert span[0] == span[1] and span[2]
 
 
 def test_unsigned_degrade_without_crypto(trail, monkeypatch):
@@ -402,3 +423,37 @@ def test_bom_in_trail_is_not_tampering(trail):
     p = trail.trail_path()
     p.write_bytes(b"\xef\xbb\xbf" + p.read_bytes())
     assert trail.verify_trail()["status"] == "ok"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGALRM watchdog is POSIX-only")
+def test_watchdog_expiry_mid_append_leaves_no_gap(tmp_path):
+    """The hook budget watchdog exits the process with os._exit. Expiring
+    after the chain head moved but before the line was written left a seq gap
+    (seen live on 2026-12-06). The exit must wait for the record."""
+    import subprocess
+    import textwrap
+    script = textwrap.dedent("""
+        import os, signal, sys
+        from pathlib import Path
+        sys.path.insert(0, sys.argv[1])
+        from prismor.runtime import hook_failclosed, winutil
+        from prismor.runtime.enterprise import audit_trail
+        real = winutil.replace_retry
+        def replace_then_expire(src, dst, *a, **k):
+            real(src, dst, *a, **k)
+            if str(dst).endswith("chain.json"):
+                os.kill(os.getpid(), signal.SIGALRM)  # budget runs out right here
+        winutil.replace_retry = replace_then_expire
+        hook_failclosed.arm_watchdog(["--agent", "claude", "--event", "PostToolUse"], "{}")
+        audit_trail.append_action_record(
+            event={"type": "shell", "command": "echo hi", "agent_event": "PostToolUse"},
+            findings=[], blocking=None, workspace=Path("/tmp/ws"), agent="claude",
+            agent_name="claude", session_id="s1", subject=None, mode="enforce", eval_ms=1)
+        print("survived")
+    """)
+    env = {**__import__("os").environ, "PRISMOR_HOME": str(tmp_path), "PRISMOR_HOOK_BUDGET_MS": "60000"}
+    subprocess.run([sys.executable, "-c", script, str(_REPO)], env=env,
+                   capture_output=True, text=True, timeout=60)
+    lines = (tmp_path / "audit" / "trail.jsonl").read_text().splitlines()
+    state = json.loads((tmp_path / "audit" / "chain.json").read_text())
+    assert len(lines) == 1 and json.loads(lines[0])["seq"] == state["seq"] == 0

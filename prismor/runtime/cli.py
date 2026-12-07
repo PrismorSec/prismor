@@ -5835,7 +5835,10 @@ def _run_trail(args) -> None:
         if len(_fails) > _cap:
             print(f"  … and {len(_fails) - _cap} more invalid signature(s) (--json for all)")
         for fk, count in (report.get("foreign_keys") or {}).items():
-            print(f"  ✗ {count} record(s) signed by foreign key {fk} — "
+            span = (report.get("foreign_spans") or {}).get(fk)
+            where = (f" (seq {span[0]}–{span[1]}, {str(span[2])[:10]} to {str(span[3])[:10]})"
+                     if span else "")
+            print(f"  ✗ {count} record(s) signed by foreign key {fk}{where} — "
                   f"history may have been rewritten and re-signed")
         raise SystemExit(0 if report["ok"] else 1)
 
@@ -6096,7 +6099,7 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
                      else "only built-in and org rules apply")
             add("fail", "policy", f"project policy is invalid, {_kept}: {_perr}")
         else:
-            add("ok", "policy", f"{n_rules} rules loaded (default mode: {mode})")
+            add("ok", "policy", f"{n_rules} rules loaded (default mode: {mode}){_revoked_note()}")
         for _pack_err in getattr(engine, "pack_errors", []) or []:
             add("warn", "policy pack", _pack_err)
         from prismor.runtime.sinks import run_sink_hook
@@ -6335,6 +6338,23 @@ def _policy_layers(engine: Any, workspace: Path) -> str:
     return " + ".join(layers)
 
 
+def _revoked_note() -> str:
+    """Status/doctor suffix for a device the org revoked: its local mode is
+    all that is left, and saying only "observe" hid that the org's is gone."""
+    try:
+        from prismor.runtime.enterprise import identity as _identity
+        info = _identity.revoked_info()
+    except Exception:
+        return ""
+    if not info:
+        return ""
+    try:
+        when = " on " + datetime.fromtimestamp(float(info.get("at")), timezone.utc).strftime("%Y-%m-%d")
+    except (TypeError, ValueError):
+        when = ""
+    return f" — revoked by org{when}, org policy no longer applies"
+
+
 def _print_status_overview(workspace: Path) -> None:
     """One-shot health check: hooks, pause, policy, cloak.
 
@@ -6401,6 +6421,7 @@ def _print_status_overview(workspace: Path) -> None:
             _org = ((_remote.verify_and_load() or {}).get("settings") or {}).get("default_mode")
             if _org in ("enforce", "observe"):
                 mode, mode_source = _org, f" — org policy v{_remote.current_version()}"
+        mode_source = mode_source or _revoked_note()
     except Exception:
         pass
 

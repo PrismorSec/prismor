@@ -12,7 +12,8 @@ import io
 import json
 import os
 import sys
-from typing import List, Optional
+from contextlib import contextmanager
+from typing import Callable, Iterator, List, Optional
 
 # Tools that only look. A crashed enforce hook still lets these run so the
 # person can see what broke; everything else is denied.
@@ -200,6 +201,89 @@ def _record_timeout_timing(rest: List[str], data: str, ms: int, started: float) 
         pass
 
 
+def _record_timeout_evidence(rest: List[str], data: str, ms: int, denied: bool) -> None:
+    """Leave a trail record and a telemetry event for a timed-out call; until
+    now a fail-closed deny left only a ``hook_timings`` row, so RCA saw nothing.
+
+    Runs in a thread joined for at most 0.5 s: the expiry can land while this
+    process holds the trail or chain lock, and a nested flock would hang the
+    exit. The event is spooled, not sent: the next hook call uploads it.
+    """
+    import threading
+
+    def work() -> None:
+        try:
+            from pathlib import Path
+            try:
+                payload = json.loads(data or "{}")
+            except ValueError:
+                payload = {}
+            payload = payload if isinstance(payload, dict) else {}
+            ctx = _TIMING_CTX or {}
+
+            def flag(name: str) -> str:
+                return rest[rest.index(name) + 1] if name in rest[:-1] else ""
+            agent = str(ctx.get("agent") or flag("--agent"))
+            sid = str(ctx.get("session_id") or payload.get("session_id") or payload.get("sessionId") or "")
+            ws = str(ctx.get("workspace") or flag("--workspace") or payload.get("cwd") or os.getcwd())
+            mode = "enforce" if denied else "observe"
+            finding = {"ruleId": "hook-timeout", "category": "agent-control", "severity": "high",
+                       "mode": mode, "action": "block" if denied else "warn",
+                       "title": f"Hook exceeded its {ms} ms time budget"}
+            event = {"type": "hook_timeout",
+                     "agent_event": str(ctx.get("hook_event") or payload.get("hook_event_name")
+                                        or payload.get("hookEventName") or flag("--event")),
+                     "metadata": {"tool_name": str(payload.get("tool_name") or payload.get("toolName") or "")}}
+            from prismor.runtime.enterprise import audit_trail, identity
+            audit_trail.append_action_record(event=event, findings=[finding], blocking=finding if denied else None,
+                                             workspace=Path(ws), agent=agent, session_id=sid, mode=mode)
+            ident = identity.load_identity()
+            if not ident:
+                return
+            from prismor.runtime.enterprise import capture, telemetry, telemetry_spool
+            from prismor.runtime.sinks import _seal
+            rec = telemetry.build_record(finding, event, {
+                "session_id": sid or None, "device_id": ident.get("device_id"),
+                "agent": agent, "mode": mode, "workspace": ws})
+            if capture.enabled():  # the decision fields ride only with extended capture
+                rec.update(capture.record_fields({
+                    "decision": "blocked" if denied else "flagged", "decided_by": "policy",
+                    "decision_basis": "timeout", "decision_rule_id": "hook-timeout"}))
+            _seal(rec)
+            telemetry_spool.append([rec])
+        except BaseException:
+            pass
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(0.5)
+
+
+_HOLD = 0
+_DEFERRED: Optional[Callable[[], None]] = None
+
+
+@contextmanager
+def hold_expiry() -> Iterator[None]:
+    """Let a short write finish before the watchdog exits the process.
+
+    The audit trail advances its chain head and then appends the record; an
+    ``os._exit`` between the two left a permanent seq gap that ``trail
+    verify`` reports as possible deletion. An expiry inside this block waits
+    for the block to end. ponytail: plain counter, the timer-thread path
+    (Windows) can still race it; the block is two small file writes.
+    """
+    global _HOLD, _DEFERRED
+    _HOLD += 1
+    try:
+        yield
+    finally:
+        _HOLD -= 1
+        if not _HOLD and _DEFERRED is not None:
+            fire, _DEFERRED = _DEFERRED, None
+            fire()
+
+
 def arm_watchdog(rest: List[str], data: Optional[str]):
     """Make the hook answer inside its budget; returns a ``disarm()`` callable.
 
@@ -227,7 +311,11 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
     state = {"live": True}
 
     def expire(*_args) -> None:
+        global _DEFERRED
         if not state["live"]:
+            return
+        if _HOLD:
+            _DEFERRED = expire
             return
         state["live"] = False
         code: object = 1
@@ -244,6 +332,7 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
             except Exception:
                 pass
         _record_timeout_timing(rest, data or "", ms, started)
+        _record_timeout_evidence(rest, data or "", ms, denied=code != 1)
         os._exit(code if isinstance(code, int) else 1)
 
     try:

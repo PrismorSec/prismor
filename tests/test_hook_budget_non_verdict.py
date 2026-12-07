@@ -413,3 +413,33 @@ def test_watchdog_timeout_subprocess_records_hook_timings_row(tmp_path):
     assert detail["budget_ms"] == 1
     assert "timeout" in detail["degraded"]
     assert isinstance(detail.get("stages"), dict)
+
+
+def test_watchdog_timeout_leaves_trail_record_and_spooled_event(tmp_path):
+    """A fail-closed timeout deny is evidence: one trail record and one
+    telemetry event with decision_basis=timeout, not only a timings row."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "identity.json").write_text(json.dumps(
+        {"device_key": "k", "device_id": "dev-1", "org_id": "o", "api_base": "http://127.0.0.1:9"}))
+    env = dict(os.environ, PRISMOR_HOME=str(home), PRISMOR_SECRETS_DIR=str(home / "secrets"),
+               PRISMOR_WORKSPACE=str(ws), PRISMOR_HOOK_BUDGET_MS="1", PYTHONPATH=str(REPO_ROOT))
+    payload = {"hook_event_name": "PreToolUse", "session_id": "timeout-ev", "cwd": str(ws),
+               "tool_name": "Bash", "tool_input": {"command": "echo hi"}}
+    res = subprocess.run(
+        [sys.executable, "-m", "prismor.runtime.immunity_cli", "hook-dispatch",
+         "--agent", "claude", "--workspace", str(ws), "--mode", "enforce"],
+        input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+    assert res.returncode == 2
+
+    trail = [json.loads(l) for l in (home / "audit" / "trail.jsonl").read_text().splitlines()]
+    timeouts = [r for r in trail if r.get("rules") == ["hook-timeout"]]
+    assert len(timeouts) == 1 and timeouts[0]["verdict"] == "blocked"
+    assert timeouts[0]["session_id"] == "timeout-ev" and timeouts[0]["tool_name"] == "Bash"
+
+    spool = [json.loads(l) for p in home.glob("telemetry-spool*.jsonl") for l in p.read_text().splitlines()]
+    ev = [r for r in spool if r.get("rule_id") == "hook-timeout"]
+    assert len(ev) == 1
+    assert ev[0]["decision_basis"] == "timeout" and ev[0]["verdict"] == "blocked" and ev[0].get("hash")
