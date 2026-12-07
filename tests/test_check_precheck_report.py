@@ -19,7 +19,7 @@ def captured(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     seen = []
     monkeypatch.setattr("prismor.runtime.sinks.dispatch",
-                        lambda findings, sinks, extra=None, raw_event=None:
+                        lambda findings, sinks, extra=None, raw_event=None, **_kw:
                         seen.append((findings, extra, raw_event)))
     return seen
 

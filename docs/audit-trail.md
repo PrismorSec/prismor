@@ -143,6 +143,85 @@ A private git remote, another host, a ticket. Any later `verify` whose head
 `seq` sits below an anchored checkpoint proves the trail was truncated.
 Enrolled devices also anchor finding receipts server-side through telemetry.
 
+### Off-host verification via SIEM
+
+When [telemetry sinks](telemetry-sinks.md) are configured under
+`settings.outputs`, Prismor writes the local audit record first and attaches its
+chain and signature provenance to each outbound generic sink event under an
+additive `audit` block:
+
+```json
+{
+  "audit": {
+    "session_id": "sess-71b4",
+    "seq": 1,
+    "ts": "2026-08-16T10:04:11.512834+00:00",
+    "record_hash": "873825ce4ff0...",
+    "prev_hash": "b0418022af36...",
+    "identity": {
+      "device_id": "dev-4a1e",
+      "agent": "claude",
+      "agent_name": "claude",
+      "subagent_id": null,
+      "user_id": "u-77",
+      "team_id": "t-3",
+      "org_id": "o-1"
+    },
+    "authority_hash": "a0066d3f...",
+    "signing_alg": "ed25519",
+    "key_id": "0d835451d9e089ff",
+    "signing_pubkey": "<base64 raw 32-byte Ed25519 public key>",
+    "signature": "<base64 Ed25519 signature>"
+  }
+}
+```
+
+Sink transport mapping:
+
+| Sink / format | Where provenance lives |
+|---|---|
+| `webhook`, `syslog`, `file` (`json`) | top-level `audit` object |
+| `splunk`, `datadog`, `elastic`, `sentinel`, `s3`, `file` (`ocsf`) | `unmapped.audit` |
+| `otel` | `prismor.audit` JSON string attribute |
+| `file` (`cef`) | `fileHash` (`record_hash`), `oldFileHash` (`prev_hash`), `cn1`/`cn1Label=auditSeq`, `cs1`/`cs1Label=auditKeyId`, `cs2`/`cs2Label=auditSignature`, `cs3`/`cs3Label=authorityHash` |
+
+On unsigned chains (when `prismor[signing]` is not installed), `signing_alg`,
+`key_id`, `signing_pubkey`, and `signature` (and CEF `cs1`/`cs2`) are omitted;
+SIEMs can still verify chain continuity (`seq` and `prev_hash` → `record_hash`)
+across a stream of events. When the local audit trail is disabled
+(`PRISMOR_AUDIT_TRAIL=0`), the `audit` block is omitted.
+
+A webhook or SIEM consumer can validate the Ed25519 signature off-host with the
+device's pinned public key (no access to the host filesystem, no Prismor
+import):
+
+```python
+import base64, hashlib, json
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+
+def verify_siem_audit(event, pinned_pubkey_b64):
+    audit = event["audit"]
+    raw_pub = base64.b64decode(pinned_pubkey_b64)
+    if audit.get("key_id") != hashlib.sha256(raw_pub).hexdigest()[:16]:
+        return False
+    payload = {
+        "hash": audit["record_hash"],
+        "ts": audit["ts"],
+        "identity": audit["identity"],
+    }
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    try:
+        Ed25519PublicKey.from_public_bytes(raw_pub).verify(
+            base64.b64decode(audit["signature"]), canonical
+        )
+        return True
+    except Exception:
+        return False
+```
+
 ## Configuration
 
 | Env var | Effect |

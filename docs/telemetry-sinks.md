@@ -54,7 +54,12 @@ Generic sinks receive one JSON event per finding:
 
 The last block is runtime context added per dispatch — the agent framework, the
 adapter's instance label, the effective mode, the workspace, and the human
-principal. `file`, `splunk` and `datadog` reformat this event as
+principal. When the local audit trail is enabled, generic sink events also carry
+an additive `audit` provenance block (`seq`, `ts`, `record_hash`, `prev_hash`,
+`identity`, plus `signing_alg`, `key_id`, `signing_pubkey`, and `signature` when
+signed) so a SIEM can verify provenance off-host — see
+[Off-host verification via SIEM](audit-trail.md#off-host-verification-via-siem).
+`file`, `splunk` and `datadog` reformat this event as
 [OCSF](https://schema.ocsf.io/) or CEF; `otel` maps it to OTLP log records.
 
 ## Sink types

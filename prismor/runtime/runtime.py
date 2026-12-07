@@ -1429,6 +1429,52 @@ def evaluate_tool_call(
         except Exception as exc:
             sys.stderr.write(f"[prismor] telemetry capture error: {exc}\n")
 
+    # Tamper-evident signed audit trail: one chained + signed record per
+    # evaluated call — every verdict, not just findings — so the local trail
+    # is complete (see enterprise/audit_trail.py). Written BEFORE telemetry
+    # sinks dispatch so generic SIEM events carry the record's hash-chain and
+    # signature provenance as the single source of truth. Best-effort by
+    # default (a skipped record is a detectable seq gap); PRISMOR_AUDIT_STRICT=1
+    # fails the action closed when the record cannot be written.
+    _audit_record: Optional[Dict[str, Any]] = None
+    _strict_block: Optional[Dict[str, Any]] = None
+    try:
+        from prismor.runtime.enterprise import audit_trail as _audit
+        if record and _audit.enabled():
+            _authority = None
+            try:
+                from prismor.runtime.enterprise import authority as _authz
+                _authority = _authz.store(_authz.snapshot(
+                    workspace=workspace, subject=subject, control=_control, engine=engine,
+                    session_id=session_id, parent_agent=_parent_agent))
+            except Exception as exc:
+                sys.stderr.write(f"[prismor] authority snapshot error: {exc}\n")
+            _audit_record = _audit.append_action_record(
+                authority_hash=_authority,
+                event=event,
+                findings=findings,
+                blocking=blocking,
+                workspace=workspace,
+                agent=agent,
+                agent_name=_agent_name,
+                session_id=session_id,
+                subject=subject.as_dict(),
+                mode=mode,
+                eval_ms=_eval_ms,
+            )
+    except Exception as exc:
+        sys.stderr.write(f"[prismor] audit trail error: {exc}\n")
+        if os.environ.get("PRISMOR_AUDIT_STRICT", "").lower() in ("1", "true", "yes", "on"):
+            # Blocked below, after telemetry: the SIEM still sees the call
+            # (with no ``audit`` block, which is itself the gap signal).
+            _strict_block = {
+                "action": "block",
+                "severity": "critical",
+                "category": "agent-control",
+                "ruleId": "audit-trail-strict",
+                "title": "Audit trail write failed — action blocked (PRISMOR_AUDIT_STRICT=1)",
+            }
+
     if record:
         _dispatch_telemetry(
             engine=engine,
@@ -1446,6 +1492,7 @@ def evaluate_tool_call(
             eval_ms=_eval_ms,
             session_seq=_session_seq,
             capture=_cap,
+            audit_record=_audit_record,
         )
         if _host_rate_report and _host_rate_findings:
             _owner, _owner_scope, _summary_event, _owner_subject = _host_rate_report
@@ -1469,54 +1516,16 @@ def evaluate_tool_call(
         _dispatch_cloak_ledger(engine=engine, workspace=workspace, agent=agent,
                                session_id=session_id, subject=subject)
 
-    # Tamper-evident signed audit trail: one chained + signed record per
-    # evaluated call — every verdict, not just findings — so the local trail
-    # is complete (see enterprise/audit_trail.py). Best-effort by default (a
-    # skipped record is a detectable seq gap); PRISMOR_AUDIT_STRICT=1 fails
-    # the action closed when the record cannot be written.
-    try:
-        from prismor.runtime.enterprise import audit_trail as _audit
-        if record and _audit.enabled():
-            _authority = None
-            try:
-                from prismor.runtime.enterprise import authority as _authz
-                _authority = _authz.store(_authz.snapshot(
-                    workspace=workspace, subject=subject, control=_control, engine=engine,
-                    session_id=session_id, parent_agent=_parent_agent))
-            except Exception as exc:
-                sys.stderr.write(f"[prismor] authority snapshot error: {exc}\n")
-            _audit.append_action_record(
-                authority_hash=_authority,
-                event=event,
-                findings=findings,
-                blocking=blocking,
-                workspace=workspace,
-                agent=agent,
-                agent_name=_agent_name,
-                session_id=session_id,
-                subject=subject.as_dict(),
-                mode=mode,
-                eval_ms=_eval_ms,
-            )
-    except Exception as exc:
-        sys.stderr.write(f"[prismor] audit trail error: {exc}\n")
-        if os.environ.get("PRISMOR_AUDIT_STRICT", "").lower() in ("1", "true", "yes", "on"):
-            blocking = {
-                "action": "block",
-                "severity": "critical",
-                "category": "agent-control",
-                "ruleId": "audit-trail-strict",
-                "title": "Audit trail write failed — action blocked (PRISMOR_AUDIT_STRICT=1)",
-            }
-            _delegations.release(event, _scope)
-            return Decision(
-                allow=False,
-                findings=findings,
-                blocking=blocking,
-                reason=_block_reason(blocking),
-                subject=subject,
-                engine=engine,
-            )
+    if _strict_block is not None:
+        _delegations.release(event, _scope)
+        return Decision(
+            allow=False,
+            findings=findings,
+            blocking=_strict_block,
+            reason=_block_reason(_strict_block),
+            subject=subject,
+            engine=engine,
+        )
 
     _explain = None
     if explain:
@@ -1737,6 +1746,7 @@ def _dispatch_telemetry(
     session_seq: Optional[int] = None,
     outputs: Optional[List[Dict[str, Any]]] = None,
     capture: Optional[Dict[str, Any]] = None,
+    audit_record: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Forward findings to configured sinks before the blocking decision so a
     SIEM sees every event, including blocked ones. Best-effort."""
@@ -1801,6 +1811,7 @@ def _dispatch_telemetry(
                 **_capture_extra(engine, capture),
             },
             raw_event=event,
+            audit_record=audit_record,
         )
     except Exception as exc:
         sys.stderr.write(f"[prismor] sink dispatch error: {exc}\n")
