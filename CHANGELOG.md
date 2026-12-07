@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.85.0] — 2026-12-07
+
 ### Fixed
 - **`prismor analyze` on a saved session counts each tool call's findings once.** A call's Pre and Post events were paired only in the live shape (`agent_event`); sessions read back from the store use `agentEvent`, so every finding was listed twice and the risk score doubled.
 - **`prismor help` groups every command.** `traces, explain, rca, blame, friction, report-fp, rate, spend, acp, hosted-proxy, copilot-studio, chatgpt-logs, system-sync` fell into "Other". `prismor pause --indefinite` is the spelling for a pause with no expiry; `pause-hard` still works as a hidden alias and is no longer confused with `pause --hard` (which lifts floor rules). `session share` and `logout` (which also undoes `login`) say so in their help; docs no longer point at the deprecated `info` and `serve`.
