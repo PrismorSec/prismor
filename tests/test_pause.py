@@ -139,3 +139,28 @@ class TestBeatGating(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── the pause key on Windows ─────────────────────────────────────────────────
+# os.open is text mode on Windows: os.write turned each LF byte of the key into
+# CRLF, so one key in ~8.5 was 33+ bytes, read back as no key, and every pause
+# signed with it was ignored (and every later `prismor pause` raised).
+
+def test_key_with_newline_bytes_survives_a_round_trip(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path))
+    monkeypatch.setattr(pause.secrets, "token_bytes", lambda n: b"\n" * n)
+    pause.set_paused(duration_seconds=600)
+    assert pause._key_path().read_bytes() == b"\n" * 32
+    assert pause.is_paused()
+
+
+def test_a_key_written_in_text_mode_is_recovered(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path))
+    key = bytes(range(32))  # holds 0x0a, and 0x0d right after it
+    monkeypatch.setattr(pause.secrets, "token_bytes", lambda n: key)
+    pause.set_paused(duration_seconds=600)
+    pause._key_path().write_bytes(key.replace(b"\n", b"\r\n"))  # what Windows wrote
+    assert pause._existing_key() == key
+    assert pause.is_paused()
+    pause.set_paused(duration_seconds=60)  # and a new pause no longer raises
+    assert pause.is_paused()
