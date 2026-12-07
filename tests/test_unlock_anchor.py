@@ -6,6 +6,7 @@ disguised script), and can read and write everything under $PRISMOR_HOME.
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -27,7 +28,7 @@ def anchored(tmp_path, monkeypatch):
     """Operator set a password and hardened. Root ownership is faked: tests
     can't create root-owned files, and _root_only is tested on its own below."""
     monkeypatch.setattr(unlock, "_ANCHOR_DIR", tmp_path / "anchor")
-    monkeypatch.setattr(unlock, "_root_only", lambda p: True)
+    monkeypatch.setattr(unlock, "_root_only", lambda p, own=2: True)
     unlock.set_password(OPERATOR)
     unlock.anchor_path().parent.mkdir()
     unlock.anchor_path().write_text(unlock._public_key_for(OPERATOR, unlock._read(unlock.credential_path())) + "\n")
@@ -90,13 +91,16 @@ def test_importing_open_window_without_the_password_fails():
 
 
 def test_untrusted_anchor_fails_closed(anchored, monkeypatch):
-    monkeypatch.setattr(unlock, "_root_only", lambda p: False)
+    # The anchor file isn't root/admin-only; its folder is (on Windows a
+    # folder that isn't reads as "not hardened": any user can create one).
+    monkeypatch.setattr(unlock, "_root_only", lambda p, own=2: p != unlock.anchor_path())
     assert unlock.anchored_public_key() == unlock._UNTRUSTED_ANCHOR
     assert not unlock.verify(OPERATOR)[0]
     _forge_grant(Ed25519PrivateKey.generate())
     assert not unlock.is_open()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX root anchor; Windows is in test_unlock_windows_1116.py")
 def test_root_only_check_on_real_paths(tmp_path):
     f = tmp_path / "x.pub"
     f.write_text("a" * 64)
@@ -125,9 +129,10 @@ def test_password_change_needs_reanchor(anchored):
     assert not unlock.verify("a new password!")[0]  # until the anchor is updated
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX root anchor; Windows is in test_unlock_windows_1116.py")
 def test_harden_writes_the_anchor_via_sudo(tmp_path, monkeypatch):
     monkeypatch.setattr(unlock, "_ANCHOR_DIR", tmp_path / "anchor")
-    monkeypatch.setattr(unlock, "_root_only", lambda p: True)
+    monkeypatch.setattr(unlock, "_root_only", lambda p, own=2: True)
     calls = []
 
     def fake_run(argv, input=None, **kw):  # never call real sudo (CI has it passwordless)
@@ -147,6 +152,7 @@ def test_harden_writes_the_anchor_via_sudo(tmp_path, monkeypatch):
     assert unlock.verify(OPERATOR)[0]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX root anchor; Windows is in test_unlock_windows_1116.py")
 def test_stale_anchor_is_repaired_by_harden(anchored, monkeypatch):
     """A password change whose re-anchor was cancelled must not lock the user out."""
     unlock.set_password("a new password!", current=OPERATOR)

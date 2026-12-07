@@ -57,6 +57,7 @@ class TestCredential(UnlockTestCase):
         self.assertNotIn(PASSWORD, text)
         self.assertIn("scrypt", text)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX file mode; Windows profiles are per-user by ACL")
     def test_credential_file_is_private(self):
         unlock.set_password(PASSWORD)
         self.assertEqual(unlock.credential_path().stat().st_mode & 0o777, 0o600)

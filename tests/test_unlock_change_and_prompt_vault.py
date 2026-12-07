@@ -63,7 +63,8 @@ def test_change_still_works(home):
 _GUARD = Path(__file__).resolve().parents[1] / "prismor" / "runtime" / "cloaking" / "hooks" / "userprompt-guard.sh"
 
 
-@pytest.mark.skipif(shutil.which("jq") is None, reason="hook parses its payload with jq")
+@pytest.mark.skipif(shutil.which("jq") is None or shutil.which("bash") is None,
+                    reason="the hook is a bash script that parses its payload with jq")
 def test_prompt_with_registered_value_is_blocked(tmp_path):
     secrets = tmp_path / "secrets"
     secrets.mkdir()

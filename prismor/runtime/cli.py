@@ -4746,7 +4746,7 @@ def build_parser() -> argparse.ArgumentParser:
     unlock_p.add_argument("--forget", action="store_true",
                           help="Remove the unlock password entirely (self-edit stays blocked)")
     unlock_p.add_argument("--harden", action="store_true",
-                          help="Anchor the unlock key in a root-owned file (one sudo) so nothing "
+                          help="Anchor the unlock key in a root- or admin-owned file (one sudo or UAC prompt) so nothing "
                                "running as you, an agent included, can replace the password")
     unlock_p.add_argument("--workspace", help="Workspace path")
     subparsers.add_parser("lock", help="Close the self-edit window opened by `prismor unlock`")
@@ -7039,7 +7039,7 @@ def _unlock_cmd(args, workspace: Path) -> int:
         if _unlock.anchored_public_key() is not None:
             # The old key is anchored, so every password check fails until the
             # new one is. Re-anchor now, while the password is in hand.
-            print("Your unlock key is anchored under root; updating the anchor (sudo will ask)...")
+            print("Your unlock key is anchored; updating the anchor (sudo or UAC will ask)...")
             return 0 if _do_harden(first) else 1
         _offer_harden(first)
         return 0
@@ -7107,8 +7107,11 @@ def _unlock_hardening_line() -> str:
     if anchored is None:
         return "Hardening: off. An agent running as you could replace the password. Turn on: prismor unlock --harden"
     if anchored == _unlock._UNTRUSTED_ANCHOR:
-        return f"Hardening: anchor at {_unlock.anchor_path()} is not root-only, so every unlock is refused. Re-run: prismor unlock --harden"
+        return f"Hardening: anchor at {_unlock.anchor_path()} is not root- or admin-only, so every unlock is refused. Re-run: prismor unlock --harden"
     if not _unlock.sudo_needs_password():
+        if sys.platform == "win32":
+            return ("Hardening: on, but this shell is elevated or UAC elevates without asking, so an agent could "
+                    "re-anchor. Run agents unelevated, with UAC prompting, to make it hold.")
         return "Hardening: on, but sudo here needs no password, so an agent could re-anchor. Require a sudo password to make it hold."
     return f"Hardening: on (key anchored at {_unlock.anchor_path()})."
 
@@ -7119,9 +7122,10 @@ def _do_harden(password: str) -> bool:
     if not ok:
         print(msg)
         return False
-    print(f"Hardened. Your unlock key is anchored at {msg}; changing the password now needs sudo.")
+    how = "UAC elevation" if sys.platform == "win32" else "sudo"
+    print(f"Hardened. Your unlock key is anchored at {msg}; changing the password now needs {how}.")
     if not _unlock.sudo_needs_password():
-        print("Note: sudo here runs without a password, so an agent could re-anchor too.")
+        print(f"Note: {how} here needs no password or prompt, so an agent could re-anchor too.")
     return True
 
 
@@ -7134,7 +7138,7 @@ def _offer_harden(password: str) -> None:
     _unlock.mark_harden_offered()
     print()
     print("Harden unlock? An agent running as you can't read your password, but it could replace it.")
-    print("Anchoring the key under root (one sudo, now) stops that. Daily `prismor unlock` stays the same.")
+    print("Anchoring the key under root or Administrators (one sudo or UAC prompt, now) stops that. Daily `prismor unlock` stays the same.")
     try:
         answer = input("Harden now? [y/N] ").strip().lower()
     except (EOFError, KeyboardInterrupt):
