@@ -2515,6 +2515,23 @@ class PolicyEngine:
                 dequoted_cache["command"] = list(dict.fromkeys(dq for dq in spellings if dq))
             return dequoted_cache["command"]
 
+        # A file tool's path as Windows reads it: 8.3 short names and wildcards
+        # under the Prismor home resolved, and on Windows the long form of an
+        # existing path (C:\\Users\\ADMINI~1\\.claude\\settings.json).
+        path_views: List[List[str]] = []  # one entry, filled on first use
+
+        def _path_views() -> List[str]:
+            if not path_views:
+                raw = str(field_values.get("path") or "")
+                views = [_respell_windows(raw)]
+                if raw and sys.platform == "win32" and "~" in raw:
+                    try:
+                        views.append(os.path.realpath(raw))
+                    except (OSError, ValueError):
+                        pass
+                path_views.append([v for v in dict.fromkeys(views) if v and v != raw])
+            return path_views[0]
+
         # The command with each simple command on its own line, per whether what
         # ssh runs on another machine counts. Only looked at after a rule of the
         # floor found nothing, so it can add a block and never change one.
@@ -2654,6 +2671,15 @@ class PolicyEngine:
                             folded_evidence = view
                             respelled = True
                             break
+
+            if (matched_evidence is None and event_type in ("file_read", "file_write")
+                    and rule.condition is None and "path" in check_fields):
+                for view in _path_views():
+                    if rule.patterns.search(view):
+                        matched_evidence = field_values.get("path", "")
+                        folded_evidence = view
+                        evasion = "windows_path_spelling"
+                        break
 
             if matched_evidence is None:
                 continue

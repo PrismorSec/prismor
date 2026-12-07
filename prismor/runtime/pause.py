@@ -97,6 +97,11 @@ def _existing_key() -> Optional[bytes]:
         raw = _key_path().read_bytes()
     except OSError:
         return None
+    if len(raw) != 32:
+        # Before the O_BINARY fix below, Windows wrote the key in text mode and
+        # put a CR before every LF byte (one key in ~8.5). That is exactly
+        # reversible, and markers already signed with the key stay valid.
+        raw = raw.replace(b"\r\n", b"\n")
     return raw if len(raw) == 32 else None
 
 
@@ -118,7 +123,9 @@ def _ensure_key() -> bytes:
     fresh = secrets.token_bytes(32)
     # O_EXCL so two writers don't each sign with a key the other just replaced.
     try:
-        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+        # O_BINARY: on Windows os.open is text mode, and os.write would turn
+        # each LF byte of the key into CRLF.
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), mode)
     except FileExistsError:
         key = _existing_key()
         if key is None:

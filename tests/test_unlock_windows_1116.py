@@ -89,3 +89,32 @@ def test_anchor_folder_a_user_made_reads_as_not_hardened(tmp_path, monkeypatch):
     unlock.anchor_path().write_text("b" * 64 + "\n")
     assert unlock.anchored_public_key() is None
     assert unlock.verify("correct horse battery")[0]
+
+
+# ── file tool paths ──────────────────────────────────────────────────────────
+
+def _dispatch_file(tmp_path, tool, path):
+    import json
+    import subprocess
+    from tests.test_unlock_window_lift import root
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PRISMOR_")}
+    env.update(HOME=str(tmp_path), PRISMOR_HOME=str(tmp_path / "home"))
+    boot = f"import sys; sys.path.insert(0, {root!r}); from prismor.runtime.immunity_cli import main; main(sys.argv[1:])"
+    tool_input = {"file_path": path, **({"content": "{}"} if tool == "Write" else {})}
+    payload = {"hook_event_name": "PreToolUse", "tool_name": tool, "session_id": "s1",
+               "cwd": str(tmp_path), "tool_input": tool_input}
+    return subprocess.run(
+        [sys.executable, "-c", boot, "hook-dispatch", "--agent", "claude", "--workspace", str(tmp_path),
+         "--mode", "enforce"],
+        input=json.dumps(payload), capture_output=True, text=True, env=env, cwd=tmp_path, timeout=60)
+
+
+@pytest.mark.parametrize("tool,path,blocked", [
+    ("Read", r"C:\Users\x\.prismor\UNLOCK~1.JSO", True),
+    ("Read", r"C:\Users\x\.prismor\unlo*.json", True),
+    ("Write", r"C:\Users\x\.prismor\IDENTI~1.JSO", True),
+    ("Read", r"C:\work\README~1.MD", False),
+    ("Read", r"C:\work\notes.txt", False),
+])
+def test_file_tool_path_spellings(tmp_path, tool, path, blocked):
+    assert (_dispatch_file(tmp_path, tool, path).returncode == 2) is blocked

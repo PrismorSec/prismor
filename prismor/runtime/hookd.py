@@ -329,7 +329,7 @@ def serve() -> None:
     try:
         os.makedirs(os.path.dirname(key_path), exist_ok=True)
         try:
-            fd = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            fd = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
             os.write(fd, os.urandom(32))
             os.close(fd)
         except FileExistsError:
