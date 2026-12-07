@@ -130,6 +130,15 @@ pip install prismor
 prismor setup
 ```
 
+If PowerShell says `prismor` is not recognized, pip installed it for your user
+only (the usual case without admin rights) and its folder is not on PATH. Add
+it, then open a new terminal:
+
+```powershell
+$scripts = python -c "import sysconfig; print(sysconfig.get_path('scripts', 'nt_user'))"
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$scripts", "User")
+```
+
 CI runs `prismor setup` on `windows-latest`, and the enforcement path is
 verified end to end on Windows Server 2022 with Claude Code: setup exits 0, the
 hook fires in a real session, a floor rule blocks, and the audit trail is

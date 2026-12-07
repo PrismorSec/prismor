@@ -50,6 +50,12 @@ def known_folder(guid: str) -> Path:
         _fields_ = [("d1", wintypes.DWORD), ("d2", wintypes.WORD), ("d3", wintypes.WORD),
                     ("d4", ctypes.c_ubyte * 8)]
 
+    if "SYSTEMDRIVE" not in os.environ:
+        # The folder's registry value is %SystemDrive%-relative. A caller that
+        # trims the environment (doctor's self-test does) failed the import.
+        windir = ctypes.create_unicode_buffer(260)
+        ctypes.windll.kernel32.GetSystemWindowsDirectoryW(windir, 260)
+        os.environ["SYSTEMDRIVE"] = os.path.splitdrive(windir.value)[0]
     u = uuid.UUID(guid)
     g = _GUID(u.fields[0], u.fields[1], u.fields[2], (ctypes.c_ubyte * 8)(*u.bytes[8:]))
     out = ctypes.c_wchar_p()

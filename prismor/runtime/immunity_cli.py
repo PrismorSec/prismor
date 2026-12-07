@@ -186,10 +186,29 @@ def _hook_dispatch_fail_closed(rest: List[str]) -> None:
     handle_crash(rest, crash, data)
 
 
+def _skip_wmi() -> None:
+    """Keep ``platform`` away from WMI on Windows.
+
+    Python 3.12's WMI query, when it times out (a non-admin SSH, service or CI
+    session), leaves a thread writing into freed memory. A hook that then runs
+    for a few seconds, as one waiting on the LLM judge does, dies with an access
+    violation: the agent sees a broken hook instead of the verdict and runs the
+    call. ``platform`` has its own fallback for when WMI is unavailable.
+    """
+    import platform
+
+    def unavailable(*_args):
+        raise OSError("not supported")
+
+    platform._wmi_query = unavailable
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     if argv is None:
         argv = sys.argv[1:]
     try:
+        if os.name == "nt":
+            _skip_wmi()
         _force_utf8_streams()
         from prismor.runtime.happy_eyeballs import install as _race_ip_families
         _race_ip_families()
