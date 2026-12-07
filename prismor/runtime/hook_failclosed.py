@@ -106,6 +106,30 @@ def hook_budget_ms() -> int:
 
 # When the armed watchdog fires (time.monotonic()), or None when none is armed.
 _DEADLINE: Optional[float] = None
+# Metadata registered by hook_dispatch so a watchdog timeout can still persist
+# a hook_timings row with the partial stages completed before expiry (#1104).
+_TIMING_CTX: Optional[dict] = None
+
+
+def set_timing_context(
+    *,
+    workspace: object,
+    session_id: str = "",
+    ts: str = "",
+    hook_event: str = "",
+    agent: str = "",
+    hook_t0: Optional[float] = None,
+) -> None:
+    """Record hook metadata for timeout-path ``hook_timings`` persistence."""
+    global _TIMING_CTX
+    _TIMING_CTX = {
+        "workspace": workspace,
+        "session_id": session_id,
+        "ts": ts,
+        "hook_event": hook_event,
+        "agent": agent,
+        "hook_t0": hook_t0,
+    }
 
 
 def time_left() -> Optional[float]:
@@ -128,6 +152,54 @@ def _stage_note() -> str:
     return f" (last finished stage: {last})" if last else ""
 
 
+def _record_timeout_timing(rest: List[str], data: str, ms: int, started: float) -> None:
+    """Persist a partial ``hook_timings`` row when the watchdog expires (#1104).
+
+    Best-effort and short-timeout: never prevents or delays the fail-closed exit.
+    """
+    try:
+        from datetime import datetime, timezone
+        from pathlib import Path
+        import time
+
+        ctx = _TIMING_CTX or {}
+        payload = {}
+        if data:
+            try:
+                parsed = json.loads(data)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except ValueError:
+                payload = {}
+        ws = ctx.get("workspace")
+        if not ws:
+            ws = (rest[rest.index("--workspace") + 1] if "--workspace" in rest[:-1] else None) or (
+                payload.get("cwd") or payload.get("workspace")
+                or (payload.get("workspace_roots") or payload.get("workspacePaths") or [None])[0]
+            )
+        sid = str(ctx.get("session_id") or payload.get("session_id") or payload.get("sessionId") or "")
+        if not ws or not sid:
+            return
+        agent = str(ctx.get("agent") or (rest[rest.index("--agent") + 1] if "--agent" in rest[:-1] else ""))
+        ev = str(ctx.get("hook_event") or payload.get("hook_event_name") or payload.get("hookEventName")
+                 or payload.get("event")
+                 or (rest[rest.index("--event") + 1] if "--event" in rest[:-1] else ""))
+        ts = str(ctx.get("ts") or "") or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        t0 = ctx.get("hook_t0") if isinstance(ctx.get("hook_t0"), (int, float)) else started
+        hook_ms = max(int((time.time() - t0) * 1000), ms)
+        perf = sys.modules.get("prismor.runtime.perf")
+        if perf is not None and hasattr(perf, "timeout_snapshot"):
+            detail = perf.timeout_snapshot(budget_ms=ms)
+        else:
+            detail = {"stages": {}, "degraded": ["timeout"], "timed_out": True, "budget_ms": ms}
+        store = sys.modules.get("prismor.runtime.store")
+        if store is None:
+            from prismor.runtime import store  # lazy: broken installs fall into except below
+        store.record_hook_timing(Path(ws), sid, ts, ev, hook_ms, agent=agent, detail=detail, timeout=0.2)
+    except BaseException:
+        pass
+
+
 def arm_watchdog(rest: List[str], data: Optional[str]):
     """Make the hook answer inside its budget; returns a ``disarm()`` callable.
 
@@ -141,12 +213,17 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
     Python-level loops only; a regex stuck in C on Windows is bounded by
     ``payload_bounds`` instead.
     """
-    global _DEADLINE
+    global _DEADLINE, _TIMING_CTX
     ms = hook_budget_ms()
     if not ms:
         return lambda: None
     import time
+    try:
+        started = float(os.environ.get("PRISMOR_HOOK_T0") or 0) or time.time()
+    except ValueError:
+        started = time.time()
     _DEADLINE = time.monotonic() + ms / 1000.0
+    _TIMING_CTX = None
     state = {"live": True}
 
     def expire(*_args) -> None:
@@ -160,6 +237,7 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
             code = exc.code
         except BaseException:
             pass
+        _record_timeout_timing(rest, data or "", ms, started)
         for stream in (sys.stdout, sys.stderr):
             try:
                 stream.flush()
@@ -173,9 +251,10 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
         signal.setitimer(signal.ITIMER_REAL, ms / 1000.0)
 
         def disarm() -> None:
-            global _DEADLINE
+            global _DEADLINE, _TIMING_CTX
             state["live"] = False
             _DEADLINE = None
+            _TIMING_CTX = None
             signal.setitimer(signal.ITIMER_REAL, 0)
         return disarm
     except (ImportError, AttributeError, ValueError, OSError):
@@ -186,8 +265,9 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
     timer.start()
 
     def disarm_thread() -> None:
-        global _DEADLINE
+        global _DEADLINE, _TIMING_CTX
         state["live"] = False
         _DEADLINE = None
+        _TIMING_CTX = None
         timer.cancel()
     return disarm_thread

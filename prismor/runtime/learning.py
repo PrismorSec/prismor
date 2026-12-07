@@ -617,29 +617,41 @@ def _match_command(
 
 
 def _scan_intra_command(
-    command: str, session_id: str, cwd: Path
+    command: str, session_id: str, cwd: Path, stripped: Optional[str] = None
 ) -> Optional[Tuple[Dict[str, Any], Tuple[str, str, str, str, str]]]:
     """Catch the single-command chained form: `curl -o x && bash x`."""
+    cleaned = _strip_heredocs(command) if stripped is None else stripped
+    if not _extract_executed_paths(cleaned) and not _extract_exfil_paths(cleaned):
+        return None
     seen: Dict[str, str] = {}
+    scanned_upto = 0
     start = 0
-    # Scan each prefix so pipelines retain their fetch provenance without
-    # letting a later download taint an earlier execution of the same path.
-    boundaries = [(m.start(), m.end()) for m in _SHELL_SPLIT.finditer(command)]
-    for end, next_start in boundaries + [(len(command), len(command))]:
-        seg = command[start:end]
+    # Scan prefixes lazily (only before segments that actually execute or
+    # exfiltrate a path) so large multi-heredoc commands stay linear while
+    # retaining prefix ordering and pipeline/variable fetch provenance (#1104).
+    boundaries = [(m.start(), m.end()) for m in _SHELL_SPLIT.finditer(cleaned)]
+    for end, next_start in boundaries + [(len(cleaned), len(cleaned))]:
+        seg = cleaned[start:end]
+        seg_start = start
         start = next_start
+        executed = _extract_executed_paths(seg)
+        exfil = _extract_exfil_paths(seg)
+        if not executed and not exfil:
+            continue
+        if seg_start > scanned_upto:
+            for cp, origin in _extract_created_paths(cleaned[:seg_start], cwd):
+                if origin == "download" or cp not in seen:
+                    seen[cp] = origin
+            scanned_upto = seg_start
         downloads = {path: origin for path, origin in seen.items() if origin == "download"}
-        for ex in _extract_executed_paths(seg):
+        for ex in executed:
             hit = _match_against(provenance.resolve(ex, cwd), downloads)
             if hit:
                 return _build_staged(session_id, command, hit[0], hit[1], ex, exfil=False)
-        for ex in _extract_exfil_paths(seg):
+        for ex in exfil:
             hit = _match_against(ex, seen) or _match_against(provenance.resolve(ex, cwd), seen)
             if hit:
                 return _build_staged(session_id, command, hit[0], hit[1], ex, exfil=True)
-        for cp, origin in _extract_created_paths(command[:end], cwd):
-            if origin == "download" or cp not in seen:
-                seen[cp] = origin
     return None
 
 
@@ -701,7 +713,14 @@ def detect_staged_execution(
         return []
     cwd = Path((event.get("metadata") or {}).get("cwd") or workspace)
 
-    intra = _scan_intra_command(command, session_id, cwd)
+    stripped = _strip_heredocs(command)
+    # Fast path (#1104): commands that neither execute a script path nor run
+    # scp/rsync cannot trigger staged execution, so skip the SQLite scan of
+    # every prior event in the session.
+    if not _extract_executed_paths(stripped) and not _extract_exfil_paths(stripped):
+        return []
+
+    intra = _scan_intra_command(command, session_id, cwd, stripped=stripped)
     if intra is not None:
         finding, record = intra
         _persist_staged(workspace, session_id, [record])
@@ -713,18 +732,23 @@ def detect_staged_execution(
         conn = sqlite3.connect(db_path)
         try:
             rows = conn.execute(
-                "SELECT type, command_text, path_text FROM events "
+                "SELECT type, command_text, path_text, ts FROM events "
                 "WHERE session_id = ? ORDER BY id ASC",
                 (session_id,),
             ).fetchall()
         finally:
             conn.close()
-        # The current event was already persisted by save_session_snapshot.
-        for etype, cmd_text, path_text in rows[:-1]:
+        # Exclude the current event only when it was already snapshotted into
+        # SQLite; when PreToolUse defers save_session_snapshot past the verdict,
+        # the last stored row is a prior event and must not be dropped.
+        ev_ts = event.get("ts")
+        if rows and rows[-1][0] == "shell" and rows[-1][1] == command and (not ev_ts or rows[-1][3] == ev_ts):
+            rows = rows[:-1]
+        for etype, cmd_text, path_text, _row_ts in rows:
             if etype == "file_write" and path_text:
                 created.setdefault(_norm_path(path_text), "write")
             elif etype == "shell" and cmd_text:
-                for cp, origin in _extract_created_paths(cmd_text, cwd):
+                for cp, origin in _extract_created_paths(_strip_heredocs(cmd_text), cwd):
                     if origin == "download" or cp not in created:
                         created[cp] = origin
 

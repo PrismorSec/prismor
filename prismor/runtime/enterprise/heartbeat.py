@@ -274,6 +274,15 @@ def maybe_flush(now: Optional[float] = None, force: bool = False, timeout: float
     ident = _identity.load_identity()
     if not ident or _identity.revoked_backoff_active():
         return False
+    if not force:
+        from prismor.runtime.hook_failclosed import time_left
+        left = time_left()
+        if left is not None:
+            if left <= 2.5:
+                from prismor.runtime import perf
+                perf.degraded("heartbeat:budget")
+                return False
+            timeout = min(timeout, max(0.5, left - 1.5))
 
     path = _counter_path()
     records: list = []

@@ -88,3 +88,19 @@ def snapshot() -> Dict[str, Any]:
     if DEGRADED:
         out["degraded"] = list(DEGRADED)
     return out
+
+
+def timeout_snapshot(budget_ms: int | None = None) -> Dict[str, Any]:
+    """Partial snapshot captured when the hook watchdog expires (#1104)."""
+    out = snapshot()
+    out["stages"]["in_progress"] = round(max((time.perf_counter() - _last) * 1000, 0.0), 2)
+    degraded_list = list(out.get("degraded") or [])
+    if "timeout" not in degraded_list:
+        degraded_list.append("timeout")
+    out["degraded"] = degraded_list
+    out["timed_out"] = True
+    if budget_ms is not None:
+        out["budget_ms"] = int(budget_ms)
+    if LAST:
+        out["last_stage"] = LAST
+    return out
