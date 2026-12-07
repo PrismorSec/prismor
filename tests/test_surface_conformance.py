@@ -194,8 +194,8 @@ def test_same_action_same_verdict_across_surfaces(case_id, tool, tool_input,
 
 def _engine_is_sane(ws) -> bool:
     """Does a no-op command evaluate as allowed? False ⇒ leaked global state."""
-    control = contract.new_event(
-        etype="shell", value="true", agent="claude", session_id="conf-control")
+    control = {"session_id": "conf-control", "agent": "claude", "agent_event": "PreToolUse",
+               "type": "shell", contract.TYPE_FIELD["shell"]: "true", "metadata": {}}
     try:
         return _decide(control, ws, session="conf-control").allow
     except Exception:

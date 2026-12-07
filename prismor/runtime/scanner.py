@@ -833,7 +833,7 @@ def _is_raw_ip(host: str) -> bool:
 
 
 def _domain_in_allowlist(domain: str, allowlist: List[str]) -> bool:
-    """Mirror PolicyEngine._is_domain_allowed: exact + wildcard subdomain."""
+    """Exact match, or `*.example.com` for example.com and its subdomains."""
     d = (domain or "").lower()
     for pattern in allowlist:
         p = str(pattern).lower()

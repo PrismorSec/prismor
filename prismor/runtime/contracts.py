@@ -174,14 +174,6 @@ class Label:
         return {"audience": list(self.audience), "trust": self.trust}
 
 
-def narrower_or_equal(a: Label, b: Label, principals: Principals) -> bool:
-    """``a`` ⊑ ``b``: no reader and no trust that ``b`` does not already have."""
-    return (
-        _TRUST_RANK.get(a.trust, 0) <= _TRUST_RANK.get(b.trust, 0)
-        and all(principals.allows(b.audience, p) for p in a.audience)
-    )
-
-
 def _clean_audience(raw: Any) -> Optional[List[str]]:
     if not isinstance(raw, (list, tuple)):
         return None

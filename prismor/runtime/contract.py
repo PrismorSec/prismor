@@ -100,11 +100,6 @@ BLOCK = "block"
 STEP_UP = "step_up"
 DEFER = "defer"
 MODIFY = "modify"
-#: Rule action, not a verdict: the call is allowed and the rule's ``guidance``
-#: goes to the agent as context. Its findings always resolve to observe
-#: (PolicyEngine.explain_mode), so they never govern a decision and can never
-#: outrank or soften a block from another finding.
-INSTRUCT = "instruct"
 
 #: Verdicts a rule may carry as its ``action``. ``warn``/``log`` are reporting
 #: actions: they produce findings but never a blocking decision, so they are
@@ -346,9 +341,6 @@ SURFACES: Tuple[Surface, ...] = (
     ),
 )
 
-SURFACE_IDS: Tuple[str, ...] = tuple(s.id for s in SURFACES)
-
-
 def surface(surface_id: str) -> Optional[Surface]:
     """Look up a surface by id."""
     return next((s for s in SURFACES if s.id == surface_id), None)
@@ -410,41 +402,6 @@ def validate_event(event: Any) -> List[str]:
         problems.append("'session_id' must be a str")
 
     return problems
-
-
-def new_event(
-    *,
-    etype: str,
-    value: str,
-    agent: str = "",
-    agent_event: str = "PreToolUse",
-    session_id: str = "",
-    surface_id: str = "",
-    tool_name: str = "",
-    metadata: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """Build a canonical event. Convenience for surfaces and tests.
-
-    Surfaces with real payloads to translate (hooks, the gateway) keep their
-    own normalizers — this is for the ones assembling an event from parts, and
-    for tests that need one event expressed six ways.
-    """
-    from datetime import datetime, timezone
-
-    meta: Dict[str, Any] = dict(metadata or {})
-    if surface_id:
-        meta.setdefault("surface", surface_id)
-    if tool_name:
-        meta.setdefault("tool_name", tool_name)
-    return {
-        "ts": datetime.now(timezone.utc).isoformat(),
-        "session_id": session_id,
-        "agent": agent,
-        "agent_event": agent_event,
-        "type": etype,
-        TYPE_FIELD.get(etype, "command"): value,
-        "metadata": meta,
-    }
 
 
 def _is_pre_action(agent_event: str) -> bool:

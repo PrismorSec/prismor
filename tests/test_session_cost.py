@@ -34,12 +34,12 @@ def test_litellm_feed_cached_12h(home, monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: (calls.append(1), io.BytesIO(json.dumps(feed).encode()))[1])
     cache = home / "home" / "pricing-cache-v2.json"
 
-    assert pricing._fetch_litellm(cache)["claude-zeta-9"]["cache_write"] == 1.25
-    assert pricing._fetch_litellm(cache)["claude-zeta-9"]["input"] == 1.0   # served from cache
+    assert pricing._fetch_feed(pricing.PRICING_URL, cache, pricing._reduce_litellm)["claude-zeta-9"]["cache_write"] == 1.25
+    assert pricing._fetch_feed(pricing.PRICING_URL, cache, pricing._reduce_litellm)["claude-zeta-9"]["input"] == 1.0   # served from cache
     assert len(calls) == 1
     os.utime(cache, (0, 0))                                                 # cache older than TTL
     monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError("offline")))
-    assert pricing._fetch_litellm(cache)["claude-zeta-9"]["input"] == 1.0   # stale cache beats no data
+    assert pricing._fetch_feed(pricing.PRICING_URL, cache, pricing._reduce_litellm)["claude-zeta-9"]["input"] == 1.0   # stale cache beats no data
     pricing._table.cache_clear()
     assert pricing.price_for("claude-zeta-9-20270101")["output"] == 2.0
 

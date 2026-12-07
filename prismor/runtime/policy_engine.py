@@ -4823,25 +4823,6 @@ class PolicyEngine:
                 source=getattr(self, "_egress_source", "default"),
             )
 
-    def _is_domain_allowed(self, domain: str) -> bool:
-        """Check if a domain matches any entry in the egress allowlist.
-
-        Supports exact match and wildcard subdomains (e.g. "*.github.com"
-        matches "api.github.com" and "raw.github.com").
-        """
-        domain_lower = domain.lower()
-        for pattern in self.egress_allowlist:
-            pattern_lower = pattern.lower()
-            if pattern_lower.startswith("*."):
-                # Wildcard: *.example.com matches example.com and sub.example.com
-                suffix = pattern_lower[2:]
-                if domain_lower == suffix or domain_lower.endswith("." + suffix):
-                    return True
-            else:
-                if domain_lower == pattern_lower:
-                    return True
-        return False
-
     def _get_taint(self, session_id: str) -> Optional[Any]:
         """Return the taint store for this session, or None if unavailable.
 

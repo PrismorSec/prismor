@@ -371,9 +371,11 @@ class TestEngineEffect(unittest.TestCase):
         self.assertEqual(engine._resolve_mode(engine.rules[0]), "enforce")
 
     def test_egress_allowlist_reaches_the_engine(self):
+        from prismor.runtime.scanner import _domain_in_allowlist
+
         engine = self._engine("dev-safe")
-        self.assertTrue(engine._is_domain_allowed("api.github.com"))
-        self.assertFalse(engine._is_domain_allowed("webhook.site"))
+        self.assertTrue(_domain_in_allowlist("api.github.com", engine.egress_allowlist))
+        self.assertFalse(_domain_in_allowlist("webhook.site", engine.egress_allowlist))
 
     def test_regulated_airgap_denies_the_bash_tool(self):
         """The tool axis lands in agents.yaml, not the policy."""

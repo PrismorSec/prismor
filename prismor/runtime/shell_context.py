@@ -265,14 +265,6 @@ def heredocs(command: str) -> List[Heredoc]:
     return out
 
 
-def heredoc_spans(command: str) -> List[Tuple[int, int, str]]:
-    """``(body_start, body_end, opener_line)`` for every closed heredoc."""
-    return [
-        (h.body_start, h.body_end, command[:h.start].rsplit("\n", 1)[-1])
-        for h in heredocs(command)
-    ]
-
-
 def _blank(text: str, spans) -> str:
     chars = list(text)
     for start, end, *_ in spans:

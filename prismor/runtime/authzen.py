@@ -23,7 +23,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 SEMANTICS = ("execute_all", "deny_on_first_deny", "permit_on_first_permit")
 EVALUATION_PATH = "/access/v1/evaluation"
 EVALUATIONS_PATH = "/access/v1/evaluations"
-METADATA_PATH = "/.well-known/authzen-configuration"
 
 
 class AuthZenError(ValueError):

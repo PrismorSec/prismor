@@ -48,7 +48,6 @@ class TestConfig(unittest.TestCase):
         for ring, (net, mount) in expect.items():
             cfg = sandbox.effective_config({"ring": ring})
             self.assertEqual((cfg["network"], cfg["workspace_mount"]), (net, mount), ring)
-        self.assertEqual(sandbox.ring_names(), ["0", "1", "2", "3"])
         self.assertIn("read-only", sandbox.ring_label("0"))
         self.assertIsNone(sandbox.ring_label("nope"))
 

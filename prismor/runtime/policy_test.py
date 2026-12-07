@@ -343,11 +343,6 @@ def run_cases(
     }
 
 
-def load_cases(path: Path) -> List[Dict[str, Any]]:
-    """Load policy-tests.yaml from ``path``."""
-    return load_suite(path)[0]
-
-
 def load_suite(path: Path) -> "tuple[List[Dict[str, Any]], Dict[str, Any]]":
     """(tests, fixtures) from ``path``. Fixtures come from the file's own
     ``fixtures:`` merged over a sibling ``policy-fixtures.yaml``, so several

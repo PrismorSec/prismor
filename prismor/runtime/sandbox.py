@@ -109,10 +109,6 @@ _DELIM_RE = r"__PRISMOR_SANDBOX_[0-9a-f]{8}__"
 
 # ── config ─────────────────────────────────────────────────────────────────
 
-def ring_names() -> List[str]:
-    return sorted(_RING_PRESETS, key=int)
-
-
 def ring_label(ring: Optional[str]) -> Optional[str]:
     return _RING_LABELS.get(str(ring)) if ring is not None else None
 

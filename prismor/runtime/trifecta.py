@@ -84,11 +84,6 @@ TOOL_TAG_DEFAULTS = [
 # where users had hand-tagged it `browser_ui` to get their work done).
 _LOCAL_SURFACE = re.compile(r"__(?:[a-z_]*_)?(?:tabs?|windows?|sessions?|drafts?|panes?|screenshots?)(?:_|$)")
 
-# Default incompatible set when the policy declares none (the red/blue rule).
-# Kept for the legacy `incompatible:` surface; DEFAULT_RULES is what a policy
-# that declares nothing actually gets.
-DEFAULT_INCOMPATIBLE = [[UNTRUSTED, CRITICAL]]
-
 # What an org gets by turning tool_tags on and configuring nothing.
 #
 # The blocking rule requires INFLUENCE, not merely the sequence. Sequence alone
@@ -224,20 +219,6 @@ def is_network_fetch(command: str) -> bool:
 def _tool_name(event: Dict[str, Any]) -> str:
     meta = event.get("metadata") or {}
     return str(meta.get("tool_name") or event.get("tool_name") or "")
-
-
-def normalize_incompatible(raw: Any) -> List[Set[str]]:
-    """Coerce the policy's ``incompatible`` list into a list of tag sets.
-    Falls back to the default red/blue pair when unset/empty."""
-    out: List[Set[str]] = []
-    if isinstance(raw, (list, tuple)):
-        for item in raw:
-            tags = {str(t) for t in _as_list(item)}
-            if len(tags) >= 2:  # a single-tag "set" can never be a combination
-                out.append(tags)
-    if not out:
-        out = [set(s) for s in DEFAULT_INCOMPATIBLE]
-    return out
 
 
 # Tags derived from the egress verdict rather than from the tool's identity.

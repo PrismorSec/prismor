@@ -25,7 +25,6 @@ from prismor.runtime.inventory.context import ScanContext
 from prismor.runtime.inventory.schema import Governance, InventoryRecord, Location
 
 SURFACE = "lowcode.m365"
-REQUIRES = {"os": ["windows", "darwin", "linux"], "auth": "entra-token", "extras": []}
 
 #: ``$top`` is not documented for this list, so the server picks the page size.
 _FIRST = "https://graph.microsoft.com/v1.0/copilot/admin/catalog/packages"

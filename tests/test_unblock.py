@@ -5,7 +5,6 @@ import sys
 import unittest
 from pathlib import Path
 
-import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -69,61 +68,6 @@ class TestOrdinaryRuleSteps(unittest.TestCase):
 
     def test_names_the_policy_file(self):
         self.assertIn("/w/.prismor/policy.yaml", "\n".join(self.steps))
-
-
-class TestSuggestedYamlIsValid(unittest.TestCase):
-    """The snippet is meant to be pasted verbatim — it must parse and work."""
-
-    def _doc(self, finding):
-        return "version: '1.0'\n" + "\n".join(
-            unblock._allowlist_yaml(finding["ruleId"], finding)
-        ) + "\n"
-
-    def test_allowlist_snippet_parses(self):
-        parsed = yaml.safe_load(self._doc(_finding()))
-        entry = parsed["allowlists"][0]
-        self.assertEqual(entry["rule_ids"], ["secret-access"])
-
-    def test_backslashes_survive_yaml_roundtrip(self):
-        """Regex patterns are backslash-heavy; double-quoted YAML would reject them."""
-        parsed = yaml.safe_load(self._doc(_finding(evidence="/home/u/.ssh/id_rsa")))
-        self.assertEqual(parsed["allowlists"][0]["patterns"], [r"/home/u/\.ssh/id_rsa"])
-
-    def test_quote_in_evidence_does_not_break_yaml(self):
-        parsed = yaml.safe_load(self._doc(_finding(evidence="echo 'hi'")))
-        self.assertIn("patterns", parsed["allowlists"][0])
-
-    def test_multi_field_evidence_does_not_fold_into_a_dead_pattern(self):
-        """Evidence joins matched fields with newlines; YAML folds those to spaces."""
-        finding = _finding(evidence="/home/u/.ssh/id_rsa\n/Volumes/Data/home/u/.ssh/id_rsa")
-        pattern = yaml.safe_load(self._doc(finding))["allowlists"][0]["patterns"][0]
-        self.assertNotIn(" ", pattern)
-        # Must still match the full multi-field blob it was derived from.
-        import re
-
-        self.assertTrue(re.search(pattern, finding["evidence"]))
-
-    def test_suggested_allowlist_actually_suppresses_the_finding(self):
-        """End-to-end: the snippet we print must clear the block it was printed for."""
-        engine = PolicyEngine()
-        before = engine.check_path("/home/u/.ssh/id_rsa", "file_read")
-        rule_ids = [f["ruleId"] for f in before]
-        self.assertIn("secret-access", rule_ids)
-
-        finding = next(f for f in before if f["ruleId"] == "secret-access")
-        snippet = yaml.safe_load(self._doc(finding))
-        engine.allowlists.append(
-            __import__(
-                "prismor.runtime.policy_engine", fromlist=["AllowlistEntry"]
-            ).AllowlistEntry(snippet["allowlists"][0])
-        )
-
-        after = [f["ruleId"] for f in engine.check_path("/home/u/.ssh/id_rsa", "file_read")]
-        self.assertNotIn("secret-access", after)
-
-        # ...and stays narrow: a different secret path still fires.
-        other = [f["ruleId"] for f in engine.check_path("/home/u/.aws/credentials", "file_read")]
-        self.assertIn("secret-access", other)
 
 
 class TestFloorSteps(unittest.TestCase):

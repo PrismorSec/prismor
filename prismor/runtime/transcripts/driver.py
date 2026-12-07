@@ -51,19 +51,6 @@ def replay_session_id(agent: str, session_id: str) -> str:
     return f"{REPLAY_PREFIX}:{agent}:{session_id}"
 
 
-def is_replay_session(session_id: str) -> bool:
-    return str(session_id).startswith(f"{REPLAY_PREFIX}:")
-
-
-def split_replay_session_id(session_id: str) -> Optional[Tuple[str, str]]:
-    """``replay:claude:abc`` -> ``("claude", "abc")``; None if not a replay id."""
-    if not is_replay_session(session_id):
-        return None
-    _, _, rest = str(session_id).partition(":")
-    agent, _, original = rest.partition(":")
-    return (agent, original) if original else None
-
-
 @dataclass
 class SweepOptions:
     workspace: Path
@@ -141,10 +128,6 @@ class SweepResult:
     @property
     def total_findings(self) -> int:
         return sum(len(s.findings) for s in self.sessions)
-
-    @property
-    def total_would_block(self) -> int:
-        return sum(len(s.would_block) for s in self.sessions)
 
     @property
     def silent_sessions(self) -> List[SessionResult]:
