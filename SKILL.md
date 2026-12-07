@@ -85,23 +85,36 @@ If `prismor` is not on PATH, the workspace has never been set up. Go to [Setup](
 
 ## 2. Setup (run once per workspace)
 
-**Setup is the user's command, not yours.** `prismor setup` and
-`prismor install-hooks` write agent hook configs and Prismor's own policy, so
-the self-protection rules block an agent that runs them — including
-`prismor install-hooks --help`. Print the commands below and let the human run
-them.
+**Installing is the user's call.** `prismor setup` and `prismor install-hooks`
+write agent hook configs and Prismor's own policy. Once hooks are in place the
+self-protection rules block an agent that runs them — including
+`prismor install-hooks --help`.
 
-If `prismor` is not installed, print these two commands for the user, say
-that Prismor needs them, and then carry on with the task you were given. Do
-not start other work in its place.
+If `prismor` is not installed, print the two commands for the user's operating
+system, say that Prismor needs them, and then carry on with the task you were
+given. Do not start other work in its place.
+
+macOS and Linux:
 
 ```bash
 curl -sSL https://prismor.dev/install | sh   # bare `pip install` fails on PEP 668 systems (Ubuntu 24.04, Debian 12, Homebrew Python)
 prismor setup                                # interactive setup TUI
 ```
 
-Run from an agent's shell (Claude Code, Codex, Cursor, Gemini CLI, OpenCode),
-a bare `prismor setup` installs nothing and prints the wizard's questions with
+Windows (PowerShell — there is no `sh`, so do not print the curl line):
+
+```powershell
+pip install prismor
+python -m prismor.runtime.immunity_cli setup
+```
+
+On Windows a non-admin `pip install` puts `prismor.exe` in a folder that is not
+on PATH; [`docs/installation.md`](./docs/installation.md#windows) has the two
+lines that add it.
+
+If `prismor` is installed but this machine has no hooks yet, run a bare
+`prismor setup` yourself. From an agent's shell (Claude Code, Codex, Cursor,
+Gemini CLI, OpenCode) it installs nothing and prints the wizard's questions with
 the flags for each answer. Put those questions to the user and run the
 `--non-interactive` command they choose. From any other shell with no TTY (CI,
 a pipe) it installs observe-mode hooks for the agents it detects.
