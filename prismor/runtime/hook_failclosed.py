@@ -237,12 +237,13 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
             code = exc.code
         except BaseException:
             pass
-        _record_timeout_timing(rest, data or "", ms, started)
+        # Deny reaches the host first; the timing row is best-effort after it.
         for stream in (sys.stdout, sys.stderr):
             try:
                 stream.flush()
             except Exception:
                 pass
+        _record_timeout_timing(rest, data or "", ms, started)
         os._exit(code if isinstance(code, int) else 1)
 
     try:

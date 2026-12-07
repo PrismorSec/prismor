@@ -302,6 +302,13 @@ def test_detect_staged_execution_fast_on_heredocs_and_catches_deferred_cross_cal
     cross = learning.detect_staged_execution(ws, "s-cross", exec_ev, [])
     assert len(cross) == 1 and cross[0]["action"] == "block"
 
+    # A direct exec on a later line must not slip past the fast path.
+    for cmd in ("echo start\n./dl.sh", f"cd {ws}\n{ws}/dl.sh"):
+        ev = _shell_event(cmd, ts="2026-01-01T00:00:06Z")
+        ev["metadata"]["cwd"] = str(ws)
+        hit = learning.detect_staged_execution(ws, "s-cross", ev, [])
+        assert len(hit) == 1 and hit[0]["action"] == "block", cmd
+
 
 def test_timeout_records_partial_stages_in_hook_timings(tmp_path):
     from prismor.runtime import hook_failclosed, perf, store

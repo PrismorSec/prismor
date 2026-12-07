@@ -58,17 +58,6 @@ def _budget_allows(reserve_s: float = _NON_VERDICT_RESERVE_S) -> bool:
     return left is None or left > reserve_s
 
 
-def _sidecar_event_count(workspace: Path, session_id: str) -> int:
-    """Cheap prior-event count hint when full session read/analysis is deferred."""
-    try:
-        from prismor.runtime.store import session_analysis_path
-        data = json.loads(session_analysis_path(workspace, session_id).read_text(encoding="utf-8"))
-        n = data.get("events")
-        return n if isinstance(n, int) and n > 0 else 0
-    except (OSError, ValueError, TypeError, AttributeError):
-        return 0
-
-
 def _call_text(event: Dict[str, Any]) -> str:
     """The one string an exact-call decision is matched against."""
     for key in ("command", "path", "url"):
@@ -600,7 +589,6 @@ def evaluate_tool_call(
     analysis: Optional[Dict[str, Any]] = None
     _pre_action = _is_pre_action(str(event.get("agent_event") or ""))
     _defer_session_analysis = False
-    _seq_hint: Optional[int] = None
     if persist:
         try:
             append_session_event(workspace, session_id, event)
@@ -611,12 +599,10 @@ def evaluate_tool_call(
                 # analysis + SQLite snapshot run after the verdict if budget
                 # still permits, else the next call catches up incrementally.
                 _defer_session_analysis = True
-                if _budget_allows():
-                    events = read_session_events_since(workspace, session_id) or [event]
-                else:
-                    _seq_hint = _sidecar_event_count(workspace, session_id)
-            elif _budget_allows():
-                events = read_session_events_since(workspace, session_id) or [event]
+            # Always read: it decodes only the tail past the sidecar offset, and
+            # the event index (finding ids, session_seq) must not go stale.
+            events = read_session_events_since(workspace, session_id) or [event]
+            if not _defer_session_analysis and _budget_allows():
                 from prismor.runtime.analysis import analyze_session_incremental  # lazy: avoid import cycle
                 analysis = analyze_session_incremental(
                     events, repo_root=repo_root, workspace=workspace, session_id=session_id
@@ -632,8 +618,7 @@ def evaluate_tool_call(
                     analysis=analysis,
                     append_only=True,
                 )
-            else:
-                _seq_hint = _sidecar_event_count(workspace, session_id)
+            elif not _defer_session_analysis:
                 perf.degraded("session_analysis:budget")
         except Exception as exc:  # recording must never bypass enforcement
             sys.stderr.write(f"[prismor] session recording/analysis error: {exc}\n")
@@ -755,7 +740,7 @@ def evaluate_tool_call(
     _guard_t0 = time.perf_counter()
     _session_seq = (
         session_seq if session_seq is not None
-        else (_seq_hint if _seq_hint is not None else len(events) - 1)
+        else len(events) - 1
     )
     _trace: Optional[List[Dict[str, Any]]] = [] if explain else None
     _repeat = None
@@ -1582,8 +1567,10 @@ def evaluate_tool_call(
         perf.lap()
         if _budget_allows():
             try:
-                if _seq_hint is not None:
-                    events = read_session_events_since(workspace, session_id) or [event]
+                # Re-read: a parallel call may have appended since our verdict
+                # read, and snapshotting an older, shorter view rewrites the
+                # session's SQLite rows without the newer events.
+                events = read_session_events_since(workspace, session_id) or [event]
                 from prismor.runtime.analysis import analyze_session_incremental
                 analysis = analyze_session_incremental(
                     events, repo_root=repo_root, workspace=workspace, session_id=session_id

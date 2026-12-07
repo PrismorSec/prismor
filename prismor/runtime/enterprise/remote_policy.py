@@ -427,6 +427,12 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
                 if left_now <= 2.0:
                     from prismor.runtime import perf
                     perf.degraded("remote_policy:budget")
+                    # A change is waiting (maybe a kill switch or pause): let
+                    # the next hook retry instead of sitting out the debounce.
+                    try:
+                        _check_marker_path().unlink()
+                    except OSError:
+                        pass
                     return False
                 return fetch(force=True, timeout=min(4.0, max(0.5, left_now - 1.5)))
         return fetch(force=True)

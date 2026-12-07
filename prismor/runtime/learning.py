@@ -394,7 +394,7 @@ _INTERP = r"(?:bash|sh|zsh|ksh|dash|python3?|node|nodejs|ruby|perl|php|deno|bun)
 _RE_INTERP_EXEC = re.compile(r"\b" + _INTERP + r"\b((?:\s+-{1,2}[^\s]+)*)\s+(" + _PATH_TOK + r")")
 # Command position only: `gh repo create --source .` is a flag, not `source .`.
 _RE_SOURCE_EXEC = re.compile(r"(?:^|[;&|(\n]\s*)(?:source|\.)\s+(" + _PATH_TOK + r")")
-_RE_DIRECT_EXEC = re.compile(r"(?:^|[;&|]\s*)(\./" + _PATH_TOK + r"|/" + _PATH_TOK + r")")
+_RE_DIRECT_EXEC = re.compile(r"(?:^|[;&|\n]\s*)(\./" + _PATH_TOK + r"|/" + _PATH_TOK + r")")
 
 # EXFIL extractors (scp / rsync local-source args).
 _RE_SCP = re.compile(r"\bscp\b\s+(.*)")
