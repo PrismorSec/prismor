@@ -7322,7 +7322,7 @@ function renderDrawerContent(sessId, ws, data) {
   // Status pills
   const pillEl = document.getElementById('sessDrawerPills');
   if (paused) {
-    pillEl.innerHTML = '<span class="status-pill status-paused"><span class="status-dot"></span>Prismor paused</span>';
+    pillEl.innerHTML = '<span class="status-pill status-paused"><span class="status-dot"></span>Scoped rules paused</span>';
   } else if (scoped) {
     pillEl.innerHTML = '<span class="status-pill status-scoped"><span class="status-dot"></span>Scoped</span>' +
       (blocks.length ? '<span class="status-pill status-blocked" style="margin-left:4px"><span class="status-dot"></span>' + blocks.length + ' blocks</span>' : '');
@@ -7462,7 +7462,7 @@ function renderDrawerContent(sessId, ws, data) {
   const footerEl = document.getElementById('sessDrawerFooter');
   if (paused) {
     footerEl.innerHTML =
-      '<button class="drawer-toggle resume" onclick="drawerAction(\'resume\')"><svg class="icon"><use href="#i-play"/></svg> Resume Prismor</button>' +
+      '<button class="drawer-toggle resume" onclick="drawerAction(\'resume\')"><svg class="icon"><use href="#i-play"/></svg> Resume scoped rules</button>' +
       '<button class="drawer-toggle clear"  onclick="drawerAction(\'clear\')">Clear scope</button>' +
       '<div class="drawer-status" id="drawerActionStatus"></div>';
   } else {
@@ -7480,7 +7480,7 @@ function renderScopeView(container, scoped) {
   const netOk   = !scoped.deny_network;
   let html = '';
   if (scoped.paused) {
-    html += '<div style="margin-bottom:8px"><span class="scoped-tag" style="background:#fef9c3;color:#92400e;padding:3px 10px;border-radius:4px;font-size: 12px"><svg class="icon"><use href="#i-pause"/></svg> Prismor is paused</span></div>';
+    html += '<div style="margin-bottom:8px"><span class="scoped-tag" style="background:#fef9c3;color:#92400e;padding:3px 10px;border-radius:4px;font-size: 12px"><svg class="icon"><use href="#i-pause"/></svg> Scoped rules paused</span></div>';
   }
   if (allowed.length) html += '<div class="drawer-rule-row"><span class="drawer-rule-label">Allowed tools</span><div class="drawer-rule-tags">' + allowed.map(t => '<span class="scoped-tag tag-allow">' + safe(t) + '</span>').join('') + '</div></div>';
   if (denied.length)  html += '<div class="drawer-rule-row"><span class="drawer-rule-label">Denied tools</span><div class="drawer-rule-tags">'  + denied.map(t  => '<span class="scoped-tag tag-deny">'  + safe(t) + '</span>').join('') + '</div></div>';
@@ -8254,7 +8254,7 @@ function renderSessionView(data){
   const agent = _sessionViewState.agent;
   let pills = '';
   if (agent) pills += '<span class="agent-pill link" onclick="openAgentView(\''+safeJsArg(agent)+'\')">'+safe(agent)+'</span>';
-  if (paused) pills += '<span class="status-pill status-paused"><span class="status-dot"></span>Prismor paused</span>';
+  if (paused) pills += '<span class="status-pill status-paused"><span class="status-dot"></span>Scoped rules paused</span>';
   else if (scoped) pills += '<span class="status-pill status-scoped" title="Prismor derived a tool scope from the prompt: only the tools, paths and hosts the task needs are allowed in this session."><span class="status-dot"></span>Scoped <i class="help">?</i></span>';
   else pills += '<span class="status-pill status-active"><span class="status-dot"></span>Active</span>';
   if (blocks.length) pills += '<span class="status-pill status-blocked"><span class="status-dot"></span>'+blocks.length+' block'+(blocks.length===1?'':'s')+'</span>';
@@ -8262,7 +8262,7 @@ function renderSessionView(data){
 
   const act = document.getElementById('sessFlowActions');
   if (paused){
-    act.innerHTML = '<button class="sess-act-btn resume" onclick="sessViewAction(\'resume\')">Resume Prismor</button>'+
+    act.innerHTML = '<button class="sess-act-btn resume" onclick="sessViewAction(\'resume\')">Resume scoped rules</button>'+
       '<button class="sess-act-btn clear" onclick="sessViewAction(\'clear\')">Clear scope</button>';
   } else {
     act.innerHTML = '<button class="sess-act-btn pause" onclick="sessViewAction(\'pause\')">Pause scoped rules</button>'+
