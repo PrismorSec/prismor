@@ -207,11 +207,22 @@ def _write_vault(entries: list[dict], passphrase: str) -> None:
     if _vault_decrypt(ciphertext, passphrase) != plaintext:
         raise RuntimeError("vault self-check failed; nothing written")
     tmp = VAULT_PATH.with_name(VAULT_PATH.name + ".tmp")
-    tmp.write_bytes(ciphertext)
+    # 0600 from creation: the umask (often 002 or 022) left it readable by others.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(ciphertext)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, VAULT_PATH)
     restrict_to_current_user(PRISMOR_HOME)
     # Mark vault as initialized
     VAULT_SALT_PATH.touch()
+
+
+# A new vault's passphrase; existing vaults keep opening with theirs.
+_MIN_PASSPHRASE = 8
 
 
 def _prompt_passphrase(confirm: bool = False) -> str:
@@ -219,6 +230,9 @@ def _prompt_passphrase(confirm: bool = False) -> str:
     if not is_console(sys.stdin):
         env_pass = os.environ.get("PRISMOR_SWEEP_PASS")
         if env_pass:
+            if confirm and len(env_pass) < _MIN_PASSPHRASE:
+                raise RuntimeError(f"PRISMOR_SWEEP_PASS is too short for a new vault "
+                                   f"(min {_MIN_PASSPHRASE} characters).")
             return env_pass
         raise RuntimeError("No TTY and PRISMOR_SWEEP_PASS not set.")
 
@@ -242,8 +256,8 @@ def _prompt_passphrase(confirm: bool = False) -> str:
         print(_c("=" * 60, _YELLOW))
         print()
         p1 = getpass("  Choose vault passphrase: ")
-        if len(p1) < 4:
-            err("Passphrase too short (min 4 characters).")
+        if len(p1) < _MIN_PASSPHRASE:
+            err(f"Passphrase too short (min {_MIN_PASSPHRASE} characters).")
             raise SystemExit(1)
         p2 = getpass("  Confirm passphrase: ")
         if p1 != p2:
@@ -332,25 +346,61 @@ def _scan_directory(gitleaks: str, directory: Path) -> list[dict]:
         Path(report_path).unlink(missing_ok=True)
 
 
-def _fallback_scan(directory: Path) -> list[dict]:
+_FALLBACK_EXTS = {
+    '.json', '.jsonl', '.ndjson', '.jsonc', '.yaml', '.yml', '.toml', '.env', '.txt', '.md',
+    '.log', '.conf', '.cfg', '.ini', '.py', '.js', '.ts', '.sh', '.csv', '.xml',
+}
+_FALLBACK_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _is_utf16(filepath: str) -> bool:
+    try:
+        if os.path.getsize(filepath) > _FALLBACK_MAX_BYTES:
+            return False
+        with open(filepath, "rb") as fh:
+            return fh.read(2) in (b"\xff\xfe", b"\xfe\xff")
+    except OSError:
+        return False
+
+
+def _fallback_wanted(filepath: str, filename: str) -> bool:
+    """Text files the basic scanner reads: known extensions, plus files with no
+    extension (shell histories, agent logs) that are not binary."""
+    if any(filename.endswith(ext) for ext in _FALLBACK_EXTS):
+        return True
+    if "." in filename.lstrip("."):
+        return False
+    try:
+        if os.path.getsize(filepath) > _FALLBACK_MAX_BYTES:
+            return False
+        with open(filepath, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+    return b"\0" not in head or _is_utf16(filepath)
+
+
+def _fallback_scan(directory: Path, *, only_utf16: bool = False) -> list[dict]:
     """Minimal built-in pattern scan used when gitleaks is not installed.
 
     Covers common AI-tool secret formats so `prismor sweep` still catches obvious
     leaks on a fresh machine before the user has installed the gitleaks dependency.
+    Agent transcripts are ``.jsonl``; a scan that skipped them missed the main
+    place secrets leak to. With ``only_utf16`` it reads just UTF-16 files, which
+    gitleaks does not decode (PowerShell redirects write them).
     """
     findings: list[dict] = []
-    scan_exts = {
-        '.json', '.yaml', '.yml', '.toml', '.env', '.txt', '.md',
-        '.log', '.conf', '.cfg', '.ini', '.py', '.js', '.ts', '.sh',
-    }
     skip_dirs = {'.git', '__pycache__', 'node_modules', '.tox', 'venv', '.venv'}
 
     for root, dirs, files in os.walk(directory):
         dirs[:] = [d for d in dirs if d not in skip_dirs]
         for filename in files:
-            if not any(filename.endswith(ext) for ext in scan_exts):
-                continue
             filepath = os.path.join(root, filename)
+            if only_utf16:
+                if not _is_utf16(filepath):
+                    continue
+            elif not _fallback_wanted(filepath, filename):
+                continue
             try:
                 for lineno, line in enumerate(_read_text(filepath).splitlines(), 1):
                     for rule_id, pattern in _FALLBACK_PATTERNS:
@@ -444,6 +494,7 @@ def scan(custom_dirs: Optional[list[str]] = None) -> list[dict]:
         info(f"Scanning {directory}...")
         if gitleaks:
             findings = _scan_directory(gitleaks, directory)
+            findings += _fallback_scan(directory, only_utf16=True)
         else:
             findings = _fallback_scan(directory)
         all_findings.extend(f for f in findings if not _is_git_object_id(f))
