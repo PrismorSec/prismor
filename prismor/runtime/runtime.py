@@ -1424,51 +1424,14 @@ def evaluate_tool_call(
         except Exception as exc:
             sys.stderr.write(f"[prismor] telemetry capture error: {exc}\n")
 
-    if record:
-        _dispatch_telemetry(
-            engine=engine,
-            findings=findings,
-            event=event,
-            workspace=workspace,
-            agent=agent,
-            agent_name=_agent_name if _agent_name != agent else None,
-            # The effective mode, not the caller's: an enrolled device (or an
-            # always-enforced category) blocks even under a local observe, and
-            # the console reads mode=observe as "would block".
-            mode="enforce" if blocking is not None else mode,
-            session_id=session_id,
-            subject=subject,
-            eval_ms=_eval_ms,
-            session_seq=_session_seq,
-            capture=_cap,
-        )
-        if _host_rate_report and _host_rate_findings:
-            _owner, _owner_scope, _summary_event, _owner_subject = _host_rate_report
-            # Selecting a different action workspace cannot silence the
-            # quota owner's alerts. Send only quota metadata there, never the
-            # other workspace's command/arguments, and do not duplicate sinks
-            # that already received the normal action record above.
-            _owner_outputs = [out for out in _owner.outputs if out not in engine.outputs]
-            _owner_sid = f"rate-limit-{_host_rate_findings[0]['rateLimit']['identity']}"
-            _owner_findings = [dict(f, id=f"{_owner_sid}:{f.get('ruleId')}:{_session_seq}")
-                               for f in _host_rate_findings]
-            _dispatch_telemetry(
-                engine=_owner, findings=_owner_findings, event=_summary_event,
-                workspace=_owner_scope.workspace, agent=_owner_scope.agent,
-                mode="enforce" if blocking is not None else mode,
-                session_id=_owner_sid, subject=_owner_subject, eval_ms=_eval_ms,
-                session_seq=_session_seq, outputs=_owner_outputs, capture=_cap)
-        if event.get("agent_event") == "UserPromptSubmit":
-            _dispatch_refusals(engine=engine, event=event, workspace=workspace, agent=agent,
-                               session_id=session_id, subject=subject)
-        _dispatch_cloak_ledger(engine=engine, workspace=workspace, agent=agent,
-                               session_id=session_id, subject=subject)
-
     # Tamper-evident signed audit trail: one chained + signed record per
     # evaluated call — every verdict, not just findings — so the local trail
-    # is complete (see enterprise/audit_trail.py). Best-effort by default (a
-    # skipped record is a detectable seq gap); PRISMOR_AUDIT_STRICT=1 fails
-    # the action closed when the record cannot be written.
+    # is complete (see enterprise/audit_trail.py). Written BEFORE telemetry
+    # sinks dispatch so generic SIEM events carry the record's hash-chain and
+    # signature provenance as the single source of truth. Best-effort by
+    # default (a skipped record is a detectable seq gap); PRISMOR_AUDIT_STRICT=1
+    # fails the action closed when the record cannot be written.
+    _audit_record: Optional[Dict[str, Any]] = None
     try:
         from prismor.runtime.enterprise import audit_trail as _audit
         if record and _audit.enabled():
@@ -1480,7 +1443,7 @@ def evaluate_tool_call(
                     session_id=session_id, parent_agent=_parent_agent))
             except Exception as exc:
                 sys.stderr.write(f"[prismor] authority snapshot error: {exc}\n")
-            _audit.append_action_record(
+            _audit_record = _audit.append_action_record(
                 authority_hash=_authority,
                 event=event,
                 findings=findings,
@@ -1512,6 +1475,47 @@ def evaluate_tool_call(
                 subject=subject,
                 engine=engine,
             )
+
+    if record:
+        _dispatch_telemetry(
+            engine=engine,
+            findings=findings,
+            event=event,
+            workspace=workspace,
+            agent=agent,
+            agent_name=_agent_name if _agent_name != agent else None,
+            # The effective mode, not the caller's: an enrolled device (or an
+            # always-enforced category) blocks even under a local observe, and
+            # the console reads mode=observe as "would block".
+            mode="enforce" if blocking is not None else mode,
+            session_id=session_id,
+            subject=subject,
+            eval_ms=_eval_ms,
+            session_seq=_session_seq,
+            capture=_cap,
+            audit_record=_audit_record,
+        )
+        if _host_rate_report and _host_rate_findings:
+            _owner, _owner_scope, _summary_event, _owner_subject = _host_rate_report
+            # Selecting a different action workspace cannot silence the
+            # quota owner's alerts. Send only quota metadata there, never the
+            # other workspace's command/arguments, and do not duplicate sinks
+            # that already received the normal action record above.
+            _owner_outputs = [out for out in _owner.outputs if out not in engine.outputs]
+            _owner_sid = f"rate-limit-{_host_rate_findings[0]['rateLimit']['identity']}"
+            _owner_findings = [dict(f, id=f"{_owner_sid}:{f.get('ruleId')}:{_session_seq}")
+                               for f in _host_rate_findings]
+            _dispatch_telemetry(
+                engine=_owner, findings=_owner_findings, event=_summary_event,
+                workspace=_owner_scope.workspace, agent=_owner_scope.agent,
+                mode="enforce" if blocking is not None else mode,
+                session_id=_owner_sid, subject=_owner_subject, eval_ms=_eval_ms,
+                session_seq=_session_seq, outputs=_owner_outputs, capture=_cap)
+        if event.get("agent_event") == "UserPromptSubmit":
+            _dispatch_refusals(engine=engine, event=event, workspace=workspace, agent=agent,
+                               session_id=session_id, subject=subject)
+        _dispatch_cloak_ledger(engine=engine, workspace=workspace, agent=agent,
+                               session_id=session_id, subject=subject)
 
     _explain = None
     if explain:
@@ -1732,6 +1736,7 @@ def _dispatch_telemetry(
     session_seq: Optional[int] = None,
     outputs: Optional[List[Dict[str, Any]]] = None,
     capture: Optional[Dict[str, Any]] = None,
+    audit_record: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Forward findings to configured sinks before the blocking decision so a
     SIEM sees every event, including blocked ones. Best-effort."""
@@ -1796,6 +1801,7 @@ def _dispatch_telemetry(
                 **_capture_extra(engine, capture),
             },
             raw_event=event,
+            audit_record=audit_record,
         )
     except Exception as exc:
         sys.stderr.write(f"[prismor] sink dispatch error: {exc}\n")

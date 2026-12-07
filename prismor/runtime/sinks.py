@@ -126,7 +126,69 @@ def _scrub_for_sink(value: Any) -> Any:
         return _SCRUB_FAILED
 
 
-def _build_event(finding: Dict[str, Any], extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+_IDENTITY_KEYS = (
+    "device_id",
+    "agent",
+    "agent_name",
+    "subagent_id",
+    "user_id",
+    "team_id",
+    "org_id",
+)
+
+
+def _build_audit_provenance(audit_record: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Extract verifiable hash-chain and signature provenance from an audit
+    trail record (see ``enterprise/audit_trail.py``).
+
+    Returns ``None`` when no valid audit record is provided. Signature fields
+    are omitted for unsigned chains so SIEMs can still verify chain continuity
+    (``seq`` + ``prev_hash`` -> ``record_hash``) without expecting a signature.
+    """
+    if not isinstance(audit_record, dict):
+        return None
+    record_hash = audit_record.get("hash") or audit_record.get("record_hash")
+    seq = audit_record.get("seq")
+    if not record_hash or isinstance(seq, bool) or not isinstance(seq, int):
+        return None
+
+    raw_identity = audit_record.get("identity")
+    if isinstance(raw_identity, dict):
+        identity = {k: raw_identity.get(k) for k in _IDENTITY_KEYS}
+    else:
+        from prismor.runtime.enterprise import receipt_signing as _signing
+        identity = _signing.signed_identity(audit_record)
+
+    provenance: Dict[str, Any] = {
+        "session_id": audit_record.get("session_id"),
+        "seq": seq,
+        "ts": audit_record.get("ts"),
+        "record_hash": record_hash,
+        "prev_hash": audit_record.get("prev_hash"),
+        "identity": identity,
+    }
+    for key in ("authority_hash", "policy_version", "policy_profile_id", "policy_hash", "feed_hash"):
+        if audit_record.get(key) is not None:
+            provenance[key] = audit_record[key]
+
+    signature = audit_record.get("signature")
+    if signature:
+        key_id = audit_record.get("signing_key_id") or audit_record.get("key_id")
+        if audit_record.get("signing_alg"):
+            provenance["signing_alg"] = audit_record["signing_alg"]
+        if key_id:
+            provenance["key_id"] = key_id
+        if audit_record.get("signing_pubkey"):
+            provenance["signing_pubkey"] = audit_record["signing_pubkey"]
+        provenance["signature"] = signature
+    return provenance
+
+
+def _build_event(
+    finding: Dict[str, Any],
+    extra: Optional[Dict[str, Any]] = None,
+    audit_record: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     event: Dict[str, Any] = {
         "@timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "source": "prismor",
@@ -142,6 +204,9 @@ def _build_event(finding: Dict[str, Any], extra: Optional[Dict[str, Any]] = None
     }
     if extra:
         event.update(extra)
+    audit = _build_audit_provenance(audit_record)
+    if audit is not None:
+        event["audit"] = audit
     return event
 
 
@@ -485,6 +550,17 @@ def _dispatch_otel(cfg: Dict[str, Any], event: Dict[str, Any]) -> None:
         resp.read(16)  # drain
 
 
+def _cef_escape_ext(value: Any) -> str:
+    """Escape ArcSight CEF extension values (``\\``, ``=``, newlines)."""
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("=", "\\=")
+        .replace("\r", "")
+        .replace("\n", "\\n")
+    )
+
+
 def _format_cef(event: Dict[str, Any]) -> str:
     """Minimal ArcSight CEF formatter — enough for Splunk/QRadar ingest."""
     sev_map = {"CRITICAL": 10, "HIGH": 8, "MEDIUM": 5, "LOW": 3}
@@ -495,14 +571,34 @@ def _format_cef(event: Dict[str, Any]) -> str:
         f"{event.get('title','finding')}|"
         f"{severity}"
     )
-    extensions = {
+    extensions: Dict[str, Any] = {
         "act": event.get("action", ""),
         "cat": event.get("category", ""),
         "msg": event.get("evidence", ""),
         "dhost": event.get("hostname", ""),
         "rt": event.get("@timestamp", ""),
     }
-    ext_str = " ".join(f"{k}={v}" for k, v in extensions.items() if v)
+    audit = event.get("audit")
+    if isinstance(audit, dict):
+        if audit.get("record_hash"):
+            extensions["fileHash"] = audit["record_hash"]
+        if audit.get("prev_hash"):
+            extensions["oldFileHash"] = audit["prev_hash"]
+        if isinstance(audit.get("seq"), int) and not isinstance(audit.get("seq"), bool):
+            extensions["cn1"] = str(audit["seq"])
+            extensions["cn1Label"] = "auditSeq"
+        if audit.get("key_id"):
+            extensions["cs1"] = audit["key_id"]
+            extensions["cs1Label"] = "auditKeyId"
+        if audit.get("signature"):
+            extensions["cs2"] = audit["signature"]
+            extensions["cs2Label"] = "auditSignature"
+        if audit.get("authority_hash"):
+            extensions["cs3"] = audit["authority_hash"]
+            extensions["cs3Label"] = "authorityHash"
+    ext_str = " ".join(
+        f"{k}={_cef_escape_ext(v)}" for k, v in extensions.items() if v is not None and v != ""
+    )
     return f"{header}|{ext_str}"
 
 
@@ -522,6 +618,15 @@ def _format_ocsf(event: Dict[str, Any]) -> Dict[str, Any]:
     """
     ts = event.get("@timestamp")
     sev_name = str(event.get("severity", "LOW")).upper()
+    unmapped: Dict[str, Any] = {
+        "rule_id": event.get("rule_id"),
+        "category": event.get("category"),
+        "action": event.get("action"),
+        "session_id": event.get("session_id"),
+        "subject": event.get("subject"),
+    }
+    if event.get("audit"):
+        unmapped["audit"] = event["audit"]
     return {
         "activity_id": 1,
         "category_uid": 2,            # Findings
@@ -547,13 +652,7 @@ def _format_ocsf(event: Dict[str, Any]) -> Dict[str, Any]:
             {"name": "device.hostname", "type": "Hostname", "value": event.get("hostname")},
         ],
         # Prismor-specific fields under the OCSF "unmapped" escape hatch.
-        "unmapped": {
-            "rule_id": event.get("rule_id"),
-            "category": event.get("category"),
-            "action": event.get("action"),
-            "session_id": event.get("session_id"),
-            "subject": event.get("subject"),
-        },
+        "unmapped": unmapped,
     }
 
 
@@ -925,13 +1024,16 @@ def dispatch(
     sinks: List[Dict[str, Any]],
     extra: Optional[Dict[str, Any]] = None,
     raw_event: Optional[Dict[str, Any]] = None,
+    audit_record: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Send each finding to each configured sink. Errors are swallowed with
     a warning on stderr so telemetry never blocks the user.
 
     The ``prismor`` control-plane sink is batched and privacy-bounded — it
     receives the raw event (to build a redacted record) rather than the generic
-    SIEM event the other sinks consume.
+    SIEM event the other sinks consume. When ``audit_record`` is supplied (the
+    chained/signed dict returned by ``audit_trail.append_action_record``),
+    generic sink events embed its verifiable provenance under ``audit``.
     """
     if not findings or not sinks:
         return
@@ -951,7 +1053,7 @@ def dispatch(
 
     events: List[Dict[str, Any]] = []
     for finding in findings:
-        event = _build_event(finding, extra=extra)
+        event = _build_event(finding, extra=extra, audit_record=audit_record)
         events.append(event)
         for sink_cfg in generic_sinks:
             sink = _expand_env(sink_cfg)
