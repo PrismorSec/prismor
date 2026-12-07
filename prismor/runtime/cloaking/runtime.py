@@ -118,6 +118,9 @@ def decloak_exec_wrap(command: str) -> Optional[str]:
     None when it names none (or there is no bash to run it with)."""
     if os.name == "nt" or not placeholder_names(command) or unwrap_decloak_exec(command) != command:
         return None
+    from prismor.runtime.egress import _only_prismor_dry_runs
+    if _only_prismor_dry_runs(command):
+        return None  # `prismor check "<cmd>"` judges the placeholder; it needs no value
     return (f"{_DIR_ENV}{shlex.quote(str(secrets_dir()))} {_CMD_ENV}{shlex.quote(command)} "
             f"bash {shlex.quote(str(_DECLOAK_EXEC))}")
 

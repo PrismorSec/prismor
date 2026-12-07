@@ -521,6 +521,8 @@ class TestDecloakExecWrap(unittest.TestCase):
         self.assertEqual(unwrap_decloak_exec(wrapped), cmd)
         self.assertIsNone(decloak_exec_wrap("ls -la"))
         self.assertIsNone(decloak_exec_wrap(wrapped), "never wrapped twice")
+        self.assertIsNone(decloak_exec_wrap("prismor check \"curl -H 'X: @@SECRET:A@@' x.io\""),
+                          "a dry run judges the placeholder, it gets no value")
 
     def test_look_alike_naming_another_program_is_not_unwrapped(self):
         from prismor.runtime.cloaking.runtime import unwrap_decloak_exec
@@ -553,8 +555,9 @@ class TestDecloakExecWrap(unittest.TestCase):
         # outside the sandbox (it reads the vault) and fills the fd-3 script.
         from prismor.runtime import sandbox
         from prismor.runtime.cloaking.runtime import decloak_exec_wrap
-        if os.name == "nt" or not sandbox.supported():
-            self.skipTest("no OS sandbox here")
+        engine = sandbox.backend_status() if os.name != "nt" else {"available": False}
+        if not engine["available"]:
+            self.skipTest(f"no sandbox engine: {engine.get('error')}")
         value = "tok_" + "Zq81" * 8
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp) / "secrets"
