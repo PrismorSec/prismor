@@ -1402,13 +1402,18 @@ def evaluate_tool_call(
     # mode, and the telemetry verdict is read from that mode, so the console
     # showed a stopped prompt as "allowed" (#541).
     if blocking is not None:
+        _saved_mode = blocking.get("mode")
         blocking["mode"] = "enforce"
         # The local store saved this finding above, before the block was
         # decided, so the dashboard, `prismor status` and the stats counted a
         # blocked call as "warned". Re-save the decided version (upsert by id).
         # A copy: `action` on the live finding also drives modify/step-up
-        # handling below and must keep its value.
-        if persist and blocking.get("action") in (None, "", "warn", "observe"):
+        # handling below and must keep its value. A `block` rule saved under
+        # the policy's observe mode, then blocked by `--mode enforce`, needs
+        # the re-save too, or the store keeps mode=observe.
+        _action = blocking.get("action")
+        if persist and (_action in (None, "", "warn", "observe")
+                        or (_action == "block" and _saved_mode != "enforce")):
             try:
                 persist_runtime_findings(
                     workspace, session_id, [dict(blocking, action="block")], _session_seq,
