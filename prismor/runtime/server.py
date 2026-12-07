@@ -1005,7 +1005,7 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 from prismor.runtime.logs import query_logs
                 self._send_json(query_logs(
                     {k: qstr(k) for k in ("status", "rule", "type", "tool", "server", "agent", "session", "q")},
-                    page=qint("page", 1), limit=qint("limit", 50), days=qint("days", 7), bucket_hours=qint("bucket_hours", 0)))
+                    page=qint("page", 1), limit=qint("limit", 50), days=qint("days", 7), bucket_hours=qint("bucket_hours", 0), fit=bool(qint("fit", 0))))
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
             return

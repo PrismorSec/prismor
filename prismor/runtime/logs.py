@@ -172,7 +172,28 @@ def _vals(k, x) -> set:
     return v if isinstance(v, set) else {v}
 
 
-def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: int = 7, bucket_hours: int = 0) -> Dict[str, Any]:
+# Bar widths the zoomed chart may use, in seconds: 1s up to one day.
+_FIT_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400]
+
+
+def _fit_buckets(stamps: List[tuple]) -> tuple:
+    """Buckets that span just the time the calls happened in, with the width picked to give
+    about 40 bars. Returns (buckets, step_seconds). `stamps` is [(datetime, status)]."""
+    lo, hi = min(t for t, _ in stamps), max(t for t, _ in stamps)
+    span = max((hi - lo).total_seconds(), 60)  # a lone call should not fill the whole plot
+    sec = next((m for m in _FIT_STEPS if span / m <= 40), _FIT_STEPS[-1])
+    step = timedelta(seconds=sec)
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    start = epoch + ((lo - epoch) // step) * step - step * 2  # air before the first call
+    n = max(24, int((hi - start) / step) + 3)
+    buckets = [{"t": (start + step * i).isoformat(), **{s: 0 for s in STATUSES}} for i in range(n)]
+    for t, status in stamps:
+        buckets[int((t - start) / step)][status] += 1
+    return buckets, sec
+
+
+def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: int = 7, bucket_hours: int = 0,
+               fit: bool = False) -> Dict[str, Any]:
     days = max(1, min(days or 7, MAX_DAYS))
     bucket_hours = max(0, min(bucket_hours or 0, 24))
     limit = max(1, min(limit, 200))
@@ -223,6 +244,7 @@ def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: in
         start = (now.replace(minute=0, second=0, microsecond=0) if hourly
                  else now.replace(hour=0, minute=0, second=0, microsecond=0)) - step * (n - 1)
     buckets = [{"t": (start + step * i).isoformat(), **{s: 0 for s in STATUSES}} for i in range(n)]
+    stamps = []
     for x in hits:
         try:
             ts = datetime.fromisoformat(x[1][1].replace("Z", "+00:00"))
@@ -230,9 +252,15 @@ def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: in
                 ts = ts.replace(tzinfo=timezone.utc)
         except ValueError:
             continue
+        stamps.append((ts, x[2]))
         i = int((ts - start) / step)
         if 0 <= i < n:
             buckets[i][x[2]] += 1
+    # Calls bunched into a few bars of a long window (a demo, a fresh install, one busy
+    # afternoon) draw as one stub. Zoom the chart to when they happened instead.
+    fit_seconds = 0
+    if fit and stamps and sum(1 for b in buckets if any(b[st] for st in STATUSES)) < 4:
+        buckets, fit_seconds = _fit_buckets(stamps)
 
     pages = max(1, -(-len(hits) // limit))
     page = max(1, min(page, pages))
@@ -246,7 +274,7 @@ def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: in
             "findings": [{"severity": f[0], "category": f[1], "title": f[2], "action": f[3], "mode": f[4], "rule": f[5]} for f in fs[:3]],
         })
     return {"items": items, "total": len(hits), "page": page, "pages": pages, "limit": limit,
-            "days": days, "hourly": hourly, "bucketHours": bucket_hours, "stats": stats, "histogram": buckets, "facets": facets}
+            "days": days, "hourly": hourly, "bucketHours": bucket_hours, "fitSeconds": fit_seconds, "stats": stats, "histogram": buckets, "facets": facets}
 
 
 def _ms(a: str, b: str):

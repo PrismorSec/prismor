@@ -1174,7 +1174,22 @@ def _step_confirm(target: Path, mode: str, rules: List[dict], agents: List[str],
     # Wide enough for the longest value we are about to print, and never wider
     # than the terminal. A fixed 48 meant a ten-agent list ran straight through
     # the right border, because the padding below floors at zero.
-    W = max(48, min(_term_width() - 6, max([len(ags), len(disp)], default=0) + 18))
+    # The governance and judge lines are the other long values: sized in too, so a wide terminal
+    # shows them on one line and a narrow one wraps them (kv_rows) instead of crossing the border.
+    gov_val = ""
+    if mode == "enforce" and gov_mode not in (None, "custom"):
+        try:
+            from prismor.runtime.modes import load_modes, coverage
+            m = load_modes().get(gov_mode, {})
+            blocking, tot_rules = coverage({**m, "id": gov_mode})
+            pct = round(blocking / tot_rules * 100) if tot_rules else 0
+            gov_val = (f"{gov_mode}  ({blocking}/{tot_rules} rules · "
+                       f"{pct}% coverage · {int(m.get('friction_index', 0))}% friction)")
+        except Exception:
+            gov_val = str(gov_mode)
+    _judge_on = judge[0] not in ("", "heuristic")
+    judge_val = f"{judge[0]}  ({judge[1] or 'default model'})" if _judge_on else "heuristics only"
+    W = max(48, min(_term_width() - 6, max([len(ags), len(disp), len(gov_val), len(judge_val)], default=0) + 18))
     KEY_W = 14
     VAL_W = W - KEY_W - 2
 
@@ -1208,17 +1223,8 @@ def _step_confirm(target: Path, mode: str, rules: List[dict], agents: List[str],
         lines.append(row())
         lines.extend(kv_rows("Project", disp))
         lines.append(row(kv("Mode", mode, GRN if mode == "enforce" else YEL)))
-        if mode == "enforce" and gov_mode not in (None, "custom"):
-            try:
-                from prismor.runtime.modes import load_modes, coverage
-                m = load_modes().get(gov_mode, {})
-                blocking, tot_rules = coverage({**m, "id": gov_mode})
-                pct = round(blocking / tot_rules * 100) if tot_rules else 0
-                friction = int(m.get("friction_index", 0))
-                lines.append(row(kv("Governance", f"{gov_mode}  ({blocking}/{tot_rules} rules · "
-                                    f"{pct}% coverage · {friction}% friction)", GRN)))
-            except Exception:
-                lines.append(row(kv("Governance", gov_mode, GRN)))
+        if gov_val:
+            lines.extend(kv_rows("Governance", gov_val, GRN))
         elif mode == "enforce":
             lines.append(row(kv("Blocking", f"{n_on} selected  ({n_rec_on}/{n_rec} recommended)",
                                 GRN if n_on else YEL)))
@@ -1233,9 +1239,7 @@ def _step_confirm(target: Path, mode: str, rules: List[dict], agents: List[str],
             lines.append(row(_w("built-ins served by Prismor; next session", DIM)))
         lines.append(row(kv("Cloak", "yes  (secret prevention)" if cloak else "no",
                             GRN if cloak else DIM)))
-        _on = judge[0] not in ("", "heuristic")
-        lines.append(row(kv("LLM judge", f"{judge[0]}  ({judge[1] or 'default model'})" if _on else "heuristics only",
-                            GRN if _on else DIM)))
+        lines.extend(kv_rows("LLM judge", judge_val, GRN if _judge_on else DIM))
         lines.append(row(kv("Scope", "global (all projects)" if scope == "global" else "workspace only",
                             YEL if scope == "global" else GRN)))
         lines.append(row(kv("Self-edit", "password (3m window)" if unlock_pw else "blocked",
