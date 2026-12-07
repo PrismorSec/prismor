@@ -87,9 +87,42 @@ def _read_frame(conn) -> tuple:
 
 # ── client ──────────────────────────────────────────────────────────────────
 
+# Absolute markers of a root-managed (system) install, one per POSIX platform
+# that has fork (so the warm server could run): the Linux and macOS values of
+# system_install.SYSTEM_DIR / _MARKER. Kept here as literals, not imported, so
+# the per-call client path stays import-free; tests/test_hookd_system_off.py
+# asserts they stay in step with system_install.
+_SYSTEM_MARKERS = ("/etc/prismor/system.json",
+                   "/Library/Application Support/Prismor/system.json")
+
+
+def _system_managed() -> bool:
+    """True on a system install (a root-owned marker is present).
+
+    There policy, pause and unlock are root-owned, but the warm server's key
+    and socket would still be created in the *agent user's* own ``~/.prismor``
+    (the shim never sets ``PRISMOR_HOME``). A same-user agent -- exactly the
+    adversary a system install contains -- could then read that key, bind the
+    socket with a forged server and have every call answered "allow", floor
+    rules included. The client and the attacker are the same principal, so the
+    warm-server trust has no secret it can keep: fall back to in-process.
+    """
+    for marker in _SYSTEM_MARKERS:
+        try:
+            if os.path.isfile(marker):
+                return True
+        except OSError:  # pragma: no cover - stat refused, treat as absent
+            pass
+    return False
+
+
 def enabled() -> bool:
-    """On unless ``PRISMOR_HOOKD=0``; never without fork (Windows)."""
-    return os.environ.get("PRISMOR_HOOKD") != "0" and hasattr(os, "fork")
+    """On unless ``PRISMOR_HOOKD=0``; never without fork (Windows); never on a
+    system install, where the warm-server trust is forgeable (``PRISMOR_HOOKD``
+    cannot re-enable it, since a same-user agent controls its own environment).
+    """
+    return (os.environ.get("PRISMOR_HOOKD") != "0" and hasattr(os, "fork")
+            and not _system_managed())
 
 
 def _reply_timeout() -> float:
