@@ -10391,7 +10391,7 @@ function renderApprovals() {
       + (r.tool ? '<span>' + safe(r.tool) + '</span>' : '')
       + (r.rule ? '<code>' + safe(r.rule) + '</code>' : '')
       + (r.session_id ? '<a title="Open the session this call came from" onclick="closeApprovals();navigateToSession(\'' + safeJsArg(r.session_id) + '\',\'' + safeJsArg(r.workspace || '') + '\')">session ' + safe(String(r.session_id).slice(0, 8)) + '</a>' : '')
-      + '<span title="' + safeAttr(when.toLocaleString()) + '">' + safe(vselAgo(when.toISOString())) + '</span>'
+      + '<span title="' + safeAttr(when.toLocaleString()) + '">' + safe(fmtLastSeen(when.toISOString())) + '</span>'
       + (apprHeld(r) ? '<span class="appr-wait">Agent is waiting</span>' : '')
       + '</div>'
       + (r.summary ? '<pre class="appr-cmd"><span class="appr-cmd-in">' + safe(r.summary) + '</span></pre>' : '')
