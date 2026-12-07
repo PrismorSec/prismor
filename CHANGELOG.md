@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **Base64 and hex output split across lines is scrubbed.** `base64` wraps at 76 columns, `xxd -p` at 60 and `od -tx1` spaces every byte, so the default output of those tools printed a secret over about 57 bytes. Values and their encoded forms are now matched with whitespace between their characters.
 - **An agent can no longer turn cloaking off or destroy secrets through the CLI.** `prismor cloak uninstall`, `cloak remove`, `cloak install --no-...-guard`, `prismor sweep --purge` and `sweep --clean` are now covered by `prismor-self-edit`, like `prismor uninstall-hooks`. Run them yourself, or open an unlock window first.
 - **A file path registered with cloak is no longer masked.** `prismor cloak add --env-file` imports every entry, so a value like `~/.claude` was replaced by its placeholder in all command output and blocked reads of any file that mentioned it. Home and relative paths, common absolute roots (`/Users`, `/home`, `/etc`, and others) and drive paths are now treated as config, like short words and bare URLs. `prismor cloak list` still shows them, marked `[not masked]`.
 
