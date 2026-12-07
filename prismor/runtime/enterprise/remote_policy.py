@@ -84,7 +84,14 @@ def _refresh_interval() -> float:
 
 
 def _check_marker_path() -> Path:
-    return _policy_home() / "remote-policy.check"
+    # Per-user debounce state: on a system install _policy_home() is root-owned
+    # (/etc/prismor), so writing there failed silently and bypassed the 30s
+    # debounce on every hook call (#1104).
+    return _identity.prismor_home() / "remote-policy.check"
+
+
+_HOT_PATH_RESERVE_S = 3.0
+_UNSET: Any = object()
 
 
 def current_version() -> Optional[int]:
@@ -183,6 +190,16 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     iv = _refresh_interval() if interval is None else interval
     if (now - _last_checked()) < iv:
         return False
+    # Hot-path budget guard (#1104): never starve the hook's verdict path on a
+    # network refresh; the last verified cached policy stays in effect.
+    left: Optional[float] = None
+    if interval is None:
+        from prismor.runtime.hook_failclosed import time_left
+        left = time_left()
+        if left is not None and left <= _HOT_PATH_RESERVE_S:
+            from prismor.runtime import perf
+            perf.degraded("remote_policy:budget")
+            return False
     _touch_checked()  # debounce regardless of outcome so we don't hammer on errors
 
     import urllib.request
@@ -198,11 +215,14 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
         url, headers={"Authorization": f"Bearer {ident.get('device_key')}"}, method="GET"
     )
     req.add_header("User-Agent", _http_user_agent())
+    ver_timeout = 8.0 if interval is not None else (
+        min(3.0, max(0.5, left - 2.0)) if left is not None else 3.0
+    )
     try:
         # On the hot path (no explicit interval) a slow control plane must not
         # hold the tool call: 8s showed up as 15s PostToolUse stalls (#716).
         # The next debounce window retries.
-        with urllib.request.urlopen(req, timeout=8 if interval is not None else 3) as resp:  # fixed or operator-configured URL  # nosec B310
+        with urllib.request.urlopen(req, timeout=ver_timeout) as resp:  # fixed or operator-configured URL  # nosec B310
             body = json.loads(resp.read().decode("utf-8"))
         _identity.clear_revoked()
         _spool.clear_backoff()
@@ -224,8 +244,24 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     # Runs before the policy pull so a slow vault never delays a policy change
     # by more than its own short timeout.
     if "secretsSig" in body:
-        from prismor.runtime.cloaking import managed as _managed
-        _managed.maybe_sync(body.get("secretsSig"))
+        vault_timeout = 4.0
+        sync_vault = True
+        if interval is None:
+            from prismor.runtime.hook_failclosed import time_left
+            left_now = time_left()
+            if left_now is not None:
+                if left_now <= _HOT_PATH_RESERVE_S:
+                    sync_vault = False
+                else:
+                    vault_timeout = min(4.0, max(0.5, left_now - 2.0))
+        if sync_vault:
+            from prismor.runtime.cloaking import managed as _managed
+            _managed.maybe_sync(body.get("secretsSig"), timeout=vault_timeout)
+
+    # Load and verify the cached policy ONCE for all signature comparisons
+    # below instead of repeating verify_and_load() (disk reads + deepcopy)
+    # 15 times per version check (#1104).
+    _pol = verify_and_load()
 
     latest = body.get("version")
     version_changed = latest is not None and latest != cur
@@ -258,7 +294,7 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     latest_repos_sig = body.get("managedReposSig")
     repos_changed = (
         latest_repos_sig is not None
-        and str(latest_repos_sig) != str(_current_managed_repos_sig())
+        and str(latest_repos_sig) != str(_current_managed_repos_sig(_pol))
     )
     # Per-agent controls (kill-switch / forced mode / IAM) are served in the
     # resolved policy but deliberately do NOT bump the profile version — the
@@ -267,7 +303,7 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     latest_controls_sig = body.get("agentControlsSig")
     controls_changed = (
         latest_controls_sig is not None
-        and str(latest_controls_sig) != str(_current_agent_controls_sig())
+        and str(latest_controls_sig) != str(_current_agent_controls_sig(_pol))
     )
     # Per-event rule exemptions (relax/flag a rule for a user/device/session)
     # also live in the resolved policy without a version bump — compare their
@@ -275,7 +311,7 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     latest_rule_ex_sig = body.get("ruleExemptionsSig")
     rule_ex_changed = (
         latest_rule_ex_sig is not None
-        and str(latest_rule_ex_sig) != str(_current_rule_exemptions_sig())
+        and str(latest_rule_ex_sig) != str(_current_rule_exemptions_sig(_pol))
     )
     # Per-tool denies (settings.tool_denies) also live in the resolved policy
     # without a version bump — compare their signature so an admin's tool block
@@ -283,7 +319,7 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     latest_tool_denies_sig = body.get("toolDeniesSig")
     tool_denies_changed = (
         latest_tool_denies_sig is not None
-        and str(latest_tool_denies_sig) != str(_current_tool_denies_sig())
+        and str(latest_tool_denies_sig) != str(_current_tool_denies_sig(_pol))
     )
     # Per-subject controls (suspend / deny for an end user or client team,
     # settings.subject_controls) also live in the resolved policy without a
@@ -292,7 +328,7 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     latest_subject_sig = body.get("subjectControlsSig")
     subject_controls_changed = (
         latest_subject_sig is not None
-        and str(latest_subject_sig) != str(_current_subject_controls_sig())
+        and str(latest_subject_sig) != str(_current_subject_controls_sig(_pol))
     )
     # The device-level observe/enforce override (settings.device_mode) lives on
     # the Device row server-side, not in any profile, so it never bumps the
@@ -301,7 +337,7 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     latest_device_mode = body.get("deviceMode")
     device_mode_changed = (
         latest_device_mode is not None
-        and str(latest_device_mode) != _current_device_mode()
+        and str(latest_device_mode) != _current_device_mode(_pol)
     )
     # The egress policy (settings.egress) is served in the resolved policy
     # without a version bump too — compare its signature so widening or
@@ -310,7 +346,7 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     latest_egress_sig = body.get("egressSig")
     egress_changed = (
         latest_egress_sig is not None
-        and str(latest_egress_sig) != str(_current_egress_sig())
+        and str(latest_egress_sig) != str(_current_egress_sig(_pol))
     )
     # Tool-tag governance (settings.tool_tags) is served without a version bump
     # as well. The server has always sent toolTagsSig; nothing here compared it,
@@ -319,7 +355,7 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     latest_tool_tags_sig = body.get("toolTagsSig")
     tool_tags_changed = (
         latest_tool_tags_sig is not None
-        and str(latest_tool_tags_sig) != str(_current_tool_tags_sig())
+        and str(latest_tool_tags_sig) != str(_current_tool_tags_sig(_pol))
     )
     # The org's pause/resume for THIS machine (settings.device_pause) is served
     # in the resolved policy without a version bump. Only its signature appears
@@ -329,7 +365,7 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     latest_pause_sig = body.get("pauseSig")
     pause_changed = (
         latest_pause_sig is not None
-        and str(latest_pause_sig) != str(_current_pause_sig())
+        and str(latest_pause_sig) != str(_current_pause_sig(_pol))
     )
     # settings.self_edit — whether a human may open a password-verified window
     # in which the agent can edit local policy, and for how long. Same reasoning
@@ -338,14 +374,14 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     latest_self_edit_sig = body.get("selfEditSig")
     self_edit_changed = (
         latest_self_edit_sig is not None
-        and str(latest_self_edit_sig) != str(_current_self_edit_sig())
+        and str(latest_self_edit_sig) != str(_current_self_edit_sig(_pol))
     )
     # Prompt guardrails (settings.prompt_guardrails) are served without a
     # version bump; an admin's edit reaches the agent's next prompt.
     latest_guardrails_sig = body.get("promptGuardrailsSig")
     guardrails_changed = (
         latest_guardrails_sig is not None
-        and str(latest_guardrails_sig) != str(_current_prompt_guardrails_sig())
+        and str(latest_guardrails_sig) != str(_current_prompt_guardrails_sig(_pol))
     )
     # Verified end-user identity (settings.identity) is the org's IdP config,
     # served without a version bump. Switching a fleet to `require` must reach
@@ -353,7 +389,7 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     latest_identity_sig = body.get("identitySig")
     identity_changed = (
         latest_identity_sig is not None
-        and str(latest_identity_sig) != str(_current_identity_sig())
+        and str(latest_identity_sig) != str(_current_identity_sig(_pol))
     )
     # Copilot Studio's tenant + app allowlist (settings.copilot_studio), also
     # served without a version bump: registering a tenant in the console must
@@ -361,7 +397,7 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     latest_cs_sig = body.get("copilotStudioSig")
     copilot_studio_changed = (
         latest_cs_sig is not None
-        and str(latest_cs_sig) != str(_settings_block_sig("copilot_studio"))
+        and str(latest_cs_sig) != str(_settings_block_sig("copilot_studio", _pol))
     )
     # Extensions an org admin reviewed in the console (settings.extension_reviews),
     # served without a version bump; a review should reach the device's next
@@ -369,14 +405,14 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     latest_ext_reviews_sig = body.get("extensionReviewsSig")
     ext_reviews_changed = (
         latest_ext_reviews_sig is not None
-        and str(latest_ext_reviews_sig) != str(_settings_block_sig("extension_reviews"))
+        and str(latest_ext_reviews_sig) != str(_settings_block_sig("extension_reviews", _pol))
     )
     # Agent connections (settings.agent_connections): drawing or removing an
     # edge between two agents applies without a version bump.
     latest_conn_sig = body.get("agentConnectionsSig")
     connections_changed = (
         latest_conn_sig is not None
-        and str(latest_conn_sig) != str(_settings_block_sig("agent_connections"))
+        and str(latest_conn_sig) != str(_settings_block_sig("agent_connections", _pol))
     )
     if (version_changed or profile_changed or capture_changed or extended_changed or guardrails_changed or ext_reviews_changed
             or repos_changed or controls_changed or rule_ex_changed
@@ -384,17 +420,32 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
             or device_mode_changed or tool_tags_changed or pause_changed
             or self_edit_changed or identity_changed or copilot_studio_changed
             or connections_changed):
+        if interval is None:
+            from prismor.runtime.hook_failclosed import time_left
+            left_now = time_left()
+            if left_now is not None:
+                if left_now <= 2.0:
+                    from prismor.runtime import perf
+                    perf.degraded("remote_policy:budget")
+                    # A change is waiting (maybe a kill switch or pause): let
+                    # the next hook retry instead of sitting out the debounce.
+                    try:
+                        _check_marker_path().unlink()
+                    except OSError:
+                        pass
+                    return False
+                return fetch(force=True, timeout=min(4.0, max(0.5, left_now - 1.5)))
         return fetch(force=True)
     return False
 
 
-def _current_managed_repos_sig() -> str:
+def _current_managed_repos_sig(pol: Any = _UNSET) -> str:
     """Signature of the cached policy's repo-scoping config — managed_repo_patterns
     AND granted exemptions (id + expiry + overlay_sig) — matching the server's
     managedReposSig so the device re-pulls when either changes. Empty when there
     is no scoping config."""
     try:
-        pol = verify_and_load()
+        pol = verify_and_load() if pol is _UNSET else pol
         settings = (pol or {}).get("settings") or {}
         pats = sorted(str(p) for p in (settings.get("managed_repo_patterns") or []) if p)
         exemptions = settings.get("repo_exemptions") or []
@@ -414,13 +465,13 @@ def _current_managed_repos_sig() -> str:
         return ""
 
 
-def _current_rule_exemptions_sig() -> str:
+def _current_rule_exemptions_sig(pol: Any = _UNSET) -> str:
     """Signature of the cached policy's rule exemptions, matching the server's
     ruleExemptionsSig format (sorted ``id:ruleId:scope:scopeId:action:expires``
     lines → sha256 → 16 hex; empty when none) so the device re-pulls when an
     exemption is added, revoked, or expires."""
     try:
-        pol = verify_and_load()
+        pol = verify_and_load() if pol is _UNSET else pol
         exemptions = ((pol or {}).get("settings") or {}).get("rule_exemptions") or []
         if not isinstance(exemptions, list) or not exemptions:
             return ""
@@ -439,13 +490,13 @@ def _current_rule_exemptions_sig() -> str:
         return ""
 
 
-def _current_agent_controls_sig() -> str:
+def _current_agent_controls_sig(pol: Any = _UNSET) -> str:
     """Signature of the cached policy's per-agent controls, matching the
     server's agentControlsSig format (sorted ``key:enabled:mode:iam`` lines →
     sha256 → 16 hex chars; empty when no controls are set) so the device
     re-pulls the moment an org admin pauses or reconfigures an agent."""
     try:
-        pol = verify_and_load()
+        pol = verify_and_load() if pol is _UNSET else pol
         controls = ((pol or {}).get("settings") or {}).get("agent_controls") or {}
         if not isinstance(controls, dict) or not controls:
             return ""
@@ -461,13 +512,13 @@ def _current_agent_controls_sig() -> str:
         return ""
 
 
-def _current_subject_controls_sig() -> str:
+def _current_subject_controls_sig(pol: Any = _UNSET) -> str:
     """Signature of the cached policy's per-subject controls, matching the
     server's subjectControlsSig format (sorted ``key:suspended:deny-csv``
     lines → sha256 → 16 hex chars; empty when none) so the device re-pulls
     the moment an org admin suspends or reconfigures an end user / client."""
     try:
-        pol = verify_and_load()
+        pol = verify_and_load() if pol is _UNSET else pol
         controls = ((pol or {}).get("settings") or {}).get("subject_controls") or {}
         if not isinstance(controls, dict) or not controls:
             return ""
@@ -483,13 +534,13 @@ def _current_subject_controls_sig() -> str:
         return ""
 
 
-def _current_tool_denies_sig() -> str:
+def _current_tool_denies_sig(pol: Any = _UNSET) -> str:
     """Signature of the cached policy's tool denies, matching the server's
     toolDeniesSig format (sorted ``id:tool:action:scope:scopeId`` lines →
     sha256 → 16 hex; empty when none) so the device re-pulls when an admin
     denies, lifts, or revokes a tool."""
     try:
-        pol = verify_and_load()
+        pol = verify_and_load() if pol is _UNSET else pol
         denies = ((pol or {}).get("settings") or {}).get("tool_denies") or []
         if not isinstance(denies, list) or not denies:
             return ""
@@ -506,26 +557,26 @@ def _current_tool_denies_sig() -> str:
         return ""
 
 
-def _current_device_mode() -> str:
+def _current_device_mode(pol: Any = _UNSET) -> str:
     """The cached policy's device-level mode override (settings.device_mode),
     matching the server's deviceMode field: "observe", "enforce", or "" when
     no override is set — so the device re-pulls the moment an admin flips or
     clears the toggle in the console."""
     try:
-        pol = verify_and_load()
+        pol = verify_and_load() if pol is _UNSET else pol
         mode = str(((pol or {}).get("settings") or {}).get("device_mode") or "").lower()
         return mode if mode in ("observe", "enforce") else ""
     except Exception:
         return ""
 
 
-def _current_pause_sig() -> str:
+def _current_pause_sig(pol: Any = _UNSET) -> str:
     """Signature of the cached policy's org pause/resume (settings.device_pause),
     matching the server's ``pauseSig`` format (canonical JSON → sha256 → 16 hex;
     empty when the org has no pause opinion) so the device re-pulls the moment
     an admin pauses or resumes it from the console."""
     try:
-        pol = verify_and_load()
+        pol = verify_and_load() if pol is _UNSET else pol
         pause = ((pol or {}).get("settings") or {}).get("device_pause")
         if not isinstance(pause, dict) or not pause:
             return ""
@@ -578,13 +629,13 @@ def remote_self_edit() -> Optional[Dict[str, Any]]:
         return None
 
 
-def _current_self_edit_sig() -> str:
+def _current_self_edit_sig(pol: Any = _UNSET) -> str:
     """Signature of the cached policy's settings.self_edit, matching the
     server's ``selfEditSig`` format (canonical JSON → sha256 → 16 hex; empty
     when the org has no opinion) so the device re-pulls the moment an admin
     changes the self-edit window from the console."""
     try:
-        pol = verify_and_load()
+        pol = verify_and_load() if pol is _UNSET else pol
         rec = ((pol or {}).get("settings") or {}).get("self_edit")
         if not isinstance(rec, dict) or not rec:
             return ""
@@ -595,7 +646,7 @@ def _current_self_edit_sig() -> str:
         return ""
 
 
-def _current_egress_sig() -> str:
+def _current_egress_sig(pol: Any = _UNSET) -> str:
     """Signature of the cached policy's egress config, matching the server's
     ``egressSig`` format (canonical JSON of settings.egress → sha256 → 16 hex;
     empty when unset) so the device re-pulls when an admin edits the fleet's
@@ -605,7 +656,7 @@ def _current_egress_sig() -> str:
     objects (host/ports/schemes/agents), not flat records like tool denies.
     """
     try:
-        pol = verify_and_load()
+        pol = verify_and_load() if pol is _UNSET else pol
         settings = (pol or {}).get("settings") or {}
         egress = settings.get("egress")
         if not isinstance(egress, dict) or not egress:
@@ -622,12 +673,12 @@ def _current_egress_sig() -> str:
         return ""
 
 
-def _current_prompt_guardrails_sig() -> str:
+def _current_prompt_guardrails_sig(pol: Any = _UNSET) -> str:
     """Canonical JSON of settings.prompt_guardrails → sha256 → 16 hex, matching
     the server's promptGuardrailsSig. ensure_ascii=False because the server
     hashes JavaScript's JSON.stringify, which leaves non-ASCII text unescaped."""
     try:
-        pol = verify_and_load()
+        pol = verify_and_load() if pol is _UNSET else pol
         block = ((pol or {}).get("settings") or {}).get("prompt_guardrails")
         if not isinstance(block, dict) or not block:
             return ""
@@ -638,11 +689,11 @@ def _current_prompt_guardrails_sig() -> str:
         return ""
 
 
-def _settings_block_sig(key: str) -> str:
+def _settings_block_sig(key: str, pol: Any = _UNSET) -> str:
     """Canonical JSON of settings.<key> → sha256 → 16 hex (empty when unset),
     matching the server's blockSig for that block."""
     try:
-        pol = verify_and_load()
+        pol = verify_and_load() if pol is _UNSET else pol
         block = ((pol or {}).get("settings") or {}).get(key)
         if not isinstance(block, dict) or not block:
             return ""
@@ -653,11 +704,11 @@ def _settings_block_sig(key: str) -> str:
         return ""
 
 
-def _current_identity_sig() -> str:
+def _current_identity_sig(pol: Any = _UNSET) -> str:
     """Canonical JSON of settings.identity → sha256 → 16 hex (empty when unset),
     matching the server's ``identitySig``."""
     try:
-        pol = verify_and_load()
+        pol = verify_and_load() if pol is _UNSET else pol
         block = ((pol or {}).get("settings") or {}).get("identity")
         if not isinstance(block, dict) or not block:
             return ""
@@ -668,7 +719,7 @@ def _current_identity_sig() -> str:
         return ""
 
 
-def _current_tool_tags_sig() -> str:
+def _current_tool_tags_sig(pol: Any = _UNSET) -> str:
     """Signature of the cached policy's tool-tag config, matching the server's
     ``toolTagsSig`` format (canonical JSON of settings.tool_tags → sha256 → 16
     hex; empty when unset).
@@ -680,7 +731,7 @@ def _current_tool_tags_sig() -> str:
     reproduce, so this comparison could not exist at all.
     """
     try:
-        pol = verify_and_load()
+        pol = verify_and_load() if pol is _UNSET else pol
         settings = (pol or {}).get("settings") or {}
         tags = settings.get("tool_tags")
         if not isinstance(tags, dict) or not tags:
@@ -935,7 +986,7 @@ def _cache_is_fresh(ttl: float) -> bool:
         return False
 
 
-def fetch(ttl: float = DEFAULT_TTL_SECONDS, force: bool = False) -> bool:
+def fetch(ttl: float = DEFAULT_TTL_SECONDS, force: bool = False, timeout: float = 15.0) -> bool:
     """Refresh the cached remote policy from the control plane if stale.
 
     Best-effort and non-blocking semantics: returns True if a fresh, verified
@@ -965,7 +1016,7 @@ def fetch(ttl: float = DEFAULT_TTL_SECONDS, force: bool = False) -> bool:
     )
     req.add_header("User-Agent", _http_user_agent())
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:  # fixed or operator-configured URL  # nosec B310
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # fixed or operator-configured URL  # nosec B310
             body = json.loads(resp.read().decode("utf-8"))
         _identity.clear_revoked()
     except urllib.error.HTTPError as exc:

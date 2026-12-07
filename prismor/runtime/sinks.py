@@ -900,6 +900,20 @@ def upload_telemetry(
         _spool.append(records)
         return
 
+    # Hook budget guard (#1104): never let a slow telemetry POST push a hook
+    # past its watchdog. Spooling preserves at-least-once delivery for the next
+    # flush without losing any records.
+    from prismor.runtime.hook_failclosed import time_left
+    left = time_left()
+    if left is not None:
+        if left <= 1.5:
+            if records:
+                _spool.append(records)
+            from prismor.runtime import perf
+            perf.degraded("telemetry_upload:budget")
+            return
+        timeout = min(timeout, max(0.5, left - 1.0))
+
     # Server caps batches at 500 events.
     batch = _spool.drain(limit=max(0, 500 - len(records))) + records
     if not batch:

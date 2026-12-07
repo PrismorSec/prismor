@@ -3043,7 +3043,8 @@ _HOOK_TIMINGS_MIGRATED: Set[Path] = set()
 
 
 def record_hook_timing(workspace: Path, session_id: str, ts: str, hook_event: str, hook_ms: int,
-                       agent: str = "", detail: Optional[Dict[str, Any]] = None) -> None:
+                       agent: str = "", detail: Optional[Dict[str, Any]] = None,
+                       timeout: float = 2.0) -> None:
     """How long one hook process took, keyed to the event it screened.
 
     ``detail`` is prismor.runtime.perf.snapshot(): per-stage ms, per-rule
@@ -3058,7 +3059,7 @@ def record_hook_timing(workspace: Path, session_id: str, ts: str, hook_event: st
         return
     db_path = get_db_path(workspace)
     try:
-        conn = sqlite3.connect(db_path, timeout=2)
+        conn = sqlite3.connect(db_path, timeout=timeout)
         try:
             conn.execute(_HOOK_TIMINGS_DDL)
             if db_path not in _HOOK_TIMINGS_MIGRATED:

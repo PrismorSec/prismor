@@ -330,6 +330,14 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             except (OSError, RuntimeError, ValueError):
                 _unlock_ws = workspace  # the narrower git-root scope
     register_workspace(workspace)
+    from prismor.runtime import hook_failclosed as _hook_failclosed
+    _hook_failclosed.set_timing_context(
+        workspace=workspace,
+        session_id=str(payload.get("session_id") or payload.get("sessionId") or ""),
+        hook_event=str(payload.get("hook_event_name") or payload.get("hookEventName") or args.event or ""),
+        agent=args.agent,
+        hook_t0=hook_t0,
+    )
     # Which install this hook is and what started the session, for every
     # record this process sends (telemetry only).
     from prismor.runtime import hook_trace as _hook_trace
@@ -344,11 +352,15 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
         pass
     # A sibling agent's hooks vanishing is only visible from a hook that
     # still runs. Rate-limited inside; never affects this call's verdict.
-    try:
-        from prismor.runtime import hook_drift
-        hook_drift.report(workspace, from_hook=True)
-    except Exception:
-        pass
+    _left = _hook_failclosed.time_left()
+    if _left is None or _left > 3.0:
+        try:
+            from prismor.runtime import hook_drift
+            hook_drift.report(workspace, from_hook=True)
+        except Exception:
+            pass
+    else:
+        _perf.degraded("hook_drift:budget")
 
     # Antigravity's hooks carry no tool output: record what the transcript
     # gained since the last hook, before this call is judged. It already
@@ -496,6 +508,14 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             _replies.mark_notification(str(event.get("session_id") or ""), str(event.get("prompt") or ""))
         except Exception:
             pass
+    _hook_failclosed.set_timing_context(
+        workspace=workspace,
+        session_id=normalized["sessionId"],
+        ts=str(event.get("ts") or ""),
+        hook_event=_agent_event,
+        agent=args.agent,
+        hook_t0=hook_t0,
+    )
     _perf.lap("normalize")
 
     # Locally paused? Enforcement is suspended but observe-mode screening/
@@ -623,7 +643,11 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
         elif _agent_event == "PostToolUse" and event.get("type") == "shell":
             _ext.note_install_command(workspace, normalized["sessionId"], str(event.get("command") or ""))
         elif _agent_event == "UserPromptSubmit" and _ext.registry_changed(workspace):
-            _ext.sync(workspace, session_id=normalized["sessionId"])
+            _left = _hook_failclosed.time_left()
+            if _left is None or _left > 3.0:
+                _ext.sync(workspace, session_id=normalized["sessionId"])
+            else:
+                _perf.degraded("extension_ledger:budget")
         # Attach the extension that caused this call (a loaded skill, a host
         # it named, an MCP server) so the session trail, the signed record
         # and the console all say what told the agent to do this.
@@ -634,11 +658,15 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
     _perf.lap("extension_ledger")
 
     # ── Token usage accounting (best-effort, never blocks) ──────────────
-    try:
-        from prismor.runtime.token_usage import record_from_event
-        record_from_event(workspace=workspace, session_id=normalized["sessionId"], agent=args.agent, event=event)
-    except Exception:
-        pass
+    _left = _hook_failclosed.time_left()
+    if _left is None or _left > 1.5:
+        try:
+            from prismor.runtime.token_usage import record_from_event
+            record_from_event(workspace=workspace, session_id=normalized["sessionId"], agent=args.agent, event=event)
+        except Exception:
+            pass
+    else:
+        _perf.degraded("token_usage:budget")
     _perf.lap("token_usage")
 
     # Run the shared evaluation pipeline: persists the event, analyzes the
