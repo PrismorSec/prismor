@@ -33,6 +33,14 @@ def _hits(rule_id, text):
     "git push --force origin main",
     "git push --force",
     "cd repo && git push origin +release/2.1",
+    # No branch named: the current one is pushed, as with a bare --force.
+    "git push -f",
+    "git push -f origin",
+    "git push origin -f",
+    "git push -fu origin",
+    "git push -f origin HEAD",
+    "git push origin HEAD --force",
+    "git push -f && echo done",
 ])
 def test_force_push_to_protected_branch_matches(cmd):
     assert _hits("git-remote-hijack", cmd)
@@ -50,6 +58,10 @@ def test_force_push_to_protected_branch_matches(cmd):
     "git commit -m 'force push to main later'",
     "git push origin HEAD:refs/for/main",
     "git push --set-upstream origin my-branch",
+    "git push -f origin feature/login",
+    "git push -f origin HEAD:feature/login",
+    "git push -u origin HEAD",
+    "git push --follow-tags origin",
 ])
 def test_ordinary_pushes_do_not_match(cmd):
     assert not _hits("git-remote-hijack", cmd)
