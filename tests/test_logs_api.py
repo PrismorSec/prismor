@@ -93,3 +93,36 @@ def test_rule_facet_matches_any_rule_an_event_tripped(monkeypatch):
     assert logs.query_logs({"status": "blocked,flagged", "rule": "shell-net"}, days=7)["total"] == 1
     assert logs.query_logs({"rule": "net"}, days=7)["items"][0]["detail"] == "curl x"
     assert logs.query_logs({"rule": "nope"}, days=7)["total"] == 0
+
+
+def _rows_at(times):
+    return [(0, (i, t.isoformat(), "s", "shell", "PreToolUse", "Bash", "", "ls", 0, "claude"),
+             "blocked" if i % 5 == 0 else "allowed", [], None) for i, t in enumerate(times)]
+
+
+def test_fit_zooms_a_burst_of_calls_to_when_they_happened(monkeypatch):
+    from datetime import timedelta
+    t0 = datetime.now(timezone.utc) - timedelta(minutes=30)
+    times = [t0 + timedelta(seconds=7 * i) for i in range(70)]  # ~8 minutes of activity
+    monkeypatch.setattr(logs, "_all_rows", lambda days: _rows_at(times))
+    flat = logs.query_logs({}, days=7, bucket_hours=3)
+    assert sum(1 for b in flat["histogram"] if b["allowed"] or b["blocked"]) <= 2  # the stub in the report
+    d = logs.query_logs({}, days=7, bucket_hours=3, fit=True)
+    assert 0 < d["fitSeconds"] <= 30
+    h = d["histogram"]
+    assert sum(b["allowed"] + b["blocked"] for b in h) == 70  # every call is counted, none dropped
+    assert sum(1 for b in h if b["allowed"] or b["blocked"]) >= 10  # spread over many bars
+    assert len(h) >= 24 and not (h[0]["allowed"] or h[-1]["allowed"])  # air on both sides
+
+
+def test_fit_leaves_activity_spread_over_the_window_alone(monkeypatch):
+    from datetime import timedelta
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(logs, "_all_rows", lambda days: _rows_at([now - timedelta(hours=9 * i) for i in range(12)]))
+    d = logs.query_logs({}, days=7, bucket_hours=3, fit=True)
+    assert d["fitSeconds"] == 0 and len(d["histogram"]) == 56
+
+
+def test_fit_is_off_unless_asked_for(monkeypatch):
+    monkeypatch.setattr(logs, "_all_rows", lambda days: _rows_at([datetime.now(timezone.utc)] * 5))
+    assert logs.query_logs({}, days=7, bucket_hours=3)["fitSeconds"] == 0

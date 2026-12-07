@@ -9226,15 +9226,16 @@ async function loadCallsChart(days, tsFallback) {
   const n = Math.max(1, parseInt(days, 10) || 7);
   const bh = Math.max(1, Math.round(n * 24 / 60));
   try {
-    const d = await apiFetch('/api/logs?days=' + n + '&limit=1&bucket_hours=' + bh, { timeoutMs: 30000 });
-    renderCallsChart(d.histogram || [], bh);
+    // fit=1: when the calls are bunched into a few bars, the server zooms the chart to when they happened.
+    const d = await apiFetch('/api/logs?days=' + n + '&limit=1&bucket_hours=' + bh + '&fit=1', { timeoutMs: 30000 });
+    renderCallsChart(d.histogram || [], bh, d.fitSeconds || 0);
   } catch (e) {
     renderCallsChart((tsFallback || []).map(p => ({ t: p.date, allowed: p.passed || 0, flagged: 0, asked: 0, blocked: p.intercepted || 0 })), 24);
   }
 }
 let _ccW = 0;
-window.addEventListener('resize', () => { const h = document.getElementById('callsChart'); if (!h || !window._ccPts || Math.abs(h.clientWidth - _ccW) < 40) return; _ccW = h.clientWidth; clearTimeout(window._ccT); window._ccT = setTimeout(() => renderCallsChart(window._ccPts, window._ccBh), 150); });
-function renderCallsChart(pts, bh) {
+window.addEventListener('resize', () => { const h = document.getElementById('callsChart'); if (!h || !window._ccPts || Math.abs(h.clientWidth - _ccW) < 40) return; _ccW = h.clientWidth; clearTimeout(window._ccT); window._ccT = setTimeout(() => renderCallsChart(window._ccPts, window._ccBh, window._ccFit), 150); });
+function renderCallsChart(pts, bh, fitSec) {
   const host = document.getElementById('callsChart'); if (!host) return;
   if (!pts.length) { host.innerHTML = '<div class="empty">No calls in this window.</div>'; return; }
   const tot = p => CC_SERIES.reduce((a, [k]) => a + (p[k] || 0), 0);
@@ -9243,14 +9244,22 @@ function renderCallsChart(pts, bh) {
   const top = Math.ceil(max / step) * step, ticks = []; for (let v = top; v >= 0; v -= step) ticks.push(v);
   const k = v => v >= 1000 ? (v / 1000).toFixed(v % 1000 ? 1 : 0) + 'k' : String(v);
   const label = (iso, long) => { const d = new Date(iso); if (isNaN(d)) return String(iso).slice(5);
+    // Zoomed to the activity: clock times on the axis, the date only in the tooltip and card header.
+    if (fitSec) return d.toLocaleTimeString([], long ? { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', second: fitSec < 60 ? '2-digit' : undefined } : { hour: 'numeric', minute: '2-digit', second: fitSec < 60 ? '2-digit' : undefined });
     return bh < 24 ? d.toLocaleString([], long ? { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' } : { day: 'numeric', month: 'short' }) : d.toLocaleDateString([], { day: 'numeric', month: 'short' }); };
-  window._ccPts = pts; window._ccBh = bh;
+  window._ccPts = pts; window._ccBh = bh; window._ccFit = fitSec;
+  const hint = document.getElementById('hintActivity');
+  if (hint && fitSec) { const a = new Date(pts.find(p => tot(p))?.t), z = new Date(pts.slice().reverse().find(p => tot(p))?.t);
+    const w = fitSec < 60 ? fitSec + 's' : fitSec < 3600 ? fitSec / 60 + ' min' : fitSec / 3600 + ' h';
+    hint.textContent = a.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', ' + a.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + ' – ' + z.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + ' · ' + w + ' bars'; }
   const every = Math.ceil(pts.length / Math.max(2, Math.floor((host.clientWidth || 640) / 84)));
+  // A label starts at its bar and runs right: skip the ones that would cross the plot's right edge.
+  const lastLabel = pts.length - Math.ceil(76 / Math.max(1, ((host.clientWidth || 640) - 48) / pts.length));
   host.innerHTML = '<div class="cc-y">' + ticks.map(v => '<span>' + k(v) + '</span>').join('') + '</div>'
     + '<div class="cc-plot">' + ticks.map((v, i) => '<i class="cc-grid" style="top:' + (i / (ticks.length - 1) * 100) + '%"></i>').join('')
     + '<div class="cc-cols">' + pts.map((p, i) => '<div class="cc-col" data-i="' + i + '"><div class="cc-stack" style="height:' + (tot(p) / top * 100) + '%">'
         + CC_SERIES.slice().reverse().map(([key, , sw]) => '<b class="' + sw + '" style="flex:' + (p[key] || 0) + '"></b>').join('') + '</div></div>').join('') + '</div>'
-    + '<div class="cc-x">' + pts.map((p, i) => '<span>' + (i % every === 0 ? safe(label(p.t)) : '') + '</span>').join('') + '</div>'
+    + '<div class="cc-x">' + pts.map((p, i) => '<span>' + (i % every === 0 && i <= lastLabel ? safe(label(p.t)) : '') + '</span>').join('') + '</div>'
     + '<div class="cc-tip" hidden></div></div>';
   const tip = host.querySelector('.cc-tip'), plot = host.querySelector('.cc-plot');
   host.querySelectorAll('.cc-col').forEach(col => {
