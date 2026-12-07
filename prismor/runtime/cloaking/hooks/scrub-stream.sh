@@ -122,4 +122,32 @@ if (( ${#reals[@]} )); then
   fi
 fi
 
+# Wrapped or spaced forms: `base64` breaks lines at 76 columns, `xxd -p` at 60,
+# `od -tx1` puts a space between bytes. Remove whitespace and look again; only
+# on a hit does python rewrite the text with whitespace allowed between
+# characters. If that cannot run, withhold the output rather than print it.
+if (( ${#reals[@]} )) && [[ "$data" == *[[:space:]]* ]]; then
+  flat="${data//[[:space:]]/}"
+  hit=0
+  for real in "${reals[@]}"; do
+    (( ${#real} >= 16 )) && [[ "$flat" == *"$real"* ]] && { hit=1; break; }
+  done
+  if (( ! hit )) && [[ -f "$cache" ]]; then
+    while IFS=$'\t' read -r _name variant; do
+      (( ${#variant} >= 16 )) && [[ "$flat" == *"$variant"* ]] && { hit=1; break; }
+    done < <(tail -n +2 "$cache")
+  fi
+  if (( hit )); then
+    _here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    _py="$(cat "$SECRETS_DIR/.meta/python" 2>/dev/null)"; [[ -x "$_py" ]] || _py=python3
+    scrubbed="$(printf '%s' "$data" | "$_py" -I "$_here/../encoded.py" --wrapped "$SECRETS_DIR" && printf x)"
+    if [[ "$scrubbed" == *x ]]; then
+      data="${scrubbed%x}"
+      prismor_cloak_event output redacted "${PRISMOR_CLOAK_SESSION:-}" "" "" Bash
+    else
+      data="[prismor] output withheld: it holds a registered secret split across lines, and the scrubber could not run."$'\n'
+    fi
+  fi
+fi
+
 printf '%s' "$data"

@@ -126,7 +126,8 @@ brings it back unless an admin removes access in the console.
 ### Bind a secret to its hosts
 
 The scrubber removes the value from output, also in base64, hex, URL-encoded
-and reversed form. A custom encoding (XOR, the value split into parts) still
+and reversed form, including when line wraps or spaces split it (`base64`,
+`xxd -p`, `od -tx1`). A custom encoding (XOR, the value split into parts) still
 gets past it. To stop a deliberate leak, bind the secret to the hosts it is
 for:
 

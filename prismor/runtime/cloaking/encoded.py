@@ -10,6 +10,10 @@ registered value is also matched as:
   - URL (percent) encoding,
   - reversed.
 
+Encoders wrap and space their output (``base64`` at 76 columns, ``xxd -p`` at
+60, ``od -tx1`` with a space per byte), so each form is also matched with any
+run of spaces, tabs or line breaks between its characters (``scrub_wrapped``).
+
 This raises the bar, it does not close the door: a custom encoding (XOR, a
 character split, a split across two commands) still gets past any scrubber.
 Binding a secret to its hosts (``bindings.py``) is what stops a deliberate
@@ -18,12 +22,14 @@ leak.
 Stdlib only: ``scrub-stream.sh`` runs this file as a script to write its
 variant cache, without importing the prismor package.
 
-    python3 encoded.py <secrets_dir>   # (re)write <secrets_dir>/.meta/encoded
+    python3 encoded.py <secrets_dir>             # (re)write <secrets_dir>/.meta/encoded
+    python3 encoded.py --wrapped <secrets_dir>   # stdin -> stdout, wrapped forms scrubbed
 """
 from __future__ import annotations
 
 import base64
 import os
+import re
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -76,6 +82,46 @@ def _scrubbable(v: str) -> bool:
             or (any(c.isupper() for c in v) and any(c.islower() for c in v)))
 
 
+# Shorter forms matched across whitespace would hit ordinary text by chance.
+_MIN_WRAPPED = 16
+_GAP = "[ \\t\\r\\n]*"
+_WS = re.compile(r"[ \t\r\n]+")
+
+
+def scrub_wrapped(text: str, pairs) -> str:
+    """Replace values and encoded forms split by whitespace or line breaks.
+
+    ``pairs`` is ``(form, name)``: the raw value and its variants. Run after
+    the contiguous pass; it only does regex work when the text with its
+    whitespace removed still holds one of them.
+    """
+    if not _WS.search(text):
+        return text
+    flat = _WS.sub("", text)
+    for form, name in sorted(pairs, key=lambda p: len(p[0]), reverse=True):
+        if len(form) < _MIN_WRAPPED or form not in flat:
+            continue
+        pattern = _GAP.join(re.escape(c) for c in form)
+        text = re.sub(pattern, lambda _m, n=name: f"@@SECRET:{n}@@", text)
+        flat = _WS.sub("", text)
+    return text
+
+
+def _vault_pairs(secrets_dir: str):
+    sdir = Path(secrets_dir)
+    for e in sorted(os.scandir(sdir), key=lambda e: e.name):
+        if not e.is_file():
+            continue
+        try:
+            value = (sdir / e.name).read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if _scrubbable(value):
+            yield value, e.name
+            for v in variants(value):
+                yield v, e.name
+
+
 def write_cache(secrets_dir: str) -> Path:
     """Write ``name<TAB>variant`` lines for every secret file, mode 0600.
 
@@ -106,4 +152,9 @@ def write_cache(secrets_dir: str) -> Path:
 
 
 if __name__ == "__main__":
-    write_cache(sys.argv[1])
+    if sys.argv[1] == "--wrapped":
+        data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+        out = scrub_wrapped(data, list(_vault_pairs(sys.argv[2])))
+        sys.stdout.buffer.write(out.encode("utf-8", "surrogateescape"))
+    else:
+        write_cache(sys.argv[1])

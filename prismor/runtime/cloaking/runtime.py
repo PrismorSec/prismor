@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from prismor.runtime.cloaking.encoded import variants
+from prismor.runtime.cloaking.encoded import scrub_wrapped, variants
 from prismor.runtime.cloaking.secrets_store import secrets_dir
 
 # Escape form: a backslash before the colon (``@@SECRET\:name@@``) is not a
@@ -222,7 +222,8 @@ def scrub_text(text: str, *, secrets: Optional[Dict[str, str]] = None) -> str:
     for variant, name in sorted(encoded, key=lambda item: len(item[0]), reverse=True):
         if variant in out:
             out = out.replace(variant, f"@@SECRET:{name}@@")
-    return out
+    # The same forms split by line wraps or spacing (base64, xxd -p, od).
+    return scrub_wrapped(out, [(v, n) for n, v in eligible] + [(v, n) for v, n in encoded])
 
 
 def _split_env_assignments(args: List[str]) -> tuple[Dict[str, str], List[str]]:
