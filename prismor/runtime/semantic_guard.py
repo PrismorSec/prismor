@@ -552,7 +552,7 @@ def _complete(system: str, user: str, model: str) -> str:
     resp = litellm.completion(
         model=model,
         messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-        max_tokens=256,
+        max_tokens=2048,  # reasoning models think inside this cap; 256 cut verdicts off
         timeout=30,
     )
     return resp.choices[0].message.content or ""
