@@ -2506,9 +2506,13 @@ class PolicyEngine:
 
         def _dequoted() -> List[str]:
             if "command" not in dequoted_cache:
-                spellings = (_dequote_shell(str(text or "")) for text in
-                             (field_values.get("command"), event.get("command")))
-                dequoted_cache["command"] = [dq for dq in spellings if dq]
+                texts = [str(t or "") for t in (field_values.get("command"), event.get("command"))]
+                spellings = [_dequote_shell(t) for t in texts]
+                for t in texts:
+                    win = _respell_windows(t)
+                    if win:
+                        spellings += [win, _dequote_shell(win)]
+                dequoted_cache["command"] = list(dict.fromkeys(dq for dq in spellings if dq))
             return dequoted_cache["command"]
 
         # The command with each simple command on its own line, per whether what
@@ -5260,6 +5264,63 @@ def _dequote_shell(cmd: str) -> Optional[str]:
     if " ".join(dequoted.split()) == " ".join(cmd.split()):
         return None
     return dequoted
+
+
+# Windows spellings (issue 1116). PowerShell escapes with a backtick and cmd
+# with a caret, so a backtick or caret inside a file name still names it;
+# joined string literals ("un" + "lock...") too. A Windows path keeps
+# backslashes as separators, which the POSIX rewrite above eats as escapes,
+# so rules anchored on `/` never see it. A wildcard or 8.3 short name
+# (UNLOCK~1.JSO) under the Prismor home names one of its state files.
+_WIN_JOIN_RE = re.compile(r"""(['"])\s*\+\s*(['"])""")
+_WIN_ESCAPE_RE = re.compile(r"(?<=[\w.\\/-])[`^](?=[\w.-])")
+_WIN_TOKEN_RE = re.compile(r"""[^\s'"();|&<>,]+""")
+_WIN_PATH_RE = re.compile(r"(?i)(?:[a-z]:\\|\$env:\w+\\|\$home\\|%\w+%\\|~\\|\.{1,2}\\|\\\\)|\\\.prismor\\")
+_PRISMOR_DIR_RE = re.compile(r"(?i)\.prismor|prismo~\d+")
+# ponytail: the state files prismor-self-edit guards, most sensitive first
+# (spelled from stems so this source never names them). A wildcard must start
+# with a letter: `*` or `*.json` alone stays unresolved, and so does a
+# relative name after a `cd` into the home.
+_PRISMOR_STATE_FILES = tuple(f"{stem}.json" for stem in (
+    "unlock", "unlock-grant", "pause", "floor-off", "identity",
+    "allow-rules-off", "allow-rules-added", "approvals", "telemetry_chain")) + tuple(
+    f"{stem}.key" for stem in ("pause", "hookd")) + ("receipt_signing_key",)
+
+
+def _resolve_state_glob(token: str) -> str:
+    import fnmatch
+    head, sep, base = token.rpartition("/")
+    if not sep or not _PRISMOR_DIR_RE.fullmatch(head.rsplit("/", 1)[-1]) or not base[:1].isalpha():
+        return token
+    short = re.fullmatch(r"(?i)([a-z0-9_-]+)~\d+(\.\w{1,3})?", base)
+    if short:
+        glob = short.group(1) + "*" + (short.group(2) + "*" if short.group(2) else "")
+    elif any(c in base for c in "*?["):
+        glob = base
+    else:
+        return token
+    name = next((n for n in _PRISMOR_STATE_FILES if fnmatch.fnmatchcase(n, glob.lower())), None)
+    return f"{head}/{name}" if name else token
+
+
+def _respell_windows(cmd: str) -> Optional[str]:
+    """``cmd`` the way PowerShell or cmd reads it, for matching only; None
+    when that changes nothing. Additive to the raw and POSIX spellings."""
+    if not cmd or not any(c in cmd for c in "`^\\+*?~"):
+        return None
+    # Joined literals only alongside a Windows path: a Python URL built from
+    # parts ('http://localhost' + '/api/' + ...) is judged as written.
+    text = _WIN_JOIN_RE.sub("", cmd) if _WIN_PATH_RE.search(cmd) else cmd
+    text = _WIN_ESCAPE_RE.sub("", text)
+
+    def token(m: "re.Match[str]") -> str:
+        t = m.group(0)
+        if "\\" in t and _WIN_PATH_RE.search(t):
+            t = t.replace("\\", "/")
+        return _resolve_state_glob(t) if "/" in t else t
+
+    text = _WIN_TOKEN_RE.sub(token, text)
+    return text if text != cmd else None
 
 
 _HEREDOC_START_RE = re.compile(r"<<-?[ \t]*['\"]?(\w+)['\"]?")

@@ -69,11 +69,13 @@ def may_lift(rule_id: str, command: str = "", path: str = "", evidence: str = ""
     """
     if rule_id in _NEVER_LIFTED_RULE_IDS:
         return False
-    from prismor.runtime.policy_engine import _dequote_shell, _fold_confusables
+    from prismor.runtime.policy_engine import _dequote_shell, _fold_confusables, _respell_windows
     spellings = []
     for text in (path or "", command or "", evidence or ""):
         folded = _fold_confusables(text)
-        spellings += [text, folded, _dequote_shell(text) or "", _dequote_shell(folded) or ""]
+        win = _respell_windows(folded) or ""
+        spellings += [text, folded, _dequote_shell(text) or "", _dequote_shell(folded) or "",
+                      win, _dequote_shell(win) or ""]
     return not any(_NEVER_LIFTED_TARGETS.search(t) for t in spellings if t)
 
 # scrypt, not a bare SHA-256: this is a human-chosen password, and the file it
@@ -326,7 +328,13 @@ def verify(password: str, *, against_anchor: bool = True) -> Tuple[bool, str]:
 # still asks for the Prismor password only.
 
 # Constant on purpose: an anchor location an env var could move is no anchor.
-_ANCHOR_DIR = Path("/etc/prismor-unlock")
+# On Windows it is an admin-only folder under ProgramData (from the shell API,
+# not %ProgramData%), keyed by the user's SID, and changing it takes UAC.
+if sys.platform == "win32":
+    from prismor.runtime.system_install import PROGRAM_DATA as _PROGRAM_DATA
+    _ANCHOR_DIR = Path(_PROGRAM_DATA or "C:/ProgramData") / "prismor-unlock"
+else:
+    _ANCHOR_DIR = Path("/etc/prismor-unlock")
 _TRUSTED_UID = 0
 
 
@@ -365,15 +373,23 @@ def _add_signing_key(rec: Dict[str, Any], password: str) -> None:
 
 def anchor_path() -> Optional[Path]:
     """Where this user's anchored public key lives; None where unsupported."""
-    if sys.platform == "win32" or not hasattr(os, "getuid"):
+    if sys.platform == "win32":
+        from prismor.runtime.winutil import token_sid
+        sid = token_sid()
+        return _ANCHOR_DIR / f"{sid}.pub" if sid else None
+    if not hasattr(os, "getuid"):
         return None
     return _ANCHOR_DIR / f"{os.getuid()}.pub"
 
 
-def _root_only(path: Path) -> bool:
+def _root_only(path: Path, own: int = 2) -> bool:
     """True when ``path`` and every directory above it are owned by root and
     writable by nobody else — so nothing running as the user could have put
-    it there or swapped a parent out from under it."""
+    it there or swapped a parent out from under it. On Windows: owned by
+    SYSTEM or Administrators and writable by nobody else (winutil.admin_only)."""
+    if sys.platform == "win32":
+        from prismor.runtime.winutil import admin_only
+        return admin_only(path, own)
     try:
         p = path.resolve(strict=True)
         for part in (p, *p.parents):
@@ -396,6 +412,12 @@ def anchored_public_key() -> Optional[str]:
     """
     p = anchor_path()
     if p is None or not os.path.lexists(p):
+        return None
+    if sys.platform == "win32" and not _root_only(p.parent, own=1):
+        # Any user may create this folder under ProgramData (unlike /etc), so
+        # one that isn't admin-only is someone else's, not a tampered anchor:
+        # failing closed would let another user lock this one out. Nothing
+        # short of an admin can turn a real anchor folder into this case.
         return None
     if not _root_only(p):
         return _UNTRUSTED_ANCHOR
@@ -466,15 +488,83 @@ def mark_harden_offered() -> None:
 
 def sudo_needs_password() -> bool:
     """False when sudo runs without a password — then anything running as
-    the user, the agent included, can rewrite the anchor too."""
+    the user, the agent included, can rewrite the anchor too. On Windows the
+    same holds for an elevated shell, or UAC that elevates without asking."""
+    if sys.platform == "win32":
+        return _uac_gates_admin()
     try:
         return subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=10).returncode != 0
     except (OSError, subprocess.SubprocessError):
         return True
 
 
+def _uac_gates_admin() -> bool:
+    from prismor.runtime import system_install
+    if system_install.is_elevated():
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System") as k:
+            values = {n: winreg.QueryValueEx(k, n)[0] for n in ("EnableLUA", "ConsentPromptBehaviorAdmin")}
+    except OSError:
+        return True
+    # ponytail: no group-membership check, so a standard user on a machine
+    # whose admins elevate silently is warned too.
+    return values["EnableLUA"] != 0 and values["ConsentPromptBehaviorAdmin"] != 0
+
+
+# Run elevated. Any user can create folders and junctions under ProgramData,
+# so a folder already there may be an attacker's: refuse a junction, reset its
+# ACL (dropping explicit grants), lock it down, re-own it, and drop files in
+# it no admin owns. ASCII, because PowerShell 5.1 writes UTF-16 by default.
+_WIN_HARDEN_PS = r"""
+$ErrorActionPreference = 'Stop'
+$d = '{dir}'; $f = '{file}'
+if (Test-Path -LiteralPath $d) {{
+  if ((Get-Item -LiteralPath $d -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{ exit 3 }}
+}} else {{ New-Item -ItemType Directory -Path $d | Out-Null }}
+& icacls $d /reset /Q | Out-Null
+& icacls $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
+& icacls $d /setowner '*S-1-5-32-544' /Q | Out-Null
+$ok = @('S-1-5-18', 'S-1-5-32-544')
+Get-ChildItem -LiteralPath $d -Force | Where-Object {{
+  $ok -notcontains (Get-Acl -LiteralPath $_.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value
+}} | Remove-Item -Force -Recurse
+if (Test-Path -LiteralPath $f) {{ Remove-Item -LiteralPath $f -Force }}
+[IO.File]::WriteAllText($f, '{pub}' + [char]10, [Text.Encoding]::ASCII)
+& icacls $f /reset /Q | Out-Null
+& icacls $f /setowner '*S-1-5-32-544' /Q | Out-Null
+"""
+
+
+def _harden_steps_windows(p: Path, pub: str) -> Optional[str]:
+    """Write the anchor through one elevated PowerShell (UAC asks when this
+    shell isn't elevated). An error message, or None."""
+    from prismor.runtime import system_install
+    script = _WIN_HARDEN_PS.format(dir=str(p.parent), file=str(p), pub=pub)
+    enc = base64.b64encode(script.encode("utf-16-le")).decode()
+    ps = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    if system_install.is_elevated():
+        argv = [ps, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc]
+    else:
+        argv = [ps, "-NoProfile", "-NonInteractive", "-Command",
+                "$p = Start-Process -FilePath '" + ps + "' -Verb RunAs -Wait -PassThru -WindowStyle Hidden "
+                "-ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','" + enc + "'; exit $p.ExitCode"]
+    try:
+        proc = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=300)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"Could not start PowerShell: {exc}"
+    if proc.returncode == 3:
+        return f"{p.parent} is a junction or link, so Prismor won't anchor there. An administrator should remove it."
+    if proc.returncode != 0:
+        return "Elevation was declined or failed; nothing is anchored."
+    return None
+
+
 def harden(password: str) -> Tuple[bool, str]:
-    """Anchor the signing key under root (prompts for sudo). (ok, message)."""
+    """Anchor the signing key under root (prompts for sudo, or UAC on
+    Windows). (ok, message)."""
     p = anchor_path()
     if p is None:
         return False, "Hardening needs a root-owned location; it isn't available on this platform yet."
@@ -492,6 +582,13 @@ def harden(password: str) -> Tuple[bool, str]:
         _add_signing_key(rec, password)
         _write_private(credential_path(), rec)
         pub = rec["sign_pub"]
+    if sys.platform == "win32":
+        err = _harden_steps_windows(p, pub)
+        if err:
+            return False, err
+        if anchored_public_key() != pub:
+            return False, f"Wrote {p}, but it isn't admin-only, so Prismor won't trust it. Check its owner and ACL."
+        return True, str(p)
     steps = [
         (["sudo", "install", "-d", "-o", "root", "-m", "755", str(p.parent)], None),
         (["sudo", "tee", str(p)], (pub + "\n").encode()),
