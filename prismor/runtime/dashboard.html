@@ -6211,7 +6211,7 @@ async function vaultAdd(ev) {
   ev.preventDefault();
   const name = document.getElementById('vaultName'), value = document.getElementById('vaultValue');
   const agents = _vsel[''] === undefined ? null : _vsel[''];
-  if (_vault.secrets.some(s => s.name === name.value) && !confirm('Replace the value of ' + name.value + '?')) return;
+  if (_vault.secrets.some(s => s.name === name.value) && !(await askConfirm('Replace the value of ' + name.value + '?\nAgents that use it get the new value.', 'Replace'))) return;
   try {
     await apiFetch('/api/vault', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({name: name.value, value: value.value, agents})});
@@ -6223,7 +6223,7 @@ async function vaultAdd(ev) {
   } catch (e) { value.value = ''; toast(e.message, true); }
 }
 async function vaultRemove(name) {
-  if (!confirm('Remove ' + name + ' from the vault? Commands that use it will be refused. This cannot be undone.')) return;
+  if (!(await askConfirm('Remove ' + name + ' from the vault?\nCommands that use it will be refused. This cannot be undone.', 'Remove'))) return;
   try {
     await apiFetch('/api/vault/remove', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name})});
     toast('Removed ' + name);
@@ -6378,12 +6378,12 @@ async function allowAdd() {
   const v = id => document.getElementById(id).value;
   const body = {action: 'add', agent: v('addAgent'), kind: v('addKind'), project: v('addProject'), rule: v('addRuleText').trim()};
   if (!body.rule) return;
-  if (!confirm((body.kind === 'ask' ? 'Always ask' : 'Never allow') + ' for ' + body.agent + ' in ' + (body.project || 'all projects') + '?\n\n' + body.rule + '\n\nRestart the agent to apply it.')) return;
+  if (!(await askConfirm((body.kind === 'ask' ? 'Always ask' : 'Never allow') + ' for ' + body.agent + ' in ' + (body.project || 'all projects') + '?\n' + body.rule + '\n\nRestart the agent to apply it.', body.kind === 'ask' ? 'Always ask' : 'Never allow'))) return;
   if (await allowPost(body)) document.getElementById('addRuleText').value = '';
 }
 async function allowRemove(i) {
   const r = _allowAddedRows[i];
-  if (r && confirm('Remove this rule you added?\n\n' + r.agent + ': ' + r.rule)) await allowPost({action: 'remove', ids: [r.id]});
+  if (r && await askConfirm('Remove this rule you added?\n' + r.agent + ': ' + r.rule, 'Remove')) await allowPost({action: 'remove', ids: [r.id]});
 }
 async function allowAct(action, i, project) {
   const r = action === 'on' ? _allowOffRows[i] : _allowShown[i];
@@ -6393,7 +6393,7 @@ async function allowAct(action, i, project) {
     : action === 'off' ? 'Turn off this rule' + (n > 1 ? ' in ' + n + ' places' : '') + '? The agent will ask you again.'
     : action === 'on' ? 'Turn this rule back on? The agent will stop asking.'
     : 'Limit this rule to ' + project + '? Other projects will ask again. This cannot be widened again here.';
-  if (!confirm(ask + '\n\n' + r.agent + ': ' + r.rule + '\n\nRestart the agent to apply it.')) return;
+  if (!(await askConfirm(ask.replace('? ', '?\n') + '\n' + r.agent + ': ' + r.rule + '\n\nRestart the agent to apply it.', {ask: 'Always ask', off: 'Turn off', on: 'Turn on'}[action] || 'Limit'))) return;
   try {
     const res = await fetch('/api/allow-rules', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({action, ids: r.ids || [r.id], project: project || ''})});
