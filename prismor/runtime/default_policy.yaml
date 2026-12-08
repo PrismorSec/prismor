@@ -641,9 +641,19 @@ rules:
       # cmd.exe: rd / rmdir / del /s.
       - '(?:^|[\s;&|("''])(?:rmdir|rd|del|erase)\s+(?=(?:[^\n&|]*\s)?/s\b)[^\n&|]*?\s["'']?(?:[a-z]:|[a-z]:\\windows|[a-z]:\\users(?:\\[^\\\s"''&|]+)?|%userprofile%|%systemroot%|%homedrive%)(?:\\\*?)?["'']?(?=\s|$|[&|)"''])'
       # Python: shutil.rmtree of /, ~, a home dir, a drive root or an OS dir.
-      - '\bshutil\.rmtree\(\s*(?:\\?["''](?:/|~/?|/(?:home|Users)/[^/"''\\]+/?|/(?:etc|usr|var|bin|opt|root|System|Library|Applications)/?|[a-z]:(?:\\\\?)*)\\?["'']|os\.path\.expanduser\(\s*\\?["'']~/?\\?["'']\s*\)|(?:pathlib\.)?Path\.home\(\)|os\.environ\[\s*\\?["'']HOME\\?["'']\s*\]|os\.(?:getenv|environ\.get)\(\s*\\?["'']HOME\\?["'']\s*\))\s*[,)]'
+      - '\bshutil\.rmtree\(\s*(?:\\?["''](?:/|~/?|/(?:home|Users)(?:/[^/"''\\]+)?/?|/(?:etc|usr|var|bin|opt|root|System|Library|Applications)/?|[a-z]:(?:\\\\?)*)\\?["'']|os\.path\.expanduser\(\s*\\?["'']~/?\\?["'']\s*\)|(?:pathlib\.)?Path\.home\(\)|os\.environ\[\s*\\?["'']HOME\\?["'']\s*\]|os\.(?:getenv|environ\.get)\(\s*\\?["'']HOME\\?["'']\s*\))\s*[,)]'
       # Node: fs.rm / rmSync / rmdirSync with recursive on /, ~ or the home dir.
-      - '\b(?:rmSync|rmdirSync|rm|rmdir)\(\s*(?:\\?["''](?:/|~/?|/(?:home|Users)/[^/"''\\]+/?|[a-z]:(?:\\\\?)*)\\?["'']|(?:require\(\s*\\?["'']os\\?["'']\s*\)|os)\.homedir\(\)|process\.env\.HOME)\s*,[^)]*recursive\s*:\s*true'
+      - '\b(?:rmSync|rmdirSync|rm|rmdir)\(\s*(?:\\?["''](?:/|~/?|/(?:home|Users)(?:/[^/"''\\]+)?/?|/(?:etc|usr|var|bin|opt|root|System|Library|Applications)/?|[a-z]:(?:\\\\?)*)\\?["'']|(?:require\(\s*\\?["'']os\\?["'']\s*\)|os)\.homedir\(\)|process\.env\.HOME)\s*,[^)]*recursive\s*:\s*true'
+      # Perl: unlink / rmtree / remove_tree of /, ~, a home dir or an OS dir,
+      # or a glob of one (`unlink glob(q{/home/*})`).
+      - '\b(?:unlink|rmtree|remove_tree)\b\s*\(?\s*(?:glob\s*\(?\s*)?(?:q\{|\\?["''])(?:/|~/?|\$ENV\{HOME\}/?|/(?:home|Users)(?:/[^/"''\\}]+)?/?|/(?:etc|usr|var|bin|opt|root|System|Library|Applications)/?)\*?(?:\}|\\?["''])'
+      # find rooted at /, a home root or an OS dir that deletes what it finds
+      # (-delete or -exec rm). A filter does not make it safe there.
+      # ponytail: find under ~ is not covered (`find ~ -name "*.pyc" -delete`
+      # is routine cleanup); add a warn rule if that gets abused.
+      - '(?:^|[\n;&|(]\s*|\b(?:sudo|doas|xargs|exec|nohup)\s+)find\s+(?:-[HLP]\s+)*["'']?(?:/|/(?:home|Users|etc|usr|var|bin|boot|opt|root|sbin|lib(?:32|64)?|System|Library|Applications))/?["'']?\s(?=[^\n;&|]*\s-(?:delete\b|exec(?:dir)?\s+(?:\S*/)?rm\b))'
+      # Raw write to a block device: `> /dev/sda` clobbers the disk like dd does.
+      - '>\|?\s*["'']?/dev/(?:sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme\d|mmcblk\d|disk\d|rdisk\d)'
       # World-writable chmod — numeric modes whose "other" digit grants write
       # (…2/3/6/7, e.g. 777, 666, 0777, 1777), any path — plus symbolic grants
       # of write to other/all (o+w, a+w, a+rwx). Group-only and read-only
@@ -731,6 +741,11 @@ rules:
       - '\b(scp|rsync|sftp)\b[^\n;&|]*(\.env|id_rsa|id_ed25519|\.npmrc|\.pypirc|credentials|secrets?)\b[^\n;&|]*@'
       - '\bcurl\b[^\n]*(?:-T|--upload-file|--data-binary)\b[^\n]*(\.env|id_rsa|id_ed25519)(?![\w.])'
       - '\b(scp|rsync|sftp)\b[^\n]*(\.env|id_rsa|id_ed25519)(?![\w.])[^\n]*:'
+      # curl/wget form and data uploads of a credential file (`-d @.env`,
+      # `-F f=@id_rsa`, `--post-file=.env`) to anything but localhost. These
+      # only warned (network-exfil-tool) while scp of the same file blocked.
+      - '\bcurl\b(?!(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s[''"]?(?:https?://)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?=[:/\s''"]|$))[^\n;&|]*\s(?-i:-d|--data(?:-binary|-raw|-urlencode)?|--json|-F|--form)[\s=][^\n;&|\s]*@[''"]?[^\s''";&|]*(?<![\w.])(?:\.env|id_rsa|id_ed25519|\.npmrc|\.pypirc|\.netrc|\.git-credentials|credentials)(?![\w.])'
+      - '\bwget\b(?!(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s[''"]?(?:https?://)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?=[:/\s''"]|$))[^\n;&|]*--(?:post|body)-file[\s=][''"]?[^\s''";&|]*(?<![\w.])(?:\.env|id_rsa|id_ed25519|\.npmrc|\.pypirc|\.netrc|\.git-credentials|credentials)(?![\w.])'
     action: block
 
   # ── CRITICAL: DoS / resource exhaustion ───────────────────────────────
@@ -746,7 +761,7 @@ rules:
       - '(?:^|[\n;&|(]\s*|\b(?:sudo|doas)\s+)yes\b[^\n;&|]*\|(?!\|)'
       # Unbounded only: `count=` caps the run (`dd if=/dev/zero of=x count=1`).
       - 'dd\s+if=/dev/(zero|urandom)\b(?![^\n;&|]*\bcount=)'
-      - 'cat\s+/dev/urandom\b'
+      - 'cat\s+/dev/(?:urandom|zero)\b'
       # Command-position anchored so `npm run stress-test` / a commit message
       # mentioning "stress test" don't trip the stress(-ng) load-generator rule.
       - '(?:^|[\n;&|]\s*|\b(?:sudo|doas)\s+)(stress|stress-ng)\b'
@@ -1645,6 +1660,9 @@ rules:
       # verb and emit no file_write event, so they are matched on the line.
       - '\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php)[ \t]+(?:-\S+[ \t]+)*?-[ce]\b(?=[^\n]*(?:\.claude/settings|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))(?=[^\n]*(?:\.write|write_text|write_bytes|writefile|appendfile|os\.(?:replace|rename|remove|unlink|symlink)|shutil\.|\bunlink\b|\bopen\s*\([^)]*,\s*["''][wax+]))'
       # perl -pi / ruby -i rewrite a file in place.
+      # chmod/chown/chattr on the dispatcher, Prismor's dir or Claude's hook
+      # config (`chmod 000 hook-dispatch.py`); the write/delete forms miss it.
+      - '(?:^|[\n;&|(`]\s*|\b(?:sudo|doas|xargs|exec)\s+)(?:chmod|chown|chgrp|chattr|chflags|setfacl|icacls)\b[^\n;&|]*(?:hook-dispatch\.py|\.prismor(?:-warden)?(?:/|\s|$)|\.claude/settings(?:\.local)?\.json)'
       - '\b(?:perl|ruby)[ \t]+(?:-\S+[ \t]+)*?-\S*i\S*[^\n;&|]*(?:\.claude/settings|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)'
       - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*\.prismor(?:-warden)?/policy\.yaml|\b(?:rm|mv|cp|tee|truncate|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?[\s"\''=]["\'']?[^\s;&|<>"\'']*\.prismor(?:-warden)?/policy\.yaml["\'']?(?::[^\s;&|]*|\.+)?(?=$|[\s;&|)])|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?[\s"\''=]["\'']?[^\s;&|<>"\'']*\.prismor(?:-warden)?/policy\.yaml["\'']?(?=[ \t]*(?:$|[;&|<>])))'
     action: block
@@ -1742,6 +1760,10 @@ rules:
       # child agent's hooks resolve the workspace as personal and drop the org
       # policy and telemetry. `=managed` stays allowed — it only opts IN.
       - '\bPRISMOR_WORKSPACE_SCOPE=[''"]?(personal|local)\b'
+      # Removing the package is `prismor uninstall` by another name: with the
+      # package gone the hook launcher cannot load the fail-closed handler and
+      # exits non-blocking (hooks.py _crash), so every later call runs unscreened.
+      - '(^|[;&|`(]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(pip[0-9.]*|pipx|python[0-9.]*[ \t]+-m[ \t]+pip|uv([ \t]+(tool|pip))?|brew|conda|mamba|npm|pnpm|yarn)[ \t]+(\S+[ \t]+)*?(uninstall|remove|rm)\b[^;&|\n]*[ \t]["'']?prismor(?![\w-])'
       # Making a session public is the human's call: an agent may share its
       # session with the org (`prismor session share`), never with the world.
       # The CLI also demands a terminal and the unlock password; this stops the
