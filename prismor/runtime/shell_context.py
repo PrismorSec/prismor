@@ -25,6 +25,8 @@ _INTERPRETERS = frozenset({
     "psql", "mysql", "mariadb", "sqlite3", "mongosh", "redis-cli",
     "eval", "exec", "source", "alias", "xargs", "env", "sudo", "doas", "timeout", "nohup",
     "ssh", "docker", "kubectl", "awk", "sed",
+    # `echo CMD | at now` runs CMD later, like `| sh` runs it now.
+    "at", "batch",
 })
 
 # Commands that emit their argument as text. Only a match inside one of these,
@@ -934,7 +936,7 @@ _PYTHON_BIN = re.compile(r"^python[0-9.]*$")
 # Shells and runners that would execute what the script prints.
 _STDOUT_EXECUTORS = frozenset({
     "bash", "sh", "zsh", "ksh", "dash", "csh", "tcsh", "fish",
-    "eval", "exec", "source", "xargs", "ssh", "sudo", "doas",
+    "eval", "exec", "source", "xargs", "ssh", "sudo", "doas", "at", "batch",
 })
 
 
