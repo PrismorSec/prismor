@@ -27,7 +27,7 @@ def _fail(exc, payload, agent):
     event = str(payload.get("hook_event_name") or payload.get("hookEventName") or "")
     msg = (
         f"prismor dogfood hook: the working tree at {ROOT} is broken ({exc!r}), so this "
-        "session is not being screened by it. Fix it, or relaunch with PRISMOR_DOGFOOD=0."
+        "session is not being screened by it. Fix it, or relaunch without PRISMOR_DOGFOOD=1."
     )
     print(msg, file=sys.stderr)
     low = event.lower()

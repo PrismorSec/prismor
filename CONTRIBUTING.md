@@ -91,6 +91,18 @@ brew install jq          # macOS
 sudo apt-get install jq  # Debian/Ubuntu
 ```
 
+### Agent hooks in this checkout (opt-in)
+
+The repo commits hook configs for Claude Code, Codex, Cursor and Copilot (`.claude/settings.json`, `.codex/hooks.json`, `.cursor/hooks.json`, `.github/hooks/prismor.json`). They do nothing unless you set `PRISMOR_DOGFOOD=1`. With it set, every prompt and most tool calls run `scripts/dev-hook.py`, which imports Prismor **from this working tree** and screens the session in observe mode. That is how maintainers dogfood unreleased changes.
+
+If you turn it on, know what it does:
+
+- **It runs whatever code is checked out.** Switch to someone else's branch and the next hook runs that branch's Python with your permissions. Review outside pull requests with `PRISMOR_DOGFOOD` unset, and remember a PR can change the hook configs themselves, so read changes to those files and to `scripts/dev-hook.*` before checking a branch out in an agent session. A disposable environment is safer still.
+- **It writes outside the checkout.** State goes to `~/.prismor` (or `PRISMOR_HOME`), and on macOS and Linux it may start a background helper that exits after 30 idle minutes (`PRISMOR_HOOKD=0` turns that off).
+- **It needs a python that can `import yaml`.** Point at one with `PRISMOR_DEV_PYTHON=/path/to/python`. If none is found, prompts go through with a warning, and tool calls are blocked so you notice.
+
+To turn it on, export `PRISMOR_DOGFOOD=1` in the shell you launch the agent from.
+
 ## Testing
 
 Run the smallest relevant check while iterating, then the full gate before you open the PR.
