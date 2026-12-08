@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Fixed
+- **Antigravity `/swarm` board posts are no longer checked as agent connections.** 1.87.0 read each post as a handoff from `antigravity` to `coordinator` or `all`, so an org with agent connections on got a HIGH finding per post, and in enforce mode the posts would have been blocked. The posts are one agent's own workers talking; `data_boundary.handoffs` still screens them.
+
 ## [1.87.0] — 2026-12-08
 
 ### Changed

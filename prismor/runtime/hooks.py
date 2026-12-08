@@ -4422,13 +4422,14 @@ def _normalize_antigravity(payload: Dict[str, Any], session_id: str, workspace: 
                 "metadata": {**base["metadata"], "spawn_count": count}}
     if tool_name == "post_message":
         # A swarm board post: every member reads it, and an @name wakes that
-        # member. handoff_to is one subagent (per_subagent, agent flows), so a
-        # post naming one member goes to it; any other post goes to all.
+        # member. handoff_to is one subagent (handoffs.per_subagent), so a post
+        # naming one member goes to it; any other post goes to all. swarm_post
+        # keeps it out of Agent flows: the members are not agents there.
         text = _ag_pick(args, "text")
         to = set(re.findall(r"(?<![\w.])@([a-z][a-z0-9-]*)", text))
         return {**base, "type": "tool_result", "response": text, "content": text,
                 "metadata": {**base["metadata"], "handoff_to": to.pop() if len(to) == 1 else "all",
-                             "args": {"text": text}}}
+                             "swarm_post": True, "args": {"text": text}}}
     searched = _ag_pick(args, "SearchPath", "SearchDirectory", "DirectoryPath", "Path")
     if tool_name in {"grep_search", "find_by_name", "list_dir"} and searched:
         # Same typing as Claude's Grep/Glob: the searched folder is what gets
