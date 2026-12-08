@@ -51,6 +51,7 @@ assets/*
 !assets/readme-demo.gif
 !assets/prismor-modes.png
 !assets/session-flow.png
+!assets/agents/
 experiments/*
 .agents/*node_modules/
 node_modules/
