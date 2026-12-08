@@ -87,9 +87,15 @@ def parent_session(agent: str, payload: Dict[str, Any]) -> Optional[str]:
     environment. Claude Code then gives its hooks its own id instead, so the
     inherited one is read from the environment Claude was started with, which
     only Linux exposes. Codex writes a spawned thread's parent in its transcript's
-    first line. A Claude subagent runs in its parent's own session, so it is
+    first line, and an Antigravity /swarm worker its coordinator in its
+    message folder. A Claude subagent runs in its parent's own session, so it is
     ``subagent_id`` that tells it apart, not this."""
     own = str(payload.get("session_id") or payload.get("sessionId") or "")
+    if agent == "antigravity":
+        from prismor.runtime.hooks import ag_swarm_link
+        link = ag_swarm_link(payload)  # a /swarm worker: its coordinator
+        if link:
+            return link[0]
     if agent == "codex":
         try:
             with open(str(payload.get("transcript_path") or ""), encoding="utf-8") as fh:

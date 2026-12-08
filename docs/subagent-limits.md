@@ -32,6 +32,13 @@ the number the new subagent would get.
 
 - **Claude Code:** the sixth `Agent`/`Task` launch is blocked, so the subagent
   never starts. The first five keep working.
+- **Antigravity:** `invoke_subagent` and a `/swarm` coordinator's
+  `swarm add` are launches. A `swarm add` that starts several workers (`n`
+  copies, or one per entry in `tasks`) takes that many numbers and reads the
+  last one, so `n: 50` under a cap of five is blocked whole. Each worker
+  runs as its own conversation and is a subagent of the coordinator:
+  `subagent.type` is its swarm name (`reader`), its age counts from its
+  first call, and the dashboard shows the coordinator under "Started from".
 - **Codex and the SDK adapters:** there is no separate launch call, so a
   subagent gets its number when it first acts. Every call from the sixth
   subagent is blocked; the first five are unaffected.

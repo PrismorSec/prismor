@@ -2,6 +2,7 @@
 upstream docs/source 2026-11-03), so the command, path, URL or MCP name that
 policy screens is never empty."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -174,6 +175,33 @@ class TestSubagentsAndMisc(unittest.TestCase):
                          ("subagent_spawn", "audit the repo", "self", "Auditor"))
         ev = _normalize_antigravity({"toolCall": {"name": "invoke_subagent", "args": {"Other": 1}}}, "s", WS)
         self.assertEqual(ev["type"], "tool_result")
+
+    def test_antigravity_swarm_add_is_a_spawn_of_every_worker(self):
+        from prismor.runtime.hooks import _normalize_antigravity
+        def ev(args):
+            return _normalize_antigravity({"toolCall": {"name": "swarm", "args": args}}, "s", WS)
+        one = ev({"action": "add", "name": "parser", "brief": "own parser.rs", "workspace": "share"})
+        self.assertEqual((one["type"], one["subagent_type"], one["prompt"], one["metadata"]["spawn_count"]),
+                         ("subagent_spawn", "parser", "own parser.rs", 1))
+        sharded = ev({"action": "add", "name": "crawl", "brief": "shared", "tasks": ["a.com", "b.com"]})
+        self.assertEqual((sharded["prompt"], sharded["metadata"]["spawn_count"]), ("shared\na.com\nb.com", 2))
+        self.assertEqual(ev({"action": "add", "name": "pool", "n": 5, "brief": "x"})["metadata"]["spawn_count"], 5)
+        self.assertEqual(ev({"action": "add", "name": "w", "n": True, "brief": "x"})["metadata"]["spawn_count"], 1)
+        status = ev({"action": "status"})
+        self.assertEqual((status["type"], status["metadata"]["unmapped_tool"]), ("tool_result", "swarm"))
+        # the call alone is scanned and shown, not agy's bookkeeping or the user's last prompt
+        self.assertEqual(json.loads(status["response"]), {"name": "swarm", "args": {"action": "status"}})
+
+    def test_antigravity_board_post_is_a_handoff_to_who_it_names(self):
+        from prismor.runtime.hooks import _normalize_antigravity
+        def ev(text):
+            return _normalize_antigravity({"toolCall": {"name": "post_message", "args": {"text": text}}}, "s", WS)
+        named = ev("@verifier check #4; mail ops@example.com")
+        self.assertEqual((named["type"], named["metadata"]["handoff_to"], named["response"]),
+                         ("tool_result", "verifier", "@verifier check #4; mail ops@example.com"))
+        self.assertEqual(named["content"], named["response"])  # the console shows content
+        self.assertEqual(ev("@verifier check #4, then @parser fix it")["metadata"]["handoff_to"], "all")
+        self.assertEqual(ev("[done] all green")["metadata"]["handoff_to"], "all")
 
     def test_antigravity_search_tools_screen_the_folder(self):
         from prismor.runtime.hooks import _normalize_antigravity

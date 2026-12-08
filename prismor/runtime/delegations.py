@@ -71,7 +71,7 @@ def _spawn_key(event: Dict[str, Any]) -> Optional[str]:
 
 
 def _number(recs: List[Dict[str, Any]], kind: str, parent: str) -> int:
-    return 1 + sum(r.get("kind") == kind and r.get("parent") == parent for r in recs)
+    return 1 + sum(int(r.get("count") or 1) for r in recs if r.get("kind") == kind and r.get("parent") == parent)
 
 
 def stamp(event: Dict[str, Any], agent_name: str, session_id: str, *, reserve: bool = True) -> None:
@@ -105,8 +105,12 @@ def stamp(event: Dict[str, Any], agent_name: str, session_id: str, *, reserve: b
                 if mine is not None:
                     meta.setdefault("subagent_number", mine.get("number", 1))
                     return
+                # A call that launches several (agy `swarm add` with n or tasks)
+                # takes that many numbers; the call reads the last one.
+                count = max(1, int(meta.get("spawn_count") or 1))
                 line = {"kind": "spawn", "key": key, "type": str(event.get("subagent_type") or ""),
-                        "parent": agent_name, "number": _number(recs, "spawn", agent_name)}
+                        "parent": agent_name, "number": _number(recs, "spawn", agent_name) + count - 1,
+                        **({"count": count} if count > 1 else {})}
             meta.setdefault("subagent_number", line["number"])
             if not reserve:
                 return

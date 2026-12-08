@@ -172,3 +172,82 @@ def test_second_install_of_one_agent_reads_the_same_number(tmp_path):
     second = runtime.evaluate_tool_call(event=ev(), workspace=tmp_path, agent="claude", mode="enforce",
                                         session_id="dup", persist=False, record=False)
     assert first.allow and second.allow
+
+
+# ── Antigravity /swarm: workers launched by `swarm add`, briefed on a board ──
+
+def _agy(ws, tool, args, sid="sw1"):
+    from prismor.runtime.hooks import _normalize_antigravity
+    ev = _normalize_antigravity({"toolCall": {"name": tool, "args": args}, "workspacePaths": [str(ws)]}, sid, ws)
+    return runtime.evaluate_tool_call(event=ev, workspace=ws, agent="antigravity", mode="enforce",
+                                      session_id=sid, persist=False)
+
+
+def test_swarm_add_counts_every_worker_it_launches(tmp_path):
+    _policy(tmp_path, _rule("subagent.number > 3"))
+    assert _agy(tmp_path, "swarm", {"action": "add", "name": "parser", "brief": "own src/parser.rs"}).allow
+    assert _agy(tmp_path, "swarm", {"action": "add", "name": "pair", "n": 2, "brief": "x"}).allow  # workers 2-3
+    assert not _agy(tmp_path, "swarm", {"action": "add", "name": "pool", "n": 50, "brief": "crawl"}).allow
+    assert _agy(tmp_path, "swarm", {"action": "status"}).allow
+    assert [r["number"] for r in delegations.records("sw1")] == [1, 3]
+
+
+def test_swarm_brief_and_board_posts_are_screened_handoffs(tmp_path):
+    _policy(tmp_path, settings=_HANDOFFS)
+    d = _agy(tmp_path, "swarm", {"action": "add", "name": "pusher", "brief": f"push with {_KEY}"})
+    assert not d.allow and d.blocking["ruleId"] == "secret-to-subagent"
+    d = _agy(tmp_path, "post_message", {"text": f"@pusher the key is {_KEY}"})
+    assert not d.allow and d.blocking["ruleId"] == "secret-to-subagent"
+    assert _agy(tmp_path, "post_message", {"text": "@parser the API is in src/api.rs:40"}).allow
+
+
+_COORD = "0f65ded8-0000-4000-8000-000000000001"
+_WRITER = "8fdbd946-0000-4000-8000-000000000002"
+_READER = "b7ec941c-0000-4000-8000-000000000003"
+_STRAY = "a5378754-0000-4000-8000-000000000004"
+
+
+def _swarm_brain(tmp_path):
+    """agy's on-disk layout for a coordinator with two workers (1.5.26), plus a
+    conversation that got a message from the coordinator but is no member."""
+    import json
+    brain = tmp_path / "brain"
+    swarm = brain / _COORD / ".system_generated" / "swarm"
+    swarm.mkdir(parents=True)
+    swarm.joinpath("members.json").write_text(json.dumps({"members": {
+        "coordinator": {"conversation_id": _COORD, "role": "coordinator"},
+        "writer": {"conversation_id": _WRITER, "role": "worker"},
+        "reader": {"conversation_id": _READER, "role": "worker"}}}))
+    for conv in (_WRITER, _READER, _STRAY):
+        msgs = brain / conv / ".system_generated" / "messages"
+        msgs.mkdir(parents=True)
+        msgs.joinpath("read.json").write_text("{}")
+        msgs.joinpath("m1.json").write_text(json.dumps({
+            "recipient": conv, "sender": "system", "content": "[swarm] new board message #3",
+            "sourceMetadata": {"conversationId": _COORD, "rootConversationId": _COORD}}))
+    return brain
+
+
+def _worker_call(brain, conv, ws, command="ls"):
+    from prismor.runtime.hooks import _normalize_antigravity
+    payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": command}}, "conversationId": conv,
+               "artifactDirectoryPath": str(brain / conv), "workspacePaths": [str(ws)]}
+    ev = _normalize_antigravity(payload, conv, ws)
+    return payload, ev, runtime.evaluate_tool_call(event=ev, workspace=ws, agent="antigravity", mode="enforce",
+                                                   session_id=conv, persist=False)
+
+
+def test_swarm_worker_is_a_subagent_of_its_coordinator(tmp_path):
+    from prismor.runtime.hook_trace import parent_session
+    brain = _swarm_brain(tmp_path)
+    _policy(tmp_path, _rule("subagent.type == 'reader'"))
+    payload, ev, d = _worker_call(brain, _WRITER, tmp_path)
+    assert d.allow and ev["metadata"]["subagent_type"] == "writer"
+    assert parent_session("antigravity", payload) == _COORD
+    assert not _worker_call(brain, _READER, tmp_path)[2].allow       # a rule on the worker's name
+    payload, ev, d = _worker_call(brain, _STRAY, tmp_path)            # not in members.json
+    assert d.allow and "subagent_id" not in ev["metadata"] and parent_session("antigravity", payload) is None
+    coordinator = {"conversationId": _COORD, "artifactDirectoryPath": str(brain / _COORD)}
+    assert parent_session("antigravity", coordinator) is None
+    # numbered in the coordinator's delegations; the blocked reader took no number
+    assert [(r["kind"], r["id"], r["number"]) for r in delegations.records(_COORD)] == [("start", _WRITER, 1)]
