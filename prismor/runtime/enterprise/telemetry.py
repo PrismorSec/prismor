@@ -33,6 +33,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from prismor.runtime.inline_images import strip_images
+
 SCHEMA = "prismor.runtime.telemetry.v1"
 
 # Finding/event fields that may contain user-controlled free text. In redacted
@@ -423,10 +425,13 @@ def build_record(
             # Structured evidence (memory-integrity findings) has no command;
             # the file path is what the console shows instead.
             detail["path"] = scrub(ev["path"], scrubbers)
+        # Image bytes never leave the device: the console reads "[image: png,
+        # 84 KB]", and a screenshot no longer pushes the whole detail past the
+        # server's 16 KB cap (it drops oversized detail outright).
         for fld in _SENSITIVE_EVENT_FIELDS:
             val = event.get(fld)
             if isinstance(val, str) and val:
-                detail[fld] = scrub(val, scrubbers)
+                detail[fld] = scrub(strip_images(val, keep=False)[0], scrubbers)
         if detail:
             record["detail"] = detail
 
@@ -439,7 +444,7 @@ def build_record(
         for key in ("arguments", "result"):
             val = _payload.get(key)
             if isinstance(val, str) and val:
-                detail[key] = scrub(val[:LOG_PAYLOAD_MAX], scrubbers)
+                detail[key] = scrub(strip_images(val, keep=False)[0][:LOG_PAYLOAD_MAX], scrubbers)
         record["redacted"] = False
 
     return record
