@@ -204,6 +204,9 @@ def supports_rewrite(agent: str, payload: Optional[Mapping[str, Any]] = None) ->
     key = _PAYLOAD_GATED_REWRITE.get(str(agent or ""))
     if key and not (payload or {}).get(key):
         return False
+    # Claude Code blocks a skill's injected shell command on any updatedInput.
+    if (payload or {}).get("hook_event_name") == "PreSkillShellCommand":
+        return False
     return bool(_rewrite_mode(caps_for(agent)))
 
 

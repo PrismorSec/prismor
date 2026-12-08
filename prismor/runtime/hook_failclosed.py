@@ -30,6 +30,21 @@ def _pass_code(agent: str) -> int:
     return 0 if agent == "antigravity" else 1
 
 
+def copilot_decision(decision: str, reason: str, event: str = "PreToolUse") -> str:
+    """Copilot's hook verdict line, honored by every host that loads the file.
+
+    Copilot CLI reads the flat keys. VS Code agent mode also loads
+    ``~/.copilot/hooks/`` and ``.github/hooks/``, and its Local harness reads
+    only ``hookSpecificOutput`` (microsoft/vscode @ 5b37b7c, chatHookService.ts),
+    so a flat-only deny there let the tool run.
+    """
+    return json.dumps({
+        "permissionDecision": decision, "permissionDecisionReason": reason,
+        "hookSpecificOutput": {"hookEventName": event, "permissionDecision": decision,
+                               "permissionDecisionReason": reason},
+    }) + "\n"
+
+
 def _org_enforces(agent: str) -> bool:
     """Does the org policy force enforce over this hook's ``--mode observe``?
 
@@ -90,7 +105,7 @@ def handle_crash(rest: List[str], crash: BaseException, data: Optional[str] = No
     sys.stderr.write(reason + "\n")
     codex_windows = agent == "codex" and os.name == "nt"
     if agent == "copilot":
-        sys.stdout.write(json.dumps({"permissionDecision": "deny", "permissionDecisionReason": reason}) + "\n")
+        sys.stdout.write(copilot_decision("deny", reason))
     elif agent == "qwen" or codex_windows:
         # Codex on Windows reports exit 2 as 1 through powershell; the JSON
         # deny with exit 0 is what it honors there.

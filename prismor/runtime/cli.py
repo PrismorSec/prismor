@@ -2009,6 +2009,12 @@ def _cmd_install_hooks(args: argparse.Namespace, workspace: Path, repo_root: Pat
         _cp_line = copilot_trust_line(workspace)
         if _cp_line:
             print(f"  {_cp_line}")
+        if args.scope == "project" and not getattr(args, "portable", False):
+            # The Copilot cloud agent runs a committed .github/hooks/*.json in
+            # its own sandbox, where this machine's interpreter path is absent.
+            print("  .github/hooks/prismor.json points at this machine's Python. Do not commit it: "
+                  "the Copilot cloud agent would run it where that path does not exist. "
+                  "For a committed copy, run install-hooks --portable.")
     _warn_other_scope_hooks(workspace, args.scope, [item["agent"] for item in results], installed=True)
     return
 
