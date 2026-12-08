@@ -2339,6 +2339,8 @@ _VALID_SESSION_SORTS: Dict[str, str] = {
     "startedAt": "started_at",
     "updatedAt": "updated_at",
 }
+# Sorted as numbers: NULL counts as 0, never "" (mixing "" with ints breaks the sort).
+_NUMERIC_SESSION_SORTS = frozenset({"risk_score", "findings_count"})
 
 # An idle MCP gateway startup handshake: an ``mcp-gateway`` session with zero
 # findings whose recorded events are *only* ``mcp__*__connect`` network checks
@@ -2427,7 +2429,7 @@ def get_sessions_page(
                     "startedAtAbs": _absolute_time_store(row["started_at"] or ""),
                     "updatedAt": _relative_time_store(row["updated_at"]) if row["updated_at"] else "",
                     "updatedAtAbs": _absolute_time_store(row["updated_at"] or ""),
-                    "_sortRaw": row[sort_col] or "",
+                    "_sortRaw": row[sort_col] or (0 if sort_col in _NUMERIC_SESSION_SORTS else ""),
                     "_updatedRaw": row["updated_at"] or "",
                     "isMcpHandshake": bool(row["is_mcp_handshake"]),
                     "workspace": workspace_path,
@@ -2469,7 +2471,7 @@ def get_sessions_page(
     if not include_mcp_handshakes:
         rows = [r for r in rows if not r["isMcpHandshake"]]
 
-    rows.sort(key=lambda x: x["_sortRaw"] or "", reverse=reverse)
+    rows.sort(key=lambda x: x["_sortRaw"], reverse=reverse)
     total = len(rows)
     limit = max(1, min(limit, 200))
     pages = max(1, (total + limit - 1) // limit)
