@@ -89,7 +89,9 @@ enforce mode.
 ## Handing data to a subagent
 
 `handoffs` screens what an agent hands a subagent: a Claude Code launch prompt,
-an agent used as a tool, an ADK `AgentTool`. Each data class gets an action,
+an agent used as a tool, an ADK `AgentTool`, an Antigravity `/swarm` worker's
+brief or a post to the swarm board (a post that `@name`s one member goes to
+that member; any other post goes to `all`). Each data class gets an action,
 with overrides by subagent type:
 
 ```yaml

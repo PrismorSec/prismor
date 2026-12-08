@@ -23,6 +23,13 @@ READ_ONLY_TOOLS = {"Read", "Grep", "Glob", "LS", "view", "read", "read_file", "g
 _JSON_DENY_EXIT0 = ("copilot", "qwen", "antigravity")
 
 
+def _pass_code(agent: str) -> int:
+    """Exit code that lets an unscreened call through. Most hosts run the tool
+    on exit 1; the Antigravity app refuses every call on it (seen live 12-08,
+    while the agy CLI runs it), and both run on exit 0 with nothing printed."""
+    return 0 if agent == "antigravity" else 1
+
+
 def _org_enforces(agent: str) -> bool:
     """Does the org policy force enforce over this hook's ``--mode observe``?
 
@@ -75,7 +82,7 @@ def handle_crash(rest: List[str], crash: BaseException, data: Optional[str] = No
         # Observe, a read, or not a pre-tool event: denying here would swallow
         # a prompt or loop a Stop hook ("keep going") forever.
         sys.stderr.write(msg + "this call was not screened.\n")
-        raise SystemExit(1)
+        raise SystemExit(_pass_code(agent))
     fix = ("Shorten the command or payload, or raise PRISMOR_HOOK_BUDGET_MS. "
            "`prismor query` on hook_timings shows which stage was slow."
            if isinstance(crash, TimeoutError) else "Reinstall or upgrade prismor to fix it.")
