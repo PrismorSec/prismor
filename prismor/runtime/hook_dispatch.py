@@ -77,7 +77,8 @@ def _hook_deny(agent: str, reason: str) -> None:
     """
     reason = reason.strip()
     if agent == "copilot":
-        sys.stdout.write(json.dumps({"permissionDecision": "deny", "permissionDecisionReason": reason}) + "\n")
+        from prismor.runtime.hook_failclosed import copilot_decision
+        sys.stdout.write(copilot_decision("deny", reason))
         raise SystemExit(0)
     if agent in ("qwen", "muse") or (agent == "codex" and os.name == "nt"):
         # Codex on Windows: powershell turns exit 2 into 1, which Codex ignores.
@@ -1261,10 +1262,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
                 }) + "\n")
                 return
             if args.agent == "copilot":
-                sys.stdout.write(json.dumps({
-                    "permissionDecision": "ask",
-                    "permissionDecisionReason": reason,
-                }) + "\n")
+                sys.stdout.write(_hook_failclosed.copilot_decision("ask", reason))
                 return
             if args.agent == "antigravity":
                 # force_ask ignores Antigravity's "Always Allow" cache, so a
@@ -1356,8 +1354,9 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
         # call proceeds.
         if blocking is not None:
             if args.agent == "copilot":
-                # Copilot CLI reads permissionDecision from stdout; exit 2 is ignored.
-                sys.stdout.write(json.dumps({"permissionDecision": "deny", "permissionDecisionReason": reason}) + "\n")
+                # Copilot CLI reads permissionDecision from stdout; exit 2 is
+                # ignored. The nested copy is for VS Code's Local harness.
+                sys.stdout.write(_hook_failclosed.copilot_decision("deny", reason, _hook_event or "PreToolUse"))
             elif args.agent in ("qwen", "muse"):
                 # Muse Code validates the same nested shape (and rejects a
                 # deny without a non-empty permissionDecisionReason).
@@ -1554,8 +1553,11 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             if _sandbox_strict and (not _sandbox_cmd.strip() or _sandbox._PURE_CD.fullmatch(_sandbox_cmd)
                                     or _sandbox.is_exempt(_sandbox_cmd)):
                 _sandbox_strict = False   # touches nothing / read-only prismor: runs as is
+            # decloak.sh hooks PreToolUse only: a skill's injected command
+            # never reaches it, so it cannot do the sandbox wrap.
+            _skill_shell = _agent_event == "PreSkillShellCommand"
             _decloak_fresh = args.agent == "claude" and _sandbox.decloak_saw_runner(_sandbox_root)
-            _decloak_wraps = (args.agent == "claude"
+            _decloak_wraps = (args.agent == "claude" and not _skill_shell
                               and _sandbox.hand_off_to_decloak(_sandbox_root, _sandbox_on))
             if _sandbox_strict and not _sandbox.supported():
                 _sandbox_gap = f"there is no OS sandbox for {sys.platform}"
@@ -1564,7 +1566,9 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
                                 "hook may not have wrapped this call. Run the command again")
             elif (_sandbox_strict and not _decloak_wraps and not _hook_caps.supports_rewrite(args.agent, payload)
                   and not _sandbox.outer_trusted(_sandbox_cfg)):
-                _sandbox_gap = (f"{args.agent} hooks cannot rewrite a command to run it inside "
+                _sandbox_gap = ("a skill's shell command cannot be rewritten to run inside the sandbox"
+                                if _skill_shell else
+                                f"{args.agent} hooks cannot rewrite a command to run it inside "
                                 "the sandbox")
             if _sandbox_on and not _decloak_wraps and _hook_caps.supports_rewrite(args.agent, payload):
                 update = _hook_caps.rewrite_output(args.agent, _sandbox.claude_updated_input(

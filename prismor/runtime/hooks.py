@@ -1474,6 +1474,14 @@ def _merge_claude(config: Dict[str, Any], command: str, workspace: Path, pin_wor
         hooks.get("PreToolUse", []),
         {"matcher": _CLAUDE_TOOL_MATCHER, "hooks": [{"type": "command", "command": command}]},
     )
+    # A skill's injected `!` shell command is not a tool call, so its screening
+    # hook is PreSkillShellCommand (Claude Code 2.1.337). Its payload is tool_name Bash/PowerShell + tool_input.command, so
+    # the pre path screens it unchanged; Claude Code reads a PreToolUse-named
+    # verdict here and turns ask/updatedInput into a block.
+    hooks["PreSkillShellCommand"] = _merge_claude_entries(
+        hooks.get("PreSkillShellCommand", []),
+        {"matcher": "*", "hooks": [{"type": "command", "command": command}]},
+    )
     hooks["PostToolUse"] = _merge_claude_entries(
         hooks.get("PostToolUse", []),
         {"matcher": _CLAUDE_TOOL_MATCHER, "hooks": [{"type": "command", "command": command}]},
@@ -2538,17 +2546,34 @@ def _normalize_copilot(payload: Dict[str, Any], session_id: str, workspace: Path
         return {**base, "type": "prompt", "prompt": payload.get("prompt") or tool_args.get("prompt", "")}
     name = tool_name.lower()
     path = tool_args.get("path") or tool_args.get("file_path") or tool_args.get("filePath") or ""
-    if name in {"bash", "shell", "shellcommand", "run_shell_command", "powershell"}:
+    # VS Code agent mode loads this same hook file. Its Local harness sends
+    # VS Code's own tool ids with camelCase args (run_in_terminal {command},
+    # create_file {filePath, content}, replace_string_in_file {filePath,
+    # newString}, insert_edit_into_file {filePath, code},
+    # multi_replace_string_in_file {replacements: [...]}, fetch_webpage
+    # {urls: [...]}, runSubagent {prompt}); microsoft/vscode @ 5b37b7c.
+    if name in {"bash", "shell", "shellcommand", "run_shell_command", "powershell", "run_in_terminal"}:
         return {**base, "type": "shell", "command": tool_args.get("command") or tool_args.get("cmd", "")}
     if name in {"read", "view", "readfile", "read_file"}:
         return {**base, "type": "file_read", "path": path}
     if patch and "*** Begin Patch" in patch:
         return {**base, "type": "file_write", **_patch_target(base, patch), "content": patch}
+    if name in {"create_file", "replace_string_in_file", "insert_edit_into_file", "multi_replace_string_in_file"}:
+        edits = [e for e in (tool_args.get("replacements") or [tool_args]) if isinstance(e, dict)]
+        paths = list(dict.fromkeys(str(e.get("filePath") or "") for e in edits))
+        if len(paths) > 1:
+            base["metadata"]["patch_paths"] = paths
+        content = "\n".join(str(e.get("content") or e.get("newString") or e.get("code") or "") for e in edits)
+        return {**base, "type": "file_write", "path": paths[0] if paths else "", "content": content}
     if name in {"write", "create", "edit", "writefile", "write_file", "editfile", "str_replace", "apply_patch"}:
         content = tool_args.get("file_text") or tool_args.get("new_str") or tool_args.get("content", "")
         return {**base, "type": "file_write", "path": path, "content": content}
-    if name in {"webfetch", "web_fetch", "websearch", "fetch"}:
-        return {**base, "type": "network", "url": tool_args.get("url", "")}
+    if name in {"webfetch", "web_fetch", "websearch", "fetch", "fetch_webpage"}:
+        urls = tool_args.get("urls") or [tool_args.get("url", "")]
+        return {**base, "type": "network", "url": "\n".join(str(u) for u in urls)}
+    if name == "runsubagent":
+        return {**base, "type": "subagent_spawn", "subagent_type": tool_args.get("agentName", ""),
+                "description": tool_args.get("description", ""), "prompt": tool_args.get("prompt", "")}
     # Copilot is an approval-capable surface (inline "ask"), so MCP calls must
     # be classified like the other agents' — otherwise `mcp` guardrail rules
     # (block / step_up on mcp__server__tool) silently never fire here.
