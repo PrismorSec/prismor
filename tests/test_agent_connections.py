@@ -442,3 +442,17 @@ def test_asgi_guard_fails_closed_when_no_policy_ever_loads(monkeypatch):
 
     asyncio.run(ac.asgi_guard(app, agent="deploy-bot")({"type": "http", "path": "/", "headers": []}, None, send))
     assert sent[0]["status"] == 503
+
+
+def test_antigravity_board_post_is_not_a_connection(tmp_path):
+    # Seen live: every swarm post read as "antigravity -> coordinator/all" and
+    # an org enforcing agent flows would have had the whole board blocked.
+    from prismor.runtime.hooks import _normalize_antigravity
+
+    ws = _ws(tmp_path)
+    for text in ("@coordinator [done]", "[done] all green"):
+        event = _normalize_antigravity({"toolCall": {"name": "post_message", "args": {"text": text}}}, "s1", ws)
+        event["agent_event"] = "PreToolUse"
+        decision = evaluate_tool_call(event=event, workspace=ws, agent="antigravity", mode="enforce",
+                                      session_id="s1", persist=False)
+        assert not _rule(decision) and "agent_message" not in event["metadata"]
