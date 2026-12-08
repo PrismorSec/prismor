@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### Changed
+- **`prismor analyze` no longer calls the LLM judge unless you pass `--semantic`.** It made a model call per uncertain event and did not finish in three minutes on an 800-event session. Heuristics and rules still run. A CI job that relies on judge findings in `--sarif` output needs the flag.
+
+### Fixed
+- **A judge timeout no longer prints the judge's prompt.** The error showed the whole command line, including the text being judged; it now says "timed out after 20s".
+- **`rca`, `friction` and `session --changes` include subagent work.** They read only the main transcript, so a fan-out session could show a small fraction of its calls.
+- **`friction` no longer counts reading an old log as a failure,** treats auto-mode denials as denials, and says when it looked at only the newest 40 sessions.
+
 ## [1.86.0] — 2026-12-07
 
 ### Fixed

@@ -1828,7 +1828,12 @@ def _cmd_analyze(args: argparse.Namespace, workspace: Path, repo_root: Path, **_
             print(_color("[analyze]", _CYAN) + f" No events in session {sessions[0]['sessionId']}")
             return
 
-    result = analyze_events(events, repo_root=repo_root, workspace=workspace)
+    # The judge is a model call per uncertain event: over three minutes on an
+    # 800-event session. Off unless asked, like analyze-history.
+    from contextlib import nullcontext
+    from prismor.runtime.semantic_guard_v2 import judge_deadline
+    with nullcontext() if getattr(args, "semantic", False) else judge_deadline(0):
+        result = analyze_events(events, repo_root=repo_root, workspace=workspace)
     if getattr(args, "sarif", False):
         print(json.dumps(format_sarif(result, workspace=workspace), indent=2))
     else:
@@ -4175,6 +4180,8 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--workspace", help="Workspace path")
     analyze.add_argument("--json", action="store_true", help="Output raw JSON")
     analyze.add_argument("--sarif", action="store_true", help="Output SARIF 2.1.0 format")
+    analyze.add_argument("--semantic", action="store_true",
+                         help="Also ask the LLM judge about uncertain events (off by default: one model call each)")
 
     # ── analyze-history ────────────────────────────────────────────────
     history = subparsers.add_parser(

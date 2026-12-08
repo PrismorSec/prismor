@@ -487,6 +487,7 @@ prismor cloak run -- <command>                  # Codex-safe decloak + execute +
 
 # CI/export
 prismor analyze --json                          # output most recent session as JSON
+prismor analyze --semantic                      # also ask the LLM judge (off by default: slow on long sessions)
 prismor analyze --sarif                         # output most recent session as SARIF
 prismor analyze --input session.jsonl --sarif   # analyze a specific JSONL file
 ```

@@ -88,7 +88,26 @@ _OUTPUT_FAIL = re.compile(
 # pytest puts the cause of a failure or collection error on an `E   ...Error:` line.
 _PYTEST_CAUSE = re.compile(r"^E\s+(\w+(?:Error|Exception)\b.*)$", re.M)
 _DENIAL = re.compile(r"(Error: )?(Blocked|\S+ hook error|Permission to use|The user doesn't want|"
+                     r"Permission for this action (?:was|has been) denied|The server-side auto mode classifier|"
                      r"Prismor|Hook PreToolUse)", re.I)
+
+
+_READERS = frozenset("cat head tail grep egrep rg sed awk less more wc ls find jq cut sort uniq tr nl "
+                     "stat echo printf cd true".split())
+
+
+def _only_reads(cmd: str) -> bool:
+    """`tail -6 old.log`: a failure line it prints is the log's, not this call's."""
+    # ponytail: a failure seen only by reading a background task's output file is
+    # now missed, and a `$(...)` still reads as a run. Parse the shell if it matters.
+    bare = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "_", cmd)  # a `|` inside quotes is not a pipe
+    for step in re.split(r"&&|\|\||;|\||\n", bare):
+        words = [w for w in step.split() if not re.fullmatch(r"\w+=\S*", w)]
+        if not words or words[0] in _READERS:
+            continue
+        if words[0] != "git" or words[1:2] not in (["log"], ["show"], ["diff"], ["grep"]):
+            return False
+    return True
 
 
 def _db() -> Optional[sqlite3.Connection]:
@@ -210,7 +229,7 @@ def _from_transcript(path: str, skip: frozenset = frozenset()) -> Tuple[List[Dic
                     if item.get("is_error") in (True, "True", "true"):
                         call["error"] = body or "error"
                         call["denied"] = bool(rec.get("toolDenialKind")) or bool(_DENIAL.match(_error_line(body)))
-                    elif call["tool"] == "Bash":
+                    elif call["tool"] == "Bash" and not _only_reads(str(call["input"].get("command") or "")):
                         hit = _OUTPUT_FAIL.search(body)
                         if hit:
                             # The summary line names the cause, except for a traceback, whose cause is last.
@@ -269,7 +288,9 @@ def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[s
         if body is None:
             continue
         call["result"] = body
-        hit = _OUTPUT_FAIL.search(body) if call["type"] == "shell" and not call["denied"] else None
+        ran = call["type"] == "shell" and not call["denied"] \
+            and not _only_reads(str(call["input"].get("command") or call["detail"]))
+        hit = _OUTPUT_FAIL.search(body) if ran else None
         if hit:
             call["error"] = body[hit.start():]
     return calls, {"branch": "", "prompts": prompts, "outcomes": bool(results)}
@@ -287,7 +308,16 @@ def session_calls(session_id: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]
         transcript = _transcript_path(conn, session_id)
         if transcript:
             kin = lineage(transcript)
-            calls, meta = _from_transcript(transcript, frozenset(kin.pop("inherited", ())))
+            skip = frozenset(kin.pop("inherited", ()))
+            calls, meta = _from_transcript(transcript, skip)
+            # Subagents write their own transcripts; without them most of a
+            # fan-out session is invisible. Their prompts are not the user's.
+            seen = {c["id"] for c in calls}  # a forked subagent repeats its parent's calls
+            for sub in sorted(Path(transcript).with_suffix("").glob("subagents/**/*.jsonl")):
+                for c in _from_transcript(str(sub), skip)[0]:
+                    if c["id"] not in seen:
+                        seen.add(c["id"])
+                        calls.append({**c, "agent": sub.stem})
             kin.update(spawn)
             if kin:
                 meta["lineage"] = kin
@@ -395,11 +425,12 @@ def rca(session_id: str) -> Dict[str, Any]:
     failed = [c for c in calls if c["error"] and not c["denied"]]
     denied = [c for c in calls if c["denied"]]
 
-    by_detail: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+    # Per agent: three parallel subagents failing once each is not one retrying.
+    by_detail: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
     for c in failed:
-        by_detail[(c["tool"], c["detail"])].append(c)
+        by_detail[(c.get("agent", ""), c["tool"], c["detail"])].append(c)
     loops = []
-    for (tool, detail), group in by_detail.items():
+    for (_, tool, detail), group in by_detail.items():
         if len(group) >= LOOP_MIN:
             loops.append({"tool": tool, "detail": detail, "count": len(group),
                           "first": group[0]["ts"], "last": group[-1]["ts"],
@@ -753,9 +784,10 @@ def friction(workspace: Optional[str] = None, days: int = 14, max_sessions: int 
         sids = [r[0] for r in conn.execute(
             "SELECT session_id FROM sessions WHERE updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
             "AND (? IS NULL OR workspace_path = ?) ORDER BY updated_at DESC LIMIT ?",
-            (f"-{int(days)} days", workspace, workspace, max_sessions))]
+            (f"-{int(days)} days", workspace, workspace, max_sessions + 1))]
     finally:
         conn.close()
+    capped, sids = len(sids) > max_sessions, sids[:max_sessions]
     # ponytail: re-reads up to max_sessions transcripts per call; cache per (path, mtime) if the card gets slow.
     groups: Dict[str, Dict[str, Any]] = {}
     for sid in sids:
@@ -778,7 +810,7 @@ def friction(workspace: Optional[str] = None, days: int = 14, max_sessions: int 
                          "sessions": len(g["sessions"]), "error": err,
                          "agentsMd": f"- `{g['command']}` has failed in {len(g['sessions'])} sessions: {_clip(err, 160)}"})
     patterns.sort(key=lambda p: (-p["sessions"], -p["failures"]))
-    return _redact({"days": days, "sessions": len(sids), "patterns": patterns[:25]})
+    return _redact({"days": days, "sessions": len(sids), "capped": capped, "patterns": patterns[:25]})
 
 
 def on_failure(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -893,7 +925,9 @@ def format_blame(r: Dict[str, Any]) -> str:
 def format_friction(r: Dict[str, Any]) -> str:
     if not r["patterns"]:
         return f"No failure repeated across the last {r['sessions']} sessions ({r['days']} days)."
-    out = [f"Recurring failures, last {r['days']} days ({r['sessions']} sessions). Paste into AGENTS.md:", ""]
+    window = (f"newest {r['sessions']} sessions of the last {r['days']} days" if r.get("capped")
+              else f"last {r['days']} days ({r['sessions']} sessions)")
+    out = [f"Recurring failures, {window}. Paste into AGENTS.md:", ""]
     return "\n".join(out + [p["agentsMd"] for p in r["patterns"]])
 
 
