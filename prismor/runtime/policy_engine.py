@@ -169,6 +169,7 @@ def _local_jurisdiction(rule_id: str) -> bool:
 # (vault/secret paths, /etc/sudoers, urllib fetches) stay out: Python really
 # does open those. See shell_context.is_inert_script_literal.
 _SHELL_SYNTAX_RULE_IDS = frozenset({
+    "docker-push",
     "destructive-command",
     "dos-resource-exhaustion",
     "remote-execution",
