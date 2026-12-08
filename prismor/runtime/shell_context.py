@@ -1009,6 +1009,36 @@ def is_inert_script_literal(command: str, match_start: int, match_end: int) -> b
     return False
 
 
+def is_inert_python_c_literal(command: str, match_start: int, match_end: int) -> bool:
+    """The ``python3 -c '<code>'`` form of :func:`is_inert_script_literal`:
+    the match lies in a string literal of a single-quoted ``-c`` payload whose
+    code has no process/exec primitive, and nothing outside it -- a pipe, a
+    redirect, a shell or runner -- could run what it prints. ``node -e`` and
+    friends have no tokenizer here, so they stay live."""
+    for start, end, is_payload, closed in quoted_spans(command):
+        if not (start < match_start and match_end <= end):
+            continue
+        if not (closed and is_payload) or command[start] != "'":
+            return False
+        before = command[:start].split()
+        if len(before) < 2 or before[-1] != "-c" or not _PYTHON_BIN.match(before[-2].rsplit("/", 1)[-1]):
+            return False
+        outside = command[:start] + " " + command[end + 1:]
+        if re.search(r"[|<>`]|\$\(", re.sub(r"\d?>&\d|\d?>\s*/dev/null|\|\||&&", " ", outside)):
+            return False
+        if any(w.rsplit("/", 1)[-1] in _STDOUT_EXECUTORS for w in re.split(r"[\s;&()]+", outside)):
+            return False
+        body = command[start + 1:end]
+        parsed = _python_tokens(body)
+        if parsed is None or (_PY_EXEC.search(parsed[1]) and not _argv_only_subprocess(body, parsed[1])):
+            return False
+        rel_start, rel_end = match_start - start - 1, match_end - start - 1
+        while rel_end > rel_start and body[rel_end - 1].isspace():
+            rel_end -= 1
+        return any(a <= rel_start and rel_end <= b for a, b in parsed[0])
+    return False
+
+
 def _python_data_body(command: str, h: Heredoc) -> Optional[List[Tuple[int, int]]]:
     """The literal/comment spans of heredoc ``h`` when it is a Python script
     that cannot reach a shell, else None. Python here is ``python3 - <<EOF``,

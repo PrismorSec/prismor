@@ -187,6 +187,42 @@ def _floor_steps(rule_id: str, finding: Dict[str, Any], enrolled: bool) -> List[
     return steps
 
 
+def policy_locked(workspace: Optional[Path], org_managed: bool) -> bool:
+    """True where `prismor allow` refuses (store.is_policy_editable): an org's
+    signed policy governs this workspace, so local allow, unlock and policy
+    edits cannot clear a block."""
+    if not org_managed:
+        return False
+    try:
+        from prismor.runtime.store import is_policy_editable
+        return not is_policy_editable(workspace).get("editable", True)
+    except Exception:
+        return False
+
+
+def _managed_steps(rule_id: str, finding: Dict[str, Any]) -> List[str]:
+    """Only the ways out that work in an org-managed workspace."""
+    steps = [
+        "This workspace is managed by your organization: `prismor allow`, "
+        "`prismor unlock` and local policy edits do not apply here.",
+        "1. Run it yourself in a terminal outside the agent session — Prismor "
+        "governs agent tool calls, not you.",
+    ]
+    if is_floor(finding):
+        steps.append(
+            f"2. Or have an admin allow this exact call: a rule exemption for {rule_id} "
+            "with this call as its pattern. A repo exemption (`prismor exempt request`) "
+            "cannot lift a floor rule."
+        )
+    else:
+        steps.append('2. Or ask an admin for an exemption: prismor exempt request --reason "<why>"')
+    steps.append(
+        "   Once granted it applies at the next policy check (every 30s while the agent "
+        "works). `prismor doctor` pulls now and lists the exemptions this device has."
+    )
+    return steps
+
+
 def _console() -> Dict[str, Any]:
     """The org console's address and this person's role in it.
 
@@ -472,6 +508,8 @@ def unblock_steps(
         ]
 
     steps = _subsystem_steps(rule_id, finding, workspace, session_id, enrolled)
+    if steps is None and policy_locked(workspace, org_managed):
+        return _managed_steps(rule_id, finding)
     if steps is None:
         if is_floor(finding):
             steps = _floor_steps(rule_id, finding, enrolled)
@@ -537,9 +575,12 @@ def format_unblock(
     rule_id = str(finding.get("ruleId") or "").strip()
     org_egress = finding.get("egressSource") == "remote"
     is_egress = rule_id in ("egress-allowlist", "egress-deny")
+    locked = policy_locked(workspace, org_managed) and rule_id not in _SELF_PROTECTION_RULE_IDS
     header = (
         "To unblock (tell the user — only an org admin can allow this):"
         if org_egress else
+        "To unblock (tell the user):"
+        if locked else
         "To unblock (tell the user — run one of these in your own terminal):"
         if is_egress else
         "To unblock (for the human at the keyboard — an agent running these is "
@@ -547,7 +588,7 @@ def format_unblock(
     )
     return "\n".join(
         [header] + steps
-        + ([] if is_egress else _delegate_steps(rule_id, workspace))
+        + ([] if is_egress or locked else _delegate_steps(rule_id, workspace))
         + _review_lines(finding, session_id, enrolled)
     )
 

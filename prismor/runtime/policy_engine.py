@@ -188,7 +188,13 @@ _SHELL_SYNTAX_RULE_IDS = frozenset({
     "iac-destroy",
     "persistence-shell-profile",
     "recursive-delete-home",
+    # Its command words (the add-user tools, setuid chmod, setcap) are text
+    # inside a Python literal; its sudoers path is not: see _LIVE_SCRIPT_PATHS.
+    "privilege-escalation",
 })
+# Paths a shell-syntax rule also names, which a Python script really opens:
+# a match on one inside a script literal stays live.
+_LIVE_SCRIPT_PATHS = {"privilege-escalation": re.compile(r"/etc/sudoers")}
 # Self-protection rules carry bare PATH patterns too (unlock.json, pause.key,
 # the dashboard API). A Python literal that IS one of those paths is a file the
 # script really opens, so it stays live. Shell-shaped text in a literal --
@@ -2742,6 +2748,7 @@ class PolicyEngine:
                         heredocs,
                         is_inert_match,
                         is_inert_remote_match,
+                        is_inert_python_c_literal,
                         is_inert_script_literal,
                         is_remote_payload,
                         quoted_spans,
@@ -2753,7 +2760,11 @@ class PolicyEngine:
                         if _shell_syntax_rule(rule.id) and not (
                             rule.id in _SELF_PROTECTION_RULE_IDS
                             and _SELF_PROTECTION_PATH_MATCH.search(m.group(0).strip(" \t\n'\""))
-                        ) and is_inert_script_literal(text, m.start(), m.end()):
+                        ) and not (
+                            rule.id in _LIVE_SCRIPT_PATHS
+                            and _LIVE_SCRIPT_PATHS[rule.id].search(m.group(0))
+                        ) and (is_inert_script_literal(text, m.start(), m.end())
+                               or is_inert_python_c_literal(text, m.start(), m.end())):
                             return True
                         # A self-protection rule guards THIS install. When the
                         # match sits inside an ssh/docker/kubectl payload it
@@ -2875,7 +2886,11 @@ class PolicyEngine:
                     # Self-protection rules stay out: their paths are files a
                     # Python script really opens.
                     if (not context_inert and _shell_syntax_rule(rule.id)
-                            and rule.id not in _SELF_PROTECTION_RULE_IDS):
+                            and rule.id not in _SELF_PROTECTION_RULE_IDS
+                            # ponytail: any mention keeps it live, even in a
+                            # .md body; narrow to Python bodies if that bites.
+                            and not (rule.id in _LIVE_SCRIPT_PATHS and _LIVE_SCRIPT_PATHS[rule.id].search(
+                                str(event.get("command") or "")))):
                         from prismor.runtime.shell_context import (
                             blank_keep_lines,
                             data_heredoc_spans,
