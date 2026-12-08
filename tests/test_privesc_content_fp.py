@@ -67,6 +67,7 @@ def test_doc_text_is_not_an_action(engine, command):
     f"cat <<EOF\n$({ADD} x)\nEOF",
     # A Python script really opens the sudoers file.
     "python3 - <<'EOF'\nopen('/etc/sudoers', 'a').write('x ALL=(ALL) NOPASSWD:ALL')\nEOF",
+    "python3 -c 'open(\"/etc/sudoers\", \"a\").write(\"x ALL=(ALL) NOPASSWD:ALL\")'",
     # No tokenizer for these: they stay live.
     f"node -e 'console.log(\"{ADD} x\")'",
 ])
