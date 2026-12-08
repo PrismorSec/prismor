@@ -12,6 +12,8 @@ from pathlib import Path
 from collections.abc import Sequence
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
 
+from prismor.runtime.inline_images import strip_images as _strip_images
+
 try:  # POSIX advisory locks; absent on Windows.
     import fcntl
 except ImportError:  # pragma: no cover - platform dependent
@@ -1720,6 +1722,11 @@ def event_artifacts(raw: Dict[str, Any]) -> Dict[str, Any]:
         out["has_invisible_controls"] = True
     if meta.get("truncated"):
         out["truncated"] = True
+    # A base64 image reads as noise and is clipped mid-way; the Logs drawer
+    # draws it, so here it is only named.
+    for key, value in out.items():
+        if isinstance(value, str) and len(value) > 200:
+            out[key] = _strip_images(value, keep=False)[0]
     return out
 
 
@@ -5606,7 +5613,8 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
                     "extension": meta.get("extension") if isinstance(meta, dict) else None,
                     "toolUseId": hook_payload.get("tool_use_id") if isinstance(hook_payload, dict) else None,
                     # The JSON every hook of this event got on stdin.
-                    "hookInput": json.dumps(hook_payload, indent=1, default=str)[:6000] if isinstance(hook_payload, dict) else "",
+                    "hookInput": _strip_images(json.dumps(hook_payload, indent=1, default=str), keep=False)[0][:6000]
+                    if isinstance(hook_payload, dict) else "",
                     # Full tool_input for _attach_edit_diffs; dropped before the response.
                     "_toolInput": hook_payload.get("tool_input") if isinstance(hook_payload, dict) else None,
                     "action": (f"{row['type']}: {' '.join(str(detail).split())[:4000]}"

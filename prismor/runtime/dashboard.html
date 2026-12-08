@@ -3291,6 +3291,11 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .logs-pre { margin: 8px 0 0; padding: 10px; background: var(--sui-inset); border: 1px solid var(--sui-border-muted); border-radius: var(--r-ctl);
     font: 12.5px/1.5 var(--font-ui); color: var(--sui-fg); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow: auto; }
   .logs-raw { max-height: 420px; font: 11.5px/1.5 var(--font-code); }
+  .logs-imgs { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+  .logs-img { margin: 0; border: 1px solid var(--sui-border-muted); border-radius: var(--r-ctl); background: var(--sui-inset); overflow: hidden; }
+  .logs-img a { display: block; }
+  .logs-img img { display: block; width: 100%; height: 110px; object-fit: contain; }
+  .logs-img figcaption { padding: 4px 8px; font-size: 11px; color: var(--sui-fg-muted); border-top: 1px solid var(--sui-border-muted); }
   @media (max-width: 720px) { .logs-stats { grid-template-columns: repeat(2, 1fr); } .logs-stat:nth-child(3) { border-left: 0; }
     .logs-table th:nth-child(n+4), .logs-table td:nth-child(n+4) { display: none; } }
 
@@ -11440,10 +11445,25 @@ async function openLogEvent(id) {
         '<div class="logs-finding-meta">' + [f.category, f.rule && 'rule ' + f.rule, f.action && f.action + (f.mode ? ' in ' + f.mode + ' mode' : '')].filter(Boolean).map(safe).join(' · ') + '</div>' +
         (f.evidence ? '<pre class="logs-pre">' + safe(f.evidence) + '</pre>' : '') + '</div>').join('') + '</div>'
       : '<div class="mcp-hint" style="margin-top:0">None. Prismor saw this event and let it through.</div>') +
+    logImagesHtml(e) +
     '<div class="mcp-section-h">' + (e.result ? 'Call record' : 'Record') + ' <span style="margin-left:auto">' + mcpCopyBtn(raw) + '</span></div>' +
     '<pre class="logs-pre logs-raw">' + safe(raw) + '</pre>' +
     (e.result ? '<div class="mcp-section-h">Result record <small>' + safe(e.result.abs) + '</small><span style="margin-left:auto">' + mcpCopyBtn(res) + '</span></div>' +
       '<pre class="logs-pre logs-raw">' + safe(res) + '</pre>' : '');
+}
+// Images the call or its result carried (a Read of a PNG, a screenshot). The
+// records below show a placeholder like [image 1: png, 84 KB] in their place.
+function logImagesHtml(e) {
+  const tag = (list, who) => (list || []).filter(im => /^data:image\/(png|jpeg|gif|webp);base64,/.test(im.src)).map(im => ({...im, who}));
+  const imgs = tag(e.images, e.result ? 'Call' : '').concat(tag(e.result && e.result.images, 'Result'));
+  if (!imgs.length) return '';
+  return '<div class="mcp-section-h">Images <small>' + imgs.length + '</small></div><div class="logs-imgs">' + imgs.map(im =>
+    '<figure class="logs-img"><a href="#" title="Open full size" onclick="openLogImage(this.firstChild.src);return false"><img src="' + safeAttr(im.src) + '" alt="' + safeAttr((im.who ? im.who + ' ' : '') + 'image ' + im.n) + '"></a>' +
+    '<figcaption>' + safe((im.who ? im.who + ' · ' : '') + 'image ' + im.n + ' · ' + im.mime.split('/')[1] + ' · ' + im.kb + ' KB') + '</figcaption></figure>').join('') + '</div>';
+}
+// A data: URL can't be opened as a top-level page, so hand the browser a blob.
+function openLogImage(src) {
+  fetch(src).then(r => r.blob()).then(b => window.open(URL.createObjectURL(b), '_blank', 'noopener'));
 }
 function logStep(dd) {
   const items = _logs.data?.items || [], i = items.findIndex(x => x.id === _logSel);

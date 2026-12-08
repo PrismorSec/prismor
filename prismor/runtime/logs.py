@@ -16,6 +16,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Tuple
 
+from prismor.runtime.inline_images import public, strip_images_deep
 from prismor.runtime.store import (
     _absolute_time_store, _connect_ro, _relative_time_store,
     _state_query_workspaces, get_db_path,
@@ -297,7 +298,7 @@ def _clip(v, n=4000):
 def _load_event(conn, eid: int):
     e = conn.execute("SELECT id, session_id, ts, type, agent_event, raw_json FROM events WHERE id = ?", (eid,)).fetchone()
     if e is None:
-        return None, [], {}
+        return None, [], {}, []
     rn = conn.execute("SELECT COUNT(*) FROM events WHERE session_id = ? AND id < ?", (e["session_id"], eid)).fetchone()[0]
     fs = conn.execute("SELECT finding_id, severity, category, title, evidence, enrichment_json FROM findings "
                       "WHERE session_id = ? AND event_index = ?", (e["session_id"], rn)).fetchall()
@@ -314,7 +315,8 @@ def _load_event(conn, eid: int):
         findings.append({"id": f["finding_id"], "severity": f["severity"], "category": f["category"],
                          "title": f["title"], "evidence": _clip(f["evidence"] or "", 2000),
                          "action": enr.get("action"), "mode": enr.get("mode"), "rule": enr.get("ruleId")})
-    return e, findings, _clip(raw)
+    raw, images = strip_images_deep(raw)
+    return e, findings, _clip(raw), public(images)
 
 
 def get_log_event(ident: str, post: str = "") -> Dict[str, Any]:
@@ -330,19 +332,19 @@ def get_log_event(ident: str, post: str = "") -> Dict[str, Any]:
     if conn is None:
         return {"error": "store unavailable"}
     try:
-        e, findings, raw = _load_event(conn, eid)
+        e, findings, raw, images = _load_event(conn, eid)
         if e is None:
             return {"error": "unknown event"}
         result = None
         if pid:
-            pe, pf, praw = _load_event(conn, pid)
+            pe, pf, praw, pimages = _load_event(conn, pid)
             if pe is not None and pe["session_id"] == e["session_id"]:
                 findings += [{**f, "on": "result"} for f in pf]
                 result = {"ts": pe["ts"], "abs": _absolute_time_store(pe["ts"] or ""), "event": pe["agent_event"],
-                          "ms": _ms(e["ts"], pe["ts"]), "raw": praw}
+                          "ms": _ms(e["ts"], pe["ts"]), "raw": praw, "images": pimages}
         return {"id": ident, "session": e["session_id"], "ts": e["ts"], "abs": _absolute_time_store(e["ts"] or ""),
                 "type": e["type"], "event": e["agent_event"],
                 "status": _status([(0, 0, 0, f["action"], f["mode"]) for f in findings]),
-                "findings": findings, "raw": raw, "result": result}
+                "findings": findings, "raw": raw, "images": images, "result": result}
     finally:
         conn.close()
