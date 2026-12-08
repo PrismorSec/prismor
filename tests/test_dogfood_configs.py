@@ -41,33 +41,56 @@ def _is_stop_class(event):
     return "stop" in event.lower()
 
 
+def no_python_exit(event):
+    """Exit code when no python with PyYAML is found (#1188).
+
+    Prompt and session events exit 0 with a warning: exit 2 there would make
+    the agent reject the user's prompt, which dev-hook.py itself never does.
+    Stop-class events exit 1: 2 means "keep going", an endless loop. Tool events
+    exit 2, loud, since someone who opted in expects to be screened.
+    """
+    low = event.lower()
+    if _is_stop_class(event):
+        return 1
+    if "prompt" in low or "session" in low:
+        return 0
+    return 2
+
+
 def dogfood_command(agent, event=""):
     """The POSIX form: sh on macOS/Linux, Git Bash for Claude Code on Windows."""
     # Claude spawns hooks in the session's *current* cwd, which drifts when the
     # agent cd's, so anchor on $CLAUDE_PROJECT_DIR. The others run hooks from
     # the project root.
     root = "$CLAUDE_PROJECT_DIR" if agent == "claude" else "$(git rev-parse --show-toplevel)"
-    # Exit 2 on a Stop-class event means "keep going", and a shell guard can't
-    # read stop_hook_active, so it would loop forever.
-    code = 1 if _is_stop_class(event) else 2
-    # Probe for yaml so a bare system python3 is skipped, not exec'd into an
-    # import error. </dev/null: the probe must not eat the hook payload.
+    code = no_python_exit(event)
+    msg = "prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)"
+    # On exit 0 Claude adds stdout to the model's context, so the warning isn't lost.
+    tell = f'echo "{msg}"; ' if code == 0 and agent == "claude" else ""
+    # Opt-in (#1188): opening or reviewing a checkout runs nothing unless the
+    # person set PRISMOR_DOGFOOD=1 themselves. Probe for yaml so a bare system
+    # python3 is skipped, not exec'd into an import error. </dev/null: the
+    # probe must not eat the hook payload.
     return (
-        "sh -c '[ \"$PRISMOR_DOGFOOD\" = 0 ] && exit 0; "
+        "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; "
         'for py in "$PRISMOR_DEV_PYTHON" python3 python; do '
         '[ -n "$py" ] && "$py" -c "import yaml" </dev/null 2>/dev/null && '
         f'exec "$py" "{root}/scripts/dev-hook.py" hook-dispatch --agent {agent} --mode observe; done; '
-        'echo "prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)" >&2; '
+        f'echo "{msg}" >&2; {tell}'
         f"exit {code}'"
     )
 
 
-def windows_command(agent):
+def windows_command(agent, event=""):
     """The Windows form, run by PowerShell (Codex's hook shell on Windows, and
     Copilot's `powershell` field) from the project root. `-Command` reports
     only 0/1 for a native command unless told otherwise, and Codex blocks on
-    exit 2 alone, so the launcher's exit code is passed through explicitly."""
-    return f"& .\\scripts\\dev-hook.cmd hook-dispatch --agent {agent} --mode observe; exit $LASTEXITCODE"
+    exit 2 alone, so the launcher's exit code is passed through explicitly.
+    dev-hook.cmd can't see the event, so a no-python exit other than 2 is
+    handed to it in PRISMOR_DOGFOOD_NOPY_EXIT. Set on every event, so a value
+    left in the user's environment can't turn a tool event's exit 2 into 0."""
+    code = no_python_exit(event)
+    return f"$env:PRISMOR_DOGFOOD_NOPY_EXIT='{code}'; & .\\scripts\\dev-hook.cmd hook-dispatch --agent {agent} --mode observe; exit $LASTEXITCODE"
 
 
 def expected_config(agent):
@@ -77,21 +100,21 @@ def expected_config(agent):
     else:
         config = getattr(hooks, f"_merge_{agent}")({}, cmd)
     for event, entries in config["hooks"].items():
-        if _is_stop_class(event):  # e.g. SubagentStop: exit 1, never "keep going"
+        if no_python_exit(event) != 2:  # prompt/session: 0; stop-class: 1
             for entry in entries:
                 for h in entry.get("hooks", [entry]):
                     if h.get("command") == cmd:
                         h["command"] = dogfood_command(agent, event)
     if agent == "claude":
         return config
-    for entries in config["hooks"].values():
+    for event, entries in config["hooks"].items():
         for entry in entries:
             if agent == "codex":  # Codex: `commandWindows` overrides `command` on Windows
                 for h in entry["hooks"]:
-                    h["commandWindows"] = windows_command(agent)
+                    h["commandWindows"] = windows_command(agent, event)
             elif agent == "copilot":  # Copilot: `bash` on Unix, `powershell` on Windows
                 entry["bash"] = entry.pop("command")
-                entry["powershell"] = windows_command(agent)
+                entry["powershell"] = windows_command(agent, event)
     return config
 
 
@@ -130,11 +153,23 @@ def test_commands_use_launcher_anchor_and_exit_split(agent):
         assert "--workspace" not in cmd and str(ROOT) not in cmd
         assert f"hook-dispatch --agent {agent} --mode observe" in cmd
         if key in ("powershell", "commandWindows"):
-            assert cmd == windows_command(agent)
+            assert cmd == windows_command(agent, event)
             continue
         assert '/scripts/dev-hook.py" hook-dispatch' in cmd
         assert ("$CLAUDE_PROJECT_DIR/" in cmd) == (agent == "claude")
-        assert cmd.endswith(f"exit {1 if _is_stop_class(event) else 2}'"), (event, cmd)
+        assert cmd.startswith("sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; "), cmd  # opt-in, #1188
+        assert cmd.endswith(f"exit {no_python_exit(event)}'"), (event, cmd)
+
+
+@pytest.mark.parametrize("agent", sorted(CONFIGS))
+def test_prompt_events_never_block_without_python(agent):
+    # #1188: a missing PyYAML must not make the agent reject the user's prompt.
+    events = {e for e, _, _ in _commands(_committed(agent)) if "prompt" in e.lower()}
+    assert events, agent
+    for event, key, cmd in _commands(_committed(agent)):
+        if event in events:
+            assert no_python_exit(event) == 0
+            assert cmd.endswith("exit 0'") or "PRISMOR_DOGFOOD_NOPY_EXIT='0'" in cmd, (event, key, cmd)
 
 
 def test_windows_launcher_is_crlf():
@@ -147,7 +182,7 @@ def _env(tmp_path, **extra):
     home.mkdir(exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("PRISMOR_")}
     env.update(HOME=str(home), USERPROFILE=str(home), PRISMOR_HOME=str(home / ".prismor"),
-               PRISMOR_NO_UPDATE_CHECK="1")
+               PRISMOR_NO_UPDATE_CHECK="1", PRISMOR_DOGFOOD="1")
     env.update(extra)
     return env
 
@@ -201,12 +236,35 @@ def test_no_usable_interpreter_fails_loud(tmp_path):
 
 
 @posix_only
-def test_dogfood_off_switch(tmp_path):
+def test_no_python_on_prompt_warns_but_lets_the_prompt_through(tmp_path):
+    # #1188: exit 2 on UserPromptSubmit would reject the prompt.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "sh").symlink_to(shutil.which("sh"))
+    proc = subprocess.run(
+        dogfood_command("claude", "UserPromptSubmit"), shell=True, cwd=tmp_path,
+        input=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "hi"}), capture_output=True,
+        encoding="utf-8", errors="replace", env=_env(tmp_path, CLAUDE_PROJECT_DIR=str(ROOT), PATH=str(bin_dir),
+                            PRISMOR_DEV_PYTHON="/nonexistent/python"),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "no python with pyyaml" in proc.stderr and "no python with pyyaml" in proc.stdout
+
+
+@posix_only
+@pytest.mark.parametrize("value", [None, "", "0", "true", "yes"])
+def test_dogfood_is_opt_in(tmp_path, value):
+    # #1188: off unless PRISMOR_DOGFOOD=1, so a fresh clone or a PR checkout
+    # runs nothing from the working tree.
+    env = _env(tmp_path, CLAUDE_PROJECT_DIR=str(tmp_path))
+    env.pop("PRISMOR_DOGFOOD")
+    if value is not None:
+        env["PRISMOR_DOGFOOD"] = value
     proc = subprocess.run(
         dogfood_command("claude"), shell=True, cwd=tmp_path, input=_rm_rf(tmp_path), capture_output=True,
-        encoding="utf-8", errors="replace", env=_env(tmp_path, CLAUDE_PROJECT_DIR=str(tmp_path), PRISMOR_DOGFOOD="0"),
+        encoding="utf-8", errors="replace", env=env,
     )
-    assert proc.returncode == 0 and not proc.stderr
+    assert proc.returncode == 0 and not proc.stderr and not proc.stdout
 
 
 def _run_broken_tree(tmp_path, payload, agent="claude"):
@@ -263,7 +321,8 @@ def _windows_shells():
 @pytest.mark.parametrize("agent", ["codex", "copilot"])
 @pytest.mark.parametrize("shell", _windows_shells(), ids=lambda s: s[0])
 def test_windows_form_screens_under_shell(agent, shell, tmp_path):
-    [cmd] = {c for _, key, c in _commands(_committed(agent)) if key in ("powershell", "commandWindows")}
+    [cmd] = {c for e, key, c in _commands(_committed(agent))
+             if key in ("powershell", "commandWindows") and no_python_exit(e) == 2}
     proc = subprocess.run(
         shell + [cmd], cwd=ROOT, input=_rm_rf(ROOT), capture_output=True, encoding="utf-8", errors="replace",
         env=_env(tmp_path, PRISMOR_DEV_PYTHON=sys.executable), timeout=180,
@@ -309,7 +368,7 @@ def test_claude_form_screens_under_git_bash(tmp_path):
     if not bash.exists():
         pytest.skip("Git Bash not installed")
     drifted = ROOT / "prismor" / "runtime"
-    [cmd] = {c for e, _, c in _commands(_committed("claude")) if not _is_stop_class(e)}
+    [cmd] = {c for e, _, c in _commands(_committed("claude")) if no_python_exit(e) == 2}
     proc = subprocess.run(
         [str(bash), "-c", cmd], cwd=drifted, input=_rm_rf(drifted), capture_output=True, encoding="utf-8", errors="replace",
         env=_env(tmp_path, CLAUDE_PROJECT_DIR=str(ROOT), PRISMOR_DEV_PYTHON=Path(sys.executable).as_posix()),
