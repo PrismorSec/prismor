@@ -176,7 +176,7 @@ def _classify_change(
 
     Returns ``(origin, severity, message)`` where *origin* is one of
     ``changed_in_commit``, ``uncommitted_change``, ``agent_session_change``,
-    ``file_removed``, or ``unclassified_change``.
+    ``untracked_change``, ``file_removed``, or ``unclassified_change``.
     """
     repo_root = _resolve_repo_root(path.parent)
     if repo_root is None:
@@ -247,6 +247,22 @@ def _classify_change(
             "uncommitted_change",
             "MEDIUM",
             f"{path.name} has uncommitted changes since its last trust baseline",
+        )
+
+    # ── Check 3: Untracked or ignored? ───────────────────────────────
+    # Neither check above can see a file git does not track (no HEAD blob,
+    # never in `git diff`), so every later load fell through to "cannot
+    # determine how" and the loading session looked like the culprit.
+    try:
+        tracked = _git(["ls-files", "--error-unmatch", "--", rel], cwd=str(repo_root))
+    except safe_git.UnsafeRepoConfig:
+        tracked = None
+    if tracked and tracked.returncode != 0:
+        return (
+            "untracked_change",
+            "LOW",
+            f"{path.name} is not tracked by git and changed since its last trust baseline "
+            f"— review it, then run `prismor memory approve {path}`",
         )
 
     return (

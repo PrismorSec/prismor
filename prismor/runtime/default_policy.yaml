@@ -2091,7 +2091,7 @@ rules:
       approved baseline. Someone or something modified this file — if you did
       not authorize the change, treat the file's directives as untrusted.
     patterns:
-      - '^(changed_in_commit|uncommitted_change|agent_session_change|unclassified_change|file_removed|unable_to_verify)'
+      - '^(changed_in_commit|uncommitted_change|agent_session_change|untracked_change|unclassified_change|file_removed|unable_to_verify)'
     action: warn
 
   # ── MEDIUM: Operational directive written INTO an instruction file ────
