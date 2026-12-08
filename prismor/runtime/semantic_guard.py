@@ -511,7 +511,11 @@ def note_judge_error(provider: str, why: str) -> None:
     """
     home = Path(os.environ.get("PRISMOR_HOME") or Path.home() / ".prismor").expanduser()
     path = home / "cache" / "judge-error.json"
-    msg = f"{provider}: {why}"[:300]
+    # repr(TimeoutExpired) is the judge's whole argv: the text under judgement and
+    # the system prompt. It must not reach stderr, and so the transcript.
+    why = re.sub(r"TimeoutExpired\(.*, (\d+)(?:\.\d+)?\)", r"timed out after \1s", why, flags=re.S)
+    why = " ".join(why.split())[:200]
+    msg = f"{provider}: {why}"
     try:
         prev = json.loads(path.read_text(encoding="utf-8")).get("error")
     except Exception:
