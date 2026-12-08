@@ -8,7 +8,7 @@ set "PY=%PRISMOR_DEV_PYTHON%"
 if not defined PY for %%c in (python py python3) do if not defined PY %%c -c "import yaml" <nul >nul 2>&1 && set "PY=%%c"
 if not defined PY (
   echo prismor dogfood: no python with pyyaml found ^(pip install pyyaml, or set PRISMOR_DEV_PYTHON^) 1>&2
-  rem The hook config sets this to 0 on prompt/session events and 1 on stop events.
+  rem The hook config sets this per event: 0 prompt/session, 1 stop, 2 tools.
   if defined PRISMOR_DOGFOOD_NOPY_EXIT exit /b %PRISMOR_DOGFOOD_NOPY_EXIT%
   exit /b 2
 )

@@ -87,10 +87,10 @@ def windows_command(agent, event=""):
     only 0/1 for a native command unless told otherwise, and Codex blocks on
     exit 2 alone, so the launcher's exit code is passed through explicitly.
     dev-hook.cmd can't see the event, so a no-python exit other than 2 is
-    handed to it in PRISMOR_DOGFOOD_NOPY_EXIT."""
+    handed to it in PRISMOR_DOGFOOD_NOPY_EXIT. Set on every event, so a value
+    left in the user's environment can't turn a tool event's exit 2 into 0."""
     code = no_python_exit(event)
-    pre = f"$env:PRISMOR_DOGFOOD_NOPY_EXIT='{code}'; " if code != 2 else ""
-    return f"{pre}& .\\scripts\\dev-hook.cmd hook-dispatch --agent {agent} --mode observe; exit $LASTEXITCODE"
+    return f"$env:PRISMOR_DOGFOOD_NOPY_EXIT='{code}'; & .\\scripts\\dev-hook.cmd hook-dispatch --agent {agent} --mode observe; exit $LASTEXITCODE"
 
 
 def expected_config(agent):
