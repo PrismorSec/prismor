@@ -519,7 +519,11 @@ def _command_tokens(segment: str) -> List[str]:
     return tokens
 
 
-_PRISMOR_DRY_RUNS = (("egress", "test"), ("egress", "show"), ("egress", "report"), ("check",))
+# Prismor commands that only send text: a command to judge, or (report-fp,
+# exempt request) a reason quoting what a rule matched. Content rules screening
+# that text blocked the report on the very rule it reports.
+_PRISMOR_DRY_RUNS = (("egress", "test"), ("egress", "show"), ("egress", "report"), ("check",),
+                     ("report-fp",), ("exempt", "request"))
 
 
 # Programs that can run text they are handed (an argument, stdin, a heredoc)

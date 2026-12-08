@@ -817,8 +817,10 @@ rules:
       - 'chmod\s+[0-7]*[4-7][0-7]{2}[0-7]\s'
       - '\bsetcap\b'
       - '\bvisudo\b|/etc/sudoers'
-      - 'usermod\s+.*-[a-zA-Z]*G\s+.*sudo'
-      - 'usermod\b[^\n]*--groups\b[^\n]*\bsudo\b'
+      # `sudo` must be the group argument itself (`-aG docker,sudo`), not a
+      # later `sudo -u ...` in the same command: rules compile with DOTALL.
+      - 'usermod\b[^\n;&|]*\s-[a-zA-Z]*G[ \t]*[''"]?(?:[^\s,;&|''"]+,)*sudo\b'
+      - 'usermod\b[^\n;&|]*\s--groups(?:=|[ \t]+)[''"]?(?:[^\s,;&|''"]+,)*sudo\b'
       - '\b(useradd|adduser)\b'
       # Windows: a new local account, membership of Administrators, a new
       # service, or a process started through WMI.

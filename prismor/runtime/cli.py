@@ -1161,10 +1161,16 @@ def _cmd_exempt(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:  # fixed or operator-configured URL  # nosec B310
             body = _json.loads(resp.read().decode("utf-8"))
+        from prismor.runtime.enterprise import exemption_status as _exs
+        _exs.record_request(remote, reason, (body or {}).get("id") if isinstance(body, dict) else None)
         print(f"Exemption requested for {remote}.")
         print(f"  reason: {reason}")
         print("  → An admin must approve it before any rule is relaxed. Until then,")
         print("    this repo keeps full org policy. The request is visible in the admin console.")
+        print("  → Once approved it applies at the next policy check (every 30s while an agent")
+        print("    works here). `prismor doctor` pulls now and shows where it stands.")
+        print("  → A repo exemption relaxes non-floor rules only; a floor-rule block needs an")
+        print("    admin to allow that exact call.")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:200] if exc.fp else ""
         print(f"Request failed ({exc.code}): {detail or exc.reason}")
@@ -6219,6 +6225,12 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
             import io
             cached = _remote.cached_policy_path()
             fetch_err = io.StringIO()  # fetch() reports why on stderr; show it here
+            from prismor.runtime import system_install as _si_doc
+            if cached.exists() and not _si_doc.is_system_managed():
+                # A user-run check: pull a newer policy now (a granted
+                # exemption, say) instead of waiting for the hook's next one.
+                with contextlib.redirect_stderr(fetch_err):
+                    _remote.check_and_refresh(interval=0)
             if not cached.exists():
                 # Enrolled with no policy means no telemetry sink and no org
                 # controls, so pull now instead of reporting it as healthy.
@@ -6300,6 +6312,12 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
                     "`prismor workspace managed` or have an admin claim the repo pattern")
         except Exception as exc:
             add("warn", "workspace scope", f"could not resolve: {exc}")
+        try:
+            from prismor.runtime.enterprise import exemption_status as _exs
+            for line in _exs.lines(workspace):
+                add("warn" if "requested" in line else "ok", "exemption", line)
+        except Exception as exc:
+            add("warn", "exemption", f"could not read: {exc}")
     else:
         add("warn", "telemetry sink", "n/a (not enrolled)")
 

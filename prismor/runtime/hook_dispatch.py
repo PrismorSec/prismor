@@ -35,6 +35,15 @@ def _block_header(finding: Dict[str, Any]) -> str:
 _CURSOR_ASK_EVENTS = frozenset({"beforeShellExecution", "beforeMCPExecution"})
 
 
+def _unblock_locked(workspace: Path) -> bool:
+    try:
+        from prismor.runtime import unblock as _unblock
+        from prismor.runtime.enterprise import workspace_scope as _scope
+        return _unblock.policy_locked(workspace, _scope.is_managed(workspace))
+    except Exception:
+        return False
+
+
 def _cursor_decision(agent_event: str, decision: str, user_message: str, agent_message: str) -> Dict[str, Any]:
     """Cursor's stdout shape for a hook decision (https://cursor.com/docs/agent/hooks).
 
@@ -1185,6 +1194,9 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
                 # No pause lifts these, not even --hard; only an unlock window.
                 _pnote = ("Prismor is paused, but this rule protects Prismor itself: no pause "
                           "lifts it, not even `prismor pause --hard`. Only an unlock window does.")
+            elif _unblock_locked(workspace):
+                # No local lift exists here; do not send the user to one.
+                _pnote = "This is a floor rule: it blocks even while Prismor is paused."
             elif _pause_note_mod.lifts_floor(_pstate):
                 _pnote = "Prismor is hard-paused, but this rule protects Prismor itself and stays on."
             else:

@@ -90,11 +90,11 @@ def _update_notice() -> None:
     if running_under_agent():
         return
     try:
-        from prismor.runtime.version_check import latest_known_version
+        from prismor.runtime.version_check import latest_known_version, notice_due
         latest = latest_known_version()
+        if not latest or not _is_newer(latest, __version__) or not notice_due(latest):
+            return
     except Exception:
-        return
-    if not latest or not _is_newer(latest, __version__):
         return
     sys.stderr.write(
         f"\033[33mnote:\033[0m prismor {latest} is available (you're on {__version__}). "
