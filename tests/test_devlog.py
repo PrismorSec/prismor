@@ -209,3 +209,41 @@ def test_rca_counts_blocks_in_a_session_without_a_transcript(tmp_path):
     assert [c["detail"] for c in r["deniedCalls"]] == ["terraform destroy", "rm -rf /"]
     text = devlog.format_rca(r)
     assert "Blocked" in text and "rule c" in text and "Nothing went wrong" not in text
+
+
+def test_files_and_blame_join_relative_patch_paths_to_their_cwd(tmp_path):
+    """Codex names patch files relative to its cwd: the Files tab showed them as a
+    second `src/` tree, and the same name in two repos as one file."""
+    initialize_database(tmp_path)
+    conn = sqlite3.connect(prismor_home() / "prismor.db")
+    for sid, agent in (("s-cl", "claude"), ("s-cx1", "codex"), ("s-cx2", "codex")):
+        conn.execute("INSERT INTO sessions (session_id, agent, source, started_at, updated_at) "
+                     "VALUES (?, ?, 'hook', datetime('now'), datetime('now'))", (sid, agent))
+    r1, r2 = tmp_path / "repo1", tmp_path / "repo2"
+
+    def ins(sid, path, cwd, inp=None, extra=None):
+        meta = {"cwd": str(cwd), "raw": {"tool_use_id": sid, "tool_input": inp or {}}, **(extra or {})}
+        conn.execute("INSERT INTO events (session_id, ts, type, agent_event, path_text, raw_json) "
+                     "VALUES (?, '2026-12-01T00:00:00Z', 'file_write', 'PostToolUse', ?, ?)",
+                     (sid, path, json.dumps({"metadata": meta})))
+
+    ins("s-cl", str(r1 / "src" / "config.py"), r1, {"file_path": str(r1 / "src" / "config.py"),
+                                                    "old_string": "a", "new_string": "b"})
+    p1 = "*** Begin Patch\n*** Update File: src/config.py\n@@\n-x\n+y\n*** Add File: src/new.py\n+n\n*** End Patch"
+    ins("s-cx1", "src/config.py", r1, {"command": p1}, {"patch_paths": ["src/config.py", "src/new.py"]})
+    p2 = "*** Begin Patch\n*** Update File: src/config.py\n@@\n-q\n+r\n+s\n*** End Patch"
+    ins("s-cx2", "src/config.py", r2, {"command": p2})
+    conn.commit()
+    conn.close()
+
+    got = {f["path"]: f for f in devlog.files()["files"]}
+    c1, c2 = str(r1 / "src" / "config.py"), str(r2 / "src" / "config.py")
+    assert set(got) == {c1, c2, str(r1 / "src" / "new.py")}
+    assert got[c1]["sessions"] == 2 and got[c1]["agents"] == ["claude", "codex"]
+    assert got[c2]["sessions"] == 1 and got[c2]["agents"] == ["codex"]
+    assert {f["path"] for f in devlog.files("repo2")["files"]} == {c2}
+
+    assert {w["sessionId"] for w in devlog.blame(c1)["writes"]} == {"s-cl", "s-cx1"}
+    w2 = devlog.blame(c2)["writes"]
+    assert [w["sessionId"] for w in w2] == ["s-cx2"] and w2[0]["added"] == 2
+    assert [w["sessionId"] for w in devlog.blame(str(r1 / "src" / "new.py"))["writes"]] == ["s-cx1"]

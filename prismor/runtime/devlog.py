@@ -18,6 +18,7 @@ from __future__ import annotations
 import difflib
 import html
 import json
+import os
 import re
 import sqlite3
 from collections import Counter, defaultdict
@@ -62,6 +63,14 @@ def _patch_of(call: Dict[str, Any]) -> str:
     inp = call.get("input") or {}
     return next((v for v in (inp.get("command"), inp.get("patch"), inp.get("input"))
                  if isinstance(v, str) and "*** Begin Patch" in v), "")
+
+
+def _abs_path(p: str, cwd: Optional[str]) -> str:
+    """A patch (Codex apply_patch) names files relative to the agent's cwd, which
+    the event records; without it, `src/x.py` in two repos reads as one file."""
+    if not p or not cwd or p.startswith("~") or os.path.isabs(p):
+        return p
+    return os.path.normpath(os.path.join(cwd, p))
 
 
 def _same_file(a: str, b: str) -> bool:
@@ -522,31 +531,48 @@ def blame(path: str, line: Optional[int] = None, limit: int = 20) -> Dict[str, A
     rows, seen = [], set()
     try:
         # The dashboard calls this over HTTP: only read a file an agent is on record writing.
-        known = conn.execute("SELECT 1 FROM events WHERE type = 'file_write' AND path_text IN (?, ?) LIMIT 1",
-                             (target, path)).fetchone()
+        wanted = {target, path, os.path.normpath(os.path.expanduser(path))}
+        # A relative path_text (a patch's) is this file only if it joins with its cwd to the target.
+        rel = [(p, cwd) for p, cwd in conn.execute(
+            "SELECT DISTINCT path_text, json_extract(raw_json, '$.metadata.cwd') FROM events "
+            "WHERE type = 'file_write' AND path_text != '' AND substr(path_text, 1, 1) NOT IN ('/', '~') "
+            "AND ? LIKE '%' || path_text", (target,))]
+        rel_ok = {(p, cwd) for p, cwd in rel if _abs_path(p, cwd) in wanted or not cwd}
+        known = rel_ok or conn.execute("SELECT 1 FROM events WHERE type = 'file_write' AND path_text IN (?, ?) LIMIT 1",
+                                       (target, path)).fetchone()
         if line and known:
             try:
                 lines = Path(target).read_text(encoding="utf-8", errors="replace").splitlines()
                 needle = lines[line - 1].strip() if 0 < line <= len(lines) else ""
             except OSError:
                 needle = ""
-        for eid, sid, ts, raw, agent in conn.execute(
-            "SELECT e.id, e.session_id, e.ts, e.raw_json, s.agent FROM events e "  # nosec B608 - _RECORDED is a module constant; values are bound
+        rel_paths = sorted({p for p, _ in rel_ok})
+        for eid, sid, ts, raw, agent, ptext in conn.execute(
+            "SELECT e.id, e.session_id, e.ts, e.raw_json, s.agent, e.path_text FROM events e "  # nosec B608 - _RECORDED is a module constant; values are bound
             "LEFT JOIN sessions s USING(session_id) WHERE " + _RECORDED +
-            " AND (e.path_text IN (?, ?) OR (e.raw_json LIKE '%patch_paths%' AND e.raw_json LIKE ?)) "
+            " AND (e.path_text IN (" + ",".join("?" * (2 + len(rel_paths))) + ") "
+            "OR (e.raw_json LIKE '%patch_paths%' AND e.raw_json LIKE ?)) "
             "ORDER BY e.id DESC LIMIT 500",
-            (target, path, "%" + Path(path).name + "%"),
+            (target, path, *rel_paths, "%" + Path(path).name + "%"),
         ):
             try:
-                hook = (json.loads(raw or "{}").get("metadata") or {}).get("raw") or {}
+                meta = json.loads(raw or "{}").get("metadata") or {}
             except ValueError:
-                hook = {}
+                meta = {}
+            hook = meta.get("raw") or {}
+            cwd = meta.get("cwd")
+            # the same relative name in another repo is another file
+            if cwd and ptext and ptext not in (target, path) and _abs_path(ptext, cwd) not in wanted \
+                    and "patch_paths" not in meta:
+                continue
             inp = hook.get("tool_input") or {}
             call = hook.get("tool_use_id") or ts
             patch = _patch_of({"input": inp})
             section = None
             if patch:  # a multi-file patch: this file's part of it, or not our row at all
-                section = next((d for p, d in _patch_sections(patch).items() if _same_file(p, target) or _same_file(p, path)), None)
+                mine = lambda p: (_abs_path(p, cwd) in wanted if cwd and not os.path.isabs(p)
+                                  else _same_file(p, target) or _same_file(p, path))
+                section = next((d for p, d in _patch_sections(patch).items() if mine(p)), None)
                 if section is None:
                     continue
             text = "\n".join(str(v) for v in (inp.get("new_string"), inp.get("content"), *(section or []),
@@ -646,11 +672,13 @@ def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
     if conn is None:
         return {"files": []}
     try:
+        # One row per (path, cwd, session): a relative path is only known once joined to its cwd,
+        # and the query matches the joined path, so it filters in Python.
         rows = conn.execute(
-            "SELECT e.path_text, COUNT(DISTINCT e.session_id), MAX(e.ts), MIN(s.agent) FROM events e "  # nosec B608 - _RECORDED is a module constant; values are bound
-            "LEFT JOIN sessions s USING(session_id) WHERE " + _RECORDED + " AND e.path_text LIKE ? "
-            "GROUP BY e.path_text ORDER BY MAX(e.ts) DESC LIMIT ?",
-            (f"%{query}%", limit),
+            "SELECT e.path_text, CASE WHEN substr(e.path_text, 1, 1) IN ('/', '~') THEN NULL "  # nosec B608 - _RECORDED is a module constant; values are bound
+            "ELSE json_extract(e.raw_json, '$.metadata.cwd') END, e.session_id, MAX(e.ts), MIN(s.agent) FROM events e "
+            "LEFT JOIN sessions s USING(session_id) WHERE " + _RECORDED + " AND e.path_text != '' "
+            "GROUP BY 1, 2, 3",
         ).fetchall()
         # A multi-file patch stores only its first path in path_text; the rest are in the raw event.
         extra = conn.execute(
@@ -658,21 +686,29 @@ def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
             "WHERE " + _RECORDED + " AND e.raw_json LIKE '%patch_paths%'").fetchall()
     finally:
         conn.close()
-    merged: Dict[str, Dict[str, Any]] = {p: {"path": p, "sids": {None}, "n": n, "last": ts or "", "agents": {a} if a else set()}
-                                         for p, n, ts, a in rows if p}
+    merged: Dict[str, Dict[str, Any]] = {}
+
+    def add(p: str, sid: Any, ts: Any, agent: Any) -> None:
+        if query.lower() not in p.lower():
+            return
+        f = merged.setdefault(p, {"path": p, "sids": set(), "n": 0, "last": "", "agents": set()})
+        if sid not in f["sids"]:
+            f["sids"].add(sid)
+            f["n"] += 1
+        f["last"] = max(f["last"], ts or "")
+        if agent:
+            f["agents"].add(agent)
+
+    for p, cwd, sid, ts, agent in rows:
+        if p:
+            add(_abs_path(p, cwd), sid, ts, agent)
     for sid, ts, raw, agent in extra:
         try:
-            paths = (json.loads(raw or "{}").get("metadata") or {}).get("patch_paths") or []
+            meta = json.loads(raw or "{}").get("metadata") or {}
         except ValueError:
             continue
-        for p in paths[1:]:  # the first is already in path_text
-            if query.lower() in p.lower():
-                f = merged.setdefault(p, {"path": p, "sids": set(), "n": 0, "last": "", "agents": set()})
-                if sid not in f["sids"]:
-                    f["sids"].add(sid)
-                    f["n"] += 1
-                f["last"] = max(f["last"], ts or "")
-                f["agents"].add(agent or "")
+        for p in (meta.get("patch_paths") or [])[1:]:  # the first is already in path_text
+            add(_abs_path(p, meta.get("cwd")), sid, ts, agent)
     shell = [w for w in _shell_writes() if query.lower() in w["path"].lower()]
     who: Dict[str, str] = {}
     conn = _db()
