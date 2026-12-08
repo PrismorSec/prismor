@@ -203,6 +203,34 @@ def test_uncommitted_change_classified(tmp_path):
     assert origin in ("uncommitted_change", "unclassified_change")
 
 
+@pytest.mark.parametrize("ignored", [False, True])
+def test_untracked_change_classified(tmp_path, ignored):
+    """An untracked (or ignored) instruction file changed outside any session is
+    named as untracked on every later load, not "cannot determine how"."""
+    _clear_trust_stores(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (["init"], ["config", "user.email", "t@t"], ["config", "user.name", "T"]):
+        subprocess.run(["git", *args], cwd=str(repo), capture_output=True, timeout=_GIT_TIMEOUT)
+    (repo / ".gitignore").write_text("AGENTS.md\n" if ignored else "")
+    subprocess.run(["git", "add", ".gitignore"], cwd=str(repo), capture_output=True, timeout=_GIT_TIMEOUT)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), capture_output=True, timeout=_GIT_TIMEOUT)
+
+    f = repo / "AGENTS.md"
+    _make_file(f, "# v1\n")
+    assert verify_memory_files([{"path": str(f)}], repo) == []  # TOFU baseline
+    _make_file(f, "# v2\n")  # edited outside any session
+
+    for _ in range(2):  # later sessions only load it
+        findings = verify_memory_files([{"path": str(f)}], repo)
+        assert [(x["severity"], x["evidence"]["origin"]) for x in findings] == [("LOW", "untracked_change")]
+        assert "cannot determine how" not in findings[0]["title"]
+        assert "prismor memory approve" in findings[0]["title"]
+
+    approve_memory_file(f, repo)
+    assert verify_memory_files([{"path": str(f)}], repo) == []
+
+
 def test_git_unavailable_graceful_degradation(tmp_path, monkeypatch):
     """No git binary → unclassified_change, no crash."""
     _clear_trust_stores(tmp_path)

@@ -23,6 +23,7 @@ When a hash mismatch is detected, Prismor asks git what happened:
 | `changed_in_commit` | The file changed in a normal git commit — someone reviewed this | MEDIUM |
 | `uncommitted_change` | Working-tree edit, not yet committed | MEDIUM |
 | `agent_session_change` | An **agent tool call** modified its own instruction file in the same session | **HIGH** |
+| `untracked_change` | The file is not tracked by git (untracked or ignored), so git can't say how it changed | LOW |
 | `file_removed` | The file was deleted | LOW |
 | `unclassified_change` | Git is unavailable; can't determine origin | LOW |
 
