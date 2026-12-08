@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.87.0] — 2026-12-08
+
 ### Changed
 - **`prismor analyze` no longer calls the LLM judge unless you pass `--semantic`.** It made a model call per uncertain event and did not finish in three minutes on an 800-event session. Heuristics and rules still run. A CI job that relies on judge findings in `--sarif` output needs the flag.
 
