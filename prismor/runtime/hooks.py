@@ -996,6 +996,15 @@ def normalize_payload(*, agent: str, payload: Dict[str, Any], workspace: Path) -
         event["command"] = _unwrap_sandbox(unwrap_decloak(str(event["command"])))
     if isinstance(event, dict):
         _attach_tool_result(event, payload)
+        # Every harness lands here: note agent writes to instruction files so a
+        # later drift check can tell them from the user's own edits.
+        if event.get("type") in ("file_write", "shell"):
+            from prismor.runtime.memory_guard import record_agent_write
+            meta = event.get("metadata") or {}
+            record_agent_write(
+                [event.get("path") or ""] + list(meta.get("patch_paths") or []),
+                event.get("command") or "",
+            )
     # Who sent a prompt: a person, another session's task brief, or a wrapper
     # the app added around what the person typed (attribution.py).
     if isinstance(event, dict) and event.get("type") == "prompt" and isinstance(event.get("prompt"), str):

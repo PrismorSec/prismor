@@ -27,8 +27,16 @@ from prismor.runtime.memory_guard import (
 # ── helpers ────────────────────────────────────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path_factory, monkeypatch):
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path_factory.mktemp("home")))
+
+
 def _make_file(path: Path, content: str) -> str:
+    """Write as an agent would: the ledger sees it, so drift is not auto-trusted."""
+    from prismor.runtime.memory_guard import record_agent_write
     path.write_text(content, encoding="utf-8")
+    record_agent_write([str(path)])
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 

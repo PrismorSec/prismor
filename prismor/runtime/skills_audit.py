@@ -280,6 +280,9 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
     if engine is None:
         from prismor.runtime.policy_engine import PolicyEngine
         engine = PolicyEngine(workspace=workspace)
+    from prismor.runtime.memory_guard import _ledger_path, human_edited_since, start_ledger
+    if not _ledger_path().is_file():
+        start_ledger()
     baseline = _load_baseline(workspace)
     # Evaluating every rule over every SKILL.md takes tens of seconds on a
     # machine with a few plugin marketplaces, on the SessionStart path. A
@@ -317,6 +320,11 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
                 changed_baseline = True
         else:
             status = "changed"
+            if record and human_edited_since(path, prior.get("approved_at") or prior.get("first_seen")):
+                # Edited by the user outside an agent session: re-baseline.
+                prior.update(sha256=digest, approved_at=now)
+                status = "approved" if prior.get("approved") else "unchanged"
+                changed_baseline = True
 
         if _is_bundled(path, digest):
             # Prismor's own skill documents shell commands and secret paths on
