@@ -30,7 +30,7 @@ import json
 import re
 import shlex
 from pathlib import Path
-from typing import Iterable, List, NamedTuple, Optional, Set
+from typing import Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 # Interpreters whose first non-flag argument is a script to run.
 _SCRIPT_INTERPRETERS = frozenset({
@@ -39,10 +39,87 @@ _SCRIPT_INTERPRETERS = frozenset({
 })
 
 # Wrappers that delegate to the command that follows them.
-_PREFIXES = frozenset({
-    "sudo", "doas", "env", "time", "timeout", "nohup", "command", "exec", "stdbuf",
-    "nice", "ionice", "setsid",
+# Shared with policy_engine.py (both basename-rewriting and script-content scan)
+# so every command-unwrapping path recognises the same set of wrappers.
+COMMAND_WRAPPERS: FrozenSet[str] = frozenset({
+    "arch",
+    "busybox",
+    "caffeinate",
+    "chrt",
+    "command",
+    "doas",
+    "env",
+    "exec",
+    "flock",
+    "gtimeout",
+    "ionice",
+    "nice",
+    "nohup",
+    "script",
+    "setsid",
+    "stdbuf",
+    "sudo",
+    "taskset",
+    "time",
+    "timeout",
+    "unbuffer",
 })
+_PREFIXES = COMMAND_WRAPPERS
+
+# Wrapper options that consume the next token as their argument.
+_WRAPPER_VALUE_FLAGS: Dict[str, FrozenSet[str]] = {
+    "arch": frozenset({"-arch", "-d", "-e"}),
+    "caffeinate": frozenset({"-t", "-w"}),
+    "chrt": frozenset({
+        "-T", "-P", "-D", "--sched-runtime", "--sched-period", "--sched-deadline",
+    }),
+    "doas": frozenset({"-u", "-C"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "exec": frozenset({"-a"}),
+    "flock": frozenset({
+        "-w", "--wait", "--timeout", "-E", "--conflict-exit-code", "-c", "--command",
+    }),
+    "gtimeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+    "ionice": frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "script": frozenset({
+        "-c", "--command", "-t", "--timing",
+        "-B", "--log-io", "-I", "--log-in", "-O", "--log-out", "-T", "--log-timing",
+        "-o", "--output-limit", "-E", "--echo",
+    }),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "sudo": frozenset({
+        "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T",
+        "--user", "--group", "--chdir", "--host", "--prompt", "--role",
+        "--type", "--other-user", "--close-from",
+    }),
+    "taskset": frozenset({"-c", "--cpu-list"}),
+    "time": frozenset({"-f", "--format", "-o", "--output"}),
+    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+}
+
+# Wrapper options whose value is itself a command string to unwrap.
+_WRAPPER_CMD_FLAGS: Dict[str, FrozenSet[str]] = {
+    "env": frozenset({"-S", "--split-string"}),
+    "flock": frozenset({"-c", "--command"}),
+    "script": frozenset({"-c", "--command"}),
+}
+
+# Number of positional arguments a wrapper consumes before the wrapped command
+# (e.g. `timeout 30 cmd`, `chrt -f 10 cmd`, `flock -n /tmp/lock cmd`,
+# `script -q /dev/null cmd`). `taskset` is handled dynamically: it takes a
+# positional bitmask only when `-c`/`--cpu-list` was not supplied.
+_WRAPPER_POSITIONAL: Dict[str, int] = {
+    "chrt": 1,
+    "flock": 1,
+    "gtimeout": 1,
+    "script": 1,
+    "timeout": 1,
+}
+
+# Wrappers whose single-dash flags are multi-letter words (e.g. `arch -arm64e`,
+# `arch -x86_64`), not POSIX short-flag clusters.
+_NO_CLUSTER_WRAPPERS: FrozenSet[str] = frozenset({"arch"})
 
 _SOURCE_BUILTINS = frozenset({"source", "."})
 _NODE_MANAGERS = frozenset({"npm", "pnpm", "yarn", "bun"})
@@ -93,27 +170,240 @@ class Line(NamedTuple):
 
 
 _WRAPPER_ARG = re.compile(r"^\d+(\.\d+)?[smhd]?$")
+_SEGMENT_SPLIT = re.compile(r"&&|\|\||[;|\n]")
 
 
-def _strip_prefixes(tokens: List[str]) -> List[str]:
+def _split_tokens(text: str) -> List[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _strip_one_wrapper(wrapper: str, tokens: List[str]) -> Tuple[List[str], Optional[str]]:
+    """Consume ``wrapper``'s own options and positional args from ``tokens``.
+
+    Returns ``(remaining_tokens, embedded_command_string)``. When a wrapper
+    receives its payload via a command-string flag (e.g. ``script -q -c "cmd"
+    /dev/null``, ``flock /tmp/lock -c "cmd"``, ``env -S "cmd"``), the string is
+    returned as ``embedded_command_string`` so the caller can split and unwrap
+    it too.
+    """
+    val_flags = _WRAPPER_VALUE_FLAGS.get(wrapper, frozenset())
+    cmd_flags = _WRAPPER_CMD_FLAGS.get(wrapper, frozenset())
+    short_val = (
+        frozenset()
+        if wrapper in _NO_CLUSTER_WRAPPERS
+        else frozenset(f[1] for f in val_flags if len(f) == 2 and f.startswith("-"))
+    )
+
+    i = 0
+    saw_cpu_list = False
+    cmd_string: Optional[str] = None
+
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok == "-" and wrapper == "env":
+            i += 1
+            continue
+        if not tok.startswith("-") or tok == "-":
+            break
+
+        # Exact match against a value-taking flag (e.g. `-t`, `-arch`, `--command`).
+        if tok in val_flags:
+            if wrapper == "taskset" and tok in ("-c", "--cpu-list"):
+                saw_cpu_list = True
+            if tok in cmd_flags and i + 1 < len(tokens):
+                cmd_string = tokens[i + 1]
+            i += 2
+            continue
+
+        # Long option with inline `=value` (e.g. `--command=...`, `--cpu-list=0-3`).
+        if tok.startswith("--") and "=" in tok:
+            flag, val = tok.split("=", 1)
+            if wrapper == "taskset" and flag == "--cpu-list":
+                saw_cpu_list = True
+            if flag in cmd_flags:
+                cmd_string = val
+            i += 1
+            continue
+
+        # Combined short flags (e.g. `-qc "cmd"`, `-it 300`, `-c0-3`, `-oL`).
+        if not tok.startswith("--") and len(tok) > 2 and short_val:
+            consumed = False
+            for j, ch in enumerate(tok[1:]):
+                if ch in short_val:
+                    sflag = f"-{ch}"
+                    if wrapper == "taskset" and sflag == "-c":
+                        saw_cpu_list = True
+                    attached = tok[j + 2:]
+                    if attached:
+                        if sflag in cmd_flags:
+                            cmd_string = attached
+                        i += 1
+                    else:
+                        if sflag in cmd_flags and i + 1 < len(tokens):
+                            cmd_string = tokens[i + 1]
+                        i += 2
+                    consumed = True
+                    break
+            if consumed:
+                continue
+
+        # Boolean flag (e.g. `-i`, `-q`, `-arm64`, `-10`).
+        i += 1
+
+    if cmd_string is not None:
+        return [], cmd_string
+
+    # Consume wrapper-specific positional argument(s) before the wrapped command.
+    positional = _WRAPPER_POSITIONAL.get(wrapper, 0)
+    if wrapper == "taskset" and not saw_cpu_list:
+        positional = 1
+    while positional > 0 and i < len(tokens):
+        i += 1
+        positional -= 1
+
+    # `flock [opts] <file> -c "<cmd>"` places `-c`/`--command` after <file>.
+    if wrapper == "flock" and i < len(tokens):
+        tok = tokens[i]
+        if tok in cmd_flags and i + 1 < len(tokens):
+            return [], tokens[i + 1]
+        if tok.startswith("--command="):
+            return [], tok.split("=", 1)[1]
+
+    return tokens[i:], None
+
+
+def strip_wrapper_prefixes(tokens: List[str]) -> List[str]:
     """Drop wrapper commands and leading VAR=value assignments.
 
-    A wrapper may take its own arguments before the real command -- `timeout 30
-    bash x.sh`, `nice -n 10 python y.py` -- so flags and duration/numeric
-    arguments are consumed along with it.
+    A wrapper may take its own flags, flag values, or positional arguments
+    before the real command -- ``timeout 30 bash x.sh``, ``caffeinate -i -t 300
+    python3 y.py``, ``chrt -f 10 cmd``, ``taskset -c 0-3 cmd``, ``taskset 0x1
+    cmd``, ``flock -n /tmp/lock cmd``, ``script -q /dev/null cmd``,
+    ``script -q -c "cmd" /dev/null`` -- so all of those are consumed along with
+    the wrapper.
     """
-    while tokens:
+    depth = 0
+    while tokens and depth < 16:
+        depth += 1
         head = tokens[0]
         if "=" in head and not head.startswith("=") and "/" not in head.split("=", 1)[0]:
             tokens = tokens[1:]
             continue
-        if head.rsplit("/", 1)[-1] in _PREFIXES:
-            tokens = tokens[1:]
-            while tokens and (tokens[0].startswith("-") or _WRAPPER_ARG.match(tokens[0])):
-                tokens = tokens[1:]
+        base = head.rsplit("/", 1)[-1]
+        if base in COMMAND_WRAPPERS:
+            rest, cmd_string = _strip_one_wrapper(base, tokens[1:])
+            if cmd_string is not None:
+                tokens = _split_tokens(cmd_string)
+            else:
+                tokens = rest
             continue
         break
     return tokens
+
+
+_strip_prefixes = strip_wrapper_prefixes
+
+
+def unwrap_command_segments(command: str, _depth: int = 0) -> List[List[str]]:
+    """Split ``command`` into shell segments and unwrap leading wrappers.
+
+    When a wrapper carries a shell command string (e.g. ``script -q -c "a && b"
+    /dev/null`` or ``flock /tmp/lock -c "a && b"``), the embedded command string
+    is recursively split and unwrapped so every inner command is visible.
+    """
+    if _depth >= 4:
+        return []
+    try:
+        segments = _SEGMENT_SPLIT.split(command)
+    except Exception:  # noqa: BLE001
+        return []
+
+    out: List[List[str]] = []
+    for segment in segments:
+        segment = segment.strip()
+        # Strip surrounding subshell/group punctuation (`(cmd)`, `{ cmd }`, `$(cmd)`).
+        while segment.startswith(("$(" , "(", "{")):
+            segment = segment[2:] if segment.startswith("$(") else segment[1:]
+            segment = segment.lstrip()
+        while segment.endswith((")", "}")):
+            segment = segment[:-1].rstrip()
+        if not segment:
+            continue
+
+        tokens = _split_tokens(segment)
+        step = 0
+        embedded: Optional[str] = None
+        while tokens and step < 16:
+            step += 1
+            head = tokens[0]
+            if "=" in head and not head.startswith("=") and "/" not in head.split("=", 1)[0]:
+                tokens = tokens[1:]
+                continue
+            base = head.rsplit("/", 1)[-1]
+            if base in COMMAND_WRAPPERS:
+                rest, cmd_string = _strip_one_wrapper(base, tokens[1:])
+                if cmd_string is not None:
+                    embedded = cmd_string
+                    tokens = []
+                    break
+                tokens = rest
+                continue
+            break
+
+        if embedded is not None:
+            out.extend(unwrap_command_segments(embedded, _depth + 1))
+        elif tokens:
+            out.append(tokens)
+    return out
+
+
+def build_lead_wrapper_pattern() -> str:
+    """Build a regex fragment matching any wrapper in ``COMMAND_WRAPPERS`` plus
+    its own flags and positional arguments, for ``policy_engine._ABS_COMMAND``.
+    """
+    tok = r"[^\s;&|<>'\"`]+"
+    pos_tok = r"[^\s;&|<>'\"`-][^\s;&|<>'\"`]*"
+    parts: List[str] = []
+    for w in sorted(COMMAND_WRAPPERS):
+        esc = re.escape(w)
+        cmd_flags = _WRAPPER_CMD_FLAGS.get(w, frozenset())
+        val_flags = sorted(
+            f for f in _WRAPPER_VALUE_FLAGS.get(w, frozenset()) if f not in cmd_flags
+        )
+        opt_alts: List[str] = []
+        if w == "taskset":
+            opt_alts.append(rf"(?:-[a-zA-Z]*c|--cpu-list)(?:\s+{tok}|={tok})")
+            opt_alts.append(rf"-{tok}")
+            opt_alts.append(r"(?:0x)?[0-9a-fA-F]+")
+        else:
+            if val_flags:
+                if w not in _NO_CLUSTER_WRAPPERS:
+                    short_chars = "".join(
+                        sorted(f[1] for f in val_flags if len(f) == 2 and f.startswith("-"))
+                    )
+                    other_flags = [f for f in val_flags if not (len(f) == 2 and f.startswith("-"))]
+                    vf_parts: List[str] = []
+                    if short_chars:
+                        vf_parts.append(rf"-[a-zA-Z]*[{re.escape(short_chars)}]")
+                    if other_flags:
+                        vf_parts.extend(re.escape(f) for f in other_flags)
+                    vf_pat = "|".join(vf_parts)
+                else:
+                    vf_pat = "|".join(re.escape(f) for f in val_flags)
+                opt_alts.append(rf"(?:{vf_pat})\s+{tok}")
+            opt_alts.append(rf"-{tok}")
+            if w == "env":
+                opt_alts.append(r"[A-Za-z_]\w*=[^\s;&|<>'\"`]*")
+        opt_group = "|".join(opt_alts)
+        pos = rf"(?:\s+{pos_tok})" * _WRAPPER_POSITIONAL.get(w, 0)
+        parts.append(rf"{esc}(?:\s+(?:{opt_group}))*{pos}\s+")
+    return r"(?:" + "|".join(parts) + r")"
 
 
 def _first_non_flag(tokens: Iterable[str]) -> Optional[str]:
@@ -125,24 +415,8 @@ def _first_non_flag(tokens: Iterable[str]) -> Optional[str]:
 
 def resolve_targets(command: str, cwd: Path) -> List[Target]:
     """Return the files ``command`` would run. Never raises."""
-    try:
-        segments = re.split(r"&&|\|\||[;|\n]", command)
-    except Exception:  # noqa: BLE001
-        return []
-
     targets: List[Target] = []
-    for segment in segments:
-        segment = segment.strip()
-        if not segment:
-            continue
-        try:
-            tokens = shlex.split(segment)
-        except ValueError:
-            tokens = segment.split()
-        tokens = _strip_prefixes(tokens)
-        if not tokens:
-            continue
-
+    for tokens in unwrap_command_segments(command):
         argv0 = tokens[0].rsplit("/", 1)[-1]
         rest = tokens[1:]
 

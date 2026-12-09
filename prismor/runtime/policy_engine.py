@@ -5738,9 +5738,13 @@ def _normalize_command(cmd: str) -> str:
 # A path-qualified executable (`/bin/rm`, `"/usr/bin/curl"`) is the same command
 # as its basename. Only the word in command position is rewritten, so an
 # argument path (`rm /etc/passwd`) stays intact for the path rules.
-_LEAD_WRAPPER = (
-    r"(?:sudo|doas|env|command|busybox|exec|nohup|time|nice)(?:\s+-\S+)*\s+"
+# Derived from exec_targets.COMMAND_WRAPPERS so wrapper lists stay in sync.
+from prismor.runtime.exec_targets import (
+    build_lead_wrapper_pattern as _build_lead_wrapper_pattern,
+    unwrap_command_segments as _unwrap_command_segments,
 )
+
+_LEAD_WRAPPER = _build_lead_wrapper_pattern()
 _ABS_COMMAND = re.compile(
     r"(^|[\n;|(`]|(?<![<>])&)(\s*(?:" + _LEAD_WRAPPER + r")*)['\"]?(/[^\s;&|<>'\"`]+)['\"]?"
 )
@@ -5830,23 +5834,52 @@ def _extract_cd_targets(command: str) -> List[str]:
     return out
 
 
+_INVOKED_INTERPRETERS = frozenset({
+    "bash", "sh", "zsh", "ksh", "dash", "source", ".",
+    "python", "python3", "node", "nodejs", "ruby", "perl", "php",
+})
+_DIRECT_SCRIPT_TOKEN_RE = re.compile(
+    r"^\.{0,2}/[^\s;&|()]*\.(?:" + _SCRIPT_EXTS + r")$"
+)
+
+
 def _extract_invoked_scripts(command: str) -> List[str]:
     """Return distinct script paths a shell command runs via an interpreter or
     direct execution. Path-shaped operands only; bare options/subcommands are
     ignored. Order-preserving and de-duplicated, capped for safety."""
     out: List[str] = []
     seen: set[str] = set()
+
+    def _add(raw: str) -> bool:
+        raw = raw.strip().strip('"').strip("'")
+        # Skip flag-like tokens and anything that isn't a plausible path.
+        if not raw or raw.startswith("-") or raw in seen:
+            return False
+        seen.add(raw)
+        out.append(raw)
+        return len(out) >= _MAX_SCRIPTS_PER_COMMAND
+
+    # Unwrap leading command wrappers (`caffeinate -i`, `flock -n /tmp/lock`,
+    # `script -q /dev/null`, `script -q -c "..." /dev/null`, `chrt -f 10`,
+    # `taskset -c 0-3`, `arch -arm64`, `unbuffer`, `timeout 30`, etc.) so a
+    # wrapped script invocation is scanned identically to the bare command.
+    for tokens in _unwrap_command_segments(command):
+        if not tokens:
+            continue
+        argv0 = tokens[0].rsplit("/", 1)[-1]
+        if argv0 in _INVOKED_INTERPRETERS:
+            for tok in tokens[1:]:
+                if not tok.startswith("-"):
+                    if _add(tok):
+                        return out
+                    break
+        elif _DIRECT_SCRIPT_TOKEN_RE.match(tokens[0]):
+            if _add(tokens[0]):
+                return out
+
     for rx in (_INTERP_INVOKE_RE, _DIRECT_EXEC_RE):
         for m in rx.finditer(command):
-            raw = m.group("path").strip().strip('"').strip("'")
-            # Skip flag-like tokens and anything that isn't a plausible path.
-            if not raw or raw.startswith("-"):
-                continue
-            if raw in seen:
-                continue
-            seen.add(raw)
-            out.append(raw)
-            if len(out) >= _MAX_SCRIPTS_PER_COMMAND:
+            if _add(m.group("path")):
                 return out
     return out
 

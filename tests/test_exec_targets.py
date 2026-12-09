@@ -194,3 +194,79 @@ def test_findings_report_file_and_line(repo):
     assert findings
     assert findings[0]["execTarget"].startswith("Makefile:")
     assert findings[0]["source"] == "execution_target"
+
+
+# ── wrapper stripping (#1206) ────────────────────────────────────────────────
+
+WRAPPED_COMMANDS = [
+    "caffeinate python3 installer.py",
+    "caffeinate -i python3 installer.py",
+    "caffeinate -i -t 300 python3 installer.py",
+    "caffeinate -it 300 bash deploy.sh",
+    "caffeinate -dimsu ./deploy.sh",
+    "unbuffer python3 installer.py",
+    "unbuffer -p bash deploy.sh",
+    "chrt -f 10 python3 installer.py",
+    "chrt -r 50 bash deploy.sh",
+    "chrt 10 ./deploy.sh",
+    "taskset -c 0-3 python3 installer.py",
+    "taskset -c0-3 bash deploy.sh",
+    "taskset --cpu-list=0-3 python3 installer.py",
+    "taskset 0x1 python3 installer.py",
+    "taskset -a 0xff bash deploy.sh",
+    "arch -arm64 python3 installer.py",
+    "arch -arm64e python3 installer.py",
+    "arch -x86_64 bash deploy.sh",
+    "arch -arch arm64 python3 installer.py",
+    "flock /tmp/lock python3 installer.py",
+    "flock -n /tmp/lock python3 installer.py",
+    "flock -w 5 /tmp/lock bash deploy.sh",
+    'flock -n /tmp/lock -c "python3 installer.py"',
+    "script -q /dev/null python3 installer.py",
+    "script -q -t 0 /dev/null bash deploy.sh",
+    'script -q -c "python3 installer.py" /dev/null',
+    'script -qc "bash deploy.sh" /dev/null',
+    'script -q --command="python3 installer.py" /dev/null',
+    "sudo -u root caffeinate -i env FOO=1 python3 installer.py",
+    "timeout -s KILL 30 flock -n /tmp/lock bash deploy.sh",
+]
+
+
+@pytest.mark.parametrize("command", WRAPPED_COMMANDS)
+def test_wrapped_command_is_resolved_and_blocks(repo, command):
+    """Issue #1206: wrapping a script in caffeinate/unbuffer/chrt/taskset/arch/
+    flock/script must not bypass exec-target inspection or blocking."""
+    assert resolve_targets(command, repo), f"no target resolved for: {command}"
+    engine = PolicyEngine(workspace=repo)
+    event = {"type": "shell", "command": command, "agent_event": "pre_tool_use"}
+    findings = [f for f in engine.evaluate(event, 0) if f.get("execTarget")]
+    assert findings, f"no execTarget finding for: {command}"
+    assert should_block(findings, event) is not None, f"did not block: {command}"
+
+
+@pytest.mark.parametrize("command", [
+    "caffeinate -i -t 300",
+    "script -q /dev/null",
+    "chrt -p 1234",
+    "taskset -p 1234",
+    "flock -u 200",
+])
+def test_wrapper_without_target_command_returns_empty(repo, command):
+    assert resolve_targets(command, repo) == []
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("caffeinate -i /usr/bin/python3 bench.py", "caffeinate -i python3 bench.py"),
+    ("caffeinate -i -t 300 /usr/bin/python3 bench.py", "caffeinate -i -t 300 python3 bench.py"),
+    ("unbuffer /usr/bin/python3 bench.py", "unbuffer python3 bench.py"),
+    ("chrt -f 10 /usr/bin/python3 bench.py", "chrt -f 10 python3 bench.py"),
+    ("taskset -c 0-3 /usr/bin/python3 bench.py", "taskset -c 0-3 python3 bench.py"),
+    ("taskset 0x1 /usr/bin/python3 bench.py", "taskset 0x1 python3 bench.py"),
+    ("arch -arm64 /usr/bin/python3 bench.py", "arch -arm64 python3 bench.py"),
+    ("flock -n /tmp/lock /usr/bin/python3 bench.py", "flock -n /tmp/lock python3 bench.py"),
+    ("script -q /dev/null /usr/bin/python3 bench.py", "script -q /dev/null python3 bench.py"),
+])
+def test_basename_command_words_preserves_wrapper_args(raw, expected):
+    from prismor.runtime.policy_engine import _basename_command_words
+
+    assert _basename_command_words(raw) == expected
