@@ -273,3 +273,501 @@ def _pii_ner_redact_transform(*, payload, workspace, mode):
             f"{settings.mask_style})."
         ),
     }
+
+
+_PROTECTED_BRANCH_RE = None
+
+
+def _is_protected_ref(token: str) -> bool:
+    """True when a git push ref/refspec targets a protected branch."""
+    import re
+
+    global _PROTECTED_BRANCH_RE
+    if _PROTECTED_BRANCH_RE is None:
+        _PROTECTED_BRANCH_RE = re.compile(
+            r"^(?:refs/heads/)?(?:main|master|trunk|production|release[\w/.-]*)$",
+            re.IGNORECASE,
+        )
+    ref = token.strip().strip("'\"")
+    if not ref:
+        return False
+    # Refspec forms: `HEAD:main`, `+HEAD:refs/heads/main`, `:main`, `+main`.
+    if ":" in ref:
+        ref = ref.rsplit(":", 1)[-1]
+    ref = ref.lstrip("+")
+    return bool(_PROTECTED_BRANCH_RE.match(ref))
+
+
+def _current_git_branch(workspace: Path) -> Optional[str]:
+    """Best-effort current branch name for ``workspace``, or None."""
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["git", "symbolic-ref", "--short", "HEAD"],
+            cwd=str(workspace),
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            branch = proc.stdout.strip()
+            return branch or None
+    except Exception:
+        return None
+    return None
+
+
+def _rewrite_git_push_segment(segment: str, workspace: Path) -> Tuple[str, bool, bool]:
+    """Rewrite ``--force`` / ``-f`` to ``--force-with-lease`` in one shell segment.
+
+    Returns ``(new_segment, changed, declined)``. ``declined=True`` means the
+    segment is a force push to a protected branch (or an indeterminate branch),
+    so the caller must fail closed to DENY.
+    """
+    import re
+    import shlex
+
+    try:
+        tokens = shlex.split(segment, posix=True)
+    except ValueError:
+        return segment, False, False
+    if not tokens:
+        return segment, False, False
+
+    # Skip leading env assignments or common wrappers (sudo, env, etc.).
+    i = 0
+    while i < len(tokens) and ("=" in tokens[i] and not tokens[i].startswith("-")):
+        i += 1
+    if i >= len(tokens):
+        return segment, False, False
+    prog = Path(tokens[i]).name
+    if prog != "git":
+        return segment, False, False
+    i += 1
+
+    # Walk git global options before the subcommand.
+    git_opts_with_arg = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+    effective_cwd = workspace
+    while i < len(tokens) and tokens[i].startswith("-"):
+        tok = tokens[i]
+        if tok == "-C" and i + 1 < len(tokens):
+            effective_cwd = (effective_cwd / tokens[i + 1]).resolve()
+            i += 2
+        elif tok in git_opts_with_arg and i + 1 < len(tokens):
+            i += 2
+        else:
+            i += 1
+    if i >= len(tokens) or tokens[i] != "push":
+        return segment, False, False
+    push_idx = i
+
+    # Inspect push arguments after `push`, stopping option parsing at `--`.
+    push_opts_with_arg = {
+        "-o", "--push-option", "--repo", "--receive-pack", "--exec", "--force-with-lease",
+    }
+    has_force = False
+    positional: list[str] = []
+    j = push_idx + 1
+    end_of_opts = False
+    while j < len(tokens):
+        tok = tokens[j]
+        if not end_of_opts and tok == "--":
+            end_of_opts = True
+            j += 1
+            continue
+        if not end_of_opts and tok.startswith("-"):
+            if tok == "--force":
+                has_force = True
+            elif tok.startswith("-") and not tok.startswith("--") and "f" in tok[1:]:
+                has_force = True
+            if tok in push_opts_with_arg and j + 1 < len(tokens):
+                j += 2
+                continue
+            j += 1
+            continue
+        positional.append(tok)
+        j += 1
+
+    if not has_force:
+        return segment, False, False
+
+    # Refuse protected branches (fail closed to DENY).
+    # `git push <remote> <ref>...`: refs are positional[1:] (or positional[0] if
+    # it looks like a refspec with `:` or `+`).
+    refs = positional[1:] if len(positional) >= 2 else []
+    if len(positional) == 1 and (":" in positional[0] or positional[0].startswith("+")):
+        refs = [positional[0]]
+
+    if refs:
+        if any(_is_protected_ref(r) for r in refs):
+            return segment, False, True
+    else:
+        # Bare `git push --force` (or `git push --force origin`): check HEAD.
+        branch = _current_git_branch(effective_cwd)
+        if not branch or branch == "HEAD" or _is_protected_ref(branch):
+            return segment, False, True
+
+    # Perform minimal token-level rewrite preserving surrounding whitespace/quotes
+    # by rebuilding only the `git ... push ...` segment cleanly with shlex.join.
+    out_tokens = list(tokens[: push_idx + 1])
+    end_of_opts = False
+    j = push_idx + 1
+    changed = False
+    while j < len(tokens):
+        tok = tokens[j]
+        if not end_of_opts and tok == "--":
+            end_of_opts = True
+            out_tokens.append(tok)
+            j += 1
+            continue
+        if not end_of_opts and tok == "--force":
+            out_tokens.append("--force-with-lease")
+            changed = True
+            j += 1
+            continue
+        if not end_of_opts and tok.startswith("-") and not tok.startswith("--") and "f" in tok[1:]:
+            rest = tok[1:].replace("f", "")
+            if rest:
+                out_tokens.append(f"-{rest}")
+            out_tokens.append("--force-with-lease")
+            changed = True
+            j += 1
+            continue
+        out_tokens.append(tok)
+        j += 1
+
+    if not changed:
+        return segment, False, False
+    # Preserve leading/trailing whitespace around the segment.
+    m_lead = re.match(r"^\s*", segment)
+    m_trail = re.search(r"\s*$", segment)
+    lead = m_lead.group(0) if m_lead else ""
+    trail = m_trail.group(0) if m_trail else ""
+    return f"{lead}{shlex.join(out_tokens)}{trail}", True, False
+
+
+@register("safe_git_push")
+def _safe_git_push_transform(*, payload, workspace, mode):
+    """Upgrade ``git push --force`` / ``-f`` on feature branches to ``--force-with-lease``.
+
+    Demonstrates the nudge-over-block pattern (issue #1202): instead of hard-
+    blocking a feature-branch force push, Prismor rewrites the flag to the
+    safer lease check and tells both the model (``additionalContext``) and the
+    human (``systemMessage``) why. Force pushes targeting protected branches
+    (``main``, ``master``, ``trunk``, ``production``, ``release*``) or an
+    indeterminate ``HEAD`` still decline (``None`` → fail closed to DENY).
+    """
+    import re
+
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+
+    # Split on top-level shell control operators while preserving them.
+    parts = re.split(r"(\&\&|\|\||;|\||\n)", command)
+    rewritten_parts: list[str] = []
+    any_changed = False
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            rewritten_parts.append(part)
+            continue
+        new_seg, changed, declined = _rewrite_git_push_segment(part, Path(workspace))
+        if declined:
+            return None
+        if changed:
+            any_changed = True
+        rewritten_parts.append(new_seg)
+
+    if not any_changed:
+        return None
+    new_command = "".join(rewritten_parts)
+    if new_command == command:
+        return None
+
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "updatedInput": {**tool_input, "command": new_command},
+            "additionalContext": (
+                "Prismor nudged this tool call: rewrote `git push --force` to "
+                "`git push --force-with-lease` so remote commits you have not "
+                "fetched cannot be overwritten. Use `--force-with-lease` directly "
+                "on future feature-branch pushes."
+            ),
+        },
+        "systemMessage": (
+            "Prismor nudged git push: rewrote --force -> --force-with-lease"
+        ),
+    }
+
+
+def _rewrite_shell_segments(
+    command: str,
+    rewriter: Callable[[str], Tuple[str, bool, bool]],
+) -> Optional[str]:
+    """Apply a per-segment rewriter across ``&&``, ``||``, ``;``, ``|``, newlines."""
+    import re
+
+    parts = re.split(r"(\&\&|\|\||;|\||\n)", command)
+    out: list[str] = []
+    any_changed = False
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(part)
+            continue
+        new_seg, changed, declined = rewriter(part)
+        if declined:
+            return None
+        if changed:
+            any_changed = True
+        out.append(new_seg)
+    if not any_changed:
+        return None
+    new_command = "".join(out)
+    return None if new_command == command else new_command
+
+
+def _split_git_subcommand(segment: str, expected: str):
+    """Return ``(tokens, subcmd_idx, lead, trail)`` if ``segment`` runs ``git ... <expected>``."""
+    import re
+    import shlex
+
+    try:
+        tokens = shlex.split(segment, posix=True)
+    except ValueError:
+        return None
+    i = 0
+    while i < len(tokens) and ("=" in tokens[i] and not tokens[i].startswith("-")):
+        i += 1
+    if i >= len(tokens) or Path(tokens[i]).name != "git":
+        return None
+    i += 1
+    git_opts_with_arg = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+    while i < len(tokens) and tokens[i].startswith("-"):
+        tok = tokens[i]
+        i += 2 if tok in git_opts_with_arg and i + 1 < len(tokens) else 1
+    if i >= len(tokens) or tokens[i] != expected:
+        return None
+    m_lead = re.match(r"^\s*", segment)
+    m_trail = re.search(r"\s*$", segment)
+    return tokens, i, (m_lead.group(0) if m_lead else ""), (m_trail.group(0) if m_trail else "")
+
+
+@register("safe_git_clean")
+def _safe_git_clean_transform(*, payload, workspace, mode):
+    """Rewrite ``git clean -f...`` / ``--force`` to dry-run preview (``-n``)."""
+    import shlex
+
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+
+    def _rewrite_seg(segment: str) -> Tuple[str, bool, bool]:
+        parsed = _split_git_subcommand(segment, "clean")
+        if parsed is None:
+            return segment, False, False
+        tokens, sub_idx, lead, trail = parsed
+        out = list(tokens[: sub_idx + 1])
+        end_of_opts = False
+        changed = False
+        has_dry = False
+        for tok in tokens[sub_idx + 1 :]:
+            if not end_of_opts and tok == "--":
+                end_of_opts = True
+                out.append(tok)
+                continue
+            if not end_of_opts and tok in ("-n", "--dry-run"):
+                has_dry = True
+                out.append(tok)
+                continue
+            if not end_of_opts and tok == "--force":
+                out.append("--dry-run")
+                changed = True
+                has_dry = True
+                continue
+            if not end_of_opts and tok.startswith("-") and not tok.startswith("--") and "f" in tok[1:]:
+                if "n" in tok[1:]:
+                    has_dry = True
+                    out.append(tok)
+                    continue
+                replaced = "-" + tok[1:].replace("f", "n")
+                # Deduplicate repeated `n` from `-ff` -> `-n`.
+                deduped = "-" + "".join(dict.fromkeys(replaced[1:]))
+                out.append(deduped)
+                changed = True
+                has_dry = True
+                continue
+            out.append(tok)
+        if not changed or not has_dry:
+            return segment, False, False
+        return f"{lead}{shlex.join(out)}{trail}", True, False
+
+    new_command = _rewrite_shell_segments(command, _rewrite_seg)
+    if not new_command:
+        return None
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "updatedInput": {**tool_input, "command": new_command},
+            "additionalContext": (
+                "Prismor nudged this tool call: rewrote `git clean -f` to a dry-run "
+                "preview (`-n`) so untracked files are listed before anything is "
+                "permanently deleted. Review the preview and confirm with the user "
+                "before removing files."
+            ),
+        },
+        "systemMessage": "Prismor nudged git clean: rewrote -f -> -n (dry-run preview)",
+    }
+
+
+@register("safe_git_branch_delete")
+def _safe_git_branch_delete_transform(*, payload, workspace, mode):
+    """Rewrite ``git branch -D`` / ``-df`` / ``--delete --force`` to ``git branch -d``."""
+    import shlex
+
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+
+    def _rewrite_seg(segment: str) -> Tuple[str, bool, bool]:
+        parsed = _split_git_subcommand(segment, "branch")
+        if parsed is None:
+            return segment, False, False
+        tokens, sub_idx, lead, trail = parsed
+        rest = tokens[sub_idx + 1 :]
+        # Check if this invocation is a forced delete (-D, or -d/--delete with -f/--force).
+        has_delete = False
+        has_force = False
+        end_of_opts = False
+        for tok in rest:
+            if not end_of_opts and tok == "--":
+                end_of_opts = True
+                continue
+            if end_of_opts or not tok.startswith("-"):
+                continue
+            if tok == "--delete":
+                has_delete = True
+            elif tok == "--force":
+                has_force = True
+            elif not tok.startswith("--"):
+                if "D" in tok[1:]:
+                    has_delete = True
+                    has_force = True
+                if "d" in tok[1:]:
+                    has_delete = True
+                if "f" in tok[1:]:
+                    has_force = True
+        if not (has_delete and has_force):
+            return segment, False, False
+
+        out = list(tokens[: sub_idx + 1])
+        end_of_opts = False
+        changed = False
+        for tok in rest:
+            if not end_of_opts and tok == "--":
+                end_of_opts = True
+                out.append(tok)
+                continue
+            if not end_of_opts and tok == "--force":
+                changed = True
+                continue
+            if not end_of_opts and tok.startswith("-") and not tok.startswith("--"):
+                flags = tok[1:]
+                if "D" in flags or "f" in flags:
+                    new_flags = flags.replace("D", "d").replace("f", "")
+                    new_flags = "".join(dict.fromkeys(new_flags))
+                    if new_flags:
+                        out.append(f"-{new_flags}")
+                    changed = True
+                    continue
+            out.append(tok)
+        if not changed:
+            return segment, False, False
+        return f"{lead}{shlex.join(out)}{trail}", True, False
+
+    new_command = _rewrite_shell_segments(command, _rewrite_seg)
+    if not new_command:
+        return None
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "updatedInput": {**tool_input, "command": new_command},
+            "additionalContext": (
+                "Prismor nudged this tool call: rewrote `git branch -D` to "
+                "`git branch -d` so Git checks that the branch is merged before "
+                "deleting it. Inspect unmerged commits before force-deleting."
+            ),
+        },
+        "systemMessage": "Prismor nudged git branch: rewrote -D -> -d (merge-checked delete)",
+    }
+
+
+@register("safe_npm_publish")
+def _safe_npm_publish_transform(*, payload, workspace, mode):
+    """Add ``--dry-run`` to ``npm publish`` so releases are previewed first."""
+    import re
+    import shlex
+
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+
+    def _rewrite_seg(segment: str) -> Tuple[str, bool, bool]:
+        try:
+            tokens = shlex.split(segment, posix=True)
+        except ValueError:
+            return segment, False, False
+        i = 0
+        while i < len(tokens) and ("=" in tokens[i] and not tokens[i].startswith("-")):
+            i += 1
+        if i >= len(tokens) or Path(tokens[i]).name != "npm":
+            return segment, False, False
+        # Find `publish` subcommand.
+        pub_idx = None
+        for idx in range(i + 1, len(tokens)):
+            if tokens[idx] == "publish":
+                pub_idx = idx
+                break
+        if pub_idx is None:
+            return segment, False, False
+        rest = tokens[pub_idx + 1 :]
+        if any(t == "--dry-run" or t.startswith("--dry-run=true") for t in rest):
+            return segment, False, False
+        # Strip explicit `--dry-run=false` or `--no-dry-run` if present, then add `--dry-run`.
+        cleaned = [t for t in rest if t not in ("--no-dry-run", "--dry-run=false")]
+        out = list(tokens[: pub_idx + 1]) + ["--dry-run"] + cleaned
+        m_lead = re.match(r"^\s*", segment)
+        m_trail = re.search(r"\s*$", segment)
+        lead = m_lead.group(0) if m_lead else ""
+        trail = m_trail.group(0) if m_trail else ""
+        return f"{lead}{shlex.join(out)}{trail}", True, False
+
+    new_command = _rewrite_shell_segments(command, _rewrite_seg)
+    if not new_command:
+        return None
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "updatedInput": {**tool_input, "command": new_command},
+            "additionalContext": (
+                "Prismor nudged this tool call: added `--dry-run` to `npm publish` "
+                "so package contents, version, and registry are previewed before "
+                "publishing live. Confirm the dry-run output with the user first."
+            ),
+        },
+        "systemMessage": "Prismor nudged npm publish: added --dry-run preview",
+    }

@@ -185,6 +185,10 @@ modes:
       - dependency-confusion
       - pkg-install-from-url
       - pkg-suspicious-name
+      - nudge-git-force-push
+      - git-clean-force
+      - git-branch-force-delete
+      - npm-publish
     egress:
       enabled: true
       mode: enforce
@@ -278,6 +282,10 @@ modes:
       - dependency-confusion
       - pkg-install-from-url
       - pkg-suspicious-name
+      - nudge-git-force-push
+      - git-clean-force
+      - git-branch-force-delete
+      - npm-publish
     egress:
       enabled: true
       mode: enforce

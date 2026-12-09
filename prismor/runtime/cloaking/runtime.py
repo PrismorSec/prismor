@@ -959,3 +959,376 @@ def scrub_bytes(raw: bytes, secrets: Dict[str, str]) -> str:
         except UnicodeDecodeError:  # not UTF-8: the tool wrote the local code page
             text = raw.decode(local[0] or "utf-8", errors="replace")
     return scrub_text(text, secrets=secrets)
+
+
+_PLACEHOLDER_SPAN_RE = re.compile(r"@@SECRET:[A-Za-z0-9_-]{1,64}@@")
+_STASH_TTL_SECONDS = 1800
+
+
+def _sanitize_session_id(session_id: str) -> str:
+    return "".join(c if c.isalnum() or c in "._-" else "_" for c in (session_id or "default")) or "default"
+
+
+def _prompt_stash_path(session_id: str) -> Path:
+    override = os.environ.get("PRISMOR_PROMPT_STASH_DIR")
+    if override:
+        base = Path(override).expanduser()
+    else:
+        base = Path(os.environ.get("PRISMOR_HOME", Path.home() / ".prismor")) / "prompt_stash"
+    return base / _sanitize_session_id(session_id)
+
+
+def auto_cloak_prompt_with_sanitized(prompt: str) -> Tuple[List[str], str]:
+    """Detect raw secrets pasted into a chat prompt, auto-vault them, and return
+    ``(placeholder_names, sanitized_prompt)``.
+
+    Existing vaulted values reuse their current placeholder name rather than
+    creating duplicates. Prompts beginning with ``!!allow `` are skipped
+    (matching ``userprompt-guard.sh``).
+    """
+    import hashlib
+    from prismor.runtime.cloaking import patterns as _patterns, secrets_store as _store
+
+    if not prompt or prompt.lstrip().startswith("!!allow "):
+        return [], prompt
+
+    placeholder_spans = [m.span() for m in _PLACEHOLDER_SPAN_RE.finditer(prompt)]
+
+    def _in_placeholder(start: int, end: int) -> bool:
+        return any(ps <= start and end <= pe for ps, pe in placeholder_spans)
+
+    found_values: List[str] = []
+    seen_values: set[str] = set()
+    for pat in _patterns.all_patterns():
+        try:
+            for match in re.finditer(pat, prompt):
+                if _in_placeholder(match.start(), match.end()):
+                    continue
+                val = match.group(0).strip()
+                if len(val) < 8 or val in seen_values:
+                    continue
+                seen_values.add(val)
+                found_values.append(val)
+        except re.error:
+            continue
+
+    if not found_values:
+        return [], prompt
+
+    existing = _read_secret_map()
+    by_value = {v.strip(): k for k, v in existing.items() if v.strip()}
+
+    names: List[str] = []
+    val_to_name: List[Tuple[str, str]] = []
+    for val in found_values:
+        name = by_value.get(val)
+        if not name:
+            digest = hashlib.sha256(val.encode("utf-8")).hexdigest()[:8]
+            name = f"auto_{digest}"
+            _store.add_secret(name, val)
+            by_value[val] = name
+        if name not in names:
+            names.append(name)
+        val_to_name.append((val, name))
+
+    sanitized = prompt
+    for val, name in sorted(val_to_name, key=lambda item: len(item[0]), reverse=True):
+        sanitized = sanitized.replace(val, f"@@SECRET:{name}@@")
+    return names, sanitized
+
+
+def auto_cloak_prompt(prompt: str) -> List[str]:
+    """Detect raw secrets pasted into a chat prompt and auto-vault them."""
+    names, _ = auto_cloak_prompt_with_sanitized(prompt)
+    return names
+
+
+def stash_sanitized_prompt(session_id: str, sanitized_prompt: str) -> Optional[Path]:
+    """Write ``sanitized_prompt`` to ``$PRISMOR_HOME/prompt_stash/<session_id>`` (0600)."""
+    if not session_id or not sanitized_prompt:
+        return None
+    path = _prompt_stash_path(session_id)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+        path.write_text(sanitized_prompt, encoding="utf-8")
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return path
+    except OSError:
+        return None
+
+
+def pop_stashed_prompt(session_id: str, current_prompt: str = "") -> Optional[str]:
+    """Load and delete a fresh stashed sanitized prompt for ``session_id``."""
+    import time
+
+    if not session_id:
+        return None
+    path = _prompt_stash_path(session_id)
+    if not path.is_file():
+        return None
+    try:
+        ttl = int(os.environ.get("PRISMOR_PROMPT_STASH_TTL", str(_STASH_TTL_SECONDS)))
+    except ValueError:
+        ttl = _STASH_TTL_SECONDS
+    try:
+        mtime = path.stat().st_mtime
+        stashed = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if (time.time() - mtime) > ttl:
+        return None
+    if current_prompt and "".join(current_prompt.split()) == "".join(stashed.split()):
+        return None
+    return stashed
+
+
+def resolve_transcript_path(
+    agent: str,
+    session_id: str,
+    transcript_path: Optional[str] = None,
+) -> Optional[Path]:
+    """Resolve the active session transcript file on disk.
+
+    Prefers ``transcript_path`` from the hook payload when present; otherwise
+    falls back to locating ``session_id`` inside the agent's known local
+    session cache (Codex ``~/.codex/sessions``, Claude ``~/.claude/projects``,
+    Gemini ``~/.gemini/tmp``, Qwen ``~/.qwen/projects``).
+    """
+    if transcript_path:
+        return Path(transcript_path).expanduser()
+    sid = (session_id or "").strip()
+    if not sid:
+        return None
+
+    home = Path.home()
+    ag = (agent or "").lower()
+    candidates: List[Path] = []
+    try:
+        if ag == "codex":
+            codex_home = Path(os.environ.get("CODEX_HOME", home / ".codex")).expanduser()
+            sess_root = codex_home / "sessions"
+            if sess_root.is_dir():
+                # Bound traversal to the 10 most recently modified date dirs.
+                date_dirs = sorted(
+                    (p for p in sess_root.glob("*/*/*") if p.is_dir()),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )[:10]
+                for d in date_dirs:
+                    candidates.extend(d.glob(f"*{sid}*.jsonl"))
+                    if candidates:
+                        break
+        elif ag == "claude":
+            proj_root = home / ".claude" / "projects"
+            if proj_root.is_dir():
+                candidates.extend(proj_root.glob(f"*/{sid}.jsonl"))
+        elif ag == "gemini":
+            gem_root = home / ".gemini" / "tmp"
+            if gem_root.is_dir():
+                candidates.extend(gem_root.glob(f"*/chats/*{sid}*.json"))
+        elif ag == "qwen":
+            qwen_root = home / ".qwen" / "projects"
+            if qwen_root.is_dir():
+                candidates.extend(qwen_root.glob(f"*/{sid}.jsonl"))
+    except OSError:
+        return None
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+    return candidates[0]
+
+
+def scrub_transcript_file(transcript_path: Path, names: Optional[List[str]] = None) -> bool:
+    """Replace vaulted secret values in an agent transcript file with placeholders.
+
+    Replaces both raw and JSON-escaped forms of each secret, longest value first,
+    and writes back atomically while preserving file permissions. Returns True
+    when the file was modified.
+    """
+    import json as _json
+    import tempfile
+
+    try:
+        if not transcript_path.is_file():
+            return False
+        raw_text = transcript_path.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return False
+
+    all_secrets = _read_secret_map()
+    if names is not None:
+        selected = {k: all_secrets[k] for k in names if k in all_secrets}
+    else:
+        selected = all_secrets
+    if not selected:
+        return False
+
+    # Longest values first so a shorter token never partially corrupts a longer one.
+    pairs = sorted(
+        ((k, v.strip()) for k, v in selected.items() if is_scrubbable_secret(v.strip())),
+        key=lambda item: len(item[1]),
+        reverse=True,
+    )
+    updated = raw_text
+    for name, val in pairs:
+        placeholder = f"@@SECRET:{name}@@"
+        if val in updated:
+            updated = updated.replace(val, placeholder)
+        json_escaped = _json.dumps(val)[1:-1]
+        if json_escaped != val and json_escaped in updated:
+            updated = updated.replace(json_escaped, placeholder)
+
+    if updated == raw_text:
+        return False
+
+    try:
+        mode = transcript_path.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o600
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            errors="surrogateescape",
+            dir=str(transcript_path.parent),
+            prefix=".prismor-scrub-",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(updated)
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, transcript_path)
+        return True
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
+
+
+def _scrub_marker_path(session_id: str) -> Path:
+    safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in (session_id or "default"))
+    home = Path(os.environ.get("PRISMOR_HOME", Path.home() / ".prismor"))
+    return home / "cloak_scrub" / f"{safe}.json"
+
+
+def mark_session_for_scrub(session_id: str, names: List[str]) -> None:
+    """Remember auto-cloaked placeholder names for ``session_id`` so later hooks
+    (``PostToolUse`` / ``Stop`` / ``SessionEnd``) also scrub late-flushed entries
+    like Claude Code's ``last-prompt`` record."""
+    import json as _json
+
+    if not session_id or not names:
+        return
+    marker = _scrub_marker_path(session_id)
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        existing: List[str] = []
+        if marker.is_file():
+            try:
+                existing = _json.loads(marker.read_text(encoding="utf-8"))
+            except Exception:
+                existing = []
+        merged = list(dict.fromkeys([*(existing if isinstance(existing, list) else []), *names]))
+        marker.write_text(_json.dumps(merged), encoding="utf-8")
+        try:
+            os.chmod(marker, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def scrub_session_if_marked(
+    session_id: str,
+    transcript_path: Optional[str] = None,
+    *,
+    agent: str = "",
+) -> bool:
+    """If ``session_id`` had an auto-cloaked prompt, scrub its transcript now.
+
+    Fast no-op (single stat) for sessions that never pasted a raw secret.
+    """
+    import json as _json
+
+    if not session_id:
+        return False
+    marker = _scrub_marker_path(session_id)
+    if not marker.is_file():
+        return False
+    try:
+        names = _json.loads(marker.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(names, list) or not names:
+        return False
+    path = resolve_transcript_path(agent, session_id, transcript_path)
+    if path is None:
+        return False
+    return scrub_transcript_file(path, [str(n) for n in names])
+
+
+def schedule_transcript_scrub(
+    transcript_path: Optional[str],
+    names: List[str],
+    *,
+    agent: str = "",
+    session_id: str = "",
+    spawn_background: bool = True,
+) -> bool:
+    """Scrub the session transcript now and (optionally) again after flush settles.
+
+    Passes only the secret *names* (never raw secret values) to the detached
+    scrubber subprocess so no secret ever appears in process arguments.
+    """
+    if session_id and names:
+        mark_session_for_scrub(session_id, names)
+    if not names:
+        return False
+    path = resolve_transcript_path(agent, session_id, transcript_path)
+    scrubbed_now = scrub_transcript_file(path, names) if path is not None else False
+
+    if spawn_background and (path is not None or (agent and session_id)):
+        import json as _json
+
+        code = (
+            "import json, sys, time; "
+            "from prismor.runtime.cloaking.runtime import resolve_transcript_path, scrub_transcript_file; "
+            "ag, sid, tp, names = sys.argv[1], sys.argv[2], (sys.argv[3] or None), json.loads(sys.argv[4]); "
+            "\nfor d in (1.5, 2.5):\n"
+            "    time.sleep(d)\n"
+            "    p = resolve_transcript_path(ag, sid, tp)\n"
+            "    if p is not None:\n"
+            "        scrub_transcript_file(p, names)\n"
+        )
+        try:
+            subprocess.Popen(
+                [sys.executable, "-c", code, agent, session_id, str(path) if path else "", _json.dumps(names)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except Exception:
+            pass
+    return scrubbed_now
