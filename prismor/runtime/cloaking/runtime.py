@@ -12,8 +12,10 @@ import re
 import shlex
 import subprocess
 import sys
+import time
+from collections import deque
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from prismor.runtime.cloaking.encoded import scrub_wrapped, variants
 from prismor.runtime.cloaking.secrets_store import secrets_dir
@@ -37,9 +39,38 @@ _STATIC_CLOAK_RUN_RE = re.compile(
 
 _READER_UTILS = frozenset({
     "cat", "bat", "less", "more", "head", "tail", "grep", "egrep", "fgrep",
-    "rg", "ag", "base64", "xxd", "od", "hexdump", "strings", "nl", "tac",
+    "zgrep", "bzgrep", "xzgrep", "rg", "ag", "ack", "ugrep", "ug", "pt", "sift",
+    "base64", "xxd", "od", "hexdump", "strings", "nl", "tac",
     "sort", "uniq", "awk", "sed", "cut", "source", ".",
 })
+_ALWAYS_RECURSIVE_READERS = frozenset({"rg", "ag", "ack", "ugrep", "ug", "pt", "sift"})
+_GREP_UTILS = frozenset({"grep", "egrep", "fgrep", "zgrep", "bzgrep", "xzgrep"})
+_SHELL_SEPS = frozenset({";", "&", "&&", "|", "||", "|&", "\n"})
+_CMD_WRAPPERS = frozenset({"env", "command", "nice", "nohup", "sudo", "time"})
+# Short/long flags on grep/rg/ag/ack/git-grep that consume the next argument.
+_SEARCH_VALUE_FLAGS = frozenset({
+    "-A", "-B", "-C", "-D", "-d", "-e", "-f", "-g", "-m", "-t", "-T",
+    "--after-context", "--before-context", "--context", "--devices",
+    "--directories", "--regexp", "--file", "--glob", "--iglob",
+    "--max-count", "--max-depth", "--type", "--type-not", "--include",
+    "--exclude", "--exclude-dir", "--exclude-from", "--color", "--colour",
+    "--encoding", "--engine", "--label", "--path-separator", "--sort",
+    "--sortr", "--threads",
+})
+_SEARCH_PATTERN_FLAGS = frozenset({"-e", "-f", "--regexp", "--file"})
+_SKIP_WALK_DIRS = frozenset({
+    ".git", "node_modules", ".venv", "venv", "__pycache__",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox",
+    "target", ".next", ".nuxt", ".testscope",
+})
+_SKIP_BINARY_EXTS = frozenset({
+    ".pyc", ".pyo", ".so", ".dylib", ".dll", ".exe", ".o", ".a",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf",
+    ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".whl", ".jar",
+    ".sqlite", ".sqlite3", ".db", ".mp3", ".mp4", ".mov", ".woff", ".woff2",
+})
+_MAX_DIR_SCAN_FILES = 2000
+_MAX_DIR_SCAN_SECONDS = 0.5
 
 
 # The two shapes decloak.sh rewrites a Bash command into (see `wrapped=` there).
@@ -442,6 +473,293 @@ def _codex_secret_read_reason(event: Dict[str, Any], agent: str = "Codex") -> Op
         return None
 
 
+def _split_shell_segments(command: str) -> List[List[str]]:
+    """Split a shell command into pipeline/list segments while respecting quotes."""
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        raw_tokens = list(lex)
+    except ValueError:
+        return [command.split()] if command.strip() else []
+    segments: List[List[str]] = []
+    cur: List[str] = []
+    for tok in raw_tokens:
+        if tok in _SHELL_SEPS:
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+def _strip_cmd_prefix(seg: List[str]) -> List[str]:
+    """Drop leading env assignments and transparent command wrappers."""
+    i = 0
+    while i < len(seg):
+        tok = seg[i]
+        if _ENV_ASSIGNMENT_RE.fullmatch(tok):
+            i += 1
+            continue
+        base = os.path.basename(tok)
+        if base in _CMD_WRAPPERS:
+            i += 1
+            while i < len(seg) and seg[i].startswith("-"):
+                i += 1
+            continue
+        break
+    return seg[i:]
+
+
+def _grep_is_recursive(args: List[str]) -> bool:
+    """True when grep-family flags request recursive directory traversal."""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok in ("--recursive", "--dereference-recursive", "--directories=recurse", "-drecurse"):
+            return True
+        if tok in ("-d", "--directories") and i + 1 < len(args) and args[i + 1] == "recurse":
+            return True
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            flags = tok[1:]
+            if "r" in flags or "R" in flags:
+                return True
+        i += 1
+    return False
+
+
+def _search_path_args(args: List[str]) -> List[str]:
+    """Return path operands of a grep/rg/ag/ack/git-grep invocation."""
+    positionals: List[str] = []
+    has_explicit_pattern = False
+    after_dd = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if after_dd:
+            positionals.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if tok.startswith("--"):
+            flag = tok.split("=", 1)[0]
+            if flag in _SEARCH_PATTERN_FLAGS:
+                has_explicit_pattern = True
+            if "=" not in tok and flag in _SEARCH_VALUE_FLAGS:
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            if tok in _SEARCH_PATTERN_FLAGS:
+                has_explicit_pattern = True
+                i += 2
+                continue
+            if tok in _SEARCH_VALUE_FLAGS:
+                i += 2
+                continue
+            # Bundled short flags, e.g. `-rn`, `-ePAT`, `-re PAT`.
+            if tok[:2] in ("-e", "-f"):
+                has_explicit_pattern = True
+            elif tok[-1] in ("e", "f"):
+                has_explicit_pattern = True
+                i += 2
+                continue
+            i += 1
+            continue
+        positionals.append(tok)
+        i += 1
+    return positionals if has_explicit_pattern else positionals[1:]
+
+
+def _find_path_args(args: List[str]) -> List[str]:
+    """Return starting paths of a ``find`` invocation (before expressions)."""
+    paths: List[str] = []
+    i = 0
+    while i < len(args) and args[i] in ("-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x"):
+        i += 1
+    while i < len(args):
+        tok = args[i]
+        if not tok or tok.startswith("-") or tok in ("(", ")", "!", ",", "+"):
+            break
+        paths.append(tok)
+        i += 1
+    return paths
+
+
+_FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_NON_DOT_READER_UTILS = _READER_UTILS - {"."}
+
+
+def _find_reads_files(find_seg: List[str], all_segments: List[List[str]]) -> bool:
+    """True when ``find`` feeds discovered paths to a file reader (not just listing names)."""
+    for idx, tok in enumerate(find_seg[1:], start=1):
+        if tok in _FIND_EXEC_FLAGS and idx + 1 < len(find_seg):
+            exec_cmd = os.path.basename(find_seg[idx + 1])
+            if exec_cmd in _NON_DOT_READER_UTILS or exec_cmd in ("sh", "bash", "zsh", "python", "python3"):
+                return True
+    for raw_seg in all_segments:
+        seg = _strip_cmd_prefix(raw_seg)
+        if not seg:
+            continue
+        if os.path.basename(seg[0]) in ("xargs", "parallel"):
+            for tok in seg[1:]:
+                if not tok.startswith("-") and os.path.basename(tok) in _NON_DOT_READER_UTILS:
+                    return True
+    return False
+
+
+def _recursive_read_targets(
+    command: str, cwd: str
+) -> List[Tuple[str, Path]]:
+    """Directory targets that a recursive reader in ``command`` would traverse."""
+    targets: List[Tuple[str, Path]] = []
+    seg_cwd = Path(cwd)
+    all_segments = _split_shell_segments(command)
+    for raw_seg in all_segments:
+        seg = _strip_cmd_prefix(raw_seg)
+        if not seg:
+            continue
+        cmd = os.path.basename(seg[0])
+        if cmd == "cd" and len(seg) >= 2 and not seg[1].startswith("-"):
+            target = Path(seg[1])
+            seg_cwd = target if target.is_absolute() else seg_cwd / target
+            continue
+
+        path_args: Optional[List[str]] = None
+        search_cwd = seg_cwd
+
+        if cmd in _ALWAYS_RECURSIVE_READERS:
+            if cmd == "rg" and "--files" in seg[1:]:
+                continue
+            path_args = _search_path_args(seg[1:])
+        elif cmd == "git":
+            rest = seg[1:]
+            gi = None
+            j = 0
+            while j < len(rest):
+                if rest[j] == "-C" and j + 1 < len(rest):
+                    target = Path(rest[j + 1])
+                    search_cwd = target if target.is_absolute() else search_cwd / target
+                    j += 2
+                    continue
+                if rest[j] == "grep":
+                    gi = j
+                    break
+                if rest[j].startswith("-"):
+                    j += 1
+                    continue
+                break
+            if gi is not None:
+                path_args = _search_path_args(rest[gi + 1:])
+        elif cmd in _GREP_UTILS and _grep_is_recursive(seg[1:]):
+            path_args = _search_path_args(seg[1:])
+        elif cmd == "find" and _find_reads_files(seg, all_segments):
+            path_args = _find_path_args(seg[1:])
+
+        if path_args is None:
+            continue
+
+        if not path_args:
+            targets.append((".", search_cwd))
+            continue
+
+        matched_any_path = False
+        has_glob = False
+        for p in path_args:
+            cand = Path(p) if os.path.isabs(p) else search_cwd / p
+            if cand.is_dir():
+                targets.append((p, cand))
+                matched_any_path = True
+            elif cand.is_file():
+                matched_any_path = True
+            elif any(ch in p for ch in "*?["):
+                has_glob = True
+        if not matched_any_path and has_glob:
+            targets.append((".", search_cwd))
+    return targets
+
+
+def _secret_file_priority(name: str) -> Tuple[int, str]:
+    low = name.lower()
+    if low == ".env" or low.startswith(".env.") or low.endswith(".env"):
+        return (0, low)
+    if any(k in low for k in ("secret", "cred", "token", "key", "passwd")):
+        return (1, low)
+    return (2, low)
+
+
+def _dir_secret_hit(root: Path, secrets: Dict[str, str]) -> Optional[Tuple[Path, str]]:
+    """Return ``(file_path, secret_name)`` for the first vaulted file under ``root``."""
+    if not root.is_dir():
+        return None
+    visited_dirs = set()
+    try:
+        st = root.stat()
+        visited_dirs.add((st.st_dev, st.st_ino))
+    except OSError:
+        pass
+    queue: deque[Path] = deque([root])
+    scanned = 0
+    deadline = time.monotonic() + _MAX_DIR_SCAN_SECONDS
+    while queue:
+        if scanned >= _MAX_DIR_SCAN_FILES or time.monotonic() >= deadline:
+            break
+        cur = queue.popleft()
+        try:
+            entries = list(os.scandir(cur))
+        except OSError:
+            continue
+        files = []
+        dirs = []
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name not in _SKIP_WALK_DIRS:
+                        dirs.append(entry)
+                elif entry.is_file(follow_symlinks=True):
+                    files.append(entry)
+            except OSError:
+                continue
+        files.sort(key=lambda e: _secret_file_priority(e.name))
+        for entry in files:
+            if scanned >= _MAX_DIR_SCAN_FILES or time.monotonic() >= deadline:
+                return None
+            if Path(entry.name).suffix.lower() in _SKIP_BINARY_EXTS:
+                continue
+            scanned += 1
+            path = Path(entry.path)
+            name = _file_secret_name(path, secrets)
+            if name:
+                return (path, name)
+        dirs.sort(key=lambda e: e.name)
+        for entry in dirs:
+            try:
+                st = entry.stat(follow_symlinks=False)
+                key = (st.st_dev, st.st_ino)
+                if key in visited_dirs:
+                    continue
+                visited_dirs.add(key)
+            except OSError:
+                continue
+            queue.append(Path(entry.path))
+    return None
+
+
+def _display_path(path: Path, cwd: str) -> str:
+    try:
+        return str(path.resolve().relative_to(Path(cwd).resolve()))
+    except (OSError, ValueError):
+        return path.name
+
+
 def _secret_read_reason(command: str, cwd: str, secrets: Dict[str, str],
                         agent: str = "Codex") -> Optional[str]:
     if not secrets or not command.strip():
@@ -466,6 +784,16 @@ def _secret_read_reason(command: str, cwd: str, secrets: Dict[str, str],
                 "scrub shell output, so reading it would place the raw value in "
                 "model context."
             )
+    for dir_tok, dir_path in _recursive_read_targets(command, cwd):
+        hit = _dir_secret_hit(dir_path, secrets)
+        if hit:
+            secret_path, name = hit
+            rel = _display_path(secret_path, cwd)
+            return (
+                f"'{dir_tok}' contains '{rel}' with the registered secret '{name}'. "
+                f"{agent} cannot scrub shell output, so a recursive read would place "
+                "the raw value in model context."
+            )
     return None
 
 
@@ -474,7 +802,8 @@ def _file_secret_name(path: Path, secrets: Dict[str, str]) -> Optional[str]:
     if not path.is_file():
         return None
     try:
-        content = path.read_text(encoding="utf-8", errors="ignore")[:1_000_000]
+        with open(path, "rb") as fh:
+            content = fh.read(1_000_000).decode("utf-8", errors="ignore")
     except OSError:
         return None
     return next((name for name, value in secrets.items() if value in content), None)
