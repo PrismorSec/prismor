@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.88.0] — 2026-12-09
+
 ### Added
 
 - **LLM proxy: more routes.** Bedrock Converse, Vertex `rawPredict`, Ollama's own API and `/openai/responses` are screened, streaming included. See `docs/llm-proxy.md`.
