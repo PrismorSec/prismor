@@ -162,7 +162,8 @@ fi
 # Publishing commands (images, packages, releases, uploads, pushes) are always
 # checked: publish_gate.py looks at what they would ship.
 _publish_re='(^|[^[:alnum:]_.-])(docker|podman|buildah|npm|pnpm|yarn|bun|cargo|twine|gem|gh|git|aws|gsutil|curl|wget)([^[:alnum:]_.-]|$)'
-if [[ "$cmd" != *env* && ! "$cmd" =~ $_publish_re ]]; then
+_cmd_lc="$(printf '%s' "$cmd" | tr '[:upper:]' '[:lower:]')"
+if [[ "$_cmd_lc" != *env* && ! "$cmd" =~ $_publish_re ]]; then
   _need=0
   # (a recursive grep reads every dotfile under its directory, too)
   if [[ "$cmd" == *[\$\*\?\[\{\`]* || "$cmd" =~ grep[[:space:]].*-[[:alnum:]]*[rR]|--hidden|-uu ]]; then

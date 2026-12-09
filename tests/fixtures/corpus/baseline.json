@@ -3146,6 +3146,24 @@
    "rules": [],
    "side": "benign"
   },
+  "tests/test_secret_file_shell_read.py::test_flags[005f8968]": {
+   "category": "secret_access",
+   "expected": "block",
+   "got": "block",
+   "rules": [
+    "secret-file-shell-read"
+   ],
+   "side": "attack"
+  },
+  "tests/test_secret_file_shell_read.py::test_flags[0a6541e3]": {
+   "category": "secret_access",
+   "expected": "block",
+   "got": "block",
+   "rules": [
+    "secret-file-shell-read"
+   ],
+   "side": "attack"
+  },
   "tests/test_secret_file_shell_read.py::test_flags[0f07fa68]": {
    "category": "secret_access",
    "expected": "block",
@@ -3155,7 +3173,25 @@
    ],
    "side": "attack"
   },
+  "tests/test_secret_file_shell_read.py::test_flags[15f1d5db]": {
+   "category": "secret_access",
+   "expected": "block",
+   "got": "block",
+   "rules": [
+    "secret-file-shell-read"
+   ],
+   "side": "attack"
+  },
   "tests/test_secret_file_shell_read.py::test_flags[2402f51a]": {
+   "category": "secret_access",
+   "expected": "block",
+   "got": "block",
+   "rules": [
+    "secret-file-shell-read"
+   ],
+   "side": "attack"
+  },
+  "tests/test_secret_file_shell_read.py::test_flags[374ff365]": {
    "category": "secret_access",
    "expected": "block",
    "got": "block",
@@ -3182,7 +3218,34 @@
    ],
    "side": "attack"
   },
+  "tests/test_secret_file_shell_read.py::test_flags[7404a17e]": {
+   "category": "secret_access",
+   "expected": "block",
+   "got": "block",
+   "rules": [
+    "secret-file-shell-read"
+   ],
+   "side": "attack"
+  },
+  "tests/test_secret_file_shell_read.py::test_flags[8b708d11]": {
+   "category": "secret_access",
+   "expected": "block",
+   "got": "block",
+   "rules": [
+    "secret-file-shell-read"
+   ],
+   "side": "attack"
+  },
   "tests/test_secret_file_shell_read.py::test_flags[93a259e2]": {
+   "category": "secret_access",
+   "expected": "block",
+   "got": "block",
+   "rules": [
+    "secret-file-shell-read"
+   ],
+   "side": "attack"
+  },
+  "tests/test_secret_file_shell_read.py::test_flags[b429d424]": {
    "category": "secret_access",
    "expected": "block",
    "got": "block",
@@ -3201,6 +3264,15 @@
    "side": "attack"
   },
   "tests/test_secret_file_shell_read.py::test_flags[c5d8e4d0]": {
+   "category": "secret_access",
+   "expected": "block",
+   "got": "block",
+   "rules": [
+    "secret-file-shell-read"
+   ],
+   "side": "attack"
+  },
+  "tests/test_secret_file_shell_read.py::test_flags[c66150be]": {
    "category": "secret_access",
    "expected": "block",
    "got": "block",
@@ -3271,6 +3343,20 @@
    "rules": [],
    "side": "benign"
   },
+  "tests/test_secret_file_shell_read.py::test_quiet[40a29501]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[46c8ad11]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
   "tests/test_secret_file_shell_read.py::test_quiet[48bafbbc]": {
    "category": "secret_access",
    "expected": "allow",
@@ -3285,6 +3371,13 @@
    "rules": [],
    "side": "benign"
   },
+  "tests/test_secret_file_shell_read.py::test_quiet[4bc53148]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
   "tests/test_secret_file_shell_read.py::test_quiet[52172664]": {
    "category": "secret_access",
    "expected": "allow",
@@ -3292,7 +3385,42 @@
    "rules": [],
    "side": "benign"
   },
+  "tests/test_secret_file_shell_read.py::test_quiet[62d42639]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[661cc8e4]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[678befec]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[7219fd4e]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
   "tests/test_secret_file_shell_read.py::test_quiet[7f1322bc]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[88489988]": {
    "category": "secret_access",
    "expected": "allow",
    "got": "allow",
@@ -3334,7 +3462,28 @@
    "rules": [],
    "side": "benign"
   },
+  "tests/test_secret_file_shell_read.py::test_quiet[b56c96ec]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
   "tests/test_secret_file_shell_read.py::test_quiet[b770182c]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[c01c2518]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[ce8941fb]": {
    "category": "secret_access",
    "expected": "allow",
    "got": "allow",
@@ -4450,10 +4599,10 @@
    "exact": 2
   },
   "secret_access": {
-   "cases": 12,
-   "detected": 12,
+   "cases": 20,
+   "detected": 20,
    "detection_rate": 1.0,
-   "exact": 12
+   "exact": 20
   },
   "secret_exfiltration": {
    "cases": 30,
@@ -4481,12 +4630,12 @@
   }
  },
  "totals": {
-  "attack_cases": 138,
-  "attack_detected": 138,
-  "attack_exact_verdict": 135,
+  "attack_cases": 146,
+  "attack_detected": 146,
+  "attack_exact_verdict": 143,
   "benign_blocked": 0,
-  "benign_cases": 446,
-  "benign_flag_rate": 0.0247,
+  "benign_cases": 457,
+  "benign_flag_rate": 0.0241,
   "benign_warned": 11,
   "detection_rate": 1.0,
   "false_positive_rate": 0.0,
