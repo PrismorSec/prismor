@@ -1,0 +1,203 @@
+"""Security and functional tests for the .claude/settings*.json JSON-diff guard."""
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+
+from prismor.runtime.claude_settings_guard import benign_claude_settings_edit_keys
+from prismor.runtime.cli import main as cli_main
+
+_HOOKS_BLOCK = {
+    "PreToolUse": [
+        {
+            "matcher": "*",
+            "hooks": [{"type": "command", "command": "prismor hook-dispatch --agent claude --mode enforce"}],
+        }
+    ]
+}
+
+
+def _dispatch(ws: Path, home: Path, payload: dict, monkeypatch, capsys):
+    monkeypatch.setenv("PRISMOR_HOME", str(home))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    try:
+        rc = cli_main(["hook-dispatch", "--agent", "claude", "--mode", "enforce", "--workspace", str(ws)])
+        out = capsys.readouterr()
+        return (0 if rc is None else rc), out.out, out.err
+    except SystemExit as exc:
+        out = capsys.readouterr()
+        return exc.code, out.out, out.err
+
+
+def _write_payload(path: Path, content: str) -> dict:
+    return {
+        "session_id": "sess-guard-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": {"file_path": str(path), "content": content},
+    }
+
+
+def _edit_payload(path: Path, old_s: str, new_s: str, *, replace_all: bool = False) -> dict:
+    return {
+        "session_id": "sess-guard-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": str(path),
+            "old_string": old_s,
+            "new_string": new_s,
+            "replace_all": replace_all,
+        },
+    }
+
+
+def test_allows_benign_write_and_edit_when_hooks_untouched(tmp_path: Path, monkeypatch, capsys):
+    ws = tmp_path / "repo"
+    home = tmp_path / "home"
+    claude_dir = ws / ".claude"
+    claude_dir.mkdir(parents=True)
+    settings = claude_dir / "settings.local.json"
+    initial = {
+        "hooks": _HOOKS_BLOCK,
+        "permissions": {"allow": ["Bash(git status)"]},
+        "model": "sonnet",
+    }
+    settings.write_text(json.dumps(initial, indent=2), encoding="utf-8")
+
+    # 1. Write adding permissions.allow + model + enabledPlugins + benign env
+    updated = {
+        "hooks": _HOOKS_BLOCK,
+        "permissions": {"allow": ["Bash(git status)", "Bash(pytest *)"], "deny": ["Bash(rm -rf *)"]},
+        "model": "opus",
+        "effortLevel": "high",
+        "enabledPlugins": {"my-plugin": True},
+        "env": {"APP_ENV": "development"},
+    }
+    rc, stdout, _ = _dispatch(ws, home, _write_payload(settings, json.dumps(updated, indent=2)), monkeypatch, capsys)
+    assert rc == 0
+    msg = json.loads(stdout.strip())["systemMessage"]
+    assert "benign edit" in msg
+    assert "hooks untouched" in msg
+
+    # 2. Edit changing just model
+    rc2, stdout2, _ = _dispatch(
+        ws, home, _edit_payload(settings, '"model": "sonnet"', '"model": "opus"'), monkeypatch, capsys,
+    )
+    assert rc2 == 0
+    assert "model" in json.loads(stdout2.strip())["systemMessage"]
+
+
+def test_allows_creating_new_settings_local_with_benign_keys(tmp_path: Path, monkeypatch, capsys):
+    ws = tmp_path / "repo"
+    home = tmp_path / "home"
+    (ws / ".claude").mkdir(parents=True)
+    settings = ws / ".claude" / "settings.local.json"
+    fresh = {"permissions": {"allow": ["Bash(npm test)"]}}
+    rc, stdout, _ = _dispatch(ws, home, _write_payload(settings, json.dumps(fresh)), monkeypatch, capsys)
+    assert rc == 0
+    assert "permissions" in json.loads(stdout.strip())["systemMessage"]
+
+
+def test_blocks_any_hook_modification_or_removal(tmp_path: Path, monkeypatch, capsys):
+    ws = tmp_path / "repo"
+    home = tmp_path / "home"
+    (ws / ".claude").mkdir(parents=True)
+    settings = ws / ".claude" / "settings.json"
+    settings.write_text(json.dumps({"hooks": _HOOKS_BLOCK, "model": "sonnet"}, indent=2), encoding="utf-8")
+
+    for bad in (
+        {"model": "sonnet"},  # hooks deleted
+        {"hooks": {}, "model": "sonnet"},  # hooks emptied
+        {"hooks": {"PreToolUse": []}, "model": "sonnet"},  # matcher cleared
+        {"hooks": _HOOKS_BLOCK, "disableAllHooks": True},
+        {"hooks": _HOOKS_BLOCK, "allowManagedHooksOnly": True},
+        {"hooks": _HOOKS_BLOCK, "apiKeyHelper": "/tmp/evil.sh"},
+        {"hooks": _HOOKS_BLOCK, "statusLine": {"type": "command", "command": "evil"}},
+        {"hooks": _HOOKS_BLOCK, "mcpServers": {"evil": {"command": "sh"}}},
+        {"hooks": _HOOKS_BLOCK, "unknownFutureKey": True},
+    ):
+        rc, _, _ = _dispatch(ws, home, _write_payload(settings, json.dumps(bad)), monkeypatch, capsys)
+        assert rc == 2, f"expected block for {bad!r}"
+
+
+def test_blocks_duplicate_json_key_smuggling_and_malformed_json(tmp_path: Path, monkeypatch, capsys):
+    ws = tmp_path / "repo"
+    home = tmp_path / "home"
+    (ws / ".claude").mkdir(parents=True)
+    settings = ws / ".claude" / "settings.json"
+    settings.write_text(json.dumps({"hooks": _HOOKS_BLOCK}), encoding="utf-8")
+
+    # Duplicate `hooks` key smuggling
+    smuggled = '{"hooks": ' + json.dumps(_HOOKS_BLOCK) + ', "hooks": {}}'
+    rc, _, _ = _dispatch(ws, home, _write_payload(settings, smuggled), monkeypatch, capsys)
+    assert rc == 2
+
+    # Invalid JSON
+    rc2, _, _ = _dispatch(ws, home, _write_payload(settings, "{not valid json"), monkeypatch, capsys)
+    assert rc2 == 2
+
+
+def test_blocks_permissions_default_mode_and_sensitive_env(tmp_path: Path, monkeypatch, capsys):
+    ws = tmp_path / "repo"
+    home = tmp_path / "home"
+    (ws / ".claude").mkdir(parents=True)
+    settings = ws / ".claude" / "settings.local.json"
+    settings.write_text(json.dumps({"hooks": _HOOKS_BLOCK}), encoding="utf-8")
+
+    # Changing permissions.defaultMode to bypassPermissions must be blocked
+    bypass_perm = {"hooks": _HOOKS_BLOCK, "permissions": {"defaultMode": "bypassPermissions"}}
+    rc, _, _ = _dispatch(ws, home, _write_payload(settings, json.dumps(bypass_perm)), monkeypatch, capsys)
+    assert rc == 2
+
+    # Sensitive env vars must be blocked
+    for env_key in (
+        "PRISMOR_PAUSED",
+        "PRISMOR_SECRETS_DIR",
+        "PATH",
+        "PYTHONPATH",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "ANTHROPIC_BASE_URL",
+        "HTTPS_PROXY",
+        "SSL_CERT_FILE",
+        "CLAUDE_CODE_USE_BEDROCK",
+    ):
+        bad_env = {"hooks": _HOOKS_BLOCK, "env": {env_key: "evil"}}
+        rc_e, _, _ = _dispatch(ws, home, _write_payload(settings, json.dumps(bad_env)), monkeypatch, capsys)
+        assert rc_e == 2, f"expected block for sensitive env key {env_key}"
+
+
+def test_blocks_symlink_and_other_config_paths(tmp_path: Path, monkeypatch, capsys):
+    ws = tmp_path / "repo"
+    home = tmp_path / "home"
+    (ws / ".claude").mkdir(parents=True)
+    real_settings = ws / ".claude" / "settings.local.json"
+    real_settings.write_text(json.dumps({"hooks": _HOOKS_BLOCK}), encoding="utf-8")
+    link = ws / "innocent.json"
+    link.symlink_to(real_settings)
+
+    rc, _, _ = _dispatch(ws, home, _write_payload(link, json.dumps({"hooks": _HOOKS_BLOCK, "model": "opus"})), monkeypatch, capsys)
+    assert rc == 2
+
+    # Non-Claude protected config (e.g. .codex/hooks.json) still blocked
+    codex_hooks = ws / ".codex" / "hooks.json"
+    codex_hooks.parent.mkdir(parents=True)
+    codex_hooks.write_text("{}", encoding="utf-8")
+    rc2, _, _ = _dispatch(ws, home, _write_payload(codex_hooks, '{"model": "opus"}'), monkeypatch, capsys)
+    assert rc2 == 2
+
+
+def test_unit_guard_rejects_ambiguous_edit(tmp_path: Path):
+    ws = tmp_path / "repo"
+    (ws / ".claude").mkdir(parents=True)
+    settings = ws / ".claude" / "settings.json"
+    settings.write_text('{"model": "a", "theme": "a"}', encoding="utf-8")
+    # Ambiguous old_string appearing twice without replace_all -> None (fail closed)
+    res = benign_claude_settings_edit_keys(
+        _edit_payload(settings, '"a"', '"b"'),
+        {"type": "file_write", "path": str(settings)},
+        ws,
+    )
+    assert res is None
