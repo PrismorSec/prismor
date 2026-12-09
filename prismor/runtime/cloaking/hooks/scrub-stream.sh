@@ -75,13 +75,21 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_ledger.sh" 2>/dev/null \
 shopt -s nullglob
 LC_COLLATE=C  # glob order must match encoded.py's sorted() for the cache header
 names=() reals=() all_names=""
+# No forks per secret: this runs on every Bash command, and with a few hundred
+# secrets on a loaded machine `$(cat)` + `$(basename)` alone cost seconds.
 for secret_file in "$SECRETS_DIR"/*; do
   [[ -f "$secret_file" ]] || continue
-  all_names+=" $(basename "$secret_file")"
-  real="$(cat "$secret_file")"
+  name="${secret_file##*/}"
+  all_names+=" $name"
+  real=""
+  IFS= read -r -d '' real < "$secret_file" || true
+  while [[ "$real" == *$'\n' ]]; do real="${real%$'\n'}"; done  # as $(cat) would
   _prismor_scrubbable "$real" || continue
-  names+=("$(basename "$secret_file")") reals+=("$real")
+  names+=("$name") reals+=("$real")
 done
+# ponytail: one bash substring test per secret and per encoded variant below is
+# linear but slow on bash 3.2 (~1,650 needles: 2 MB of output ~80 s on a loaded
+# Mac). If big outputs matter, prefilter candidates in one C pass (python `in`).
 while read -r _ i; do
   real="${reals[i]}" name="${names[i]}"
   [[ "$data" == *"$real"* ]] || continue
@@ -129,16 +137,20 @@ fi
 # on a hit does python rewrite the text with whitespace allowed between
 # characters. If that cannot run, withhold the output rather than print it.
 if (( ${#reals[@]} )) && [[ "$data" == *[[:space:]]* ]]; then
-  flat="${data//[[:space:]]/}"
+  # One linear pass: `tr` + `grep -F` (Aho-Corasick). Bash 3.2 (macOS) runs
+  # ${data//[[:space:]]/} and [[ == *x* ]] in quadratic time: 87 s for 20 KB
+  # of output, hours for a big docker log. Needles reach grep through a pipe,
+  # never a file or argv. One holding whitespace can't match the flattened
+  # text anyway, so it is left out (that also keeps one needle per line).
+  # Not `grep -q`: under pipefail its early exit SIGPIPEs `tr` and a hit
+  # would read as a miss.
   hit=0
-  for real in "${reals[@]}"; do
-    (( ${#real} >= 16 )) && [[ "$flat" == *"$real"* ]] && { hit=1; break; }
-  done
-  if (( ! hit )) && [[ -f "$cache" ]]; then
-    while IFS=$'\t' read -r _name variant; do
-      (( ${#variant} >= 16 )) && [[ "$flat" == *"$variant"* ]] && { hit=1; break; }
-    done < <(tail -n +2 "$cache")
-  fi
+  printf '%s' "$data" | tr -d '[:space:]' | grep -F -f <(
+    for real in "${reals[@]}"; do
+      (( ${#real} >= 16 )) && [[ "$real" != *[[:space:]]* ]] && printf '%s\n' "$real"
+    done
+    [[ -f "$cache" ]] && tail -n +2 "$cache" | awk -F'\t' 'length($2) >= 16 && $2 !~ /[[:space:]]/ { print $2 }'
+  ) >/dev/null && hit=1
   if (( hit )); then
     _here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     _py="$(cat "$SECRETS_DIR/.meta/python" 2>/dev/null)"; [[ -x "$_py" ]] || _py=python3
