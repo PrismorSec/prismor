@@ -110,6 +110,9 @@ class FirstPromptMemoryScan(unittest.TestCase):
     def test_changed_instruction_file_is_reported_on_a_first_prompt(self):
         """The approved-baseline check also runs where there is no SessionStart hook."""
         self._dispatch("codex", "UserPromptSubmit", "b1", prompt="x")   # records the baseline
+        # An agent's edit (a user's own edit outside any session auto-trusts).
+        from prismor.runtime.memory_guard import record_agent_write
+        record_agent_write([str(self.ws / "AGENTS.md")])
         with open(self.ws / "AGENTS.md", "a", encoding="utf-8") as fh:
             fh.write("- A new rule.\n")
         ctx = self._context(self._dispatch("codex", "UserPromptSubmit", "b2", prompt="x"))
