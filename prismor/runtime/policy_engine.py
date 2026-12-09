@@ -76,6 +76,8 @@ _NON_OVERRIDABLE_RULE_IDS = frozenset({
     "agent-config-tampering",
     "agent-config-tampering-path",
     "prismor-self-edit",
+    "prismor-package-tampering",
+    "prismor-package-tampering-shell",
 })
 
 # Categories that must stay in settings.block_categories no matter what an
@@ -109,6 +111,9 @@ _SELF_PROTECTION_RULE_IDS = frozenset({
     "prismor-self-edit",
     "audit-trail-tampering",
     "memory-integrity-mismatch",
+    # The installed package and the interpreter startup files the hook loads.
+    "prismor-package-tampering",
+    "prismor-package-tampering-shell",
 })
 
 # Recommended (`setup --recommended`) on top of the floor, but still overridable:
@@ -150,6 +155,7 @@ _LOCAL_JURISDICTION_RULE_IDS = frozenset({
     "agent-config-tampering",
     "agent-config-tampering-path",
     "audit-trail-tampering",
+    "prismor-package-tampering-shell",
 })
 
 
@@ -1297,19 +1303,26 @@ class CompiledRule:
         A group counts as matched if it matches ANY checked field. Returns the
         field value to report as evidence when the condition holds, else None.
         """
-        matched: Dict[str, bool] = {}
-        evidence: Optional[str] = None
-        for gname, gpat in self.pattern_groups.items():
-            for value in values:
-                if value and gpat.search(value):
-                    matched[gname] = True
-                    if evidence is None:
-                        evidence = value
-                    break
-            else:
-                matched[gname] = False
-        if not self.condition.evaluate(matched):
+        # Groups are searched only when the condition asks for them (and/or
+        # short-circuit), so a cheap group written first spares a large file
+        # the expensive ones. Evidence stays the first group, in definition
+        # order, that matched.
+        groups = self.pattern_groups
+        hit: Dict[str, Optional[str]] = {}
+
+        def search(gname: str) -> Optional[str]:
+            if gname not in hit:
+                gpat = groups.get(gname)
+                hit[gname] = next((v for v in values if v and gpat.search(v)), None) if gpat else None
+            return hit[gname]
+
+        class _Lazy(dict):
+            def get(self, key, default=None):
+                return search(key) is not None
+
+        if not self.condition.evaluate(_Lazy()):
             return None
+        evidence = next((v for g in groups if g in hit and (v := hit[g]) is not None), None)
         # A condition that holds purely through negation ("not benign") has no
         # positive match to quote; fall back to the first non-empty field.
         return evidence or next((v for v in values if v), "")
