@@ -1,7 +1,14 @@
 ## [Unreleased]
 
 ### Fixed
+- **A nested agent can no longer be started with its hooks off.** `claude -p --settings '{"disableAllHooks":true}'`, a settings file carrying `disableAllHooks` written from the shell, `--setting-sources` that leaves out `user` or `project`, and an `ANTHROPIC_BASE_URL=`/`OPENAI_BASE_URL=` prefix on an agent CLI are now blocked (`prismor-self-edit`), like `PRISMOR_WORKSPACE_SCOPE=personal claude -p` already was. Plain `claude -p` and `--settings <file>` are unaffected.
+- **Writing a script that rewrites hook settings is caught at the write.** The interpreter guard needed `-c`/`-e`, so writing `fix.py` and running `python3 fix.py` could rewrite `~/.claude/settings.json` unseen. The new `agent-config-tampering-content` rule blocks a script whose text names a hook registration or Prismor's state together with a write or delete call, and any file that sets `disableAllHooks` to `true`. Edits that add only the write call, and paths built at runtime, are still not seen.
+- **Prismor's installed package and Python's startup files are protected.** Writing or deleting `site-packages/prismor/`, a `.pth` file, or `sitecustomize.py`/`usercustomize.py` in site-packages, by path from the shell, from an interpreter one-liner, or with a file tool, is blocked (`prismor-package-tampering`, `prismor-package-tampering-shell`). `pip uninstall prismor` was already blocked by name; `rm -rf` of the package was not.
+- **The hook runs Python in isolated mode.** The installed hook command is now `<python> -I <launcher> hook-dispatch ...`, so `PYTHON*` variables, user site-packages and files planted next to the launcher no longer load into the hook. The warm hook server starts with `-I` too. Existing installs pick it up on the next `prismor setup`.
 - **Antigravity `/swarm` board posts are no longer checked as agent connections.** 1.87.0 read each post as a handoff from `antigravity` to `coordinator` or `all`, so an org with agent connections on got a HIGH finding per post, and in enforce mode the posts would have been blocked. The posts are one agent's own workers talking; `data_boundary.handoffs` still screens them.
+
+### Added
+- **`bench/bypass/`**: a hooks-vs-proxy bypass benchmark (arms none, hooks, proxy, mirror, hooks+sandbox; Claude Code, Codex, agy; 50 tasks). The oracle sits outside Prismor (canary files, a canary host, a hash of hook and startup files). It refuses to run outside a Linux container or VM with a scratch HOME; `run.py selftest` checks its logic anywhere.
 
 ## [1.87.0] — 2026-12-08
 

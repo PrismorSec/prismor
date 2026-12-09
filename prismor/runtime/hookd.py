@@ -221,7 +221,7 @@ def _spawn(marker: str) -> None:
         return
     import subprocess
     code = f"import sys; sys.path[:] = {sys.path!r}; from prismor.runtime.hookd import serve; serve()"
-    subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    subprocess.Popen([sys.executable, "-I", "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, cwd=_home())
 
 

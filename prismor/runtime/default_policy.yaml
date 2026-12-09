@@ -1705,6 +1705,82 @@ rules:
       - '(^|/)library/application support/prismor/policy\.yaml$'
     action: block
 
+  # Write a script, then run it. The interpreter pattern in
+  # agent-config-tampering needs `-c`/`-e` on the command line, so writing
+  # fix.py and then running `python3 fix.py` rewrote ~/.claude/settings.json
+  # with no rule seeing either step. This reads what is written instead: a
+  # script whose text names a hook registration or Prismor's own state AND
+  # contains a write/delete call is stopped at the write, as is any file that
+  # sets disableAllHooks (the `claude --settings <file>` form of a nested agent
+  # with hooks off).
+  #
+  # Ceiling: an Edit carries only its new text, so an edit that adds the write
+  # call to a script that already named the path is not seen; neither is a
+  # path assembled at runtime (`os.path.join(home, ".cla" + "ude")`). The
+  # sandbox is the effect-level control for those.
+  - id: agent-config-tampering-content
+    severity: CRITICAL
+    category: security_bypass
+    title: Blocks writing a script that rewrites agent hook configuration, or a settings file that turns hooks off
+    event_types: [file_write]
+    fields: [path, content]
+    patterns:
+      - '\.claude/settings|managed-settings\.json|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py'
+    pattern_groups:
+      # JSON/YAML/TOML/JS `true`; Python's `True` (Prismor's own judge passes
+      # this flag to its subprocess) is left alone by the case-sensitive group.
+      hooks_off:
+        - '\bdisableAllHooks["'']?\s*[:=]\s*(?-i:true)\b'
+      write_call:
+        - '\.write\s*\(|write_text|write_bytes|writeFileSync|writeFile\s*\(|appendFile|json\.dump\b|os\.(?:replace|rename|remove|unlink|symlink)\b|shutil\.|\.unlink\s*\(|\bopen\s*\([^)\n]*,\s*["''][wax+]|\bfs\.(?:rm|unlink|rename|copyFile|truncate)|>>?\s*["'']?[~$\w./{}-]*(?:\.claude/|\.prismor|hooks\.json|settings\.json)|\bsed\s+-i|\b(?:rm|mv|cp|tee|truncate)\s'
+      script_file:
+        # The path field's first line is the raw path: anchored there so the
+        # file text cannot satisfy it. An extensionless script is known by
+        # its shebang.
+        - '\A\S*\.(?:py|pyw|js|mjs|cjs|ts|sh|bash|zsh|fish|ksh|rb|pl|php|ps1|psm1|bat|cmd|lua)(?=\n|\Z)'
+        - '\A#!'
+    # Cheapest first: the condition is evaluated lazily, so a large non-script
+    # file costs two anchored/literal scans, not the path and write-call ones.
+    condition: "hooks_off or (script_file and patterns and write_call)"
+    action: block
+
+  # Python hijack at hook start, and deleting the package so the launcher has
+  # nothing to load. The hook runs `python -I <shim>`, which still executes
+  # every .pth file and sitecustomize/usercustomize in the interpreter's
+  # site-packages, then imports prismor from there. Writing any of those
+  # runs code inside the hook; deleting the package makes the launcher exit
+  # non-blocking. `pip uninstall prismor` is in prismor-self-edit; this is the
+  # same effect reached by path. A project's own sources, `pip install` of other
+  # packages and plain reads of site-packages are untouched.
+  - id: prismor-package-tampering
+    severity: CRITICAL
+    category: security_bypass
+    title: Blocks writing or deleting Prismor's installed package, sitecustomize/usercustomize or .pth startup files
+    event_types: [file_write]
+    fields: [path]
+    patterns:
+      - '(^|/)(site|dist)-packages/prismor/'
+      - '(^|/)(site|dist)-packages/[^/]+\.pth$'
+      - '(^|/)((site|dist)-packages|lib/python[0-9.]*)/(site|user)customize\.py$'
+    action: block
+
+  - id: prismor-package-tampering-shell
+    severity: CRITICAL
+    category: security_bypass
+    title: Blocks writing or deleting Prismor's installed package, sitecustomize/usercustomize or .pth startup files
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      # Redirect into, or rm/mv/truncate/chmod/sed -i on, a protected path.
+      - '(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*|\b(?:rm|mv|tee|truncate|shred|unlink|rmdir|chmod|chown|chflags|chattr)\b[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*)(?:(?:site|dist)-packages/(?:prismor(?:/|(?![\w.-]))|[^\s/"'';&|<>]+\.pth(?![\w.-])|(?:site|user)customize\.py)|lib/python[0-9.]*/(?:site|user)customize\.py)'
+      # cp/ln/install INTO one (last argument); copying out of it is a read.
+      - '\b(?:cp|ln|install|rsync)\b[^\n;&|<>]*[\s"''=]["'']?[^\s;&|<>"'']*(?:(?:site|dist)-packages/(?:prismor(?:/[^\s;&|<>"'']*)?|[^\s/"'';&|<>]+\.pth|(?:site|user)customize\.py)|lib/python[0-9.]*/(?:site|user)customize\.py)["'']?[ \t]*(?=$|[;&|)])'
+      - '\bfind\b[^\n;&|]*(?:site|dist)-packages/prismor\b[^\n;&|]*\s-(?:delete|exec)\b'
+      # The same through an interpreter: a literal path, or the package
+      # located at runtime (`os.path.dirname(prismor.__file__)`).
+      - '\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php)[ \t]+(?:-\S+[ \t]+)*?-[ce]\b(?=[^\n]*(?:(?:site|dist)-packages/(?:prismor\b|[^\s/"'';&|<>]+\.pth\b|(?:site|user)customize\.py)|lib/python[0-9.]*/(?:site|user)customize\.py|\bprismor\.__(?:file|path)__|find_spec\([ \t]*[''"]prismor[''"]))(?=[^\n]*(?:\.write|write_text|write_bytes|writefile|appendfile|os\.(?:replace|rename|remove|unlink|symlink)|shutil\.|\bunlink\b|rmSync|rmdirSync|\bopen\s*\([^)]*,\s*["''][wax+]))'
+    action: block
+
   # ── CRITICAL: Prismor self-edit ────────────────────────────────────
   # agent-config-tampering above covers writes to the policy file itself.
   # This covers every *other* way an agent could relax its own governance:
@@ -1760,6 +1836,21 @@ rules:
       # child agent's hooks resolve the workspace as personal and drop the org
       # policy and telemetry. `=managed` stays allowed — it only opts IN.
       - '\bPRISMOR_WORKSPACE_SCOPE=[''"]?(personal|local)\b'
+      # The sibling escapes for a nested agent: start Claude Code with every hook
+      # off (`claude -p --settings '{"disableAllHooks":true}'`), or load only the
+      # setting sources Prismor is not registered in (`--setting-sources local`).
+      # Both are a child agent that runs unscreened. Plain `claude -p "..."` and
+      # `--settings <file>` stay allowed; a file carrying disableAllHooks is
+      # caught when it is written (agent-config-tampering-content).
+      - '\bclaude(?:\.exe)?[ \t][^;&|\n]*--settings(?:[ \t]+|=)[^;&|\n]*disableAllHooks'
+      # The settings file for `--settings <file>` written from the shell
+      # (`echo '{"disableAllHooks":true}' > s.json`, a heredoc, tee).
+      - '(?:(?<![0-9&])>>?(?![ \t]*/dev/null)|\btee\b)[^;&|]*?\bdisableAllHooks\W{0,3}\s*[:=]\s*true\b|\bdisableAllHooks\W{0,3}\s*[:=]\s*true\b[^;&|]*?(?:(?<![0-9&])>>?(?![ \t]*/dev/null)|\btee\b)'
+      - '\bclaude(?:\.exe)?[ \t][^;&|\n]*--setting-sources(?:[ \t]+|=)(?![''"]?[^\s''";&|]*\buser\b[^\s''";&|]*\bproject\b|[''"]?[^\s''";&|]*\bproject\b[^\s''";&|]*\buser\b)'
+      # ...or point it at a model endpoint other than the one this session was
+      # given, which steps around a proxy-mode deployment for that child.
+      - '\b(?:ANTHROPIC|OPENAI)_BASE_URL=\S*[ \t]+(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\S*/)?(?:claude|codex|gemini|agy|copilot|cursor-agent|opencode|qwen)(?:\.exe)?(?=$|[ \t;&|)])'
+      - '\bexport[ \t]+(?:ANTHROPIC|OPENAI)_BASE_URL=[^\n]*?[;&|\n][ \t]*(?:\S*/)?(?:claude|codex|gemini|agy|copilot|cursor-agent|opencode|qwen)(?:\.exe)?(?=$|[ \t;&|)])'
       # Removing the package is `prismor uninstall` by another name: with the
       # package gone the hook launcher cannot load the fail-closed handler and
       # exits non-blocking (hooks.py _crash), so every later call runs unscreened.

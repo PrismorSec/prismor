@@ -410,8 +410,10 @@ def test_installed_command_is_executable_as_written(agent, tmp_path, fake_home):
             argv = shlex.split(hooks._strip_powershell_wrapper(cmd), posix=not WINDOWS)
             argv = [a.strip('"') for a in argv]
             assert os.access(argv[0], os.X_OK), f"{agent}/{scope}: interpreter missing: {argv[0]}"
-            assert Path(argv[1]).is_file(), f"{agent}/{scope}: shim missing: {argv[1]}"
-            assert argv[2:5] == ["hook-dispatch", "--agent", agent]
+            # Isolated mode: no PYTHON* env, user site or script-dir shadowing.
+            assert argv[1] == "-I", f"{agent}/{scope}: hook python not isolated: {cmd}"
+            assert Path(argv[2]).is_file(), f"{agent}/{scope}: shim missing: {argv[2]}"
+            assert argv[3:6] == ["hook-dispatch", "--agent", agent]
 
 
 @pytest.mark.parametrize("agent", hooks._SUPPORTED_AGENTS)
