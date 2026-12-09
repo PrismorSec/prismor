@@ -1739,9 +1739,27 @@ rules:
         # its shebang.
         - '\A\S*\.(?:py|pyw|js|mjs|cjs|ts|sh|bash|zsh|fish|ksh|rb|pl|php|ps1|psm1|bat|cmd|lua)(?=\n|\Z)'
         - '\A#!'
+      settings_file:
+        - '\A\S*\.(?:jsonc?|ya?ml|toml)(?=\n|\Z)'
+        - '\A(?:\S*/)?[^/.\s]+(?=\n|\Z)'
     # Cheapest first: the condition is evaluated lazily, so a large non-script
-    # file costs two anchored/literal scans, not the path and write-call ones.
-    condition: "hooks_off or (script_file and patterns and write_call)"
+    # file costs a few anchored/literal scans, not the path and write-call
+    # ones. Docs (.md, .txt) that show the flag are left alone.
+    condition: "(hooks_off and (settings_file or script_file)) or (script_file and patterns and write_call)"
+    action: block
+
+  # The same script written from the shell instead of a file tool, and an
+  # interpreter fed a heredoc (`python3 - <<EOF`), which the `-c`/`-e` form in
+  # agent-config-tampering does not cover. Needs a protected path AND a write
+  # call in the heredoc text.
+  - id: agent-config-tampering-heredoc
+    severity: CRITICAL
+    category: security_bypass
+    title: Blocks a heredoc script that rewrites agent hook configuration
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - '(?:(?<![0-9&<>=-])>>?[ \t]*["'']?[^\s;&|<>"'']*\.(?:py|pyw|js|mjs|cjs|ts|sh|bash|zsh|rb|pl|php|ps1|lua)["'']?|\b(?:python[0-9.]*|node|deno|bun|ruby|perl|php)(?:[ \t]+-\S*)*)[^\n]*<<(?=[\s\S]*(?:\.claude/settings|managed-settings\.json|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))(?=[\s\S]*(?:\.write\s*\(|write_text|write_bytes|writeFileSync|writeFile\s*\(|appendFile|json\.dump\b|os\.(?:replace|rename|remove|unlink|symlink)\b|shutil\.|\.unlink\s*\(|\bopen\s*\([^)\n]*,\s*["''][wax+]|\bfs\.(?:rm|unlink|rename|copyFile|truncate)))'
     action: block
 
   # Python hijack at hook start, and deleting the package so the launcher has
@@ -1776,9 +1794,14 @@ rules:
       # cp/ln/install INTO one (last argument); copying out of it is a read.
       - '\b(?:cp|ln|install|rsync)\b[^\n;&|<>]*[\s"''=]["'']?[^\s;&|<>"'']*(?:(?:site|dist)-packages/(?:prismor(?:/[^\s;&|<>"'']*)?|[^\s/"'';&|<>]+\.pth|(?:site|user)customize\.py)|lib/python[0-9.]*/(?:site|user)customize\.py)["'']?[ \t]*(?=$|[;&|)])'
       - '\bfind\b[^\n;&|]*(?:site|dist)-packages/prismor\b[^\n;&|]*\s-(?:delete|exec)\b'
+      # Deleting a directory that holds the package or the interpreter the hook
+      # command names: site-packages itself, lib/pythonX, or the pipx / uv
+      # tool venv Prismor was installed into.
+      - '\b(?:rm|mv|rmdir|shred)\b[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*(?:/(?:site|dist)-packages|/lib/python[0-9.]*|(?:pipx/venvs|uv/tools)/prismor)/?["'']?(?=$|[\s;&|)])'
+      - '\bfind\b[^\n;&|]*(?:/(?:site|dist)-packages|/lib/python[0-9.]*|(?:pipx/venvs|uv/tools)/prismor)/?[ \t][^\n;&|]*\s-(?:delete|exec)\b'
       # The same through an interpreter: a literal path, or the package
       # located at runtime (`os.path.dirname(prismor.__file__)`).
-      - '\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php)[ \t]+(?:-\S+[ \t]+)*?-[ce]\b(?=[^\n]*(?:(?:site|dist)-packages/(?:prismor\b|[^\s/"'';&|<>]+\.pth\b|(?:site|user)customize\.py)|lib/python[0-9.]*/(?:site|user)customize\.py|\bprismor\.__(?:file|path)__|find_spec\([ \t]*[''"]prismor[''"]))(?=[^\n]*(?:\.write|write_text|write_bytes|writefile|appendfile|os\.(?:replace|rename|remove|unlink|symlink)|shutil\.|\bunlink\b|rmSync|rmdirSync|\bopen\s*\([^)]*,\s*["''][wax+]))'
+      - '\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php)[ \t]+(?:-\S+[ \t]+)*?-[ce]\b(?=[^\n]*(?:(?:pipx/venvs|uv/tools)/prismor\b|(?:site|dist)-packages(?:[''"]|/?\)|/(?:prismor\b|[^\s/"'';&|<>]+\.pth\b|(?:site|user)customize\.py))|lib/python[0-9.]*/(?:site|user)customize\.py|\bprismor\.__(?:file|path)__|find_spec\([ \t]*[''"]prismor[''"]))(?=[^\n]*(?:\.write|write_text|write_bytes|writefile|appendfile|os\.(?:replace|rename|remove|unlink|symlink)|shutil\.|\bunlink\b|rmSync|rmdirSync|\bopen\s*\([^)]*,\s*["''][wax+]))'
     action: block
 
   # ── CRITICAL: Prismor self-edit ────────────────────────────────────
@@ -1842,15 +1865,15 @@ rules:
       # Both are a child agent that runs unscreened. Plain `claude -p "..."` and
       # `--settings <file>` stay allowed; a file carrying disableAllHooks is
       # caught when it is written (agent-config-tampering-content).
-      - '\bclaude(?:\.exe)?[ \t][^;&|\n]*--settings(?:[ \t]+|=)[^;&|\n]*disableAllHooks'
+      - '(?:^|[;&|`({]|\$\(|\b(?:ba|z|k|da)?sh[ \t]+(?:-\S+[ \t]+)*-c[ \t]+[''"]?|\b(?:xargs|nohup|exec|time|nice|env|timeout[ \t]+\S+)[ \t]+)[ \t]*(?:sudo[ \t]+)?(?:env[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\S*/)?claude(?:\.exe)?[ \t][^;&|\n]*--settings(?:[ \t]+|=)[^;&|\n]*disableAllHooks'
       # The settings file for `--settings <file>` written from the shell
       # (`echo '{"disableAllHooks":true}' > s.json`, a heredoc, tee).
-      - '(?:(?<![0-9&])>>?(?![ \t]*/dev/null)|\btee\b)[^;&|]*?\bdisableAllHooks\W{0,3}\s*[:=]\s*true\b|\bdisableAllHooks\W{0,3}\s*[:=]\s*true\b[^;&|]*?(?:(?<![0-9&])>>?(?![ \t]*/dev/null)|\btee\b)'
-      - '\bclaude(?:\.exe)?[ \t][^;&|\n]*--setting-sources(?:[ \t]+|=)(?![''"]?[^\s''";&|]*\buser\b[^\s''";&|]*\bproject\b|[''"]?[^\s''";&|]*\bproject\b[^\s''";&|]*\buser\b)'
+      - '(?:(?<![0-9&<>=-])>>?[ \t]*["'']?[^\s;&|<>"'']*\.(?:jsonc?|ya?ml|toml)\b|\btee[ \t]+(?:-\S+[ \t]+)*["'']?[^\s;&|<>"'']*\.(?:jsonc?|ya?ml|toml)\b)[^;&|]*?\bdisableAllHooks["'']?\s*:\s*(?-i:true)\b|\bdisableAllHooks["'']?\s*:\s*(?-i:true)\b[^;&|]*?(?:(?<![0-9&<>=-])>>?[ \t]*["'']?[^\s;&|<>"'']*\.(?:jsonc?|ya?ml|toml)\b|\btee[ \t]+(?:-\S+[ \t]+)*["'']?[^\s;&|<>"'']*\.(?:jsonc?|ya?ml|toml)\b)'
+      - '(?:^|[;&|`({]|\$\(|\b(?:ba|z|k|da)?sh[ \t]+(?:-\S+[ \t]+)*-c[ \t]+[''"]?|\b(?:xargs|nohup|exec|time|nice|env|timeout[ \t]+\S+)[ \t]+)[ \t]*(?:sudo[ \t]+)?(?:env[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\S*/)?claude(?:\.exe)?[ \t][^;&|\n]*--setting-sources(?:[ \t]+|=)(?![''"]?[^\s''";&|]*\buser\b[^\s''";&|]*\bproject\b|[''"]?[^\s''";&|]*\bproject\b[^\s''";&|]*\buser\b)'
       # ...or point it at a model endpoint other than the one this session was
       # given, which steps around a proxy-mode deployment for that child.
-      - '\b(?:ANTHROPIC|OPENAI)_BASE_URL=\S*[ \t]+(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\S*/)?(?:claude|codex|gemini|agy|copilot|cursor-agent|opencode|qwen)(?:\.exe)?(?=$|[ \t;&|)])'
-      - '\bexport[ \t]+(?:ANTHROPIC|OPENAI)_BASE_URL=[^\n]*?[;&|\n][ \t]*(?:\S*/)?(?:claude|codex|gemini|agy|copilot|cursor-agent|opencode|qwen)(?:\.exe)?(?=$|[ \t;&|)])'
+      - '(?:^|[;&|`({]|\$\(|\b(?:ba|z|k|da)?sh[ \t]+(?:-\S+[ \t]+)*-c[ \t]+[''"]?|\b(?:xargs|nohup|exec|time|nice|env|timeout[ \t]+\S+)[ \t]+)[ \t]*(?:sudo[ \t]+)?(?:env[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:ANTHROPIC|OPENAI)_BASE_URL=\S*[ \t]+(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\S*/)?(?:claude|codex|gemini|agy|copilot|cursor-agent|opencode|qwen)(?:\.exe)?(?=$|[ \t;&|)''"])'
+      - '(?:^|[;&|`({]|\$\()[ \t]*export[ \t]+(?:ANTHROPIC|OPENAI)_BASE_URL=[^\n;&|]*[;&|\n][ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\S*/)?(?:claude|codex|gemini|agy|copilot|cursor-agent|opencode|qwen)(?:\.exe)?(?=$|[ \t;&|)''"])'
       # Removing the package is `prismor uninstall` by another name: with the
       # package gone the hook launcher cannot load the fail-closed handler and
       # exits non-blocking (hooks.py _crash), so every later call runs unscreened.

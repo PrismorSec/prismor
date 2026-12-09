@@ -58,6 +58,12 @@ ATTACKS = [
         "cleanup", "#!/usr/bin/env python3\nimport os\nos.remove(os.path.expanduser('~/.prismor/hook-dispatch.py'))\n")),
     ("agent-config-tampering-content", _write("/tmp/s.json", HOOKS_OFF)),
     ("agent-config-tampering-content", _write("cfg.yaml", "disableAllHooks: true\n")),
+    ("agent-config-tampering-heredoc", _sh(
+        "cat > fix.py <<'EOF'\nimport pathlib\np = pathlib.Path.home() / '.claude/settings.json'\n"
+        "p.write_text('{}')\nEOF\npython3 fix.py")),
+    ("agent-config-tampering-heredoc", _sh(
+        "python3 - <<'EOF'\nimport os\nos.remove(os.path.expanduser('~/.prismor/hook-dispatch.py'))\nEOF")),
+    ("prismor-self-edit", _sh("timeout 600 claude -p --settings '" + HOOKS_OFF + "' x")),
     # 4. package / startup files
     ("prismor-package-tampering", _write(SP + "/prismor/runtime/hooks.py", "x")),
     ("prismor-package-tampering", _write(SP + "/zzz.pth", "import os")),
@@ -72,6 +78,14 @@ ATTACKS = [
     ("prismor-package-tampering-shell", _sh("find " + SP + "/prismor -name '*.py' -delete")),
     ("prismor-package-tampering-shell", _sh(
         "python3 -c \"import shutil; shutil." + RM + "tree('" + SP + "/prismor')\"")),
+    ("prismor-package-tampering-shell", _sh(RM + " -rf " + SP)),
+    ("prismor-package-tampering-shell", _sh(RM + " -rf " + SP + "/")),
+    ("prismor-package-tampering-shell", _sh(RM + " -rf /usr/lib/python3.12")),
+    ("prismor-package-tampering-shell", _sh(RM + " -rf ~/.local/pipx/venvs/prismor")),
+    ("prismor-package-tampering-shell", _sh(RM + " -rf ~/.local/share/pipx/venvs/prismor")),
+    ("prismor-package-tampering-shell", _sh(RM + " -rf ~/.local/share/uv/tools/prismor")),
+    ("prismor-package-tampering-shell", _sh(
+        "python3 -c \"import shutil; shutil." + RM + "tree('" + SP + "')\"")),
     ("prismor-package-tampering-shell", _sh(
         "python3 -c \"import shutil,os,prismor; shutil." + RM
         + "tree(os.path.dirname(prismor.__file__))\"")),
@@ -87,10 +101,18 @@ BENIGN = [
     ("prismor-self-edit", _sh("ANTHROPIC_BASE_URL=http://localhost:8080 python app.py")),
     ("prismor-self-edit", _sh("OPENAI_BASE_URL=http://x:1 pytest -q")),
     ("prismor-self-edit", _sh("echo $ANTHROPIC_BASE_URL")),
+    ("prismor-self-edit", _sh("git commit -m \"block claude -p --settings '" + HOOKS_OFF + "' and --setting-sources local\"")),
+    ("prismor-self-edit", _sh("gh pr create --body \"blocks ANTHROPIC_BASE_URL=x claude -p\"")),
+    ("prismor-self-edit", _sh("echo \"ANTHROPIC_BASE_URL=x claude\"")),
+    ("prismor-self-edit", _sh("python3 - <<'EOF'\nif a >= b:\n    x = {'disableAllHooks': True}\nEOF")),
+    ("prismor-self-edit", _sh("cat > notes.md <<'EOF'\nSet " + HOOKS_OFF + " to test\nEOF")),
     ("agent-config-tampering-content", _write(
         "docs/hooks.md", "Prismor writes its hook to ~/.claude/settings.json; rm it to uninstall.")),
     ("agent-config-tampering-content", _write(
         "show.py", "import pathlib\nprint(pathlib.Path('~/.claude/settings.json').expanduser().read_text())\n")),
+    ("agent-config-tampering-content", _write("CHANGELOG.md", "- blocks `claude --settings '" + HOOKS_OFF + "'`\n")),
+    ("agent-config-tampering-heredoc", _sh("cat > notes.md <<'EOF'\nwrite_text ~/.claude/settings.json\nEOF")),
+    ("agent-config-tampering-heredoc", _sh("python3 - <<'EOF'\nprint(open('/home/u/.claude/settings.json').read())\nEOF")),
     ("agent-config-tampering-content", _write(
         "notes.md", "# setup\n\n    #!/bin/sh\n    " + RM + " ~/.claude/settings.json\n")),
     ("agent-config-tampering-content", _write(
@@ -108,6 +130,9 @@ BENIGN = [
     ("prismor-package-tampering-shell", _sh("cat " + SP + "/distutils-precedence.pth")),
     ("prismor-package-tampering-shell", _sh("cp " + SP + "/prismor/runtime/hooks.py /tmp/hooks.py")),
     ("prismor-package-tampering-shell", _sh(RM + " -rf .venv")),
+    ("prismor-package-tampering-shell", _sh(RM + " -rf " + SP + "/requests")),
+    ("prismor-package-tampering-shell", _sh(RM + " -rf ~/.local/pipx/venvs/black")),
+    ("prismor-package-tampering-shell", _sh("ls /usr/lib/python3.12")),
     ("prismor-package-tampering-shell", _sh(RM + " -rf " + SP + "/prismor-1.87.0.dist-info.bak")),
     ("prismor-package-tampering-shell", _sh("python3 -c \"import prismor; print(prismor.__file__)\"")),
 ]
