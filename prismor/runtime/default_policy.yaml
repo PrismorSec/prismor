@@ -2904,7 +2904,8 @@ rules:
           [ \t]*(?=$|[\n;&|)]|['"][ \t]*(?:$|[;&|)]))
         )
     guidance: "preview the files with `git clean -n` and confirm what can be removed."
-    action: warn
+    action: modify
+    transform: safe_git_clean
 
   - id: git-reset-hard
     severity: HIGH
@@ -2945,7 +2946,8 @@ rules:
           (?=[ \t]+\#|[ \t]*(?:$|[\n;&|)]|['"][ \t]*(?:$|[;&|)])))
         )
     guidance: "use git branch -d to keep Git's merge check, or inspect the branch before forcing deletion."
-    action: warn
+    action: modify
+    transform: safe_git_branch_delete
 
   - id: git-stash-delete
     severity: HIGH
@@ -2980,6 +2982,18 @@ rules:
       - '(?:^|[\n;&|(`]|\$\()\s*(?:(?:sudo|doas|env|time|nice|exec|command)(?:\s+-\S+)*\s+|\w+=\S*\s+)*(?:\S*/)?git(?:\s+-{1,2}[\w.-]+(?:=\S*|\s+[^\s;&|-]\S*)?)*\s+push\b[^\n;&|]*?[\s:+](?:refs/heads/)?(?:main|master)(?=\s|$|[;&|)])'
     guidance: "push to a feature branch (`git push -u origin HEAD:<branch>`) and open a pull request."
     action: warn
+
+  - id: nudge-git-force-push
+    severity: MEDIUM
+    category: change_control
+    title: Rewrites feature-branch git push --force to --force-with-lease
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - '(?:^|[\n;&|(`]|\$\()\s*(?:(?:sudo|doas|env|time|nice|exec|command)(?:\s+-\S+)*\s+|\w+=\S*\s+)*(?:\S*/)?git(?:\s+-{1,2}[\w.-]+(?:=\S*|\s+[^\s;&|-]\S*)?)*\s+push\b[^\n;&|]*\s(?:--force(?!-with-lease|-if-includes)\b|-[a-zA-Z]*f[a-zA-Z]*(?=\s|$|[;&|)]))'
+    guidance: "use `git push --force-with-lease` on feature branches so remote commits you have not fetched cannot be overwritten."
+    action: modify
+    transform: safe_git_push
 
   - id: npm-publish
     severity: HIGH
@@ -3016,7 +3030,8 @@ rules:
           (?=[ \t]+(?:\#|--(?=\s|$))|[ \t]*(?:$|[\n;&|)]|['"][ \t]*(?:$|[;&|)])))
         )
     guidance: "preview the release with npm publish --dry-run and confirm the package, version and registry."
-    action: warn
+    action: modify
+    transform: safe_npm_publish
 
   - id: terraform-state-change
     severity: HIGH
