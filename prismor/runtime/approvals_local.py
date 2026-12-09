@@ -74,7 +74,7 @@ _NON_SEMANTIC_INPUT_KEYS = frozenset({
 # Rules where one-shot local approval cannot resolve or must not bypass the
 # block (Codex cloak cannot rewrite Bash commands or scrub output; kill
 # switches and org-enforced tool denies are not locally overridable).
-_NO_APPROVAL_RULE_PREFIXES = ("codex-cloak-",)
+_NO_APPROVAL_RULE_PREFIXES = ("codex-cloak-", "antigravity-cloak-")
 _NO_APPROVAL_RULE_IDS = frozenset({"agent-disabled", "org-tool-deny"})
 
 

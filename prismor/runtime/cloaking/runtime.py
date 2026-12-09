@@ -393,13 +393,14 @@ def codex_cloak_finding(event: Dict[str, Any], session_id: str) -> Optional[Dict
     return None
 
 
-def _finding(session_id: str, evidence: str, remediation: str, suffix: str) -> Dict[str, Any]:
+def _finding(session_id: str, evidence: str, remediation: str, suffix: str,
+             title: str = "Codex cannot safely auto-decloak this command") -> Dict[str, Any]:
     return {
         "id": f"{session_id}:{suffix}",
         "ruleId": suffix,
         "severity": "HIGH",
         "category": "secret_exfiltration",
-        "title": "Codex cannot safely auto-decloak this command",
+        "title": title,
         "evidence": evidence,
         "remediation": remediation,
         "action": "block",
@@ -407,8 +408,8 @@ def _finding(session_id: str, evidence: str, remediation: str, suffix: str) -> D
     }
 
 
-def _codex_secret_read_reason(event: Dict[str, Any]) -> Optional[str]:
-    """Deny reason if a Codex Bash command would print a registered secret."""
+def _codex_secret_read_reason(event: Dict[str, Any], agent: str = "Codex") -> Optional[str]:
+    """Deny reason if a Bash command would print a registered secret."""
     try:
         registered = _read_secret_map()
         secrets = {
@@ -429,19 +430,20 @@ def _codex_secret_read_reason(event: Dict[str, Any]) -> Optional[str]:
                 for name, value in secrets.items()
                 if registered[name] != value or not is_scrubbable_secret(value)
             }
-            reason = _secret_read_reason(wrapped.group(), cwd, unmasked)
+            reason = _secret_read_reason(wrapped.group(), cwd, unmasked, agent)
             if reason:
                 return reason
             remainder = command[wrapped.end():]
             if remainder.startswith("|"):
                 remainder = remainder[1:]
             command = remainder
-        return _secret_read_reason(command, cwd, secrets)
+        return _secret_read_reason(command, cwd, secrets, agent)
     except Exception:
         return None
 
 
-def _secret_read_reason(command: str, cwd: str, secrets: Dict[str, str]) -> Optional[str]:
+def _secret_read_reason(command: str, cwd: str, secrets: Dict[str, str],
+                        agent: str = "Codex") -> Optional[str]:
     if not secrets or not command.strip():
         return None
     try:
@@ -457,21 +459,58 @@ def _secret_read_reason(command: str, cwd: str, secrets: Dict[str, str]) -> Opti
     for tok in cleaned:
         if not tok:
             continue
-        cand = Path(tok) if os.path.isabs(tok) else Path(cwd) / tok
-        if not cand.is_file():
-            continue
-        try:
-            content = cand.read_text(encoding="utf-8", errors="ignore")[:1_000_000]
-        except OSError:
-            continue
-        for name, value in secrets.items():
-            if value in content:
-                return (
-                    f"'{tok}' contains the registered secret '{name}'. Codex cannot "
-                    "scrub shell output, so reading it would place the raw value in "
-                    "model context."
-                )
+        name = _file_secret_name(Path(tok) if os.path.isabs(tok) else Path(cwd) / tok, secrets)
+        if name:
+            return (
+                f"'{tok}' contains the registered secret '{name}'. {agent} cannot "
+                "scrub shell output, so reading it would place the raw value in "
+                "model context."
+            )
     return None
+
+
+def _file_secret_name(path: Path, secrets: Dict[str, str]) -> Optional[str]:
+    """Name of the first registered secret whose value is in the file at path."""
+    if not path.is_file():
+        return None
+    try:
+        content = path.read_text(encoding="utf-8", errors="ignore")[:1_000_000]
+    except OSError:
+        return None
+    return next((name for name, value in secrets.items() if value in content), None)
+
+
+def antigravity_cloak_finding(event: Dict[str, Any], session_id: str) -> Optional[Dict[str, Any]]:
+    """Block Antigravity reads of a file holding a registered secret.
+
+    Antigravity hooks can deny a call but cannot redact its output (#1203), so
+    a read of a vaulted value would land in model context unmasked. Shell reads
+    use the Codex check; agy's own read tools arrive as file_read events.
+    """
+    try:
+        if event.get("type") == "shell":
+            reason = _codex_secret_read_reason(event, "Antigravity")
+        elif event.get("type") == "file_read" and event.get("path"):
+            secrets = {k: v.strip() for k, v in _read_secret_map().items() if len(v.strip()) >= _MIN_SCRUB_LEN}
+            cwd = (event.get("metadata") or {}).get("cwd") or os.getcwd()
+            path = str(event["path"])
+            # ponytail: a directory (grep_search) is not opened; recursive reads are #1204.
+            name = _file_secret_name(Path(cwd) / path, secrets) if secrets else None
+            reason = name and (
+                f"'{path}' contains the registered secret '{name}'. Antigravity cannot "
+                "redact tool output, so reading it would place the raw value in model context."
+            )
+        else:
+            return None
+    except Exception:
+        return None
+    if not reason:
+        return None
+    finding = _finding(session_id, reason, "Use a placeholder with: prismor cloak run -- <command>",
+                       "antigravity-cloak-read-guard", "Antigravity cannot redact this read")
+    # secret_access: file_read findings only block in a read category (hooks._read_may_block).
+    finding["category"] = "secret_access"
+    return finding
 
 
 def _resolved_command_block(argv: List[str]) -> Optional[str]:
