@@ -446,3 +446,23 @@ _MEMORY_GLOBS: Tuple[str, ...] = (
     ".roo/rules/*.md",
     ".augment/rules/*.md",
 )
+
+
+def call_text(event: Dict[str, Any]) -> str:
+    """The one string an exact-call decision is matched against: the command,
+    path or URL, whitespace-normalised."""
+    for key in ("command", "path", "url"):
+        if event.get(key):
+            return " ".join(str(event[key]).split())
+    return ""
+
+
+def call_hash(call: str) -> Optional[str]:
+    """``sha256:<hex>`` of :func:`call_text`: an exact-call exemption pattern
+    the console can pin when it has no call text (full capture off, or a call
+    too long to upload). None for no call. Lives here, stdlib-only, because
+    telemetry computes it on the screening path."""
+    if not call:
+        return None
+    import hashlib
+    return "sha256:" + hashlib.sha256(call.encode("utf-8", "replace")).hexdigest()
