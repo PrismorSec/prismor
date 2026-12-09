@@ -76,6 +76,8 @@ _NON_OVERRIDABLE_RULE_IDS = frozenset({
     "agent-config-tampering",
     "agent-config-tampering-path",
     "prismor-self-edit",
+    "prismor-package-tampering",
+    "prismor-package-tampering-shell",
 })
 
 # Categories that must stay in settings.block_categories no matter what an
@@ -153,6 +155,7 @@ _LOCAL_JURISDICTION_RULE_IDS = frozenset({
     "agent-config-tampering",
     "agent-config-tampering-path",
     "audit-trail-tampering",
+    "prismor-package-tampering-shell",
 })
 
 
