@@ -357,5 +357,46 @@ class TestCwdRelativeResolution(_WorkspaceCase):
         self.assertEqual(self._via(findings), [])
 
 
+class TestWrappedScriptInvocation(_WorkspaceCase):
+    """Issue #1206: wrapping a script invocation in caffeinate or another
+    command wrapper must not skip script-content scanning."""
+
+    WRAPPERS = [
+        "caffeinate -i python3 bench.py",
+        "caffeinate -i -t 300 python3 bench.py",
+        "caffeinate -it 300 ./run.sh",
+        "unbuffer python3 bench.py",
+        "unbuffer -p ./run.sh",
+        "chrt -f 10 python3 bench.py",
+        "taskset -c 0-3 python3 bench.py",
+        "taskset 0x1 python3 bench.py",
+        "arch -arm64 python3 bench.py",
+        "arch -arm64e python3 bench.py",
+        "flock -n /tmp/lock python3 bench.py",
+        'flock -n /tmp/lock -c "python3 bench.py"',
+        "script -q /dev/null python3 bench.py",
+        'script -q -c "python3 bench.py" /dev/null',
+        'script -qc "python3 bench.py" /dev/null',
+        "sudo -u root caffeinate -i python3 bench.py",
+    ]
+
+    def test_extract_invoked_scripts_unwraps_wrappers(self):
+        for cmd in self.WRAPPERS:
+            expected = ["./run.sh"] if "./run.sh" in cmd else ["bench.py"]
+            self.assertEqual(_extract_invoked_scripts(cmd), expected, msg=cmd)
+
+    def test_wrapped_script_body_is_scanned_and_blocks(self):
+        self._write("bench.py", f'import os\nos.system("{_PIPE_TO_SHELL}")\n')
+        self._write("run.sh", f"#!/bin/{_BASH}\n{_PIPE_TO_SHELL}\n")
+        for cmd in self.WRAPPERS:
+            with self.subTest(cmd=cmd):
+                event, findings = self._shell(cmd)
+                via = self._via(findings)
+                self.assertTrue(via, f"script-content scan skipped for: {cmd}")
+                self.assertIn("remote-execution", {f["ruleId"] for f in via})
+                self.assertIsNotNone(should_block(findings, event),
+                                     f"wrapped command did not block: {cmd}")
+
+
 if __name__ == "__main__":
     unittest.main()
