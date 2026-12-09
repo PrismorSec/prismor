@@ -73,6 +73,16 @@ INDIRECTIONS = [
     "make clean",
     "docker build -t x .",
     "python3 installer.py",
+    # wrappers that run the command after them (#1206)
+    "caffeinate -i python3 installer.py",
+    "caffeinate -t 3600 bash deploy.sh",
+    "unbuffer bash deploy.sh",
+    "chrt -f 10 bash deploy.sh",
+    "taskset -c 0-3 bash deploy.sh",
+    "taskset 0x3 bash deploy.sh",
+    "arch -arm64 bash deploy.sh",
+    "flock -w 5 /tmp/deploy.lock bash deploy.sh",
+    "script -q /dev/null bash deploy.sh",
 ]
 
 
@@ -182,6 +192,16 @@ def test_enforce_blocks_once_promoted(repo):
     engine = PolicyEngine(workspace=repo)
     engine.execution_target_action = "enforce"
     event = {"type": "shell", "command": "bash deploy.sh", "agent_event": "pre_tool_use"}
+    findings = [f for f in engine.evaluate(event, 0) if f.get("execTarget")]
+    assert findings
+    assert should_block(findings, event) is not None
+
+
+def test_wrapped_script_blocks(repo):
+    """`caffeinate -i python3 x.py` must block like `python3 x.py` does (#1206)."""
+    engine = PolicyEngine(workspace=repo)
+    event = {"type": "shell", "command": "caffeinate -i python3 installer.py run",
+             "agent_event": "pre_tool_use"}
     findings = [f for f in engine.evaluate(event, 0) if f.get("execTarget")]
     assert findings
     assert should_block(findings, event) is not None

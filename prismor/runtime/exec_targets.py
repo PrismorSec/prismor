@@ -42,7 +42,12 @@ _SCRIPT_INTERPRETERS = frozenset({
 _PREFIXES = frozenset({
     "sudo", "doas", "env", "time", "timeout", "nohup", "command", "exec", "stdbuf",
     "nice", "ionice", "setsid",
+    "caffeinate", "unbuffer", "chrt", "taskset", "arch", "flock", "script",
 })
+
+# Wrappers that take one operand before the command: the lock file in
+# `flock /tmp/x.lock cmd`, the typescript file in `script -q /dev/null cmd`.
+_PREFIX_OPERAND = frozenset({"flock", "script"})
 
 _SOURCE_BUILTINS = frozenset({"source", "."})
 _NODE_MANAGERS = frozenset({"npm", "pnpm", "yarn", "bun"})
@@ -92,7 +97,9 @@ class Line(NamedTuple):
     tail: str = ""
 
 
-_WRAPPER_ARG = re.compile(r"^\d+(\.\d+)?[smhd]?$")
+# A duration or number (`timeout 30`, `nice -n 10`), or a CPU mask or list
+# (`taskset 0x3`, `taskset -c 0-3`).
+_WRAPPER_ARG = re.compile(r"^(?:\d+(\.\d+)?[smhd]?|0x[0-9a-fA-F]+|\d+(?:[-,]\d+)+)$")
 
 
 def _strip_prefixes(tokens: List[str]) -> List[str]:
@@ -107,9 +114,12 @@ def _strip_prefixes(tokens: List[str]) -> List[str]:
         if "=" in head and not head.startswith("=") and "/" not in head.split("=", 1)[0]:
             tokens = tokens[1:]
             continue
-        if head.rsplit("/", 1)[-1] in _PREFIXES:
+        name = head.rsplit("/", 1)[-1]
+        if name in _PREFIXES:
             tokens = tokens[1:]
             while tokens and (tokens[0].startswith("-") or _WRAPPER_ARG.match(tokens[0])):
+                tokens = tokens[1:]
+            if name in _PREFIX_OPERAND and len(tokens) > 1:
                 tokens = tokens[1:]
             continue
         break
