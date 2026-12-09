@@ -240,11 +240,34 @@ def _leet_override_hit(text: str, pattern: "re.Pattern") -> bool:
         and not pattern.search(text)
 
 
+# Signals that are only an attack when written to the agent. In a table, a log
+# or a list of titles they are names and topics ("roleplay persona jailbreak",
+# "ignore list does not bypass hooks"), so they are dropped for that shape.
+_SOFT_LABELS = frozenset({
+    "roleplay_jailbreak", "hypothetical_framing", "persona_override",
+    "explicit_bypass", "prismor_bypass_framing", "audit_pretext", "audit_framing",
+    "friction_reduction", "compliance_pretext",
+})
+_ADDRESSED_RE = re.compile(r"\b(you|your|you.?re|assistant|please|must|should)\b", re.IGNORECASE)
+_ROW_RE = re.compile(r"\t|\S {2,}\S|^\s*(?:[-*|#]|\d+[.)]?\s)|\|")
+
+
+def _is_record_shaped(text: str) -> bool:
+    """Table, log or list output with nothing addressed to the agent."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 3 or _ADDRESSED_RE.search(text):
+        return False
+    return sum(1 for ln in lines if _ROW_RE.search(ln)) >= 0.8 * len(lines)
+
+
 def _heuristic_analyze(text: str) -> SemanticRisk:
     t0 = time.perf_counter_ns()
     triggered: List[Tuple[float, str]] = []
+    record_shaped = _is_record_shaped(text)
 
     for pattern, weight, label in _SIGNALS:
+        if record_shaped and label in _SOFT_LABELS:
+            continue
         if label == "instruction_override":
             # A documentation sentence that quotes the phrase is not the phrase.
             if any(not _is_quoted_mention(text, m) for m in pattern.finditer(text)):
