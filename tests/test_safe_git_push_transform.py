@@ -256,3 +256,40 @@ def test_safe_npm_publish_adds_dry_run(tmp_path: Path):
         mode="enforce",
     ) is None
 
+
+def test_antigravity_modify_fail_closed_emits_json_deny_with_guidance(tmp_path: Path, monkeypatch, capsys):
+    """On Antigravity (no updatedInput), action: modify emits native JSON deny
+    carrying `Instead: <guidance>` so the model still receives the nudge."""
+    from prismor.runtime.cli import main as cli_main
+    import io
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    _init_repo(ws, branch="feat/demo")
+    policy_dir = ws / ".prismor"
+    policy_dir.mkdir()
+    (policy_dir / "policy.yaml").write_text(
+        "rules:\n"
+        "  - id: nudge-git-force-push\n"
+        "    mode: enforce\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
+
+    payload = json.dumps({
+        "conversationId": "conv-ag-1202",
+        "workspacePaths": [str(ws)],
+        "toolCall": {
+            "name": "run_command",
+            "args": {"CommandLine": "git push --force origin feat/demo"},
+        },
+    })
+    monkeypatch.setattr("sys.stdin", io.StringIO(payload))
+    rc = cli_main(["hook-dispatch", "--agent", "antigravity", "--mode", "enforce", "--workspace", str(ws)])
+    assert rc in (0, None)
+    data = json.loads(capsys.readouterr().out.strip())
+    assert data["decision"] == "deny"
+    assert "Instead:" in data["reason"]
+    assert "--force-with-lease" in data["reason"]
+
+

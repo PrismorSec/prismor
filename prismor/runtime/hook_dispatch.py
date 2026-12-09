@@ -1439,13 +1439,37 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             # Transform unavailable / declined on this surface: fail closed.
             if (decision.capture or {}).get("decision") == "modified":
                 _note_outcome("blocked", "policy", "rewrite_failed", blocking.get("ruleId"))
+            _mod_reason = f"Prismor could not safely modify this action (blocked): {reason}"
+            if args.agent == "antigravity":
+                _ag_reason = _block_header(blocking)
+                if blocking.get("remediation"):
+                    _ag_reason += f"Recommended fix: {blocking['remediation']}\n"
+                if blocking.get("guidance"):
+                    _ag_reason += f"Instead: {blocking['guidance']}\n"
+                if unblock_text:
+                    _ag_reason += f"\n{unblock_text}\n"
+                sys.stdout.write(json.dumps({"decision": "deny", "reason": safe_text(_ag_reason.strip())}) + "\n")
+                return
+            if args.agent == "copilot":
+                sys.stdout.write(_hook_failclosed.copilot_decision("deny", _mod_reason, _hook_event or "PreToolUse"))
+                sys.stderr.write(f"{_mod_reason}\n")
+                raise SystemExit(2)
+            if args.agent in ("qwen", "muse"):
+                sys.stdout.write(json.dumps({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": _mod_reason,
+                    }
+                }) + "\n")
+                return
             if args.agent == "cursor":
                 sys.stdout.write(_cursor_deny_text(
                     "Prismor could not safely modify this action (blocked): "
                     + _block_header(blocking).strip(),
                     reason,
                 ))
-            sys.stderr.write(f"Prismor could not safely modify this action (blocked): {reason}\n")
+            sys.stderr.write(f"{_mod_reason}\n")
             raise SystemExit(2)
 
         # Default verdict: DENY (also the resolved-deny path for defer). When
