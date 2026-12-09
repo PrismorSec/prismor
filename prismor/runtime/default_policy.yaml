@@ -744,7 +744,9 @@ rules:
       # curl/wget form and data uploads of a credential file (`-d @.env`,
       # `-F f=@id_rsa`, `--post-file=.env`) to anything but localhost. These
       # only warned (network-exfil-tool) while scp of the same file blocked.
-      - '\bcurl\b(?!(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s[''"]?(?:https?://)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?=[:/\s''"]|$))[^\n;&|]*\s(?-i:-d|--data(?:-binary|-raw|-urlencode)?|--json|-F|--form)[\s=][^\n;&|\s]*@[''"]?[^\s''";&|]*(?<![\w.])(?:\.env|id_rsa|id_ed25519|\.npmrc|\.pypirc|\.netrc|\.git-credentials|credentials)(?![\w.])'
+      # curl takes a short option's value attached (`-d@.env`) and bundled
+      # behind other short flags (`-sd@.env`, `-4d@.env`, `-sSF f=@id_rsa`).
+      - '\bcurl\b(?!(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s[''"]?(?:https?://)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?=[:/\s''"]|$))[^\n;&|]*\s(?-i:-[a-zA-Z0-9#]*[dF][\s=]?|(?:--data(?:-binary|-raw|-urlencode)?|--json|--form)[\s=])[^\n;&|\s]*@[''"]?[^\s''";&|]*(?<![\w.])(?:\.env|id_rsa|id_ed25519|\.npmrc|\.pypirc|\.netrc|\.git-credentials|credentials)(?![\w.])'
       - '\bwget\b(?!(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s[''"]?(?:https?://)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?=[:/\s''"]|$))[^\n;&|]*--(?:post|body)-file[\s=][''"]?[^\s''";&|]*(?<![\w.])(?:\.env|id_rsa|id_ed25519|\.npmrc|\.pypirc|\.netrc|\.git-credentials|credentials)(?![\w.])'
     action: block
 
