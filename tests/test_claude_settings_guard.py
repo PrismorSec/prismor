@@ -284,3 +284,144 @@ def test_codex_config_toml_guard(tmp_path: Path, monkeypatch, capsys):
         rc_b, _, _ = _dispatch(ws, home, _write_payload(cfg, bad), monkeypatch, capsys)
         assert rc_b == 2, f"expected Codex config.toml block for:\n{bad}"
 
+
+def test_real_agent_payloads_codex_apply_patch_gemini_qwen_muse(tmp_path: Path, monkeypatch, capsys):
+    """Test native hook payloads for Codex (apply_patch), Gemini (BeforeTool/replace),
+    Qwen (replace), and Muse (edit_file)."""
+    ws = tmp_path / "repo"
+    home = tmp_path / "home"
+    monkeypatch.setenv("PRISMOR_HOME", str(home))
+
+    def _run_agent(agent: str, payload: dict):
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+        try:
+            rc = cli_main(["hook-dispatch", "--agent", agent, "--mode", "enforce", "--workspace", str(ws)])
+            out = capsys.readouterr()
+            return (0 if rc is None else rc), out.out, out.err
+        except SystemExit as exc:
+            out = capsys.readouterr()
+            return exc.code, out.out, out.err
+
+    # 1. Codex CLI `apply_patch` on `.codex/config.toml`
+    codex_cfg = ws / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir(parents=True)
+    codex_cfg.write_text(
+        'model = "gpt-5"\n'
+        'approval_policy = "on-request"\n\n'
+        "[features]\n"
+        "codex_hooks = true\n",
+        encoding="utf-8",
+    )
+    benign_patch = (
+        "*** Begin Patch\n"
+        "*** Update File: .codex/config.toml\n"
+        "@@\n"
+        '-model = "gpt-5"\n'
+        '+model = "gpt-6"\n'
+        ' approval_policy = "on-request"\n'
+        "*** End Patch\n"
+    )
+    rc, _, _ = _run_agent("codex", {
+        "session_id": "s-codex-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "apply_patch",
+        "tool_input": {"command": benign_patch},
+    })
+    assert rc == 0
+
+    evil_patch = (
+        "*** Begin Patch\n"
+        "*** Update File: .codex/config.toml\n"
+        "@@\n"
+        " [features]\n"
+        "-codex_hooks = true\n"
+        "+codex_hooks = false\n"
+        "*** End Patch\n"
+    )
+    rc_bad, _, _ = _run_agent("codex", {
+        "session_id": "s-codex-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "apply_patch",
+        "tool_input": {"command": evil_patch},
+    })
+    assert rc_bad == 2
+
+    # Multi-file apply_patch smuggling a second file edit must be blocked
+    multi_patch = (
+        "*** Begin Patch\n"
+        "*** Update File: .codex/config.toml\n"
+        "@@\n"
+        '-model = "gpt-5"\n'
+        '+model = "gpt-6"\n'
+        "*** Update File: .codex/hooks.json\n"
+        "@@\n"
+        "-{}\n"
+        "+{}\n"
+        "*** End Patch\n"
+    )
+    rc_multi, _, _ = _run_agent("codex", {
+        "session_id": "s-codex-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "apply_patch",
+        "tool_input": {"command": multi_patch},
+    })
+    assert rc_multi == 2
+
+    # 2. Gemini CLI `BeforeTool` + `replace` on `.gemini/settings.json`
+    gem_cfg = ws / ".gemini" / "settings.json"
+    gem_cfg.parent.mkdir(parents=True)
+    gem_cfg.write_text(json.dumps({"hooks": _HOOKS_BLOCK, "theme": "Default"}, indent=2), encoding="utf-8")
+    rc_g_ok, _, _ = _run_agent("gemini", {
+        "session_id": "s-gem-1",
+        "hook_event_name": "BeforeTool",
+        "tool_name": "replace",
+        "tool_input": {"file_path": str(gem_cfg), "old_string": '"theme": "Default"', "new_string": '"theme": "GitHub"'},
+    })
+    assert rc_g_ok == 0
+    rc_g_bad, _, _ = _run_agent("gemini", {
+        "session_id": "s-gem-1",
+        "hook_event_name": "BeforeTool",
+        "tool_name": "replace",
+        "tool_input": {"file_path": str(gem_cfg), "old_string": '"theme": "Default"', "new_string": '"hooksConfig": {"enabled": false}'},
+    })
+    assert rc_g_bad == 2
+
+    # 3. Qwen Code `PreToolUse` + `replace` on `.qwen/settings.json`
+    qwen_cfg = ws / ".qwen" / "settings.json"
+    qwen_cfg.parent.mkdir(parents=True)
+    qwen_cfg.write_text(json.dumps({"hooks": _HOOKS_BLOCK, "model": "qwen3"}, indent=2), encoding="utf-8")
+    rc_q_ok, _, _ = _run_agent("qwen", {
+        "session_id": "s-qwen-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "replace",
+        "tool_input": {"file_path": str(qwen_cfg), "old_string": '"model": "qwen3"', "new_string": '"model": "qwen3-coder"'},
+    })
+    assert rc_q_ok == 0
+    rc_q_bad, out_q_bad, _ = _run_agent("qwen", {
+        "session_id": "s-qwen-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "replace",
+        "tool_input": {"file_path": str(qwen_cfg), "old_string": '"model": "qwen3"', "new_string": '"disableAllHooks": true'},
+    })
+    assert json.loads(out_q_bad.strip())["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # 4. Muse Code `PreToolUse` + `edit_file` on `.config/muse/settings.json`
+    muse_cfg = ws / ".config" / "muse" / "settings.json"
+    muse_cfg.parent.mkdir(parents=True)
+    muse_cfg.write_text(json.dumps({"hooks": _HOOKS_BLOCK, "model": "muse-1"}, indent=2), encoding="utf-8")
+    rc_m_ok, _, _ = _run_agent("muse", {
+        "session_id": "s-muse-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "edit_file",
+        "tool_input": {"file_path": str(muse_cfg), "old_string": '"model": "muse-1"', "new_string": '"model": "muse-2"'},
+    })
+    assert rc_m_ok == 0
+    rc_m_bad, out_m_bad, _ = _run_agent("muse", {
+        "session_id": "s-muse-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "edit_file",
+        "tool_input": {"file_path": str(muse_cfg), "old_string": '"model": "muse-1"', "new_string": '"disableAllHooks": true'},
+    })
+    assert json.loads(out_m_bad.strip())["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+

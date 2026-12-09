@@ -331,20 +331,96 @@ def _resolve_target_path(raw_path: str, workspace: Path) -> Optional[Tuple[Path,
     return p, kind
 
 
+def _apply_single_file_patch(patch_text: str, old_text: Optional[str]) -> Optional[str]:
+    """Simulate Codex/Muse single-file ``apply_patch`` text (fail closed on
+    multi-file patches, deletes, moves, or ambiguous/unmatched hunks)."""
+    if not isinstance(patch_text, str) or "*** Begin Patch" not in patch_text:
+        return None
+    lines = patch_text.splitlines()
+    try:
+        start = lines.index("*** Begin Patch") + 1
+        end = lines.index("*** End Patch")
+    except ValueError:
+        return None
+    body = lines[start:end]
+    if not body:
+        return None
+
+    header = body[0]
+    rest = body[1:]
+    # Reject multi-file patches, deletes, or moves.
+    if any(
+        ln.startswith(("*** Update File:", "*** Add File:", "*** Delete File:", "*** Move to:"))
+        for ln in rest
+    ):
+        return None
+
+    if header.startswith("*** Add File:"):
+        if old_text is not None:
+            return None
+        if not all(ln.startswith("+") for ln in rest):
+            return None
+        return "\n".join(ln[1:] for ln in rest) + ("\n" if rest else "")
+
+    if not header.startswith("*** Update File:") or old_text is None:
+        return None
+
+    # Split into hunks starting with `@@`.
+    hunks: List[Tuple[List[str], List[str]]] = []
+    cur_old: List[str] = []
+    cur_new: List[str] = []
+    in_hunk = False
+    for ln in rest:
+        if ln.startswith("@@"):
+            if in_hunk:
+                hunks.append((cur_old, cur_new))
+                cur_old, cur_new = [], []
+            in_hunk = True
+            continue
+        if not in_hunk:
+            return None
+        if ln.startswith(" "):
+            cur_old.append(ln[1:])
+            cur_new.append(ln[1:])
+        elif ln.startswith("-"):
+            cur_old.append(ln[1:])
+        elif ln.startswith("+"):
+            cur_new.append(ln[1:])
+        else:
+            return None
+    if in_hunk:
+        hunks.append((cur_old, cur_new))
+    if not hunks:
+        return None
+
+    text = old_text
+    for old_lines, new_lines in hunks:
+        old_block = "\n".join(old_lines)
+        new_block = "\n".join(new_lines)
+        if not old_block or text.count(old_block) != 1:
+            return None
+        text = text.replace(old_block, new_block, 1)
+    return text
+
+
 def _compute_new_content(tool_name: str, tool_input: Dict[str, Any], old_text: Optional[str]) -> Optional[str]:
-    """Simulate the exact file content a ``Write`` or ``Edit`` call will produce."""
+    """Simulate the exact file content a ``Write``, ``Edit``/``replace``, or
+    single-file ``apply_patch`` call will produce."""
     tname = (tool_name or "").lower()
-    if tname in ("write", "write_file", "write_to_file"):
+    if tname in ("write", "write_file", "write_to_file", "create_file"):
         content = tool_input.get("content")
         if not isinstance(content, str):
             content = tool_input.get("CodeContent")
         return content if isinstance(content, str) else None
 
-    if tname in ("edit", "edit_file"):
+    if tname in ("edit", "edit_file", "replace", "str_replace", "replace_string_in_file"):
         if old_text is None:
             return None
         old_s = tool_input.get("old_string")
         new_s = tool_input.get("new_string")
+        if old_s is None and "old_str" in tool_input:
+            old_s = tool_input.get("old_str")
+            new_s = tool_input.get("new_str")
         if old_s is None and "Target" in tool_input:
             old_s = tool_input.get("Target")
             new_s = tool_input.get("Replacement")
@@ -359,6 +435,17 @@ def _compute_new_content(tool_name: str, tool_input: Dict[str, Any], old_text: O
         if count != 1:
             return None
         return old_text.replace(old_s, new_s, 1)
+
+    if tname == "apply_patch":
+        patch_text = (
+            tool_input.get("patch")
+            or tool_input.get("input")
+            or tool_input.get("command")
+            or tool_input.get("raw")
+        )
+        if not isinstance(patch_text, str):
+            return None
+        return _apply_single_file_patch(patch_text, old_text)
 
     return None
 
@@ -379,8 +466,12 @@ def benign_agent_settings_edit_keys(
 
     tool_name = str(payload.get("tool_name") or payload.get("toolName") or "")
     tool_input = payload.get("tool_input")
+    if isinstance(tool_input, str) and tool_name.lower() == "apply_patch":
+        tool_input = {"patch": tool_input}
     if not isinstance(tool_input, dict):
         tool_input = payload.get("toolInput")
+        if isinstance(tool_input, str) and tool_name.lower() == "apply_patch":
+            tool_input = {"patch": tool_input}
     if not isinstance(tool_input, dict):
         # Antigravity shape: payload.toolCall.{name, args}
         call = payload.get("toolCall")
