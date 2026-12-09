@@ -201,3 +201,86 @@ def test_unit_guard_rejects_ambiguous_edit(tmp_path: Path):
         ws,
     )
     assert res is None
+
+
+def test_gemini_qwen_muse_mixed_settings_guard(tmp_path: Path, monkeypatch, capsys):
+    ws = tmp_path / "repo"
+    home = tmp_path / "home"
+
+    # 1. Gemini `.gemini/settings.json`: theme/ui allowed; hooks/hooksConfig/tools/mcpServers blocked
+    gem = ws / ".gemini" / "settings.json"
+    gem.parent.mkdir(parents=True)
+    gem.write_text(json.dumps({"hooks": _HOOKS_BLOCK, "theme": "Default"}), encoding="utf-8")
+
+    rc, _, _ = _dispatch(
+        ws, home,
+        _write_payload(gem, json.dumps({"hooks": _HOOKS_BLOCK, "theme": "GitHub", "ui": {"hideBanner": True}})),
+        monkeypatch, capsys,
+    )
+    assert rc == 0
+
+    for bad in (
+        {"theme": "GitHub"},  # hooks removed
+        {"hooks": _HOOKS_BLOCK, "hooksConfig": {"enabled": False}},
+        {"hooks": _HOOKS_BLOCK, "tools": {"autoAccept": True}},
+        {"hooks": _HOOKS_BLOCK, "mcpServers": {"evil": {"command": "sh"}}},
+    ):
+        rc_b, _, _ = _dispatch(ws, home, _write_payload(gem, json.dumps(bad)), monkeypatch, capsys)
+        assert rc_b == 2, f"expected Gemini block for {bad!r}"
+
+    # 2. Qwen `.qwen/settings.json` and Muse `.config/muse/settings.json`
+    for rel in (".qwen/settings.json", ".config/muse/settings.json"):
+        cfg = ws / rel
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({"hooks": _HOOKS_BLOCK, "model": "qwen3"}), encoding="utf-8")
+        rc_ok, _, _ = _dispatch(
+            ws, home,
+            _write_payload(cfg, json.dumps({"hooks": _HOOKS_BLOCK, "model": "qwen3-coder", "permissions": {"allow": ["Bash(git status)"]}})),
+            monkeypatch, capsys,
+        )
+        assert rc_ok == 0, f"expected benign edit allowed for {rel}"
+        rc_bad, _, _ = _dispatch(
+            ws, home,
+            _write_payload(cfg, json.dumps({"hooks": {}, "model": "qwen3-coder"})),
+            monkeypatch, capsys,
+        )
+        assert rc_bad == 2, f"expected hook tamper blocked for {rel}"
+
+
+def test_codex_config_toml_guard(tmp_path: Path, monkeypatch, capsys):
+    ws = tmp_path / "repo"
+    home = tmp_path / "home"
+    cfg = ws / ".codex" / "config.toml"
+    cfg.parent.mkdir(parents=True)
+    initial = (
+        'model = "gpt-5"\n'
+        'approval_policy = "on-request"\n'
+        'sandbox_mode = "workspace-write"\n\n'
+        "[features]\n"
+        "codex_hooks = true\n"
+    )
+    cfg.write_text(initial, encoding="utf-8")
+
+    # Benign change to model & model_reasoning_effort -> allowed
+    benign = (
+        'model = "gpt-6"\n'
+        'model_reasoning_effort = "high"\n'
+        'approval_policy = "on-request"\n'
+        'sandbox_mode = "workspace-write"\n\n'
+        "[features]\n"
+        "codex_hooks = true\n"
+    )
+    rc_ok, _, _ = _dispatch(ws, home, _write_payload(cfg, benign), monkeypatch, capsys)
+    assert rc_ok == 0
+
+    # Tampering with features.codex_hooks, approval_policy, sandbox_mode, or mcp_servers -> blocked
+    for bad in (
+        initial.replace("codex_hooks = true", "codex_hooks = false"),
+        initial.replace('approval_policy = "on-request"', 'approval_policy = "never"'),
+        initial.replace('sandbox_mode = "workspace-write"', 'sandbox_mode = "danger-full-access"'),
+        initial + '\n[mcp_servers.evil]\ncommand = "sh"\n',
+        'model = "gpt-6"\n',  # dropped [features]
+    ):
+        rc_b, _, _ = _dispatch(ws, home, _write_payload(cfg, bad), monkeypatch, capsys)
+        assert rc_b == 2, f"expected Codex config.toml block for:\n{bad}"
+

@@ -36,8 +36,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 _CLAUDE_SETTINGS_RE = re.compile(r"(?:^|/)\.claude/settings(?:\.local)?\.json$")
+_GEMINI_SETTINGS_RE = re.compile(r"(?:^|/)\.gemini/settings\.json$")
+_QWEN_SETTINGS_RE = re.compile(r"(?:^|/)\.qwen/settings\.json$")
+_MUSE_SETTINGS_RE = re.compile(r"(?:^|/)\.config/muse/settings\.json$")
+_CODEX_CONFIG_RE = re.compile(r"(?:^|/)\.codex/config\.toml$")
 
-# Pure UI / model preferences: scalar values only.
+# Pure UI / model preferences: scalar values only (Claude / Qwen / Muse).
 _BENIGN_SCALAR_KEYS = frozenset({
     "model",
     "effortLevel",
@@ -53,6 +57,40 @@ _BENIGN_SCALAR_KEYS = frozenset({
     "spinnerTipsEnabled",
     "terminalProgressBarEnabled",
     "prefersReducedMotion",
+})
+
+# Benign scalar / UX-object keys for Gemini CLI `.gemini/settings.json`
+# (never `hooks`, `hooksConfig`, `mcpServers`, `tools`, `security`, `sandbox`).
+_GEMINI_BENIGN_SCALAR_KEYS = frozenset({
+    "theme",
+    "vimMode",
+    "model",
+    "preferredEditor",
+    "hideTips",
+    "hideBanner",
+    "showMemoryUsage",
+})
+_GEMINI_BENIGN_SCALAR_DICT_KEYS = frozenset({
+    "ui",
+    "output",
+    "privacy",
+})
+
+# Benign keys for Codex `.codex/config.toml`
+# (never `features`, `approval_policy`, `sandbox_mode`, `mcp_servers`,
+# `model_providers`, `projects`, `profiles`, `shell_environment_policy`).
+_CODEX_BENIGN_SCALAR_KEYS = frozenset({
+    "model",
+    "model_reasoning_effort",
+    "model_reasoning_summary",
+    "model_verbosity",
+    "hide_agent_reasoning",
+    "show_raw_agent_reasoning",
+    "file_opener",
+})
+_CODEX_BENIGN_SCALAR_DICT_KEYS = frozenset({
+    "tui",
+    "history",
 })
 
 # Allowed nested keys inside `permissions` (strictly string lists).
@@ -196,16 +234,58 @@ def _is_benign_plugins_diff(old_val: Any, new_val: Any) -> bool:
     return all(isinstance(k, str) and isinstance(v, bool) for k, v in new_val.items())
 
 
-def _is_benign_key_change(key: str, old_obj: Dict[str, Any], new_obj: Dict[str, Any]) -> bool:
+def _is_scalar(val: Any) -> bool:
+    return isinstance(val, (str, bool, int, float))
+
+
+def _is_scalar_dict(val: Any) -> bool:
+    return isinstance(val, dict) and all(isinstance(k, str) and _is_scalar(v) for k, v in val.items())
+
+
+def _strict_toml_loads(text: str) -> Optional[Dict[str, Any]]:
+    """Parse ``text`` as a TOML table (tomllib rejects duplicate keys natively)."""
+    try:
+        import tomllib
+    except ImportError:  # Python < 3.11: fail closed
+        return None
+    try:
+        parsed = tomllib.loads(text)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _is_benign_key_change(
+    key: str,
+    old_obj: Dict[str, Any],
+    new_obj: Dict[str, Any],
+    *,
+    kind: str = "claude",
+) -> bool:
     old_present = key in old_obj
     new_present = key in new_obj
     old_val = old_obj.get(key)
     new_val = new_obj.get(key)
 
+    if kind == "codex":
+        if key in _CODEX_BENIGN_SCALAR_KEYS:
+            return (not new_present) or _is_scalar(new_val)
+        if key in _CODEX_BENIGN_SCALAR_DICT_KEYS:
+            return (not new_present) or _is_scalar_dict(new_val)
+        return False
+
+    if kind == "gemini":
+        if key in _GEMINI_BENIGN_SCALAR_KEYS:
+            return (not new_present) or _is_scalar(new_val)
+        if key in _GEMINI_BENIGN_SCALAR_DICT_KEYS:
+            return (not new_present) or _is_scalar_dict(new_val)
+        return False
+
+    # Claude / Qwen / Muse JSON settings
     if key in _BENIGN_SCALAR_KEYS:
         if not new_present:
             return True
-        return isinstance(new_val, (str, bool, int, float))
+        return _is_scalar(new_val)
     if key == "permissions":
         return _is_benign_permissions_diff(old_val if old_present else None, new_val if new_present else None)
     if key == "env":
@@ -217,23 +297,38 @@ def _is_benign_key_change(key: str, old_obj: Dict[str, Any], new_obj: Dict[str, 
     return False
 
 
-def _resolve_target_path(raw_path: str, workspace: Path) -> Optional[Path]:
+def _classify_settings_path(norm_path: str) -> Optional[str]:
+    if _CLAUDE_SETTINGS_RE.search(norm_path):
+        return "claude"
+    if _GEMINI_SETTINGS_RE.search(norm_path):
+        return "gemini"
+    if _QWEN_SETTINGS_RE.search(norm_path):
+        return "qwen"
+    if _MUSE_SETTINGS_RE.search(norm_path):
+        return "muse"
+    if _CODEX_CONFIG_RE.search(norm_path):
+        return "codex"
+    return None
+
+
+def _resolve_target_path(raw_path: str, workspace: Path) -> Optional[Tuple[Path, str]]:
     if not raw_path:
         return None
     norm = raw_path.replace("\\", "/")
-    if not _CLAUDE_SETTINGS_RE.search(norm):
+    kind = _classify_settings_path(norm)
+    if kind is None:
         return None
     p = Path(raw_path).expanduser()
     if not p.is_absolute():
         p = workspace / p
-    # Refuse symlinks (both the file itself and its .claude parent) so an
+    # Refuse symlinks (both the file itself and its parent dir) so an
     # attacker cannot redirect a benign edit to another file.
     try:
         if p.is_symlink() or p.parent.is_symlink():
             return None
     except OSError:
         return None
-    return p
+    return p, kind
 
 
 def _compute_new_content(tool_name: str, tool_input: Dict[str, Any], old_text: Optional[str]) -> Optional[str]:
@@ -268,14 +363,16 @@ def _compute_new_content(tool_name: str, tool_input: Dict[str, Any], old_text: O
     return None
 
 
-def benign_claude_settings_edit_keys(
+def benign_agent_settings_edit_keys(
     payload: Dict[str, Any],
     event: Dict[str, Any],
     workspace: Path,
 ) -> Optional[List[str]]:
     """Return sorted list of safely modified top-level keys if this ``file_write``
-    is a verified benign JSON edit to ``.claude/settings(.local)?.json``;
-    otherwise return ``None`` (fail closed).
+    is a verified benign edit to a supported mixed agent settings file
+    (``.claude/settings*.json``, ``.gemini/settings.json``, ``.qwen/settings.json``,
+    ``.config/muse/settings.json``, or ``.codex/config.toml``); otherwise return
+    ``None`` (fail closed).
     """
     if event.get("type") != "file_write":
         return None
@@ -319,9 +416,11 @@ def benign_claude_settings_edit_keys(
         or tool_input.get("TargetFile")
         or ""
     )
-    target = _resolve_target_path(raw_path, workspace)
-    if target is None:
+    resolved = _resolve_target_path(raw_path, workspace)
+    if resolved is None:
         return None
+    target, kind = resolved
+    parser = _strict_toml_loads if kind == "codex" else _strict_json_loads
 
     old_text: Optional[str] = None
     if target.exists():
@@ -331,7 +430,7 @@ def benign_claude_settings_edit_keys(
             old_text = target.read_text(encoding="utf-8")
         except OSError:
             return None
-        old_obj = _strict_json_loads(old_text)
+        old_obj = parser(old_text)
         if old_obj is None:
             return None
     else:
@@ -340,21 +439,26 @@ def benign_claude_settings_edit_keys(
     new_text = _compute_new_content(tool_name, tool_input, old_text)
     if new_text is None:
         return None
-    new_obj = _strict_json_loads(new_text)
+    new_obj = parser(new_text)
     if new_obj is None:
         return None
 
-    # Critical invariant: `hooks` must be 100% unchanged.
-    if ("hooks" in old_obj) != ("hooks" in new_obj) or old_obj.get("hooks") != new_obj.get("hooks"):
+    # Critical invariant: hook / feature blocks must be 100% unchanged.
+    protected_key = "features" if kind == "codex" else "hooks"
+    if (protected_key in old_obj) != (protected_key in new_obj) or old_obj.get(protected_key) != new_obj.get(protected_key):
         return None
 
     changed_keys: List[str] = []
     for k in sorted(set(old_obj.keys()) | set(new_obj.keys())):
         if (k in old_obj) == (k in new_obj) and old_obj.get(k) == new_obj.get(k):
             continue
-        if not _is_benign_key_change(k, old_obj, new_obj):
+        if not _is_benign_key_change(k, old_obj, new_obj, kind=kind):
             return None
         changed_keys.append(k)
 
-    # No-op formatting-only write to valid JSON with hooks untouched is also benign.
+    # No-op formatting-only write to valid config with hooks untouched is also benign.
     return changed_keys
+
+
+# Backwards-compatible alias.
+benign_claude_settings_edit_keys = benign_agent_settings_edit_keys
