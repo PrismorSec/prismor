@@ -7,11 +7,16 @@ at all. Warp runs the agent as a child behind a CONNECT proxy instead:
 
 - The child gets ``HTTPS_PROXY`` pointing at a loopback port and a local CA in
   its own environment only. Nothing is added to the system keychain.
-- Only the provider API hosts are decrypted. Every other host is tunnelled
-  as raw bytes, never decrypted.
-- On a decrypted host, only generation paths (``/v1/messages``,
-  ``/v1/responses``, ``:generateContent``…) go to the Prismor proxy. OAuth,
-  telemetry, token counting and WebSocket upgrades go to the real host.
+- Only model API hosts are decrypted: the built-in list, the Bedrock, Vertex or
+  Foundry host the launching environment names, and ``warp_hosts`` in
+  proxy.json. Every other host is tunnelled as raw bytes; the address is logged
+  and checked against policy, the contents are not read.
+- On a decrypted host, model traffic (``/v1/messages``, ``/v1/responses``,
+  ``:generateContent``, token counting, embeddings, batches…) goes to the
+  Prismor proxy. OAuth, telemetry and control-plane WebSockets go to the real
+  host. A WebSocket that carries model traffic cannot be screened: enforce
+  refuses it, observe logs it.
+- An HTTPS_PROXY already set when warp starts is used for every connection out.
 
 The agent still believes it talks to api.anthropic.com, so its first-party
 checks pass, and every proposed tool call is screened by the same proxy.
@@ -23,6 +28,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -31,10 +37,10 @@ import ssl
 import subprocess
 import sys
 import threading
-from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPResponse
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 from urllib.parse import urlsplit
 
 from prismor.runtime.proxy import (
@@ -42,7 +48,11 @@ from prismor.runtime.proxy import (
     MAX_BODY_BYTES,
     _ThreadingHTTPServer,
     build_proxy_server,
+    egress_proxy,
     generation_route,
+    https_connection,
+    is_passthrough,
+    is_unscreened_model_path,
     shutdown_proxy,
 )
 from prismor.runtime.store import prismor_home
@@ -53,9 +63,41 @@ from prismor.runtime.store import prismor_home
 #: chatgpt.com, agy calls daily-cloudcode-pa, OpenCode's default model calls
 #: opencode.ai.
 INTERCEPT_HOSTS = frozenset(
-    {urlsplit(u["base_url"]).hostname for u in DEFAULT_UPSTREAMS.values()}
+    {urlsplit(u["base_url"]).hostname for u in DEFAULT_UPSTREAMS.values()
+     if u["base_url"].startswith("https://")}
     | {"chatgpt.com", "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com",
-       "opencode.ai"})
+       "opencode.ai", "openrouter.ai"})
+
+
+def env_model_hosts(env: Mapping[str, str]) -> Set[str]:
+    """The cloud model hosts Claude Code will call, from the variables that tell it to."""
+    def on(name: str) -> bool:
+        return (env.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+    hosts: Set[str] = set()
+    for name in ("ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_FOUNDRY_BASE_URL"):
+        url = urlsplit(env.get(name) or "")
+        if url.scheme == "https" and url.hostname:
+            hosts.add(url.hostname)
+    if on("CLAUDE_CODE_USE_BEDROCK"):
+        for name in ("AWS_REGION", "AWS_DEFAULT_REGION", "ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION"):
+            if env.get(name):
+                hosts.add(f"bedrock-runtime.{env[name].strip().lower()}.amazonaws.com")
+    if on("CLAUDE_CODE_USE_VERTEX"):
+        for name, value in env.items():
+            if value and (name == "CLOUD_ML_REGION" or name.startswith("VERTEX_REGION_")):
+                region = value.strip().lower()
+                hosts.add("aiplatform.googleapis.com" if region == "global"
+                          else f"aiplatform.{region}.rep.googleapis.com" if region in ("us", "eu")
+                          else f"{region}-aiplatform.googleapis.com")
+    if on("CLAUDE_CODE_USE_FOUNDRY") and env.get("ANTHROPIC_FOUNDRY_RESOURCE"):
+        hosts.add(f"{env['ANTHROPIC_FOUNDRY_RESOURCE'].strip().lower()}.services.ai.azure.com")
+    if not hosts and any(on(f"CLAUDE_CODE_USE_{c}") for c in ("BEDROCK", "VERTEX", "FOUNDRY")):
+        sys.stderr.write("[prismor] warp: Claude Code is set to use a cloud provider but its region or "
+                         "resource is not in the environment, so that traffic will NOT be screened. "
+                         "Add the host to `warp_hosts` in proxy.json.\n")
+    # These become certificate names and an openssl config line.
+    return {h for h in hosts if re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", h)}
 
 # RFC 9110 7.6.1: meaningful on one connection only, never copied across.
 _HOP = frozenset({"connection", "proxy-connection", "keep-alive", "proxy-authenticate",
@@ -178,14 +220,31 @@ class LocalCA:
         return out
 
 
-def child_env(base: Mapping[str, str], proxy_url: str, trust: Mapping[str, str]) -> Dict[str, str]:
+def _covers(entry: str, hosts: Iterable[str]) -> bool:
+    """Whether a NO_PROXY entry would send one of ``hosts`` around the tunnel."""
+    e = entry.strip().lower()
+    if e == "*":
+        return True
+    if e.count(":") == 1:
+        e = e.split(":")[0]
+    e = e.lstrip("*").lstrip(".")
+    return bool(e) and any(h == e or h.endswith("." + e) for h in hosts)
+
+
+def child_env(base: Mapping[str, str], proxy_url: str, trust: Mapping[str, str],
+              hosts: Iterable[str] = INTERCEPT_HOSTS) -> Dict[str, str]:
     env = dict(base)
     # The agent must believe it talks to the real host; a leftover base URL from
     # an earlier `prismor proxy` session would defeat that.
     env.pop("ANTHROPIC_BASE_URL", None)
     env.pop("ANTHROPIC_UNIX_SOCKET", None)
     env["HTTPS_PROXY"] = env["https_proxy"] = proxy_url
-    no_proxy = [p for p in (env.get("NO_PROXY") or env.get("no_proxy") or "").split(",") if p]
+    given = [p for p in (env.get("NO_PROXY") or env.get("no_proxy") or "").split(",") if p]
+    # The tunnel still honours the dropped entries when it dials out itself.
+    no_proxy = [p for p in given if not _covers(p, hosts)]
+    if len(no_proxy) != len(given):
+        sys.stderr.write("[prismor] warp: NO_PROXY entries that cover a model host are ignored "
+                         "for this agent\n")
     for local in ("localhost", "127.0.0.1", "::1"):
         if local not in no_proxy:
             no_proxy.append(local)
@@ -217,6 +276,22 @@ def _splice(a: socket.socket, b: socket.socket) -> None:
     t.join()
 
 
+def _dial(host: str, port: int) -> socket.socket:
+    """A TCP connection to ``host``, through the launcher's HTTPS_PROXY if it names one."""
+    via = egress_proxy(host)
+    if via is None:
+        sock = socket.create_connection((host, port), timeout=30)
+    else:
+        conn = HTTPConnection(via[0], via[1], timeout=30)
+        conn.set_tunnel(host, port, headers=via[2])
+        # ponytail: http.client may buffer bytes the far end sends before we
+        # speak (an SSH banner). TLS clients speak first, so HTTPS is unaffected.
+        conn.connect()
+        sock = conn.sock
+    sock.settimeout(None)
+    return sock
+
+
 def _is_loopback(addr: str) -> bool:
     return addr == "::1" or addr.startswith("127.") or addr.startswith("::ffff:127.")
 
@@ -246,6 +321,17 @@ class _Decrypted(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     divert_port = 0
     token = ""
+    enforce = False
+    judge: Optional[Callable[[str], Optional[str]]] = None
+
+    def _diverts(self) -> bool:
+        """Model traffic goes to the proxy. Besides generation that is token
+        counting and embeddings (masked there), and batches and the like, which
+        the proxy masks in observe and refuses in enforce."""
+        return bool(self.divert_port) and bool(
+            generation_route(self.path)
+            or (self.command == "POST" and (is_unscreened_model_path(self.path)
+                                            or is_passthrough(self.path))))
 
     def __init__(self, request, client_address, server, upstream) -> None:
         self.upstream = upstream
@@ -277,9 +363,18 @@ class _Decrypted(BaseHTTPRequestHandler):
                 self.send_error(403, "prismor warp: model traffic must use HTTPS to be screened")
                 self.close_connection = True
                 return
+            if is_unscreened_model_path(self.path):
+                # Realtime and Live sessions: no HTTPS fallback, nothing to screen.
+                reason = ("prismor warp: live model sessions cannot be screened (fail-closed)"
+                          if self.enforce else
+                          self.judge and self.judge(f"wss://{host}{urlsplit(self.path).path}"))
+                if reason:
+                    self.send_error(403, _one_line(reason))
+                    self.close_connection = True
+                    return
             self._upgrade(host, port, body)
             return
-        if generation_route(self.path) and self.divert_port:
+        if self._diverts():
             conn = HTTPConnection("127.0.0.1", self.divert_port, timeout=600)
             headers = {k: v for k, v in headers.items() if k.lower() != "host"}
             headers["Host"] = f"127.0.0.1:{self.divert_port}"
@@ -288,7 +383,7 @@ class _Decrypted(BaseHTTPRequestHandler):
         else:
             # ponytail: a fresh upstream connection per request; pool it if the
             # passthrough paths (telemetry, OAuth) ever show up in latency.
-            conn = HTTPSConnection(host, port, timeout=600, context=ssl.create_default_context())
+            conn = https_connection(host, port, 600, ssl.create_default_context())
         try:
             conn.request(self.command, self.path, body=body, headers=headers)
             resp = conn.getresponse()
@@ -346,9 +441,7 @@ class _Decrypted(BaseHTTPRequestHandler):
         first-party, and an HTTP client cannot produce a 101 anyway.
         """
         try:
-            raw = socket.create_connection((host, port), timeout=30)
-            up = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
-            up.settimeout(None)
+            up = ssl.create_default_context().wrap_socket(_dial(host, port), server_hostname=host)
         except OSError as exc:
             self.send_error(502, f"prismor warp: upstream error: {exc}")
             return
@@ -381,6 +474,11 @@ class _Decrypted(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _relay
 
 
+def _one_line(text: str) -> str:
+    """Fit for an HTTP reason phrase."""
+    return " ".join(str(text).encode("ascii", "replace").decode().split())[:300]
+
+
 class _Tunnel(BaseHTTPRequestHandler):
     """The CONNECT proxy the child's HTTPS_PROXY names."""
 
@@ -388,6 +486,7 @@ class _Tunnel(BaseHTTPRequestHandler):
     hosts: frozenset = INTERCEPT_HOSTS
     tls: Optional[ssl.SSLContext] = None
     decrypted = _Decrypted
+    judge: Optional[Callable[[str], Optional[str]]] = None
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         pass
@@ -398,16 +497,20 @@ class _Tunnel(BaseHTTPRequestHandler):
             self.send_error(403, "prismor warp: loopback only")  # never an open relay
             return
         host, _, port_s = self.path.rpartition(":")
-        host = host.strip("[]").lower()
+        host = host.strip("[]").lower().rstrip(".")     # `api.openai.com.` is the same host
         try:
             port = int(port_s or 443)
         except ValueError:
             self.send_error(400)
             return
         if host not in self.hosts:
+            where = f"[{host}]" if ":" in host else host
+            reason = self.judge and self.judge(f"https://{where}" + ("/" if port == 443 else f":{port}/"))
+            if reason:
+                self.send_error(403, _one_line(reason))
+                return
             try:
-                up = socket.create_connection((host, port), timeout=30)
-                up.settimeout(None)
+                up = _dial(host, port)
             except OSError:
                 self.send_error(502)
                 return
@@ -425,20 +528,51 @@ class _Tunnel(BaseHTTPRequestHandler):
 
 
 def start_tunnel(tls: ssl.SSLContext, divert_port: int,
-                 hosts: Iterable[str] = INTERCEPT_HOSTS, token: str = "") -> _ThreadingHTTPServer:
-    """Bind the CONNECT proxy on a kernel-picked loopback port and serve it."""
-    decrypted = type("_D", (_Decrypted,), {"divert_port": divert_port, "token": token})
+                 hosts: Iterable[str] = INTERCEPT_HOSTS, token: str = "", enforce: bool = False,
+                 judge: Optional[Callable[[str], Optional[str]]] = None) -> _ThreadingHTTPServer:
+    """Bind the CONNECT proxy on a kernel-picked loopback port and serve it.
+
+    ``judge`` gets the address of each host that is not decrypted and returns a
+    refusal, or None to connect.
+    """
+    check = staticmethod(judge) if judge else None
+    decrypted = type("_D", (_Decrypted,), {"divert_port": divert_port, "token": token,
+                                           "enforce": enforce, "judge": check})
     handler = type("_T", (_Tunnel,), {"tls": tls, "hosts": frozenset(hosts),
-                                      "decrypted": decrypted})
+                                      "decrypted": decrypted, "judge": check})
     server = _ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
 
+def lock_network(command: Sequence[str]) -> List[str]:
+    """``command`` under a Seatbelt profile that can only connect to this machine.
+
+    HTTPS_PROXY is a request: a program can unset it and dial out itself. Here
+    the kernel refuses, for the agent and everything it starts, so the tunnel is
+    the only way out. DNS lookups still work, and so does anything already
+    listening on loopback.
+    """
+    from prismor.runtime import sandbox
+    if sys.platform != "darwin":
+        raise RuntimeError("--lock-network needs macOS (sandbox-exec)")
+    if sandbox._inside_sandbox():
+        raise RuntimeError("--lock-network cannot start inside another sandbox")
+    status = sandbox.backend_status()
+    if not status["available"]:
+        raise RuntimeError(f"--lock-network: sandbox-exec does not work here ({status['error']})")
+    profile = ('(version 1)\n(allow default)\n(deny network-outbound)\n'
+               '(allow network-outbound (remote ip "localhost:*"))\n'
+               '(allow network-outbound (remote unix-socket))\n(deny network-outbound'
+               + "".join(f" (remote unix-socket (path-literal {sandbox._sb(sandbox._real(s))}))"
+                         for s in sandbox._DAEMON_SOCKETS) + ")\n")
+    return [status["path"], "-p", profile, *command]
+
+
 def run_warp(command: Sequence[str], *, mode: str = "observe",
              workspace: Optional[Path] = None, config_path: Optional[Path] = None,
              session_id: str = "", agent_name: str = "",
-             judge: str = "", judge_budget_ms: int = 0) -> int:
+             judge: str = "", judge_budget_ms: int = 0, lock: bool = False) -> int:
     """Run ``command`` behind the proxy. Returns the child's exit status."""
     command: List[str] = list(command)
     if command and command[0] == "--":
@@ -450,6 +584,13 @@ def run_warp(command: Sequence[str], *, mode: str = "observe",
         sys.stderr.write("[prismor] warp needs the openssl CLI to mint its local CA; "
                          "install it or use ANTHROPIC_BASE_URL with `prismor proxy`.\n")
         return 2
+    argv = command
+    if lock:
+        try:
+            argv = lock_network(command)
+        except RuntimeError as exc:
+            sys.stderr.write(f"[prismor] warp: {exc}\n")
+            return 2
     # One agent in one project: judge its calls against that project (its
     # .prismor/ policy, workspace bounds), as its hooks would, not the shared
     # surfaces/proxy workspace a standalone proxy uses for many clients.
@@ -458,27 +599,31 @@ def run_warp(command: Sequence[str], *, mode: str = "observe",
         session_id=session_id, agent_name=agent_name,
         judge_budget_ms=judge_budget_ms, judge=judge)
     # One pass-through upstream per decrypted host, picked by the token below.
-    for host in INTERCEPT_HOSTS:
+    hosts = INTERCEPT_HOSTS | env_model_hosts(os.environ) | set(config.warp_hosts)
+    for host in hosts:
         config.upstreams.setdefault(f"warp:{host}", {"base_url": f"https://{host}"})
     token = secrets.token_urlsafe(24)
     server.RequestHandlerClass.warp_token = token
     threading.Thread(target=server.serve_forever, daemon=True).start()
     ca = LocalCA.load_or_create(prismor_home() / "warp")
-    tunnel = start_tunnel(ca.server_context(INTERCEPT_HOSTS), server.server_address[1],
-                          token=token)
+    tunnel = start_tunnel(ca.server_context(hosts), server.server_address[1], hosts=hosts,
+                          token=token, enforce=mode == "enforce",
+                          judge=server.RequestHandlerClass.screen.connect_refusal)
     url = f"http://127.0.0.1:{tunnel.server_address[1]}"
-    env = child_env(os.environ, url, ca.write_trust_files(os.environ))
+    env = child_env(os.environ, url, ca.write_trust_files(os.environ), hosts)
 
     # stderr only, and only before the child starts: a TUI agent owns the terminal.
     err = sys.stderr.write
     err(f"[prismor] warp: proxy mode {mode}, workspace {ws}\n")
-    err(f"[prismor] warp: decrypting {', '.join(sorted(INTERCEPT_HOSTS))}; "
-        "generation paths screened, everything else first-party\n")
+    err(f"[prismor] warp: decrypting {', '.join(sorted(hosts))}; "
+        "model traffic screened, everything else first-party\n")
+    if lock:
+        err("[prismor] warp: network locked, the agent can only connect through this tunnel\n")
     err(f"[prismor] warp: CA {ca.cert} (trusted by this child only)\n")
     err(f"[prismor] warp: exec {' '.join(command)}\n")
 
     try:
-        child = subprocess.Popen(command, env=env)
+        child = subprocess.Popen(argv, env=env)
     except OSError as exc:
         err(f"[prismor] warp: cannot run {command[0]}: {exc}\n")
         return 127

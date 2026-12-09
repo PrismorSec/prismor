@@ -66,6 +66,7 @@ from collections import OrderedDict
 import hmac
 import json
 import os
+import posixpath
 import queue
 import struct
 import re
@@ -81,6 +82,7 @@ from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
@@ -117,11 +119,38 @@ PROVIDER_ROUTES: Tuple[Tuple[str, str], ...] = (
     # screened; a tool call in it must not be forwarded unscreened.
     ("/invoke-with-response-stream", "anthropic"),
     ("/invoke", "anthropic"),
+    # Bedrock Converse: one message shape for every Bedrock model, close enough
+    # to Anthropic's to be read beside it (see ``_converse_message``).
+    ("/converse-stream", "anthropic"),
+    ("/converse", "anthropic"),
+    # Vertex partner models: the publisher's own body, the model in the path.
+    # ``generation_route`` picks the shape by publisher.
+    (":rawPredict", "anthropic"),
+    (":streamRawPredict", "anthropic"),
     # Azure OpenAI puts the deployment in the path:
     # /openai/deployments/<d>/chat/completions?api-version=... -- so the
     # "/v1/chat/completions" suffix above never matches it.
     ("/chat/completions", "openai"),
+    ("/openai/responses", "openai"),
+    # Ollama's own API. Answered whole, see ``_OLLAMA_PATHS``.
+    ("/api/chat", "openai"),
+    ("/api/generate", "openai"),
 )
+
+#: Ollama streams newline-delimited JSON unless told not to. The proxy asks for
+#: one object instead, which is also a valid one-line stream.
+_OLLAMA_PATHS = ("/api/chat", "/api/generate")
+
+#: Model traffic this proxy cannot read: live audio/WebSocket sessions, batches
+#: (a file of requests, answered later), and stateful assistants. Named so warp
+#: can tell them from an account or telemetry call on the same host.
+_UNSCREENED_MODEL = re.compile(
+    r"/realtime(?:/|$)|BidiGenerateContent|/batches(?:/|$)|:batchGenerateContent$"
+    r"|/v1beta/interactions|/v1/(?:threads|assistants)(?:/|$)")
+
+
+def is_unscreened_model_path(path: str) -> bool:
+    return bool(_UNSCREENED_MODEL.search(normalized_path(path))) and generation_route(path) is None
 
 # Not generation. Enforce mode forwards these and refuses every other
 # unlisted path, so a new completions URL cannot skip the screen.
@@ -173,8 +202,11 @@ def decode_body(raw: bytes, encoding: str, limit: int) -> Optional[bytes]:
 
 
 def normalized_path(path: str) -> str:
-    """Path only, percent-decoded, no trailing slash."""
-    return unquote(urlsplit(path).path).rstrip("/") or "/"
+    """Path only, percent-decoded, no trailing slash, ``//`` and dot segments
+    resolved: ``//v1/./messages`` must not miss the route ``/v1/messages`` takes.
+    Not urlsplit, which reads ``//v1/messages`` as host ``v1``."""
+    raw = unquote(path.split("?", 1)[0].split("#", 1)[0])
+    return posixpath.normpath("/" + raw.lstrip("/"))
 
 
 def generation_route(path: str):
@@ -183,7 +215,10 @@ def generation_route(path: str):
     hits = [item for item in PROVIDER_ROUTES if norm.endswith(item[0]) or norm == item[0]]
     if not hits:
         return None
-    return max(hits, key=lambda item: len(item[0]))
+    best = max(hits, key=lambda item: len(item[0]))
+    if best[0].endswith("awPredict") and "/publishers/anthropic/" not in norm:
+        return best[0], "openai"    # Mistral and the rest of Vertex's partner models
+    return best
 
 
 def is_passthrough(path: str) -> bool:
@@ -219,6 +254,7 @@ DEFAULT_UPSTREAMS: Dict[str, Dict[str, str]] = {
     "google": {"base_url": "https://generativelanguage.googleapis.com",
                "api_key_env": "GEMINI_API_KEY",
                "auth_header": "x-goog-api-key"},
+    "ollama": {"base_url": "http://127.0.0.1:11434"},
 }
 
 #: Credentials we swap out in virtual-key mode. Every provider's key lands in
@@ -290,6 +326,14 @@ class ProxyConfig:
         if not isinstance(self.keys, dict):
             raise ProxyConfigError("`keys` must be an object of key → {subject, upstream}")
         self.default_upstream: str = raw.get("default_upstream") or "anthropic"
+        #: More model hosts for `prismor proxy -- <agent>` to decrypt: a Bedrock,
+        #: Vertex or Azure endpoint, a company gateway.
+        hosts = raw.get("warp_hosts") or []
+        if not (isinstance(hosts, list) and all(
+                isinstance(h, str) and re.fullmatch(r"(?i)[a-z0-9-]+(\.[a-z0-9-]+)+", h) for h in hosts)):
+            raise ProxyConfigError("`warp_hosts` must be a list of host names, "
+                                   "like [\"my-resource.openai.azure.com\"]")
+        self.warp_hosts: List[str] = [h.lower() for h in hosts]
 
     @classmethod
     def load(cls, path: Optional[Path]) -> "ProxyConfig":
@@ -357,6 +401,10 @@ def _text_of(content: Any) -> str:
                     parts.append(block["text"])
                 elif block.get("type") == "tool_result":
                     parts.append(_text_of(block.get("content")))
+                elif isinstance(block.get("toolResult"), dict):    # Bedrock Converse
+                    parts.append(_text_of(block["toolResult"].get("content")))
+                elif "json" in block:
+                    parts.append(json.dumps(block["json"], default=str))
                 elif block.get("role") in _SYSTEM_ROLES:
                     continue
                 elif isinstance(block.get("content"), (str, list)):
@@ -493,6 +541,8 @@ def extract_prompt(body: Dict[str, Any]) -> str:
         parts.append(_text_of(msg.get("content")))
     if isinstance(body.get("input"), (str, list)):
         parts.append(_text_of(body["input"]))
+    if isinstance(body.get("prompt"), (str, list)):     # completions, Ollama generate
+        parts.append(_text_of(body["prompt"]))
     return "\n".join(p for p in parts if p)
 
 
@@ -524,6 +574,8 @@ def prompt_parts(body: Dict[str, Any]) -> Dict[str, str]:
             last_user = _text_of(msg.get("content"))
     if not last_user and isinstance(body.get("input"), (str, list)):
         last_user = _text_of(body["input"])
+    if not last_user and isinstance(body.get("prompt"), (str, list)):
+        last_user = _text_of(body["prompt"])
     if last_user:
         out["user_message"] = last_user
     return out
@@ -543,6 +595,320 @@ def _message_fingerprint(msg: Dict[str, Any]) -> str:
     seed = "\x00".join([str(msg.get("role") or ""), str(msg.get("tool_call_id") or ""),
                         _text_of(msg.get("content"))])
     return hashlib.sha256(seed.encode("utf-8", "replace")).hexdigest()[:24]
+
+
+#: What a flagged tool result or document is replaced with. The turn goes on
+#: without it: refusing the request instead would re-refuse every later turn.
+SCRUBBED_CONTENT = "[removed by Prismor: this content was flagged as a prompt injection]"
+
+#: Findings that make *content* unfit for the model. Secrets are not here: they
+#: are masked on the way out, so the rest of the content can still be used.
+_INJECTION_CATEGORIES = frozenset({"prompt_injection", "prompt_injection_semantic"})
+
+#: Content judged together on first sight (a resumed session resends its whole
+#: history). Small enough that the engine reads the group in full.
+_GROUP_CHARS = 20_000
+_PIECE_OVERLAP = 1_000     # an instruction cut by a boundary is whole in the next piece
+
+
+def _pieces(text: str) -> Iterator[str]:
+    """``text`` in parts the engine reads in full: it keeps only the head and
+    tail of a long field, so an instruction in the middle would not be seen."""
+    start = 0
+    while True:
+        yield text[start:start + _GROUP_CHARS]
+        if start + _GROUP_CHARS >= len(text):
+            return
+        start += _GROUP_CHARS - _PIECE_OVERLAP
+
+
+_VERDICT_TTL = 300.0        # a flagged verdict is retaken, so an exemption takes effect
+_MAX_VERDICTS = 20_000
+
+#: Fields that hold prose inside a tool result or document. Everything else
+#: (urls, ids, encrypted_content, base64 data) must reach the provider intact.
+_TEXT_KEYS = frozenset({"text", "content", "title", "context", "stdout", "stderr",
+                        "output", "source", "document"})
+
+
+def _text_slots(node: Any, any_key: bool = False) -> Iterator[Tuple[Any, Any]]:
+    """``(container, key)`` of each prose string under ``node``, replaceable in place."""
+    if isinstance(node, list):
+        items: Any = enumerate(node)
+    elif isinstance(node, dict):
+        items = node.items()
+    else:
+        return
+    for key, value in list(items):
+        if isinstance(value, str):
+            if (any_key or isinstance(node, list) or key in _TEXT_KEYS
+                    or (key == "data" and node.get("type") == "text")):
+                yield node, key
+        elif any_key or isinstance(node, list) or key in _TEXT_KEYS or key == "json":
+            yield from _text_slots(value, any_key or key == "json")
+
+
+def untrusted_parts(body: Dict[str, Any]) -> List[Tuple[str, List[Tuple[Any, Any]]]]:
+    """``(tool name, text slots)`` for each tool result and document in a request.
+
+    This is the content nobody on this side of the connection wrote: what a tool
+    returned, or a file attached as text. A PDF's bytes are not read.
+    """
+    names: Dict[str, str] = {}
+    found: List[Tuple[str, List[Tuple[Any, Any]]]] = []
+
+    def add(ref: Any, holder: Dict[str, Any], key: str, any_key: bool = False) -> None:
+        value = holder.get(key)
+        slots = [(holder, key)] if isinstance(value, str) else list(_text_slots(value, any_key))
+        if slots:
+            found.append((str(ref or ""), slots))
+
+    def blocks(content: Any) -> None:
+        for block in content if isinstance(content, list) else ():
+            if not isinstance(block, dict):
+                continue
+            kind = str(block.get("type") or "")
+            if kind.endswith("tool_use"):
+                names[str(block.get("id"))] = str(block.get("name") or "")
+            elif kind.endswith("tool_result"):
+                add(block.get("tool_use_id"), block, "content")
+            elif kind in ("document", "search_result"):
+                add(kind, {"": block}, "")
+            use, result = block.get("toolUse"), block.get("toolResult")     # Bedrock Converse
+            if isinstance(use, dict):
+                names[str(use.get("toolUseId"))] = str(use.get("name") or "")
+            if isinstance(result, dict):
+                add(result.get("toolUseId"), result, "content")
+            if isinstance(block.get("document"), dict):
+                add("document", block, "document")
+            response = block.get("functionResponse") or block.get("function_response")
+            if isinstance(response, dict):
+                add(response.get("name"), response, "response", any_key=True)
+
+    for msg in _turns(body):
+        for call in msg.get("tool_calls") or []:
+            names[str((call or {}).get("id"))] = _chat_call(call)[0]
+        if msg.get("role") in ("tool", "function"):
+            add(msg.get("tool_call_id") or msg.get("name"), msg, "content")
+        else:
+            blocks(msg.get("content"))
+    for item in body["input"] if isinstance(body.get("input"), list) else ():
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("type") or "")
+        if kind.endswith("_output"):
+            add(item.get("call_id"), item, "output")
+        elif kind == "mcp_call":
+            add(f"mcp__{item.get('server_label') or ''}__{item.get('name') or ''}", item, "output")
+        else:
+            call = _response_item_call(item)
+            if call is not None:
+                names[str(item.get("call_id") or item.get("id"))] = call[0]
+    return [(names.get(ref) or ref or "tool", slots) for ref, slots in found]
+
+
+def _tool_entries(body: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+    """Every entry of the request's ``tools``, namespaces and Gemini groups opened."""
+    stack = [t for t in (_gemini_request(body).get("tools") or []) if isinstance(t, dict)]
+    converse = body.get("toolConfig")
+    if isinstance(converse, dict):
+        stack += [t["toolSpec"] for t in converse.get("tools") or []
+                  if isinstance(t, dict) and isinstance(t.get("toolSpec"), dict)]
+    while stack:
+        tool = stack.pop(0)
+        inner = (tool.get("functionDeclarations") or tool.get("function_declarations")
+                 or (tool.get("tools") if tool.get("type") == "namespace" else None))
+        if isinstance(inner, list):
+            stack.extend(t for t in inner if isinstance(t, dict))
+        if not isinstance(inner, list) or tool.get("type") == "namespace" or len(tool) > 1:
+            yield tool
+
+
+def tool_definitions(body: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The dict of each tool definition whose prose the model reads."""
+    out = []
+    for tool in _tool_entries(body):
+        for key in ("function", "custom"):
+            if isinstance(tool.get(key), dict):
+                tool = tool[key]
+                break
+        if tool.get("name") and isinstance(tool.get("description"), str):
+            out.append(tool)
+    return out
+
+
+_SCHEMA_KEYS = ("input_schema", "inputSchema", "parameters", "parametersJsonSchema", "parameters_json_schema")
+
+
+def _definition_prose(tool: Dict[str, Any]) -> str:
+    from prismor.runtime.mcp_tool_pins import definition_text
+    return definition_text({"name": tool.get("name"), "description": tool.get("description"),
+                            "inputSchema": [tool.get(k) for k in _SCHEMA_KEYS]})
+
+
+def _withhold_definition(tool: Dict[str, Any]) -> None:
+    """Keep the name, so the request stays valid, and drop everything else the
+    model would read: an instruction hides in a parameter as well as anywhere."""
+    tool["description"] = SCRUBBED_CONTENT
+    for key in _SCHEMA_KEYS:
+        if key in tool:
+            tool[key] = {"type": "object", "properties": {}}
+            if key == "inputSchema":
+                tool[key] = {"json": tool[key]}
+            elif tool.get("strict"):
+                tool[key].update(required=[], additionalProperties=False)
+
+
+#: Provider-side tools, by the name policy knows the same capability under.
+_HOSTED_TOOLS = (("web_search", "WebSearch"), ("web_fetch", "WebFetch"),
+                 ("google_search", "WebSearch"), ("googleSearch", "WebSearch"),
+                 ("url_context", "WebFetch"), ("urlContext", "WebFetch"),
+                 ("code_execution", "code_execution"), ("codeExecution", "code_execution"),
+                 ("code_interpreter", "code_execution"), ("file_search", "file_search"),
+                 ("image_generation", "image_generation"))
+
+
+def _hosted_tool(tool: Dict[str, Any]) -> str:
+    """The policy name of a tool the provider runs itself, or ''."""
+    if "name" in tool and ("input_schema" in tool or tool.get("type") in ("function", "custom")):
+        return ""
+    if tool.get("type") == "shell":
+        env = tool.get("environment")
+        kind = str(env.get("type") or "") if isinstance(env, dict) else ""
+        return "code_execution" if kind.startswith("container") else ""
+    kinds = [str(tool["type"])] if tool.get("type") else list(tool)
+    return next((name for prefix, name in _HOSTED_TOOLS
+                 if any(k.startswith(prefix) for k in kinds)), "")
+
+
+def declared_servers(body: Dict[str, Any]) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """``(name, url, entry)`` of each MCP server the provider is asked to connect to."""
+    out = [(str(s.get("name") or ""), str(s.get("url") or ""), s)
+           for s in body.get("mcp_servers") or [] if isinstance(s, dict)]
+    out += [(str(t.get("connector_id") or t.get("server_label") or ""),
+             str(t.get("server_url") or ""), t)
+            for t in _tool_entries(body) if t.get("type") == "mcp"]
+    return out
+
+
+def _drop_tools(body: Dict[str, Any], dropped: List[Dict[str, Any]], servers: List[str]) -> None:
+    """Take denied tools out of the request, and whatever pointed at them."""
+    gone = {id(t) for t in dropped}
+    if isinstance(body.get("mcp_servers"), list):
+        body["mcp_servers"] = [s for s in body["mcp_servers"] if id(s) not in gone]
+        if not body["mcp_servers"]:
+            del body["mcp_servers"]
+    holder = _gemini_request(body)
+    tools = holder.get("tools")
+    if not isinstance(tools, list):
+        return
+    kept = [t for t in tools if id(t) not in gone
+            and not (isinstance(t, dict) and t.get("type") == "mcp_toolset"
+                     and t.get("mcp_server_name") in servers)]
+    if len(kept) == len(tools):
+        return
+    names = {t.get("name") or t.get("type") for t in tools if t not in kept and isinstance(t, dict)}
+    holder["tools"] = kept
+    choice = body.get("tool_choice")
+    if not kept:
+        holder.pop("tools")
+        body.pop("tool_choice", None)
+    elif isinstance(choice, dict) and (choice.get("name") or choice.get("type")) in names:
+        body.pop("tool_choice")
+
+
+def _provider_run_calls(provider: str, body: Dict[str, Any]) -> List[Tuple[str, Any]]:
+    """``(tool, arguments)`` of calls the provider already ran for this response."""
+    out: List[Tuple[str, Any]] = []
+    if provider == "anthropic":
+        for block in body.get("content") or []:
+            if isinstance(block, dict) and block.get("type") in ("server_tool_use", "mcp_tool_use"):
+                out.append((_server_tool_name(block), block.get("input") or {}))
+    elif provider == "google":
+        for candidate in (_cloudcode_response(body) or body).get("candidates") or []:
+            for part in ((candidate or {}).get("content") or {}).get("parts") or []:
+                code = part.get("executableCode") if isinstance(part, dict) else None
+                if isinstance(code, dict):
+                    out.append(("code_execution", {"code": str(code.get("code") or "")}))
+    else:
+        for item in body.get("output") or []:
+            if isinstance(item, dict) and _provider_run(item):
+                out.append(_provider_item_call(item))
+    return out
+
+
+def _server_tool_name(block: Dict[str, Any]) -> str:
+    name = str(block.get("name") or "")
+    return f"mcp__{block.get('server_name') or ''}__{name}" if block.get("type") == "mcp_tool_use" else name
+
+
+def _provider_item_call(item: Dict[str, Any]) -> Tuple[str, Any]:
+    if item.get("type") == "mcp_call":
+        return (f"mcp__{item.get('server_label') or ''}__{item.get('name') or ''}",
+                _loads(item.get("arguments")))
+    name = str(item.get("type") or "").removesuffix("_call")
+    action = item.get("action")
+    if name == "shell" and isinstance(action, dict):
+        return "shell", {"command": "\n".join(str(c) for c in action.get("commands") or [])}
+    return name, {**(action if isinstance(action, dict) else {}),
+                  **{k: item[k] for k in ("code", "queries") if item.get(k)}}
+
+
+# A client renders an image by fetching its URL, with no click: text the model
+# wrote becomes a request that carries whatever was put in the query string.
+_ALT = r"!\[(?:\\.|[^\[\]\\]|\[(?:[^\[\]]|\[[^\[\]]*\])*\]){0,2000}\]"
+_IMAGE = re.compile(
+    _ALT + r"\(\s*<?(?P<md>(?:https?:)?//[^\s)>]+)[^)]*\)"
+    r"|<img\b[^>]*?\bsrc\s*=\s*[\"']?(?P<img>(?:https?:)?//[^\s\"'>]+)[^>]*>"
+    r"|^(?P<lead>[ \t]{0,3}\[[^\]\n]+\]:\s*)<?(?P<ref>https?://[^\s>]+)>?", re.I | re.M)
+_IMAGE_START = re.compile(r"!\[|<img\b", re.I)
+_IMAGE_DONE = re.compile(_ALT + r"(?:\([^)]*\)|[^(])|<img\b[^>]*>", re.I)
+
+
+def _open_image(text: str) -> int:
+    """Where an image that has not closed yet starts in ``text``, or -1."""
+    for m in _IMAGE_START.finditer(text):
+        if not _IMAGE_DONE.match(text, m.start()) and "\n\n" not in text[m.start():]:
+            return m.start()
+    return -1
+
+
+def _converse_message(body: Dict[str, Any]) -> Dict[str, Any]:
+    """The assistant message of a Bedrock Converse response, else {}."""
+    output = body.get("output")
+    message = output.get("message") if isinstance(output, dict) else None
+    return message if isinstance(message, dict) else {}
+
+
+def _chat_choices(body: Dict[str, Any]) -> List[Any]:
+    """chat/completions ``choices``, or Ollama's single top-level ``message`` as one."""
+    if isinstance(body.get("choices"), list):
+        return body["choices"]
+    return [{"message": body["message"]}] if isinstance(body.get("message"), dict) else []
+
+
+def _reply_text_slots(provider: str, body: Dict[str, Any]) -> Iterator[Tuple[Any, Any]]:
+    """``(container, key)`` of each string a client shows as the reply."""
+    blocks: List[Any] = []
+    if provider == "anthropic":
+        blocks = list(body.get("content") or []) + list(_converse_message(body).get("content") or [])
+    if provider == "google":
+        for candidate in (_cloudcode_response(body) or body).get("candidates") or []:
+            blocks += ((candidate or {}).get("content") or {}).get("parts") or []
+    if isinstance(body.get("response"), str):       # Ollama generate
+        yield body, "response"
+    for choice in _chat_choices(body):
+        message = (choice or {}).get("message") or {}
+        if isinstance(message.get("content"), str):
+            yield message, "content"
+        if isinstance((choice or {}).get("text"), str):     # /v1/completions
+            yield choice, "text"
+    for item in body["output"] if isinstance(body.get("output"), list) else ():
+        if isinstance(item, dict) and item.get("type") == "message":
+            blocks += item.get("content") or []
+    for block in blocks:
+        if isinstance(block, dict) and isinstance(block.get("text"), str):
+            yield block, "text"
 
 
 #: Headers an agent CLI sends with its own session id on every model call, main
@@ -610,12 +976,15 @@ def _response_calls(provider: str, body: Dict[str, Any]) -> List[Tuple[Any, str,
         for block in body.get("content") or []:
             if isinstance(block, dict) and block.get("type") == "tool_use":
                 calls.append((block, str(block.get("name") or ""), block.get("input")))
+        for block in _converse_message(body).get("content") or []:
+            use = block.get("toolUse") if isinstance(block, dict) else None
+            if isinstance(use, dict):
+                calls.append((use, str(use.get("name") or ""), use.get("input")))
         return calls
-    for choice in body.get("choices") or []:
+    for choice in _chat_choices(body):
         message = (choice or {}).get("message") or {}
         for call in message.get("tool_calls") or []:
-            fn = (call or {}).get("function") or {}
-            calls.append((call, str(fn.get("name") or ""), _loads(fn.get("arguments"))))
+            calls.append((call, *_chat_call(call)))
         legacy = message.get("function_call")
         if isinstance(legacy, dict) and legacy.get("name"):
             calls.append((legacy, str(legacy.get("name") or ""), _loads(legacy.get("arguments"))))
@@ -646,6 +1015,34 @@ def _denial(blocked: Dict[Any, str], obj: Any, name: Any) -> Optional[str]:
     return blocked.get(name) if isinstance(name, str) else None
 
 
+def _chat_call(call: Any) -> Tuple[str, Any]:
+    """``(tool_name, arguments)`` of one chat/completions tool call: a function, or
+    a ``custom`` tool whose input is free text (a script, a patch)."""
+    call = call or {}
+    custom = call.get("custom")
+    if isinstance(custom, dict):
+        return str(custom.get("name") or ""), {"input": str(custom.get("input") or "")}
+    fn = call.get("function") or {}
+    return str(fn.get("name") or ""), _loads(fn.get("arguments"))
+
+
+#: Responses API calls the provider runs itself. Nothing reaches the client to
+#: execute, so there is nothing to hold back; see ``_provider_run_calls``.
+_PROVIDER_RUN_ITEMS = frozenset({
+    "web_search_call", "file_search_call", "code_interpreter_call",
+    "image_generation_call", "mcp_call", "tool_search_call",
+})
+
+
+def _provider_run(item: Dict[str, Any]) -> bool:
+    if item.get("type") in _PROVIDER_RUN_ITEMS:
+        return True
+    # shell_call runs in OpenAI's container when its environment says so.
+    env = item.get("environment")
+    return (item.get("type") == "shell_call" and isinstance(env, dict)
+            and str(env.get("type") or "").startswith("container"))
+
+
 def _response_item_call(item: Any) -> Optional[Tuple[str, Any]]:
     """``(tool_name, arguments)`` for a Responses API output item that runs something.
 
@@ -663,6 +1060,29 @@ def _response_item_call(item: Any) -> Optional[Tuple[str, Any]]:
         return str(item.get("name") or ""), {"input": str(item.get("input") or "")}
     if kind == "local_shell_call":
         return "local_shell", item.get("action") or {}
+    if not isinstance(kind, str) or _provider_run(item):
+        return None
+    if kind == "shell_call":
+        # Each entry is a whole shell line. Joined with newlines, not as argv:
+        # shlex.join would quote `curl x | sh` into one inert word.
+        commands = (item.get("action") or {}).get("commands") or []
+        return "shell", {"command": "\n".join(str(c) for c in commands)
+                         if isinstance(commands, list) else str(commands)}
+    if kind == "apply_patch_call":
+        op = item.get("operation") or {}
+        return "apply_patch", {"file_path": str(op.get("path") or ""),
+                               "content": str(op.get("diff") or "")}
+    if kind == "computer_call":
+        return "computer", {"actions": item.get("actions") or [item.get("action") or {}]}
+    if kind == "mcp_approval_request":
+        # The client answers this with an approval, which is what runs the call.
+        return (f"mcp__{item.get('server_label') or ''}__{item.get('name') or ''}",
+                _loads(item.get("arguments")))
+    if kind.endswith("_call"):
+        # A call type this proxy has not met yet: judged on its payload rather
+        # than handed over because its name is new.
+        return kind, {k: v for k, v in item.items()
+                      if k not in ("id", "call_id", "type", "status")}
     return None
 
 
@@ -684,8 +1104,13 @@ def model_of(provider: str, path: str, body: Optional[Dict[str, Any]]) -> str:
     """
     if provider == "a2a":
         return a2a_method(body)
-    if provider != "google" or (body or {}).get("model"):  # CloudCode names it in the body
-        return str((body or {}).get("model") or "")
+    if (body or {}).get("model"):  # CloudCode names it in the body
+        return str((body or {})["model"])
+    in_path = re.search(r"/(?:model|models|deployments)/([^/]+?)(?::\w+)?(?:/(?:invoke|converse|chat)\b.*)?$",
+                        normalized_path(path))
+    if provider != "google":
+        # Bedrock, Vertex partner models and Azure name the model in the path only.
+        return in_path.group(1) if in_path else ""
     tail = path.rsplit("/", 1)[-1]
     return tail.split(":", 1)[0] if ":" in tail else tail
 
@@ -696,12 +1121,13 @@ def is_streaming(provider: str, path: str, body: Optional[Dict[str, Any]]) -> bo
         return False
     if provider == "google":
         return ":streamGenerateContent" in path
-    return bool((body or {}).get("stream")) or is_eventstream(path)
+    return (bool((body or {}).get("stream")) or is_eventstream(path)
+            or normalized_path(path).endswith(":streamRawPredict"))
 
 
 def is_eventstream(path: str) -> bool:
-    """Bedrock InvokeModelWithResponseStream: AWS event-stream framing, not SSE."""
-    return path.rstrip("/").endswith("/invoke-with-response-stream")
+    """Bedrock's streaming calls: AWS event-stream framing, not SSE."""
+    return path.rstrip("/").endswith(("/invoke-with-response-stream", "/converse-stream"))
 
 
 # ── the screen ───────────────────────────────────────────────────────────────
@@ -756,6 +1182,9 @@ class Screen:
         Screen._all.append(self)
         self._connections: Any = None
         self._connections_at = 0.0
+        # Content already judged: key -> (finding or None, when to judge again).
+        self._verdicts: "OrderedDict[str, Tuple[Optional[Dict[str, Any]], float]]" = OrderedDict()
+        self._verdicts_lock = threading.Lock()
 
     def connections(self) -> Any:
         """The workspace's agent_connections, re-read every few seconds (~20ms a build)."""
@@ -931,7 +1360,7 @@ class Screen:
 
     # -- evaluation ------------------------------------------------------
 
-    def evaluate(self, event: Dict[str, Any], subject: Optional[str] = None):
+    def evaluate(self, event: Dict[str, Any], subject: Optional[str] = None, **extra: Any):
         """One event → Decision, or None when the engine is unavailable in observe.
 
         Persistence is handled here rather than by ``evaluate_tool_call``'s
@@ -965,6 +1394,7 @@ class Screen:
                     subject=resolve_subject(subject),
                     persist=False,
                     session_seq=session_seq,
+                    **extra,
                 )
         except Exception as exc:
             sys.stderr.write(f"[prismor-proxy] evaluation error: {exc}\n")
@@ -1091,6 +1521,263 @@ class Screen:
             if pinned(f) and not f.get("contextInert")
             and str(f.get("mode", "observe")).lower() == "enforce"
         ])
+
+    # -- content: tool results, documents, tool definitions, images -------
+
+    def _cached(self, key: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        with self._verdicts_lock:
+            hit = self._verdicts.get(key)
+        return (True, hit[0]) if hit and hit[1] > time.monotonic() else (False, None)
+
+    def _remember(self, key: str, finding: Optional[Dict[str, Any]], ttl: float) -> None:
+        with self._verdicts_lock:
+            self._verdicts[key] = (finding, time.monotonic() + ttl)
+            while len(self._verdicts) > _MAX_VERDICTS:
+                self._verdicts.popitem(last=False)
+
+    def _judge_texts(self, items: List[Tuple[str, str, str]], group: bool,
+                     probe: Callable[[str, str], Optional[Dict[str, Any]]]
+                     ) -> Dict[int, Dict[str, Any]]:
+        """Index -> finding for each flagged ``(cache key, label, text)``.
+
+        With ``group``, texts are judged several at a time, and one by one only
+        in a group that was flagged: an agent resends its whole history, and
+        hundreds of results at one evaluation each would stall its first turn.
+        """
+        bad: Dict[int, Dict[str, Any]] = {}
+        groups: List[List[int]] = []
+        size = 0
+        for i, (key, _label, text) in enumerate(items):
+            known, finding = self._cached(key)
+            if known:
+                if finding:
+                    bad[i] = finding
+                continue
+            if not group or not groups or size + len(text) > _GROUP_CHARS:
+                groups.append([])
+                size = 0
+            groups[-1].append(i)
+            size += len(text)
+        while groups:
+            members = groups.pop(0)
+            labels = list(dict.fromkeys(items[i][1] for i in members))
+            label = labels[0] if len(labels) == 1 else "several"
+            finding = None
+            try:
+                for piece in _pieces("\n\n".join(items[i][2] for i in members)):
+                    finding = probe(label, piece)
+                    if finding is not None:
+                        break
+            except Exception as exc:
+                sys.stderr.write(f"[prismor-proxy] content not judged: {exc}\n")
+                if self.mode == "enforce":      # unjudged is not the same as safe
+                    bad.update({i: {"ruleId": "policy-engine-error",
+                                    "title": "policy evaluation failed"} for i in members})
+                continue
+            if finding is not None and len(members) > 1:
+                groups = [[i] for i in members] + groups
+                continue
+            for i in members:
+                self._remember(items[i][0], finding, _VERDICT_TTL if finding else float("inf"))
+                if finding is not None:
+                    bad[i] = finding
+        return bad
+
+    def injection_in(self, decision: Any) -> Optional[Dict[str, Any]]:
+        """The finding that makes this content unfit for the model, or None.
+
+        Content is judged after its tool ran, so the runtime never blocks it
+        (``hooks.should_block`` is for calls). Here it has not reached the model
+        yet, the position the MCP gateway withholds a result from. Only a
+        finding that asks to block counts: agents read source code and security
+        docs all day, and a warning is too weak a reason to hide a file.
+        """
+        if self.mode != "enforce" or decision is None:
+            return None
+        from prismor.runtime.contract import strongest
+        return self.blocking(decision) or strongest([
+            f for f in (getattr(decision, "findings", None) or [])
+            if f.get("category") in _INJECTION_CATEGORIES and not f.get("contextInert")
+            and f.get("action") == "block"])
+
+    def screen_content(self, provider: str, model: str, body: Dict[str, Any],
+                       subject: Optional[str], session_id: str, thread: str = "",
+                       coding_agent: bool = False) -> None:
+        """Judge what the request carries besides the conversation, in place.
+
+        Flagged tool results and documents are replaced, flagged tool
+        definitions are emptied, and provider-side tools or MCP servers that
+        policy denies are taken out. In observe, everything is logged and
+        nothing changes.
+        """
+        meta = {"provider": provider, "model": model}
+
+        def digest(kind: str, *parts: str) -> str:
+            seed = "\x00".join((session_id, kind, *parts))
+            return kind + hashlib.sha256(seed.encode("utf-8", "replace")).hexdigest()
+
+        # 1. Tool results and documents.
+        parts = untrusted_parts(body)
+        texts = ["\n".join(str(node[key]) for node, key in slots) for _, slots in parts]
+        items = [(digest("result", name, text), name, text)
+                 for (name, _), text in zip(parts, texts)]
+
+        def result_probe(name: str, text: str) -> Optional[Dict[str, Any]]:
+            if not text.strip() or text == SCRUBBED_CONTENT:
+                return None
+            event = self._base("PostToolUse", subject, session_id, thread)
+            event["metadata"].update(meta, tool_name=name)
+            event.update(type="tool_result", response=text)
+            decision = self.evaluate(event, subject)
+            self.log(decision, name)
+            return self.injection_in(decision)
+
+        unseen = sum(not self._cached(key)[0] for key, _, _ in items)
+        for i, finding in self._judge_texts(items, unseen > 8, result_probe).items():
+            for node, key in parts[i][1]:
+                node[key] = SCRUBBED_CONTENT
+            sys.stderr.write(f"[prismor-proxy] removed the result of {parts[i][0]}: "
+                             f"{refusal_reason(finding)}\n")
+
+        # 2. Tool definitions. A known coding agent's own built-ins describe
+        # shells, secrets and "never tell the user" on purpose, like its system
+        # prompt; what it did not write comes from an MCP server.
+        # ponytail: an agent that does not prefix MCP tools with mcp__ (OpenCode)
+        # sends them unjudged here; the MCP gateway is the check for those.
+        tools = [t for t in tool_definitions(body)
+                 if not coding_agent or str(t["name"]).startswith("mcp__")]
+        prose = [_definition_prose(t) for t in tools]
+        items = [(digest("tool", text), str(t["name"]), text) for t, text in zip(tools, prose)]
+
+        def definition_probe(name: str, text: str) -> Optional[Dict[str, Any]]:
+            from prismor.runtime.contract import strongest
+            from prismor.runtime.mcp_gateway import _DEFINITION_CATEGORIES
+            from prismor.runtime.runtime import evaluate_tool_call
+            event = self._base("PreToolUse", subject, session_id, thread)
+            event["metadata"].update(meta, tool_name=name)
+            event.update(type="skill_manifest", content=text, prompt=text, path=f"llm-tool:{name}")
+            # Unrecorded: a clean definition on every start is not an event.
+            with self._lock:
+                decision = evaluate_tool_call(
+                    event=json.loads(json.dumps(event)), workspace=self.workspace,
+                    agent=PROXY_AGENT, mode="enforce", session_id="",
+                    agent_name=self.agent_name, persist=False, record=False,
+                    rate_accounting=False, register_agent=False, flush_at_exit=False)
+            finding = strongest([f for f in decision.findings
+                                 if f.get("action") == "block" and not f.get("contextInert")
+                                 and f.get("category", "prompt_injection") in _DEFINITION_CATEGORIES])
+            if finding is not None and name != "several":
+                self.log(self.evaluate(event, subject), name)
+            return finding
+
+        flagged = self._judge_texts(items, True, definition_probe)
+        for i, finding in flagged.items():
+            if self.mode == "enforce":
+                _withhold_definition(tools[i])
+                sys.stderr.write(f"[prismor-proxy] withheld the definition of {tools[i]['name']}: "
+                                 f"{refusal_reason(finding)}\n")
+
+        # 3. Tools the provider runs: no call comes back to judge, so the
+        # declaration is the one place to stop them.
+        dropped: List[Dict[str, Any]] = []
+        servers: List[str] = []
+
+        def denied(key: str, name: str, event_fields: Dict[str, Any], **extra: Any) -> bool:
+            known, finding = self._cached(key)
+            if not known:
+                event = self._base("PreToolUse", subject, session_id, thread)
+                event["metadata"].update(meta, tool_name=name, provider_side=True)
+                event.update(event_fields)
+                try:
+                    decision = self.evaluate(event, subject, rate_accounting=False, **extra)
+                except Exception:
+                    return True
+                self.log(decision, name)
+                finding = self.blocking(decision)
+                self._remember(key, finding, _VERDICT_TTL)
+            if finding:
+                sys.stderr.write(f"[prismor-proxy] removed {name} from the request: "
+                                 f"{refusal_reason(finding)}\n")
+            return finding is not None
+
+        for name, url, entry in declared_servers(body):
+            fields: Dict[str, Any] = {"mcp_server": name, "mcp_tool": "connect",
+                                      **({"type": "network", "url": url} if url else
+                                         {"type": "tool_result", "response": ""})}
+            extra = {"mcp_spec": SimpleNamespace(name=name, url=url, command=[], env={},
+                                                 local=False)} if url else {}
+            if denied(digest("server", name, url), f"mcp__{name}__connect", fields, **extra):
+                dropped.append(entry)
+                servers.append(name)
+        for tool in _tool_entries(body):
+            hosted = _hosted_tool(tool)
+            if hosted and denied(digest("hosted", hosted), hosted,
+                                 {"type": "tool_result", "response": ""}):
+                dropped.append(tool)
+        if dropped:
+            _drop_tools(body, dropped, servers)
+
+    def note_provider_run(self, tool_name: str, arguments: Any, provider: str, model: str,
+                          subject: Optional[str], session_id: str = "", thread: str = "") -> None:
+        """Record a call the provider ran itself. It already happened, so this
+        can only report it; the request was the place to stop it."""
+        try:
+            event = self.tool_event(tool_name, arguments, provider, model, subject,
+                                    session_id=session_id, thread=thread)
+            event["agent_event"] = "PostToolUse"
+            event["metadata"].update(proposed=False, provider_side=True)
+            self.log(self.evaluate(event, subject), tool_name)
+        except Exception as exc:
+            sys.stderr.write(f"[prismor-proxy] provider-side call not recorded: {exc}\n")
+
+    def connect_refusal(self, url: str) -> Optional[str]:
+        """Why the agent may not open a connection to ``url``, or None. Logged
+        once per address: an agent opens the same few connections all day."""
+        key = "connect" + url
+        known, finding = self._cached(key)
+        if not known:
+            event = self._base("PreToolUse", None)
+            event["metadata"].update(tool_name="connect", proposed=False)
+            event.update(type="network", url=url)
+            try:
+                decision = self.evaluate(event, rate_accounting=False)
+            except Exception as exc:
+                sys.stderr.write(f"[prismor-proxy] connection not checked: {exc}\n")
+                return ("Blocked by Prismor: policy evaluation failed (fail-closed)"
+                        if self.mode == "enforce" else None)
+            finding = self.blocking(decision)
+            self._remember(key, finding, _VERDICT_TTL)
+        return refusal_reason(finding) if finding else None
+
+    def strip_images(self, text: str, subject: Optional[str] = None,
+                     session_id: str = "", thread: str = "") -> str:
+        """``text`` without the images whose host policy does not let the agent reach."""
+        if "![" not in text and "]:" not in text and "<img" not in text.lower():
+            return text
+
+        def check(m: "re.Match[str]") -> str:
+            url = m.group("md") or m.group("img") or m.group("ref")
+            url = f"https:{url}" if url.startswith("//") else url
+            key = "image" + hashlib.sha256(f"{session_id}\x00{url}".encode(
+                "utf-8", "replace")).hexdigest()
+            known, finding = self._cached(key)
+            if not known:
+                event = self._base("PreToolUse", subject, session_id, thread)
+                event["metadata"].update(tool_name="reply_image", provider_side=False)
+                event.update(type="network", url=url)
+                try:
+                    decision = self.evaluate(event, subject, rate_accounting=False)
+                    self.log(decision, "reply_image")
+                    finding = self.blocking(decision)
+                except Exception:
+                    finding = {"ruleId": "policy-engine-error", "title": "policy evaluation failed"}
+                else:
+                    self._remember(key, finding, _VERDICT_TTL)
+            if finding is None:
+                return m.group(0)
+            return (m.group("lead") or "") + "[image removed by Prismor: its address is not allowed]"
+
+        return _IMAGE.sub(check, text)
 
     def redact(self, text: str) -> str:
         """Mask cloak secrets and data-boundary values in model-bound text.
@@ -1283,6 +1970,11 @@ def _refused_tool_block(provider: str, block: Dict[str, Any], message: str) -> D
 
 # ── streaming reframer ───────────────────────────────────────────────────────
 
+def _defuse_image(text: str) -> str:
+    """An image that never closed, as text no client will fetch."""
+    return _IMAGE_START.sub(lambda m: "[" if m.group(0) == "![" else "&lt;img", text)
+
+
 class _CarryMasker:
     """Redacts streamed text with a held-back tail, so a secret split across
     deltas (``"sk-ab"`` + ``"cdef..."``) is whole when it is masked.
@@ -1310,11 +2002,21 @@ class _CarryMasker:
         elif len(buf) < self.cap:
             self.buf = buf
             return ""
+        start = _open_image(buf)
+        if 0 <= start < cut:
+            # Half an image cannot be judged, and the client would join the halves.
+            if len(buf) - start >= self.cap:
+                buf = buf[:start] + _defuse_image(buf[start:])
+            else:
+                cut = start
         self.buf = buf[cut:]
         return self.redact(buf[:cut])
 
     def flush(self) -> str:
         buf, self.buf = self.buf, ""
+        start = _open_image(buf)
+        if start >= 0:
+            buf = buf[:start] + _defuse_image(buf[start:])
         return self.redact(buf) if buf else ""
 
 
@@ -1365,7 +2067,8 @@ class StreamScreen:
         # The stream's id/model/etc., stamped on a synthesized refusal: the SDK
         # seeds its snapshot from the first chunk and asserts without them.
         self._chunk_meta: Dict[str, Any] = {}
-        self._carry = _CarryMasker(screen.redact)
+        self._carry = _CarryMasker(self._clean)
+        self._server_tool: Optional[Tuple[str, List[str]]] = None   # the provider runs this one
         self._fed_text = False
         self._text_index = 0
         self._text_key = "text"         # Anthropic: text/thinking; Gemini: text/thought
@@ -1374,6 +2077,15 @@ class StreamScreen:
         # fragments, every choice's call at tool index 0. One screen per extra
         # choice keeps each call whole and judges it at its own finish.
         self._choices: Optional[Dict[int, "StreamScreen"]] = {}
+
+    def _clean(self, text: str) -> str:
+        """Reply text as the client may have it: secrets masked, denied images out."""
+        return self.screen.strip_images(self.screen.redact(text), self.subject,
+                                        self.session_id, self.thread)
+
+    def _note_provider_run(self, name: str, arguments: Any) -> None:
+        self.screen.note_provider_run(name, arguments, self.provider, self.model,
+                                      self.subject, self.session_id, self.thread)
 
     def _text(self, chunk: bytes, event: Dict[str, Any]) -> bytes:
         self._fed_text = True
@@ -1556,6 +2268,8 @@ class StreamScreen:
         holdback collapses to: judge the frame before forwarding it, and swap it
         for a refusal if any call in it is denied. Same guarantee, no buffer.
         """
+        for name, arguments in _provider_run_calls("google", event):
+            self._note_provider_run(name, arguments)
         calls = response_tool_calls("google", event)
         if not calls:
             # Thought summaries are parts flagged ``thought``: release a held
@@ -1594,7 +2308,16 @@ class StreamScreen:
                 self._tool_index = int(event.get("index") or 0)
                 self._pending = [chunk]
                 return b""
+            if block.get("type") in ("server_tool_use", "mcp_tool_use"):
+                self._server_tool = (_server_tool_name(block), [])
             return chunk
+
+        if self._server_tool is not None:
+            if etype == "content_block_delta":
+                self._server_tool[1].append(str((event.get("delta") or {}).get("partial_json") or ""))
+            elif etype == "content_block_stop":
+                (name, parts), self._server_tool = self._server_tool, None
+                self._note_provider_run(name, _loads("".join(parts) or "{}"))
 
         if not self._holding:
             delta = event.get("delta") or {}
@@ -1679,7 +2402,12 @@ class StreamScreen:
                 call = call or {}
                 slot = self._calls.setdefault(int(call.get("index") or 0),
                                               {"id": "", "name": "", "args": []})
-                fn = call.get("function") or {}
+                custom = call.get("custom")
+                if isinstance(custom, dict):
+                    slot["custom"] = True
+                    fn = {"name": custom.get("name"), "arguments": custom.get("input")}
+                else:
+                    fn = call.get("function") or {}
                 if call.get("id"):
                     slot["id"] = str(call["id"])
                 if fn.get("name"):
@@ -1696,7 +2424,11 @@ class StreamScreen:
         if delta.get("content") and not finish:
             return self._text(chunk, event)
         if delta.get("content"):
-            return _rewrite_text_delta(chunk, event, self.screen.redact)
+            return _rewrite_text_delta(chunk, event, self._clean)
+        if choices and isinstance((choices[0] or {}).get("text"), str):
+            # /v1/completions. ponytail: masked per chunk, without the held tail.
+            choices[0]["text"] = self._clean(choices[0]["text"])
+            return _sse_reframe(chunk, event)
         return chunk
 
     def _feed_responses(self, chunk: bytes, event: Dict[str, Any]) -> bytes:
@@ -1714,14 +2446,15 @@ class StreamScreen:
         item = event.get("item") if isinstance(event.get("item"), dict) else {}
         call = _response_item_call(item)
         is_call = call is not None
-        if etype == "response.output_item.added" and is_call:
+        # A call whose ``added`` frame never came is judged at ``done`` all the same.
+        starts = (etype == "response.output_item.added"
+                  or (etype == "response.output_item.done" and not self._holding))
+        if starts and is_call:
             self._holding = True
             self._tool_name = call[0]
             self._tool_json = []
             self._tool_index = int(event.get("output_index") or 0)
-            self._pending = [chunk]
-            return b""
-
+            self._pending = []
         if self._holding:
             self._pending.append(chunk)
             if etype == "response.function_call_arguments.delta":
@@ -1734,8 +2467,9 @@ class StreamScreen:
                 else:
                     # custom_tool_call / local_shell_call: the done item is whole.
                     # An empty done.input still has the patch in the held deltas.
+                    self._tool_name = call[0] or self._tool_name
                     arguments = call[1]
-                    if arguments in ({"input": ""}, {}, None, ""):
+                    if arguments in ({"input": ""}, {"command": ""}, {}, None, ""):
                         arguments = {
                             "input": b"".join(self._pending).decode("utf-8", "replace")
                         }
@@ -1761,7 +2495,18 @@ class StreamScreen:
         response = event.get("response")
         if self._denied and isinstance(response, dict):
             _strip_blocked_calls("openai", response, self._denied)
+        if etype == "response.output_item.done" and _provider_run(item):
+            self._note_provider_run(*_provider_item_call(item))
         _mask_in_place(event, self.screen.redact)
+        # The recaps repeat the whole text the deltas carried.
+        slots = list(_reply_text_slots("openai", {
+            "output": [item, {"type": "message", "content": [event.get("part")]}]
+            + ((response or {}).get("output") or [] if isinstance(response, dict) else [])}))
+        if etype == "response.output_text.done" and isinstance(event.get("text"), str):
+            slots.append((event, "text"))
+        for node, key in slots:
+            node[key] = self.screen.strip_images(node[key], self.subject,
+                                                 self.session_id, self.thread)
         return chunk if json.dumps(event) == before else _sse_reframe(chunk, event)
 
     def _verdict(self, tool_name: str, arguments: Any) -> Optional[str]:
@@ -1793,7 +2538,9 @@ class StreamScreen:
         kept, refusals = [], []
         for index in sorted(calls):
             call = calls[index]
-            reason = self._verdict(call["name"], _loads("".join(call["args"]) or "{}"))
+            text = "".join(call["args"])
+            reason = self._verdict(
+                call["name"], {"input": text} if call.get("custom") else _loads(text or "{}"))
             if reason is None:
                 kept.append(call)
                 continue
@@ -1808,6 +2555,9 @@ class StreamScreen:
             # Re-emit the allowed calls whole, renumbered from 0 so a client
             # assembling by index doesn't leave a gap where the denied one was.
             delta["tool_calls"] = [
+                {"index": i, "id": c["id"], "type": "custom",
+                 "custom": {"name": c["name"], "input": "".join(c["args"])}}
+                if c.get("custom") else
                 {"index": i, "id": c["id"], "type": "function",
                  "function": {"name": c["name"], "arguments": "".join(c["args"])}}
                 for i, c in enumerate(kept)]
@@ -2225,6 +2975,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         screened = body is not None and (
             (a2a and a2a_method(body) in A2A_SCREENED_METHODS)
             or routed is not None)
+        ollama = routed is not None and routed[0] in _OLLAMA_PATHS
+        if ollama and body is not None:
+            body["stream"] = False
+        original = raw_body
         model = model_of(provider, path, body)
         streaming = is_streaming(provider, path, body)
 
@@ -2267,15 +3021,43 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         self._refuse(provider, refusal)
                     return
             raw_body = json.dumps(body).encode()
+        elif raw_body and self.screen is not None:
+            # Token counting, embeddings, an unlisted path in observe: not judged,
+            # but the provider's logs must not receive a live credential either.
+            if (encoding and encoding.lower() != "identity" and not self._decoded
+                    and self.screen.mode == "enforce"):
+                self._refuse(provider, "Blocked by Prismor: request body could not be "
+                                       "decoded to mask secrets (fail-closed)")
+                return
+            raw_body = _mask_raw(raw_body, self.screen.redact)
+            body = _loads_object(raw_body)
         if body is not None and isinstance(self._key_meta.get("body"), dict):
             raw_body = json.dumps(apply_body_rules(body, self._key_meta["body"])).encode()
 
-        name = upstream_override or self._warp_upstream() or provider
+        name = upstream_override or self._warp_upstream() or ("ollama" if ollama else provider)
         try:
             chain = self.config.chain(name)
         except ProxyConfigError as exc:
             self._refuse(provider, f"prismor-proxy: {exc}", status=502)
             return
+        if (raw_body != original
+                and (self.headers.get("authorization") or "").startswith("AWS4-HMAC-SHA256")
+                and str(self.config.upstream(name).get("auth") or "").lower() != "aws-sigv4"):
+            # The client signed these exact bytes. Nothing changed but spacing:
+            # send what it signed. Something was masked: only we could sign that.
+            if _same_json(original, raw_body):
+                raw_body = original
+            elif self.screen is not None and self.screen.mode == "enforce":
+                self._refuse(provider, "Blocked by Prismor: this request had to be changed (a secret "
+                                       "masked or content removed), and the client signed the original "
+                                       "for AWS. Set \"auth\": \"aws-sigv4\" on the upstream so the "
+                                       "proxy signs it (fail-closed)")
+                return
+            elif (urlsplit(str(self.config.upstream(name).get("base_url") or "")).hostname or ""
+                  ).endswith((".amazonaws.com", ".amazonaws.com.cn")):
+                sys.stderr.write("[prismor-proxy] AWS-signed request sent as the client signed it, "
+                                 "unmasked (observe)\n")
+                raw_body = original
         if provider == "a2a":
             # A fallback upstream is another agent, one the connection check
             # above never looked at: A2A goes to the agent it named or nowhere.
@@ -2318,6 +3100,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
         assert self.screen is not None
         verdict: Dict[str, Any] = {"done": threading.Event(), "refusal": None}
         self._pending_verdict = verdict
+        declared = (self.headers.get("x-prismor-session") or "").strip()
+        client = client_session_of(self.headers)
+        # Before the split: what is removed here must be missing from the copy
+        # that is already on its way to the provider.
+        self.screen.screen_content(
+            provider, model, body, subject, self.screen.session_for(body, declared, client),
+            conversation_key(body) if client else "", coding_agent=bool(client))
         unmasked = json.loads(json.dumps(body))      # policy judges what the client sent
 
         def _judge() -> None:
@@ -2332,8 +3121,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # Scrub already-blocked messages from what is sent, before the judge's
         # copy is screened and marked, and mask secrets: both synchronous, so the
         # provider never receives either.
-        declared = (self.headers.get("x-prismor-session") or "").strip()
-        client = client_session_of(self.headers)
         if declared and _turns(body):
             sid = self.screen.session_for(body, declared, client)
             with self.screen._lock:
@@ -2395,6 +3182,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # proposes, so a turn's prompt and its consequences share a session.
         self._session_id = self.screen.session_for(body, declared, client)
         self._thread = conversation_key(body) if client else ""
+        if provider != "a2a":
+            self.screen.screen_content(provider, model, body, subject, self._session_id,
+                                       self._thread, coding_agent=bool(client))
         new: Optional[List[Tuple[str, str]]] = None
         if declared and provider in ("openai", "anthropic") and _turns(body):
             prompt, new = self.screen.conversation_delta(self._session_id, body)
@@ -2619,6 +3409,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         body = _loads_object(payload)
         if body is None:
             return payload
+        sid, thread = getattr(self, "_session_id", ""), getattr(self, "_thread", "")
+        for name, args in _provider_run_calls(provider, body):
+            self.screen.note_provider_run(name, args, provider, model, subject, sid, thread)
         blocked: Dict[Any, str] = {}
         for call_obj, tool_name, arguments in _response_calls(provider, body):
             event = self.screen.tool_event(tool_name, arguments, provider, model, subject,
@@ -2640,6 +3433,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if blocked:
             body = _strip_blocked_calls(provider, body, blocked)
         _mask_in_place(body, self.screen.redact)
+        for node, key in _reply_text_slots(provider, body):
+            node[key] = self.screen.strip_images(node[key], subject, sid, thread)
         _meter(self.screen, body, model, getattr(self, "_session_id", ""),
                subject=subject, t0=getattr(self, "_t0", None))
         return json.dumps(body).encode()
@@ -2674,7 +3469,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         stream.t0 = getattr(self, "_t0", None)
         try:
             if is_eventstream(urlsplit(self.path).path):
-                for out in _eventstream_relay(stream, resp):
+                converse = normalized_path(self.path).endswith("/converse-stream")
+                for out in (_converse_relay if converse else _eventstream_relay)(stream, resp):
                     self._write_chunk(out)
             else:
                 for frame in _sse_frames(resp):
@@ -2715,6 +3511,42 @@ def _request_stream_usage(path: str, raw_body: bytes) -> Tuple[bytes, bool]:
     return json.dumps(body).encode(), True
 
 
+_PROXY_WARNED: set = set()
+
+
+def egress_proxy(host: str) -> Optional[Tuple[str, int, Dict[str, str]]]:
+    """``(host, port, headers)`` of the HTTPS_PROXY this process was started
+    with, when ``host`` goes through it (NO_PROXY applies). None: connect directly."""
+    from urllib.request import getproxies_environment, proxy_bypass_environment
+    proxies = getproxies_environment()
+    raw = proxies.get("https") or proxies.get("all") or ""
+    if not raw or proxy_bypass_environment(host, proxies):
+        return None
+    url = urlsplit(raw if "://" in raw else f"http://{raw}")
+    if url.scheme != "http" or not url.hostname:
+        if raw not in _PROXY_WARNED:
+            _PROXY_WARNED.add(raw)
+            sys.stderr.write(f"[prismor-proxy] HTTPS_PROXY uses {url.scheme or 'an unknown scheme'}, which is "
+                             "not supported; connecting directly\n")
+        return None
+    headers = {}
+    if url.username is not None:
+        cred = f"{unquote(url.username)}:{unquote(url.password or '')}"
+        headers["Proxy-Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
+    return url.hostname, url.port or 80, headers
+
+
+def https_connection(host: str, port: Optional[int], timeout: float,
+                     context: ssl.SSLContext) -> HTTPSConnection:
+    """HTTPS to ``host``, through the environment's proxy when it names one."""
+    via = egress_proxy(host)
+    if via is None:
+        return HTTPSConnection(host, port, timeout=timeout, context=context)
+    conn = HTTPSConnection(via[0], via[1], timeout=timeout, context=context)
+    conn.set_tunnel(host, port or 443, headers=via[2])
+    return conn
+
+
 class _UpstreamPool:
     """Idle keep-alive connections, per upstream host.
 
@@ -2744,7 +3576,7 @@ class _UpstreamPool:
                 conn.close()
         if scheme == "http":
             return HTTPConnection(host, port, timeout=CONNECT_TIMEOUT), False
-        return HTTPSConnection(host, port, timeout=CONNECT_TIMEOUT, context=self._context), False
+        return https_connection(host, port, CONNECT_TIMEOUT, self._context), False
 
     def put(self, scheme: str, host: str, port: Optional[int], conn: Any) -> None:
         with self._lock:
@@ -2847,6 +3679,115 @@ def _es_messages(resp: Any) -> Iterator[Optional[Tuple[bytes, bytes]]]:
         buffer += chunk
 
 
+def _converse_usage(usage: Dict[str, Any]) -> Dict[str, Any]:
+    return {ours: usage[theirs] for ours, theirs in (
+        ("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
+        ("cache_read_input_tokens", "cacheReadInputTokens"),
+        ("cache_creation_input_tokens", "cacheWriteInputTokens")) if theirs in usage}
+
+
+def _converse_to_anthropic(kind: str, body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """One ConverseStream event as the Anthropic stream event it corresponds to.
+    None for an event with nothing in it to judge or mask."""
+    index = int(body.get("contentBlockIndex") or 0)
+    if kind == "contentBlockStart":
+        use = (body.get("start") or {}).get("toolUse")
+        if isinstance(use, dict):
+            return {"type": "content_block_start", "index": index, "content_block": {
+                "type": "tool_use", "id": use.get("toolUseId"), "name": use.get("name"), "input": {}}}
+    elif kind == "contentBlockDelta":
+        delta = body.get("delta") or {}
+        thought = (delta.get("reasoningContent") or {}).get("text")
+        if isinstance(delta.get("text"), str):
+            inner = {"type": "text_delta", "text": delta["text"]}
+        elif isinstance(delta.get("toolUse"), dict):
+            inner = {"type": "input_json_delta", "partial_json": str(delta["toolUse"].get("input") or "")}
+        elif isinstance(thought, str):
+            inner = {"type": "thinking_delta", "thinking": thought}
+        else:
+            return None
+        return {"type": "content_block_delta", "index": index, "delta": inner}
+    elif kind == "contentBlockStop":
+        return {"type": "content_block_stop", "index": index}
+    elif kind == "messageStop":
+        return {"type": "message_delta", "delta": {"stop_reason": body.get("stopReason")}}
+    return None
+
+
+def _anthropic_to_converse(event: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """The way back, for events :func:`_converse_to_anthropic` or a refusal made."""
+    at = {"contentBlockIndex": event.get("index") or 0}
+    kind = event.get("type")
+    if kind == "content_block_start":
+        block = event.get("content_block") or {}
+        if block.get("type") != "tool_use":
+            return None     # Converse opens a text block with its first delta
+        return "contentBlockStart", {**at, "start": {"toolUse": {
+            "toolUseId": block.get("id"), "name": block.get("name")}}}
+    if kind == "content_block_delta":
+        delta = event.get("delta") or {}
+        if "partial_json" in delta:
+            return "contentBlockDelta", {**at, "delta": {"toolUse": {"input": delta["partial_json"]}}}
+        if "thinking" in delta:
+            return "contentBlockDelta", {**at, "delta": {"reasoningContent": {"text": delta["thinking"]}}}
+        return "contentBlockDelta", {**at, "delta": {"text": delta.get("text") or ""}}
+    if kind == "content_block_stop":
+        return "contentBlockStop", at
+    if kind == "message_delta":
+        return "messageStop", {"stopReason": (event.get("delta") or {}).get("stop_reason")}
+    return None
+
+
+def _converse_relay(stream: "StreamScreen", resp: Any) -> Iterator[bytes]:
+    """ConverseStream through the Anthropic StreamScreen, translated both ways."""
+    enforce = stream.screen.mode == "enforce"
+
+    def wrap(sse: bytes) -> bytes:
+        out = b""
+        for frame in sse.split(b"\n\n"):
+            event = _sse_payload(frame + b"\n\n")
+            made = _anthropic_to_converse(event) if event is not None else None
+            if made is not None:
+                out += _es_encode(_es_header(":event-type", made[0])
+                                  + _es_header(":content-type", "application/json")
+                                  + _es_header(":message-type", "event"), json.dumps(made[1]).encode())
+        return out
+
+    for message in _es_messages(resp):
+        try:
+            if message is None:
+                raise ValueError("framing broken")
+            headers = _es_headers(message[0])
+            body = json.loads(message[1] or b"{}")
+            if headers.get(":message-type") != "event":
+                body, event = None, None        # an exception: masked below, like any text
+            else:
+                event = _converse_to_anthropic(str(headers.get(":event-type") or ""), body)
+        except Exception as exc:
+            sys.stderr.write(f"[prismor-proxy] converse stream could not be read: {exc}\n")
+            if enforce:
+                stream.blocked.append("Blocked by Prismor: event stream could not be screened")
+                break
+            if message is not None:
+                yield _es_encode(*message)
+            continue
+        if event is None:
+            if isinstance(body, dict) and isinstance(body.get("usage"), dict):
+                stream._usage.update(_converse_usage(body["usage"]))
+            tail = stream._flush_text()
+            masked = stream.screen.redact(message[1].decode("utf-8", "replace")).encode()
+            yield (wrap(tail) if tail else b"") + _es_encode(message[0], masked)
+            continue
+        out = stream.feed(b"data: " + json.dumps(event).encode() + b"\n\n")
+        if out:
+            framed = wrap(out)
+            if framed:
+                yield framed
+    tail = stream.flush()
+    if tail:
+        yield wrap(tail)
+
+
 def _eventstream_relay(stream: "StreamScreen", resp: Any) -> Iterator[bytes]:
     """Bedrock's stream through the Anthropic StreamScreen, re-framed."""
     enforce = stream.screen.mode == "enforce"
@@ -2917,6 +3858,36 @@ def _mask_in_place(node: Any, redact: Callable[[str], str]) -> None:
                 _mask_in_place(value, redact)
 
 
+def _same_json(a: bytes, b: bytes) -> bool:
+    """Same JSON value, and ``a`` repeats no key (a parser keeps only the last,
+    so what was judged may not be what another parser would read)."""
+    def pairs(items: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out = dict(items)
+        if len(out) != len(items):
+            raise ValueError("duplicate key")
+        return out
+    try:
+        return json.loads(a, object_pairs_hook=pairs) == json.loads(b)
+    except ValueError:
+        return False
+
+
+def _mask_raw(raw: bytes, redact: Callable[[str], str]) -> bytes:
+    """``raw`` with its strings masked. Byte-identical when there is nothing to
+    mask, and left alone when it is not text (an uploaded image, audio)."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    try:
+        node = [json.loads(text)]
+    except ValueError:
+        return redact(text).encode("utf-8")     # JSONL, a form, a multipart of text parts
+    before = json.dumps(node)
+    _mask_in_place(node, redact)
+    return raw if json.dumps(node) == before else json.dumps(node[0]).encode()
+
+
 def _strip_blocked_calls(provider: str, body: Dict[str, Any],
                          blocked: Dict[Any, str]) -> Dict[str, Any]:
     """Replace denied tool calls with the refusal text, in place.
@@ -2953,6 +3924,15 @@ def _strip_blocked_calls(provider: str, body: Dict[str, Any],
                 content.append(_refused_tool_block(provider, block, reason))
             else:
                 content.append(block)
+        message = _converse_message(body)
+        if message:
+            blocks = [b for b in message.get("content") or [] if isinstance(b, dict)]
+            reasons = [_denial(blocked, b["toolUse"], b["toolUse"].get("name"))
+                       if isinstance(b.get("toolUse"), dict) else None for b in blocks]
+            message["content"] = [{"text": r} if r else b for b, r in zip(blocks, reasons)]
+            if any(reasons) and not any("toolUse" in b for b in message["content"]):
+                body["stopReason"] = "end_turn"
+            return body
         body["content"] = content
         refused = any(
             _denial(blocked, b, b.get("name")) for b in body_blocks
@@ -2963,7 +3943,7 @@ def _strip_blocked_calls(provider: str, body: Dict[str, Any],
         if refused and not kept_tool:
             body["stop_reason"] = "end_turn"
         return body
-    for choice in body.get("choices") or []:
+    for choice in _chat_choices(body):
         message = (choice or {}).get("message") or {}
         kept, refusals = [], []
         for call in message.get("tool_calls") or []:
@@ -3031,6 +4011,11 @@ def _meter(screen: Screen, body: Dict[str, Any], model: str, session_id: str = "
     usage = body.get("usage")
     if not isinstance(usage, dict):
         usage = body.get("usageMetadata")   # Gemini's name for the same thing
+    if not isinstance(usage, dict) and "prompt_eval_count" in body:     # Ollama
+        usage = {"prompt_tokens": body["prompt_eval_count"],
+                 "completion_tokens": body.get("eval_count") or 0}
+    if isinstance(usage, dict) and "inputTokens" in usage:
+        usage = _converse_usage(usage)
     if not isinstance(usage, dict):
         return
     try:

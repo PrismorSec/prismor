@@ -783,6 +783,22 @@ class TagLedger:
                 if isinstance(idx, int):
                     self.hist[tag] = [idx]
 
+    def join(self, other: "TagLedger") -> None:
+        """Count ``other``'s tags as seen before anything in this session.
+
+        In memory only: ``_commit`` writes just the current call's own tags.
+        ponytail: the two surfaces number events separately, so every tag joins
+        at index 0. An ordered rule whose earlier steps are ALL in the other
+        ledger cannot show their order and does not fire here; the hook, which
+        has the order, still judges the call.
+        """
+        for tag, info in other.seen.items():
+            if not isinstance(info, dict):
+                continue
+            self.seen.setdefault(tag, {**info, "index": 0})
+            if 0 not in self.hist.setdefault(tag, []):
+                self.hist[tag].insert(0, 0)
+
     def _save(self) -> None:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)

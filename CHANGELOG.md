@@ -1,6 +1,18 @@
 ## [Unreleased]
 
+### Added
+
+- **LLM proxy: more routes.** Bedrock Converse, Vertex `rawPredict`, Ollama's own API and `/openai/responses` are screened, streaming included. See `docs/llm-proxy.md`.
+- **`prismor proxy -- <agent>`:** decrypts the Bedrock, Vertex or Foundry host Claude Code is set to use, plus any in `warp_hosts`; logs every other host and checks it against `settings.egress`; works behind an existing `HTTPS_PROXY`.
+- **`prismor proxy --lock-network -- <agent>` (macOS):** the OS stops the agent and its subprocesses from connecting around the proxy.
+
 ### Fixed
+- **LLM proxy: calls that were not judged.** Responses `shell_call`, `apply_patch_call`, `computer_call` and `mcp_approval_request`, and chat `custom` tool calls, now go through policy like any other call.
+- **LLM proxy: injected content is withheld in enforce.** A tool result, document or MCP tool description that policy blocks as prompt injection was only logged. It is now replaced before the request leaves.
+- **LLM proxy: provider-side tools and images.** Hosted tools and declared MCP servers that policy denies are removed from the request, and images from a denied host are removed from the reply.
+- **LLM proxy: secrets on unscreened paths.** Token counting, embeddings and moderation requests are masked too.
+- **LLM proxy: live and batch traffic under `prismor proxy -- <agent>`** no longer passes unscreened in enforce; it is refused.
+- **LLM proxy and hooks:** when both watch one run, the proxy counts the untrusted content the hooks saw.
 - **A nested agent can no longer be started with its hooks off.** `claude -p --settings '{"disableAllHooks":true}'`, a settings file carrying `disableAllHooks` written from the shell, `--setting-sources` that leaves out `user` or `project`, and an `ANTHROPIC_BASE_URL=`/`OPENAI_BASE_URL=` prefix on an agent CLI are now blocked (`prismor-self-edit`), like `PRISMOR_WORKSPACE_SCOPE=personal claude -p` already was. Plain `claude -p` and `--settings <file>` are unaffected.
 - **Writing a script that rewrites hook settings is caught at the write.** The interpreter guard needed `-c`/`-e`, so writing `fix.py` and running `python3 fix.py` could rewrite `~/.claude/settings.json` unseen. The new `agent-config-tampering-content` rule blocks a script whose text names a hook registration or Prismor's state together with a write or delete call, and any settings or script file that sets `disableAllHooks` to `true`; `agent-config-tampering-heredoc` does the same for a script written from a shell heredoc or fed to `python3 -`. Edits that add only the write call, and paths built at runtime, are still not seen.
 - **Prismor's installed package and Python's startup files are protected.** Writing or deleting `site-packages/prismor/`, a `.pth` file, or `sitecustomize.py`/`usercustomize.py` in site-packages, by path from the shell, from an interpreter one-liner, or with a file tool, is blocked (`prismor-package-tampering`, `prismor-package-tampering-shell`). `pip uninstall prismor` was already blocked by name; `rm -rf` of the package, of site-packages itself, or of the pipx/uv venv it lives in was not.

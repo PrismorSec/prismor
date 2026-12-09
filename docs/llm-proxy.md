@@ -44,12 +44,44 @@ The agent runs as a child with `HTTPS_PROXY` set to a loopback port, and with a
 local CA (`$PRISMOR_HOME/warp/ca.pem`) trusted only in that child's
 environment. Nothing goes into the system keychain. Calls are judged against the
 directory you start the agent in (its `.prismor/` policy, as its hooks are), unless
-`--workspace` names another. Only model hosts are
-decrypted, and only their generation paths go through the proxy; each one goes
-back to the host the agent called. Other paths (OAuth, telemetry, token
-counting) and other hosts go to the real host. WebSocket upgrades also go to the
-real host, except on a generation path, where they are refused so that the
-client falls back to HTTPS. Needs the `openssl` CLI.
+`--workspace` names another. Needs the `openssl` CLI.
+
+**Model hosts** are decrypted, and their model traffic goes through the proxy and
+back to the host the agent called. That covers generation, token counting,
+embeddings and batches. OAuth, telemetry and the WebSockets behind
+`/remote-control` go straight to the real host. A WebSocket on a generation path
+is refused so that the client falls back to HTTPS. Live audio sessions
+(`/v1/realtime`, Gemini Live) have no HTTPS form to fall back to: enforce refuses
+them, observe logs them and lets them through.
+
+The decrypted hosts are the built-in list, plus the Bedrock, Vertex or Foundry
+host that Claude Code's own variables name (`CLAUDE_CODE_USE_BEDROCK` with
+`AWS_REGION`, and so on). Add any other model host to `$PRISMOR_HOME/proxy.json`:
+
+```json
+{"warp_hosts": ["my-resource.openai.azure.com"]}
+```
+
+**Every other host** is tunnelled without being decrypted. The address is logged
+in the session and checked against `settings.egress`; a denied host gets a `403`.
+
+**Company proxy.** If `HTTPS_PROXY` is already set, connections out go through it,
+with its credentials, and `NO_PROXY` still applies to them. The same is true of
+`prismor proxy` without an agent. Only `http://` proxy URLs are supported; with
+another scheme Prismor prints a warning and connects directly. A `NO_PROXY` entry
+that covers a model host is dropped from the agent's environment.
+
+**Locking the network (macOS).** `HTTPS_PROXY` is only a request: a program can
+unset it. To have the OS enforce it, add `--lock-network`:
+
+```bash
+prismor proxy --mode enforce --lock-network -- claude
+```
+
+The agent and everything it starts can then connect only to this machine, so the
+tunnel is the only way out. Plain `http://` URLs, `ssh`, and the agent's own
+sandbox do not work under it. DNS lookups still work, and so does any service
+already listening on loopback, which could itself relay traffic.
 
 | Agent | Command | Model host | Checked 2026-11-21 |
 |---|---|---|---|
@@ -67,8 +99,10 @@ event carries `client_session_id`, the id the agent's hooks log under, and
 Not covered yet: agents that pin certificates, Codex's zstd bodies on Python
 before 3.14, and a launcher killed with SIGKILL leaves the agent running.
 
-`GET /health` reports the surface and mode. Requests on unknown paths are
-forwarded untouched, so provider handshakes and `/v1/models` keep working.
+`GET /health` reports the surface and mode. Paths that are not generation, such
+as `/v1/models`, token counting and embeddings, are forwarded with secrets masked
+but are not judged. In enforce, a path the proxy does not recognise is refused;
+in observe it is forwarded, masked.
 
 ![The proxy denying a proposed tool call, buffered and streamed](llm-proxy/enforce.png)
 
@@ -76,7 +110,7 @@ The same run as an animation: [demo.gif](llm-proxy/demo.gif).
 
 ## What it screens
 
-Two things, on opposite sides of the request.
+What goes to the model, and what comes back.
 
 **The outbound prompt.** Every message and tool result is flattened into one
 `prompt` event and evaluated. The operator's own system/developer prompt is not
@@ -100,6 +134,28 @@ being waved through.
 Denied calls are replaced, not deleted: the turn keeps a text block explaining
 the refusal. An agent handed a silent no-op simply tries again; one told why
 stops.
+
+This holds for every call type the client is expected to run, including the
+Responses API's `shell_call`, `apply_patch_call`, `computer_call` and
+`mcp_approval_request`, and chat `custom` tools. An unknown `*_call` type is
+judged too.
+
+**Content the agent did not write.** Tool results, text documents and tool
+descriptions are judged one at a time. In enforce, a piece that policy blocks as
+prompt injection is replaced with a note before the request leaves, and the rest
+of the turn goes through. A finding that only warns is logged and changes
+nothing. For a known coding agent, only `mcp__*` tool descriptions are judged:
+its built-in tools are part of the agent. A file that quotes attack strings, such
+as a security tool's own tests, can be withheld; ordinary code rarely is.
+
+**Tools the provider runs.** Web search, code execution and remote MCP servers
+run on the provider's side, so nothing can stop the call later. The request is
+where policy applies: a hosted tool or a declared MCP server that policy denies
+is removed from it. The calls that do run are logged as provider-side events.
+
+**Images in the reply.** A chat client fetches a markdown or HTML image as soon as
+it renders, which can carry data out in the URL. An image whose host
+`settings.egress` denies is removed from the reply.
 
 ## One session per conversation
 
@@ -228,6 +284,21 @@ them. Text in the agent's reply is redacted on the way back. Streaming A2A
 (`message/stream`) is screened on the request and forwarded on the response;
 response-side redaction of a streamed A2A reply is not yet done.
 
+## Routes
+
+| Screened | Not screened (refused in enforce, masked and forwarded in observe) |
+|---|---|
+| Anthropic messages and completions | message batches |
+| OpenAI chat, completions, responses (also Azure) | batches, realtime, assistants and threads |
+| Gemini `generateContent` and its streaming form | batches, Live, `/v1beta/interactions` |
+| Bedrock `invoke`, `converse` and their streaming forms | |
+| Vertex `rawPredict`, `streamRawPredict` | |
+| Ollama `/api/chat`, `/api/generate` | Cohere `/v2/chat` |
+
+Ollama's own API goes to the `ollama` upstream (`http://127.0.0.1:11434`). The
+proxy asks for one whole answer instead of a stream, so the reply arrives in one
+piece.
+
 ## Managed endpoints (Bedrock, Vertex, Azure)
 
 A managed model endpoint does not take a static API key, which is what kept the
@@ -259,6 +330,10 @@ authenticates with `auth`:
   `region` is read from the hostname when you do not name it. The screened,
   cloak-masked body is what gets signed, so masking a secret never invalidates
   the signature.
+- **A client that signs for AWS itself** (no `auth` on the upstream) works as long as
+  the proxy has nothing to change. If a secret has to be masked or content
+  removed, the client's signature no longer matches: enforce refuses the request,
+  and observe sends the original with a warning. Use `aws-sigv4` to avoid both.
 - **`gcp-oauth`** borrows a short-lived Google token: the GCP metadata server
   when the proxy runs on GCP, otherwise `gcloud auth print-access-token`. It is
   cached until shortly before it expires. If you mint tokens another way, keep
@@ -428,6 +503,12 @@ visibility: it sees only what the agent routes through a model API. An agent
 that runs a shell command without asking the model first is invisible to it,
 which a hook would catch. Where both are available, run hooks; the proxy is the
 fallback and the second layer, not the replacement.
+
+When one agent has both, the proxy also reads what the hooks recorded for that
+run, if both use the same workspace (as `prismor proxy -- <agent>` does). An
+untrusted page the hooks saw therefore counts when the proxy judges the next
+call. Hooks do not read the proxy's record. An ordered tag rule whose earlier
+steps were all seen only by the hooks is left to the hooks.
 
 See [governance surfaces](governance-surfaces.md) for the full comparison and
 [the decision contract](decision-contract.md) for the event and verdict shapes

@@ -489,7 +489,10 @@ def _cmd_proxy(args: argparse.Namespace, **_: Any) -> Any:
             session_id=getattr(args, "session_id", "") or "",
             agent_name=getattr(args, "agent_name", "") or "",
             judge=getattr(args, "judge", "") or "",
-            judge_budget_ms=int(getattr(args, "judge_budget_ms", 0) or 0)))
+            judge_budget_ms=int(getattr(args, "judge_budget_ms", 0) or 0),
+            lock=bool(getattr(args, "lock_network", False))))
+    if getattr(args, "lock_network", False):
+        sys.exit("--lock-network needs a command: prismor proxy --lock-network -- <agent>")
     from prismor.runtime.proxy import run_proxy
     run_proxy(
         host=args.host,
@@ -3765,6 +3768,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Cap the semantic LLM judge per event (ms) unless policy sets "
                           "semantic_guard.budget_ms; over budget the heuristic decides on time. "
                           "Use for clients with a turn deadline, e.g. ElevenLabs voice agents (1500)")
+    _pp.add_argument("--lock-network", dest="lock_network", action="store_true",
+                     help="With `-- <agent>` on macOS: the OS refuses every connection the agent or its "
+                          "subprocesses make except to this machine, so unsetting HTTPS_PROXY does not get "
+                          "around the proxy. Plain http://, ssh and the agent's own sandbox do not work under it")
     _pp.add_argument("warp_command", nargs=argparse.REMAINDER,
                      help="Optional: `-- <agent> [args...]` runs the agent behind the proxy "
                           "with no base URL (HTTPS_PROXY + a local CA trusted by that agent only), "
