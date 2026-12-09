@@ -1231,7 +1231,9 @@ def _cmd_check(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         sys.stderr.write("error: either a value or --from-log is required\n")
         raise SystemExit(2)
 
-    if args.explain:
+    if args.explain and args.type == "text":
+        findings = engine.check_text(args.value, include_suppressed=True)
+    elif args.explain:
         # Explaining means showing what an allowlist swallowed too, which
         # check_command/check_path do not surface.
         _etype = {"command": "shell", "read": "file_read",
