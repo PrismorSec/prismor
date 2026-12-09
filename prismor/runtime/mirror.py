@@ -495,6 +495,13 @@ def native_call(tool_name: str, arguments: Any) -> Tuple[str, Any]:
     if not isinstance(arguments, dict):
         return tool, arguments
     args = dict(arguments)
+    if str(tool_name or "").strip().lower() == "computer":
+        # Computer use: text typed into a screen that may be a terminal. One
+        # action ({"action": "type", "text"}) or a batch ({"actions": [{"type": …}]}).
+        acts = args.get("actions") if isinstance(args.get("actions"), list) else [args]
+        typed = "".join(str(a.get("text") or "") for a in acts
+                        if isinstance(a, dict) and "type" in (a.get("action"), a.get("type")))
+        return ("Bash", {**args, "command": typed}) if typed.strip() else (tool, args)
     program = _PROGRAM_TOOLS.get(str(tool_name or "").strip().lower().rsplit(".", 1)[-1].rsplit("__", 1)[-1])
     rest = ""
     if program:

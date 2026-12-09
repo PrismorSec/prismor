@@ -1,6 +1,18 @@
 ## [Unreleased]
 
+### Added
+
+- **LLM proxy: more routes.** Bedrock Converse, Vertex `rawPredict`, Ollama's own API and `/openai/responses` are screened, streaming included. See `docs/llm-proxy.md`.
+- **`prismor proxy -- <agent>`:** decrypts the Bedrock, Vertex or Foundry host Claude Code is set to use, plus any in `warp_hosts`; logs every other host and checks it against `settings.egress`; works behind an existing `HTTPS_PROXY`.
+- **`prismor proxy --lock-network -- <agent>` (macOS):** the OS stops the agent and its subprocesses from connecting around the proxy.
+
 ### Fixed
+- **LLM proxy: calls that were not judged.** Responses `shell_call`, `apply_patch_call`, `computer_call` and `mcp_approval_request`, and chat `custom` tool calls, now go through policy like any other call.
+- **LLM proxy: injected content is withheld in enforce.** A tool result, document or MCP tool description that policy blocks as prompt injection was only logged. It is now replaced before the request leaves.
+- **LLM proxy: provider-side tools and images.** Hosted tools and declared MCP servers that policy denies are removed from the request, and images from a denied host are removed from the reply.
+- **LLM proxy: secrets on unscreened paths.** Token counting, embeddings and moderation requests are masked too.
+- **LLM proxy: live and batch traffic under `prismor proxy -- <agent>`** no longer passes unscreened in enforce; it is refused.
+- **LLM proxy and hooks:** when both watch one run, the proxy counts the untrusted content the hooks saw.
 - **Antigravity `/swarm` board posts are no longer checked as agent connections.** 1.87.0 read each post as a handoff from `antigravity` to `coordinator` or `all`, so an org with agent connections on got a HIGH finding per post, and in enforce mode the posts would have been blocked. The posts are one agent's own workers talking; `data_boundary.handoffs` still screens them.
 
 ## [1.87.0] — 2026-12-08

@@ -3748,6 +3748,14 @@ class PolicyEngine:
                 # is worth denying, so the sequence tags no longer carry a
                 # block on their own — the default rule requires this tag.
                 _hits: Dict[str, str] = {}
+                # A call the LLM proxy judges for an agent that also has hooks:
+                # the hooks keep their own session, which holds the tool results
+                # the proxy has only seen as prompt text. Read it, never write it.
+                _tt_meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+                _peer = (str(_tt_meta.get("client_session_id") or "")
+                         if _tt_meta.get("surface") == "llm-proxy" else "")
+                if _peer == session_id:
+                    _peer = ""
                 _grams = (
                     GramStore(self.workspace, session_id)
                     if _tt_cfg.get("influence_enabled", True) else None
@@ -3769,6 +3777,8 @@ class PolicyEngine:
                         # (recorded below), so a call that actually acts on it
                         # still matches, and says which phrase it reused.
                         _hits = _grams.hits(call_text(event), before=index)
+                        if _peer and not _hits:
+                            _hits = GramStore(self.workspace, _peer).hits(call_text(event))
                         if _hits:
                             _tags.add(INFLUENCE)
                     # Remember where this content came from, so a later call
@@ -3803,6 +3813,8 @@ class PolicyEngine:
                 _done = None
                 _tt_mode = self.device_mode or str(_tt_cfg.get("mode", "observe")).lower()
                 if _tags:
+                    if _peer:
+                        _ledger.join(TagLedger(self.workspace, _peer))
                     _rules = compile_tool_tag_rules(_tt_cfg)
                     # Exempt each rule separately before choosing the strongest
                     # match: another matching rule must still be able to block.
@@ -3813,7 +3825,8 @@ class PolicyEngine:
                             f"tag-rule:{r.rule_id}", _call_input, whole_call=True,
                         )
                     )]
-                    _done = _ledger.completes_rules(_tags, _rules, index)
+                    # joined tags sit at index 0: still before this session's first event
+                    _done = _ledger.completes_rules(_tags, _rules, max(index, 1) if _peer else index)
                     if _done is not None and _done.get("action") == "warn":
                         # A warn rule observes but never blocks — even under a
                         # device-level enforce override.
