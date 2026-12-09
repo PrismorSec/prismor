@@ -6208,6 +6208,13 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
     if _je:
         _ago = max(0, int(time.time() - float(_je.get("at") or 0)))
         add("warn", "llm judge", f"last call failed {_ago // 60}m ago and fell back to heuristics: {_je.get('error')}")
+    from prismor.runtime.semantic_guard_v2 import judge_breaker
+    _until = float(judge_breaker().get("until") or 0)
+    if _until > time.time():
+        add("warn", "llm judge paused",
+            f"the CLI judge timed out repeatedly; heuristics decide for another {int(_until - time.time()) // 60 + 1}m. "
+            "To stop paying for it, set settings.semantic_guard.mode to heuristic, or set "
+            "settings.semantic_guard.provider to a fast API judge")
 
     # 3–4. Enrollment + remote policy signature.
     ident = None

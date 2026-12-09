@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -281,6 +282,8 @@ def _judge_note(provider: str, why: str) -> None:
     """A judge that fell back to the heuristic score used to do so silently;
     say why (once per distinct error) and keep it for `prismor doctor`."""
     from prismor.runtime.semantic_guard import note_judge_error
+    if _PAUSED in why or (why.startswith("timed out") and float(judge_breaker().get("until") or 0) > time.time()):
+        return              # breaker open: keep the error that opened it
     note_judge_error(provider, why)
 
 
@@ -316,8 +319,49 @@ def _parse_verdict(stdout: str, t0: int) -> Optional[SemanticRisk]:
 CLI_TIMEOUT = 20.0
 
 
+# A CLI judge that keeps timing out stalls every escalated tool call for the full
+# hook budget and gets the call killed by the agent's own hook timeout. After
+# BREAKER_FAILS timeouts in a row the CLI is skipped for BREAKER_COOLDOWN seconds
+# and the heuristics decide. State is a file: each hook is its own process.
+BREAKER_FAILS = 2
+BREAKER_COOLDOWN = 600.0
+_PAUSED = "judge paused"
+
+
+def _breaker_path() -> Path:
+    home = Path(os.environ.get("PRISMOR_HOME") or Path.home() / ".prismor").expanduser()
+    return home / "cache" / "judge-breaker.json"
+
+
+def judge_breaker() -> Dict[str, Any]:
+    """``{"fails": n, "until": epoch}``; ``until`` is in the future while the CLI judge is paused."""
+    try:
+        return json.loads(_breaker_path().read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _breaker_record(ok: bool) -> None:
+    state = judge_breaker()
+    if ok and not state:
+        return
+    fails = 0 if ok else int(state.get("fails") or 0) + 1
+    until = time.time() + BREAKER_COOLDOWN if fails >= BREAKER_FAILS else 0
+    try:
+        path = _breaker_path()
+        if ok:
+            path.unlink(missing_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"fails": fails, "until": until}), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _cli_timeout(cli: str, timeout: Optional[float]) -> float:
     """The CLI's timeout under the judge deadline; TimeoutExpired (nothing spawned) when none is left."""
+    if float(judge_breaker().get("until") or 0) > time.time():
+        raise subprocess.TimeoutExpired(_PAUSED, 0)
     try:
         return _bounded(CLI_TIMEOUT if timeout is None else timeout)
     except TimeoutError:
@@ -354,7 +398,9 @@ def _claude_stdout(prompt: str, cli: str, model: str, timeout: Optional[float] =
         stdout, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_group(proc)
+        _breaker_record(False)
         raise
+    _breaker_record(True)
     # getattr: a caller may hand in a stand-in process object.
     return stdout or "", getattr(proc, "returncode", None)
 
@@ -385,7 +431,9 @@ def _codex_stdout(prompt: str, cli: str, model: str, timeout: Optional[float] = 
             proc.communicate(_judge_context() + "\n\n" + prompt, timeout=timeout)
         except subprocess.TimeoutExpired:
             _kill_group(proc)
+            _breaker_record(False)
             raise
+        _breaker_record(True)
         with open(out.name, encoding="utf-8") as fh:
             return fh.read(), proc.returncode
     finally:
