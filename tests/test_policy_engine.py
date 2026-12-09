@@ -1642,6 +1642,31 @@ class TestTextCheckSurface(unittest.TestCase):
         ids = self._ids(self.engine.check_text("please run chmod 777 on that folder"))
         self.assertNotIn("destructive-command", ids)
 
+    def test_check_text_flags_raw_credentials_masked(self):
+        # Synthetic shapes only, built at runtime: GitHub PAT, AWS key id, OpenAI key.
+        samples = ["token = ghp_" + "a1B2c3D4e5" * 3 + "f6G7h8",
+                   "aws_access_key_id = AKIA" + "QX7Z" * 4,
+                   'OPENAI_API_KEY="sk-proj-' + "Zq9" * 16 + '"']
+        for text in samples:
+            hits = [f for f in self.engine.check_text(text) if f["ruleId"] == "credential-in-text"]
+            self.assertEqual(len(hits), 1, text)
+            secret = text.split("=", 1)[1].strip().strip('"')
+            self.assertNotIn(secret, hits[0]["evidence"])   # never echo the key back
+
+    def test_cli_text_explain_evaluates_the_text(self):
+        # --explain used to pass the value under a key the field extractor
+        # ignores, so it evaluated nothing.
+        import argparse, contextlib, io
+        from pathlib import Path
+        from prismor.runtime import cli
+        args = argparse.Namespace(value="token = ghp_" + "a1B2c3D4e5" * 3 + "f6G7h8", type="text",
+                                  explain=True, suggest_allowlist=False, from_log=None)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            cli._cmd_check(args, workspace=Path.cwd())
+        self.assertEqual(ctx.exception.code, 1)   # warn, not PASS
+        self.assertIn("credential-in-text", out.getvalue())
+
 
 
 class TestT15GapFills(unittest.TestCase):

@@ -90,6 +90,23 @@ def all_patterns() -> List[str]:
     return builtin_patterns() + list_custom_patterns() + list_org_patterns()
 
 
+def find_credentials(text: str) -> List[str]:
+    """Credentials in ``text`` that the cloak patterns recognise, masked to a
+    short prefix and length so the caller can report them without leaking."""
+    hits: List[str] = []
+    for p in all_patterns():
+        try:
+            found = re.finditer(p, text)
+        except re.error:
+            continue   # an ERE Python can't compile; the bash hooks still use it
+        for m in found:
+            v = m.group(0)
+            masked = f"{v[:6]}…({len(v)} chars)"
+            if masked not in hits:
+                hits.append(masked)
+    return hits
+
+
 def write_org_patterns(patterns: List[str]) -> int:
     """Materialize the org's ``settings.cloak_patterns`` for the bash hooks.
 

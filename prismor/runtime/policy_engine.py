@@ -4763,11 +4763,22 @@ class PolicyEngine:
         event = {"type": event_type, "path": path}
         return self.evaluate(event, 0)
 
-    def check_text(self, text: str) -> List[Dict[str, Any]]:
+    def check_text(self, text: str, *, include_suppressed: bool = False) -> List[Dict[str, Any]]:
         """Quick check: evaluate arbitrary text (e.g. agent output) for
-        PII / model-manipulation content. Returns findings."""
+        PII / model-manipulation content and raw credentials. Returns findings."""
         event = {"type": "text", "content": text}
-        return self.evaluate(event, 0)
+        findings = self.evaluate(event, 0, include_suppressed=include_suppressed)
+        # No policy rule matches raw keys in text: the cloak's patterns live in
+        # the bash hooks. Run the same patterns here, or a key passes as clean.
+        from prismor.runtime.cloaking.patterns import find_credentials
+        creds = find_credentials(text)
+        if creds:
+            findings.append({
+                "ruleId": "credential-in-text", "severity": "HIGH", "category": "secret_access",
+                "title": "Text contains a credential (matches a cloak detection pattern)",
+                "evidence": ", ".join(creds[:5]), "action": "warn",
+            })
+        return findings
 
     def _is_allowlisted(self, rule_id: str, evidence: str) -> bool:
         return self.allowlist_match(rule_id, evidence) is not None
