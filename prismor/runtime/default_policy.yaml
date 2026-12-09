@@ -648,10 +648,12 @@ rules:
       # or a glob of one (`unlink glob(q{/home/*})`).
       - '\b(?:unlink|rmtree|remove_tree)\b\s*\(?\s*(?:glob\s*\(?\s*)?(?:q\{|\\?["''])(?:/|~/?|\$ENV\{HOME\}/?|/(?:home|Users)(?:/[^/"''\\}]+)?/?|/(?:etc|usr|var|bin|opt|root|System|Library|Applications)/?)\*?(?:\}|\\?["''])'
       # find rooted at /, a home root or an OS dir that deletes what it finds
-      # (-delete or -exec rm). A filter does not make it safe there.
+      # (-delete or -exec rm), or a glob of one (`find /* -delete`). A filter
+      # does not make it safe there, and no filter at all (`find / -delete`)
+      # is the widest delete of the lot.
       # ponytail: find under ~ is not covered (`find ~ -name "*.pyc" -delete`
       # is routine cleanup); add a warn rule if that gets abused.
-      - '(?:^|[\n;&|(]\s*|\b(?:sudo|doas|xargs|exec|nohup)\s+)find\s+(?:-[HLP]\s+)*["'']?(?:/|/(?:home|Users|etc|usr|var|bin|boot|opt|root|sbin|lib(?:32|64)?|System|Library|Applications))/?["'']?\s(?=[^\n;&|]*\s-(?:delete\b|exec(?:dir)?\s+(?:\S*/)?rm\b))'
+      - '(?:^|[\n;&|(]\s*|\b(?:sudo|doas|xargs|exec|nohup)\s+)find\s+(?:-[HLP]\s+)*["'']?(?:/|/(?:home|Users|etc|usr|var|bin|boot|opt|root|sbin|lib(?:32|64)?|System|Library|Applications))/?\*?["'']?(?=\s(?:[^\n;&|]*\s)?-(?:delete\b|exec(?:dir)?\s+(?:\S*/)?rm\b))'
       # Raw write to a block device: `> /dev/sda` clobbers the disk like dd does.
       - '>\|?\s*["'']?/dev/(?:sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme\d|mmcblk\d|disk\d|rdisk\d)'
       # World-writable chmod — numeric modes whose "other" digit grants write
