@@ -69,3 +69,23 @@ def test_shell_scrub_stream(tmp_path, value):
     plain = "a b\nc\td\n\n"
     assert subprocess.run(["bash", str(_SCRUB)], input=plain, capture_output=True,
                           text=True, env=env).stdout == plain
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_shell_scrub_stream_large_output_is_linear(tmp_path):
+    """A big command log with spaces, plus a wrapped secret at its end, is
+    scrubbed in seconds. macOS bash 3.2 ran the whitespace check in quadratic
+    time (87 s for 20 KB) and left scrubbers running for hours (12-09)."""
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    for i in range(40):  # a vault with many keys, each also expanded to encoded forms
+        (secrets / f"K{i}").write_text(f"tok-{i:02d}-" + "Zq9Xw8Vy7Ut6Sr5" * 3 + "\n")
+    (secrets / "KEY").write_text(_LONG)
+    env = {**os.environ, "PRISMOR_HOME": str(tmp_path), "PRISMOR_SECRETS_DIR": str(secrets)}
+    text = "build step ok with some words\n" * 7000 + _wrap(base64.b64encode(_LONG.encode()).decode(), 76)
+    import time
+    t = time.monotonic()
+    out = subprocess.run(["bash", str(_SCRUB)], input=text, capture_output=True, text=True, env=env).stdout
+    assert time.monotonic() - t < 30
+    assert "@@SECRET:KEY@@" in out
+    assert base64.b64encode(_LONG.encode()).decode()[10:40] not in "".join(out.split())
