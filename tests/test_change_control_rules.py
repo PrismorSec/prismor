@@ -3,7 +3,9 @@ gh mutations, sudo. Each rule must fire on the real command and stay quiet on
 read-only siblings and on text that merely mentions the command."""
 
 import os
+import re
 import sys
+import time
 import unittest
 
 import pytest
@@ -19,6 +21,14 @@ HITS = {
         "git reset HEAD~1 --hard",
         "cd repo && git reset --hard origin/main",
         'git -C "my repo" reset --hard',
+        "git --git-dir=.git --work-tree=. reset --hard",
+        "git -P reset --hard",
+        "git --no-optional-locks reset --hard",
+        # git accepts any unique prefix of a long option.
+        "git reset --har HEAD~1",
+        "git reset --h",
+        "bash -c 'git reset --hard'",
+        'sh -c "git reset --hard origin/main"',
     ],
     "git-branch-force-delete": [
         "git branch -D topic",
@@ -125,6 +135,7 @@ MISSES = {
     "git-reset-hard": [
         "git reset --soft HEAD~1", "git reset HEAD file.txt", "git reset --mixed",
         'git commit -m "never git reset --hard"', "git status", "git reset --hard-ish",
+        "git reset --help", "git --help reset --hard", "sh -c 'git reset --soft HEAD~1'",
     ],
     "git-branch-force-delete": [
         "git branch -d topic", "git branch --delete topic",
@@ -255,6 +266,14 @@ class ChangeControlRules(unittest.TestCase):
             for cmd in cmds:
                 with self.subTest(rule=rule, cmd=cmd):
                     self.assertNotIn(rule, self._ids(cmd))
+
+    def test_reset_hard_global_options_do_not_backtrack(self):
+        """`--x` splitting as `-`+`-x` or `--`+`x` made a miss cost 2^n."""
+        rule = next(r for r in self.engine.rules if r.id == "git-reset-hard")
+        cmd = "git " + "--x " * 25
+        t0 = time.perf_counter()
+        self.assertFalse(any(re.search(p, cmd) for p in rule.raw_patterns))
+        self.assertLess(time.perf_counter() - t0, 1)
 
     def test_warn_only_by_default(self):
         """Opt-in to block: shipped as warn in a category outside block_categories."""
