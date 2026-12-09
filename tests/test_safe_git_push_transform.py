@@ -107,6 +107,59 @@ def test_bare_force_push_checks_current_branch(tmp_path: Path):
     ) is None
 
 
+def test_symbolic_refs_and_all_mirror_decline_on_protected_branch(tmp_path: Path):
+    main_repo = tmp_path / "main"
+    main_repo.mkdir()
+    _init_repo(main_repo, branch="main")
+
+    for cmd in (
+        "git push -f origin HEAD",
+        "git push --force origin @",
+        "git push -f origin +HEAD",
+        "git push -f origin HEAD:",
+        "git push -f origin --all",
+        "git push -f origin --branches",
+        "git push -f origin --mirror",
+    ):
+        assert transforms.apply_transform(
+            "safe_git_push",
+            payload=_payload(cmd),
+            workspace=main_repo,
+            mode="enforce",
+        ) is None, f"expected decline on main for {cmd!r}"
+
+    feat_repo = tmp_path / "feat"
+    feat_repo.mkdir()
+    _init_repo(feat_repo, branch="feat/demo")
+
+    # HEAD / @ on a feature branch safely rewrite to --force-with-lease
+    for cmd, expected in (
+        ("git push -f origin HEAD", "git push --force-with-lease origin HEAD"),
+        ("git push --force origin @", "git push --force-with-lease origin @"),
+    ):
+        res = transforms.apply_transform(
+            "safe_git_push",
+            payload=_payload(cmd),
+            workspace=feat_repo,
+            mode="enforce",
+        )
+        assert res is not None, f"expected rewrite on feature branch for {cmd!r}"
+        assert res["hookSpecificOutput"]["updatedInput"]["command"] == expected
+
+    # --all / --branches / --mirror always decline even when checked out on a feature branch
+    for cmd in (
+        "git push -f origin --all",
+        "git push -f origin --branches",
+        "git push -f origin --mirror",
+    ):
+        assert transforms.apply_transform(
+            "safe_git_push",
+            payload=_payload(cmd),
+            workspace=feat_repo,
+            mode="enforce",
+        ) is None, f"expected decline for {cmd!r}"
+
+
 def test_already_safe_push_returns_none(tmp_path: Path):
     assert transforms.apply_transform(
         "safe_git_push",

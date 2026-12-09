@@ -368,6 +368,7 @@ def _rewrite_git_push_segment(segment: str, workspace: Path) -> Tuple[str, bool,
         "-o", "--push-option", "--repo", "--receive-pack", "--exec", "--force-with-lease",
     }
     has_force = False
+    pushes_all = False
     positional: list[str] = []
     j = push_idx + 1
     end_of_opts = False
@@ -380,6 +381,8 @@ def _rewrite_git_push_segment(segment: str, workspace: Path) -> Tuple[str, bool,
         if not end_of_opts and tok.startswith("-"):
             if tok == "--force":
                 has_force = True
+            elif tok in ("--all", "--branches", "--mirror"):
+                pushes_all = True
             elif tok.startswith("-") and not tok.startswith("--") and "f" in tok[1:]:
                 has_force = True
             if tok in push_opts_with_arg and j + 1 < len(tokens):
@@ -393,6 +396,25 @@ def _rewrite_git_push_segment(segment: str, workspace: Path) -> Tuple[str, bool,
     if not has_force:
         return segment, False, False
 
+    # `--all` / `--branches` / `--mirror` can force-push protected branches.
+    if pushes_all:
+        return segment, False, True
+
+    def _head_is_protected() -> bool:
+        branch = _current_git_branch(effective_cwd)
+        return not branch or branch == "HEAD" or _is_protected_ref(branch)
+
+    def _targets_current_branch(ref_token: str) -> bool:
+        raw = ref_token.strip().strip("'\"")
+        if ":" in raw:
+            src, dst = raw.rsplit(":", 1)
+            src = src.lstrip("+")
+            dst = dst.lstrip("+")
+            # `HEAD:` (empty dst) or `...:HEAD` / `...:@`
+            return dst in ("", "HEAD", "@") or (dst == "" and src in ("HEAD", "@"))
+        ref = raw.lstrip("+")
+        return ref in ("HEAD", "@")
+
     # Refuse protected branches (fail closed to DENY).
     # `git push <remote> <ref>...`: refs are positional[1:] (or positional[0] if
     # it looks like a refspec with `:` or `+`).
@@ -401,12 +423,14 @@ def _rewrite_git_push_segment(segment: str, workspace: Path) -> Tuple[str, bool,
         refs = [positional[0]]
 
     if refs:
-        if any(_is_protected_ref(r) for r in refs):
-            return segment, False, True
+        for r in refs:
+            if _is_protected_ref(r):
+                return segment, False, True
+            if _targets_current_branch(r) and _head_is_protected():
+                return segment, False, True
     else:
         # Bare `git push --force` (or `git push --force origin`): check HEAD.
-        branch = _current_git_branch(effective_cwd)
-        if not branch or branch == "HEAD" or _is_protected_ref(branch):
+        if _head_is_protected():
             return segment, False, True
 
     # Perform minimal token-level rewrite preserving surrounding whitespace/quotes
