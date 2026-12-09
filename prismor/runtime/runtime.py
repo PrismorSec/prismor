@@ -1038,6 +1038,11 @@ def evaluate_tool_call(
                 findings.append(cloak_finding)
         except Exception as exc:
             sys.stderr.write(f"[prismor] codex cloak guard error: {exc}\n")
+    elif agent == "antigravity":
+        from prismor.runtime.cloaking.runtime import antigravity_cloak_finding
+        cloak_finding = antigravity_cloak_finding(event, session_id)
+        if cloak_finding:
+            findings.append(cloak_finding)
 
     # Session-scoped rules.
     try:

@@ -438,9 +438,10 @@ def _subsystem_steps(
     if finding.get("category") == "data_boundary":
         return data_boundary_steps(finding, workspace)
 
-    if rule_id.startswith("codex-cloak-"):
+    if rule_id.startswith(("codex-cloak-", "antigravity-cloak-")):
+        agent = "Codex" if rule_id.startswith("codex-") else "Antigravity"
         return [
-            "This is secret cloaking, not a policy rule — Codex hooks cannot "
+            f"This is secret cloaking, not a policy rule — {agent} hooks cannot "
             "rewrite a Bash command or scrub its output, so the real value would "
             "reach the process and the transcript.",
             "1. Run it through Prismor, which substitutes and scrubs: "
