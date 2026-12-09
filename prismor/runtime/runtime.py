@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from prismor.runtime import perf
 from prismor.runtime.canary import agent_view
 from prismor.runtime import ratelimit
-from prismor.runtime.contract import CONTRACT_VERSION, Decision, _is_pre_action
+from prismor.runtime.contract import CONTRACT_VERSION, Decision, _is_pre_action, call_hash, call_text
 from prismor.runtime.hooks import legacy_should_block, should_block
 from prismor.runtime.policy_engine import PolicyEngine
 from prismor.runtime.principal import (
@@ -58,22 +58,7 @@ def _budget_allows(reserve_s: float = _NON_VERDICT_RESERVE_S) -> bool:
     return left is None or left > reserve_s
 
 
-def _call_text(event: Dict[str, Any]) -> str:
-    """The one string an exact-call decision is matched against."""
-    for key in ("command", "path", "url"):
-        if event.get(key):
-            return " ".join(str(event[key]).split())
-    return ""
-
-
-def call_hash(call: str) -> Optional[str]:
-    """``sha256:<hex>`` of a call's text (see _call_text): an exact-call
-    exemption pattern the console can pin when it has no call text (full
-    capture off, or a call too long to upload). None for no call."""
-    if not call:
-        return None
-    import hashlib
-    return "sha256:" + hashlib.sha256(call.encode("utf-8", "replace")).hexdigest()
+_call_text = call_text  # the one string an exact-call decision is matched against
 
 
 def _pattern_is_call(pattern: str, call: str) -> bool:

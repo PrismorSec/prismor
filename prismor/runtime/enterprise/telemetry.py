@@ -96,11 +96,8 @@ def _hash(value: Any) -> Optional[str]:
 
 
 def _call_hash(event: Dict[str, Any]) -> Optional[str]:
-    try:
-        from prismor.runtime.runtime import _call_text, call_hash
-        return call_hash(_call_text(event))
-    except Exception:
-        return None
+    from prismor.runtime.contract import call_hash, call_text
+    return call_hash(call_text(event))
 
 
 def _verdict(finding: Dict[str, Any]) -> str:
