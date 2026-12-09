@@ -70,6 +70,10 @@ TOOL_DIRS: dict[str, Path] = {
     "muse": Path.home() / ".config" / "muse",
     "continue": Path.home() / ".continue",
     "goose": Path.home() / ".config" / "goose",
+    # Session transcripts live here too (events.jsonl, chats, sessions).
+    "copilot": Path.home() / ".copilot",
+    "gemini": Path.home() / ".gemini",
+    "opencode": Path.home() / ".local" / "share" / "opencode",
 }
 
 # Config files that should NEVER be redacted (they hold keys the tools need)
@@ -82,6 +86,9 @@ CONFIG_ALLOWLIST = {
     "prefs.json",
     "auth.json",
     ".env",
+    # Tokens the Gemini CLI and Copilot CLI need to keep working.
+    "oauth_creds.json",
+    "mcp-config.json",
 }
 
 # ANSI
@@ -318,6 +325,11 @@ def _check_gitleaks_version(path: str) -> None:
         pass  # Non-fatal; proceed with whatever version is present
 
 
+# gitleaks skips files larger than this. Agent transcripts routinely pass 1 MB
+# (over half of them on a busy laptop), so a 1 MB cap hid most of the leaks.
+_GITLEAKS_MAX_MB = "256"
+
+
 def _scan_directory(gitleaks: str, directory: Path) -> list[dict]:
     """Run gitleaks on a directory, return findings."""
     # mkstemp creates with 0o600 perms — secrets are safe if the process crashes mid-scan
@@ -330,7 +342,7 @@ def _scan_directory(gitleaks: str, directory: Path) -> list[dict]:
             "--report-format", "json",
             "--report-path", report_path,
             "--no-banner",
-            "--max-target-megabytes", "1",
+            "--max-target-megabytes", _GITLEAKS_MAX_MB,
             "--exit-code", "0",
             "-l", "warn",
         ]
