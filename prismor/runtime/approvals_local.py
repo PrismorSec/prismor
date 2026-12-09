@@ -436,11 +436,16 @@ def stats(since_days: Optional[float] = None) -> Dict[str, Any]:
     }
 
 
-def wait_seconds(agent: str) -> int:
+def wait_seconds(agent: str, *, is_subagent: bool = False) -> int:
     if agent not in _HOLD_AGENTS:
         return 0
+    raw = (
+        os.environ.get("PRISMOR_SUBAGENT_APPROVAL_WAIT")
+        if is_subagent and os.environ.get("PRISMOR_SUBAGENT_APPROVAL_WAIT") is not None
+        else os.environ.get("PRISMOR_APPROVAL_WAIT", "0")
+    )
     try:
-        return max(0, min(MAX_WAIT, int(float(os.environ.get("PRISMOR_APPROVAL_WAIT", "0")))))
+        return max(0, min(MAX_WAIT, int(float(raw or "0"))))
     except ValueError:
         return 0
 

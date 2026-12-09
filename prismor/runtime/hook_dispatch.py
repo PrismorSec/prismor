@@ -1224,7 +1224,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
                 _call_id = _appr.extract_call_id(payload)
                 _granted = _appr.consume(_afp, _call_id, hook_scope=_hook_appr_scope)
                 if _granted is None:
-                    _wait = _appr.wait_seconds(args.agent)
+                    _wait = _appr.wait_seconds(args.agent, is_subagent=bool(payload.get("agent_id")))
                     _what = str(event.get("command") or event.get("path") or event.get("url")
                                 or blocking.get("evidence") or normalized.get("toolName") or "")
                     _tool_name = str(normalized.get("toolName") or _appr.extract_tool_name(payload, event) or "")
@@ -1379,25 +1379,47 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
                 verdict = "block"  # adjudicated deny → block with the reason
 
         if blocking is not None and verdict == "step_up":
-            # A subagent cannot stop and ask: Claude raised the approval
-            # dialog in the main chat (even in bypass-permissions mode,
-            # garbled title) and the whole session waited ~6 minutes for a
-            # human who had not seen what the background agent was doing.
-            # Refuse with a reason the subagent hands back to its parent,
-            # which can ask the person in the open.
-            if args.agent == "claude" and payload.get("agent_id"):
-                sys.stdout.write(json.dumps({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": (
-                            "Prismor: this needs the user's OK, and a subagent cannot ask "
-                            "for it. Stop and report back to the main agent, which should "
-                            "ask the user or run it in the main conversation.\n\n" + reason
-                        ),
-                    }
-                }) + "\n")
-                return
+            # A subagent cannot stop and ask inline: Claude raised the approval
+            # dialog in the main chat (even in bypass-permissions mode, garbled
+            # title) and the whole session waited ~6 minutes for a human who had
+            # not seen what the background agent was doing. Route subagent
+            # step_up through approvals_local (created above when _inline_ask is
+            # False) and include `unblock_text` (carrying the one-shot
+            # `prismor approvals approve <id>` command) so the human can approve
+            # it once and let the subagent or main agent retry — or hold open
+            # inline via PRISMOR_SUBAGENT_APPROVAL_WAIT.
+            if payload.get("agent_id"):
+                _sub_reason = (
+                    "Prismor: this needs the user's OK, and a subagent cannot show an "
+                    "inline approval prompt. Report back to the main agent so the user "
+                    "can approve it once (then retry this exact call) or run it in the "
+                    "main conversation.\n\n"
+                    + reason
+                    + (f"\n\n{unblock_text}" if unblock_text else "")
+                )
+                if args.agent in ("claude", "qwen", "muse"):
+                    sys.stdout.write(json.dumps({
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "deny",
+                            "permissionDecisionReason": safe_text(_sub_reason),
+                        }
+                    }) + "\n")
+                    return
+                if args.agent == "copilot":
+                    sys.stdout.write(_hook_failclosed.copilot_decision("deny", safe_text(_sub_reason), _hook_event or "PreToolUse"))
+                    return
+                if args.agent == "antigravity":
+                    sys.stdout.write(json.dumps({"decision": "deny", "reason": safe_text(_sub_reason)}) + "\n")
+                    return
+                if args.agent == "cursor":
+                    sys.stdout.write(_cursor_deny_text(
+                        "Prismor requires approval for this subagent action (blocked): "
+                        + _block_header(blocking).strip(),
+                        safe_text(_sub_reason),
+                    ))
+                sys.stderr.write(f"{safe_text(_sub_reason)}\n")
+                raise SystemExit(2)
             # Inline human-in-the-loop where the surface supports it.
             if args.agent in ("claude", "qwen", "muse"):
                 # Qwen Code's hooks are Claude-Code-shaped and documents the
