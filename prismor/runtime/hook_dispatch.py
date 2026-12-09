@@ -1130,6 +1130,56 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
         except Exception:
             pass
 
+    # Benign JSON-diff guard for `.claude/settings(.local)?.json`: allow
+    # verified Write/Edit changes to strictly allowlisted non-hook keys
+    # (permissions.allow/ask/deny, model/UI prefs, enabledPlugins, non-sensitive
+    # env vars) when `hooks` is 100% untouched and no other blocking finding
+    # fired on this call. Fails closed on any ambiguity or error.
+    _benign_settings_msg = ""
+    if blocking is not None and str(blocking.get("ruleId") or "") == "agent-config-tampering-path":
+        try:
+            _other_blocking = [
+                f for f in current_findings
+                if f.get("ruleId") != "agent-config-tampering-path"
+                and not f.get("contextInert")
+                and str(f.get("mode") or "") == "enforce"
+                and str(f.get("action") or "block") in ("block", "modify", "step_up", "defer")
+            ]
+            if not _other_blocking:
+                from prismor.runtime.claude_settings_guard import (
+                    benign_claude_settings_edit_keys as _benign_claude_keys,
+                )
+                _bkeys = _benign_claude_keys(payload, event, workspace)
+                if _bkeys is not None:
+                    _bname = Path(str(event.get("path") or ".claude/settings.json")).name
+                    _bdesc = ", ".join(_bkeys) if _bkeys else "formatting"
+                    _benign_settings_msg = (
+                        f"Prismor allowed benign edit to {_bname} "
+                        f"(keys: {_bdesc}; hooks untouched)."
+                    )
+                    if _hook_claimed:
+                        try:
+                            from prismor.runtime.enterprise import audit_trail as _audit
+                            if _audit.enabled():
+                                _audit.append_approval_record(
+                                    status="benign_settings_edit",
+                                    tool=str(event.get("tool_name") or event.get("type") or ""),
+                                    rule_id="agent-config-tampering-path",
+                                    severity="INFO",
+                                    reason=_benign_settings_msg,
+                                    agent=args.agent,
+                                    session_id=normalized["sessionId"],
+                                )
+                        except Exception as exc:
+                            sys.stderr.write(f"[prismor] audit trail error: {exc}\n")
+                    current_findings = [
+                        f for f in current_findings
+                        if f.get("ruleId") != "agent-config-tampering-path"
+                    ]
+                    blocking = None
+        except Exception:
+            pass
+
     force_observe = args.mode == "observe" and os.environ.get("PRISMOR_LOCAL_DRY_RUN", "").lower() in {"1", "true", "yes", "on"}
     _paused = _pstate is not None and (blocking is None or _pause.lifts_block(_pstate, blocking))
 
@@ -1585,6 +1635,8 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             if _pre_out is None:
                 sys.stderr.write(f"[prismor] guidance not delivered ({args.agent} cannot add "
                                  f"context before a tool runs): {_steer_text}\n")
+        if _benign_settings_msg:
+            _pre_out = _hook_caps.add_user_message(args.agent, _pre_out, _benign_settings_msg)
 
     # Prompt guardrails: operator-written rules added to the model's context.
     # Here, after the block path, so a prompt that was refused does not
