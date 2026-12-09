@@ -2025,7 +2025,7 @@ def _cmd_install_hooks(args: argparse.Namespace, workspace: Path, repo_root: Pat
             print("  .github/hooks/prismor.json points at this machine's Python. Do not commit it: "
                   "the Copilot cloud agent would run it where that path does not exist. "
                   "For a committed copy, run install-hooks --portable.")
-    _warn_other_scope_hooks(workspace, args.scope, [item["agent"] for item in results], installed=True)
+    _note_scope_precedence(workspace, args.scope, [item["agent"] for item in results])
     return
 
 
@@ -5540,6 +5540,37 @@ def _warn_other_scope_hooks(workspace: Path, scope: str, agents: List[str], *, i
     print(f"\n  {_color('!', _YELLOW)} {_color(', '.join(still), _BOLD)} {state} hooked at {other} scope")
     print(f"    {why}")
     print(f"    {_color(f'prismor uninstall-hooks --agent {still[0]} --scope {other}', _CYAN)}\n")
+
+
+def _note_scope_precedence(workspace: Path, scope: str, agents: List[str]) -> None:
+    """After an install, say what happens where the same agent is hooked at both
+    project and global scope. A pinned project hook takes precedence: the global
+    one steps aside in this workspace (hook_dispatch._global_hook_yields). Where
+    that cannot apply (enrolled device, portable project hook), both still run."""
+    from prismor.runtime.hooks import hook_mode
+    scope = "global" if scope == "user" else scope
+    if scope not in ("project", "global"):
+        _warn_other_scope_hooks(workspace, scope, agents, installed=True)
+        return
+    try:
+        from prismor.runtime.enterprise import identity as _identity
+        enrolled = _identity.is_enrolled()
+    except Exception:
+        enrolled = True
+    both = [a for a in agents if hook_mode(a, "project", workspace) and hook_mode(a, "global", workspace)]
+    if not both:
+        return
+    from prismor.runtime.hooks import _config_path
+    pinned = [a for a in both if "--workspace" in _config_path(a, "project", workspace).read_text(encoding="utf-8")]
+    if enrolled or not pinned:
+        _warn_other_scope_hooks(workspace, scope, both, installed=True)
+        return
+    for agent in pinned:
+        print(f"\n  {_color(agent, _BOLD)} is hooked at both project and global scope. "
+              f"In this workspace the project hook takes precedence ({hook_mode(agent, 'project', workspace)} mode);")
+        print("    the global hook steps aside, so each call is screened once.\n")
+    if len(pinned) < len(both):
+        _warn_other_scope_hooks(workspace, scope, [a for a in both if a not in pinned], installed=True)
 
 
 def _warn_enrolled_self_heal(workspace: Path, scope: str, agents: List[str]) -> None:
