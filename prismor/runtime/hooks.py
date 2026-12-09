@@ -751,6 +751,54 @@ def _ensure_codex_hooks_feature_enabled(config_toml_path: Path) -> None:
     config_toml_path.write_text(text, encoding="utf-8")
 
 
+def find_claude_non_hook_prismor_entries(config_path: Path) -> List[str]:
+    """Inspect a Claude Code settings.json for non-hook Prismor entries that
+    `uninstall-hooks` intentionally leaves behind:
+      - permissions.allow entries mentioning 'prismor'
+      - enabledPlugins entries mentioning 'prismor' (e.g. 'prismor@prismor-mods')
+      - extraKnownMarketplaces entries mentioning 'prismor' (e.g. 'prismor-mods')
+    Returns short human-readable descriptors of each remaining entry, or [] if
+    none are present (or the file does not exist / cannot be parsed).
+    """
+    if not config_path.exists():
+        return []
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(config, dict):
+        return []
+
+    found: List[str] = []
+
+    perms = config.get("permissions")
+    if isinstance(perms, dict):
+        allow = perms.get("allow")
+        if isinstance(allow, list):
+            prismor_allow = [
+                item for item in allow
+                if isinstance(item, str) and "prismor" in item.lower()
+            ]
+            if prismor_allow:
+                n = len(prismor_allow)
+                noun = "entry" if n == 1 else "entries"
+                found.append(f"permissions.allow ({n} Prismor {noun})")
+
+    plugins = config.get("enabledPlugins")
+    if isinstance(plugins, dict):
+        for key in plugins:
+            if isinstance(key, str) and "prismor" in key.lower():
+                found.append(f"enabledPlugins.{key}")
+
+    marketplaces = config.get("extraKnownMarketplaces")
+    if isinstance(marketplaces, dict):
+        for key in marketplaces:
+            if isinstance(key, str) and "prismor" in key.lower():
+                found.append(f"extraKnownMarketplaces.{key}")
+
+    return found
+
+
 def uninstall_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str) -> List[Dict[str, Any]]:
     if agent == "all":
         agents = list(SYSTEM_HOOK_PATHS) if scope == "system" else list(_SUPPORTED_AGENTS)
@@ -812,12 +860,18 @@ def uninstall_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str)
                 # Cloaking is optional — swallow any error so detection-hook
                 # removal still reports cleanly.
                 pass
-        results.append({
+        remaining_entries: List[str] = []
+        if current_agent == "claude" and scope != "system":
+            remaining_entries = find_claude_non_hook_prismor_entries(config_path)
+        entry: Dict[str, Any] = {
             "agent": current_agent,
             "configPath": str(config_path),
             "removed": removed,
             "cloakRemoved": cloak_removed,
-        })
+        }
+        if remaining_entries:
+            entry["remainingEntries"] = remaining_entries
+        results.append(entry)
     _record_installs(results, scope, workspace, installed=False)
     return results
 
