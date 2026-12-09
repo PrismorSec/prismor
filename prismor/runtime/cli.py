@@ -1131,6 +1131,10 @@ def _cmd_report_fp(args: argparse.Namespace, **_: Any) -> Any:
         print(f"A reviewer already marked {args.event_id} {label}; the report was not filed.")
     if res.get("url"):
         print(f"Give the user this link to confirm or reject it: {res['url']}")
+    if res.get("reported"):
+        print("An admin can allow this exact call there (Allow -> This exact call). When the user says")
+        print("it is allowed, wait 30 seconds and retry the same call unchanged. Do not work around")
+        print("the block while you wait.")
     return
 
 
@@ -1169,8 +1173,9 @@ def _cmd_exempt(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         print("    this repo keeps full org policy. The request is visible in the admin console.")
         print("  → Once approved it applies at the next policy check (every 30s while an agent")
         print("    works here). `prismor doctor` pulls now and shows where it stands.")
-        print("  → A repo exemption relaxes non-floor rules only; a floor-rule block needs an")
-        print("    admin to allow that exact call.")
+        print("  → A repo exemption relaxes non-floor rules only. For a floor-rule block, report the")
+        print("    blocked event instead: prismor report-fp <event-id> --reason \"<why>\" (the id is in")
+        print("    the block message); an admin can then allow that exact call.")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:200] if exc.fp else ""
         print(f"Request failed ({exc.code}): {detail or exc.reason}")

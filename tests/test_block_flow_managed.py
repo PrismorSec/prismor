@@ -37,13 +37,66 @@ def test_managed_block_offers_only_what_works(managed, finding):
     assert "--yes" not in text  # `prismor allow ... --yes` is refused here
     assert "Or let the agent apply" not in text  # unlock window: local edits only
     assert "unless `prismor unlock` is open" not in text
-    assert "Run it yourself" in text
+    assert "run it in their own terminal" in text
+    assert "retry the same call unchanged" in text
 
 
-def test_managed_floor_block_names_the_exemption_that_can_lift_it(managed):
+def test_managed_floor_block_routes_the_request_through_report_fp(managed):
+    # The console's Allow -> This exact call on the reported event is the only
+    # grant that lifts a floor rule; a repo exemption never does.
+    f = {**_floor_finding(), "eventId": "evt_9", "onConsole": True}
+    with mock.patch("prismor.runtime.enterprise.fp_report.review_url", return_value="https://c/x?event=evt_9"):
+        text = unblock.format_unblock(f, workspace=managed, session_id="s", org_managed=True, enrolled=True)
+    assert "prismor report-fp evt_9 --reason" in text
+    assert "Allow -> This exact call there: https://c/x?event=evt_9" in text
+    assert "exempt request" not in text
+    assert text.count("prismor report-fp") == 1  # not repeated as a separate FP footer
+
+
+def test_managed_floor_block_without_a_console_link_names_the_console_action(managed):
     text = unblock.format_unblock(_floor_finding(), workspace=managed, org_managed=True)
-    assert "exact call" in text
-    assert "cannot lift a floor rule" in text
+    assert "open this blocked event and pick Allow -> This exact call" in text
+
+
+def test_capture_off_says_the_console_may_have_no_call(managed):
+    with mock.patch("prismor.runtime.enterprise.remote_policy.current_full_capture", return_value=False):
+        text = unblock.format_unblock(_floor_finding(), workspace=managed, org_managed=True)
+    assert "full capture is off" in text
+
+
+def test_an_exemption_that_did_not_match_is_named(managed):
+    policy = {"settings": {"rule_exemptions": [
+        {"id": "r1", "ruleId": "privilege-escalation", "scope": "session", "scopeId": "s",
+         "action": "allow", "pattern": "some exact command"}]}}
+    with mock.patch("prismor.runtime.enterprise.remote_policy.verify_and_load", return_value=policy):
+        text = unblock.format_unblock(_floor_finding(), workspace=managed, org_managed=True)
+    assert "has an exemption for privilege-escalation (session scope, one exact call)" in text
+    assert "did not cover this call" in text
+
+
+# An exact-call exemption the console can pin by hash, for redacted orgs and
+# calls too long to upload.
+def test_sha256_pattern_matches_only_the_same_call():
+    from prismor.runtime.runtime import _apply_rule_exemptions, call_hash
+    cmd = "python3 - <<'EOF'\nprint(1)\nEOF"
+    finding = {"ruleId": "privilege-escalation", "category": "privilege_escalation", "action": "block"}
+    ex = [{"ruleId": "privilege-escalation", "scope": "org", "scopeId": "org", "action": "allow",
+           "pattern": call_hash(" ".join(cmd.split()))}]
+    kept = _apply_rule_exemptions([dict(finding)], ex, session_id="s", subject=None,
+                                  event={"type": "shell", "command": cmd})
+    assert kept == []
+    other = _apply_rule_exemptions([dict(finding)], ex, session_id="s", subject=None,
+                                   event={"type": "shell", "command": cmd + " ; id"})
+    assert other and other[0]["ruleId"] == "privilege-escalation"
+
+
+def test_record_carries_the_call_hash_even_redacted():
+    from prismor.runtime.enterprise.telemetry import assert_redacted, build_record
+    from prismor.runtime.runtime import call_hash
+    rec = build_record({"ruleId": "r", "title": "t", "severity": "HIGH"},
+                       {"type": "shell", "command": "ls   -la"}, full_capture=False)
+    assert rec["call_hash"] == call_hash("ls -la")
+    assert_redacted(rec)
 
 
 def test_unmanaged_block_keeps_local_steps(tmp_path):

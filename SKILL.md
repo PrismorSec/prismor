@@ -355,6 +355,7 @@ sequence is:
 4. **Pick one**:
    - **The command was wrong** → fix it. Most blocks are accurate.
    - **The command is fine for this project** → **relay the printed unblock steps to the user and stop.** Do not apply them yourself (see below). If the user would rather delegate, they can run `prismor unlock` (password-gated, ~3-minute window) — inside that window you may run the printed `prismor allow …` command yourself, then retry the original action.
+   - **Org-managed workspace** (the block says so) → `prismor allow` and `unlock` do not work there. For a floor rule, run the `prismor report-fp <event-id>` the block prints and give the user the link. An admin can allow that exact call. When the user says it is allowed, wait 30 seconds and retry the same call unchanged ([details](./docs/policy-layers-and-exemptions.md#a-floor-rule-block-the-exact-call-allow)).
    - **The rule is wrong globally** → file an issue, don't silently disable.
 5. **Never** pass `--no-verify`, set `PRISMOR_MODE=observe` to "make it work", `prismor pause`, `prismor mirror passthrough on`, or uninstall the hooks to unblock a single command. All of them defeat the layer.
 

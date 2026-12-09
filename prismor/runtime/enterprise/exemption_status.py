@@ -91,6 +91,29 @@ def lines(workspace: Optional[Path]) -> List[str]:
     return out
 
 
+def unmatched_note(rule_id: str) -> Optional[str]:
+    """For a call that blocked anyway: say so when the policy already holds a
+    live relaxing exemption for this rule. It did not match this call, which
+    is the confusing case ("the admin approved it, why am I still blocked?")."""
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    live = [
+        ex for ex in _policy_settings().get("rule_exemptions") or []
+        if isinstance(ex, dict) and ex.get("ruleId") == rule_id
+        and (ex.get("action") or "allow") in ("allow", "flag")
+        and (not ex.get("expires") or str(ex["expires"]) >= now)
+    ]
+    if not live:
+        return None
+    pinned = any(ex.get("pattern") for ex in live)
+    scopes = sorted({str(ex.get("scope") or "?") for ex in live})
+    return (f"Note: this device's policy has an exemption for {rule_id} ({', '.join(scopes)} scope"
+            + (", one exact call" if pinned else "")
+            + "), but it did not cover this call. "
+            + ("An exact-call exemption matches only the same command, whitespace aside: "
+               "retry the original call unchanged. " if pinned else "")
+            + "A session, device or user exemption covers only that session, device or user.")
+
+
 def _pattern_covers(pattern: str, repo: str) -> bool:
     try:
         from prismor.runtime.enterprise import workspace_scope as _scope

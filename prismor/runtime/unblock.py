@@ -178,11 +178,12 @@ def _floor_steps(rule_id: str, finding: Dict[str, Any], enrolled: bool) -> List[
         "governs agent tool calls, not you."
     )
     if enrolled:
+        # Only on an org-managed workspace: org exemptions do not reach any
+        # other. A repo exemption never lifts a floor rule; an exact-call
+        # allow on the console event does.
         steps.append(
-            "3. Or ask an admin for a scoped exemption: prismor exempt request "
-            '--reason "<why>" — they can grant it for one rule against this '
-            "session, device, or user, with an expiry. It lands in your next "
-            "signed policy pull."
+            "3. Or ask an org admin to allow this exact call: in the Prismor "
+            "console, open this blocked event and pick Allow -> This exact call."
         )
     return steps
 
@@ -200,27 +201,72 @@ def policy_locked(workspace: Optional[Path], org_managed: bool) -> bool:
         return False
 
 
-def _managed_steps(rule_id: str, finding: Dict[str, Any]) -> List[str]:
+def _report_url(finding: Dict[str, Any], session_id: Optional[str], enrolled: bool) -> Optional[str]:
+    """The console link for this event, when the console has it (see _review_lines)."""
+    if not enrolled or not finding.get("eventId") or not finding.get("onConsole"):
+        return None
+    try:
+        from prismor.runtime.enterprise import fp_report as _fp
+        return _fp.review_url(finding["eventId"], session_id)
+    except Exception:
+        return None
+
+
+def _exact_call_request(finding: Dict[str, Any], session_id: Optional[str], enrolled: bool) -> List[str]:
+    """How a floor block gets an admin's exact-call allow: the report puts the
+    event in the console's review queue, where Allow -> This exact call is the
+    grant (a rule exemption pinned to this command). A repo exemption from
+    `prismor exempt request` never lifts a floor rule."""
+    url = _report_url(finding, session_id, enrolled)
+    if url:
+        lines = [
+            "2. Or an admin allows this exact call. Agent: ask for it with",
+            f'     prismor report-fp {finding["eventId"]} --reason "<why it is safe>"',
+            f"   then give the user this link; the admin picks Allow -> This exact call there: {url}",
+        ]
+    else:
+        lines = ["2. Or ask an org admin to allow this exact call: in the Prismor console, open "
+                 "this blocked event and pick Allow -> This exact call."]
+    try:
+        from prismor.runtime.enterprise import remote_policy as _remote
+        if _remote.current_full_capture() is False:
+            lines.append("   Your org does not record call text (full capture is off), so the console "
+                         "may have no exact call to allow. If it has none, step 1 is the way.")
+    except Exception:
+        pass
+    return lines
+
+
+def _retry_lines(rule_id: str) -> List[str]:
+    lines = [
+        "After the user says it is allowed: wait 30 seconds (the next policy check), then retry "
+        "the same call unchanged. An exact-call allow matches only that command, whitespace aside. "
+        "`prismor doctor` pulls now and lists the exemptions this device has.",
+    ]
+    try:
+        from prismor.runtime.enterprise import exemption_status as _exs
+        note = _exs.unmatched_note(rule_id)
+        if note:
+            lines.append(note)
+    except Exception:
+        pass
+    return lines
+
+
+def _managed_steps(rule_id: str, finding: Dict[str, Any], session_id: Optional[str],
+                   enrolled: bool) -> List[str]:
     """Only the ways out that work in an org-managed workspace."""
     steps = [
         "This workspace is managed by your organization: `prismor allow`, "
         "`prismor unlock` and local policy edits do not apply here.",
-        "1. Run it yourself in a terminal outside the agent session — Prismor "
-        "governs agent tool calls, not you.",
+        "1. The user can run it in their own terminal, outside the agent session — "
+        "Prismor governs agent tool calls, not people.",
     ]
     if is_floor(finding):
-        steps.append(
-            f"2. Or have an admin allow this exact call: a rule exemption for {rule_id} "
-            "with this call as its pattern. A repo exemption (`prismor exempt request`) "
-            "cannot lift a floor rule."
-        )
+        steps += _exact_call_request(finding, session_id, enrolled)
     else:
-        steps.append('2. Or ask an admin for an exemption: prismor exempt request --reason "<why>"')
-    steps.append(
-        "   Once granted it applies at the next policy check (every 30s while the agent "
-        "works). `prismor doctor` pulls now and lists the exemptions this device has."
-    )
-    return steps
+        steps.append('2. Or ask an admin to relax it for this repo: prismor exempt request --reason "<why>"')
+    return steps + _retry_lines(rule_id)
 
 
 def _console() -> Dict[str, Any]:
@@ -509,10 +555,10 @@ def unblock_steps(
 
     steps = _subsystem_steps(rule_id, finding, workspace, session_id, enrolled)
     if steps is None and policy_locked(workspace, org_managed):
-        return _managed_steps(rule_id, finding)
+        return _managed_steps(rule_id, finding, session_id, enrolled)
     if steps is None:
         if is_floor(finding):
-            steps = _floor_steps(rule_id, finding, enrolled)
+            steps = _floor_steps(rule_id, finding, enrolled and org_managed)
         else:
             steps = _rule_override_steps(rule_id, finding, workspace)
             if org_managed:
@@ -579,7 +625,7 @@ def format_unblock(
     header = (
         "To unblock (tell the user — only an org admin can allow this):"
         if org_egress else
-        "To unblock (tell the user):"
+        "To unblock:"
         if locked else
         "To unblock (tell the user — run one of these in your own terminal):"
         if is_egress else
@@ -589,7 +635,9 @@ def format_unblock(
     return "\n".join(
         [header] + steps
         + ([] if is_egress or locked else _delegate_steps(rule_id, workspace))
-        + _review_lines(finding, session_id, enrolled)
+        # A managed floor block already makes the report its step 2.
+        + ([] if locked and is_floor(finding) else _review_lines(finding, session_id, enrolled))
+        + (["Do not work around the block while you wait."] if locked and is_floor(finding) else [])
     )
 
 
