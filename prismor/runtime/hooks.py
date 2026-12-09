@@ -351,6 +351,21 @@ def hook_installed(agent: str, scope: str, workspace: Path) -> bool:
         return False
 
 
+_HOOK_MODE_RE = re.compile(r"--mode\s+(observe|enforce)\b")
+def hook_mode(agent: str, scope: str, workspace: Path) -> Optional[str]:
+    """The ``--mode`` Prismor's hook at ``scope`` runs in: "observe", "enforce",
+    "mixed" when its entries disagree, or None when there is no hook."""
+    if not hook_installed(agent, scope, workspace):
+        return None
+    try:
+        modes = set(_HOOK_MODE_RE.findall(_config_path(agent, scope, workspace).read_text(encoding="utf-8")))
+    except OSError:
+        return None
+    if len(modes) > 1:
+        return "mixed"
+    return next(iter(modes), None)
+
+
 def _dispatcher_self_test(executable: str, shim: Path) -> Tuple[str, str]:
     """Probe only our generated shim, with synthetic events and disposable state."""
     try:

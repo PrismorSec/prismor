@@ -265,6 +265,42 @@ def _claim_hook_call(payload: Dict[str, Any], agent: str) -> bool:
         return True
 
 
+def _global_hook_yields(agent: str, payload: Dict[str, Any], ws_value: Optional[str]) -> bool:
+    """True when this is the global hook and a project hook for the same agent
+    also covers this workspace: the project hook takes precedence, so the
+    global one steps aside and the call is screened once, in project mode.
+
+    The global hook is the one with no pinned ``--workspace``. It only yields
+    to a pinned project hook this machine's ``install-hooks`` recorded, so a
+    hook file committed to a cloned repo cannot switch the global hook off,
+    and never on an enrolled device, where the org's global policy must hold.
+    """
+    if ws_value:
+        return False
+    try:
+        cwd = Path(str(payload.get("cwd") or "") or os.getcwd())
+        from prismor.runtime.hooks import _config_path
+        roots = [r for r in dict.fromkeys([cwd.resolve(), _git_root_or_self(cwd)])
+                 if "--workspace" in (t := _safe_read(_config_path(agent, "project", r))) and "hook-dispatch" in t]
+        if not roots:
+            return False
+        from prismor.runtime import hook_drift
+        recorded = hook_drift._load().get("installed") or {}
+        if not any(hook_drift._key("hook", agent, "project", r) in recorded for r in roots):
+            return False
+        from prismor.runtime.enterprise import identity
+        return not identity.is_enrolled()
+    except Exception:
+        return False
+
+
+def _safe_read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return ""
+
+
 def _prompt_secret_notice(prompt: str, workspace: Path) -> str:
     """A one-line warning when the prompt carries something secret-shaped and
     Cloak is not installed to mask it. Names the kind, never the value."""
@@ -388,6 +424,10 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
     if not payload and args.mode == "enforce":
         raise ValueError("empty hook payload on stdin")
     _hook_claimed = True   # set for real just before evaluation
+    # Hooked at both scopes: the project hook decides, the global one exits
+    # without an opinion (no output, exit 0), as for a mirrored tool below.
+    if _global_hook_yields(args.agent, payload, ws_value):
+        sys.exit(0)
     # The session is over: nothing to screen, and no later hook in it will
     # run the heartbeat tick, so ship the outbox now. Claude kills SessionEnd
     # hooks as it exits (`claude -p` ended with "Hook cancelled"), so this
