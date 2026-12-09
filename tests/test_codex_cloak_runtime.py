@@ -342,6 +342,115 @@ class TestCodexCloakRuntime(unittest.TestCase):
         self.assertNotIn("prismor approvals approve", proc.stderr)
         self.assertEqual(approvals_local.list_requests(include_done=True), [])
 
+    def test_codex_read_guard_blocks_recursive_readers_on_directory(self):
+        # Regression for #1204: recursive readers (grep -r, rg, find ... -exec cat)
+        # given a directory containing a vaulted file must be blocked.
+        (self.workspace / "secrets.env").write_text("OPENAI_API_KEY=sk-test-1234567890\n", encoding="utf-8")
+        (self.workspace / "notes.txt").write_text("ordinary notes\n", encoding="utf-8")
+        clean_dir = self.workspace / "clean_dir"
+        clean_dir.mkdir()
+        (clean_dir / "readme.md").write_text("hello world\n", encoding="utf-8")
+        nested = self.workspace / "nested" / "sub"
+        nested.mkdir(parents=True)
+        (nested / "creds.env").write_text("OPENAI_API_KEY=sk-test-1234567890\n", encoding="utf-8")
+
+        cases = {
+            # Must block: recursive readers hitting vaulted file at root or nested
+            "grep -r CANARY .": True,
+            "grep -R CANARY .": True,
+            "grep -rn CANARY .": True,
+            "grep --recursive CANARY .": True,
+            "grep --directories=recurse CANARY .": True,
+            "grep -d recurse CANARY .": True,
+            "grep -r CANARY": True,
+            "grep -r -e CANARY .": True,
+            "grep -re CANARY": True,
+            "grep -r -- -CANARY .": True,
+            "egrep -r CANARY .": True,
+            "fgrep -r CANARY .": True,
+            "rg CANARY .": True,
+            "rg CANARY": True,
+            "rg -n --glob '*.env' CANARY": True,
+            "ag CANARY .": True,
+            "ack CANARY": True,
+            "git grep CANARY": True,
+            "git grep CANARY .": True,
+            "find . -exec cat {} +": True,
+            "find . -type f -exec grep CANARY {} \\;": True,
+            "find . -type f | xargs cat": True,
+            "find -type f -exec cat {} +": True,
+            "grep -r CANARY nested": True,
+            "cd nested && grep -r CANARY .": True,
+            "env FOO=1 grep -r CANARY .": True,
+            "grep -r CANARY *": True,
+            # Must allow: clean targets, non-recursive commands, or wrapped via cloak run
+            "grep -r CANARY clean_dir": False,
+            "rg CANARY clean_dir": False,
+            "find clean_dir -exec cat {} +": False,
+            "rg CANARY notes.txt": False,
+            "rg nested notes.txt": False,
+            "grep -r CANARY notes.txt": False,
+            "cat notes.txt | sort -r": False,
+            "cat notes.txt | grep CANARY": False,
+            "find . -type f -name '*.txt'": False,
+            "find . -type f | head -n 20": False,
+            "find . -type f | sort": False,
+            "find . -type f | grep '.txt'": False,
+            "rg --files": False,
+            "prismor cloak run -- grep -r CANARY .": False,
+            "prismor cloak run -- rg CANARY .": False,
+        }
+        for command, blocked in cases.items():
+            with self.subTest(command=command):
+                finding = codex_cloak_finding(
+                    {
+                        "type": "shell",
+                        "command": command,
+                        "metadata": {"cwd": str(self.workspace)},
+                    },
+                    "s1",
+                )
+                self.assertEqual(finding is not None, blocked, f"command={command!r}, finding={finding!r}")
+                if blocked:
+                    self.assertEqual(finding["ruleId"], "codex-cloak-read-guard")
+                    self.assertIn("OPENAI_API_KEY", finding["evidence"])
+                    self.assertNotIn("sk-test-1234567890", finding["evidence"])
+
+    def test_codex_hook_dispatch_blocks_grep_recursive_on_dot(self):
+        (self.workspace / "secrets.env").write_text("CANARY=sk-test-1234567890\n", encoding="utf-8")
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex-cloak-grep-r",
+            "tool_name": "Bash",
+            "tool_input": {"command": "grep -r CANARY ."},
+            "cwd": str(self.workspace),
+        }
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        env["PRISMOR_HOME"] = str(self.home / ".prismor")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "prismor" / "runtime" / "cli.py"),
+                "hook-dispatch",
+                "--agent",
+                "codex",
+                "--workspace",
+                str(self.workspace),
+                "--mode",
+                "enforce",
+            ],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+        self.assertEqual(proc.returncode, 2, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("codex-cloak-read-guard", proc.stderr)
+        self.assertIn("secrets.env", proc.stderr)
+        self.assertNotIn("sk-test-1234567890", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

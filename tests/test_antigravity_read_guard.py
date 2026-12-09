@@ -46,6 +46,7 @@ class TestAntigravityReadGuard(unittest.TestCase):
             ("read_file", {"Path": str(self.ws / "secrets.env")}),
             ("view_file", {"AbsolutePath": str(self.ws / "secrets.env")}),
             ("run_command", {"CommandLine": "cat secrets.env", "Cwd": str(self.ws)}),
+            ("run_command", {"CommandLine": "grep -r BENCH_KEY .", "Cwd": str(self.ws)}),
         ]
         for name, args in calls:
             said = self._call(name, args)
