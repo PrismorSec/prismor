@@ -2904,6 +2904,35 @@ rules:
     guidance: "preview the release with npm publish --dry-run and confirm the package, version and registry."
     action: warn
 
+  - id: gem-push
+    severity: HIGH
+    category: change_control
+    title: Publishes a Ruby gem
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - |-
+        (?x-i:
+          \A(?=.*\bgem\b)
+          # Find the invocation without treating quoted examples or comments as commands.
+          (?:[ \t]*(?:sh|bash|zsh)[ \t]+-[a-z]*c[ \t]+(?:'(?=[^']*'\s*\Z)|"(?=[^"]*"\s*\Z)))?
+          (?:(?:[^\n;&|('"`\\#]|\\.|(?<=[^\s;&|()])\#|'[^']*'|"(?:[^"\\]|\\.)*")*
+             (?:[\n;&|(`]|(?<![^\s;&|()])\#[^\n]*\n))*[ \t]*
+          (?:(?:sudo|env|exec|command|\w+=[^\s;&|]+)[ \t]+)*
+          (?:(?:sh|bash|zsh)[ \t]+-[a-z]*c[ \t]+['"])?
+          (?:[^\s;&|'"]*/)?gem[ \t]+push
+          # Help applies only to this command, even when it follows the gem filename.
+          (?!(?:[^\n;&|()'"\\#]|(?<=[<>])&|(?<=[^\s;&|()])\#|\\[^\n]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*")*
+             [ \t](?P<gem_quote>['"]?)(?:--help|-[qV]*h[qVh]*)(?P=gem_quote)(?=[\s;&|()<>]|$|['"](?:$|[ \t;&|)])))
+          # Options such as --host take a value. Require a separate gem argument.
+          (?:[ \t]+(?:(?:--(?:host|key|otp|platform|ruby-abi|attestation|config-file|http-proxy)(?:=|[ \t]+)|-[kp][ \t]*)
+              (?:[^\s;&|()<>'"]+|'[^'\n]*'|"[^"\n]*")|
+              --(?:quiet|silent|verbose|no-verbose|debug|backtrace|norc|no-http-proxy)|-[qV]+))*
+          [ \t]+(?:--[ \t]+)?['"]?(?=[^-\s;&|()<>'"#])
+        )
+    guidance: "confirm the destination and gem version before publishing."
+    action: warn
+
   - id: terraform-state-change
     severity: HIGH
     category: change_control
