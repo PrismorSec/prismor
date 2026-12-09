@@ -2061,7 +2061,14 @@ def _cmd_uninstall_hooks(args: argparse.Namespace, workspace: Path, repo_root: P
         else:
             print(f"\n  {_color('–', _DIM)} No Prismor hooks found for {_color(item['agent'], _BOLD)}")
             print(f"    {_color(path, _DIM)}")
+        remaining = item.get("remainingEntries") or []
+        if remaining:
+            print(f"    {_color('Note:', _YELLOW)} Non-hook Prismor entries still remain in {path}:")
+            for entry_desc in remaining:
+                print(f"      - {entry_desc}")
+            print(f"    Remove them from {path} if you want to clear all Prismor settings.")
     _warn_other_scope_hooks(workspace, args.scope, [item["agent"] for item in results], installed=False)
+    _warn_enrolled_self_heal(workspace, args.scope, [item["agent"] for item in results])
     return
 
 
@@ -5533,6 +5540,31 @@ def _warn_other_scope_hooks(workspace: Path, scope: str, agents: List[str], *, i
     print(f"\n  {_color('!', _YELLOW)} {_color(', '.join(still), _BOLD)} {state} hooked at {other} scope")
     print(f"    {why}")
     print(f"    {_color(f'prismor uninstall-hooks --agent {still[0]} --scope {other}', _CYAN)}\n")
+
+
+def _warn_enrolled_self_heal(workspace: Path, scope: str, agents: List[str]) -> None:
+    """Warn when uninstalling hooks on an enrolled device that org self-healing
+    (ensure_global_coverage) will re-install removed global hooks on the next
+    remote policy refresh unless the device is un-enrolled first."""
+    try:
+        from prismor.runtime.enterprise import identity as _identity
+        if not _identity.is_enrolled():
+            return
+    except Exception:
+        return
+    if scope == "project":
+        from prismor.runtime.hooks import hook_installed as _hook_installed
+        # If every targeted agent still has a global hook, ensure_global_coverage
+        # won't re-install anything (and _warn_other_scope_hooks already tells
+        # the user global hooks are still active).
+        if agents and all(_hook_installed(a, "global", workspace) for a in agents):
+            return
+    print(f"\n  {_color('!', _YELLOW)} {_color('Device is enrolled in an organization', _BOLD)}")
+    print(
+        "    Org enrollment self-healing (ensure_global_coverage) will re-install removed "
+        "global hooks on the next policy refresh triggered by another hooked agent or running session."
+    )
+    print(f"    To keep hooks removed, un-enroll first:  {_color('prismor logout', _CYAN)}\n")
 
 
 def _hooks_by_scope(workspace: Path, checks: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Dict[str, Optional[str]]]:
