@@ -66,6 +66,23 @@ def _call_text(event: Dict[str, Any]) -> str:
     return ""
 
 
+def call_hash(call: str) -> Optional[str]:
+    """``sha256:<hex>`` of a call's text (see _call_text): an exact-call
+    exemption pattern the console can pin when it has no call text (full
+    capture off, or a call too long to upload). None for no call."""
+    if not call:
+        return None
+    import hashlib
+    return "sha256:" + hashlib.sha256(call.encode("utf-8", "replace")).hexdigest()
+
+
+def _pattern_is_call(pattern: str, call: str) -> bool:
+    p = pattern.strip()
+    if p[:7].lower() == "sha256:":
+        return bool(call) and p.lower() == call_hash(call)
+    return " ".join(p.split()) == call
+
+
 def _apply_rule_exemptions(
     findings: List[Dict[str, Any]],
     rule_exemptions: Optional[List[Dict[str, Any]]],
@@ -129,7 +146,7 @@ def _apply_rule_exemptions(
         if exp and str(exp) < now_iso:
             return False
         pattern = ex.get("pattern")
-        if pattern and " ".join(str(pattern).split()) != call:
+        if pattern and not _pattern_is_call(str(pattern), call):
             return False
         scope, scope_id = ex.get("scope"), ex.get("scopeId")
         if scope == "org":

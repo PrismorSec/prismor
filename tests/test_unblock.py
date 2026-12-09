@@ -88,9 +88,14 @@ class TestFloorSteps(unittest.TestCase):
         self.assertIn("prismor policy show", joined)
 
     def test_exemption_offered_only_when_enrolled(self):
+        # A floor rule lifts only for an admin's exact-call allow, and only on
+        # an org-managed workspace; a repo exemption (exempt request) never does.
         f = _finding(ruleId="destructive-command")
-        self.assertNotIn("exempt request", "\n".join(unblock.unblock_steps(f)))
-        self.assertIn("exempt request", "\n".join(unblock.unblock_steps(f, enrolled=True)))
+        self.assertNotIn("exact call", "\n".join(unblock.unblock_steps(f)))
+        self.assertNotIn("exact call", "\n".join(unblock.unblock_steps(f, enrolled=True)))
+        managed = "\n".join(unblock.unblock_steps(f, enrolled=True, org_managed=True))
+        self.assertIn("This exact call", managed)
+        self.assertNotIn("exempt request", managed)
 
 
 class TestSubsystemSteps(unittest.TestCase):

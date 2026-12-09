@@ -95,6 +95,14 @@ def _hash(value: Any) -> Optional[str]:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
+def _call_hash(event: Dict[str, Any]) -> Optional[str]:
+    try:
+        from prismor.runtime.runtime import _call_text, call_hash
+        return call_hash(_call_text(event))
+    except Exception:
+        return None
+
+
 def _verdict(finding: Dict[str, Any]) -> str:
     # Enforcement is per-rule via `mode`: an enforced finding blocks (on a
     # pre-action event), everything else is observed (detected + logged). This is
@@ -326,6 +334,11 @@ def build_record(
         # Hash of the matched evidence: lets the cloud count distinct hits and
         # build "top patterns" without ever seeing the underlying text.
         "evidence_hash": _hash(finding.get("evidence")),
+        # sha256 of the exact call (command, path or URL, whitespace-normalised):
+        # what an exact-call rule exemption can pin when the record carries no
+        # call text (redacted capture, or an over-cap detail). A hash, like
+        # evidence_hash, so it survives redaction.
+        "call_hash": _call_hash(event),
         # The specific rule pattern that fired. Static policy text (the org's
         # own rule configuration), so it survives redaction — it lets the
         # dashboard's event inspector show WHY a call was flagged without

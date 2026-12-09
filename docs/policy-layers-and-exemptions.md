@@ -152,6 +152,30 @@ event type can arrive pre-action on one surface and post-action on another.
    verifies the signature and applies it (through the floor-enforcing merge).
 4. Request + grant + expiry are written to the **audit log**.
 
+`prismor doctor` pulls the policy on demand and lists each exemption as
+requested, applied or expired, with its expiry. While an agent works, the device
+pulls the policy at most every 30 seconds.
+
+### A floor-rule block: the exact-call allow
+
+A repo exemption never lifts a floor rule. On an org-managed workspace, the only
+way to clear one floor block (short of the user running the command themselves)
+is an admin's **exact-call allow**: a rule exemption pinned to that one command.
+
+1. The agent reports the blocked event: `prismor report-fp <event-id> --reason "<why>"`.
+   The id and the console link are in the block message.
+2. On the console, the admin opens that event and picks **Allow → This exact call**
+   (any scope: session, agent, device or org). That writes a `rule_exemptions`
+   entry whose `pattern` is the call.
+3. Within 30 seconds the device has it. The agent retries **the same call
+   unchanged**: the pattern matches only that command, whitespace aside. A
+   reworded retry blocks again, and the block message says an exemption exists
+   but did not cover the call.
+
+A pattern may also be `sha256:<hex>`, the SHA-256 of the whitespace-normalised
+call. Every telemetry record carries it as `call_hash`, also in redacted
+capture, so a console can pin a call it has no text for.
+
 ## How it is reinforced (the trust model)
 
 | Guarantee | Mechanism |
