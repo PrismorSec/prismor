@@ -2861,7 +2861,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         """
         meta = {"id": f"chatcmpl-prismor-{int(time.time() * 1000)}",
                 "created": int(time.time()), "model": model or "prismor"}
-        if normalized_path(self.path).endswith("/responses"):
+        if normalized_path(getattr(self, "path", "")).endswith("/responses"):
             body = _spoken_response(model, message, streaming)
             ctype = "text/event-stream" if streaming else "application/json"
         elif streaming:
