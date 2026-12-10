@@ -419,6 +419,24 @@ Anthropic messages shape, so the same rules that govern a Claude call govern a
 Bedrock one, and Azure's `/openai/deployments/<d>/chat/completions` is screened
 as OpenAI.
 
+A refused Bedrock call reaches an AWS SDK as `AccessDeniedException` with the
+reason as its message.
+
+The AWS SDK for JavaScript calls Bedrock over HTTP/2, which the proxy does not
+speak (every call fails with a protocol error). Give the client an HTTP/1.1
+handler:
+
+```js
+import { BedrockRuntimeClient } from "@aws-sdk/client-bedrock-runtime";
+import { NodeHttpHandler } from "@smithy/node-http-handler";
+
+const client = new BedrockRuntimeClient({
+  region: "us-east-1",
+  endpoint: "http://127.0.0.1:7080",
+  requestHandler: new NodeHttpHandler(),
+});
+```
+
 Bedrock's `invoke-with-response-stream` answers in AWS event-stream framing
 rather than SSE. The proxy decodes each message, runs the Anthropic event inside
 it through the same stream screen (tool calls held and judged, text masked) and
