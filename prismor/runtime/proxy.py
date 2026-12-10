@@ -141,6 +141,14 @@ PROVIDER_ROUTES: Tuple[Tuple[str, str], ...] = (
 #: one object instead, which is also a valid one-line stream.
 _OLLAMA_PATHS = ("/api/chat", "/api/generate")
 
+#: The rest of Ollama's API. The client sends no credential to pick an upstream
+#: by, so without naming these they went to the default one, a cloud provider.
+#: Lookups and embeddings are not generation and are forwarded.
+_OLLAMA_LOOKUPS = ("/api/embed", "/api/embeddings", "/api/tags", "/api/show",
+                   "/api/version", "/api/ps")
+#: These change the local model store: refused in enforce like any unlisted path.
+_OLLAMA_ADMIN = ("/api/pull", "/api/push", "/api/create", "/api/copy", "/api/delete")
+
 #: Model traffic this proxy cannot read: live audio/WebSocket sessions, batches
 #: (a file of requests, answered later), and stateful assistants. Named so warp
 #: can tell them from an account or telemetry call on the same host.
@@ -223,9 +231,17 @@ def generation_route(path: str):
 
 def is_passthrough(path: str) -> bool:
     norm = normalized_path(path)
-    if _MODEL_LOOKUP.search(norm):
+    if _MODEL_LOOKUP.search(norm) or norm in _OLLAMA_LOOKUPS:
         return True
     return any(norm.endswith(suffix) or norm == suffix for suffix in _PASSTHROUGH_PATHS)
+
+def is_ollama(path: str, headers: Any) -> bool:
+    """True for a call to Ollama's own API, which goes to the ``ollama`` upstream."""
+    norm = normalized_path(path)
+    if norm == "/api/embeddings" and headers.get("authorization"):
+        return False    # also an OpenAI-compatible route (Open WebUI), which sends a key
+    return norm.endswith(_OLLAMA_PATHS) or norm in _OLLAMA_LOOKUPS + _OLLAMA_ADMIN
+
 
 #: Substring → provider, for paths that are *routed* but not screened: token
 #: counting, model listing, embeddings, file uploads. The credential sniff in
@@ -2813,6 +2829,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def _refuse(self, provider: str, message: str, status: int = 403) -> None:
         body = error_body(provider, message, status,
                           rpc_id=getattr(self, "_a2a_id", None))
+        if is_ollama(self.path, self.headers):
+            # Ollama's clients read ``error`` as a string; an object reaches the
+            # caller as "[object Object]".
+            body = json.dumps({"error": message}).encode()
         # An A2A policy block is a JSON-RPC error the client reads at HTTP 200;
         # a transport-auth failure (401) stays a transport failure.
         status = 200 if provider == "a2a" and status != 401 else status
@@ -2975,8 +2995,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         screened = body is not None and (
             (a2a and a2a_method(body) in A2A_SCREENED_METHODS)
             or routed is not None)
-        ollama = routed is not None and routed[0] in _OLLAMA_PATHS
-        if ollama and body is not None:
+        ollama = not a2a and is_ollama(path, self.headers)
+        if ollama and routed is not None and body is not None:
             body["stream"] = False
         original = raw_body
         model = model_of(provider, path, body)
