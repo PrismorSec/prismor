@@ -1,0 +1,8 @@
+# Static images used by the README, served from assets.prismor.dev.
+# Deploy: cd deploy/assets && wrangler deploy
+name = "prismor-assets"
+compatibility_date = "2026-12-01"
+routes = [{ pattern = "assets.prismor.dev", custom_domain = true }]
+
+[assets]
+directory = "./public"
