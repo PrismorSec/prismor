@@ -233,6 +233,10 @@ def _zstandard_body(raw: bytes, limit: int) -> Optional[bytes]:
     return None
 
 
+#: Bedrock runtime calls: /model/<id>/converse, /invoke and their streaming forms.
+_BEDROCK_PATH = re.compile(r"/model/.+/(?:converse(?:-stream)?|invoke(?:-with-response-stream)?)$")
+
+
 def normalized_path(path: str) -> str:
     """Path only, percent-decoded, no trailing slash, ``//`` and dot segments
     resolved: ``//v1/./messages`` must not miss the route ``/v1/messages`` takes.
@@ -2928,6 +2932,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def _refuse(self, provider: str, message: str, status: int = 403) -> None:
         body = error_body(provider, message, status,
                           rpc_id=getattr(self, "_a2a_id", None))
+        aws_error = ""
+        if _BEDROCK_PATH.search(normalized_path(self.path)):
+            # AWS SDKs read a top-level ``message`` and name the error from a
+            # header; any other shape reaches the caller as an empty message.
+            body = json.dumps({"message": message}).encode()
+            aws_error = ("InternalServerException" if status >= 500 else
+                         "UnrecognizedClientException" if status == 401 else
+                         "AccessDeniedException")
         if is_ollama(self.path, self.headers):
             # Ollama's clients read ``error`` as a string; an object reaches the
             # caller as "[object Object]".
@@ -2937,6 +2949,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         status = 200 if provider == "a2a" and status != 401 else status
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        if aws_error:
+            self.send_header("x-amzn-errortype", aws_error)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
