@@ -112,6 +112,63 @@ in observe it is forwarded, masked.
 
 The same run as an animation: [demo.gif](llm-proxy/demo.gif).
 
+## Pointing an SDK or framework at it
+
+Every client below needs only its base URL changed. `$P` is the proxy,
+`http://127.0.0.1:7080`. Copy the suffix exactly, since it differs between
+libraries: with the wrong one the provider answers `404`, or enforce refuses with
+`this path is not a screened generation route`.
+
+### Python
+
+| Library | Setting |
+|---|---|
+| OpenAI SDK | `OpenAI(base_url="$P/v1")` |
+| Anthropic SDK | `Anthropic(base_url="$P")` |
+| Google Gen AI | `genai.Client(http_options=types.HttpOptions(base_url="$P"))` |
+| OpenAI Agents SDK | `OpenAIResponsesModel(model, AsyncOpenAI(base_url="$P/v1"))`, or `OpenAIChatCompletionsModel` the same way |
+| LangChain / LangGraph | `ChatOpenAI(base_url="$P/v1")`, `ChatAnthropic(base_url="$P")`, `ChatGoogleGenerativeAI(base_url="$P")` |
+| Pydantic AI | `OpenAIProvider(base_url="$P/v1")`, `AnthropicProvider(base_url="$P")`, `GoogleProvider(base_url="$P")` |
+| LlamaIndex | `OpenAI(api_base="$P/v1")` |
+| LiteLLM | `api_base="$P/v1"` for `openai/`, `"$P"` for `anthropic/` and `ollama_chat/`, `"$P/v1beta"` for `gemini/` |
+| smolagents | `OpenAIServerModel(api_base="$P/v1")` |
+| Agno | `OpenAIChat(base_url="$P/v1")`, `Claude(client_params={"base_url": "$P"})` |
+| Ollama | `Client(host="$P")` |
+
+### TypeScript
+
+| Library | Setting |
+|---|---|
+| OpenAI SDK | `new OpenAI({ baseURL: "$P/v1" })` |
+| Anthropic SDK | `new Anthropic({ baseURL: "$P" })` |
+| Google Gen AI | `new GoogleGenAI({ apiKey, httpOptions: { baseUrl: "$P" } })` |
+| Vercel AI SDK | `createOpenAI({ baseURL: "$P/v1" })`, `createAnthropic({ baseURL: "$P/v1" })`, `createGoogleGenerativeAI({ baseURL: "$P/v1beta" })` |
+| Mastra | give the agent a model from one of the Vercel AI SDK providers above |
+| OpenAI Agents SDK | `new OpenAIResponsesModel(new OpenAI({ baseURL: "$P/v1" }), model)`, or `OpenAIChatCompletionsModel` |
+| LangChain.js / LangGraph.js | `new ChatOpenAI({ configuration: { baseURL: "$P/v1" } })`, `new ChatAnthropic({ anthropicApiUrl: "$P" })` |
+| Ollama | `new Ollama({ host: "$P" })` |
+
+### What your code sees when Prismor says no
+
+- **A denied tool call** is not an error. The call is gone from the reply and the
+  assistant text says `Blocked by Prismor [rule]: ...`, so an agent loop ends
+  normally and the tool never runs. Allowed calls in the same turn still run.
+- **A refused request** (a model that is not allowed, a spend cap) is HTTP `403`,
+  which each SDK raises as its own permission error carrying the same message.
+  Some frameworks report it as an event or a failed run result instead of
+  raising (Agno emits `RunError` when streaming), so check for that.
+
+### What was tested
+
+Checked 2026-12-10 against a mock provider, not the real APIs: plain replies,
+allowed, denied and mixed tool calls, secrets masked in both directions, and a
+refused model, each streamed and not. Python: openai 3.66.0, anthropic 2.19.0,
+google-genai 2.34.0, openai-agents 0.27.0, langchain 1.5.3, pydantic-ai 2.80.0,
+llama-index-llms-openai 0.9.1, litellm 1.113.1, smolagents 1.26.0, agno 3.3.2,
+ollama 0.6.5. TypeScript: openai 7.72.0, @anthropic-ai/sdk 1.19.0,
+@google/genai 3.9.0, ai 7.1.4, @openai/agents 0.23.2, @langchain/langgraph
+1.7.8, @mastra/core 1.89.0, ollama 0.6.4.
+
 ## What it screens
 
 What goes to the model, and what comes back.
