@@ -2571,6 +2571,14 @@ class StreamScreen:
 
     def _verdict(self, tool_name: str, arguments: Any) -> Optional[str]:
         """The refusal that should replace this call, or None to release it."""
+        from prismor.runtime.mirror import code_mode_calls
+        for name, args in code_mode_calls(tool_name, arguments):
+            reason = self._verdict_one(name, args)
+            if reason is not None:
+                return reason
+        return None
+
+    def _verdict_one(self, tool_name: str, arguments: Any) -> Optional[str]:
         event = self.screen.tool_event(tool_name, arguments,
                                        self.provider, self.model, self.subject,
                                        session_id=self.session_id, thread=self.thread,
@@ -3554,7 +3562,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
         for name, args in _provider_run_calls(provider, body):
             self.screen.note_provider_run(name, args, provider, model, subject, sid, thread)
         blocked: Dict[Any, str] = {}
-        for call_obj, tool_name, arguments in _response_calls(provider, body):
+        from prismor.runtime.mirror import code_mode_calls
+        for call_obj, tool_name, arguments in [
+                (obj, n, a) for obj, name, args in _response_calls(provider, body)
+                for n, a in code_mode_calls(name, args)]:
+            if id(call_obj) in blocked:
+                continue
             event = self.screen.tool_event(tool_name, arguments, provider, model, subject,
                                            session_id=getattr(self, "_session_id", ""),
                                            thread=getattr(self, "_thread", ""),
