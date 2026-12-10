@@ -360,6 +360,10 @@ provider key, so revoking its access is an edit to one file rather than a
 rotation across every machine that ever ran it. An unrecognized key is refused
 with `401` — it does not fall back to pass-through.
 
+Put the Prismor key wherever the SDK already puts a provider key:
+`Authorization: Bearer` (OpenAI), `x-api-key` (Anthropic), `x-goog-api-key` or
+`?key=` (Gemini), or `api-key` (Azure OpenAI).
+
 With no `keys` configured the proxy relays whatever credential the client sent.
 That is the local-developer mode: it governs behavior without asking anyone to
 re-plumb credentials first.
