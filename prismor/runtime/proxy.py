@@ -208,12 +208,28 @@ def decode_body(raw: bytes, encoding: str, limit: int) -> Optional[bytes]:
             try:
                 from compression.zstd import ZstdDecompressor  # Python 3.14+
             except ImportError:
-                return None  # ponytail: no zstd before 3.14; such a body stays unread
+                return _zstandard_body(raw, limit)
             d = ZstdDecompressor()
             out = d.decompress(raw, max_length=limit)
             return out if d.eof else None
     except Exception:
         return None
+    return None
+
+
+def _zstandard_body(raw: bytes, limit: int) -> Optional[bytes]:
+    """zstd before Python 3.14, through the ``zstandard`` package when present."""
+    import zstandard  # an ImportError leaves the body unread (decode_body)
+
+    d = zstandard.ZstdDecompressor().decompressobj()
+    out = bytearray()
+    # Fed in slices so the cap is checked while the output grows.
+    for i in range(0, len(raw), 1024):
+        out += d.decompress(raw[i:i + 1024])
+        if len(out) > limit:
+            return None
+        if d.eof:
+            return bytes(out)
     return None
 
 
@@ -3089,11 +3105,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
             and routed is not None
             and body is None
         ):
-            self._refuse(
-                provider,
-                "Blocked by Prismor: generation body is not a JSON object "
-                "(fail-closed)",
-            )
+            why = "generation body is not a JSON object"
+            if encoding.lower() not in ("", "identity") and not self._decoded:
+                why = f"could not read the {encoding}-encoded request body"
+                if encoding.lower() == "zstd":
+                    why += (". Install `zstandard` in Prismor's Python (or use 3.14+); "
+                            "for Codex, `-c features.enable_request_compression=false` also works")
+            self._refuse(provider, f"Blocked by Prismor: {why} (fail-closed)")
             return
         screened = body is not None and (
             (a2a and a2a_method(body) in A2A_SCREENED_METHODS)

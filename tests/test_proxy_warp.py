@@ -129,10 +129,16 @@ def test_compressed_request_bodies_are_read():
     assert decode_body(gzip.compress(b"x" * 10_000), "gzip", 100) is None  # over the cap
     assert decode_body(b"junk", "gzip", 1 << 20) is None
     try:
-        from compression import zstd  # Python 3.14+
+        from compression.zstd import compress  # Python 3.14+
     except ImportError:
-        return
-    assert decode_body(zstd.compress(raw), "zstd", 1 << 20) == raw  # Codex on a ChatGPT login
+        try:
+            from zstandard import ZstdCompressor
+        except ImportError:
+            return
+        compress = ZstdCompressor().compress
+    assert decode_body(compress(raw), "zstd", 1 << 20) == raw  # Codex on a ChatGPT login
+    assert decode_body(compress(b"x" * 10_000), "zstd", 100) is None
+    assert decode_body(compress(raw)[:-4], "zstd", 1 << 20) is None  # cut short
 
 
 def test_cloudcode_envelope_is_unwrapped():
