@@ -86,7 +86,7 @@ already listening on loopback, which could itself relay traffic.
 | Agent | Command | Model host | Checked 2026-11-21 |
 |---|---|---|---|
 | Claude Code | `prismor proxy -- claude` | api.anthropic.com | prompts + tool calls screened, subagents in one session, `/remote-control` kept |
-| Codex (ChatGPT login) | `prismor proxy -- codex` | chatgpt.com | prompts screened (zstd body decoded); WebSocket refused, HTTPS fallback works |
+| Codex (ChatGPT login) | `prismor proxy -- codex` | chatgpt.com | prompts screened (zstd body decoded, see below); WebSocket refused, HTTPS fallback works |
 | OpenCode | `prismor proxy -- opencode` | opencode.ai (default model) | prompts screened |
 | Antigravity CLI | `prismor proxy -- agy` | daily-cloudcode-pa.googleapis.com | prompts + tool calls screened (CloudCode envelope unwrapped; agy tools mapped as in the Antigravity hook: `run_command` → shell, `write_file`/`edit_file` (agy 1.5; `write_to_file`/`replace_file_content` in older builds) → file write, `read_file` → file read, `run_workflow` → shell (`python3 …`), `call_mcp_tool` → MCP) |
 | cursor-agent | — | api2.cursor.sh | own protocol, not screened |
@@ -96,8 +96,15 @@ One agent run is one proxy session when the agent sends its own session id
 event carries `client_session_id`, the id the agent's hooks log under, and
 `thread`, which separates the main agent, each subagent and side queries.
 
-Not covered yet: agents that pin certificates, Codex's zstd bodies on Python
-before 3.14, and a launcher killed with SIGKILL leaves the agent running.
+Codex on a ChatGPT login compresses its request bodies with zstd. Python 3.14+
+reads them as is; on an older Python, install `zstandard` where Prismor runs
+(`pip install zstandard`), or turn the compression off with
+`prismor proxy -- codex -c features.enable_request_compression=false`. Without
+either, enforce refuses the request and says so, and observe forwards it
+unscreened.
+
+Not covered yet: agents that pin certificates, and a launcher killed with
+SIGKILL leaves the agent running.
 
 Request bodies may be sent with `Content-Length` or chunked (what .NET's
 `HttpClient` and streamed uploads do), up to 32 MB.

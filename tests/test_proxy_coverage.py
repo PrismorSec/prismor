@@ -440,3 +440,10 @@ def test_an_aws_signature_header_does_not_turn_masking_off_elsewhere(rig):
     _, _, sent = rig("observe").post("/v1/messages", _user("key " + FAKE_KEY),
                                      authorization="AWS4-HMAC-SHA256 Credential=x")
     assert sent is not None and FAKE_KEY not in sent
+
+
+def test_an_unreadable_zstd_body_says_why(rig):
+    status, out, sent = rig().post("/v1/responses", b"\x28\xb5\x2f\xfd not a frame",
+                                   content_encoding="zstd")
+    assert status == 403 and sent is None
+    assert b"zstd-encoded request body" in out and b"zstandard" in out
