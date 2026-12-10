@@ -295,9 +295,20 @@ response-side redaction of a streamed A2A reply is not yet done.
 | Vertex `rawPredict`, `streamRawPredict` | |
 | Ollama `/api/chat`, `/api/generate` | Cohere `/v2/chat` |
 
-Ollama's own API goes to the `ollama` upstream (`http://127.0.0.1:11434`). The
-proxy asks for one whole answer instead of a stream, so the reply arrives in one
-piece.
+Ollama's own API goes to the `ollama` upstream (`http://127.0.0.1:11434`),
+whichever endpoint is called. For `/api/chat` and `/api/generate` the proxy asks
+for one whole answer instead of a stream, so the reply arrives in one piece.
+Embeddings and model lookups (`/api/embed`, `/api/embeddings`, `/api/tags`,
+`/api/show`, `/api/version`, `/api/ps`) are forwarded with secrets masked.
+Endpoints that change the model store (`/api/pull`, `/api/push`, `/api/create`,
+`/api/copy`, `/api/delete`) are refused in enforce. A refusal on any of them is
+`{"error": "..."}`, the shape Ollama's clients read.
+
+```python
+from ollama import Client
+
+client = Client(host="http://127.0.0.1:7080")
+```
 
 ## Managed endpoints (Bedrock, Vertex, Azure)
 
