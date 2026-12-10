@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+## [1.89.0] — 2026-12-10
+
+### Added
+
+- **Nudges instead of blocks for risky git/npm habits.** `git push --force` on a feature branch becomes `--force-with-lease` (still denied on protected branches), `git clean -f` becomes a dry run, `git branch -D` becomes `-d`, and `npm publish` gets `--dry-run`. On in the `dev-safe` and `trusted-workspace` templates. Prompts are also auto-cloaked, and transcripts scrubbed. (#1229)
+- **Benign edits to agent settings files are allowed.** Changing `model`, `theme`, `permissions.allow` and similar keys in `.claude/settings*.json` (and the Gemini, Qwen, Muse and Codex equivalents) no longer trips the config-tampering block, as long as `hooks` is untouched. Shell writes stay blocked. (#1233)
+
+### Changed
+
+- **Your own edits to instruction files and skills are trusted automatically.** Editing `CLAUDE.md` or a `SKILL.md` yourself no longer needs `prismor memory approve`/`skills approve`; a file an agent wrote since the last approval is still flagged. (#1235)
+- **A project hook takes precedence over a global one** for the same agent, so calls are no longer screened twice and a global `enforce` no longer overrides a project `observe`. Not on enrolled devices. (#1236)
+
+### Fixed
+
+- **Deleted files stay in the dashboard's Files view and in `prismor blame`.** A file an agent removed (`rm`, `git rm`, `rm -rf dir`, a `mv` source, an apply_patch `Delete File`) shows as deleted, with the session and prompt that deleted it, instead of looking last written. (#1237)
+- **Subagent `step_up` calls can be approved.** The denial now carries the `prismor approvals approve <id>` command, and `PRISMOR_SUBAGENT_APPROVAL_WAIT` can hold the call open. (#1234)
+
 ## [1.88.0] — 2026-12-09
 
 ### Added
