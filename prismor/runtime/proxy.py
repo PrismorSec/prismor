@@ -398,6 +398,9 @@ class ProxyConfig:
 _SYSTEM_ROLES = frozenset({"system", "developer"})
 
 
+_GEMINI_CALL_KEYS = ("functionResponse", "function_response", "functionCall", "function_call")
+
+
 def _text_of(content: Any) -> str:
     """Flatten a message ``content`` (string, or list of typed blocks) to text."""
     if isinstance(content, str):
@@ -430,12 +433,14 @@ def _text_of(content: Any) -> str:
                     parts.append(_text_of(block["content"]))
                 elif block.get("type") == "function_call_output":
                     parts.append(_text_of(block.get("output")))
-                elif "functionResponse" in block or "functionCall" in block:
+                else:
                     # A Gemini tool result is where an injected instruction
                     # rides in, exactly as ``tool_result`` is above; it has to
-                    # reach the engine as text or the rule never sees it.
-                    payload = block.get("functionResponse") or block.get("functionCall")
-                    parts.append(json.dumps(payload, default=str))
+                    # reach the engine as text or the rule never sees it. The
+                    # API takes both spellings, and LiteLLM sends snake_case.
+                    payload = next((block[k] for k in _GEMINI_CALL_KEYS if k in block), None)
+                    if payload is not None:
+                        parts.append(json.dumps(payload, default=str))
         return "\n".join(p for p in parts if p)
     return "" if content is None else str(content)
 
@@ -2281,12 +2286,12 @@ class StreamScreen:
 
         There is nothing to accumulate — args never arrive in fragments the way
         Anthropic's ``input_json_delta`` or OpenAI's ``arguments`` do — so the
-        holdback collapses to: judge the frame before forwarding it, and swap it
-        for a refusal if any call in it is denied. Same guarantee, no buffer.
+        holdback collapses to: judge the frame before forwarding it, and swap
+        each denied call in it for a refusal. Same guarantee, no buffer.
         """
         for name, arguments in _provider_run_calls("google", event):
             self._note_provider_run(name, arguments)
-        calls = response_tool_calls("google", event)
+        calls = _response_calls("google", event)
         if not calls:
             # Thought summaries are parts flagged ``thought``: release a held
             # thought tail as a thought part before answer text, or it lands
@@ -2302,13 +2307,18 @@ class StreamScreen:
                 return lead + _rewrite_text_delta(
                     chunk, event, lambda t: self._carry.feed(t) + self._carry.flush(), always=True)
             return lead + self._text(chunk, event)
-        for tool_name, arguments in calls:
+        blocked: Dict[Any, str] = {}
+        for call, tool_name, arguments in calls:
             reason = self._verdict(tool_name, arguments)
-            if reason is None:
-                continue
-            self.blocked.append(reason)
-            return _sse_text_frames("google", reason)
-        return chunk
+            if reason is not None:
+                blocked[id(call)] = reason
+                self.blocked.append(reason)
+        # One frame can carry several calls and text: replace only the denied
+        # ones, as the buffered path does, and keep the rest and the usage.
+        if blocked:
+            _strip_blocked_calls("google", event, blocked)
+            chunk = _sse_reframe(chunk, event)
+        return _rewrite_text_delta(chunk, event, self._clean)   # text beside a call
 
     def _feed_anthropic(self, chunk: bytes, event: Dict[str, Any]) -> bytes:
         etype = event.get("type")

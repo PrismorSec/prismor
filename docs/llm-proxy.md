@@ -204,7 +204,8 @@ approximate:
 | the model and the streaming *method* live in the path, not the body | `model_of()` / `is_streaming()` read the path for `google` |
 | a proposed call is a `functionCall` part in `candidates[].content.parts[]` | `response_tool_calls("google", ...)` |
 | a tool result is a `functionResponse` part | flattened into the screened prompt -- that is where an injected instruction rides in |
-| streamed `functionCall` parts arrive **whole** | the holdback collapses to judge-then-forward; no accumulator |
+| streamed `functionCall` parts arrive **whole**, sometimes several in one chunk | the holdback collapses to judge-then-forward; only a denied part is replaced, allowed calls beside it still run |
+| requests may spell it `functionResponse` or `function_response` (LiteLLM does) | both are read |
 | refusals must parse as `google.genai.errors.APIError` | `error_body` emits `code` / `message` / `status` |
 | a denied turn must not still claim it stopped to call a tool | `finishReason: STOP` once no call survives |
 
