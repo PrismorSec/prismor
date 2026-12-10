@@ -15,7 +15,10 @@ applies: these views print commands, errors and prompts.
 
 from __future__ import annotations
 
+import bisect
 import difflib
+import fnmatch
+import itertools
 import html
 import json
 import os
@@ -39,7 +42,8 @@ def _is_write(c: Dict[str, Any]) -> bool:
     return c["tool"] in _WRITE_TOOLS or c.get("type") == "file_write"
 
 
-_PATCH_HEAD = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$")
+_PATCH_HEAD = re.compile(r"^\*\*\* (Add|Update|Delete) File: (.+?)\s*$")
+_DELETED = "@@ deleted"  # a diff that removed the file; its old text was never recorded
 
 
 def _patch_sections(patch: str) -> Dict[str, List[str]]:
@@ -49,7 +53,9 @@ def _patch_sections(patch: str) -> Dict[str, List[str]]:
     for l in str(patch).splitlines():
         m = _PATCH_HEAD.match(l)
         if m:
-            cur = out.setdefault(m.group(1), [])
+            cur = out.setdefault(m.group(2), [])
+            if m.group(1) == "Delete":
+                cur.append(_DELETED + " by the patch")
         elif l.startswith("*** ") or cur is None:
             continue  # Begin/End/Move markers, text before the first file
         elif l.startswith("@@"):
@@ -411,7 +417,9 @@ def _diff_stats(lines: List[str]) -> Dict[str, Any]:
     """``removedUnknown``: the diff rewrote a file whose old text was never
     recorded (a Write, a `cat > f`), so "−0" would be a guess shown as a fact."""
     return {"added": sum(l[:1] == "+" for l in lines), "removed": sum(l[:1] == "-" for l in lines),
-            "removedUnknown": any(l == _OLD_UNKNOWN or l.startswith("@@ written from the shell") for l in lines),
+            "removedUnknown": any(l == _OLD_UNKNOWN or l.startswith(("@@ written from the shell", _DELETED))
+                                  for l in lines),
+            "deleted": bool(lines) and any(l.startswith(_DELETED) for l in lines),
             "diff": lines[:DIFF_MAX], "truncated": len(lines) > DIFF_MAX}
 
 
@@ -620,7 +628,7 @@ def blame(path: str, line: Optional[int] = None, limit: int = 20) -> Dict[str, A
             if len(rows) >= limit:
                 break
         for w in _shell_writes():
-            if w["path"] != target or (needle and len(needle) >= 4 and needle not in "\n".join(w["diff"])):
+            if not (w["path"] == target or (w["deleted"] and _removes(w["path"], target))) or (needle and len(needle) >= 4 and needle not in "\n".join(w["diff"])):
                 continue
             agent = conn.execute("SELECT agent FROM sessions WHERE session_id = ?", (w["sessionId"],)).fetchone()
             rows.append({"ts": w["ts"], "sessionId": w["sessionId"], "agent": (agent or [""])[0] or "", "via": "shell",
@@ -636,9 +644,11 @@ def _shell_write_diffs(cmd: str, cwd: Optional[str]) -> List[Tuple[str, List[str
     the new text; the old text was never recorded, so it reads as a rewrite."""
     from prismor.runtime.provenance import shell_paths
     from prismor.runtime.shell_context import heredocs
+    from prismor.runtime.provenance import shell_scan
     base = Path(cwd) if cwd else None
     try:
         written = shell_paths(cmd, base)[1]
+        gone = shell_scan(cmd, base).deleted
         docs = heredocs(cmd)
     except Exception:
         return []
@@ -650,7 +660,20 @@ def _shell_write_diffs(cmd: str, cwd: Optional[str]) -> List[Tuple[str, List[str
                 ["+" + l for l in cmd[h.body_start:h.body_end].splitlines()]
     for p in written - set(out):
         out[p] = [f"@@ written from the shell: $ {' '.join(cmd.split())[:200]}"]
+    for p in gone:  # `cat > f && rm f`: the file ends up gone
+        out[p] = [f"{_DELETED} from the shell: $ {' '.join(cmd.split())[:200]}"]
     return [(p, d) for p, d in out.items() if "$" not in p]
+
+
+_GLOB = re.compile(r"[*?\[]")
+
+
+def _removes(gone: str, path: str) -> bool:
+    """Whether deleting ``gone`` (a file, a directory, a glob as typed) removed ``path``."""
+    if gone == path or path.startswith(gone.rstrip("/") + "/"):
+        return True
+    return bool(_GLOB.search(gone)) and os.path.dirname(gone) == os.path.dirname(path) \
+        and fnmatch.fnmatchcase(os.path.basename(path), os.path.basename(gone))
 
 
 SHELL_SCAN = 3000    # recent shell commands checked for file writes
@@ -658,8 +681,9 @@ _SHELL_CACHE: Dict[str, Any] = {}
 
 
 def _shell_writes() -> List[Dict[str, Any]]:
-    """Files written from the shell (`cat > f <<EOF`, `>>`, `tee`): agents do
-    this often and it never becomes a file_write event. Parsed with the same
+    """Files written from the shell (`cat > f <<EOF`, `>>`, `tee`) or removed
+    (`rm`, `git rm`, `mv`): agents do this often and it never becomes a
+    file_write event. Parsed with the same
     scanner provenance uses, cached until the store gets a new event.
 
     ponytail: only the last SHELL_SCAN redirecting commands; a hook-time index if older history matters.
@@ -674,7 +698,9 @@ def _shell_writes() -> List[Dict[str, Any]]:
         rows = conn.execute(
             "SELECT id, session_id, ts, command_text, json_extract(raw_json, '$.metadata.cwd') FROM events "
             "WHERE type = 'shell' AND agent_event = 'PostToolUse' "
-            "AND (command_text LIKE '%>%' OR command_text LIKE '%tee %') ORDER BY id DESC LIMIT ?",
+            "AND (command_text LIKE '%>%' OR command_text LIKE '%tee %' OR command_text LIKE '%rm %' "
+            "OR command_text LIKE '%unlink %' OR command_text LIKE '%shred %' OR command_text LIKE '%mv %') "
+            "ORDER BY id DESC LIMIT ?",
             (SHELL_SCAN,),
         ).fetchall()
     finally:
@@ -690,13 +716,14 @@ def _shell_writes() -> List[Dict[str, Any]]:
             parsed[eid] = _shell_write_diffs(cmd or "", cwd)
         keep[eid] = parsed[eid]
         for path, diff in keep[eid]:
-            out.append({"id": eid, "sessionId": sid, "ts": ts, "path": path, "diff": diff})
+            out.append({"id": eid, "sessionId": sid, "ts": ts, "path": path, "diff": diff,
+                        "deleted": diff[0].startswith(_DELETED)})
     _SHELL_CACHE.update(top=top, db=str(prismor_home()), rows=out, parsed=keep)
     return out
 
 
 def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
-    """Every file an agent is on record writing, most recently touched first.
+    """Every file an agent is on record writing or deleting, most recently touched first.
     ``days`` keeps files last written in that window (0 = all time)."""
     _ensure_path_index()
     conn = _db()
@@ -714,22 +741,28 @@ def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
         # A multi-file patch stores only its first path in path_text; the rest are in the raw event.
         extra = conn.execute(
             "SELECT e.session_id, e.ts, e.raw_json, s.agent FROM events e LEFT JOIN sessions s USING(session_id) "  # nosec B608 - _RECORDED is a module constant; values are bound
-            "WHERE " + _RECORDED + " AND e.raw_json LIKE '%patch_paths%'").fetchall()
+            "WHERE " + _RECORDED + " AND (e.raw_json LIKE '%patch_paths%' OR e.raw_json LIKE '%*** Delete File:%')"
+        ).fetchall()
     finally:
         conn.close()
     merged: Dict[str, Dict[str, Any]] = {}
 
-    def add(p: str, sid: Any, ts: Any, agent: Any) -> None:
+    # "wrote" and "gone" are the newest write and deletion: a file deleted
+    # after its last write lists as deleted instead of dropping out of view.
+    def add(p: str, sid: Any, ts: Any, agent: Any, deleted: bool = False) -> None:
         if query.lower() not in p.lower():
             return
-        f = merged.setdefault(p, {"path": p, "sids": set(), "n": 0, "last": "", "agents": set()})
+        f = merged.setdefault(p, {"path": p, "sids": set(), "n": 0, "last": "", "agents": set(),
+                                  "wrote": "", "gone": ""})
         if sid not in f["sids"]:
             f["sids"].add(sid)
-            f["n"] += 1
+            f["n"] += 1  # ponytail: may double-count a session that also used Edit on the file
         f["last"] = max(f["last"], ts or "")
+        f["gone" if deleted else "wrote"] = max(f["gone" if deleted else "wrote"], ts or "")
         if agent:
             f["agents"].add(agent)
 
+    deletes: List[Tuple[str, Any, Any, Any]] = []
     for p, cwd, sid, ts, agent in rows:
         if p:
             add(_abs_path(p, cwd), sid, ts, agent)
@@ -738,9 +771,13 @@ def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
             meta = json.loads(raw or "{}").get("metadata") or {}
         except ValueError:
             continue
+        cwd = meta.get("cwd")
         for p in (meta.get("patch_paths") or [])[1:]:  # the first is already in path_text
-            add(_abs_path(p, meta.get("cwd")), sid, ts, agent)
-    shell = [w for w in _shell_writes() if query.lower() in w["path"].lower()]
+            add(_abs_path(p, cwd), sid, ts, agent)
+        patch = _patch_of({"input": (meta.get("raw") or {}).get("tool_input") or {}})
+        deletes += [(_abs_path(p, cwd), sid, ts, agent) for p, d in _patch_sections(patch).items()
+                    if d[:1] == [_DELETED + " by the patch"]]
+    shell = _shell_writes()
     who: Dict[str, str] = {}
     conn = _db()
     if conn is not None and shell:
@@ -750,18 +787,33 @@ def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
         finally:
             conn.close()
     for w in shell:
-        f = merged.setdefault(w["path"], {"path": w["path"], "sids": set(), "n": 0, "last": "", "agents": set()})
-        f["agents"].add(who.get(w["sessionId"]) or "")
-        if w["sessionId"] not in f["sids"]:
-            f["sids"].add(w["sessionId"])
-            f["n"] += 1  # ponytail: may double-count a session that also used Edit on the file
-        f["last"] = max(f["last"], w["ts"] or "")
+        if w["deleted"]:
+            deletes.append((w["path"], w["sessionId"], w["ts"], who.get(w["sessionId"])))
+        else:
+            add(w["path"], w["sessionId"], w["ts"], who.get(w["sessionId"]))
+    # A deleted folder or glob marks the known files it took with it; a plain
+    # path is listed as itself, even if no agent wrote it first.
+    known = sorted(merged)
+    by_dir: Dict[str, List[str]] = defaultdict(list)
+    for p in known:
+        by_dir[os.path.dirname(p)].append(p)
+    for gone, sid, ts, agent in deletes:
+        if _GLOB.search(gone):
+            hit = [p for p in by_dir.get(os.path.dirname(gone), ()) if _removes(gone, p)]
+        else:  # the files under it, a contiguous run of the sorted paths
+            head = gone.rstrip("/") + "/"
+            i = bisect.bisect_left(known, head)
+            hit = list(itertools.takewhile(lambda p: p.startswith(head), known[i:i + 10000]))
+        for p in hit or [gone]:
+            if hit or not _GLOB.search(gone):
+                add(p, sid, ts, agent, deleted=True)
     if days > 0:
         from prismor.runtime.store import _since_filter
         keep = _since_filter(days * 24)
         merged = {k: f for k, f in merged.items() if keep(f["last"])}
     out = sorted(merged.values(), key=lambda f: f["last"], reverse=True)[:limit]
     return _redact({"files": [{"path": f["path"], "sessions": f["n"], "last": f["last"],
+                               "deleted": bool(f["gone"]) and f["gone"] >= f["wrote"],
                                "agents": sorted(a for a in f["agents"] if a)} for f in out]})
 
 
@@ -916,7 +968,8 @@ def format_blame(r: Dict[str, Any]) -> str:
         return head + "\nNo agent write to this " + ("line" if r.get("line") else "file") + " is on record."
     out = [head]
     for w in r["writes"]:
-        out += ["", f"{w['ts'][:19]}  {w['agent'] or 'agent'}  session {w['sessionId']}  +{w['added']} −{_removed(w)}",
+        out += ["", f"{w['ts'][:19]}  {w['agent'] or 'agent'}  session {w['sessionId']}  +{w['added']} −{_removed(w)}"
+                + ("  deleted" if w.get("deleted") else ""),
                 f"  asked: {_clip(' '.join(w['prompt'].split()), 160) or '(no prompt recorded)'}"]
         out += _diff_text(w["diff"][:20], "    ") + (["    …"] if len(w["diff"]) > 20 else [])
     return "\n".join(out)

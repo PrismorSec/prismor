@@ -247,3 +247,39 @@ def test_files_and_blame_join_relative_patch_paths_to_their_cwd(tmp_path):
     w2 = devlog.blame(c2)["writes"]
     assert [w["sessionId"] for w in w2] == ["s-cx2"] and w2[0]["added"] == 2
     assert [w["sessionId"] for w in devlog.blame(str(r1 / "src" / "new.py"))["writes"]] == ["s-cx1"]
+
+
+def test_deleted_files_stay_listed_and_blame_shows_the_deletion(tmp_path):
+    initialize_database(tmp_path)
+    conn = sqlite3.connect(prismor_home() / "prismor.db")
+    conn.execute("INSERT INTO sessions (session_id, agent, source, started_at, updated_at) "
+                 "VALUES ('s-del', 'claude', 'hook', datetime('now'), datetime('now'))")
+    r = str(tmp_path / "r")
+
+    def ev(ts, typ, path="", cmd="", raw=None):
+        conn.execute("INSERT INTO events (session_id, ts, type, agent_event, path_text, command_text, raw_json) "
+                     "VALUES ('s-del', ?, ?, 'PostToolUse', ?, ?, ?)",
+                     (ts, typ, path, cmd, json.dumps(raw or {"metadata": {"cwd": r}})))
+    ev("2026-12-01T00:00:01Z", "file_write", f"{r}/blog.md")
+    ev("2026-12-01T00:00:02Z", "file_write", f"{r}/build/out.js")
+    ev("2026-12-01T00:00:03Z", "file_write", f"{r}/a.log")
+    ev("2026-12-01T00:00:04Z", "file_write", f"{r}/back.py")
+    ev("2026-12-01T00:00:05Z", "shell", cmd="rm -f blog.md back.py")
+    ev("2026-12-01T00:00:06Z", "shell", cmd="rm -rf build && rm *.log")
+    ev("2026-12-01T00:00:07Z", "shell", cmd="git rm -q never_written.py")
+    ev("2026-12-01T00:00:08Z", "file_write", f"{r}/back.py")  # recreated: not deleted any more
+    patch = "*** Begin Patch\n*** Delete File: old.py\n*** End Patch"
+    ev("2026-12-01T00:00:09Z", "file_write", "old.py",
+       raw={"metadata": {"cwd": r, "raw": {"tool_input": {"command": patch}}}})
+    conn.commit()
+    conn.close()
+
+    got = {f["path"]: f["deleted"] for f in devlog.files()["files"]}
+    assert got == {f"{r}/blog.md": True, f"{r}/build/out.js": True, f"{r}/a.log": True,
+                   f"{r}/never_written.py": True, f"{r}/back.py": False, f"{r}/old.py": True}
+
+    b = devlog.blame(f"{r}/blog.md")["writes"]
+    assert [w["deleted"] for w in b] == [True, False] and b[0]["via"] == "shell"
+    assert devlog.blame(f"{r}/build/out.js")["writes"][0]["deleted"]
+    assert devlog.blame(f"{r}/old.py")["writes"][0]["deleted"]
+    assert "deleted" in devlog.format_blame(devlog.blame(f"{r}/a.log"))

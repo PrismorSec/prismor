@@ -1256,6 +1256,7 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .file-item { padding:7px 8px; border-radius:6px; cursor:pointer; border-bottom:1px solid var(--gray-100); }
   .file-item:hover { background:var(--gray-50); }
   .file-item.active { background:rgba(59,130,246,.10); }
+  .file-item.deleted .dev-mono { text-decoration:line-through; color:var(--gray-500); }
   .ftree-dir { margin-left:12px; }
   .ftree-dir > summary { cursor:pointer; padding:4px 6px; border-radius:6px; font-family:var(--mono,ui-monospace,monospace); font-size: 12px; font-weight:600; }
   .ftree-dir > summary:hover { background:var(--gray-50); }
@@ -3960,7 +3961,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 
 <div id="page-files" class="page">
   <div class="section" style="margin-top:0"><h2><svg class="icon sec-ico"><use href="#i-folder"/></svg>Files</h2><div class="rule"></div>
-    <span class="hint">Every file an agent wrote, and the session that changed it.</span>
+    <span class="hint">Every file an agent wrote or deleted, and the session that changed it.</span>
   </div>
   <div class="ext-layout files-layout">
     <div class="card">
@@ -6246,8 +6247,9 @@ async function loadFiles() {
   } catch (e) { el.innerHTML = '<div class="empty" style="color:#b91c1c">' + safe(e.message) + '</div>'; }
 }
 function fileRow(f, label) {
-  return '<div class="file-item' + (f.path === _filesSel ? ' active' : '') + '" data-path="' + safeAttr(f.path) + '" onclick="openFile(this.dataset.path)">' +
-    '<div class="dev-mono" title="' + safeAttr(f.path) + '">&lrm;' + safe(label) + '</div><div class="dev-quiet" style="margin:0">' +
+  return '<div class="file-item' + (f.path === _filesSel ? ' active' : '') + (f.deleted ? ' deleted' : '') + '" data-path="' + safeAttr(f.path) + '" onclick="openFile(this.dataset.path)">' +
+    '<div class="dev-mono" title="' + safeAttr(f.path) + (f.deleted ? ' (deleted)' : '') + '">&lrm;' + safe(label) + '</div><div class="dev-quiet" style="margin:0">' +
+    (f.deleted ? '<span class="ext-kind" title="An agent deleted it after its last write">deleted</span> ' : '') +
     (f.agents && f.agents.length ? safe(f.agents.join(', ')) + ' · ' : '') +
     f.sessions + ' session' + (f.sessions === 1 ? '' : 's') + ' · ' + safe(extWhen(f.last)) + '</div></div>';
 }
@@ -6293,7 +6295,8 @@ async function openFile(path) {
       '<div class="dev-quiet" style="margin:0 0 6px">' + ws.length + ' change' + (ws.length === 1 ? '' : 's') + ' by agents, newest first · ' +
       devCounts({added: ws.reduce((n, w) => n + w.added, 0), removed: ws.reduce((n, w) => n + w.removed, 0), removedUnknown: ws.some(w => w.removedUnknown)}) + '</div>' +
       (ws.length ? ws.map(w => '<div class="dev-row"><div><b>' + safe(w.agent || 'agent') + '</b> <span class="dev-quiet">' + safe(extWhen(w.ts)) + '</span> ' + devCounts(w) + ' ' +
-        (w.via ? '<span class="ext-kind" title="Written from a shell command; the text it replaced was not recorded">' + safe(w.via) + '</span> ' : '') +
+        (w.deleted ? '<span class="ext-kind" title="This change deleted the file">deleted</span> ' : '') +
+        (w.via ? '<span class="ext-kind" title="' + (w.deleted ? 'Deleted' : 'Written') + ' from a shell command; the text it ' + (w.deleted ? 'removed' : 'replaced') + ' was not recorded">' + safe(w.via) + '</span> ' : '') +
         '<a class="ext-sess" onclick="openSessionView(\'' + safeJsArg(w.sessionId) + '\')">session ' + safe(w.sessionId.slice(0, 8)) + '</a></div>' +
         '<div class="dev-quiet" style="margin:2px 0 0">asked: ' + safe(w.prompt || '(no prompt recorded)') + '</div>' + devDiff(w.diff, w.truncated) + '</div>').join('')
         : '<div class="empty">No agent change to this file is on record.</div>');
