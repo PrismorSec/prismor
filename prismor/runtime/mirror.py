@@ -579,6 +579,43 @@ def native_call(tool_name: str, arguments: Any) -> Tuple[str, Any]:
     return tool, args
 
 
+# Codex "code mode": ``exec`` takes JavaScript that calls the real tools
+# (``tools.exec_command({cmd: "..."})``), so the shell line and the patch are
+# string literals inside it, where no command or path rule can read them.
+_JS_STRING = re.compile(r""""((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\]|\\.)*)`""", re.S)
+_JS_COMMAND_KEY = re.compile(r"""\b(cmd|chars)["']?\s*:\s*(?=["'`])""")
+_JS_ESCAPE = re.compile(r"\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)", re.S)
+
+
+def _js_value(literal: "re.Match") -> str:
+    def char(m: "re.Match") -> str:
+        e = m.group(1)
+        return chr(int(e[1:], 16)) if len(e) > 1 else {"n": "\n", "t": "\t", "r": "\r"}.get(e, e)
+    return _JS_ESCAPE.sub(char, next(g for g in literal.groups() if g is not None))
+
+
+def code_mode_calls(tool_name: str, arguments: Any) -> List[Tuple[str, Any]]:
+    """The call itself, then each tool call written inside a code-mode script."""
+    calls = [(tool_name, arguments)]
+    script = arguments.get("input") if tool_name == "exec" and isinstance(arguments, dict) else None
+    if not isinstance(script, str) or not re.search(r"\btools\s*[.\[]", script):
+        return calls
+    commands = 0
+    for key in _JS_COMMAND_KEY.finditer(script):
+        literal = _JS_STRING.match(script, key.end())
+        if not literal:
+            continue
+        name = key.group(1)
+        commands += name == "cmd"
+        calls.append(("exec_command" if name == "cmd" else "write_stdin", {name: _js_value(literal)}))
+    strings = [_js_value(m) for m in _JS_STRING.finditer(script)]
+    calls += [("apply_patch", {"input": s}) for s in strings if "*** Begin Patch" in s]
+    if script.count("exec_command") > commands:  # built in a variable: any string may be it
+        calls += [("exec_command", {"cmd": s}) for s in strings
+                  if " " in s and "*** Begin Patch" not in s]
+    return calls
+
+
 def _abs_path(raw: str, workspace: Optional[Path]) -> str:
     """``raw`` made absolute against ``workspace`` for the policy engine.
 

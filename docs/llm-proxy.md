@@ -201,6 +201,12 @@ Responses API's `shell_call`, `apply_patch_call`, `computer_call` and
 `mcp_approval_request`, and chat `custom` tools. An unknown `*_call` type is
 judged too.
 
+Codex's code mode sends one `exec` call holding JavaScript that calls the real
+tools. The commands (`tools.exec_command`, `tools.write_stdin`) and patches
+(`tools.apply_patch`) written in that script are judged as well, and one denied
+call refuses the whole script. This reads string literals, so a command a script
+assembles from pieces at run time is not seen.
+
 **Content the agent did not write.** Tool results, text documents and tool
 descriptions are judged one at a time. In enforce, a piece that policy blocks as
 prompt injection is replaced with a note before the request leaves, and the rest
