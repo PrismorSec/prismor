@@ -84,7 +84,7 @@ from pathlib import Path
 from socketserver import ThreadingMixIn
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from prismor.runtime.canary import agent_view
 from prismor.runtime.http_gate import browser_gate
@@ -2970,7 +2970,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return None, None, None
         presented = (self.headers.get("x-api-key")
                      or self.headers.get("x-goog-api-key")
-                     or (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip())
+                     or self.headers.get("api-key")                  # Azure OpenAI SDKs
+                     or (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
+                     # Gemini REST; _relay strips it before the request goes upstream.
+                     or parse_qs(urlsplit(self.path).query).get("key", [""])[0])
         meta = self.config.resolve_key(presented) if presented else None
         if meta is None:
             return None, None, "unknown or revoked Prismor key"
