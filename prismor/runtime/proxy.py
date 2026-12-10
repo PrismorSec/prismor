@@ -2772,6 +2772,30 @@ def _sse_text_frames(provider: str, message: str, index: int = 0) -> bytes:
 
 # ── HTTP surface ─────────────────────────────────────────────────────────────
 
+def _read_chunked(rfile: Any, limit: int) -> Tuple[Optional[bytes], int]:
+    """``(body, 200)`` for a chunked request body, else ``(None, 400 or 413)``."""
+    body = bytearray()
+    while True:
+        size_text = rfile.readline(1024).split(b";", 1)[0].strip()
+        if not re.fullmatch(rb"[0-9a-fA-F]+", size_text):
+            return None, 400
+        size = int(size_text, 16)
+        if size == 0:
+            break
+        if len(body) + size > limit:
+            return None, 413
+        data = rfile.read(size)
+        if len(data) != size or rfile.readline(3) not in (b"\r\n", b"\n"):
+            return None, 400
+        body += data
+    while True:                      # trailers, up to the blank line
+        line = rfile.readline(8192)
+        if line in (b"\r\n", b"\n"):
+            return bytes(body), 200
+        if not line:
+            return None, 400
+
+
 class _ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
@@ -2813,6 +2837,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._forward(b"")
 
     def do_POST(self) -> None:  # noqa: N802
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            # .NET's HttpClient and any streamed upload send no Content-Length.
+            # Unread, the body looked empty: observe forwarded nothing.
+            body, status = _read_chunked(self.rfile, MAX_BODY_BYTES)
+            if body is None:
+                self.close_connection = True
+                self._json({"error": "payload too large" if status == 413
+                            else "malformed chunked body"}, status=status)
+                return
+            self._forward(body)
+            return
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:

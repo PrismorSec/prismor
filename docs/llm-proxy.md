@@ -99,6 +99,9 @@ event carries `client_session_id`, the id the agent's hooks log under, and
 Not covered yet: agents that pin certificates, Codex's zstd bodies on Python
 before 3.14, and a launcher killed with SIGKILL leaves the agent running.
 
+Request bodies may be sent with `Content-Length` or chunked (what .NET's
+`HttpClient` and streamed uploads do), up to 32 MB.
+
 `GET /health` reports the surface and mode. Paths that are not generation, such
 as `/v1/models`, token counting and embeddings, are forwarded with secrets masked
 but are not judged. In enforce, a path the proxy does not recognise is refused;
