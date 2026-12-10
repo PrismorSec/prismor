@@ -103,6 +103,11 @@ PROVIDER_ROUTES: Tuple[Tuple[str, str], ...] = (
     ("/v1/complete", "anthropic"),
     ("/v1/chat/completions", "openai"),
     ("/v1/responses", "openai"),
+    # Compaction is a model call over the whole conversation, so it is screened
+    # like one: Codex and the Agents SDK send it mid-run.
+    ("/v1/responses/compact", "openai"),
+    ("/openai/responses/compact", "openai"),
+    ("/backend-api/codex/responses/compact", "openai"),
     # Codex signed in with ChatGPT: the Responses shape on chatgpt.com.
     ("/backend-api/codex/responses", "openai"),
     # Gemini names the method in the path, not the body, and carries the model
@@ -176,6 +181,9 @@ _PASSTHROUGH_PATHS = (
     ":countTokens",
     "/count_tokens",
     "/tokenize",
+    "/responses/input_tokens",
+    ":embedContent",
+    ":batchEmbedContents",
 )
 
 # GET /v1/models/<id> and Gemini /v1beta/models/<model>: a lookup, not a call.
