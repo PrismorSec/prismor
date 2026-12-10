@@ -318,6 +318,7 @@ def read_tags(entry: Dict[str, Any], session: str) -> Set[str]:
 
 _WRITE_FLAGS = {"-o", "--output", "-O", "--output-document"}
 _COPY_CMDS = {"cp", "mv", "install"}
+_DELETE_CMDS = {"rm", "unlink", "shred"}
 _FETCH_CMDS = {"curl", "wget"}
 # The short flag naming the output file, ending a cluster (`curl -sSLo f`,
 # `wget -qO f`). ponytail: only as the last letter of the cluster; an
@@ -384,6 +385,9 @@ class ShellScan(NamedTuple):
     reads: Set[str]
     writes: Set[str]
     fetched: Set[str]  # the writes that are a fetch landing on disk
+    # Paths it removes (`rm`, `unlink`, `git rm`, a `mv` source), as written:
+    # a glob or a directory stays one key, matched against known files later.
+    deleted: Set[str] = frozenset()  # type: ignore[assignment]
 
 
 def _closing_paren(text: str, start: int) -> int:
@@ -629,7 +633,7 @@ class _Scanner:
         self.cwd = cwd
         # False after `cd $S` / `cd -`: relative paths then name no known file.
         self.cwd_known = True
-        self.out = ShellScan(set(), set(), set())
+        self.out = ShellScan(set(), set(), set(), set())
         self.tainted: Set[str] = set()
         self.parts: List[Tuple[str, str]] = []
         self.evaluated: Dict[int, bool] = {}
@@ -754,6 +758,12 @@ class _Scanner:
                 )
                 if cmd in _READ_CMDS and seg_carries:
                     self.tainted.update(positional)
+
+                if cmd in _DELETE_CMDS or (cmd == "git" and positional[:1] == ["rm"]):
+                    gone = positional[1:] if cmd == "git" else positional
+                    out.deleted.update(self.path(a) for a in gone)
+                elif cmd == "mv" and len(positional) >= 2:
+                    out.deleted.update(self.path(a) for a in positional[:-1])
 
                 if cmd == "tee":
                     seg_writes |= {self.path(a) for a in positional}
