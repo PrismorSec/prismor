@@ -100,8 +100,9 @@ Not covered yet: agents that pin certificates, Codex's zstd bodies on Python
 before 3.14, and a launcher killed with SIGKILL leaves the agent running.
 
 `GET /health` reports the surface and mode. Paths that are not generation, such
-as `/v1/models`, token counting and embeddings, are forwarded with secrets masked
-but are not judged. In enforce, a path the proxy does not recognise is refused;
+as `/v1/models`, token counting (including `/v1/responses/input_tokens`) and
+embeddings (OpenAI `/embeddings`, Gemini `:embedContent` and
+`:batchEmbedContents`), are forwarded with secrets masked but are not judged. In enforce, a path the proxy does not recognise is refused;
 in observe it is forwarded, masked.
 
 ![The proxy denying a proposed tool call, buffered and streamed](llm-proxy/enforce.png)
@@ -289,7 +290,7 @@ response-side redaction of a streamed A2A reply is not yet done.
 | Screened | Not screened (refused in enforce, masked and forwarded in observe) |
 |---|---|
 | Anthropic messages and completions | message batches |
-| OpenAI chat, completions, responses (also Azure) | batches, realtime, assistants and threads |
+| OpenAI chat, completions, responses and compaction (also Azure) | batches, realtime, assistants and threads |
 | Gemini `generateContent` and its streaming form | batches, Live, `/v1beta/interactions` |
 | Bedrock `invoke`, `converse` and their streaming forms | |
 | Vertex `rawPredict`, `streamRawPredict` | |
