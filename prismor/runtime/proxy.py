@@ -1968,9 +1968,13 @@ def error_body(provider: str, message: str, status: int = 403,
                    "error": {"code": -32001, "message": message,
                              "data": {"prismor": "policy_block"}}}
         return json.dumps(payload).encode()
+    # A 5xx is the upstream (or this proxy) failing, not a verdict: calling it a
+    # policy block sends whoever reads it looking for a rule that does not exist.
+    failed = status >= 500
     if provider == "anthropic":
         payload = {"type": "error",
-                   "error": {"type": "permission_error", "message": message}}
+                   "error": {"type": "api_error" if failed else "permission_error",
+                             "message": message}}
     elif provider == "google":
         # google.genai.errors.APIError reads code/message/status off this shape;
         # anything else surfaces to the caller as an unparsable-response crash
@@ -1979,8 +1983,10 @@ def error_body(provider: str, message: str, status: int = 403,
                              "status": "PERMISSION_DENIED" if status == 403
                              else "UNAUTHENTICATED" if status == 401 else "INTERNAL"}}
     else:
-        payload = {"error": {"message": message, "type": "permission_error",
-                             "code": "prismor_policy_block"}}
+        payload = {"error": {"message": message,
+                             "type": "server_error" if failed else "permission_error",
+                             "code": "prismor_upstream_error" if failed
+                             else "prismor_policy_block"}}
     return json.dumps(payload).encode()
 
 
@@ -2750,6 +2756,30 @@ def _responses_refusal_frames(message: str, index: int) -> bytes:
                     for f in frames)
 
 
+def _spoken_response(model: str, message: str, streaming: bool) -> bytes:
+    """A whole Responses API answer that says ``message``, buffered or as SSE."""
+    item = {"id": "msg_prismor_0", "type": "message", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": message, "annotations": []}]}
+    response = {
+        "id": f"resp_prismor_{int(time.time() * 1000)}", "object": "response",
+        "created_at": int(time.time()), "model": model or "prismor", "status": "completed",
+        "output": [item], "parallel_tool_calls": False, "tool_choice": "none", "tools": [],
+        # Nothing reached a model. SDKs require the block all the same.
+        "usage": {"input_tokens": 0, "input_tokens_details": {"cached_tokens": 0},
+                  "output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0},
+                  "total_tokens": 0},
+    }
+    if not streaming:
+        return json.dumps(response).encode()
+
+    def frame(kind: str, value: Dict[str, Any]) -> bytes:
+        return f"event: {kind}\ndata: {json.dumps({'type': kind, 'response': value})}\n\n".encode()
+
+    return (frame("response.created", {**response, "status": "in_progress", "output": []})
+            + _responses_refusal_frames(message, 0)
+            + frame("response.completed", response))
+
+
 def _sse_text_frames(provider: str, message: str, index: int = 0) -> bytes:
     """A refusal rendered as stream events the client already knows how to read.
 
@@ -2896,7 +2926,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _say(self, model: str, message: str, streaming: bool) -> None:
-        """Answer a refused chat/completions turn as the assistant, at 200.
+        """Answer a refused chat/completions or Responses turn as the assistant, at 200.
 
         A voice platform treats a 403 from its LLM as an outage: it drops the
         call or, worse, retries on a backup model Prismor never sees. Spoken
@@ -2904,7 +2934,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         """
         meta = {"id": f"chatcmpl-prismor-{int(time.time() * 1000)}",
                 "created": int(time.time()), "model": model or "prismor"}
-        if streaming:
+        if normalized_path(self.path).endswith("/responses"):
+            body = _spoken_response(model, message, streaming)
+            ctype = "text/event-stream" if streaming else "application/json"
+        elif streaming:
             frames = [
                 {**meta, "object": "chat.completion.chunk",
                  "choices": [{"index": 0, "delta": {"role": "assistant", "content": message},
