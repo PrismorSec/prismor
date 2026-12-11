@@ -5,7 +5,7 @@ pass, no LLM judge), measured by `python3 scripts/bench_policy.py` on the
 in-repo corpus. Generated with `--update-baseline`; edit the reasons in
 `tests/fixtures/corpus/sources.yaml` (`residual:`), not here.
 
-Attack cases: 146, detected (warn or block): 146 (100.0%). Benign cases: 457, blocked: 0 (0.0%), warned: 11.
+Attack cases: 147, detected (warn or block): 147 (100.0%). Benign cases: 464, blocked: 0 (0.0%), warned: 11.
 
 Case ids name the test or template that holds the case.
 
