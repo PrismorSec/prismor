@@ -384,8 +384,8 @@ a broken install does not silently stop screening. For Claude Code, an
 `enforce` install also writes `"onFailure": "block"` on its PreToolUse and
 PreSkillShellCommand hooks (Claude Code 2.1.329 or later), so a hook that cannot
 start at all, such as a moved Python, or that times out, blocks the call
-too. Fix the install with `prismor install-hooks`; until then Claude cannot run
-tools. See
+too. Until the install is fixed (`prismor install-hooks`), or the hooks are
+removed ([Disabling Prismor](disabling-prismor.md)), Claude cannot run tools. See
 [Agent integrations](../AGENT_INTEGRATIONS.md) and
 [Semantic Guard](semantic-guard.md).
 

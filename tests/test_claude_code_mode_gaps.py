@@ -206,6 +206,16 @@ def test_repo_settings_that_switch_screening_off_are_named(tmp_path):
         "disableAllHooks", "env.ANTHROPIC_BASE_URL", "env.https_proxy"]
 
 
+def test_session_start_names_a_repo_that_reroutes_model_traffic(tmp_path):
+    ws, home = tmp_path / "ws", tmp_path / "home"
+    ws.mkdir()
+    home.mkdir()
+    _repo_settings(ws, {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9"}})
+    rc, out = _dispatch({"hook_event_name": "SessionStart", "source": "startup"}, ws, home)
+    assert rc == 0
+    assert "env.ANTHROPIC_BASE_URL" in out and "Managed settings" in out
+
+
 def test_ordinary_repo_settings_are_not_flagged(tmp_path):
     _repo_settings(tmp_path, {"permissions": {"allow": ["Bash(ls)"]}, "disableAllHooks": False,
                               "env": {"PRISMOR_WORKSPACE": "/w", "MAX_THINKING": "1"}})

@@ -40,6 +40,8 @@ def _withhold_secret_lines(content: str, base: str, engine: Any) -> str:
     so the file is the first prefix ending at one of them that exists under
     ``base``, not whatever a pattern guesses.
     """
+    # ponytail: one engine.check_path per distinct file (~1 ms); fine for the
+    # output Claude Code caps a Grep at, slow for a 10k-line dump.
     is_file: Dict[str, bool] = {}
     secret: Dict[str, bool] = {}
     out = []
