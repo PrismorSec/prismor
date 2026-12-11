@@ -147,7 +147,7 @@ class HookDispatchForSubagents(unittest.TestCase):
         self.assertEqual(code, 0)
         decision = out["hookSpecificOutput"]
         self.assertEqual(decision["permissionDecision"], "deny")
-        self.assertIn("a subagent cannot ask", decision["permissionDecisionReason"])
+        self.assertIn("a subagent cannot show an inline approval prompt", decision["permissionDecisionReason"])
         # The main agent still gets the real approval prompt.
         code, out = self._dispatch({"hook_event_name": "PreToolUse", "tool_use_id": "t2", "tool_name": "Bash",
                                     "tool_input": {"command": cmd}})
