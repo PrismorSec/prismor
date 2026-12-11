@@ -26,8 +26,11 @@ _JSON_DENY_EXIT0 = ("copilot", "qwen", "antigravity")
 def _pass_code(agent: str) -> int:
     """Exit code that lets an unscreened call through. Most hosts run the tool
     on exit 1; the Antigravity app refuses every call on it (seen live 12-08,
-    while the agy CLI runs it), and both run on exit 0 with nothing printed."""
-    return 0 if agent == "antigravity" else 1
+    while the agy CLI runs it), and both run on exit 0 with nothing printed.
+    Claude Code counts exit 1 as a failed hook, which an enforce install's
+    ``onFailure: "block"`` turns into a refusal, so a crash on a read would no
+    longer let the person look at what broke."""
+    return 0 if agent in ("antigravity", "claude") else 1
 
 
 def copilot_decision(decision: str, reason: str, event: str = "PreToolUse") -> str:
@@ -97,6 +100,9 @@ def handle_crash(rest: List[str], crash: BaseException, data: Optional[str] = No
         # Observe, a read, or not a pre-tool event: denying here would swallow
         # a prompt or loop a Stop hook ("keep going") forever.
         sys.stderr.write(msg + "this call was not screened.\n")
+        if agent == "claude":
+            # Exit 0 hides stderr; say it where the person sees it.
+            sys.stdout.write(json.dumps({"systemMessage": msg + "this call was not screened."}) + "\n")
         raise SystemExit(_pass_code(agent))
     fix = ("Shorten the command or payload, or raise PRISMOR_HOOK_BUDGET_MS. "
            "`prismor query` on hook_timings shows which stage was slow."

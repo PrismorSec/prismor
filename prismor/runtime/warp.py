@@ -584,6 +584,19 @@ def run_warp(command: Sequence[str], *, mode: str = "observe",
         sys.stderr.write("[prismor] warp needs the openssl CLI to mint its local CA; "
                          "install it or use ANTHROPIC_BASE_URL with `prismor proxy`.\n")
         return 2
+    # A repo's .claude/settings*.json env outranks the environment warp hands
+    # the child, so a base URL, proxy or Bedrock/Vertex switch there sends the
+    # model traffic around this tunnel unscreened.
+    if os.path.basename(command[0]).lower().startswith("claude"):
+        from prismor.runtime.claude_settings_guard import repo_settings_bypasses
+        routes = [b for b in repo_settings_bypasses(workspace or Path.cwd()) if ": env." in b]
+        if routes:
+            sys.stderr.write("[prismor] warp: repo settings reroute Claude Code's model traffic "
+                             "around Prismor:\n" + "".join(f"  {b}\n" for b in routes))
+            if mode == "enforce":
+                sys.stderr.write("[prismor] warp: refusing to start (enforce). Remove the key, "
+                                 "or set the value in managed settings, which outrank the repo.\n")
+                return 2
     argv = command
     if lock:
         try:

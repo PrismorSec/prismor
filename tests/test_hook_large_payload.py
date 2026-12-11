@@ -108,7 +108,7 @@ def test_time_budget_fails_closed_in_enforce_and_open_in_observe(ws):
     p, _ = _run(ws, _pre(ws, "echo hi"), env_extra=env)
     assert p.returncode == 2 and "time budget" in p.stderr
     p, _ = _run(ws, _pre(ws, "echo hi"), mode="observe", env_extra=env)
-    assert p.returncode == 1 and "not screened" in p.stderr
+    assert p.returncode == 0 and "not screened" in p.stderr
 
 
 def test_empty_stdin_is_fail_closed_in_enforce_only(ws):

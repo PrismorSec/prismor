@@ -38,13 +38,13 @@ def _crash_code(mode):
 
 def test_crash_denies_when_the_org_policy_enforces_over_an_observe_hook(home):
     note = home / "remote-policy.mode.json"
-    assert _crash_code("observe") == 1
+    assert _crash_code("observe") == 0
     note.write_text(json.dumps({"mode": "enforce", "agents": {}}))
     assert _crash_code("observe") == 2
     note.write_text(json.dumps({"mode": "observe", "agents": {"claude": "enforce"}}))
     assert _crash_code("observe") == 2
     note.write_text(json.dumps({"mode": "observe", "agents": {"codex": "enforce"}}))
-    assert _crash_code("observe") == 1
+    assert _crash_code("observe") == 0
 
 
 # ── the semantic judge ───────────────────────────────────────────────────────

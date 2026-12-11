@@ -68,7 +68,8 @@ def test_codex_on_windows_uses_the_json_deny(monkeypatch, capsys):
 ])
 def test_where_a_deny_would_do_harm_the_call_goes_through(monkeypatch, capsys, payload, mode):
     code, _, err = _crash(monkeypatch, capsys, payload, mode=mode)
-    assert code == 1 and "not screened" in err
+    # Claude passes with 0: an enforce install's onFailure: "block" refuses on 1.
+    assert code == 0 and "not screened" in err
 
 
 @pytest.mark.parametrize("raw", ["", "not json", "[1, 2]", "null"])
@@ -92,7 +93,7 @@ def test_missing_mode_means_observe(monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(PRE)))
     with pytest.raises(SystemExit) as exc:
         hfc.handle_crash(["--agent", "claude"], RuntimeError("boom"))
-    assert exc.value.code == 1
+    assert exc.value.code == 0
 
 
 # ── crash points inside immunity_cli that used to sit outside the guard ──────
@@ -114,7 +115,7 @@ def test_cli_module_that_cannot_import_denies_on_enforce(monkeypatch):
 
 def test_cli_module_that_cannot_import_passes_on_observe(monkeypatch):
     monkeypatch.setitem(sys.modules, "prismor.runtime.cli", None)
-    assert _dispatch(monkeypatch, ["hook-dispatch", "--agent", "claude", "--mode", "observe"]) == 1
+    assert _dispatch(monkeypatch, ["hook-dispatch", "--agent", "claude", "--mode", "observe"]) == 0
 
 
 def test_stdin_failure_inside_the_dispatcher_denies(monkeypatch):
@@ -212,7 +213,7 @@ def test_broken_import_uses_the_hosts_own_protocol(tmp_path):
 ])
 def test_broken_import_does_not_deny_where_it_must_not(tmp_path, payload, mode):
     r = _run(_install(tmp_path), payload=payload, mode=mode)
-    assert r.returncode == 1 and "not screened" in r.stderr
+    assert r.returncode == 0 and "not screened" in r.stderr
 
 
 def test_broken_hookd_denies_too(tmp_path):

@@ -3012,7 +3012,8 @@ class PolicyEngine:
             if _cmd:
                 try:
                     findings.extend(
-                        self._check_execution_targets(_cmd, index, session_id, subject_dict)
+                        self._check_execution_targets(_cmd, index, session_id, subject_dict,
+                                                      root=self._script_root(event))
                     )
                 except Exception as exc:
                     sys.stderr.write(f"[prismor] execution target check error: {exc}\n")
@@ -4318,6 +4319,7 @@ class PolicyEngine:
         index: int,
         session_id: str,
         subject_dict: Optional[Dict[str, Any]] = None,
+        root: Optional[Path] = None,
     ) -> List[Dict[str, Any]]:
         """Evaluate the CONTENT a command would run, not just the command.
 
@@ -4331,7 +4333,7 @@ class PolicyEngine:
         from prismor.runtime.exec_targets import collect
         from prismor.runtime.shell_context import is_inert_match
 
-        cwd = self.workspace or Path.cwd()
+        cwd = root or self.workspace or Path.cwd()
         advisory = self.execution_target_action != "enforce"
         findings: List[Dict[str, Any]] = []
         seen: Set[Tuple[str, str]] = set()
@@ -4599,8 +4601,30 @@ class PolicyEngine:
         })
         return findings
 
+    def _script_root(self, event: Dict[str, Any]) -> Optional[Path]:
+        """Where the commands of ``event`` run, for finding the scripts they name.
+
+        The workspace, unless the event says the agent runs elsewhere
+        (``metadata.script_root``, set by the LLM proxy from the directory the
+        agent reports). A standalone proxy judges against its own neutral
+        workspace (proxy.default_workspace), where ``bash deploy.sh`` names no
+        file at all, so a script or Makefile payload went unread there.
+        The filesystem root and the home directory itself are refused: they
+        would widen the containment boundary below to everything.
+        """
+        raw = event.get("_script_root") or (event.get("metadata") or {}).get("script_root")
+        if raw and isinstance(raw, str) and os.path.isabs(raw):
+            try:
+                real = Path(os.path.realpath(raw))
+                if (real.is_dir() and real.parent != real
+                        and real != Path(os.path.realpath(str(Path.home())))):
+                    return real
+            except (OSError, ValueError):
+                pass
+        return self.workspace
+
     def _resolve_script_in_workspace(
-        self, raw_path: str, bases: Optional[List[str]] = None
+        self, raw_path: str, bases: Optional[List[str]] = None, root: Optional[Path] = None
     ) -> Optional[Path]:
         """Resolve a script path referenced by a shell command to a real file
         that lives *inside* the workspace. Returns None otherwise.
@@ -4616,10 +4640,11 @@ class PolicyEngine:
         Out-of-workspace droppers (`/tmp/x`) are already covered by the
         fetch-then-execute rule.
         """
-        if self.workspace is None or not raw_path:
+        root = root or self.workspace
+        if root is None or not raw_path:
             return None
         try:
-            ws_real = Path(os.path.realpath(str(self.workspace)))
+            ws_real = Path(os.path.realpath(str(root)))
         except (OSError, ValueError):
             return None
 
@@ -4628,11 +4653,11 @@ class PolicyEngine:
         if cand.is_absolute():
             candidates.append(cand)
         else:
-            candidates.append(Path(self.workspace) / raw_path)
+            candidates.append(Path(root) / raw_path)
             for base in bases or []:
                 # A cd target is itself untrusted text; containment below is
                 # what makes trying it safe.
-                candidates.append(Path(self.workspace) / base / raw_path)
+                candidates.append(Path(root) / base / raw_path)
 
         for c in candidates:
             try:
@@ -4678,8 +4703,9 @@ class PolicyEngine:
         if seen is None:
             seen = set()
         cd_bases = _extract_cd_targets(command)
+        root = self._script_root(event)
         for n, raw_path in enumerate(_extract_invoked_scripts(command)):
-            real = self._resolve_script_in_workspace(raw_path, cd_bases)
+            real = self._resolve_script_in_workspace(raw_path, cd_bases, root)
             if real is None:
                 continue
             key = str(real)
@@ -4704,7 +4730,7 @@ class PolicyEngine:
                 # symlink-resolved, so relpath against the raw workspace would
                 # leak `../` noise on platforms where the root is itself a
                 # symlink (e.g. macOS /var → /private/var).
-                rel = os.path.relpath(str(real), os.path.realpath(str(self.workspace)))
+                rel = os.path.relpath(str(real), os.path.realpath(str(root)))
             except ValueError:
                 rel = str(real)
 
@@ -4757,6 +4783,7 @@ class PolicyEngine:
                     "_script_line": True,
                     "_script_depth": depth + 1,
                     "_script_seen": seen,
+                    "_script_root": str(root),
                 }
                 for f in self.evaluate(synthetic, index, session_id, subject):
                     rule_id = str(f.get("ruleId", ""))

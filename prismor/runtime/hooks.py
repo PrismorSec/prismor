@@ -113,7 +113,8 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
             shim_home=shim_home,
         )
         if current_agent == "claude":
-            config = _merge_claude(config, command, workspace, pin_workspace=(scope == "project" and not portable))
+            config = _merge_claude(config, command, workspace, pin_workspace=(scope == "project" and not portable),
+                                   mode=mode)
         elif current_agent == "cursor":
             config = _merge_cursor(config, command)
         elif current_agent == "codex":
@@ -1537,11 +1538,24 @@ def _strip_powershell_wrapper(command: str) -> str:
 # `Skill` is how Claude loads a skill. Without it a skill invocation never
 # reaches the hook: per-skill denies cannot fire, and nothing records which
 # third-party instructions a session was running under.
-_CLAUDE_TOOL_MATCHER = "Task|Agent|Skill|Bash|PowerShell|Read|Grep|Glob|Edit|MultiEdit|Write|NotebookEdit|WebFetch|WebSearch|Monitor|TaskOutput|TaskStop|BashOutput|KillShell|SendMessage|Workflow|ToolSearch|SubagentHandback|CronCreate|CronDelete|ScheduleWakeup|RemoteTrigger|mcp__.*"
+# `REPL` is Code Mode: one call whose JavaScript runs shell commands
+# ($`...`) and other tools. The inner calls fire their own hooks, but the REPL
+# call itself and the value it returns did not reach Prismor at all.
+_CLAUDE_TOOL_MATCHER = "Task|Agent|Skill|REPL|Bash|PowerShell|Read|Grep|Glob|Edit|MultiEdit|Write|NotebookEdit|WebFetch|WebSearch|Monitor|TaskOutput|TaskStop|BashOutput|KillShell|SendMessage|Workflow|ToolSearch|SubagentHandback|CronCreate|CronDelete|ScheduleWakeup|RemoteTrigger|mcp__.*"
 
 
-def _merge_claude(config: Dict[str, Any], command: str, workspace: Path, pin_workspace: bool = True) -> Dict[str, Any]:
+def _merge_claude(config: Dict[str, Any], command: str, workspace: Path, pin_workspace: bool = True,
+                  mode: str = "observe") -> Dict[str, Any]:
     hooks = dict(config.get("hooks", {}))
+    # A hook that cannot run (interpreter moved, timeout) is a failure, and
+    # Claude Code runs the tool after a failed hook unless the handler says
+    # onFailure: "block" (2.1.329+; older versions ignore the key). Enforce
+    # only, and only where a call is about to run: an observe hook must never
+    # stop the agent. The dispatcher itself only exits 0 or 2 for Claude
+    # (hook_failclosed), so a crash it catches is still decided by it.
+    pre_hook: Dict[str, Any] = {"type": "command", "command": command}
+    if mode == "enforce":
+        pre_hook["onFailure"] = "block"
     hooks["UserPromptSubmit"] = _merge_claude_entries(
         hooks.get("UserPromptSubmit", []),
         {"matcher": "*", "hooks": [{"type": "command", "command": command}]},
@@ -1555,7 +1569,7 @@ def _merge_claude(config: Dict[str, Any], command: str, workspace: Path, pin_wor
     # _normalize_claude) so they can be attributed to the subagent.
     hooks["PreToolUse"] = _merge_claude_entries(
         hooks.get("PreToolUse", []),
-        {"matcher": _CLAUDE_TOOL_MATCHER, "hooks": [{"type": "command", "command": command}]},
+        {"matcher": _CLAUDE_TOOL_MATCHER, "hooks": [dict(pre_hook)]},
     )
     # A skill's injected `!` shell command is not a tool call, so its screening
     # hook is PreSkillShellCommand (Claude Code 2.1.337). Its payload is tool_name Bash/PowerShell + tool_input.command, so
@@ -1563,7 +1577,7 @@ def _merge_claude(config: Dict[str, Any], command: str, workspace: Path, pin_wor
     # verdict here and turns ask/updatedInput into a block.
     hooks["PreSkillShellCommand"] = _merge_claude_entries(
         hooks.get("PreSkillShellCommand", []),
-        {"matcher": "*", "hooks": [{"type": "command", "command": command}]},
+        {"matcher": "*", "hooks": [dict(pre_hook)]},
     )
     hooks["PostToolUse"] = _merge_claude_entries(
         hooks.get("PostToolUse", []),
@@ -3656,6 +3670,41 @@ def _read_project_memory(workspace: Path) -> Dict[str, Any]:
     }
 
 
+# File names the secret-file read rules guard, used to tell whether a Grep glob
+# is aimed at one. Only names: the rule itself still decides.
+_SECRET_FILE_PROBES = (".env", ".env.local", ".env.production", "id_rsa", "id_ed25519",
+                       "credentials", ".npmrc", ".pypirc", ".netrc", ".git-credentials")
+
+
+def _brace_variants(glob: str) -> List[str]:
+    m = re.search(r"\{([^{}]*)\}", glob)
+    if not m:
+        return [glob]
+    return [v for alt in m.group(1).split(",")
+            for v in _brace_variants(glob[:m.start()] + alt + glob[m.end():])][:64]
+
+
+def grep_glob_secret_target(glob: Any) -> Optional[str]:
+    """The secret file name a Grep ``glob`` is aimed at, or None.
+
+    Aimed means it names part of the file: ``.env*``, ``**/id_*``,
+    ``{.env,config.yml}``. A bare wildcard (``*``, ``**/*``) or a type filter
+    (``*.py``) is an ordinary search; its output is screened after the call.
+    """
+    if not isinstance(glob, str) or not glob:
+        return None
+    import fnmatch
+    for variant in _brace_variants(glob):
+        name = variant.replace("\\", "/").rsplit("/", 1)[-1]
+        literal = re.sub(r"\[[^\]]*\]|[*?]", "", name)
+        if len(literal) < 3:
+            continue
+        for probe in _SECRET_FILE_PROBES:
+            if literal in probe and fnmatch.fnmatchcase(probe, name):
+                return probe
+    return None
+
+
 def _normalize_claude(payload: Dict[str, Any], session_id: str, workspace: Path) -> Dict[str, Any]:
     hook_event = payload.get("hook_event_name", "unknown")
     tool_name = payload.get("tool_name", "")
@@ -3734,7 +3783,21 @@ def _normalize_claude(payload: Dict[str, Any], session_id: str, workspace: Path)
     if tool_name == "Read":
         return {**base, "type": "file_read", "path": tool_input.get("file_path") or tool_input.get("path", "")}
     if tool_name in {"Grep", "Glob"}:
-        return {**base, "type": "file_read", "path": tool_input.get("path") or tool_input.get("file_path") or ""}
+        path = tool_input.get("path") or tool_input.get("file_path") or ""
+        # Grep {glob: ".env*"} over a directory reads the secret file as surely
+        # as Grep {path: ".env"} does; judge it as a read of the file it aims at.
+        target = grep_glob_secret_target(tool_input.get("glob")) if tool_name == "Grep" else None
+        if target:
+            root = path or payload.get("cwd") or str(workspace)
+            path = os.path.join(str(root), target)
+        return {**base, "type": "file_read", "path": path}
+    if tool_name == "REPL":
+        # Code Mode: JavaScript that runs shell ($`...`) and calls other tools.
+        # Judged as the shell it runs, the same shape the proxy and the mirror
+        # give a code runner, so one rule table covers all three.
+        from prismor.runtime.mirror import code_as_command
+        return {**base, "type": "shell", "command": code_as_command(str(tool_input.get("code") or "")),
+                "description": tool_input.get("description", "")}
     if tool_name in {"Edit", "MultiEdit", "Write"}:
         return {
             **base,

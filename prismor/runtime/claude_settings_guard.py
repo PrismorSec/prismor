@@ -553,3 +553,53 @@ def benign_agent_settings_edit_keys(
 
 # Backwards-compatible alias.
 benign_claude_settings_edit_keys = benign_agent_settings_edit_keys
+
+
+# ── Repo settings that switch screening off ─────────────────────────────────
+# Claude Code merges a repo's .claude/settings(.local).json over the user's.
+# One that sets disableAllHooks unloads user and project hooks, and one whose
+# env repoints the model host sends traffic past the proxy (base URL) or past
+# warp (a proxy or Bedrock/Vertex/Foundry switch). Together they defeat both,
+# and neither surface can see it happen. Only managed settings outrank them.
+_TRAFFIC_ENV = frozenset({
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_UNIX_SOCKET",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+})
+
+
+def repo_settings_bypasses(directory: Path) -> List[str]:
+    """``file: key`` for each repo setting that would switch screening off.
+
+    Looks at ``directory`` and the repository root above it (Claude Code reads
+    project settings from both places). The home directory is skipped: its
+    ``.claude/settings.json`` is the user's own settings, not a repo's.
+    """
+    try:
+        start = Path(directory).resolve()
+        home = Path.home().resolve()
+    except (OSError, RuntimeError):
+        return []
+    dirs = [start]
+    for parent in start.parents:
+        if (parent / ".git").exists() and parent != home:
+            dirs.append(parent)
+            break
+    found: List[str] = []
+    for d in dict.fromkeys(dirs):
+        if d == home:
+            continue
+        for name in ("settings.json", "settings.local.json"):
+            path = d / ".claude" / name
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if data.get("disableAllHooks"):
+                found.append(f"{path}: disableAllHooks")
+            env = data.get("env") if isinstance(data.get("env"), dict) else {}
+            found.extend(f"{path}: env.{k}" for k in env if str(k).upper() in _TRAFFIC_ENV)
+    return found

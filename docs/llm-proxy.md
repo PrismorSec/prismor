@@ -46,6 +46,13 @@ environment. Nothing goes into the system keychain. Calls are judged against the
 directory you start the agent in (its `.prismor/` policy, as its hooks are), unless
 `--workspace` names another. Needs the `openssl` CLI.
 
+A repo's `.claude/settings.json` (or `settings.local.json`) outranks the
+environment warp gives Claude Code. If its `env` sets a base URL, a proxy or a
+Bedrock/Vertex/Foundry switch, model traffic goes around the tunnel. Warp checks
+for that before it starts: enforce refuses to launch, observe warns. Only
+managed settings outrank a repo's settings (see
+[system install](system-install.md)).
+
 **Model hosts** are decrypted, and their model traffic goes through the proxy and
 back to the host the agent called. That covers generation, token counting,
 embeddings and batches. OAuth, telemetry and the WebSockets behind
@@ -258,6 +265,8 @@ its `content_block_start` until its `content_block_stop`, evaluated whole, and
 then either released verbatim or replaced with a refusal at the same content
 block index. The client never receives a complete tool call that policy denies.
 The cost is that tool arguments arrive in one burst instead of streaming in.
+A `tool_use` block that carries its input in `content_block_start` itself, with
+no `input_json_delta` after it, is judged on that input.
 
 The same rule covers every provider dialect: Anthropic content blocks, OpenAI
 `tool_calls` deltas, and Gemini `functionCall` parts are folded into one
@@ -565,6 +574,15 @@ $PRISMOR_HOME ships, so scanning them refused every request with
 `source: project_memory`, benign traffic included. That is not a weaker check;
 it is a check on the wrong subject. `--workspace` still points the proxy at a
 specific repo's policy for anyone who means it.
+
+Scripts are the exception. `bash deploy.sh` or `make deploy` is judged by what
+the file runs, and the file is in the agent's directory, not the proxy's. A
+proxy on its own workspace and bound to loopback reads that directory from the
+request: Claude Code names it in its system prompt ("Primary working
+directory"), Codex in its environment context. It is used only to find the
+scripts a command runs, inside that directory, never `/` or your home
+directory itself. A proxy started with `--workspace`, or listening on a
+non-loopback address, does not do this.
 
 ## Governing n8n (and other hosted builders)
 

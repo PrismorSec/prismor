@@ -380,7 +380,12 @@ On some agents a hook that times out lets the action through rather than
 blocking it (this is the agent's behaviour, not Prismor's). A hook that
 *crashes* or cannot load `prismor` is different: when it is installed in
 `enforce` mode it denies the call, except for reads, Stop and prompt events, so
-a broken install does not silently stop screening. See
+a broken install does not silently stop screening. For Claude Code, an
+`enforce` install also writes `"onFailure": "block"` on its PreToolUse and
+PreSkillShellCommand hooks (Claude Code 2.1.329 or later), so a hook that cannot
+start at all, such as a moved Python, or that times out, blocks the call
+too. Fix the install with `prismor install-hooks`; until then Claude cannot run
+tools. See
 [Agent integrations](../AGENT_INTEGRATIONS.md) and
 [Semantic Guard](semantic-guard.md).
 
