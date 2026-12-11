@@ -74,7 +74,7 @@ def test_clean_output_is_left_alone(tmp_path):
 
 @pytest.mark.parametrize("glob,target", [
     (".env*", ".env"), ("**/.env*", ".env"), ("{.env,config.yml}", ".env"),
-    (".env.*", ".env.local"), ("id_*", "id_rsa"),
+    (".env.*", ".env.local"), ("id_*", "id_rsa"), (".e[n]v", ".env"), (".e?v*", ".env"),
     ("*", None), ("**/*", None), ("*.py", None), ("*.{ts,tsx}", None), ("*e*", None), (None, None),
 ])
 def test_grep_glob_aimed_at_a_secret_file(glob, target):
@@ -112,6 +112,18 @@ def test_directory_grep_withholds_secret_file_lines(tmp_path):
     assert "my-app/main.py:1:print(1)" in out["content"]
     assert {k: v for k, v in out.items() if k != "content"} == {
         k: v for k, v in resp.items() if k != "content"}
+
+
+def test_a_file_named_like_a_path_prefix_does_not_hide_a_secret_file(tmp_path):
+    # `a` exists, so `a-b/.env:1:...` also starts with a real file's name.
+    (tmp_path / "a").write_text("x\n")
+    (tmp_path / "a-b").mkdir()
+    (tmp_path / "a-b" / ".env").write_text(FAKE_ENV)
+    resp = {"mode": "content", "numFiles": 1, "filenames": [], "numLines": 1,
+            "content": "a-b/.env:1:DB_PASSWORD=fake-hunter2-not-real"}
+    payload = _post("Grep", {"pattern": ".", "path": ".", "output_mode": "content"}, resp, tmp_path)
+    out = claude_output.rewrite(payload, tmp_path, PolicyEngine(workspace=tmp_path), enforce=True)
+    assert out["content"] == "a-b/.env:" + claude_output.WITHHELD
 
 
 def test_directory_grep_is_not_rewritten_in_observe(tmp_path):

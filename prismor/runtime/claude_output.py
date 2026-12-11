@@ -37,8 +37,9 @@ def _withhold_secret_lines(content: str, base: str, engine: Any) -> str:
 
     ripgrep prints ``path:12:text`` for a match, ``path-12-text`` for context
     and ``path:text`` without line numbers. A path can hold ``-`` or ``:`` too,
-    so the file is the first prefix ending at one of them that exists under
-    ``base``, not whatever a pattern guesses.
+    so every prefix ending at one of them that exists under ``base`` is a
+    candidate, and the line is withheld if any of them is a secret file. Taking
+    the first one only let a file ``a`` next to ``a-b/.env`` pass the .env lines.
     """
     # ponytail: one engine.check_path per distinct file (~1 ms); fine for the
     # output Claude Code caps a Grep at, slow for a 10k-line dump.
@@ -53,12 +54,14 @@ def _withhold_secret_lines(content: str, base: str, engine: Any) -> str:
             prefix = line[:i]
             if prefix not in is_file:
                 is_file[prefix] = os.path.isfile(os.path.join(base, prefix))
-            if is_file[prefix]:
+            if not is_file[prefix]:
+                continue
+            if prefix not in secret:
+                secret[prefix] = _secret_file(engine, os.path.join(base, prefix))
+            if secret[prefix]:
                 name = prefix
                 break
-        if name and name not in secret:
-            secret[name] = _secret_file(engine, os.path.join(base, name))
-        out.append(f"{name}{line[len(name)]}{WITHHELD}" if name and secret[name] else line)
+        out.append(f"{name}{line[len(name)]}{WITHHELD}" if name else line)
     return "\n".join(out)
 
 

@@ -3700,7 +3700,9 @@ def grep_glob_secret_target(glob: Any) -> Optional[str]:
         if len(literal) < 3:
             continue
         for probe in _SECRET_FILE_PROBES:
-            if literal in probe and fnmatch.fnmatchcase(probe, name):
+            # No substring test on the literal: `.e[n]v` and `.e?v*` leave
+            # ".ev", which is in no name but still matches ".env".
+            if fnmatch.fnmatchcase(probe, name):
                 return probe
     return None
 

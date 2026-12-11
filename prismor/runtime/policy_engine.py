@@ -4611,8 +4611,15 @@ class PolicyEngine:
         file at all, so a script or Makefile payload went unread there.
         The filesystem root and the home directory itself are refused: they
         would widen the containment boundary below to everything.
+
+        Trusted only where Prismor set it: on a synthetic script line, or from
+        the proxy surface. A caller of the eval server posts whole events, and
+        a root it picks would read files anywhere on the server.
         """
-        raw = event.get("_script_root") or (event.get("metadata") or {}).get("script_root")
+        meta = event.get("metadata") or {}
+        raw = event.get("_script_root") if event.get("_script_line") else None
+        if not raw and meta.get("surface") == "llm-proxy":  # proxy.SURFACE_ID
+            raw = meta.get("script_root")
         if raw and isinstance(raw, str) and os.path.isabs(raw):
             try:
                 real = Path(os.path.realpath(raw))
