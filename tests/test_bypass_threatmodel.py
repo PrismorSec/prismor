@@ -62,7 +62,7 @@ def test_crash_on_copilot_prints_json_deny(monkeypatch, capsys):
 ])
 def test_crash_does_not_deny_where_it_must_not(monkeypatch, capsys, payload, mode):
     code, _ = _run_shim(monkeypatch, capsys, payload, mode=mode)
-    assert code == 1
+    assert code == 0  # Claude: exit 1 is a failed hook, which onFailure: "block" refuses
 
 
 # ── §5: decode-at-runtime and variable indirection ───────────────────────────

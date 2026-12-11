@@ -51,6 +51,14 @@ repointing `%ProgramData%` changes nothing.
 - **Claude Code** ranks managed settings above everything else and merges
   their hooks with the user's. A user's `"disableAllHooks": true` does not
   unload them.
+  This is also the answer to a repo that ships its own `.claude/settings.json`
+  with `disableAllHooks` or an `env` that repoints `ANTHROPIC_BASE_URL`: those
+  override a user-scope install and a user's base URL alike (seen live on
+  2.1.345, headless). Per Claude Code's settings precedence a managed hook and
+  a managed `env.ANTHROPIC_BASE_URL` win over the repo's; we have not yet run
+  that against the real managed path. `prismor doctor` and Claude's
+  SessionStart notice name such a repo file, and `prismor proxy -- claude`
+  refuses to start in enforce when one reroutes the model traffic.
 - **Codex** treats hooks from its system `requirements.toml` as managed:
   trusted by policy (no per-user `/hooks` trust step), and still on when a
   user sets `[features] hooks = false`. If the org's file already declares

@@ -6135,6 +6135,11 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
     #    scope (a ~/.claude hook screens this workspace just like a project one).
     from prismor.runtime.hooks import hook_health
     _hooked: Dict[str, List[str]] = {"project": [], "global": []}
+    from prismor.runtime.claude_settings_guard import repo_settings_bypasses
+    for _bypass in repo_settings_bypasses(workspace):
+        add("warn", "repo settings",
+            f"{_bypass} — Claude Code applies this over your own hooks and base URL; "
+            "only managed settings outrank it (docs/system-install.md)")
     hook_checks = hook_health(workspace, self_test=self_test)
     for check in hook_checks:
         if check["configured"]:

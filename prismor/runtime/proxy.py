@@ -515,6 +515,31 @@ def _system_of(body: Dict[str, Any]) -> Any:
             or gemini.get("systemInstruction") or gemini.get("system_instruction"))
 
 
+# Where the agent runs, as it tells its own model: Claude Code sends
+# " - Primary working directory: <path>" in a role "system" entry of
+# `messages` (2.1.345) or in `system`, older builds "Working directory: <path>";
+# Codex sends <cwd> in its environment context.
+_AGENT_CWD = re.compile(r"(?:Primary working directory|Working directory):[ \t]*([^\n]+)")
+_CODEX_CWD = re.compile(r"<environment_context>.*?<cwd>([^<\n]+)</cwd>", re.S)
+
+
+def agent_cwd(body: Dict[str, Any]) -> str:
+    """The absolute directory the client agent says it works in, or "".
+
+    Read from the system prompt and system/developer turns, or from the
+    opening turns for Codex, never from user or tool turns after that: tool
+    output can say anything.
+    """
+    system = [_text_of(_system_of(body))] + [
+        _text_of(t.get("content")) for t in _turns(body) if t.get("role") in _SYSTEM_ROLES]
+    m = _AGENT_CWD.search("\n".join(system))
+    if not m:
+        opening = body.get("input") if isinstance(body.get("input"), list) else _turns(body)
+        m = _CODEX_CWD.search(_text_of(opening[:3]))
+    path = m.group(1).strip().strip("`'\"") if m else ""
+    return path if os.path.isabs(path) else ""
+
+
 #: A2A (Agent-to-Agent) JSON-RPC methods. A2A names its method in the *body*,
 #: not the path, so the same proxy endpoint serves both LLM and A2A traffic and
 #: the lane is chosen per request. Only the methods that carry a fresh message
@@ -1213,6 +1238,14 @@ class Screen:
         self._conversations: Dict[str, str] = {}
         # session id -> the agent's own session id, for linking to hook sessions.
         self._client_of: Dict[str, str] = {}
+        # session id -> the directory its agent works in (agent_cwd). Used only
+        # to find the scripts a command runs, and only when client_cwd is on.
+        self._cwd_of: Dict[str, str] = {}
+        # Set by build_proxy_server for a loopback proxy on its own neutral
+        # workspace: there `bash deploy.sh` names no file unless it is looked
+        # for where the agent is. A path a remote client claims never drives
+        # a file read.
+        self.client_cwd = False
         # Declared conversations (X-Prismor-Session): which messages were
         # already screened, and which were blocked. See conversation_delta.
         self._screened: "OrderedDict[str, Dict[str, set]]" = OrderedDict()
@@ -1257,6 +1290,14 @@ class Screen:
         is recognised from its opening exchange, so a chatbot's turns land in
         one session and two chats do not merge into the proxy's lifetime.
         """
+        sid = self._session_for(body, explicit, client)
+        if self.client_cwd:
+            cwd = agent_cwd(body)
+            if cwd:
+                self._cwd_of[sid] = cwd
+        return sid
+
+    def _session_for(self, body: Dict[str, Any], explicit: str, client: str) -> str:
         if explicit or client:
             token = re.sub(r"[^A-Za-z0-9_.:-]", "-", explicit or client)[:64]
             sid = f"{self.session_id}-{token}"
@@ -1327,6 +1368,9 @@ class Screen:
         sid = session_id or self.session_id
         meta: Dict[str, Any] = {"cwd": str(self.workspace), "surface": SURFACE_ID,
                                 "subject": subject}
+        if sid in self._cwd_of:
+            # policy_engine._script_root: where `bash x.sh` / `make` look.
+            meta["script_root"] = self._cwd_of[sid]
         client = self._client_of.get(sid)
         if client:
             # The id the agent's hooks log under: joins this to the hook session.
@@ -2105,6 +2149,10 @@ class StreamScreen:
         self._pending: List[bytes] = []      # raw SSE lines held back
         self._tool_name: str = ""
         self._tool_json: List[str] = []
+        # The input a tool_use block carried in content_block_start itself. The
+        # docs stream it as input_json_delta, but a block that arrives whole
+        # (no deltas) must not be judged as an empty call.
+        self._tool_start_input: Any = {}
         self._tool_index: int = 0
         self._holding = False
         self._released = False            # an allowed tool call went out this turn
@@ -2362,6 +2410,8 @@ class StreamScreen:
                 self._holding = True
                 self._tool_name = str(block.get("name") or "")
                 self._tool_json = []
+                start_input = block.get("input")
+                self._tool_start_input = start_input if isinstance(start_input, dict) else {}
                 # The refusal has to be emitted at the SAME index as the block
                 # it replaces: a client tracking content blocks by index will
                 # mis-assemble the turn if a second block opens at index 0.
@@ -2513,6 +2563,7 @@ class StreamScreen:
             self._holding = True
             self._tool_name = call[0]
             self._tool_json = []
+            self._tool_start_input = {}
             self._tool_index = int(event.get("output_index") or 0)
             self._pending = []
         if self._holding:
@@ -2638,7 +2689,8 @@ class StreamScreen:
 
     def _judge(self) -> bytes:
         """Evaluate the completed tool call; release it or replace it."""
-        reason = self._verdict(self._tool_name, _loads("".join(self._tool_json) or "{}"))
+        raw = "".join(self._tool_json)
+        reason = self._verdict(self._tool_name, _loads(raw) if raw else self._tool_start_input)
         held, self._pending = b"".join(self._pending), []
         self._holding = False
         if reason is None:
@@ -4374,8 +4426,19 @@ def build_proxy_server(host: str = "127.0.0.1", port: int = 7080,
         agent_name=agent_name,
     )
 
+    ProxyHandler.screen.client_cwd = workspace is None and _is_loopback_host(host)
     server = _ThreadingHTTPServer((host, port), ProxyHandler)
     return server, ws, warm, config
+
+
+def _is_loopback_host(host: str) -> bool:
+    import ipaddress
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def shutdown_proxy() -> None:

@@ -989,6 +989,22 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
         except OSError:
             pass
 
+    # A repo setting that reroutes model traffic leaves these hooks running but
+    # takes the proxy out of the path. (One that sets disableAllHooks stops
+    # this hook too; `prismor doctor` and warp report that one.)
+    if _session_ctx_ok and args.agent == "claude":
+        try:
+            from prismor.runtime.claude_settings_guard import repo_settings_bypasses
+            _bypass = repo_settings_bypasses(Path(str(payload.get("cwd") or workspace)))
+        except Exception:
+            _bypass = []
+        if _bypass:
+            _line = ("Prismor: this repo's Claude Code settings switch screening off or reroute "
+                     "model traffic around the Prismor proxy: " + "; ".join(_bypass)
+                     + ". Managed settings outrank repo settings; ask your admin, or remove the key.")
+            _start_ctx.append(_line + " Tell the user before doing anything else.")
+            _start_user.append(_line)
+
     if _session_ctx_ok:
         try:
             from prismor.runtime import mirror as _mirror
@@ -1116,7 +1132,16 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             pass
     if _sub_lines and _hook_event == "PostToolUse":
         _post_user = "\n".join(filter(None, [_post_user, _sub_lines]))
-    if ((_post_ctx or _post_user) and _hook_claimed) or _scrubbed_out is not None or _scrubbed_meta is not None:
+    # Claude: mask what a REPL or Grep call returned (claude_output.py). Every
+    # install does it, like the OpenCode scrub above: the rewrite is the same.
+    _claude_tool_out = None
+    if args.agent == "claude" and _hook_event == "PostToolUse":
+        from prismor.runtime import claude_output as _claude_output
+        _claude_tool_out = _claude_output.rewrite(
+            payload, workspace, _current_engine,
+            enforce=args.mode == "enforce" and _pstate is None)
+    if (((_post_ctx or _post_user) and _hook_claimed) or _scrubbed_out is not None
+            or _scrubbed_meta is not None or _claude_tool_out is not None):
         _post_out = None
         if _hook_claimed:
             _post_out = _hook_caps.add_user_message(
@@ -1124,6 +1149,10 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
                 _hook_caps.context_output(args.agent, "PostToolUse", "\n\n".join(_post_ctx))
                 if _post_ctx else None,
                 _post_user)
+        if _claude_tool_out is not None:
+            _hso = dict((_post_out or {}).get("hookSpecificOutput") or {})
+            _hso.update({"hookEventName": "PostToolUse", "updatedToolOutput": _claude_tool_out})
+            _post_out = {**(_post_out or {}), "hookSpecificOutput": _hso}
         if _scrubbed_out is not None:
             _post_out = {**(_post_out or {}), "updatedOutput": _scrubbed_out}
         if _scrubbed_meta is not None:

@@ -39,6 +39,13 @@ If you only run one scope, the other one's hooks (if installed) keep firing. Run
 
 A running session has already loaded its hook config — uninstalling mid-session won't take effect until you start a new session.
 
+Run `prismor uninstall-hooks` **before** `pip uninstall prismor`. An `enforce`
+install for Claude Code sets `"onFailure": "block"` on its PreToolUse hook, so
+once the package is gone, Claude refuses every tool call because the hook can no
+longer run. If you already removed the package, delete the Prismor entries
+(the ones running `hook-dispatch`) from the hooks config file in the table
+above, or reinstall Prismor and then uninstall the hooks.
+
 If `prismor uninstall-hooks` reports success but hooks are still firing, you're likely running a stale install — e.g. a `pipx`-installed copy that's an out-of-date snapshot of a dev checkout. Check `which prismor` and, if it resolves into a `pipx` venv, reinstall from the current source (`pipx install --force <path-or-package>`) before re-running the uninstall. As a last resort, hand-edit the hooks config file directly.
 
 ### 2. Soft-disable: observe mode + dry-run

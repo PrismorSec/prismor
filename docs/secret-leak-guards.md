@@ -12,6 +12,7 @@ with the default policy (the rules). You do not configure them.
 | [Vault flow](#vault-flow) | A vaulted `.env` sent anywhere other than the scrubbed tool output | deny |
 | [Raw values in tool input](#raw-values-in-tool-input) | A real vaulted value in a Write, Edit or MCP call | deny |
 | [MCP output scrub](#mcp-output-scrub) | A key in the result of an MCP tool | key is replaced |
+| [Grep and Code Mode output](#grep-and-code-mode-output) | A secret file's lines in a directory Grep, a key in a REPL result (Claude Code) | lines withheld, key masked |
 | [Token stores](#token-stores-and-credential-commands) | Shell reads of CLI token files and browser cookie stores | deny |
 | [Credential commands](#token-stores-and-credential-commands) | Commands that print, mint or copy a credential | ask |
 | [Production secrets](#production-secrets) | Reading env, secrets or databases on a production host | ask |
@@ -71,6 +72,24 @@ KEY = "sk-proj-..."                  # denied when the value is in the vault
 When an MCP tool returns a string that matches a key pattern, `recloak-mcp`
 puts it in the vault and replaces it with its placeholder before the model sees
 it. The agent can still use the key through the placeholder.
+
+## Grep and Code Mode output
+
+Claude Code's Grep refuses `path: ".env"`, but a content search over a
+directory returns lines from every file under it. Prismor handles both shapes:
+
+- A `glob` aimed at a secret file (`.env*`, `**/.env*`, `id_*`) is judged as a
+  read of that file, so it is refused like `path: ".env"`.
+- In `enforce`, the lines of a content search that come from a file the
+  `secret-access` rule guards are replaced with
+  `[withheld by Prismor: secret file]` before the model sees them.
+
+Code Mode (`REPL`) runs JavaScript that calls shell (`` $`cmd` ``) and other
+tools. The inner calls are hooked as usual. The `REPL` call itself is judged as
+the shell it runs, and its result goes through the same masking as a tool
+result: vault values and vendor-shaped keys always, data-boundary values in
+`enforce`. Both use Claude Code's `updatedToolOutput`, which keeps the
+result's shape.
 
 ## Token stores and credential commands
 

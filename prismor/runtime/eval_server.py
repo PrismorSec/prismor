@@ -440,11 +440,17 @@ class EvalHandler(BaseHTTPRequestHandler):
             or self.headers.get("X-Warden-Subject")
             or body.get("subject")
         )
+        # Underscore keys are the engine's own (`_script_line` skips the egress,
+        # supply-chain and taint checks; `_script_root` picks where scripts are
+        # read from). A caller never sets them.
+        for key in [k for k in event if str(k).startswith("_")]:
+            del event[key]
         event.setdefault("session_id", session_id)
         event.setdefault("agent", agent)
         event.setdefault("agent_event", "PreToolUse")
         # HTTP callers cannot claim a trusted hook/mirror identity exemption.
         event["metadata"] = {**(event.get("metadata") or {}), "surface": "eval-server"}
+        event["metadata"].pop("script_root", None)
         # Same as _build_event: the caller is an SDK, not a coding agent that
         # loads this server's CLAUDE.md, so skip the project-memory scan (#697).
         event["metadata"].setdefault("framework", agent)

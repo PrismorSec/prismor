@@ -575,8 +575,21 @@ def native_call(tool_name: str, arguments: Any) -> Tuple[str, Any]:
         and isinstance(code, str)
         and code.strip()
     ):
-        return "Bash", {**args, "command": code}
+        return "Bash", {**args, "command": code_as_command(code)}
     return tool, args
+
+
+# Claude Code's Code Mode (``REPL``) runs shell through zx-style tagged
+# templates: await $`cat .env`. Pulled out onto lines of their own ahead of the
+# script, a rule written for a command line (anchored, or reading the first
+# word) sees the command, not the JavaScript around it.
+_JS_SHELL_TEMPLATE = re.compile(r"\$`((?:[^`\\]|\\.)*)`", re.S)
+
+
+def code_as_command(code: str) -> str:
+    """``code`` as one shell event: each ``$`...``` command, then the script."""
+    shells = [m.group(1).strip() for m in _JS_SHELL_TEMPLATE.finditer(code)]
+    return "\n".join([s for s in shells if s] + [code])
 
 
 # Codex "code mode": ``exec`` takes JavaScript that calls the real tools
