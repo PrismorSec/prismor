@@ -2914,7 +2914,11 @@ rules:
     event_types: [shell]
     fields: [command]
     patterns:
-      - '(?:^|[\n;&|(`]|\$\()[ \t]*(?:(?:sudo|doas|env|time|nice|exec|command)[ \t]+(?:-\S+[ \t]+)*|\w+=\S+[ \t]+)*(?:[^\s;&|]*/)?git(?:[ \t]+(?:--no-pager|-[Cc][ \t]+(?:[^\s;&|''"]+|''[^''\n]*''|"[^"\n]*")))*[ \t]+reset(?:[ \t]+[^\s;&|]+)*?[ \t]+--hard(?=\s|$|[;&|)])'
+      # Any git global option may precede reset (--git-dir=, --work-tree=, -P),
+      # and git takes any unique prefix of a long option, so `--h`, `--ha` and
+      # `--har` are all --hard. `\w` after the dashes keeps `--x` from splitting
+      # two ways, which made a miss on many long options exponential.
+      - '(?:^|[\n;&|(`]|\$\()[ \t]*(?:(?:sudo|doas|env|time|nice|exec|command)[ \t]+(?:-\S+[ \t]+)*|\w+=\S+[ \t]+)*(?:(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+[''"])?(?:[^\s;&|]*/)?git(?:[ \t]+(?!-(?:h|v|-(?:help|version))\b)-{1,2}\w[\w.-]*(?:=\S*|[ \t]+(?:[^\s;&|''"-][^\s;&|''"]*|''[^''\n]*''|"[^"\n]*"))?)*[ \t]+reset(?:[ \t]+[^\s;&|]+)*?[ \t]+--h(?:a(?:rd?)?)?(?=\s|$|[;&|)''"])'
     guidance: "check `git status` and `git stash` first; --hard throws away uncommitted changes."
     action: warn
 
