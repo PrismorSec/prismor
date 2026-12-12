@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+## [1.90.0] — 2026-12-12
+
+### Security
+
+- **GHSA-hr8v-v7w5-mxp4: self-protection, dev-safe egress and Monitor cloaking gaps.** Reported by Michael Weiksner (chalkbadger). (#1253)
+  - An agent could rewrite `~/.claude/settings.json` (or `.prismor/policy.yaml`) without naming its path. It could `cd` into the directory first, use the file's bare name in a later call, `ln`/`install` over it, or copy a file into the directory. These are now blocked like the literal-path forms. A path a script assembles at run time (`python -c`) is still out of reach of command matching; the sandbox and the hook-drift report cover it.
+  - In `dev-safe`, a request to a host held in a shell variable or built with `$(...)` was not checked against the egress allowlist. A variable is now resolved before the check. A host that is only known at run time is refused under a default-deny allowlist and is not looked up in DNS.
+  - With cloaking on, Claude Code's Monitor tool returned registered secrets unmasked. The decloak, env-guard and secret-guard hooks now cover Monitor, and its output is scrubbed line by line as it streams. A secret split across lines is not matched in that mode. Re-run `prismor cloak install` to pick up the new matchers.
+
+### Fixed
+
+- **Claude Code gaps.** Code Mode (`REPL`) calls and their output are screened. Enforce installs write `onFailure: "block"`, so a hook that cannot start no longer lets the call through. Grep globs and content searches no longer return secret-file lines. A repo `.claude/settings.json` that sets `disableAllHooks` or reroutes model traffic is reported. (#1250)
+- **LLM proxy.**
+  - The tool calls inside Codex code-mode scripts are judged (#1246), and Codex's zstd request bodies are read before Python 3.14, with a message when they cannot be (#1247).
+  - Bedrock refusals come back in the shape AWS SDKs read (#1248).
+  - Chunked request bodies are read (#1241).
+  - Every Ollama endpoint goes to the Ollama upstream (#1239).
+  - Gemini embeddings and Responses side calls are no longer refused in enforce (#1242), and allowed Gemini calls survive a denied sibling in the same chunk (#1240).
+  - A virtual key is accepted from `api-key` and `?key=` (#1243).
+  - A streamed `tool_use` whose input arrives in `content_block_start` is judged on that input, and script payloads resolve without `--workspace` (#1250).
+
 ## [1.89.0] — 2026-12-10
 
 ### Added
