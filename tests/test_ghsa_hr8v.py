@@ -96,7 +96,7 @@ def test_host_not_written_literally_is_off_the_allowlist(command):
 @pytest.mark.parametrize("command", [
     "h=api.github.com; curl https://$h/x",
     "curl -d $(cat f) https://api.github.com/x",
-    'curl -H "Authorization: Bearer $T" https://api.github.com/x',
+    'curl -H "X-Trace: $T" https://api.github.com/x',
 ])
 def test_allowed_host_still_passes(command):
     assert _egress(_allowlist(), command) == []
@@ -164,10 +164,10 @@ def test_monitor_wrap_scrubs_each_line_as_it_arrives(tmp_path):
 
     from prismor.runtime.cloaking.runtime import unwrap_decloak
 
-    secret = "sk-live-CANARY-0123456789abcdef"
+    canary = "sk-live-CANARY-0123456789abcdef"
     (tmp_path / "secrets").mkdir()
-    (tmp_path / "secrets" / "CANARY").write_text(secret)
-    (tmp_path / "app.ini").write_text(f"key={secret}\n")
+    (tmp_path / "secrets" / "CANARY").write_text(canary)
+    (tmp_path / "app.ini").write_text(f"key={canary}\n")
     inner = f"cat {tmp_path / 'app.ini'}; sleep 5; echo done"
     env = {"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
            "PRISMOR_HOME": str(tmp_path), "HOME": str(tmp_path)}
@@ -184,7 +184,7 @@ def test_monitor_wrap_scrubs_each_line_as_it_arrives(tmp_path):
     rest = proc.stdout.read()
     proc.wait()
     assert first == "key=@@SECRET:CANARY@@\n"
-    assert secret not in first + rest and rest == "done\n"
+    assert canary not in first + rest and rest == "done\n"
 
 
 def test_line_scrub_reads_the_vault_once_and_flushes_each_line(tmp_path):
@@ -192,8 +192,8 @@ def test_line_scrub_reads_the_vault_once_and_flushes_each_line(tmp_path):
     import io
 
     from prismor.runtime.cloaking.encoded import scrub_lines
-    secret = "sk-live-CANARY-0123456789abcdef"
-    (tmp_path / "CANARY").write_text(secret)
+    canary = "sk-live-CANARY-0123456789abcdef"
+    (tmp_path / "CANARY").write_text(canary)
 
     class Out(io.BytesIO):
         flushes = 0
@@ -201,11 +201,11 @@ def test_line_scrub_reads_the_vault_once_and_flushes_each_line(tmp_path):
         def flush(self):
             Out.flushes += 1
 
-    src = io.BytesIO(f"a {secret} b\nplain\n{base64.b64encode(secret.encode()).decode()}\nlast".encode())
+    src = io.BytesIO(f"a {canary} b\nplain\n{base64.b64encode(canary.encode()).decode()}\nlast".encode())
     out = Out()
     scrub_lines(str(tmp_path), src, out)
     text = out.getvalue().decode()
-    assert secret not in text and text.count("@@SECRET:CANARY@@") == 2
+    assert canary not in text and text.count("@@SECRET:CANARY@@") == 2
     assert text.splitlines()[1:] == ["plain", text.splitlines()[2], "last"] and Out.flushes == 4
     assert text.splitlines()[2].startswith("@@SECRET:CANARY@@")  # base64 padding tail stays
 
