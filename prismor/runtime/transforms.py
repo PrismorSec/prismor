@@ -485,6 +485,8 @@ def _safe_git_push_transform(*, payload, workspace, mode):
     """
     import re
 
+    from prismor.runtime.shell_context import data_heredoc_spans
+
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         return None
@@ -492,12 +494,18 @@ def _safe_git_push_transform(*, payload, workspace, mode):
     if not isinstance(command, str) or not command.strip():
         return None
 
-    # Split on top-level shell control operators while preserving them.
+    # Preserve the separators and every segment inside a data heredoc.
     parts = re.split(r"(\&\&|\|\||;|\||\n)", command)
+    data_spans = data_heredoc_spans(command)
     rewritten_parts: list[str] = []
     any_changed = False
+    offset = 0
     for idx, part in enumerate(parts):
-        if idx % 2 == 1:
+        part_start = offset
+        offset += len(part)
+        if idx % 2 == 1 or any(
+            part_start < body_end and body_start < offset for body_start, body_end in data_spans
+        ):
             rewritten_parts.append(part)
             continue
         new_seg, changed, declined = _rewrite_git_push_segment(part, Path(workspace))
