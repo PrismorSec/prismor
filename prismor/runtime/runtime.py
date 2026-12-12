@@ -38,6 +38,7 @@ from prismor.runtime.store import (
     persist_runtime_findings,
     read_session_events_since,
     save_session_snapshot,
+    session_snapshot_lock,
 )
 
 # ``Decision`` lives in contract.py (the surface-facing boundary) and is
@@ -603,25 +604,26 @@ def evaluate_tool_call(
                 _defer_session_analysis = True
             # Always read: it decodes only the tail past the sidecar offset, and
             # the event index (finding ids, session_seq) must not go stale.
-            events = read_session_events_since(workspace, session_id) or [event]
-            if not _defer_session_analysis and _budget_allows():
-                from prismor.runtime.analysis import analyze_session_incremental  # lazy: avoid import cycle
-                analysis = analyze_session_incremental(
-                    events, repo_root=repo_root, workspace=workspace, session_id=session_id
-                )
-                save_session_snapshot(
-                    workspace=workspace,
-                    session_id=session_id,
-                    agent=agent,
-                    agent_name=_agent_name,
-                    source="hook",
-                    repo_url=None,
-                    events=events,
-                    analysis=analysis,
-                    append_only=True,
-                )
-            elif not _defer_session_analysis:
-                perf.degraded("session_analysis:budget")
+            with session_snapshot_lock(workspace, session_id):
+                events = read_session_events_since(workspace, session_id) or [event]
+                if not _defer_session_analysis and _budget_allows():
+                    from prismor.runtime.analysis import analyze_session_incremental  # lazy: avoid import cycle
+                    analysis = analyze_session_incremental(
+                        events, repo_root=repo_root, workspace=workspace, session_id=session_id
+                    )
+                    save_session_snapshot(
+                        workspace=workspace,
+                        session_id=session_id,
+                        agent=agent,
+                        agent_name=_agent_name,
+                        source="hook",
+                        repo_url=None,
+                        events=events,
+                        analysis=analysis,
+                        append_only=True,
+                    )
+                elif not _defer_session_analysis:
+                    perf.degraded("session_analysis:budget")
         except Exception as exc:  # recording must never bypass enforcement
             sys.stderr.write(f"[prismor] session recording/analysis error: {exc}\n")
     if not _defer_session_analysis:
@@ -1594,22 +1596,23 @@ def evaluate_tool_call(
                 # Re-read: a parallel call may have appended since our verdict
                 # read, and snapshotting an older, shorter view rewrites the
                 # session's SQLite rows without the newer events.
-                events = read_session_events_since(workspace, session_id) or [event]
-                from prismor.runtime.analysis import analyze_session_incremental
-                analysis = analyze_session_incremental(
-                    events, repo_root=repo_root, workspace=workspace, session_id=session_id
-                )
-                save_session_snapshot(
-                    workspace=workspace,
-                    session_id=session_id,
-                    agent=agent,
-                    agent_name=_agent_name,
-                    source="hook",
-                    repo_url=None,
-                    events=events,
-                    analysis=analysis,
-                    append_only=True,
-                )
+                with session_snapshot_lock(workspace, session_id):
+                    events = read_session_events_since(workspace, session_id) or [event]
+                    from prismor.runtime.analysis import analyze_session_incremental
+                    analysis = analyze_session_incremental(
+                        events, repo_root=repo_root, workspace=workspace, session_id=session_id
+                    )
+                    save_session_snapshot(
+                        workspace=workspace,
+                        session_id=session_id,
+                        agent=agent,
+                        agent_name=_agent_name,
+                        source="hook",
+                        repo_url=None,
+                        events=events,
+                        analysis=analysis,
+                        append_only=True,
+                    )
             except Exception as exc:  # recording must never bypass enforcement
                 sys.stderr.write(f"[prismor] session recording/analysis error: {exc}\n")
         else:

@@ -1552,21 +1552,22 @@ class Screen:
     def _snapshot_one(self, sid: str) -> None:
         try:
             from prismor.runtime.analysis import analyze_session_incremental
-            from prismor.runtime.store import read_session_events, save_session_snapshot
-            events = read_session_events(self.workspace, sid)
-            save_session_snapshot(
-                workspace=self.workspace,
-                session_id=sid,
-                agent=PROXY_AGENT,
-                agent_name=self.agent_name or PROXY_AGENT,
-                source="proxy",
-                repo_url=None,
-                events=events,
-                analysis=analyze_session_incremental(events, repo_root=self.workspace,
-                                                     workspace=self.workspace,
-                                                     session_id=sid),
-                append_only=True,
-            )
+            from prismor.runtime.store import read_session_events, save_session_snapshot, session_snapshot_lock
+            with session_snapshot_lock(self.workspace, sid):
+                events = read_session_events(self.workspace, sid)
+                save_session_snapshot(
+                    workspace=self.workspace,
+                    session_id=sid,
+                    agent=PROXY_AGENT,
+                    agent_name=self.agent_name or PROXY_AGENT,
+                    source="proxy",
+                    repo_url=None,
+                    events=events,
+                    analysis=analyze_session_incremental(events, repo_root=self.workspace,
+                                                         workspace=self.workspace,
+                                                         session_id=sid),
+                    append_only=True,
+                )
         except Exception as exc:  # best-effort, exactly as the runtime path is
             sys.stderr.write(f"[prismor-proxy] snapshot error: {exc}\n")
 
