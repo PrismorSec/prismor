@@ -29,6 +29,17 @@ if [[ ! -d "$SECRETS_DIR" ]]; then
   exec cat
 fi
 
+# Line mode (Monitor): each line is an event the model reads as it arrives, so
+# it is scrubbed and flushed then, not at EOF. Python holds the vault for the
+# whole stream; a bash loop does ~25 lines/s on 3.2 with a few hundred secrets.
+# Without python the bash loop at the end still scrubs, just slower.
+if [[ "${PRISMOR_CLOAK_LINES:-}" == 1 ]]; then
+  _py="$(cat "$SECRETS_DIR/.meta/python" 2>/dev/null)"; [[ -x "$_py" ]] || _py="$(command -v python3)"
+  if [[ -n "$_py" ]]; then
+    exec "$_py" -I "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../encoded.py" --lines "$SECRETS_DIR"
+  fi
+fi
+
 # Whether a raw secret value is distinctive enough to match by substring
 # without false positives. Mirrors is_scrubbable_secret() in ../runtime.py:
 # eligible if >= 16 chars, or >= 8 chars AND carrying a digit, a symbol, or
@@ -49,7 +60,7 @@ _prismor_scrubbable() {
   return 1
 }
 
-# Slurp stdin, then replace every registered secret value with its placeholder
+# Read stdin (see the end), then replace every registered secret value with its placeholder
 # using bash's literal substring substitution (${var//"needle"/repl}).
 #
 # We deliberately do NOT use sed here. sed treats the value as a regex, so a
@@ -61,9 +72,6 @@ _prismor_scrubbable() {
 #
 # The `; printf x` / `%x` dance preserves trailing newlines that command
 # substitution would otherwise strip.
-data="$(cat; printf x)"
-data="${data%x}"
-
 # decloak.sh passes the session id so each scrub can be counted against it.
 # shellcheck source=_ledger.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_ledger.sh" 2>/dev/null \
@@ -87,23 +95,18 @@ for secret_file in "$SECRETS_DIR"/*; do
   _prismor_scrubbable "$real" || continue
   names+=("$name") reals+=("$real")
 done
-# ponytail: one bash substring test per secret and per encoded variant below is
-# linear but slow on bash 3.2 (~1,650 needles: 2 MB of output ~80 s on a loaded
-# Mac). If big outputs matter, prefilter candidates in one C pass (python `in`).
-while read -r _ i; do
-  real="${reals[i]}" name="${names[i]}"
-  [[ "$data" == *"$real"* ]] || continue
-  data="${data//"$real"/@@SECRET:${name}@@}"
-  prismor_cloak_event output redacted "${PRISMOR_CLOAK_SESSION:-}" "$name" "" Bash
-done < <(for i in "${!reals[@]}"; do printf '%d %d\n' "${#reals[i]}" "$i"; done | sort -rn)
+order=()
+while read -r _ i; do order+=("$i"); done \
+  < <(for i in ${reals[@]+"${!reals[@]}"}; do printf '%d %d\n' "${#reals[i]}" "$i"; done | sort -rn)
 
 # Encoded forms (base64 at each offset, hex, URL-encoded, reversed): otherwise
 # `printf %s @@SECRET:X@@ | base64` prints the value in a form the loop above
 # misses. encoded.py writes them to a 0600 cache inside the vault; it is
 # rebuilt only when the set of names changed or a secret file is newer, so an
 # unchanged vault costs no fork. No python3, or a failed rebuild: exact-match
-# scrubbing above still ran.
+# scrubbing still runs.
 cache="$SECRETS_DIR/.meta/encoded"
+vnames=() vvals=() needles=""
 if (( ${#reals[@]} )); then
   stale=0
   if [[ ! -f "$cache" ]]; then
@@ -124,44 +127,78 @@ if (( ${#reals[@]} )); then
     {
       IFS= read -r _header
       while IFS=$'\t' read -r name variant; do
-        [[ -n "$variant" && "$data" == *"$variant"* ]] || continue
-        data="${data//"$variant"/@@SECRET:${name}@@}"
-        prismor_cloak_event output redacted "${PRISMOR_CLOAK_SESSION:-}" "$name" "" Bash
+        [[ -n "$variant" ]] && vnames+=("$name") vvals+=("$variant")
       done
     } < "$cache"
   fi
+  # Needles for the whitespace pass below. One holding whitespace can't match
+  # the flattened text, so it is left out (that also keeps one per line).
+  needles="$(
+    for real in "${reals[@]}" ${vvals[@]+"${vvals[@]}"}; do
+      (( ${#real} >= 16 )) && [[ "$real" != *[[:space:]]* ]] && printf '%s\n' "$real"
+    done
+  )"
 fi
 
-# Wrapped or spaced forms: `base64` breaks lines at 76 columns, `xxd -p` at 60,
-# `od -tx1` puts a space between bytes. Remove whitespace and look again; only
-# on a hit does python rewrite the text with whitespace allowed between
-# characters. If that cannot run, withhold the output rather than print it.
-if (( ${#reals[@]} )) && [[ "$data" == *[[:space:]]* ]]; then
+# Scrub $data in place.
+# ponytail: one bash substring test per secret and per encoded variant is
+# linear but slow on bash 3.2 (~1,650 needles: 2 MB of output ~80 s on a loaded
+# Mac). If big outputs matter, prefilter candidates in one C pass (python `in`).
+_scrub() {
+  local i real name
+  # `${a[@]+...}`: bash 3.2 under `set -u` calls an empty array unbound.
+  for i in ${order[@]+"${order[@]}"}; do
+    real="${reals[i]}" name="${names[i]}"
+    [[ "$data" == *"$real"* ]] || continue
+    data="${data//"$real"/@@SECRET:${name}@@}"
+    prismor_cloak_event output redacted "${PRISMOR_CLOAK_SESSION:-}" "$name" "" Bash
+  done
+  for i in ${vvals[@]+"${!vvals[@]}"}; do
+    real="${vvals[i]}" name="${vnames[i]}"
+    [[ "$data" == *"$real"* ]] || continue
+    data="${data//"$real"/@@SECRET:${name}@@}"
+    prismor_cloak_event output redacted "${PRISMOR_CLOAK_SESSION:-}" "$name" "" Bash
+  done
+
+  # Wrapped or spaced forms: `base64` breaks lines at 76 columns, `xxd -p` at 60,
+  # `od -tx1` puts a space between bytes. Remove whitespace and look again; only
+  # on a hit does python rewrite the text with whitespace allowed between
+  # characters. If that cannot run, withhold the output rather than print it.
+  # A final newline alone splits nothing, so it does not cost the two forks.
+  [[ -n "$needles" && "${data%$'\n'}" == *[[:space:]]* ]] || return 0
   # One linear pass: `tr` + `grep -F` (Aho-Corasick). Bash 3.2 (macOS) runs
   # ${data//[[:space:]]/} and [[ == *x* ]] in quadratic time: 87 s for 20 KB
   # of output, hours for a big docker log. Needles reach grep through a pipe,
-  # never a file or argv. One holding whitespace can't match the flattened
-  # text anyway, so it is left out (that also keeps one needle per line).
-  # Not `grep -q`: under pipefail its early exit SIGPIPEs `tr` and a hit
-  # would read as a miss.
-  hit=0
-  printf '%s' "$data" | tr -d '[:space:]' | grep -F -f <(
-    for real in "${reals[@]}"; do
-      (( ${#real} >= 16 )) && [[ "$real" != *[[:space:]]* ]] && printf '%s\n' "$real"
-    done
-    [[ -f "$cache" ]] && tail -n +2 "$cache" | awk -F'\t' 'length($2) >= 16 && $2 !~ /[[:space:]]/ { print $2 }'
-  ) >/dev/null && hit=1
-  if (( hit )); then
-    _here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    _py="$(cat "$SECRETS_DIR/.meta/python" 2>/dev/null)"; [[ -x "$_py" ]] || _py=python3
-    scrubbed="$(printf '%s' "$data" | "$_py" -I "$_here/../encoded.py" --wrapped "$SECRETS_DIR" && printf x)"
-    if [[ "$scrubbed" == *x ]]; then
-      data="${scrubbed%x}"
-      prismor_cloak_event output redacted "${PRISMOR_CLOAK_SESSION:-}" "" "" Bash
-    else
-      data="[prismor] output withheld: it holds a registered secret split across lines, and the scrubber could not run."$'\n'
-    fi
+  # never a file or argv. Not `grep -q`: under pipefail its early exit SIGPIPEs
+  # `tr` and a hit would read as a miss.
+  local hit=0 scrubbed _here _py
+  printf '%s' "$data" | tr -d '[:space:]' | grep -F -f <(printf '%s\n' "$needles") >/dev/null && hit=1
+  (( hit )) || return 0
+  _here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  _py="$(cat "$SECRETS_DIR/.meta/python" 2>/dev/null)"; [[ -x "$_py" ]] || _py=python3
+  scrubbed="$(printf '%s' "$data" | "$_py" -I "$_here/../encoded.py" --wrapped "$SECRETS_DIR" && printf x)"
+  if [[ "$scrubbed" == *x ]]; then
+    data="${scrubbed%x}"
+    prismor_cloak_event output redacted "${PRISMOR_CLOAK_SESSION:-}" "" "" Bash
+  else
+    data="[prismor] output withheld: it holds a registered secret split across lines, and the scrubber could not run."$'\n'
   fi
+}
+
+# Line mode without python (see the top): the same scrub, one line at a time.
+# A value split across lines is not matched in this mode.
+if [[ "${PRISMOR_CLOAK_LINES:-}" == 1 ]]; then
+  while IFS= read -r data || [[ -n "$data" ]]; do
+    data+=$'\n'
+    _scrub
+    printf '%s' "$data"
+  done
+  exit 0
 fi
 
+# The `; printf x` / `%x` dance preserves trailing newlines that command
+# substitution would otherwise strip.
+data="$(cat; printf x)"
+data="${data%x}"
+_scrub
 printf '%s' "$data"

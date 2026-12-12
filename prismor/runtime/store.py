@@ -2698,6 +2698,8 @@ def get_network_calls(hours: int = 24 * 7, limit: int = 50) -> Dict[str, Any]:
                         verdict = "blocked"
                 session, ts = row["session_id"], row["ts"] or ""
                 for dest in destinations:
+                    if dest.origin == "dynamic":
+                        continue  # a shell expression, not a host
                     entry = hosts.get(dest.host)
                     if entry is None:
                         entry = hosts[dest.host] = {

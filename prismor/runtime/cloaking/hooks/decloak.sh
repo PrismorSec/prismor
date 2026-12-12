@@ -39,7 +39,7 @@ fi
 
 input="$(cat)"
 tool_name="$(printf '%s' "$input" | jq -r '.tool_name // empty')"
-[[ "$tool_name" == "Bash" ]] || exit 0
+[[ "$tool_name" == "Bash" || "$tool_name" == "Monitor" ]] || exit 0
 
 cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty')"
 [[ -n "$cmd" ]] || exit 0
@@ -156,7 +156,11 @@ else
   # command evals to status 0; eval returns the command's own status.
   runner="{ __prismor_cmd=$(q "$cmd"); eval \"\$__prismor_cmd\"\$'\\n'; }"
 fi
-wrapped="$runner 2>&1 | PRISMOR_SECRETS_DIR=$(q "$SECRETS_DIR") PRISMOR_CLOAK_SESSION=$(q "$session_id") $(q "$SCRUBBER"); exit \${PIPESTATUS[0]}"
+# Monitor hands each output line to the model as it arrives, so its scrub
+# works line by line; the default slurps to EOF to catch multi-line values.
+lines=""
+[[ "$tool_name" == "Monitor" ]] && lines=" PRISMOR_CLOAK_LINES=1"
+wrapped="$runner 2>&1 | PRISMOR_SECRETS_DIR=$(q "$SECRETS_DIR") PRISMOR_CLOAK_SESSION=$(q "$session_id")$lines $(q "$SCRUBBER"); exit \${PIPESTATUS[0]}"
 
 new_input="$(printf '%s' "$input" | jq --arg c "$wrapped" '.tool_input | .command = $c')"
 jq -n --argjson ni "$new_input" \
