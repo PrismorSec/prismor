@@ -49,10 +49,11 @@ _LEGACY_MARKERS = (
 # Tools the detect-and-block guard scans for raw secrets. Bash is covered so
 # raw secrets in shell commands are caught; the guard is order-independent vs
 # decloak because it skips any value already present in the vault.
-_SECRET_GUARD_MATCHER = "Bash|Write|Edit|MultiEdit|mcp__.*"
+_SECRET_GUARD_MATCHER = "Bash|Monitor|Write|Edit|MultiEdit|mcp__.*"
 
 # The env-guard covers the built-in Read and Grep tools and Bash commands.
-_ENV_GUARD_MATCHER = "Read|Bash|Grep"
+_ENV_GUARD_MATCHER = "Read|Bash|Monitor|Grep"
+_DECLOAK_MATCHER = "Bash|Monitor"
 
 # Built-in tools whose output can carry file content but cannot be rewritten
 # after the fact (PostToolUse only replaces MCP output): Read, a content-mode
@@ -226,7 +227,7 @@ def install(
     # it skips any value already present in the vault.
     if enable_secret_guard:
         hooks["PreToolUse"] = _merge_claude_entries(
-            hooks.get("PreToolUse", []),
+            _drop_managed(hooks.get("PreToolUse", []), _SECRET_GUARD, _SECRET_GUARD_MATCHER),
             {"matcher": _SECRET_GUARD_MATCHER, "hooks": [_hook_entry(_SECRET_GUARD)]},
         )
         installed.append(f"PreToolUse:{_SECRET_GUARD_MATCHER} (secret-guard)")
@@ -251,14 +252,16 @@ def install(
         )
         installed.append(f"PreToolUse:{_ENV_GUARD_MATCHER} (env-guard)")
 
-    # PreToolUse: decloak on Bash matcher. Substitutes @@SECRET@@ placeholders
-    # and wraps every Bash command so its output is scrubbed of registered
-    # secret values (not only placeholder-mediated ones).
+    # PreToolUse: decloak on every tool that runs a shell command. Substitutes
+    # @@SECRET@@ placeholders and wraps the command so its output is scrubbed
+    # of registered secret values (not only placeholder-mediated ones).
+    # Monitor runs a command and streams its output back, so it needs the same
+    # scrub (GHSA-hr8v-v7w5-mxp4). PowerShell is not here: the wrap is bash.
     hooks["PreToolUse"] = _merge_claude_entries(
-        hooks.get("PreToolUse", []),
-        {"matcher": "Bash", "hooks": [_hook_entry(_DECLOAK)]},
+        _drop_managed(hooks.get("PreToolUse", []), _DECLOAK, _DECLOAK_MATCHER),
+        {"matcher": _DECLOAK_MATCHER, "hooks": [_hook_entry(_DECLOAK)]},
     )
-    installed.append("PreToolUse:Bash (decloak + output scrub)")
+    installed.append(f"PreToolUse:{_DECLOAK_MATCHER} (decloak + output scrub)")
 
     # PostToolUse: recloak MCP responses.
     hooks["PostToolUse"] = _merge_claude_entries(

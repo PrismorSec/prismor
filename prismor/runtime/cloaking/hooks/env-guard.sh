@@ -42,7 +42,7 @@ source "$_HOOK_DIR/_ledger.sh"
 
 input="$(cat)"
 tool_name="$(printf '%s' "$input" | jq -r '.tool_name // empty')"
-case "$tool_name" in Read|Bash|Grep) ;; *) exit 0 ;; esac
+case "$tool_name" in Read|Bash|Monitor|Grep) ;; *) exit 0 ;; esac
 
 cwd="$(printf '%s' "$input" | jq -r '.cwd // empty')"
 [[ -n "$cwd" ]] || cwd="$PWD"

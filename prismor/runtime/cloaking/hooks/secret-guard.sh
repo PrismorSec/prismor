@@ -47,7 +47,7 @@ session_id="$(printf '%s' "$input" | jq -r '.session_id // empty')"
 # and MCP tools we scan the entire input object so we cover content,
 # new_string, edits[], and arbitrary MCP arg names without per-tool knowledge.
 case "$tool_name" in
-  Bash)
+  Bash|Monitor)
     scan_text="$(printf '%s' "$input" | jq -r '.tool_input.command // empty')"
     kind="bash"
     ;;

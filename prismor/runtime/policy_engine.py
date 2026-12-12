@@ -18,7 +18,7 @@ from typing import Iterable, Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 from prismor.runtime import perf as _perf
-from prismor.runtime.egress import EgressPolicy
+from prismor.runtime.egress import EgressPolicy, _expand_shell_vars
 from prismor.runtime.data_boundary import DataBoundaryPolicy
 from prismor.runtime.pii import PiiSettings, screen_event as _screen_pii
 
@@ -5621,26 +5621,6 @@ def _equate_shell(cmd: str) -> str:
     return cmd
 
 
-_SHELL_ASSIGN = re.compile(
-    r"(?:^|[\s;&|(])(?:export\s+|local\s+|declare\s+(?:-\S+\s+)*)?([A-Za-z_][A-Za-z0-9_]*)="
-    r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|<>()`]*)"
-)
-_SHELL_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
-
-
-def _expand_shell_vars(cmd: str) -> str:
-    """``CMD=rm; DIR=/; $CMD -rf $DIR`` with the variables substituted, or "".
-
-    One pass over assignments made on the same command line; the environment
-    the shell inherits is unknown here and left as written.
-    """
-    values = {m.group(1): m.group(2).strip("\"'") for m in _SHELL_ASSIGN.finditer(cmd)}
-    if not values:
-        return ""
-    out = _SHELL_REF.sub(lambda m: values.get(m.group(1) or m.group(2), m.group(0)), cmd)
-    return out if out != cmd else ""
-
-
 # A decoder anywhere on the line makes its literal operands worth decoding.
 _B64_DECODER = re.compile(
     r"\bbase64\s+(?:-\S*\s+)*(?:-d|-D|--decode)\b|\bb64decode\b|\batob\s*\(|"
@@ -5689,7 +5669,67 @@ def _decode_inline_payloads(cmd: str) -> str:
     return "\n".join(found)
 
 
-def _normalize_command(cmd: str) -> str:
+# Directories holding a hook registration or Prismor's own state: the places
+# where a bare filename, or a copy into the directory, names a protected file.
+_PROTECTED_DIRS = (
+    r"(?:\.claude|\.prismor(?:-warden)?|\.codex|\.cursor|\.gemini(?:/config)?|\.github/hooks"
+    r"|\.copilot/hooks|\.grok/hooks|\.windsurf|\.codeium/windsurf|\.qwen|\.muse|\.config/muse"
+    r"|\.kiro/agents|\.openhands|\.agents|opencode/plugins|\.openclaw/extensions"
+    r"|hermes/plugins|etc/prismor)"
+)
+_PROTECTED_DIR_RE = re.compile(r"(?:^|/)" + _PROTECTED_DIRS + r"(?:/|$)")
+_PROTECTED_DIR_END_RE = re.compile(r"(?:^|/)" + _PROTECTED_DIRS + r"/?$")
+_COPY_VERBS = frozenset({"cp", "mv", "ln", "install"})
+_REDIRECT_PREFIX_RE = re.compile(r"(\d?>{1,2}\|?)?(.*)", re.S)
+
+
+def _resolve_shell_targets(cmd: str, cwd: str = "") -> str:
+    """The protected files ``cmd`` writes, spelled as paths, or "".
+
+    The tampering rules match a protected path in the command text. Two forms
+    named no such path (GHSA-hr8v-v7w5-mxp4): a bare filename while the shell
+    sits in a protected directory (``cd ~/.claude && cp x settings.json``, or
+    the same ``cp`` in a later call, since the Bash tool keeps its cwd), and a
+    copy into the directory (``cp /tmp/settings.json ~/.claude/``). The
+    result is matched next to the original, so it can only add a block. Only
+    segments run from, or copying into, a protected directory are rewritten.
+    """
+    out: List[str] = []
+    for part in re.split(r"&&|\|\||[;|&()\n]", cmd):
+        try:
+            words = shlex.split(part, posix=True)
+        except ValueError:
+            words = part.split()
+        if not words:
+            continue
+        if words[0] == "builtin":
+            words = words[1:] or [""]
+        if words[0] in ("cd", "pushd"):
+            args = [w for w in words[1:] if not w.startswith("-")]
+            target = args[0] if args else "~"
+            if target.startswith(("/", "~", "$")) or not cwd:
+                cwd = target
+            else:
+                cwd = os.path.normpath(os.path.join(cwd, target))
+            continue
+        base = cwd if cwd and _PROTECTED_DIR_RE.search(cwd) else ""
+        new = [words[0]]
+        for w in words[1:]:
+            redirect, rest = _REDIRECT_PREFIX_RE.match(w).groups()
+            if base and rest and not rest.startswith(("-", "/", "~", "$")) and "://" not in rest:
+                rest = os.path.normpath(os.path.join(base, rest))
+            new.append((redirect or "") + rest)
+        operands = [w for w in new[1:] if not w.startswith("-")]
+        if os.path.basename(words[0]) in _COPY_VERBS and len(operands) >= 2 \
+                and _PROTECTED_DIR_END_RE.search(operands[-1]):
+            new += [operands[-1].rstrip("/") + "/" + os.path.basename(src.rstrip("/"))
+                    for src in operands[:-1]]
+        if new != words:
+            out.append(" ".join(new))
+    return "\n".join(out)
+
+
+def _normalize_command(cmd: str, cwd: str = "") -> str:
     """Normalize a shell command for consistent pattern matching.
 
     Joins the lines the shell itself joins — backslash continuations, a line
@@ -5719,7 +5759,9 @@ def _normalize_command(cmd: str) -> str:
     )
     # What a decode or a variable would put on the command line at run time.
     # Appended, like the rewrites below, so it can add a match but never hide one.
-    derived = [d for d in (_expand_shell_vars(cmd), _decode_inline_payloads(cmd)) if d]
+    expanded = _expand_shell_vars(cmd)
+    derived = [d for d in (expanded, _decode_inline_payloads(cmd),
+                           _resolve_shell_targets(expanded or cmd, cwd)) if d]
     if derived:
         cmd = "\n".join([cmd, *derived])
     # Rewritten shell forms are matched next to the original, so a rewrite
@@ -6061,7 +6103,7 @@ def _extract_fields(event: Dict[str, Any]) -> Dict[str, str]:
         meta_tool = str(_meta.get("tool_name") or "")
 
     return {
-        "command": _normalize_command(raw_command),
+        "command": _normalize_command(raw_command, str((event.get("metadata") or {}).get("cwd") or "")),
         "path": _resolve_path(raw_path),
         "url": str(event.get("url", "")),
         "combined_text": "\n".join(combined_parts),

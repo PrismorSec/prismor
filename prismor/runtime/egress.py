@@ -237,6 +237,9 @@ class Destination:
         """
         if self._resolved is not None:
             return self._resolved
+        if self.origin == "dynamic":
+            self._resolved = ()
+            return self._resolved
         literal = self.ip
         if literal is not None:
             self._resolved = (literal,)
@@ -389,6 +392,26 @@ _FILE_EXT_RE = re.compile(
 
 # A dotted token is only a hostname if the last label is a plausible TLD.
 _TLD_RE = re.compile(r'\.[A-Za-z]{2,63}$')
+
+
+_SHELL_ASSIGN = re.compile(
+    r"(?:^|[\s;&|(])(?:export\s+|local\s+|declare\s+(?:-\S+\s+)*)?([A-Za-z_][A-Za-z0-9_]*)="
+    r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|<>()`]*)"
+)
+_SHELL_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _expand_shell_vars(cmd: str) -> str:
+    """``CMD=rm; DIR=/; $CMD -rf $DIR`` with the variables substituted, or "".
+
+    One pass over assignments made on the same command line; the environment
+    the shell inherits is unknown here and left as written.
+    """
+    values = {m.group(1): m.group(2).strip("\"'") for m in _SHELL_ASSIGN.finditer(cmd)}
+    if not values:
+        return ""
+    out = _SHELL_REF.sub(lambda m: values.get(m.group(1) or m.group(2), m.group(0)), cmd)
+    return out if out != cmd else ""
 
 
 def _looks_like_host(token: str) -> bool:
@@ -616,6 +639,46 @@ def _only_prismor_dry_runs(command: str) -> bool:
     return True
 
 
+# A host the shell builds at run time: `https://$h.example`, `https://$(cat h)/x`.
+# The scheme starts where no scheme character precedes it: from every `\b` the
+# scheme run rescans the token, quadratic on a long `a-a-a-...` word.
+_DYNAMIC_URL_RE = re.compile(r"(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31})://([^\s/?#'\"]*[$`][^\s/?#'\"]*)", re.I)
+# curl/wget options whose next word is a value, not the destination.
+_HTTP_VALUE_OPTS = frozenset({
+    "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-F", "--form",
+    "-H", "--header", "-o", "--output", "-O", "-u", "--user", "-X", "--request",
+    "-T", "--upload-file", "-A", "--user-agent", "-e", "--referer", "-b", "--cookie",
+    "-c", "--cookie-jar", "-x", "--proxy", "-w", "--write-out", "-K", "--config",
+    "--post-data", "--post-file", "--body-data", "--body-file", "-P", "--method",
+})
+
+
+def _dynamic_destinations(text: str, seen: Dict) -> None:
+    """Destinations whose host is not on the command line as written.
+
+    Their host stays the shell expression (`$(cat`), so only an allowlist
+    that admits everything lets them through; a default-deny policy blocks
+    them, as it would the host they turn into. A default-allow policy is
+    unchanged.
+    """
+    if "$" not in text and "`" not in text:
+        return
+    for m in _DYNAMIC_URL_RE.finditer(text):
+        _add(seen, Destination(m.group(2), None, m.group(1), "dynamic", text))
+    for sub in _segments(text):
+        if "://" in sub:
+            continue  # the URL scan has it, literal or not
+        tokens = _command_tokens(sub)
+        if not tokens or tokens[0].rsplit("/", 1)[-1].lower() not in _HTTP_CMDS:
+            continue
+        prev = ""
+        for tok in tokens[1:]:
+            if not tok.startswith("-") and prev not in _HTTP_VALUE_OPTS and tok[:1] in "$`":
+                _add(seen, Destination(tok.split("/")[0], None, "", "dynamic", sub))
+                break
+            prev = tok
+
+
 def extract_destinations(event: Dict[str, Any]) -> List[Destination]:
     """Pull every outbound destination out of an event.
 
@@ -674,11 +737,23 @@ def extract_destinations(event: Dict[str, Any]) -> List[Destination]:
     if _only_prismor_dry_runs(command):
         return list(seen.values())
 
+    # `h=canary; curl https://$h.example` contacts canary.example: screen what
+    # the shell substitutes too. What stays unresolved is screened as a
+    # destination of its own, which no allowlist entry matches (GHSA-hr8v).
+    expanded = _expand_shell_vars(command)
+    if expanded:
+        # Only text that can reach the network: a heredoc body, `echo` or a
+        # commit message naming `https://$HOST` contacts nothing.
+        _dynamic_destinations(_network_text(expanded)[1], seen)
+        command = command + "\n" + expanded
+
     # Catch URLs anywhere, including inside quoted strings and heredocs that
     # tokenization would otherwise split apart - except text that provably
     # never reaches the network (see _network_text).
     body_free, reachable = _network_text(command)
     _scan_url_text(reachable, seen, command)
+    if not expanded:
+        _dynamic_destinations(reachable, seen)
 
     # Cut at parentheses as well as not: `(curl x)` needs the cut, while
     # `curl -d $(cat f) x` loses its destination to it.
@@ -1091,6 +1166,9 @@ class EgressPolicy:
                 "action": "block" if mode == "enforce" else "warn",
                 "mode": mode,
                 "remediation": (
+                    "The host is built when the command runs, so it cannot be checked "
+                    "against the allowlist. Write the host literally."
+                    if dest.origin == "dynamic" else
                     f"Add '{dest.host}' to settings.egress.allow if this destination is "
                     "expected, or route the call through an approved endpoint."
                 ),

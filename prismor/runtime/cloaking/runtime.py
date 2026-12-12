@@ -89,7 +89,7 @@ def _script_path(name: str) -> str:
 
 
 _DECLOAK_TAIL_RE = re.compile(
-    r" 2>&1 \| PRISMOR_SECRETS_DIR=" + _Q + r"(?: PRISMOR_CLOAK_SESSION=" + _Q + r")? "
+    r" 2>&1 \| PRISMOR_SECRETS_DIR=" + _Q + r"(?: PRISMOR_CLOAK_SESSION=" + _Q + r")?(?: PRISMOR_CLOAK_LINES=1)? "
     + _script_path("scrub-stream.sh") + r"; exit \$\{PIPESTATUS\[0\]\}\s*\Z")
 _DECLOAK_GROUP_RE = re.compile(r"\A\{\n:\n(.*)\n\n\}\Z", re.DOTALL)  # before the eval form
 _DECLOAK_INLINE_GROUP_RE = re.compile(r"\A\{ (.*); \}\Z", re.DOTALL)  # earliest hooks

@@ -24,6 +24,7 @@ variant cache, without importing the prismor package.
 
     python3 encoded.py <secrets_dir>             # (re)write <secrets_dir>/.meta/encoded
     python3 encoded.py --wrapped <secrets_dir>   # stdin -> stdout, wrapped forms scrubbed
+    python3 encoded.py --lines <secrets_dir>     # stdin -> stdout per line, every form
 """
 from __future__ import annotations
 
@@ -153,8 +154,25 @@ def write_cache(secrets_dir: str) -> Path:
     return final
 
 
+def scrub_lines(secrets_dir: str, src, dst) -> None:
+    """Scrub each line as it arrives and flush it (Monitor streams its output
+    as events). The vault is read once. A value split across lines is not
+    matched: each line is scrubbed on its own."""
+    pairs = sorted(_vault_pairs(secrets_dir), key=lambda p: len(p[0]), reverse=True)
+    for raw in iter(src.readline, b""):
+        line = raw.decode("utf-8", "surrogateescape")
+        for form, name in pairs:
+            if form in line:
+                line = line.replace(form, f"@@SECRET:{name}@@")
+        line = scrub_wrapped(line.rstrip("\n"), pairs) + ("\n" if line.endswith("\n") else "")
+        dst.write(line.encode("utf-8", "surrogateescape"))
+        dst.flush()
+
+
 if __name__ == "__main__":
-    if sys.argv[1] == "--wrapped":
+    if sys.argv[1] == "--lines":
+        scrub_lines(sys.argv[2], sys.stdin.buffer, sys.stdout.buffer)
+    elif sys.argv[1] == "--wrapped":
         data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
         out = scrub_wrapped(data, list(_vault_pairs(sys.argv[2])))
         sys.stdout.buffer.write(out.encode("utf-8", "surrogateescape"))

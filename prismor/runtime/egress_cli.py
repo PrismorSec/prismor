@@ -331,6 +331,8 @@ def egress_report(workspace: Path, last: int = 20, fail_on_block: bool = False) 
             except Exception:
                 continue
             for d in dests:
+                if d.origin == "dynamic":
+                    continue  # a shell expression, not a host to suggest
                 rec = seen.setdefault(d.host, {
                     "count": 0, "evidence": d.evidence, "ports": set(),
                     "sessions": set(), "dest": d,
