@@ -10,6 +10,7 @@ import tarfile
 from types import SimpleNamespace
 
 import pytest
+from pathlib import Path
 
 from prismor.runtime import wsl
 
@@ -298,3 +299,33 @@ def test_probe_failure_is_an_error_not_an_install(env):
     res = _sync(env, run)
     assert {d["name"]: d for d in res.distros}["Ubuntu"]["status"] == "error"
     assert not fake.installed
+
+
+def test_codex_requirements_path_follows_codex(monkeypatch, tmp_path):
+    """Codex uses HKLM RequirementsPath as is when it is absolute, else ProgramData."""
+    import sys
+    import types
+    from prismor.runtime import hooks
+
+    values = {}
+
+    class Key:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def query(_k, name):
+        if name not in values:
+            raise OSError("missing")
+        return values[name], 1
+    fake = types.SimpleNamespace(HKEY_LOCAL_MACHINE=0, KEY_READ=1, KEY_WOW64_64KEY=2,
+                                 OpenKey=lambda *a: Key(), QueryValueEx=query)
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    pd = tmp_path / "ProgramData"
+    assert hooks._codex_windows_requirements(pd) == pd / "OpenAI" / "Codex" / "requirements.toml"
+    values["RequirementsPath"] = "/srv/policy/requirements.toml"
+    assert hooks._codex_windows_requirements(pd) == Path("/srv/policy/requirements.toml")
+    values["RequirementsPath"] = "relative\\requirements.toml"
+    assert hooks._codex_windows_requirements(pd) == pd / "OpenAI" / "Codex" / "requirements.toml"

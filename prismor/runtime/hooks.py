@@ -1214,8 +1214,10 @@ def _codex_windows_requirements(program_data: Path) -> Path:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\OpenAI\Codex", 0,
                             winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
             value, _ = winreg.QueryValueEx(key, "RequirementsPath")
-        if isinstance(value, str) and value.strip():
-            return Path(os.path.expandvars(value.strip()))
+        # Used as is, like Codex (codex-rs config loader: no variable
+        # expansion, and only an absolute path counts).
+        if isinstance(value, str) and os.path.isabs(value):
+            return Path(value)
     except (ImportError, OSError):
         pass
     return program_data / "OpenAI" / "Codex" / "requirements.toml"
