@@ -195,12 +195,13 @@ def _provider(model: str) -> str:
 
 
 def _record(workspace: Path, session_id: str, agent: str, row: Dict[str, Any],
-            agent_name: str = "") -> None:
-    _record_many(workspace, session_id, agent, [row], agent_name)
+            agent_name: str = "") -> bool:
+    """Store one turn; True when it was new (False for a duplicate message id)."""
+    return bool(_record_many(workspace, session_id, agent, [row], agent_name)[0])
 
 
 def _record_many(workspace: Path, session_id: str, agent: str, rows: List[Dict[str, Any]],
-                 agent_name: str = "") -> None:
+                 agent_name: str = "") -> List[bool]:
     """Store turns in one write; for each new or grown one, when the device is
     enrolled, also spool an ``llm_usage`` telemetry record (same shape the LLM
     gateway lane emits) so the control plane can show tokens and spend per
@@ -224,6 +225,7 @@ def _record_many(workspace: Path, session_id: str, agent: str, rows: List[Dict[s
             heartbeat.maybe_flush()
         except Exception:
             pass
+    return changed
 
 
 _CONTEXT_EVERY_S = 60
@@ -897,7 +899,7 @@ def _output_size(event: Dict[str, Any]) -> int:
 def record_llm_usage(*, workspace: Path, session_id: str, agent: str,
                      model: str, usage: Dict[str, Any], message_id: str,
                      ts: str = "", agent_name: str = "", subject: str = "",
-                     latency_ms: Optional[int] = None) -> None:
+                     latency_ms: Optional[int] = None) -> Optional[float]:
     """Record a provider ``usage`` block seen on the proxy lane.
 
     Normalizes the providers' differing field names so the LLM lane populates
@@ -914,9 +916,12 @@ def record_llm_usage(*, workspace: Path, session_id: str, agent: str,
     reported separately: OpenAI's is already inside output_tokens, Gemini's
     ``thoughtsTokenCount`` is not and is billed as output.
     Deduped on ``message_id``; an empty usage block or missing id records
-    nothing. Best-effort — never raises."""
+    nothing. Best-effort — never raises.
+
+    Returns the turn's USD cost, or None for a duplicate, an empty block or a
+    model with no price (the proxy charges per-task key budgets with it)."""
     if not isinstance(usage, dict) or not usage or not message_id:
-        return
+        return None
 
     def pick(*names: str) -> int:
         for name in names:
@@ -940,7 +945,7 @@ def record_llm_usage(*, workspace: Path, session_id: str, agent: str,
     reasoning = (sub("completion_tokens_details", "reasoning_tokens")
                  or sub("output_tokens_details", "reasoning_tokens") or thoughts)
     try:
-        _record(workspace, session_id, agent, {
+        row = {
             # An empty ts falls outside every time-windowed cost query.
             "ts": ts or datetime.now(timezone.utc).isoformat(),
             "message_id": message_id,
@@ -955,9 +960,17 @@ def record_llm_usage(*, workspace: Path, session_id: str, agent: str,
             "reported_cost_usd": float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
             "subject": subject or None,
             "latency_ms": latency_ms,
-        }, agent_name=agent_name)
+        }
+        if not _record(workspace, session_id, agent, row, agent_name=agent_name):
+            return None
+        if row["reported_cost_usd"] is not None:
+            return row["reported_cost_usd"]
+        return cost_usd({"input": row["input_tokens"], "output": row["output_tokens"],
+                         "cache_read": row["cache_read_tokens"],
+                         "cache_5m": row["cache_creation_tokens"] - row["cache_1h_tokens"],
+                         "cache_1h": row["cache_1h_tokens"]}, model, fetch=False)
     except Exception:
-        pass
+        return None
 
 
 def record_from_event(*, workspace: Path, session_id: str, agent: str, event: Dict[str, Any]) -> None:
