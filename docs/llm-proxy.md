@@ -503,6 +503,34 @@ re-plumb credentials first.
 The real credential is read from the environment variable named by
 `api_key_env`. Never put a provider key in this file.
 
+### Keys for one task
+
+A key can be made to live for one task. Add `expires` (epoch seconds or ISO
+8601), `max_usd` and `task` to its entry, or let `prismor proxy mint` do it:
+
+```bash
+prismor proxy mint --task checkout-fix-42 --ttl 2h --max-usd 10
+```
+
+It prints the key on stdout (the expiry and budget go to stderr) and adds the
+entry to `proxy.json`; a running proxy picks it up on its next request, no
+restart. Hand that key to the agent as its `ANTHROPIC_API_KEY` /
+`OPENAI_API_KEY`. The agent never holds the provider key, and the Prismor key
+dies on its own.
+
+- **Expired** keys get `401`; a key whose spend has reached `max_usd` gets
+  `429`. A key with an unreadable `expires` or `max_usd` is refused.
+- **Task on every event.** The key's `task` is recorded as `metadata.task` on
+  each prompt and proposed-tool-call event, so one filter finds the run that
+  went wrong. The subject defaults to `task:<id>`.
+- **Spend** is each priced turn's cost, kept in `proxy-spend.json` beside the
+  config (hashed key ids, not keys), so a restart does not reset it. The cap is
+  checked before a request, so the turn that crosses it still completes. A turn
+  from a model with no price adds nothing, and a streamed reply that is cut off
+  before its usage frame adds nothing.
+- `mint` removes keys that expired more than a day ago. Revoking one early is
+  deleting its line.
+
 ### Adapting a client you can't change
 
 A hosted client sends a fixed request shape that the model may refuse. A key's

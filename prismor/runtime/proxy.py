@@ -343,6 +343,16 @@ class ProxyConfigError(ValueError):
     """Malformed proxy config."""
 
 
+class TaskSubject(str):
+    """A key's subject that remembers its task.
+
+    Every screening call already carries the subject, on whichever thread it
+    runs, so riding the task on it tags each event with no new plumbing. It
+    compares and serialises as the plain subject string.
+    """
+    task: str = ""
+
+
 class ProxyConfig:
     """Upstreams, virtual keys and fallback order.
 
@@ -378,17 +388,108 @@ class ProxyConfig:
             raise ProxyConfigError("`warp_hosts` must be a list of host names, "
                                    "like [\"my-resource.openai.azure.com\"]")
         self.warp_hosts: List[str] = [h.lower() for h in hosts]
+        self.path: Optional[Path] = None
+        self._mtime: float = 0.0
+        self._lock = threading.Lock()
+        self._spent: Optional[Dict[str, float]] = None
 
     @classmethod
     def load(cls, path: Optional[Path]) -> "ProxyConfig":
         if path is None or not path.exists():
-            return cls()
+            cfg = cls()
+            cfg.path = path
+            return cfg
         try:
-            return cls(json.loads(path.read_text(encoding="utf-8")))
+            cfg = cls(json.loads(path.read_text(encoding="utf-8")))
         except ProxyConfigError:
             raise
         except Exception as exc:
             raise ProxyConfigError(f"cannot read proxy config {path}: {exc}") from exc
+        cfg.path = path
+        cfg._mtime = path.stat().st_mtime
+        return cfg
+
+    def refresh(self) -> None:
+        """Pick up keys minted since start (``prismor proxy mint``) without a
+        restart. Only ``keys`` is re-read; a half-written or bad file keeps the
+        keys already loaded."""
+        if self.path is None:
+            return
+        try:
+            mtime = self.path.stat().st_mtime
+            if mtime == self._mtime:
+                return
+            keys = json.loads(self.path.read_text(encoding="utf-8")).get("keys") or {}
+        except (OSError, ValueError, AttributeError):
+            return
+        if isinstance(keys, dict):
+            self.keys, self._mtime = keys, mtime
+
+    # -- per-task keys: expiry and budget ---------------------------------
+
+    def _spend_path(self) -> Optional[Path]:
+        return self.path.with_name("proxy-spend.json") if self.path else None
+
+    def _load_spend(self) -> Dict[str, float]:
+        if self._spent is None:
+            self._spent = {}
+            sp = self._spend_path()
+            try:
+                data = json.loads(sp.read_text(encoding="utf-8")) if sp else {}
+                self._spent = {str(k): float(v) for k, v in data.items()}
+            except (OSError, ValueError, AttributeError, TypeError):
+                pass
+        return self._spent
+
+    @staticmethod
+    def _key_id(key: str) -> str:
+        return hashlib.sha256(key.encode()).hexdigest()[:16]   # the spend file never holds a key
+
+    def spent(self, key: str) -> float:
+        with self._lock:
+            return self._load_spend().get(self._key_id(key), 0.0)
+
+    def charge(self, key: str, usd: float) -> None:
+        """Add a finished turn's price to a key's running spend (kept across restarts)."""
+        with self._lock:
+            spent = self._load_spend()
+            kid = self._key_id(key)
+            spent[kid] = spent.get(kid, 0.0) + float(usd)
+            sp = self._spend_path()
+            if sp is None:
+                return
+            try:
+                tmp = sp.with_suffix(".tmp")
+                tmp.write_text(json.dumps(spent), encoding="utf-8")
+                os.chmod(tmp, 0o600)
+                tmp.replace(sp)
+            except OSError:
+                pass    # in-memory total still holds until restart
+
+    def denial(self, key: str, meta: Dict[str, Any]) -> str:
+        """Why a known key cannot be used now, or "" when it can.
+
+        ``expires`` (epoch seconds or ISO 8601) ends a task key's life;
+        ``max_usd`` caps what it may spend. The cap is checked per request, so
+        the turn that crosses it still completes -- one request of overshoot.
+        """
+        exp = meta.get("expires")
+        if exp not in (None, ""):
+            try:
+                at = float(exp) if isinstance(exp, (int, float)) else datetime.fromisoformat(
+                    str(exp).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return "Prismor key has an unreadable expiry (refused)"   # fail closed
+            if time.time() >= at:
+                return "Prismor key expired"
+        cap = meta.get("max_usd")
+        if cap not in (None, ""):
+            try:
+                if self.spent(key) >= float(cap):
+                    return "Prismor key budget spent"
+            except (TypeError, ValueError):
+                return "Prismor key has an unreadable budget (refused)"
+        return ""
 
     def upstream(self, name: str) -> Dict[str, Any]:
         spec = self.upstreams.get(name)
@@ -396,12 +497,19 @@ class ProxyConfig:
             raise ProxyConfigError(f"no upstream configured named {name!r}")
         return spec
 
-    def resolve_key(self, presented: str) -> Optional[Dict[str, Any]]:
-        """Virtual key → {subject, upstream, ...}. Constant-time compare."""
+    def match_key(self, presented: str) -> Tuple[str, Dict[str, Any]]:
+        """``(key, meta)`` for a presented key, or ``("", {})``. Constant-time compare."""
         for key, meta in self.keys.items():
             if hmac.compare_digest(presented, str(key)):
-                return dict(meta or {})
-        return None
+                return str(key), dict(meta or {})
+        return "", {}
+
+    def resolve_key(self, presented: str) -> Optional[Dict[str, Any]]:
+        """Virtual key → {subject, upstream, ...}; None if unknown, expired or over budget."""
+        key, meta = self.match_key(presented)
+        if not key or self.denial(key, meta):
+            return None
+        return meta
 
     def chain(self, name: str) -> List[str]:
         """Primary upstream then its declared fallbacks, deduplicated.
@@ -1368,6 +1476,8 @@ class Screen:
         sid = session_id or self.session_id
         meta: Dict[str, Any] = {"cwd": str(self.workspace), "surface": SURFACE_ID,
                                 "subject": subject}
+        if getattr(subject, "task", None):
+            meta["task"] = subject.task   # a per-task key's id, see TaskSubject
         if sid in self._cwd_of:
             # policy_engine._script_root: where `bash x.sh` / `make` look.
             meta["script_root"] = self._cwd_of[sid]
@@ -2162,6 +2272,7 @@ class StreamScreen:
         self._finish_override: Optional[str] = None
         self._usage: Dict[str, Any] = {}
         self._usage_id: str = ""
+        self.on_cost: Optional[Callable[[float], None]] = None   # charges a task key's budget
         self.strip_usage = False  # the proxy asked for usage, the client did not
         self._denied: Dict[str, str] = {}    # Responses API: "item:<id>" (or name) -> refusal
         # chat/completions: parallel calls interleave by ``index``; each is
@@ -2295,7 +2406,7 @@ class StreamScreen:
         try:
             import uuid
             from prismor.runtime.token_usage import record_llm_usage
-            record_llm_usage(
+            cost = record_llm_usage(
                 workspace=self.screen.workspace,
                 session_id=self.session_id,
                 agent=PROXY_AGENT,
@@ -2307,6 +2418,8 @@ class StreamScreen:
                 latency_ms=(int(1000 * (time.monotonic() - self.t0))
                             if getattr(self, "t0", None) is not None else None),
             )
+            if cost and self.on_cost:
+                self.on_cost(cost)
         except Exception:
             pass
 
@@ -3089,6 +3202,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         is the revocation story, and it is worthless if an unrecognized key
         falls back to pass-through.
         """
+        self.config.refresh()
         if not self.config.keys:
             return None, None, None
         presented = (self.headers.get("x-api-key")
@@ -3097,11 +3211,19 @@ class ProxyHandler(BaseHTTPRequestHandler):
                      or (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
                      # Gemini REST; _relay strips it before the request goes upstream.
                      or parse_qs(urlsplit(self.path).query).get("key", [""])[0])
-        meta = self.config.resolve_key(presented) if presented else None
-        if meta is None:
+        key, meta = self.config.match_key(presented) if presented else ("", {})
+        if not key:
             return None, None, "unknown or revoked Prismor key"
+        reason = self.config.denial(key, meta)
+        if reason:
+            return None, None, reason
         self._key_meta = meta
-        return meta.get("subject"), meta.get("upstream"), None
+        self._key = key
+        subject, task = meta.get("subject"), str(meta.get("task") or "")
+        if task:
+            subject = TaskSubject(subject or f"task:{task}")
+            subject.task = task
+        return subject, meta.get("upstream"), None
 
     # -- the request path ------------------------------------------------
 
@@ -3123,9 +3245,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             provider = "a2a"
             self._a2a_id = body.get("id")
         self._key_meta: Dict[str, Any] = {}
+        self._key = ""
         subject, upstream_override, auth_error = self._auth()
         if auth_error:
-            self._refuse(provider, f"Blocked by Prismor: {auth_error}", status=401)
+            self._refuse(provider, f"Blocked by Prismor: {auth_error}",
+                         status=429 if "budget" in auth_error else 401)
             return
         # A2A: the calling agent (the key's `agent`, else this proxy's agent
         # name) and the agent it calls (the upstream), for agent_connections.
@@ -3642,8 +3766,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
         for node, key in _reply_text_slots(provider, body):
             node[key] = self.screen.strip_images(node[key], subject, sid, thread)
         _meter(self.screen, body, model, getattr(self, "_session_id", ""),
-               subject=subject, t0=getattr(self, "_t0", None))
+               subject=subject, t0=getattr(self, "_t0", None),
+               on_cost=self._charge_cb())
         return json.dumps(body).encode()
+
+    def _charge_cb(self) -> Optional[Callable[[float], None]]:
+        """Charge a finished turn to the presented key, when it has a budget."""
+        key = getattr(self, "_key", "")
+        if not key or (self._key_meta or {}).get("max_usd") in (None, ""):
+            return None
+        return lambda usd: self.config.charge(key, usd)
 
     def _relay_stream(self, resp: Any, provider: str, model: str,
                       subject: Optional[str], upstream_name: str) -> None:
@@ -3673,6 +3805,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                               thread=getattr(self, "_thread", ""))
         stream.strip_usage = getattr(self, "_usage_injected", False)
         stream.t0 = getattr(self, "_t0", None)
+        stream.on_cost = self._charge_cb()
         try:
             if is_eventstream(urlsplit(self.path).path):
                 converse = normalized_path(self.path).endswith("/converse-stream")
@@ -4207,7 +4340,8 @@ def _strip_blocked_calls(provider: str, body: Dict[str, Any],
 
 
 def _meter(screen: Screen, body: Dict[str, Any], model: str, session_id: str = "",
-           subject: Optional[str] = None, t0: Optional[float] = None) -> None:
+           subject: Optional[str] = None, t0: Optional[float] = None,
+           on_cost: Optional[Callable[[float], None]] = None) -> None:
     """Record token usage against the session. Best-effort, never fatal.
 
     ``session_id`` is this request's conversation, not the proxy's process
@@ -4227,7 +4361,7 @@ def _meter(screen: Screen, body: Dict[str, Any], model: str, session_id: str = "
     try:
         import uuid
         from prismor.runtime.token_usage import record_llm_usage
-        record_llm_usage(
+        cost = record_llm_usage(
             workspace=screen.workspace,
             session_id=session_id or screen.session_id,
             agent=PROXY_AGENT,
@@ -4238,6 +4372,8 @@ def _meter(screen: Screen, body: Dict[str, Any], model: str, session_id: str = "
             subject=_subject_id(subject),
             latency_ms=int(1000 * (time.monotonic() - t0)) if t0 is not None else None,
         )
+        if cost and on_cost:
+            on_cost(cost)
     except Exception:
         pass
 
@@ -4367,6 +4503,49 @@ def drain_background_sinks(timeout: float = 5.0) -> None:
 def default_config_path() -> Path:
     home = os.environ.get("PRISMOR_HOME") or str(Path.home() / ".prismor")
     return Path(home) / "proxy.json"
+
+
+def parse_ttl(text: str) -> int:
+    """``90``, ``30m``, ``2h`` or ``1d`` -> seconds. Raises ValueError."""
+    t = str(text).strip().lower()
+    unit = {"s": 1, "m": 60, "h": 3600, "d": 86400}.get(t[-1:], None)
+    seconds = int(float(t[:-1]) * unit) if unit else int(float(t))
+    if seconds <= 0:
+        raise ValueError("ttl must be positive")
+    return seconds
+
+
+def mint_task_key(config_path: Path, task: str, ttl: str = "8h", max_usd: Optional[float] = None,
+                  subject: str = "", upstream: str = "") -> Tuple[str, Dict[str, Any]]:
+    """Add a key that works for one task: ``expires`` after ``ttl``, optionally
+    capped at ``max_usd``. Returns ``(key, entry)``. A running proxy picks it up
+    on its next request. Expired keys more than a day old are dropped here."""
+    import secrets
+    if not re.fullmatch(r"[\w.:-]{1,80}", task or ""):
+        raise ValueError("task must be 1-80 characters of letters, digits and . _ : -")
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+    except (OSError, ValueError) as exc:
+        raise ProxyConfigError(f"cannot read proxy config {config_path}: {exc}") from exc
+    keys = cfg.setdefault("keys", {})
+    now = time.time()
+    for k in [k for k, m in keys.items() if isinstance(m, dict)
+              and isinstance(m.get("expires"), (int, float)) and m["expires"] < now - 86400]:
+        del keys[k]
+    entry: Dict[str, Any] = {"subject": subject or f"task:{task}", "task": task,
+                             "expires": int(now) + parse_ttl(ttl)}
+    if upstream:
+        entry["upstream"] = upstream
+    if max_usd is not None:
+        entry["max_usd"] = float(max_usd)
+    key = "psk_task_" + secrets.token_hex(16)
+    keys[key] = entry
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config_path.with_suffix(config_path.suffix + ".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)           # holds keys
+    tmp.replace(config_path)
+    return key, entry
 
 
 def default_workspace() -> Path:

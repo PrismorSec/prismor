@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- **Proxy keys that last for one task.** A `proxy.json` key can carry `expires`, `max_usd` and `task`: it is refused with 401 once expired and with 429 once it has spent its budget (kept across restarts), and its `task` is recorded on every event it produces. `prismor proxy mint --task ID --ttl 2h --max-usd 10` prints a new key and a running proxy accepts it without a restart. See docs/llm-proxy.md.
+
 ## [1.90.0] — 2026-12-12
 
 ### Security
