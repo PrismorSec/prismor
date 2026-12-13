@@ -641,6 +641,14 @@ def session_log_path(workspace: Path, session_id: str) -> Path:
     return get_sessions_dir(workspace) / f"{safe}.jsonl"
 
 
+@contextmanager
+def session_snapshot_lock(workspace: Path, session_id: str) -> Iterator[None]:
+    """Serialize live read -> analyze -> save_session_snapshot pipelines per session."""
+    snap_lock_path = session_log_path(workspace, session_id).with_suffix(".snapshot.lock")
+    with file_lock(snap_lock_path):
+        yield
+
+
 def append_session_event(workspace: Path, session_id: str, event: Dict[str, Any]) -> Path:
     ensure_data_dirs(workspace)
     event = _recloak_event(event)
