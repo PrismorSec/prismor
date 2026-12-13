@@ -6,13 +6,16 @@
 #
 # -Mode enforce|observe   -Rules id1,id2 (default: the recommended set)
 # -ApiBase https://...    -Label <device label> (default: computer name)
+# -NoWsl: don't install Prismor inside running WSL2 distros (on by default;
+#         the "Prismor WSL Sync" task re-checks every 10 minutes as the signed-in user)
 param(
     [string]$Token = "",
     [string]$Mode = "enforce",
     [string]$Rules = "",
     [string]$ApiBase = "",
     [string]$Label = "",
-    [switch]$Discover
+    [switch]$Discover,
+    [switch]$NoWsl
 )
 $ErrorActionPreference = "Stop"
 
@@ -54,6 +57,7 @@ try {
     # to a string, and splatting a string passes it one character at a time.
     [string[]]$sel = @()
     if ($Mode -ne "observe") { $sel = if ($Rules) { @("--enforce-rules", $Rules) } else { @("--recommended") } }
+    if ($NoWsl) { $sel += @("--no-wsl") }
     # `$null |`: no Prismor command may wait on stdin under an MDM agent.
     $null | & $py -m prismor.runtime.immunity_cli setup --system --mode $Mode @sel
     if ($LASTEXITCODE -ne 0) { throw "prismor setup --system failed ($LASTEXITCODE)" }

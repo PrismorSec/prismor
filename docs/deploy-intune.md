@@ -73,7 +73,10 @@ What gets installed:
 - `C:\Program Files\Prismor\bin\prismor.cmd`, added to the machine `PATH`;
 - the system install files in `C:\ProgramData\Prismor` and each agent's
   machine-wide hook file;
-- the scheduled task `Prismor System Sync`.
+- the scheduled task `Prismor System Sync`;
+- the scheduled task `Prismor WSL Sync`, which installs Prismor inside each
+  running WSL2 distro as the signed-in user. Leave it out with `-NoWsl`. See
+  [WSL](system-install.md#wsl-windows) for requirements and removal.
 
 ## Remediations (optional)
 
