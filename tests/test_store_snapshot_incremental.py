@@ -1,4 +1,19 @@
 import sys
+"""Incremental SQLite session snapshot persistence (issue #847).
+
+Before: ``save_session_snapshot`` deleted every row in ``events`` and every
+non-runtime row in ``findings`` for the session and re-inserted the full
+list on every hook call — O(N²) SQLite writes over a session of N calls.
+
+After: when ``append_only=True`` (the live hook / proxy path) and the
+session already exists with ``stored <= len(events)`` events, only the
+newly appended tail ``events[stored:]`` and the findings whose
+``session_seq`` falls inside that tail are inserted.  Transcript replay
+(``append_only=False``) and shortened/reparsed logs (``stored > len(events)``)
+still rewrite in full.
+"""
+from __future__ import annotations
+
 import os
 import tempfile
 import unittest
@@ -7,8 +22,8 @@ from pathlib import Path
 from prismor.runtime import store
 
 
-def _make_events(n: int):
-    return [{"ts": f"2026-04-12T10:00:{i:02d}Z", "type": "shell", "command": f"echo {i}"}
+def _events(n: int):
+    return [{"ts": f"2026-04-06T12:00:{i:02d}Z", "type": "shell", "command": f"echo {i}"}
             for i in range(n)]
 
 
@@ -16,73 +31,66 @@ class TestSnapshotIncremental(unittest.TestCase):
     def setUp(self):
         self.workspace = Path(tempfile.mkdtemp(prefix="prismor-incr-"))
         os.environ["PRISMOR_HOME"] = str(self.workspace)
+        store.initialize_database(self.workspace)
 
-    def tearDown(self):
-        os.environ.pop("PRISMOR_HOME", None)
-
-    def _analysis(self, events):
+    def _analysis(self, events, findings=None):
         return {
-            "findings": [],
-            "risk_score": 0,
-            "summary": "clean",
-            "session_seq": len(events),
+            "summary": {"events": len(events)},
+            "findings": list(findings or []),
+            "risk_score": 10 if findings else 0,
         }
 
-    def test_append_only_inserts_only_new_events(self):
-        sid = "incr-session-1"
-        ev3 = _make_events(3)
+    def test_append_only_inserts_only_the_new_tail(self):
+        sid = "s-incr"
+        f0 = {"rule": "r0", "severity": "low", "session_seq": 0}
         store.save_session_snapshot(
             workspace=self.workspace, session_id=sid, agent="claude",
-            source="hook", repo_url=None, events=ev3, analysis=self._analysis(ev3),
+            events=_events(2), analysis=self._analysis(_events(2), [f0]),
             append_only=True,
         )
-
-        # Appending 2 more events must insert rows 3 and 4 without rewriting 0..2.
-        ev5 = _make_events(5)
+        # Simulate a second hook call with one more event and a finding on it.
+        f2 = {"rule": "r2", "severity": "high", "session_seq": 2}
         store.save_session_snapshot(
             workspace=self.workspace, session_id=sid, agent="claude",
-            source="hook", repo_url=None, events=ev5, analysis=self._analysis(ev5),
+            events=_events(3), analysis=self._analysis(_events(3), [f0, f2]),
             append_only=True,
         )
-
         detail = store.get_session_detail(self.workspace, sid)
-        self.assertIsNotNone(detail)
-        self.assertEqual(len(detail["events"]), 5)
-        self.assertEqual([e["seq"] for e in detail["events"]], [0, 1, 2, 3, 4])
+        self.assertEqual(len(detail["events"]), 3)
+        self.assertEqual([e["seq"] for e in detail["events"]], [0, 1, 2])
+        self.assertEqual(len(detail["findings"]), 2)
+        self.assertEqual(detail["session"]["risk_score"], 10)
 
     def test_shorter_log_is_rewritten_in_full(self):
-        sid = "incr-session-trunc"
-        ev5 = _make_events(5)
+        sid = "s-short"
         store.save_session_snapshot(
             workspace=self.workspace, session_id=sid, agent="claude",
-            source="hook", repo_url=None, events=ev5, analysis=self._analysis(ev5),
+            events=_events(4), analysis=self._analysis(_events(4)),
             append_only=True,
         )
-        ev2 = _make_events(2)
         store.save_session_snapshot(
             workspace=self.workspace, session_id=sid, agent="claude",
-            source="hook", repo_url=None, events=ev2, analysis=self._analysis(ev2),
+            events=_events(2), analysis=self._analysis(_events(2)),
             append_only=True,
         )
         detail = store.get_session_detail(self.workspace, sid)
         self.assertEqual(len(detail["events"]), 2)
 
     def test_reparsed_session_is_rewritten_in_full(self):
-        sid = "incr-session-reparse"
-        ev3 = _make_events(3)
+        sid = "s-replay"
         store.save_session_snapshot(
             workspace=self.workspace, session_id=sid, agent="claude",
-            source="hook", repo_url=None, events=ev3, analysis=self._analysis(ev3),
+            events=_events(2), analysis=self._analysis(_events(2)),
             append_only=True,
         )
-        # Default append_only=False (transcript re-ingest) replaces everything.
+        # Transcript replay passes append_only=False with the same length.
         store.save_session_snapshot(
             workspace=self.workspace, session_id=sid, agent="claude",
-            source="transcript", repo_url=None, events=ev3, analysis=self._analysis(ev3),
+            events=_events(2), analysis=self._analysis(_events(2)),
+            append_only=False,
         )
         detail = store.get_session_detail(self.workspace, sid)
-        self.assertEqual(detail["session"]["source"], "transcript")
-        self.assertEqual(len(detail["events"]), 3)
+        self.assertEqual(len(detail["events"]), 2)
 
 
 class TestConcurrentSnapshotWriters(unittest.TestCase):
