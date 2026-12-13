@@ -17,7 +17,7 @@ def test_powershell_scripts_are_ascii():
 
 def test_python_runtimes_are_pinned_with_checksums():
     lock = json.loads((MDM / "python.lock.json").read_text())
-    assert set(lock["runtimes"]) == {"macos-arm64", "macos-x86_64", "windows-x64"}
+    assert set(lock["runtimes"]) == {"macos-arm64", "macos-x86_64", "windows-x64", "linux-x86_64"}
     for rt in lock["runtimes"].values():
         assert re.fullmatch(r"[0-9a-f]{64}", rt["sha256"])
         assert lock["release"] in rt["asset"] and lock["python"] in rt["asset"]
@@ -37,5 +37,5 @@ def test_macos_scripts_are_executable_and_guard_removals():
 
 def test_deploy_guides_ship_in_the_wheel():
     toml = (ROOT / "pyproject.toml").read_text()
-    for doc in ("deploy-jamf.md", "deploy-intune.md", "system-install.md"):
+    for doc in ("deploy-jamf.md", "deploy-intune.md", "deploy-wsl.md", "system-install.md"):
         assert f'"docs/{doc}"' in toml
