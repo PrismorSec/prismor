@@ -1194,6 +1194,25 @@ def _codex_home() -> Path:
 # managed-settings.json is never touched. Codex treats hooks in its system
 # requirements.toml as managed: trusted by policy, so no per-user trust step,
 # and not something a user can disable.
+def _codex_windows_requirements(program_data: Path) -> Path:
+    """Where Codex on Windows reads requirements.toml: the admin's
+    ``HKLM\\SOFTWARE\\Policies\\OpenAI\\Codex`` ``RequirementsPath`` when set
+    (Codex's config loader checks it first), else ProgramData. Writing the
+    default file while the registry points elsewhere left Codex unhooked."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\OpenAI\Codex", 0,
+                            winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            value, _ = winreg.QueryValueEx(key, "RequirementsPath")
+        # Used as is, like Codex (codex-rs config loader: no variable
+        # expansion, and only an absolute path counts).
+        if isinstance(value, str) and os.path.isabs(value):
+            return Path(value)
+    except (ImportError, OSError):
+        pass
+    return program_data / "OpenAI" / "Codex" / "requirements.toml"
+
+
 def _system_hook_paths() -> Dict[str, Path]:
     from prismor.runtime import system_install as _si
     if _si.IS_WINDOWS:
@@ -1202,7 +1221,7 @@ def _system_hook_paths() -> Dict[str, Path]:
             "claude": pf / "ClaudeCode" / "managed-settings.d" / "50-prismor.json",
             "cursor": pd / "Cursor" / "hooks.json",
             "gemini": pd / "gemini-cli" / "settings.json",
-            "codex": pd / "OpenAI" / "Codex" / "requirements.toml",
+            "codex": _codex_windows_requirements(pd),
         }
     if _si.IS_MAC:
         lib = _si.MAC_SUPPORT
