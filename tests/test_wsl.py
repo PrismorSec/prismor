@@ -334,3 +334,82 @@ def test_marker_records_wsl_choice(tmp_path, monkeypatch):
     monkeypatch.setattr(system_install, "SYSTEM_DIR", tmp_path / "sys")
     system_install.write_marker(mode="observe", selected=0, wsl=False)
     assert system_install.info()["wsl"] is False
+
+
+# ── SYSTEM context and Codex RequirementsPath ────────────────────────────────
+
+_LOCAL_SYSTEM = _utf16("The operation is not supported for LocalSystem.\r\n"
+                       "Error code: Wsl/WSL_E_LOCAL_SYSTEM_NOT_SUPPORTED\r\n")
+
+
+def test_listing_as_local_system_is_refused_not_read_as_names(tmp_path):
+    from prismor.runtime.inventory.context import ScanContext
+    from prismor.runtime.inventory.homes import running_wsl_distros
+    ctx = ScanContext(os_name="windows", workspace=tmp_path)
+    ctx.run = lambda argv, timeout=15: SimpleNamespace(
+        stdout=_LOCAL_SYSTEM, stderr=b"", returncode=-2147220690)  # 0x8004032E signed
+    with pytest.raises(wsl.ListingRefused):
+        running_wsl_distros(ctx)
+
+
+def test_other_wsl_failure_lists_nothing(tmp_path):
+    from prismor.runtime.inventory.context import ScanContext
+    from prismor.runtime.inventory.homes import running_wsl_distros
+    ctx = ScanContext(os_name="windows", workspace=tmp_path)
+    ctx.run = lambda argv, timeout=15: SimpleNamespace(
+        stdout=_utf16("There is no distribution with the supplied name.\r\n"), stderr=b"", returncode=1)
+    assert running_wsl_distros(ctx) == []
+
+
+def test_system_scan_reports_each_users_last_wsl_sync(tmp_path, monkeypatch):
+    from prismor.runtime import system_install
+    from prismor.runtime.inventory.collectors import endpoint_wsl
+    from prismor.runtime.inventory.context import ScanContext
+    alice, bob = tmp_path / "alice" / ".prismor", tmp_path / "bob" / ".prismor"
+    alice.mkdir(parents=True)
+    bob.mkdir(parents=True)
+    (alice / "wsl.json").write_text(json.dumps({"distros": [
+        {"distro": "Ubuntu", "status": "healthy"},
+        {"distro": "Debian", "status": "no_python", "detail": "install python3 and python3-venv in the distro"},
+        {"distro": "docker-desktop", "status": "skipped"}]}))
+    monkeypatch.setattr(system_install, "user_prismor_homes", lambda: [alice, bob])
+    ctx = ScanContext(os_name="windows", workspace=tmp_path)
+    ctx.run = lambda argv, timeout=15: SimpleNamespace(stdout=_LOCAL_SYSTEM, stderr=b"", returncode=-2147220690)
+    recs = [r.to_dict() if hasattr(r, "to_dict") else r for r in endpoint_wsl.collect(ctx)]
+    text = json.dumps(recs, default=str)
+    assert "wsl_no_python" in text and "Debian" in text
+    assert "Ubuntu" not in text and "docker-desktop" not in text
+
+    monkeypatch.setattr(system_install, "user_prismor_homes", lambda: [bob])
+    text = json.dumps([r.to_dict() if hasattr(r, "to_dict") else r for r in endpoint_wsl.collect(ctx)], default=str)
+    assert "wsl_not_reported" in text
+
+
+@pytest.mark.parametrize("value,expected_default", [
+    (r"D:\Policies\codex\requirements.toml", False),
+    (r"%ProgramData%\x\requirements.toml", True),   # Codex does not expand variables
+    ("requirements.toml", True),                    # nor accept a relative path
+])
+def test_codex_requirements_path_from_hklm(monkeypatch, tmp_path, value, expected_default):
+    import types
+    from prismor.runtime import hooks
+
+    class _Key:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    fake = types.SimpleNamespace(HKEY_LOCAL_MACHINE=0, KEY_READ=1, KEY_WOW64_64KEY=2,
+                                 OpenKey=lambda *a: _Key(), QueryValueEx=lambda k, n: (value, 1))
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    monkeypatch.setattr(hooks.os.path, "isabs", lambda p: len(p) > 2 and p[1:3] == ":\\")
+    got = hooks._codex_windows_requirements(tmp_path)
+    default = tmp_path / "OpenAI" / "Codex" / "requirements.toml"
+    assert (got == default) is expected_default
+    if not expected_default:
+        assert str(got) == value
+
+
+def test_codex_requirements_default_without_registry(monkeypatch, tmp_path):
+    from prismor.runtime import hooks
+    monkeypatch.setitem(sys.modules, "winreg", None)
+    assert hooks._codex_windows_requirements(tmp_path) == tmp_path / "OpenAI" / "Codex" / "requirements.toml"

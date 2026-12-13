@@ -82,6 +82,23 @@ def _decode(raw: Any) -> str:
     return decode_wsl_output(bytes(raw or b""))
 
 
+# wsl.exe refuses LocalSystem (WSL_E_LOCAL_SYSTEM_NOT_SUPPORTED): distros
+# are registered per user, so a SYSTEM scan cannot list them.
+LOCAL_SYSTEM_NOT_SUPPORTED = 0x8004032E
+
+
+class ListingRefused(OSError):
+    """wsl.exe would not list distros in this context (LocalSystem)."""
+
+
+def is_local_system_error(proc: Any) -> bool:
+    code = getattr(proc, "returncode", 0)
+    if isinstance(code, int) and code & 0xFFFFFFFF == LOCAL_SYSTEM_NOT_SUPPORTED:
+        return True
+    text = (_decode(getattr(proc, "stdout", b"")) + _decode(getattr(proc, "stderr", b""))).lower()
+    return "local_system_not_supported" in text or "localsystem" in text.replace(" ", "")
+
+
 def is_excluded(name: str) -> bool:
     return bool(_EXCLUDED.match(name.strip()))
 

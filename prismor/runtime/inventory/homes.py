@@ -112,16 +112,18 @@ def running_wsl_distros(ctx: ScanContext) -> List[str]:
         proc = ctx.run(["wsl.exe", "-l", "--running", "-q"], timeout=15)
     except (OSError, TimeoutError):
         return []
+    from prismor.runtime import wsl as _wsl
+    if getattr(proc, "returncode", 0) not in (0, None):
+        # As SYSTEM wsl.exe prints an error instead of names; reading that
+        # as a list produced bogus distros (or none, silently).
+        if _wsl.is_local_system_error(proc):
+            raise _wsl.ListingRefused("wsl.exe does not run as LocalSystem")
+        return []
     stdout = proc.stdout if isinstance(proc.stdout, bytes) else bytes(proc.stdout or b"")
-    names = []
-    for line in decode_wsl_output(stdout).splitlines():
-        name = line.strip().strip("\x00")
-        # docker-desktop, rancher-desktop and podman machines are engine VMs,
-        # not developer distros; endpoint agents (Aikido, Defender) skip them too.
-        from prismor.runtime.wsl import is_excluded
-        if name and not name.lower().startswith("windows subsystem") and not is_excluded(name):
-            names.append(name)
-    return names
+    # docker-desktop, rancher-desktop and podman machines are engine VMs,
+    # not developer distros; endpoint agents (Aikido, Defender) skip them too.
+    return [n for n in _wsl.parse_list_quiet(decode_wsl_output(stdout))
+            if not n.lower().startswith("windows") and not _wsl.is_excluded(n)]
 
 
 def wsl_homes(ctx: ScanContext) -> List[Home]:

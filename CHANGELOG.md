@@ -10,6 +10,11 @@
 - **WSL is reported as its own platform.** Device status sends `platform: "wsl"` plus `wsl_distro` inside WSL, as Claude Code does, instead of `linux`. Detection checks `WSL_DISTRO_NAME`/`WSL_INTEROP` first, then the kernel release.
 - **WSL discovery skips container-engine distros.** `prismor discover wsl` and endpoint scans no longer read `docker-desktop`, `rancher-desktop` or `podman-machine` distros.
 
+### Fixed
+
+- **WSL in the SYSTEM fleet scan.** `wsl.exe` refuses to run as LocalSystem, and its error text could be read as distro names. The scan now checks the exit code. As SYSTEM it reports each user's last `wsl-sync` result instead (`wsl_no_python`, `wsl_error`, `wsl_timeout`, ...), or `wsl_not_reported` when no user has run one.
+- **Codex on Windows with `RequirementsPath`.** When HKLM `SOFTWARE\Policies\OpenAI\Codex` sets `RequirementsPath`, Codex reads requirements.toml there, so the system install wrote a file Codex never read. It now writes to that path, used as is and only when absolute, like Codex. The Intune detection script checks the same file.
+
 ## [1.90.0] — 2026-12-12
 
 ### Security
