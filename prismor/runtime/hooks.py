@@ -1567,9 +1567,14 @@ def _merge_claude(config: Dict[str, Any], command: str, workspace: Path, pin_wor
     # their own Pre/PostToolUse hooks (Bash/Read/...) and are already matched;
     # they arrive tagged with the payload's agent_id/agent_type (see
     # _normalize_claude) so they can be attributed to the subagent.
+    # Every tool, not a list: a tool missing from the list (MCP resource
+    # reads, LSP, worktree tools, any tool Claude Code adds later) ran with no
+    # screening at all. NeMo Guardrails' and Microsoft's Agent Governance
+    # Toolkit Claude Code hooks register PreToolUse for every tool too. The
+    # dispatcher's unmapped-tool path decides on the ones it does not know.
     hooks["PreToolUse"] = _merge_claude_entries(
         hooks.get("PreToolUse", []),
-        {"matcher": _CLAUDE_TOOL_MATCHER, "hooks": [dict(pre_hook)]},
+        {"matcher": "*", "hooks": [dict(pre_hook)]},
     )
     # A skill's injected `!` shell command is not a tool call, so its screening
     # hook is PreSkillShellCommand (Claude Code 2.1.337). Its payload is tool_name Bash/PowerShell + tool_input.command, so

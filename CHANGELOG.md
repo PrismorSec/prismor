@@ -4,6 +4,15 @@
 
 - **Proxy keys that last for one task.** A `proxy.json` key can carry `expires`, `max_usd` and `task`: it is refused with 401 once expired and with 429 once it has spent its budget (kept across restarts), and its `task` is recorded on every event it produces. `prismor proxy mint --task ID --ttl 2h --max-usd 10` prints a new key and a running proxy accepts it without a restart. See docs/llm-proxy.md.
 
+### Changed
+
+- **Claude Code PreToolUse hooks match every tool (`"*"`).** A tool Claude Code adds or renames is now screened before it runs instead of slipping past a fixed list. PostToolUse keeps its list. Re-run `prismor install-hooks` to pick it up.
+- **OWASP Agentic Top 10 labels follow the 2026 list.** Prompt injection maps to ASI01 Agent Goal Hijack (was ASI06); ASI04 and ASI06 carry their 2026 titles.
+
+### Fixed
+
+- **MCP discovery misses.** Servers added with `claude mcp add` (kept per project in `~/.claude.json`) are reported. `~/.claude.json`, `~/.cursor/mcp.json` and `~/.codex/config.toml` are read for every scanned profile, and VS Code Insiders and VSCodium are read like VS Code.
+
 ## [1.90.0] — 2026-12-12
 
 ### Security

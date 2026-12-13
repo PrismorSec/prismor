@@ -308,13 +308,25 @@ def _extra_mcp_configs(workspace: Path, home: Optional[Path] = None, *,
             ("claude-desktop", home / ".config" / "Claude" / "claude_desktop_config.json"))
         vscode_user = home / ".config" / "Code" / "User"
 
-    # VS Code (and the Cline extension's own store)
-    candidates.append(("vscode", workspace / ".vscode" / "mcp.json"))
+    # Per-profile CLI agent configs. Read for every profile, not only the
+    # caller's: a SYSTEM fleet scan and a WSL home are other profiles
+    # (Snyk agent-scan and Cisco mcp-scanner scan these for each user).
+    candidates.append(("claude-code", home / ".claude.json"))
+    candidates.append(("cursor", home / ".cursor" / "mcp.json"))
+    candidates.append(("codex", home / ".codex" / "config.toml"))
+
+    # VS Code, Insiders and VSCodium share one layout under their own user
+    # data folder (and so does the Cline/Roo extensions' storage there).
+    vscode_users = []
     if vscode_user:
-        candidates.append(("vscode", vscode_user / "mcp.json"))
+        vscode_users = [vscode_user.parent.parent / name / "User"
+                        for name in ("Code", "Code - Insiders", "VSCodium")]
+    candidates.append(("vscode", workspace / ".vscode" / "mcp.json"))
+    for user_dir in vscode_users:
+        candidates.append(("vscode", user_dir / "mcp.json"))
         candidates.append((
             "cline",
-            vscode_user / "globalStorage" / "saoudrizwan.claude-dev" / "settings"
+            user_dir / "globalStorage" / "saoudrizwan.claude-dev" / "settings"
             / "cline_mcp_settings.json",
         ))
 
@@ -342,11 +354,11 @@ def _extra_mcp_configs(workspace: Path, home: Optional[Path] = None, *,
             "copilot-jetbrains",
             config_home / "github-copilot" / "intellij" / "mcp.json",
         ))
-    if vscode_user:
+    for user_dir in vscode_users:
         for folder in ("rooveterinaryinc.roo-cline", "RooVeterinaryInc.roo-cline"):
             candidates.append((
                 "roo",
-                vscode_user / "globalStorage" / folder / "settings" / "mcp_settings.json",
+                user_dir / "globalStorage" / folder / "settings" / "mcp_settings.json",
             ))
 
     seen: Set[str] = set()

@@ -13,7 +13,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Task|Agent|Skill|REPL|Bash|PowerShell|Read|Grep|Glob|Edit|MultiEdit|Write|NotebookEdit|WebFetch|WebSearch|Monitor|TaskOutput|TaskStop|BashOutput|KillShell|SendMessage|Workflow|ToolSearch|SubagentHandback|CronCreate|CronDelete|ScheduleWakeup|RemoteTrigger|mcp__.*",
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",

@@ -187,7 +187,8 @@ def test_claude_hooks_see_skill_invocations():
     from prismor.runtime.hooks import _merge_claude
     cfg = _merge_claude({}, "cmd hook-dispatch", Path("/tmp/ws"))
     for phase in ("PreToolUse", "PostToolUse"):
-        assert "Skill" in cfg["hooks"][phase][0]["matcher"].split("|")
+        m = cfg["hooks"][phase][0]["matcher"]
+        assert m == "*" or "Skill" in m.split("|")
 
 
 def test_plugin_update_is_one_change_not_forty_installs(ws):
