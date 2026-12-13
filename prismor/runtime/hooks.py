@@ -1194,6 +1194,33 @@ def _codex_home() -> Path:
 # managed-settings.json is never touched. Codex treats hooks in its system
 # requirements.toml as managed: trusted by policy, so no per-user trust step,
 # and not something a user can disable.
+# The Linux set, whatever OS Prismor itself runs on: a WSL distro is Linux, so
+# the Windows install checks and provisions these inside each distro.
+LINUX_SYSTEM_HOOK_PATHS: Dict[str, Path] = {
+    "claude": Path("/etc/claude-code/managed-settings.d/50-prismor.json"),
+    "cursor": Path("/etc/cursor/hooks.json"),
+    "gemini": Path("/etc/gemini-cli/settings.json"),
+    "codex": Path("/etc/codex/requirements.toml"),
+}
+
+
+def _codex_windows_requirements(program_data: Path) -> Path:
+    """Where Codex on Windows reads requirements.toml: the admin's
+    ``HKLM\\SOFTWARE\\Policies\\OpenAI\\Codex`` ``RequirementsPath`` when set
+    (Codex's config loader checks it first), else ProgramData. Writing the
+    default file while the registry points elsewhere left Codex unhooked."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\OpenAI\Codex", 0,
+                            winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            value, _ = winreg.QueryValueEx(key, "RequirementsPath")
+        if isinstance(value, str) and value.strip():
+            return Path(os.path.expandvars(value.strip()))
+    except (ImportError, OSError):
+        pass
+    return program_data / "OpenAI" / "Codex" / "requirements.toml"
+
+
 def _system_hook_paths() -> Dict[str, Path]:
     from prismor.runtime import system_install as _si
     if _si.IS_WINDOWS:
@@ -1202,7 +1229,7 @@ def _system_hook_paths() -> Dict[str, Path]:
             "claude": pf / "ClaudeCode" / "managed-settings.d" / "50-prismor.json",
             "cursor": pd / "Cursor" / "hooks.json",
             "gemini": pd / "gemini-cli" / "settings.json",
-            "codex": pd / "OpenAI" / "Codex" / "requirements.toml",
+            "codex": _codex_windows_requirements(pd),
         }
     if _si.IS_MAC:
         lib = _si.MAC_SUPPORT
@@ -1213,12 +1240,7 @@ def _system_hook_paths() -> Dict[str, Path]:
             # Codex reads /etc/codex/requirements.toml on every Unix, macOS included.
             "codex": Path("/etc/codex/requirements.toml"),
         }
-    return {
-        "claude": Path("/etc/claude-code/managed-settings.d/50-prismor.json"),
-        "cursor": Path("/etc/cursor/hooks.json"),
-        "gemini": Path("/etc/gemini-cli/settings.json"),
-        "codex": Path("/etc/codex/requirements.toml"),
-    }
+    return dict(LINUX_SYSTEM_HOOK_PATHS)
 
 
 SYSTEM_HOOK_PATHS: Dict[str, Path] = _system_hook_paths()

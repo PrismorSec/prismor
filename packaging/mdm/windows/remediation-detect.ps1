@@ -14,6 +14,12 @@ foreach ($f in $checks) {
 foreach ($f in $checks[2..3]) {
     if (-not (Select-String -Path $f -Pattern "hook-dispatch" -Quiet)) { Write-Output "no Prismor hook in $f"; exit 1 }
 }
+# WSL coverage is on when the package carried the Linux runtime: its per-user
+# task must be registered (docs/deploy-wsl.md).
+if (Test-Path (Join-Path $env:ProgramFiles "Prismor\wsl\prismor-linux-x86_64.tar.gz")) {
+    schtasks /Query /TN "Prismor WSL Sync" 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Output "missing: scheduled task Prismor WSL Sync"; exit 1 }
+}
 Write-Output "Prismor system install intact"
 $ndjson = Join-Path $env:ProgramData "Prismor\inventory\last.ndjson"
 if (Test-Path $ndjson) {

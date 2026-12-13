@@ -8,6 +8,9 @@ $py = Join-Path $root "current\python.exe"
 if (Test-Path $py) {
     & $py -m prismor.runtime.immunity_cli uninstall-hooks --scope system --agent all *> $null
 }
+# WSL distros keep their own copy under /opt/prismor: wsl.exe can't run as
+# SYSTEM, so remove it there with `sudo prismor uninstall-hooks --scope system --agent all`.
+schtasks /Delete /TN "Prismor WSL Sync" /F 2>$null | Out-Null
 $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
 $kept = ($machinePath -split ";") | Where-Object { $_ -and $_ -ne "$root\bin" }
 [Environment]::SetEnvironmentVariable("Path", ($kept -join ";"), "Machine")

@@ -7,6 +7,7 @@ and only for distros that are already running, so a scan never boots a VM.
 """
 from __future__ import annotations
 
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,39 +97,49 @@ def decode_wsl_output(raw: bytes) -> str:
 
 
 def running_wsl_distros(ctx: ScanContext) -> List[str]:
-    """Names of running distros. A fixture ``wsl_root`` lists directory names instead of ``wsl.exe``."""
+    """Names of running WSL2 distros, vendor distros (docker-desktop, ...) left
+    out. A fixture ``wsl_root`` lists directory names instead of ``wsl.exe``.
+
+    Raises ``wsl.WrongContext`` as LocalSystem: distros are per user, and
+    ``wsl.exe`` refuses to run as SYSTEM, so a fleet scan from the system sync
+    task sees none (the per-user ``prismor wsl-sync`` task covers them)."""
+    from prismor.runtime import wsl
     if ctx.wsl_root is not None:
         try:
-            return sorted(p.name for p in Path(ctx.wsl_root).iterdir() if p.is_dir())
+            return sorted(p.name for p in Path(ctx.wsl_root).iterdir()
+                          if p.is_dir() and not wsl.skip_reason(p.name, 2))
         except OSError:
             return []
     if ctx.os_name != "windows":
         return []
     if ctx.dry_run:
         return []
+
+    def run(args, *, input=None, timeout=15):
+        # Only running distros are read: opening a stopped one's filesystem starts it.
+        return ctx.run([wsl.wsl_exe(), *args], timeout=timeout)
+
     try:
-        # ``--running`` so a stopped distro is not started by opening its filesystem.
-        # UTF-16 vs UTF-8 varies by Windows build; ``decode_wsl_output`` accepts both.
-        proc = ctx.run(["wsl.exe", "-l", "--running", "-q"], timeout=15)
-    except (OSError, TimeoutError):
+        distros = wsl.list_distros(run)
+    except wsl.WrongContext:
+        raise
+    except (OSError, TimeoutError, subprocess.TimeoutExpired):
         return []
-    stdout = proc.stdout if isinstance(proc.stdout, bytes) else bytes(proc.stdout or b"")
-    names = []
-    for line in decode_wsl_output(stdout).splitlines():
-        name = line.strip().strip("\x00")
-        if name and not name.lower().startswith("windows subsystem"):
-            names.append(name)
-    return names
+    return [d.name for d in distros if d.running and not d.skip_reason]
+
+
+def wsl_root_path(ctx: ScanContext, distro: str) -> Path:
+    """The distro's ``/``, from Windows (or the fixture tree)."""
+    if ctx.wsl_root is not None:
+        return Path(ctx.wsl_root) / distro
+    return Path(f"\\\\wsl.localhost\\{distro}")
 
 
 def wsl_homes(ctx: ScanContext) -> List[Home]:
     """Linux homes inside running WSL distros. Missing paths are skipped."""
     homes: List[Home] = []
     for distro in running_wsl_distros(ctx):
-        if ctx.wsl_root is not None:
-            base = Path(ctx.wsl_root) / distro / "home"
-        else:
-            base = Path(f"\\\\wsl.localhost\\{distro}\\home")
+        base = wsl_root_path(ctx, distro) / "home"
         try:
             if not base.is_dir():
                 continue

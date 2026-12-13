@@ -6,13 +6,15 @@
 #
 # -Mode enforce|observe   -Rules id1,id2 (default: the recommended set)
 # -ApiBase https://...    -Label <device label> (default: computer name)
+# -NoWsl: don't install Prismor into users' running WSL2 distros
 param(
     [string]$Token = "",
     [string]$Mode = "enforce",
     [string]$Rules = "",
     [string]$ApiBase = "",
     [string]$Label = "",
-    [switch]$Discover
+    [switch]$Discover,
+    [switch]$NoWsl
 )
 $ErrorActionPreference = "Stop"
 
@@ -46,6 +48,19 @@ try {
     $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
     if (($machinePath -split ";") -notcontains "$root\bin") {
         [Environment]::SetEnvironmentVariable("Path", "$machinePath;$root\bin", "Machine")
+    }
+
+    # The Linux runtime the per-user "Prismor WSL Sync" task installs into each
+    # running WSL2 distro. setup --system below schedules that task only when
+    # this file is present.
+    $wslDir = Join-Path $root "wsl"
+    $bundle = Join-Path $PSScriptRoot "wsl\prismor-linux-x86_64.tar.gz"
+    if ((Test-Path $bundle) -and -not $NoWsl) {
+        New-Item -ItemType Directory -Force $wslDir | Out-Null
+        Copy-Item $bundle (Join-Path $wslDir "prismor-linux-x86_64.tar.gz") -Force
+    } elseif (Test-Path $wslDir) {
+        Remove-Item -Recurse -Force $wslDir
+        schtasks /Delete /TN "Prismor WSL Sync" /F 2>$null | Out-Null
     }
 
     $py = Join-Path $cur "python.exe"

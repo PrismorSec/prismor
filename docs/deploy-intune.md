@@ -56,6 +56,9 @@ are set. Without them it ships the scripts unsigned.
 - `-Label` (default: the computer name);
 - `-Discover` turns on the daily endpoint inventory for every user. Sinks
   go in `inventory.yaml`; their secrets stay in the environment.
+- `-NoWsl` leaves WSL alone. By default the package also installs Prismor
+  into each signed-in user's running WSL2 distros; see
+  [WSL2 coverage](deploy-wsl.md).
 
 Leave out `-Token` to install without enrolling. See
 [Shadow-agent discovery](shadow-discovery.md).
@@ -73,7 +76,10 @@ What gets installed:
 - `C:\Program Files\Prismor\bin\prismor.cmd`, added to the machine `PATH`;
 - the system install files in `C:\ProgramData\Prismor` and each agent's
   machine-wide hook file;
-- the scheduled task `Prismor System Sync`.
+- the scheduled task `Prismor System Sync`;
+- `C:\Program Files\Prismor\wsl\prismor-linux-x86_64.tar.gz` and the
+  per-user scheduled task `Prismor WSL Sync`, which install it into running
+  WSL2 distros ([WSL2 coverage](deploy-wsl.md)).
 
 ## Remediations (optional)
 
@@ -99,5 +105,6 @@ upgrade, and the enrollment is kept.
 ## Remove
 
 Uninstall the app from Intune, or run `uninstall.ps1` as SYSTEM. It removes
-the hooks, `C:\Program Files\Prismor`, `C:\ProgramData\Prismor`, the sync
-task and the `PATH` entry.
+the hooks, `C:\Program Files\Prismor`, `C:\ProgramData\Prismor`, both sync
+tasks and the `PATH` entry. The copy inside each WSL distro stays; see
+[WSL2 coverage](deploy-wsl.md#requirements-and-limits).

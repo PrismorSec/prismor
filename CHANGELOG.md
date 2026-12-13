@@ -2,7 +2,15 @@
 
 ### Added
 
+- **WSL2 coverage from the Windows package.** A per-user `Prismor WSL Sync` task installs a Linux Prismor into each running WSL2 distro from a runtime the package carries (no network inside the distro), runs `setup --system` there, and mirrors the Windows rule selection and signed org policy into the distro's `/etc/prismor` every 10 minutes. `prismor wsl-sync` shows the result per distro, the fleet inventory reports uncovered distros, and heartbeats from inside WSL say `platform: wsl`. `install.ps1 -NoWsl` turns it off. See docs/deploy-wsl.md.
+
 - **Proxy keys that last for one task.** A `proxy.json` key can carry `expires`, `max_usd` and `task`: it is refused with 401 once expired and with 429 once it has spent its budget (kept across restarts), and its `task` is recorded on every event it produces. `prismor proxy mint --task ID --ttl 2h --max-usd 10` prints a new key and a running proxy accepts it without a restart. See docs/llm-proxy.md.
+
+### Fixed
+
+- **WSL discovery as SYSTEM.** `wsl.exe` refuses to run as LocalSystem, so the fleet inventory, which runs from the SYSTEM sync task, listed no WSL distros and said nothing. It now says so and reports what each user's `wsl-sync` found. `docker-desktop`, `rancher-desktop`, `podman-machine-*` and WSL1 distros are no longer scanned, and a localized `wsl -l -v` state column no longer breaks parsing.
+- **Codex `RequirementsPath`.** On Windows, Codex reads `requirements.toml` from `HKLM\SOFTWARE\Policies\OpenAI\Codex` `RequirementsPath` when it is set. The system install wrote the ProgramData default regardless, where Codex never looked; it now writes where Codex reads.
+- **Claude Code `wslInheritsWindowsSettings`.** With this key on, Claude Code in WSL runs the Windows hook command and ignores the distro's hooks. `prismor wsl-sync` now reports it as a conflict.
 
 ## [1.90.0] — 2026-12-12
 

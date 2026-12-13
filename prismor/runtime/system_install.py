@@ -370,7 +370,19 @@ def install_sync_schedule() -> str:
         subprocess.run(["schtasks", "/Create", "/TN", _TASK, "/SC", "MINUTE", "/MO", "1",
                         "/RU", "SYSTEM", "/RL", "HIGHEST", "/TR", tr, "/F"],
                        check=True, capture_output=True)
-        return f"scheduled task '{_TASK}' (every minute, as SYSTEM)"
+        done = f"scheduled task '{_TASK}' (every minute, as SYSTEM)"
+        # WSL distros are per user and wsl.exe refuses SYSTEM, so they get a
+        # task of their own that runs as each signed-in user.
+        from prismor.runtime import wsl
+        try:
+            wsl_task = wsl.install_task()
+        except (OSError, subprocess.CalledProcessError) as exc:
+            wsl_task = f"WSL task not scheduled ({exc.__class__.__name__})"
+        return done + (f"; {wsl_task}" if wsl_task else "")
+    if os.environ.get("PRISMOR_WSL_MANAGED") == "1":
+        # Installed into a WSL distro by the Windows side, which mirrors org
+        # policy in on every run; there is no device key here to sync with.
+        return "none (WSL distro managed by the Windows install's `prismor wsl-sync`)"
     if IS_MAC:
         import plistlib
         _LAUNCHD_PLIST.write_bytes(plistlib.dumps({
@@ -400,6 +412,8 @@ def install_sync_schedule() -> str:
 def remove_sync_schedule() -> None:
     if IS_WINDOWS:
         subprocess.run(["schtasks", "/Delete", "/TN", _TASK, "/F"], capture_output=True)
+        from prismor.runtime import wsl
+        wsl.remove_task()
         return
     if IS_MAC:
         subprocess.run(["launchctl", "bootout", f"system/{_LAUNCHD}"], capture_output=True)

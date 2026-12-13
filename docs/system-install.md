@@ -21,7 +21,7 @@ py -3 -m venv "C:\Program Files\Prismor"
 & "C:\Program Files\Prismor\Scripts\prismor.exe" enroll <TOKEN>
 ```
 
-Packaged installers that carry their own Python, with step-by-step MDM setup: [Deploy with Jamf Pro](deploy-jamf.md) (macOS `.pkg`), [Deploy with Intune](deploy-intune.md) (Windows `.intunewin`, also SCCM/GPO) and [Deploy with Workspace ONE](deploy-workspace-one.md) (both).
+Packaged installers that carry their own Python, with step-by-step MDM setup: [Deploy with Jamf Pro](deploy-jamf.md) (macOS `.pkg`), [Deploy with Intune](deploy-intune.md) (Windows `.intunewin`, also SCCM/GPO) and [Deploy with Workspace ONE](deploy-workspace-one.md) (both). On Windows the package also covers WSL2 distros: [WSL2 coverage](deploy-wsl.md).
 
 For a fleet, mint a **fleet token** in the console (Devices → Fleet token):
 one token, a use limit and an expiry, redeemed by every machine the script

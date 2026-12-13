@@ -802,6 +802,26 @@ def _cmd_system_sync(args: argparse.Namespace, **_: Any) -> Any:
     return
 
 
+def _cmd_wsl_sync(args: argparse.Namespace, **_: Any) -> Any:
+    """Per-user half of the Windows system install: cover this user's running
+    WSL2 distros. Runs as the signed-in user (wsl.exe refuses LocalSystem)."""
+    from prismor.runtime import wsl as _wsl
+    res = _wsl.sync()
+    if getattr(args, "json", False):
+        print(json.dumps(res.as_dict(), indent=2))
+    elif not getattr(args, "quiet", False):
+        if res.skipped:
+            print(f"wsl-sync: nothing to do ({res.skipped})")
+        for d in res.distros:
+            extra = f"  ({d['reason']})" if d.get("reason") else ""
+            print(f"  {d['name']:<24} {d.get('status', '?'):<12} {', '.join(d.get('hooked') or [])}{extra}")
+    for err in res.errors:
+        sys.stderr.write(f"prismor wsl-sync: {err}\n")
+    if res.errors:
+        raise SystemExit(1)
+    return
+
+
 def _cmd_enroll_status(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     from prismor.runtime.enterprise import identity as _identity
     ident = _identity.load_identity()
@@ -3619,6 +3639,7 @@ _COMMANDS: Dict[str, Any] = {
     "login": _cmd_login,
     "enroll": _cmd_enroll,
     "system-sync": _cmd_system_sync,
+    "wsl-sync": _cmd_wsl_sync,
     "enroll-status": _cmd_enroll_status,
     "doctor": _cmd_doctor,
     "trail": _cmd_trail,
@@ -4781,6 +4802,11 @@ def build_parser() -> argparse.ArgumentParser:
         "system-sync",
         help="System install: pull org policy and upload every user's telemetry (admin; runs on a timer)")
     sync_p.add_argument("--quiet", action="store_true", help="Print only errors (for the timer)")
+    wsl_p = subparsers.add_parser(
+        "wsl-sync",
+        help="Windows system install: install Prismor into this user's running WSL2 distros and report coverage (runs on a timer)")
+    wsl_p.add_argument("--quiet", action="store_true", help="Print only errors (for the timer)")
+    wsl_p.add_argument("--json", action="store_true", help="Per-distro result as JSON")
 
     doctor_parser = subparsers.add_parser(
         "doctor",
