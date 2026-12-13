@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- **Injection-aware gating (opt-in).** `settings.injection_gating` refuses (or, with `action: warn`, reports) pre-action tool calls in a session that has had a confirmed injection, except tools in `allow_tools`. It reuses the existing taint test, so it needs a configured LLM judge; a human prompt never taints. `scope: named` narrows it to tools the injecting text names. Off by default.
+
 ## [1.90.0] — 2026-12-12
 
 ### Security

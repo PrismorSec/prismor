@@ -583,3 +583,39 @@ Or raise `warn_threshold` / `block_threshold` slightly to reduce sensitivity.
 Default timeout is 30 seconds. If the Claude CLI is slow to start, switch to
 `mode: heuristic` for that workspace or increase the timeout by passing a custom
 `cli_path` pointing to a wrapper script that sets `ANTHROPIC_TIMEOUT`.
+
+## Injection-aware gating
+
+A detection that only logs does not stop an injected agent from acting on it.
+`settings.injection_gating` closes that gap, and it is off by default:
+
+```yaml
+# .prismor/policy.yaml
+settings:
+  injection_gating:
+    enabled: true
+    action: block        # block | warn
+    allow_tools: [Read]  # still callable in a tainted session
+    scope: all           # all | named
+```
+
+`scope: all` refuses every tool not in `allow_tools`. `scope: named` refuses only
+tools whose name appears in the text that tainted the session (the injected
+instruction usually says which tool to call), so unrelated tools keep working.
+It cannot stop an injection that does not name its tool.
+
+A session is **tainted** by a confirmed injection, exactly as for the
+exfiltration check: an LLM-judged semantic verdict on a prompt or tool
+output that is not the human's own, or a CRITICAL hidden-HTML hit. A
+keyword-only verdict never taints, so gating does nothing until a judge is
+configured (see [Judging every ingested text](#judging-every-ingested-text)).
+Once tainted, each later pre-action tool call that is not in `allow_tools`
+gets an `injection-gating` finding (`block` refuses the call; `warn` records
+it). Prompts and tool results are never gated, a human's own prompt never
+taints, and the taint lasts for the session. On the [LLM proxy](llm-proxy.md)
+a session is one conversation, so send `X-Prismor-Session` per agent run if
+runs share an opening exchange.
+
+What it does not do: it cannot stop the first action when the injection arrives
+in that same action's own result, and it is only as sensitive as the judge, so
+an injection the judge misses leaves the session untainted.

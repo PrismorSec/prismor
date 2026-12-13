@@ -526,6 +526,10 @@ def is_self_protection_rule(rule_id: str) -> bool:
     return rule_id in _SELF_PROTECTION_RULE_IDS
 
 
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]{2,63}")
+_MAX_INJECTED_NAMES = 4000
+
+
 class _TaintStore:
     """Per-session taint state persisted across hook invocations.
 
@@ -550,6 +554,9 @@ class _TaintStore:
         # data_boundary.DataBoundaryPolicy.evaluate. Append-only like the rest.
         self.sources: list = []
         self.installed: set = set()
+        # Identifier tokens of the text that tainted the session; read by
+        # settings.injection_gating scope "named".
+        self.injected_names: set = set()
         self._load()
 
     def _load(self) -> None:
@@ -562,6 +569,7 @@ class _TaintStore:
             self.seen_domains = set(data.get("seen_domains", []))
             self.sources = [x for x in data.get("sources", []) if isinstance(x, dict)]
             self.installed = set(data.get("installed", []))
+            self.injected_names = set(data.get("injected_names", []))
         except Exception:
             pass
 
@@ -601,6 +609,12 @@ class _TaintStore:
                         sources = []
                     sources.append(source)
                     state["sources"] = sources[-50:]
+                names = fields.get("injected_names")
+                if names:
+                    have = state.get("injected_names")
+                    if not isinstance(have, list):
+                        have = []
+                    state["injected_names"] = sorted(set(have) | set(names))[:_MAX_INJECTED_NAMES]
                 installed = fields.get("installed")
                 if installed:
                     have = state.get("installed")
@@ -615,6 +629,12 @@ class _TaintStore:
         self.injection_detected = True
         self.injection_event_index = event_index
         self._update(injection_detected=True, injection_event_index=event_index)
+
+    def add_injected_names(self, text: str) -> None:
+        names = {m.lower() for m in _IDENT_RE.findall(text or "")}
+        names = set(sorted(names)[:_MAX_INJECTED_NAMES])
+        self.injected_names |= names
+        self._update(injected_names=sorted(names))
 
     def add_domain(self, domain: str) -> None:
         self.seen_domains.add(domain.lower())
@@ -666,6 +686,7 @@ class InMemoryTaintStore:
         self.seen_domains: set = set()
         self.sources: list = []
         self.installed: set = set()
+        self.injected_names: set = set()
 
     def _update(self, **fields: Any) -> None:
         """No disk: the attribute writes in the shared methods are the whole store."""
@@ -675,6 +696,7 @@ class InMemoryTaintStore:
     # when they were missing (GHSA-5vjv-5xrf-37jj).
     add_source = _TaintStore.add_source
     add_installed = _TaintStore.add_installed
+    add_injected_names = _TaintStore.add_injected_names
     latest_source = _TaintStore.latest_source
 
     def mark_injection(self, event_index: int) -> None:
@@ -1601,6 +1623,8 @@ class PolicyEngine:
         self.rate_limit_error: Optional[str] = None
         self.outputs: List[Dict[str, Any]] = []
         self.semantic_guard_config: Dict[str, Any] = {}
+        # settings.injection_gating (opt-in): empty = off. See _gate_after_injection.
+        self.injection_gating: Dict[str, Any] = {}
         self.sandbox_config: Dict[str, Any] = {}
         # Off until settings.pii.enabled. The object exists so a caller can
         # read it before _load finishes; evaluate() does not scan while disabled.
@@ -2427,7 +2451,20 @@ class PolicyEngine:
         if isinstance(sg, dict):
             self.semantic_guard_config = sg
 
-        self.pii = PiiSettings.from_mapping(settings.get("pii"))
+        # Injection-aware gating (opt-in): once a session is tainted by a
+        # confirmed injection, later tool calls are refused unless allowlisted.
+        ig = settings.get("injection_gating")
+        self.injection_gating = {}
+        if isinstance(ig, dict) and ig.get("enabled"):
+            self.injection_gating = {
+                "action": "warn" if str(ig.get("action", "block")).lower() == "warn" else "block",
+                "allow_tools": [t for t in (ig.get("allow_tools") or []) if isinstance(t, str)],
+                # "all": refuse every non-allowlisted tool once tainted.
+                # "named": refuse only tools the injecting text itself names.
+                "scope": "named" if str(ig.get("scope", "all")).lower() == "named" else "all",
+            }
+
+        self.pii =PiiSettings.from_mapping(settings.get("pii"))
         for _pii_err in self.pii.errors:
             sys.stderr.write(f"[prismor] pii policy: {_pii_err}\n")
 
@@ -3510,6 +3547,38 @@ class PolicyEngine:
             for f in findings
         ):
             taint.mark_injection(index)
+            if self.injection_gating.get("scope") == "named":
+                taint.add_injected_names(_semantic_text(event, field_values))
+
+        # ── Injection-aware gating (opt-in settings.injection_gating) ──────
+        # A tainted session has had a *confirmed* injection (same definition as
+        # above, nothing widened). The injected text can still steer the next
+        # call, so a pre-action tool call is refused unless the operator listed
+        # the tool in allow_tools. Prompts and tool results are never gated.
+        if (
+            self.injection_gating
+            and taint is not None
+            and taint.injection_detected
+            and event_type != "prompt"
+            and _is_pre_action_event(event)
+        ):
+            from prismor.runtime.scoped_agent import _resolve_tool_name, _tool_matches
+            _tool = _resolve_tool_name(event) or event_type
+            _named = self.injection_gating.get("scope") != "named" or (
+                _tool.lower() in getattr(taint, "injected_names", ())
+            )
+            if _named and not _tool_matches(_tool, self.injection_gating["allow_tools"]):
+                finding_id = f"injection-gating-{index}"
+                findings.append({
+                    "id": f"{session_id}:{finding_id}" if session_id else finding_id,
+                    "severity": "HIGH",
+                    "category": "prompt_injection",
+                    "title": f"Tool call '{_tool}' after a confirmed prompt injection in this session",
+                    "evidence": _truncate(f"tool={_tool}"),
+                    "eventIndex": index,
+                    "ruleId": "injection-gating",
+                    "action": self.injection_gating["action"],
+                })
 
         # ── Network event: cloaking-secret check + taint escalation ───────
         if event_type == "network":
