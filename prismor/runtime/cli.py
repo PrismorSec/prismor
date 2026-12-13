@@ -472,10 +472,41 @@ def _cmd_chatgpt_logs(args: argparse.Namespace, parser: argparse.ArgumentParser,
     return
 
 
+# ── proxy mint: a key that works for one task ───────────────────────
+# `proxy`'s trailing positional is the warp command (REMAINDER), so `mint` is
+# read off it and its own flags are parsed here.
+def _cmd_proxy_mint(args: argparse.Namespace, rest: List[str]) -> Any:
+    from datetime import datetime as _dt, timezone as _tz
+    from pathlib import Path as _Path
+    from prismor.runtime.proxy import default_config_path, mint_task_key
+    mp = argparse.ArgumentParser(prog="prismor proxy mint")
+    mp.add_argument("--config", default=None, help="proxy.json to add the key to")
+    mp.add_argument("--task", required=True, help="task id the key is for")
+    mp.add_argument("--ttl", default="8h", help="how long the key lives (90, 30m, 2h, 1d; default 8h)")
+    mp.add_argument("--max-usd", dest="max_usd", type=float, default=None,
+                    help="stop accepting the key once it has spent this much")
+    mp.add_argument("--subject", default="", help="subject on the key (default task:<id>)")
+    mp.add_argument("--upstream", default="", help="proxy.json upstream the key routes to")
+    m = mp.parse_args(rest)
+    try:
+        key, entry = mint_task_key(
+            _Path(m.config or args.config) if (m.config or getattr(args, "config", None)) else default_config_path(),
+            m.task, m.ttl, m.max_usd, m.subject, m.upstream)
+    except (ValueError, OSError) as exc:
+        print(f"prismor proxy mint: {exc}", file=sys.stderr)
+        sys.exit(1)
+    print(f"task {m.task}: key valid until "
+          f"{_dt.fromtimestamp(entry['expires'], _tz.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+          + (f", budget ${entry['max_usd']:.2f}" if "max_usd" in entry else ""), file=sys.stderr)
+    print(key)
+
+
 # ── proxy: the LLM lane ──────────────────────────────────────────────
 def _cmd_proxy(args: argparse.Namespace, **_: Any) -> Any:
     from pathlib import Path as _Path
     warp_cmd = [a for a in (getattr(args, "warp_command", None) or [])]
+    if warp_cmd and warp_cmd[0] == "mint":
+        return _cmd_proxy_mint(args, warp_cmd[1:])
     if warp_cmd and warp_cmd[0] == "--":
         warp_cmd = warp_cmd[1:]
     if warp_cmd:
@@ -3782,7 +3813,8 @@ def build_parser() -> argparse.ArgumentParser:
     _pp.add_argument("warp_command", nargs=argparse.REMAINDER,
                      help="Optional: `-- <agent> [args...]` runs the agent behind the proxy "
                           "with no base URL (HTTPS_PROXY + a local CA trusted by that agent only), "
-                          "so Claude Code keeps /remote-control and connectors. Needs openssl")
+                          "so Claude Code keeps /remote-control and connectors. Needs openssl. Or "
+                          "`mint --task ID [--ttl 2h] [--max-usd 10]`: print a key that works for one task")
 
     # ── elevenlabs: route ElevenLabs voice agents through the proxy ──────
     _elp = subparsers.add_parser(
