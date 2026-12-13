@@ -116,7 +116,10 @@ def running_wsl_distros(ctx: ScanContext) -> List[str]:
     names = []
     for line in decode_wsl_output(stdout).splitlines():
         name = line.strip().strip("\x00")
-        if name and not name.lower().startswith("windows subsystem"):
+        # docker-desktop, rancher-desktop and podman machines are engine VMs,
+        # not developer distros; endpoint agents (Aikido, Defender) skip them too.
+        from prismor.runtime.wsl import is_excluded
+        if name and not name.lower().startswith("windows subsystem") and not is_excluded(name):
             names.append(name)
     return names
 

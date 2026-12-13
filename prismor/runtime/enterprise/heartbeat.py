@@ -60,9 +60,9 @@ def device_status_record(workspace: Optional[Path] = None) -> Dict[str, Any]:
     ``workspace`` is the repo this report is sent from. A project-scope hook
     there is reported as ``via: project`` (one repo, not the machine) instead
     of as no hook at all, which is what a project-only setup looked like."""
-    import platform
     import uuid
     from prismor.runtime import __version__, system_install
+    from prismor.runtime import wsl as _wsl
     from prismor.runtime.hooks import SYSTEM_HOOK_PATHS, coverage, hook_installed, prismor_hook_events
     home = Path.home()
     agents: Dict[str, Any] = {}
@@ -101,7 +101,10 @@ def device_status_record(workspace: Optional[Path] = None) -> Dict[str, Any]:
         "detail": {
             "prismor_version": __version__,
             "install": "system" if system_install.is_system_managed() else "user",
-            "platform": platform.system().lower(),
+            # "wsl", not "linux", inside WSL (as Claude Code reports it): such a
+            # session is governed by the distro's /etc, not the Windows host's.
+            "platform": _wsl.platform_name(),
+            **({"wsl_distro": _wsl.distro_name()} if _wsl.distro_name() else {}),
             # The shell hooks run under. bash 3.2 + a UTF-8 locale mangled
             # cloaked commands (#1041); this makes that visible per device.
             "shell": shell_info(),
