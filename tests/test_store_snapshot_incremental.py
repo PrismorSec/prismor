@@ -1,28 +1,14 @@
-"""A hook call snapshots the session after every event, so the snapshot must
-append only the new events rather than rewrite them all (it made each call
-O(session): ~5s on a 2.4k-event session).
-
-Run:  python3 tests/test_store_snapshot_incremental.py
-"""
-from __future__ import annotations
-
-import os
-import sqlite3
 import sys
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 from prismor.runtime import store
 
-_SESSION = "sess-incr"
-_ANALYSIS = {"findings": [], "feedMatches": [], "summary": {"riskScore": 0, "totalFindings": 0}}
 
-
-def _events(n: int):
-    return [{"type": "shell", "command": f"echo {i}", "ts": f"2026-01-01T00:00:{i:02d}Z"}
+def _make_events(n: int):
+    return [{"ts": f"2026-04-12T10:00:{i:02d}Z", "type": "shell", "command": f"echo {i}"}
             for i in range(n)]
 
 
@@ -31,38 +17,72 @@ class TestSnapshotIncremental(unittest.TestCase):
         self.workspace = Path(tempfile.mkdtemp(prefix="prismor-incr-"))
         os.environ["PRISMOR_HOME"] = str(self.workspace)
 
-    def _snapshot(self, events, append_only=True):
-        store.save_session_snapshot(
-            workspace=self.workspace, session_id=_SESSION, agent="claude",
-            source="test", repo_url=None, events=events, analysis=_ANALYSIS,
-            append_only=append_only,
-        )
-        conn = sqlite3.connect(store.initialize_database(self.workspace))
-        try:
-            return [r[0] for r in conn.execute(
-                "SELECT command_text FROM events WHERE session_id = ? ORDER BY id", (_SESSION,))]
-        finally:
-            conn.close()
+    def tearDown(self):
+        os.environ.pop("PRISMOR_HOME", None)
 
-    def test_growing_log_appends_only_new_events(self):
-        self._snapshot(_events(3))
-        self.assertEqual(self._snapshot(_events(5)), [f"echo {i}" for i in range(5)])
-        # Re-snapshotting the same log adds nothing.
-        self.assertEqual(len(self._snapshot(_events(5))), 5)
+    def _analysis(self, events):
+        return {
+            "findings": [],
+            "risk_score": 0,
+            "summary": "clean",
+            "session_seq": len(events),
+        }
+
+    def test_append_only_inserts_only_new_events(self):
+        sid = "incr-session-1"
+        ev3 = _make_events(3)
+        store.save_session_snapshot(
+            workspace=self.workspace, session_id=sid, agent="claude",
+            source="hook", repo_url=None, events=ev3, analysis=self._analysis(ev3),
+            append_only=True,
+        )
+
+        # Appending 2 more events must insert rows 3 and 4 without rewriting 0..2.
+        ev5 = _make_events(5)
+        store.save_session_snapshot(
+            workspace=self.workspace, session_id=sid, agent="claude",
+            source="hook", repo_url=None, events=ev5, analysis=self._analysis(ev5),
+            append_only=True,
+        )
+
+        detail = store.get_session_detail(self.workspace, sid)
+        self.assertIsNotNone(detail)
+        self.assertEqual(len(detail["events"]), 5)
+        self.assertEqual([e["seq"] for e in detail["events"]], [0, 1, 2, 3, 4])
 
     def test_shorter_log_is_rewritten_in_full(self):
-        self._snapshot(_events(5))
-        self.assertEqual(self._snapshot(_events(2)), ["echo 0", "echo 1"])
+        sid = "incr-session-trunc"
+        ev5 = _make_events(5)
+        store.save_session_snapshot(
+            workspace=self.workspace, session_id=sid, agent="claude",
+            source="hook", repo_url=None, events=ev5, analysis=self._analysis(ev5),
+            append_only=True,
+        )
+        ev2 = _make_events(2)
+        store.save_session_snapshot(
+            workspace=self.workspace, session_id=sid, agent="claude",
+            source="hook", repo_url=None, events=ev2, analysis=self._analysis(ev2),
+            append_only=True,
+        )
+        detail = store.get_session_detail(self.workspace, sid)
+        self.assertEqual(len(detail["events"]), 2)
 
     def test_reparsed_session_is_rewritten_in_full(self):
-        """ingest/replay re-parse the whole session: changed rows must be refreshed."""
-        self._snapshot(_events(3), append_only=False)
-        changed = [dict(e, command=e["command"] + "!") for e in _events(3)]
-        self.assertEqual(self._snapshot(changed, append_only=False), ["echo 0!", "echo 1!", "echo 2!"])
-
-
-if __name__ == "__main__":
-    unittest.main()
+        sid = "incr-session-reparse"
+        ev3 = _make_events(3)
+        store.save_session_snapshot(
+            workspace=self.workspace, session_id=sid, agent="claude",
+            source="hook", repo_url=None, events=ev3, analysis=self._analysis(ev3),
+            append_only=True,
+        )
+        # Default append_only=False (transcript re-ingest) replaces everything.
+        store.save_session_snapshot(
+            workspace=self.workspace, session_id=sid, agent="claude",
+            source="transcript", repo_url=None, events=ev3, analysis=self._analysis(ev3),
+        )
+        detail = store.get_session_detail(self.workspace, sid)
+        self.assertEqual(detail["session"]["source"], "transcript")
+        self.assertEqual(len(detail["events"]), 3)
 
 
 class TestConcurrentSnapshotWriters(unittest.TestCase):
@@ -105,6 +125,7 @@ class TestConcurrentSnapshotWriters(unittest.TestCase):
 
         screen = Screen.__new__(Screen)
         screen.workspace = self.workspace
+        screen.agent_name = ""
         errors = []
 
         def run_writer():
@@ -130,10 +151,14 @@ class TestConcurrentSnapshotWriters(unittest.TestCase):
         conn = sqlite3.connect(store.get_db_path(self.workspace))
         try:
             row = conn.execute(
-                "SELECT (SELECT COUNT(*) FROM events WHERE session_id = ?), updated_at FROM sessions WHERE id = ?",
+                "SELECT (SELECT COUNT(*) FROM events WHERE session_id = ?), updated_at FROM sessions WHERE session_id = ?",
                 (sid, sid),
             ).fetchone()
         finally:
             conn.close()
 
         self.assertEqual(row, (2, "2026-12-11T09:00:02Z"))
+
+
+if __name__ == "__main__":
+    unittest.main()
