@@ -2292,24 +2292,26 @@ class Gateway:
                 persist_runtime_findings,
                 read_session_events,
                 save_session_snapshot,
+                session_snapshot_lock,
             )
             append_session_event(self.workspace, self.session_id, event)
-            events = read_session_events(self.workspace, self.session_id) or [event]
-            analysis = analyze_session_incremental(
-                events, repo_root=self.workspace, workspace=self.workspace,
-                session_id=self.session_id,
-            )
-            save_session_snapshot(
-                workspace=self.workspace,
-                session_id=self.session_id,
-                agent=GATEWAY_AGENT,
-                agent_name=self.agent_name,
-                source="hook",
-                repo_url=None,
-                events=events,
-                analysis=analysis,
-                append_only=True,
-            )
+            with session_snapshot_lock(self.workspace, self.session_id):
+                events = read_session_events(self.workspace, self.session_id) or [event]
+                analysis = analyze_session_incremental(
+                    events, repo_root=self.workspace, workspace=self.workspace,
+                    session_id=self.session_id,
+                )
+                save_session_snapshot(
+                    workspace=self.workspace,
+                    session_id=self.session_id,
+                    agent=GATEWAY_AGENT,
+                    agent_name=self.agent_name,
+                    source="hook",
+                    repo_url=None,
+                    events=events,
+                    analysis=analysis,
+                    append_only=True,
+                )
             findings = list(getattr(decision, "findings", None) or ())
             if decision.blocking is not None and decision.blocking not in findings:
                 findings.append(decision.blocking)

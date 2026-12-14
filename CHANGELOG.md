@@ -3,6 +3,17 @@
 ### Added
 
 - **Proxy keys that last for one task.** A `proxy.json` key can carry `expires`, `max_usd` and `task`: it is refused with 401 once expired and with 429 once it has spent its budget (kept across restarts), and its `task` is recorded on every event it produces. `prismor proxy mint --task ID --ttl 2h --max-usd 10` prints a new key and a running proxy accepts it without a restart. See docs/llm-proxy.md.
+- **WSL coverage from a Windows system install.** Agents inside WSL read the distro's `/etc`, which the Windows install never wrote, so they ran unscreened. A new `Prismor WSL Sync` task now runs as the signed-in user every 10 minutes, the way Aikido covers WSL2. It installs Prismor (`/opt/prismor`, same version, mode and `policy.yaml` as Windows) inside each running WSL2 distro as root. Stopped distros are never started. WSL1 and docker-desktop, rancher-desktop and podman-machine distros are skipped. Healthy distros are left alone, only one distro is installed per pass, and failures back off up to 30 minutes. Turn it off with `setup --system --no-wsl` (`install.ps1 -NoWsl`); run a pass now with `prismor wsl-sync --force`. Prismor does not set Claude Code's `wslInheritsWindowsSettings` and warns when an org has set it. See docs/system-install.md.
+
+### Changed
+
+- **WSL is reported as its own platform.** Device status sends `platform: "wsl"` plus `wsl_distro` inside WSL, as Claude Code does, instead of `linux`. Detection checks `WSL_DISTRO_NAME`/`WSL_INTEROP` first, then the kernel release.
+- **WSL discovery skips container-engine distros.** `prismor discover wsl` and endpoint scans no longer read `docker-desktop`, `rancher-desktop` or `podman-machine` distros.
+
+### Fixed
+
+- **WSL in the SYSTEM fleet scan.** `wsl.exe` refuses to run as LocalSystem, and its error text could be read as distro names. The scan now checks the exit code. As SYSTEM it reports each user's last `wsl-sync` result instead (`wsl_no_python`, `wsl_error`, `wsl_timeout`, ...), or `wsl_not_reported` when no user has run one.
+- **Codex on Windows with `RequirementsPath`.** When HKLM `SOFTWARE\Policies\OpenAI\Codex` sets `RequirementsPath`, Codex reads requirements.toml there, so the system install wrote a file Codex never read. It now writes to that path, used as is and only when absolute, like Codex. The Intune detection script checks the same file.
 
 ### Changed
 

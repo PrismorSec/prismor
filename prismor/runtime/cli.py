@@ -785,6 +785,36 @@ def _cmd_enroll(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     return
 
 
+def _cmd_wsl_sync(args: argparse.Namespace, **_: Any) -> Any:
+    """Cover the signed-in user's WSL2 distros from a Windows system install.
+    Run by the "Prismor WSL Sync" task as that user (distros are per user)."""
+    from prismor.runtime import system_install as _sys, wsl as _wsl
+    from prismor.runtime.store import prismor_home
+    if not _sys.IS_WINDOWS or not _sys.is_system_managed():
+        sys.stderr.write("prismor wsl-sync runs on a Windows machine with a system install "
+                         "(prismor setup --system).\n")
+        raise SystemExit(1)
+    report = _wsl.provision_all(system_dir=_sys.system_dir(), marker=_sys.info() or {},
+                                state_path=prismor_home() / "wsl.json",
+                                force=bool(getattr(args, "force", False)))
+    if report is None:
+        if not getattr(args, "quiet", False):
+            print("WSL coverage is off (setup --no-wsl)" if (_sys.info() or {}).get("wsl") is False
+                  else "not due yet (every 10 minutes); --force to run now")
+        return
+    if _wsl.claude_inherits_windows():
+        sys.stderr.write("prismor wsl-sync: wslInheritsWindowsSettings is set in this machine's Claude "
+                         "Code policy, so Claude Code in WSL ignores the distro's hooks and runs the "
+                         "Windows hook command, which cannot start there.\n")
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    elif not getattr(args, "quiet", False):
+        for d in report["distros"]:
+            print(f"{d['distro']:<24} {d['status']}" + (f"  ({d['detail']})" if d.get("detail") else ""))
+        if not report["distros"]:
+            print("no running WSL distros")
+
+
 def _cmd_system_sync(args: argparse.Namespace, **_: Any) -> Any:
     from prismor.runtime import system_install as _sys
     if not _sys.is_admin():
@@ -2304,6 +2334,7 @@ def _cmd_setup(args: argparse.Namespace, repo_root: Path, **_: Any) -> Any:
             agents=[a.strip() for a in agents_str.split(",")] if agents_str else None,
             enforce_rules=[r.strip() for r in rules_str.split(",") if r.strip()] if rules_str else None,
             recommended=bool(getattr(args, "recommended", False)),
+            wsl=getattr(args, "wsl", None),
         )
         return
     scope = getattr(args, "scope", None) or os.environ.get("PRISMOR_SCOPE", "project")
@@ -3619,6 +3650,7 @@ _COMMANDS: Dict[str, Any] = {
     "login": _cmd_login,
     "enroll": _cmd_enroll,
     "system-sync": _cmd_system_sync,
+    "wsl-sync": _cmd_wsl_sync,
     "enroll-status": _cmd_enroll_status,
     "doctor": _cmd_doctor,
     "trail": _cmd_trail,
@@ -4782,6 +4814,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="System install: pull org policy and upload every user's telemetry (admin; runs on a timer)")
     sync_p.add_argument("--quiet", action="store_true", help="Print only errors (for the timer)")
 
+    wsl_p = subparsers.add_parser(
+        "wsl-sync",
+        help="Windows system install: install or repair Prismor inside the signed-in user's running "
+             "WSL2 distros (run every 10 minutes by the 'Prismor WSL Sync' task)",
+    )
+    wsl_p.add_argument("--force", action="store_true", help="Run now instead of waiting 10 minutes since the last pass")
+    wsl_p.add_argument("--json", action="store_true", help="Print the per-distro report as JSON")
+    wsl_p.add_argument("--quiet", action="store_true", help="Print only warnings (for the task)")
+
     doctor_parser = subparsers.add_parser(
         "doctor",
         help="Health-check every runtime subsystem: hooks, policy, remote policy signature, enrollment, telemetry sink, chain state",
@@ -5147,6 +5188,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Machine-wide install for every user (Linux, run as root; for MDM / config "
              "management). Hooks go where each agent reads admin policy, and policy, pause "
              "and unlock become root-only. Takes --mode/--recommended/--enforce-rules/--agents",
+    )
+    # Two flags, not BooleanOptionalAction: that needs Python 3.9.
+    setup_parser.add_argument(
+        "--wsl", dest="wsl", action="store_const", const=True, default=None,
+        help="With --system on Windows: install Prismor inside each running WSL2 distro "
+             "(the default; system-sync re-checks every 10 minutes)",
+    )
+    setup_parser.add_argument(
+        "--no-wsl", dest="wsl", action="store_const", const=False,
+        help="With --system on Windows: leave WSL distros alone. A re-run of setup keeps "
+             "whichever of --wsl/--no-wsl was last given",
     )
     setup_parser.add_argument(
         "--enforce-rules",
