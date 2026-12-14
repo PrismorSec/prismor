@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from prismor.runtime.cloaking.encoded import scrub_wrapped, variants
-from prismor.runtime.cloaking.secrets_store import secrets_dir
+from prismor.runtime.cloaking.secrets_store import is_registered, secrets_dir
 
 # Escape form: a backslash before the colon (``@@SECRET\:name@@``) is not a
 # valid placeholder — names may not contain a backslash — so the regex skips it
@@ -391,7 +391,7 @@ def codex_cloak_finding(event: Dict[str, Any], session_id: str) -> Optional[Dict
 
     names = placeholder_names(command)
     if names:
-        missing = [name for name in names if not (secrets_dir() / name).is_file()]
+        missing = [name for name in names if not is_registered(name)]
         if missing:
             reason = (
                 "Codex cannot execute cloaked placeholders directly, and "
@@ -872,7 +872,9 @@ def run_decloaked_command(argv: Iterable[str]) -> int:
         args = args[1:]
     if not args:
         raise ValueError("Usage: prismor cloak run -- <command> [args...]")
-    secrets = _read_secret_map()
+    from prismor.runtime.cloaking import mint
+    # Minted placeholders get a stand-in until every check below has passed.
+    secrets = {**_read_secret_map(), **mint.stand_ins()}
     env_updates, command_args = _split_env_assignments(args)
     if not command_args:
         raise ValueError("Usage: prismor cloak run -- <command> [args...]")
@@ -913,13 +915,23 @@ def run_decloaked_command(argv: Iterable[str]) -> int:
             sys.stderr.write(f"error: prismor cloak run refused: {why}\n")
             return 2
 
-    env = os.environ.copy()
-    env.update(resolved_env)
     blocked = _resolved_command_block(resolved)
     if blocked is not None:
         sys.stderr.write(f"error: prismor cloak run refused: {blocked}\n")
         return 2
-    proc = subprocess.run(resolved, capture_output=True, check=False, env=env)
+    from prismor.runtime.cloaking.sources import SourceError
+    try:
+        with mint.minted(sorted(names)) as fresh:
+            if fresh:
+                secrets.update(fresh)
+                resolved_env = {k: decloak_text(v, secrets=secrets) for k, v in env_updates.items()}
+                resolved = [decloak_text(arg, secrets=secrets) for arg in command_args]
+            proc = subprocess.run(resolved, capture_output=True, check=False, env={**os.environ, **resolved_env})
+    except SourceError as exc:
+        sys.stderr.write(f"error: prismor cloak run refused: no credential could be minted: {exc}\n")
+        return 2
+    # Stand-ins are not secrets: mask what was stored or minted, nothing else.
+    secrets = {**_read_secret_map(), **fresh}
     if proc.stdout:
         sys.stdout.write(scrub_bytes(proc.stdout, secrets))
     if proc.stderr:

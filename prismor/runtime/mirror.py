@@ -763,7 +763,7 @@ def _decloak_env(command: str) -> Optional[Dict[str, str]]:
         return None
     try:
         from prismor.runtime.cloaking.runtime import _read_secret_map, placeholder_names
-        from prismor.runtime.cloaking.secrets_store import secrets_dir
+        from prismor.runtime.cloaking.secrets_store import is_registered, secrets_dir
     except Exception:
         return None
     names = placeholder_names(command)
@@ -773,6 +773,8 @@ def _decloak_env(command: str) -> Optional[Dict[str, str]]:
     env = dict(os.environ)
     for name in names:
         if name not in secrets:
+            if is_registered(name):
+                continue  # minted per call, by decloak-exec.sh (cloaking/mint.py)
             raise MirrorError(
                 f"command references an unregistered secret placeholder: {name}. "
                 f"Register it with `prismor cloak add {name}`, or run "

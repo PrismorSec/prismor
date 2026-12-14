@@ -29,6 +29,7 @@ _SOURCES = {
     "mcp_output": ("cloak-mcp-output", "secret_access", "MCP tool output scrubbed of a secret"),
     "output": ("cloak-output", "secret_access", "Command output scrubbed of a secret"),
     "command": ("cloak-command", "secret_access", "Placeholder resolved to its secret at execution"),
+    "mint": ("cloak-mint", "secret_access", "Short-lived credential minted for one call"),
 }
 # Titles read "<thing> ... a secret", never "Secret <word>": the SIEM sink's
 # scrubber takes the word after "secret" for a value and masks it.
@@ -42,6 +43,21 @@ def ledger_path() -> Path:
         return Path(override)
     home = os.environ.get("PRISMOR_HOME") or str(Path.home() / ".prismor")
     return Path(home) / "cloak_events.jsonl"
+
+
+def record(source: str, action: str, name: str) -> None:
+    """Append one line, as hooks/_ledger.sh does. Best-effort."""
+    from datetime import datetime, timezone
+    path = ledger_path()
+    try:
+        if path.exists() and path.stat().st_size >= 1048576:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                 "source": source, "action": action, "session_id": "", "name": name}) + "\n")
+    except OSError:
+        pass
 
 
 def drain() -> List[Dict[str, Any]]:

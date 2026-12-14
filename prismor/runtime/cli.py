@@ -2909,6 +2909,18 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
             if args.value_file:
                 sys.stderr.write("error: --from-ref cannot be combined with --from-file\n")
                 raise SystemExit(1)
+            from prismor.runtime.cloaking import mint
+            if mint.is_mint_ref(args.ref):
+                try:
+                    names = mint.add(name, args.ref)
+                except (SourceError, ValueError) as exc:
+                    sys.stderr.write(f"error: {exc}\n")
+                    raise SystemExit(1)
+                print("Registered. Each command that names one of these gets its own short-lived credential:")
+                for n in names:
+                    print(f"  {_color(f'@@SECRET:{n}@@', _CYAN)}")
+                    _save_hosts(n, args.hosts)
+                return
             try:
                 path = add_from_ref(name, args.ref)
             except (SourceError, ValueError) as exc:
@@ -2959,7 +2971,8 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
             print(f"@@SECRET:{name}@@ may be sent to: {', '.join(hosts)}" if hosts
                   else f"@@SECRET:{name}@@ is not bound: any command may use it")
             return
-        if not (secrets_dir() / name).is_file():
+        from prismor.runtime.cloaking.secrets_store import is_registered
+        if not is_registered(name):
             sys.stderr.write(f"error: no secret named {name!r}\n")
             raise SystemExit(1)
         if str(load_sources().get(name, {}).get("ref", "")).startswith("prismor://"):
@@ -2978,9 +2991,17 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         return
 
     if sub == "list":
-        secrets = list_secrets()
+        from prismor.runtime.cloaking import mint
+        secrets, minted = list_secrets(), mint.recipes()
+        if minted:
+            print("Minted for each command that uses them (no value is stored):")
+            print()
+            for n, r in minted.items():
+                print(f"  @@SECRET:{n}@@  (from {r['ref']})")
+            print()
         if not secrets:
-            print(f"No secrets registered at {secrets_dir()}")
+            if not minted:
+                print(f"No secrets registered at {secrets_dir()}")
             return
         from prismor.runtime.cloaking.sources import load_sources
         sources = load_sources()
@@ -3050,17 +3071,21 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         if str(load_sources().get(args.name, {}).get("ref", "")).startswith("prismor://"):
             print(f"@@SECRET:{args.name}@@ comes from your org vault. It comes back on the next sync "
                   "unless an admin removes your access in the console.")
+        from prismor.runtime.cloaking import mint
         try:
             removed = remove_secret(args.name)
+            minted = mint.remove(args.name)  # every field of a minted credential
         except ValueError as exc:
             sys.stderr.write(f"error: {exc}\n")
             raise SystemExit(1)
         forget(args.name)
         from prismor.runtime.cloaking import bindings
-        if args.name in bindings.load(secrets_dir()):
-            bindings.save(secrets_dir(), args.name, None)
-        if removed:
-            print(f"Removed @@SECRET:{args.name}@@")
+        gone = minted or [args.name]
+        for n in gone:
+            if n in bindings.load(secrets_dir()):
+                bindings.save(secrets_dir(), n, None)
+        if removed or minted:
+            print("Removed " + ", ".join(f"@@SECRET:{n}@@" for n in gone))
         else:
             print(f"No secret named {args.name!r}")
         return
@@ -5011,7 +5036,11 @@ def build_parser() -> argparse.ArgumentParser:
                             "vault://mount/path[#field] or openbao://… (HashiCorp Vault / OpenBao KV), "
                             "infisical://project_id/env[/folder]/NAME (Infisical), "
                             "aws-sm://region/secret_id[#field] (AWS Secrets Manager). "
-                            "Only the reference is kept; `prismor cloak sync` fetches it again")
+                            "Only the reference is kept; `prismor cloak sync` fetches it again. "
+                            "Or a credential minted for each command and revoked after it: "
+                            "aws-sts://region/role_arn, "
+                            "github-app://app_id/installation_id?key=NAME&permissions=contents:read&repos=a,b, "
+                            "vault-lease://mount/path (Vault dynamic secrets)")
     t_add.add_argument("--host", dest="hosts", action="append", metavar="HOST",
                        help="Only send this secret to HOST (repeatable; *.example.com for subdomains). "
                             "A bound secret is decloaked only into a curl/wget/http/xh call to these hosts")

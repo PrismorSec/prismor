@@ -256,6 +256,8 @@ def on_pre_tool_call(
         env_vars = {}
         for name in placeholder_matches:
             value = _read_secret(name)
+            if value is None and (_secrets_dir() / ".meta" / "mint" / name).is_file():
+                value = ""  # minted per call, by decloak-exec.sh
             if value is not None:
                 env_key = f"PRISMOR_SECRET_VALUE_{name.upper()}"
                 env_vars[env_key] = value

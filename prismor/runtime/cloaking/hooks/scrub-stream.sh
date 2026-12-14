@@ -82,6 +82,10 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_ledger.sh" 2>/dev/null \
 # tail in the output.
 shopt -s nullglob
 LC_COLLATE=C  # glob order must match encoded.py's sorted() for the cache header
+# The vault is read while the command starts, so a credential minted for this
+# command (../mint.py) may land after it: _refresh reads it again when a
+# minted_* entry is there that was not seen.
+_load() {
 names=() reals=() all_names=""
 # No forks per secret: this runs on every Bash command, and with a few hundred
 # secrets on a loaded machine `$(cat)` + `$(basename)` alone cost seconds.
@@ -139,6 +143,14 @@ if (( ${#reals[@]} )); then
     done
   )"
 fi
+}
+_load
+_refresh() {
+  local f
+  for f in "$SECRETS_DIR"/minted_*; do
+    [[ " $all_names " == *" ${f##*/} "* ]] || { _load; return; }
+  done
+}
 
 # Scrub $data in place.
 # ponytail: one bash substring test per secret and per encoded variant is
@@ -190,6 +202,7 @@ _scrub() {
 if [[ "${PRISMOR_CLOAK_LINES:-}" == 1 ]]; then
   while IFS= read -r data || [[ -n "$data" ]]; do
     data+=$'\n'
+    _refresh
     _scrub
     printf '%s' "$data"
   done
@@ -200,5 +213,6 @@ fi
 # substitution would otherwise strip.
 data="$(cat; printf x)"
 data="${data%x}"
+_refresh
 _scrub
 printf '%s' "$data"
