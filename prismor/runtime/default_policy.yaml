@@ -371,20 +371,18 @@ settings:
       - stderr
       - command
 
-  # ── Injection-aware gating — opt-in, off by default ─────────────────────
-  # Once a session has had a *confirmed* injection (an LLM-judged verdict on
-  # a non-human prompt or tool output, or a CRITICAL hidden-HTML hit; the
-  # same test that taints a session for the exfil check), every later
-  # pre-action tool call is refused unless its tool is listed. A keyword-only
-  # (heuristic) hit never taints, so this does nothing without a judge.
-  # Prompts and tool results are not gated. See docs/semantic-guard.md.
+  # ── Injection-aware gating — optional, off by default ──────────────────
+  # Once an injection check flags ingested content (tool output), later shell,
+  # write, network and MCP calls in that session are blocked, held for approval
+  # or warned. Plain reads stay allowed. See docs/semantic-guard.md.
   #
   # injection_gating:
   #   enabled: true
-  #   action: block          # block | warn (warn records the finding only)
-  #   allow_tools: [Read]    # tool tags that still run in a tainted session
-  #   scope: all             # all | named. named refuses only tools the injecting
-  #                          # text itself names; others keep running.
+  #   action: block          # block | approve | warn
+  #   trigger: flagged       # flagged | confirmed (judged / hidden-HTML only)
+  #   allow_tools: []        # tool tags that still run after a flag
+  #   scope: all             # all | named (only tools the flagged text names)
+  #   intent: off            # off | judge (proxy: also check each call against the request)
 
   # ── NER PII (Microsoft Presidio) — optional, off by default ─────────────
   # Names, locations and NHS numbers that the regex `pii-exposure` rule and

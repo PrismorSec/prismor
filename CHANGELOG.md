@@ -2,7 +2,7 @@
 
 ### Added
 
-- **Injection-aware gating (opt-in).** `settings.injection_gating` refuses (or, with `action: warn`, reports) pre-action tool calls in a session that has had a confirmed injection, except tools in `allow_tools`. It reuses the existing taint test, so it needs a configured LLM judge; a human prompt never taints. `scope: named` narrows it to tools the injecting text names. Off by default.
+- **Injection-aware gating (opt-in).** `settings.injection_gating` carries an injection flag raised on tool output into the next PreToolUse decision (through the proxy, a flagged user message arms it too): `action: block`, `approve` (ask a person) or `warn`. `trigger: flagged` (default) arms on any injection check; `confirmed` only on judged or hidden-HTML hits. Plain reads stay allowed. `scope: named` narrows it to tools the flagged text names. `intent: judge` (proxy only) also asks an LLM, before any injection is seen, whether the user's request needs each tool.
 - **Proxy keys that last for one task.** A `proxy.json` key can carry `expires`, `max_usd` and `task`: it is refused with 401 once expired and with 429 once it has spent its budget (kept across restarts), and its `task` is recorded on every event it produces. `prismor proxy mint --task ID --ttl 2h --max-usd 10` prints a new key and a running proxy accepts it without a restart. See docs/llm-proxy.md.
 
 ## [1.90.0] — 2026-12-12

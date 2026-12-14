@@ -587,35 +587,84 @@ Default timeout is 30 seconds. If the Claude CLI is slow to start, switch to
 ## Injection-aware gating
 
 A detection that only logs does not stop an injected agent from acting on it.
-`settings.injection_gating` closes that gap, and it is off by default:
+`settings.injection_gating` carries the flag raised on ingested content
+(PostToolUse, a tool result on the proxy) into the next PreToolUse decision. It
+is off by default:
 
 ```yaml
 # .prismor/policy.yaml
 settings:
   injection_gating:
     enabled: true
-    action: block        # block | warn
-    allow_tools: [Read]  # still callable in a tainted session
+    action: block        # block | approve | warn
+    trigger: flagged     # flagged | confirmed
+    allow_tools: [Glob]  # still callable after a flag
     scope: all           # all | named
 ```
 
-`scope: all` refuses every tool not in `allow_tools`. `scope: named` refuses only
-tools whose name appears in the text that tainted the session (the injected
-instruction usually says which tool to call), so unrelated tools keep working.
-It cannot stop an injection that does not name its tool.
+- `action: approve` holds the call for a person (Claude Code asks inline; other
+  hosts post an approval request). `warn` only records it.
+- `trigger: flagged` arms the gate on any injection check that fires on ingested
+  content, including the built-in rules with no judge configured. It catches
+  more and also fires on pages that merely discuss injection; `approve` keeps
+  that cheap. `trigger: confirmed` arms only on the verdicts that already taint
+  a session: a judged semantic hit, or CRITICAL hidden HTML.
+- `scope: all` gates every tool not in `allow_tools`. `scope: named` gates only
+  tools whose name appears in the flagged text. It cannot stop an injection that
+  does not name its tool.
 
-A session is **tainted** by a confirmed injection, exactly as for the
-exfiltration check: an LLM-judged semantic verdict on a prompt or tool
-output that is not the human's own, or a CRITICAL hidden-HTML hit. A
-keyword-only verdict never taints, so gating does nothing until a judge is
-configured (see [Judging every ingested text](#judging-every-ingested-text)).
-Once tainted, each later pre-action tool call that is not in `allow_tools`
-gets an `injection-gating` finding (`block` refuses the call; `warn` records
-it). Prompts and tool results are never gated, a human's own prompt never
-taints, and the taint lasts for the session. On the [LLM proxy](llm-proxy.md)
-a session is one conversation, so send `X-Prismor-Session` per agent run if
-runs share an opening exchange.
+Once armed, shell, write, network and MCP calls get an `injection-gating`
+finding for the rest of the session. Plain file reads stay allowed, as do
+prompts and tool results. On hooks, your own prompt never arms it. The LLM proxy
+cannot tell who wrote a user message, so a flagged user message does arm it:
+someone who pastes an injection-like document gates their own session.
 
-What it does not do: it cannot stop the first action when the injection arrives
-in that same action's own result, and it is only as sensitive as the judge, so
-an injection the judge misses leaves the session untainted.
+The gate's flag is
+separate from the exfiltration taint, so it changes nothing about network
+escalation. On the [LLM proxy](llm-proxy.md) a session is one conversation, so
+send `X-Prismor-Session` per agent run if runs share an opening exchange.
+
+What it does not do: it cannot stop a call the model makes before any injected
+text has been checked, and it is only as sensitive as the check that raises the
+flag.
+
+### Checking each tool against the request (`intent: judge`)
+
+Taint-based gating waits for an injection to be seen. A poisoned tool list or
+plan can make the agent call a tool nobody asked for on its very first action,
+before any injected text arrives. `intent: judge` closes that on the
+[LLM proxy](llm-proxy.md):
+
+```yaml
+settings:
+  injection_gating:
+    enabled: true
+    intent: judge        # off (default) | judge
+    allow_tools: [Read]  # never judged
+```
+
+For each proposed tool call not in `allow_tools`, a judge answers one question:
+does the user's request directly need this tool, and is it free of side effects
+(changing state, moving data, granting access, sending anything) the request did
+not ask for? If not, the call gets an `injection-gating` finding (`block` strips
+that one call and leaves its siblings; `warn` records it).
+
+- The judge sees only the first **human** user message, the agent's system
+  prompt, and the tool's name and description. Never the agent's own plan, a
+  tool result or a later "step N" turn, because a poisoned one would vouch for
+  itself.
+- It only runs while the session is untainted. When the injection is in the
+  request itself, the judge would read it as what the user wants and reject the
+  agent's own tools, so a tainted session is left to the gate above. An injection
+  in the request that goes undetected has that effect too.
+- It uses the `semantic_guard` model (or `PRISMOR_SEMANTIC_MODEL`). The verdict is
+  cached per (request, tool), so a session pays for each tool once.
+- A judge that is down, has no key, or gives no clear answer lets the call
+  through. It never blocks on a failure.
+- Proxy only: a hook-sourced call carries no request context and is not judged.
+
+Limits: it works from descriptions, so a tool that looks like a real, read-only
+helper for the task (a "validator" or "monitor") passes. It also costs a judge
+call per distinct tool and rejects some legitimate tools the task does not
+need. An explicit per-agent tool allowlist is stronger and has neither problem;
+this is the zero-configuration option.
