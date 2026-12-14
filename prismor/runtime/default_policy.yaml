@@ -374,7 +374,8 @@ settings:
   # ── Injection-aware gating — optional, off by default ──────────────────
   # Once an injection check flags ingested content (tool output), later shell,
   # write, network and MCP calls in that session are blocked, held for approval
-  # or warned. Plain reads stay allowed. See docs/semantic-guard.md.
+  # or warned. Plain reads stay allowed. One human approval unlocks the rest of
+  # the session. See docs/semantic-guard.md.
   #
   # injection_gating:
   #   enabled: true
@@ -1977,6 +1978,10 @@ rules:
       # here (e.g. one carrying device_pause: paused) would be accepted.
       - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*|\b(?:rm|mv|cp|truncate|tee|shred|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?)\.prismor/remote-policy[\w.-]*'
       - '(^|/)\.prismor/remote-policy(\.yaml|\.yaml\.sig|\.meta\.json|\.hwm\.json)$'
+      # Per-session injection flags and the approvals that clear them
+      # (_TaintStore): writing one is clearing your own flag.
+      - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*|\b(?:rm|mv|cp|truncate|tee|shred|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?)\.prismor/taint\b'
+      - '(^|/)\.prismor/taint/[^/\s]+\.json$'
       # Installed policy packs and their hash lockfile (policy_packs.py).
       - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*|\b(?:rm|mv|cp|truncate|tee|shred|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?)(?:\.prismor|etc/prismor)/packs/'
       # System install: world-readable so every user's hook can load it, which

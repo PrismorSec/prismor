@@ -558,6 +558,8 @@ class _TaintStore:
         # settings.injection_gating scope "named".
         self.injected_names: set = set()
         self.injection_flagged: bool = False
+        # What raised the flag, and what a person was asked about it. See clear_flag.
+        self.flag: Dict[str, Any] = {}
         self._load()
 
     def _load(self) -> None:
@@ -568,6 +570,7 @@ class _TaintStore:
             self.injection_detected = bool(data.get("injection_detected", False))
             self.injection_event_index = data.get("injection_event_index")
             self.injection_flagged = bool(data.get("injection_flagged", False))
+            self.flag = data["flag"] if isinstance(data.get("flag"), dict) else {}
             self.seen_domains = set(data.get("seen_domains", []))
             self.sources = [x for x in data.get("sources", []) if isinstance(x, dict)]
             self.installed = set(data.get("installed", []))
@@ -580,7 +583,8 @@ class _TaintStore:
 
         Taint is monotonic — it is only ever set, never cleared — so merging
         with OR/union semantics is safe under concurrency and never resurrects
-        state a writer intended to drop. Concurrent subagents write this file
+        state a writer intended to drop. (The injection_gating flag is the one
+        exception, and does not go through here: see ``_edit_flag``.) Concurrent subagents write this file
         from separate processes; an unlocked read-modify-write silently drops
         an injection flag, which is a fail-open.
         """
@@ -588,8 +592,6 @@ class _TaintStore:
 
         try:
             with locked_json_update(self._path) as state:
-                if fields.get("injection_flagged"):
-                    state["injection_flagged"] = True
                 if fields.get("injection_detected"):
                     state["injection_detected"] = True
                     index = fields.get("injection_event_index")
@@ -634,11 +636,76 @@ class _TaintStore:
         self.injection_event_index = event_index
         self._update(injection_detected=True, injection_event_index=event_index)
 
-    def mark_flagged(self) -> None:
-        """An injection check fired on ingested content, confirmed or not. Read
-        only by settings.injection_gating (trigger: flagged)."""
-        self.injection_flagged = True
-        self._update(injection_flagged=True)
+    # ── settings.injection_gating flag ────────────────────────────────────
+    # Unlike the taint above, a person can clear this one. ``flag`` holds:
+    #   seq   which flag this is; goes up with every newly flagged text
+    #   from  the tool whose output raised it
+    #   seen  hashes of flagged texts, so re-analysing (or re-reading) the same
+    #         text never re-locks a session a person has cleared
+    #   asks  prompt key -> the seq that person was shown
+
+    def _edit_flag(self, edit: Any) -> Any:
+        """Run ``edit(state)`` on the stored flag, under the lock. Raises on failure."""
+        from prismor.runtime.store import locked_json_update
+        with locked_json_update(self._path) as state:
+            if not isinstance(state.get("flag"), dict):
+                state["flag"] = {}
+            result = edit(state)
+            self.injection_flagged = bool(state.get("injection_flagged"))
+            self.injected_names = set(state.get("injected_names") or [])
+            self.flag = state["flag"]
+        return result
+
+    def mark_flagged(self, text: str = "", source: str = "") -> None:
+        """An injection check fired on ingested content: lock the session."""
+        import hashlib
+        digest = hashlib.sha256((text or "").encode("utf-8", "replace")).hexdigest()
+
+        def edit(state: Dict[str, Any]) -> None:
+            flag = state["flag"]
+            seen = flag.setdefault("seen", [])
+            if digest in seen:
+                return
+            flag["seen"] = (seen + [digest])[-200:]
+            flag["seq"] = int(flag.get("seq") or 0) + 1
+            flag["from"] = str(source or "")[:120]
+            state["injection_flagged"] = True
+        try:
+            self._edit_flag(edit)
+        except Exception:
+            self.injection_flagged = True   # at least this call is gated
+
+    def ask_to_clear(self, key: str) -> None:
+        """A person is about to be asked, under ``key``, about the current flag."""
+        def edit(state: Dict[str, Any]) -> None:
+            asks = state["flag"].setdefault("asks", {})
+            # First ask wins: a repeat of the same prompt does not cover a flag
+            # raised after the person was shown it.
+            asks.setdefault(key, state["flag"].get("seq"))
+            for old in list(asks)[:-50]:
+                del asks[old]
+        try:
+            self._edit_flag(edit)
+        except Exception:
+            pass    # the call then runs once and the session stays locked
+
+    def clear_flag(self, key: str) -> bool:
+        """The person asked under ``key`` said yes: unlock, if nothing new was flagged since."""
+        if not self.injection_flagged or key not in (self.flag.get("asks") or {}):
+            return False
+
+        def edit(state: Dict[str, Any]) -> bool:
+            flag = state["flag"]
+            asked = (flag.get("asks") or {}).pop(key, None)
+            if asked is None or asked != flag.get("seq"):
+                return False
+            state["injection_flagged"] = False
+            state["injected_names"] = []
+            return True
+        try:
+            return bool(self._edit_flag(edit))
+        except Exception:
+            return False
 
     def add_injected_names(self, text: str) -> None:
         names = {m.lower() for m in _IDENT_RE.findall(text or "")}
@@ -702,13 +769,22 @@ class InMemoryTaintStore:
     def _update(self, **fields: Any) -> None:
         """No disk: the attribute writes in the shared methods are the whole store."""
 
+    def mark_flagged(self, text: str = "", source: str = "") -> None:
+        self.injection_flagged = True
+
+    # A hosted or replayed batch has nobody to ask, so nothing clears the flag.
+    def ask_to_clear(self, key: str) -> None:
+        pass
+
+    def clear_flag(self, key: str) -> bool:
+        return False
+
     # Doc/skill provenance, shared verbatim with the disk store so the two can't
     # drift — data-boundary screening calls these and silently skipped itself
     # when they were missing (GHSA-5vjv-5xrf-37jj).
     add_source = _TaintStore.add_source
     add_installed = _TaintStore.add_installed
     add_injected_names = _TaintStore.add_injected_names
-    mark_flagged = _TaintStore.mark_flagged
     latest_source = _TaintStore.latest_source
 
     def mark_injection(self, event_index: int) -> None:
@@ -3595,7 +3671,8 @@ class PolicyEngine:
                 for f in findings)
         )
         if _flagged:
-            taint.mark_flagged()
+            taint.mark_flagged(_semantic_text(event, field_values),
+                               str((event.get("metadata") or {}).get("tool_name") or event_type))
         # Scope "named" needs the flagged text, whichever check raised the flag.
         if _flagged and self.injection_gating.get("scope") == "named":
             taint.add_injected_names(_semantic_text(event, field_values))
@@ -3618,11 +3695,13 @@ class PolicyEngine:
             )
             if _named and not _tool_matches(_tool, self.injection_gating["allow_tools"]):
                 finding_id = f"injection-gating-{index}"
+                _from = str(getattr(taint, "flag", {}).get("from") or "")
                 findings.append({
                     "id": f"{session_id}:{finding_id}" if session_id else finding_id,
                     "severity": "HIGH",
                     "category": "prompt_injection",
-                    "title": f"Tool call '{_tool}' after a prompt injection was flagged in this session",
+                    "title": f"Tool call '{_tool}' after a prompt injection was flagged in "
+                             + (f"the output of {_from}" if _from else "this session"),
                     "evidence": _truncate(f"tool={_tool}"),
                     "eventIndex": index,
                     "ruleId": "injection-gating",

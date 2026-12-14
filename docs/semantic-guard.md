@@ -624,15 +624,37 @@ settings:
   for agents with many distinctly named tools.
 
 Once armed, shell, write, network and MCP calls get an `injection-gating`
-finding for the rest of the session. Plain file reads stay allowed, as do
+finding until a person clears the flag or the session ends. Plain file reads stay allowed, as do
 prompts and tool results. Your own prompt never arms it. The gate's flag is
 separate from the exfiltration taint, so it changes nothing about network
 escalation. On the [LLM proxy](llm-proxy.md) a session is one conversation, so
 send `X-Prismor-Session` per agent run if runs share an opening exchange.
 
+**Unlocking a session.** One approval covers the rest of the session, so a false
+alarm costs one answer:
+
+- `action: approve` in Claude Code: say yes to the prompt. When that call finishes,
+  the flag is cleared. This needs a permission mode where a person answers
+  (`default`, `acceptEdits`, `plan`, `bypassPermissions`). In `auto` or `dontAsk` a
+  yes covers that one call.
+- `action: block`, and other agents: run the `prismor approvals approve <id>` command
+  from the block message in your own terminal, then have the agent retry.
+
+A yes covers only the flag you were asked about. Text you already cleared does not
+lock the session again; new flagged text does, also when it arrives while the prompt
+is open. The exfiltration taint stays. An agent cannot clear the flag itself: the
+flag file and the approve command are covered by `prismor-self-edit`.
+
+If the call you approved fails, Prismor asks once more. One approval still covers one
+call in the MCP gateway, in ACP editors, and at the inline prompts of Cursor, Copilot,
+Antigravity, Qwen and Muse. Organization-managed workspaces have no terminal approval,
+only the Claude Code prompt. The LLM proxy has no approval step. If an app built on the
+Claude SDK answers permission prompts by itself, its yes counts as a person's.
+
 What it does not do: it cannot stop a call the model makes before any injected
 text has been checked, and it is only as sensitive as the check that raises the
-flag.
+flag. A check that does not finish in time flags nothing, so a slow judge or a
+heavily loaded machine lets that text through.
 
 The defaults are narrow because the wide ones stop real work. Replaying one
 developer's recorded sessions (heavy on security topics, so worse than most), with
