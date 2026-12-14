@@ -7,6 +7,7 @@
 
 ### Changed
 
+- **A release under a day old on a package under 30 days old now blocks.** An npm or PyPI version published within the last 24 hours, of a package first published less than 30 days ago, is refused by `prismor supplychain` and by the hook in enforce mode. Established packages are unaffected. Add the package to `supply_chain.allowlist` to install it with a warning.
 - **WSL is reported as its own platform.** Device status sends `platform: "wsl"` plus `wsl_distro` inside WSL, as Claude Code does, instead of `linux`. Detection checks `WSL_DISTRO_NAME`/`WSL_INTEROP` first, then the kernel release.
 - **WSL discovery skips container-engine distros.** `prismor discover wsl` and endpoint scans no longer read `docker-desktop`, `rancher-desktop` or `podman-machine` distros.
 - **Claude Code PreToolUse hooks match every tool (`"*"`).** A tool Claude Code adds or renames is now screened before it runs instead of slipping past a fixed list. PostToolUse keeps its list. Re-run `prismor install-hooks` to pick it up.
