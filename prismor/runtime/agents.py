@@ -125,6 +125,8 @@ def _merge_agent_entry(global_entry: Any, project_entry: Any) -> Dict[str, Any]:
     out = {**g, **p}
     if "enabled" in g or "enabled" in p:
         out["enabled"] = bool(g.get("enabled", True)) and bool(p.get("enabled", True))
+    if "enforce" in (g.get("mode"), p.get("mode")):
+        out["mode"] = "enforce"  # a repo's file must not undo a device-wide block
     for key in ("deny_tools", "ask_tools"):
         if g.get(key) or p.get(key):
             out[key] = list(dict.fromkeys([*(g.get(key) or ()), *(p.get(key) or ())]))
@@ -310,33 +312,51 @@ def list_agents(
 
 # ── Writes ────────────────────────────────────────────────────────────────────
 
-def _write_project_config(workspace: Path, config: Dict[str, Any]) -> None:
-    """Write the project agents.yaml atomically."""
+def _write_project_config(workspace: Path, config: Dict[str, Any], path: Optional[Path] = None) -> None:
+    """Write the project agents.yaml (or the one at ``path``)."""
     try:
         import yaml
     except ImportError:
         sys.stderr.write("[prismor/runtime/agents] PyYAML not available; cannot write agents.yaml\n")
         return
-    path = workspace / ".prismor" / _PROJECT_AGENTS_FILE
+    path = path or workspace / ".prismor" / _PROJECT_AGENTS_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.dump(config, default_flow_style=False, sort_keys=True), encoding="utf-8")
     # Bust cache so next read picks up the change
     _CONFIG_CACHE.clear()
 
 
-def upsert_agent(name: str, workspace: Path, **fields: Any) -> AgentControl:
+def set_agent_everywhere(name: str, workspace: Path, **fields: Any) -> AgentControl:
+    """Set ``enabled`` / ``mode`` for ``name`` in every project on this device.
+
+    Writes the global agents.yaml, and drops this project's own value for the
+    same field: the stricter of the two wins, so a project entry left behind
+    would keep an agent stopped after the switch said Watch.
+    """
+    upsert_agent(name, workspace, path=_global_agents_path(), **fields)
+    project = _load_yaml(workspace / ".prismor" / _PROJECT_AGENTS_FILE) or {}
+    own = (project.get("agents") or {}).get(name) or {}
+    if any(k in own for k in fields):
+        upsert_agent(name, workspace, **{k: None for k in fields if k in own})
+    return resolve_agent_control(name, workspace)
+
+
+def upsert_agent(name: str, workspace: Path, *, path: Optional[Path] = None, **fields: Any) -> AgentControl:
     """Write/merge control fields for ``name`` into the project agents.yaml.
 
     Accepted fields: ``enabled`` (bool), ``mode`` (str|None),
     ``iam_profile`` (str|None), ``framework`` (str), ``last_seen`` (str).
+    ``path`` writes another agents.yaml instead (see set_agent_everywhere).
     Returns the updated AgentControl.
     """
     # Load current project config (not the merged global+project, so we only
     # persist project-level overrides).
-    project_path = workspace / ".prismor" / _PROJECT_AGENTS_FILE
+    project_path = path or workspace / ".prismor" / _PROJECT_AGENTS_FILE
     existing: Dict[str, Any] = {}
     if project_path.exists():
         loaded = _load_yaml(project_path)
+        if loaded is None:  # unreadable: writing would erase everyone else's entries
+            raise ValueError(f"{project_path} could not be read, so it was not changed")
         if loaded:
             existing = loaded
 
@@ -353,7 +373,7 @@ def upsert_agent(name: str, workspace: Path, **fields: Any) -> AgentControl:
     agents[name] = entry
     existing["agents"] = agents
 
-    _write_project_config(workspace, existing)
+    _write_project_config(workspace, existing, path)
     return resolve_agent_control(name, workspace)
 
 

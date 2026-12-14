@@ -23,6 +23,7 @@ Read endpoints:
     GET /api/workspaces    → registered workspaces + enrollment status
     GET /api/policy        → all policy layers for a workspace (?workspace=…)
     GET /api/agents        → agent registry merged with per-agent call stats
+    GET /api/get-started   → agent switches + suggestions from past sessions (?fresh=1 reads them again)
     POST /api/extensions/toggle → turn an extension off or on ({id, enabled})
     GET /api/docs          → bundled docs (?name=<file.md> one doc, ?q=… search)
     GET /api/query-prompt  → copy-paste prompt teaching an agent to query the store
@@ -37,8 +38,8 @@ Read endpoints:
 Write endpoints (human-only — localhost):
     PUT /api/policy/global         → body: {yaml} — write ~/.prismor/policy.yaml
     PUT /api/policy/project        → body: {yaml, workspace} — write project policy
-    POST /api/agents/:name         → body: {enabled?, mode?, iam_profile?}
-    GET /api/vault, POST /api/vault{,/agents,/remove} → cloaked secrets: names + agent access, never values
+    POST /api/agents/:name         → body: {enabled?, mode?, iam_profile?, scope?: "device"}
+    GET /api/vault, POST /api/vault{,/agents,/remove,/import-env} → cloaked secrets: names + agent access, never values
     PATCH /api/sessions/:id/control → body: {action, workspace, …data}
     POST /api/pause                → body: {paused} — `prismor pause` / `prismor resume`
     POST /api/update               → `prismor update`
@@ -101,7 +102,7 @@ _STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".png": "image/png"}
 # Routes whose JSON carries raw event text (commands, URLs, prompts, results).
 _EVENT_TEXT_ROUTES = frozenset({
     "/api/events", "/api/logs", "/api/logs/event", "/api/findings", "/api/approvals", "/api/sessions",
-    "/api/allow-rules",
+    "/api/allow-rules", "/api/get-started",
 })
 
 
@@ -521,13 +522,26 @@ def _effective_policy_state(workspace: Optional[Path]) -> dict:
     ``mode`` is "enforce" when anything blocks at all, regardless of what
     ``settings.default_mode`` says — that field is the fallback for unlisted
     rules, not a description of the policy.
+
+    A rule set to block still stops nothing for an agent whose hook only
+    watches, which is how a plain install leaves every agent, so when hooks are
+    installed at least one of their agents must be blocking too. With none
+    (proxy, gateway or SDK only) the rules alone decide.
     """
     try:
+        from prismor.runtime import decisions
         from prismor.runtime.policy_engine import PolicyEngine
+        from prismor.runtime.suggestions import agent_states
         engine = PolicyEngine(workspace=workspace) if workspace else PolicyEngine()
         blocking = sum(1 for r in engine.rules if engine._resolve_mode(r) == "enforce")
+        states = [s["state"] for s in agent_states(workspace or Path.cwd(), engine=engine).values()]
+        stopping = sum(1 for s in states if s != "watch")
         return {
-            "mode": "enforce" if blocking else "observe",
+            "mode": "enforce" if blocking and (stopping or not states) else "observe",
+            "agentsCovered": len(states),
+            "agentsBlocking": stopping,
+            # Ask / deny decisions apply to an agent on Watch as well.
+            "limits": sum(1 for d in decisions.list_all() if d.get("action") in ("ask", "deny")),
             "blocking": blocking,
             "total": len(engine.rules),
             "defaultMode": engine.default_mode,
@@ -1156,6 +1170,14 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"discovery failed: {type(exc).__name__}"}, status=500)
             return
 
+        if path == "/api/get-started":
+            try:
+                from prismor.runtime.suggestions import payload
+                self._send_json(payload(_SERVER_WORKSPACE or Path.cwd(), fresh=qstr("fresh") == "1"))
+            except Exception as exc:
+                self._send_json({"error": f"could not read this computer's agents: {type(exc).__name__}"}, status=500)
+            return
+
         if path == "/api/agents":
             try:
                 from prismor.runtime.agents import list_agents
@@ -1357,6 +1379,13 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
         # POST /api/vault {name, value, agents?} adds or replaces a secret;
         # /api/vault/agents {name, agents|null} changes who may use it;
         # /api/vault/remove {name} deletes it. Write-only: no value comes back.
+        # /api/vault/import-env adds the keys in this project's .env files that
+        # the vault does not hold; the path is the server's, never the caller's.
+        if path == "/api/vault/import-env":
+            from prismor.runtime.suggestions import import_env
+            self._send_json({"ok": True, "names": import_env(_SERVER_WORKSPACE or Path.cwd())})
+            return
+
         if path in ("/api/vault", "/api/vault/agents", "/api/vault/remove"):
             from prismor.runtime.cloaking import secrets_store
             try:
@@ -1544,7 +1573,7 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"invalid JSON: {exc}"}, status=400)
                 return
             try:
-                from prismor.runtime.agents import upsert_agent
+                from prismor.runtime.agents import set_agent_everywhere, upsert_agent
                 # Resolve the workspace from the server's perspective
                 workspace = _SERVER_WORKSPACE or Path.cwd()
                 # Map camelCase keys the UI sends to snake_case
@@ -1555,7 +1584,13 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                     fields["mode"] = body["mode"] or None
                 if "iam_profile" in body or "iamProfile" in body:
                     fields["iam_profile"] = body.get("iamProfile") or body.get("iam_profile") or None
-                control = upsert_agent(agent_name, workspace, **fields)
+                if fields.get("mode") not in (None, "observe", "enforce"):
+                    self._send_json({"error": "mode must be observe or enforce"}, status=400)
+                    return
+                # "device": every project on this computer. Without it only the
+                # folder the dashboard was started in.
+                save = set_agent_everywhere if body.get("scope") == "device" else upsert_agent
+                control = save(unquote(agent_name), workspace, **fields)
                 self._send_json({
                     "name": control.name,
                     "framework": control.framework,
