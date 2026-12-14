@@ -130,6 +130,13 @@ class RiskScorer:
                           else "adds an install script the previous release did not have")
                 add("new_install_script", 40, f"version {meta.version} ({va}d old) {change}")
 
+            # A release under a day old on a package under 30 days old: nobody
+            # has had time to look at either, so it blocks on its own.
+            # Established packages are left out because many publish daily.
+            if va is not None and va < 1 and meta.age_days is not None and meta.age_days < 30:
+                add("fresh_release_new_package", 60,
+                    f"version {meta.version} released under a day ago on a package under 30d old")
+
             if meta.not_found and not event.custom_registry:
                 # The install will fail, but an agent that guessed a name will
                 # keep guessing; a name that does not exist yet is exactly what
