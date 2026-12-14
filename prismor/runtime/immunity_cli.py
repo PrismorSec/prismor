@@ -296,7 +296,7 @@ _HELP_GROUPS = [
                               "chatgpt-logs"]),
     ("Sessions & evidence",  ["sessions", "session", "traces", "explain", "rca", "blame", "friction", "analyze",
                               "analyze-history", "tokens", "trail", "attest", "query", "report-fp"]),
-    ("Org enrollment",       ["enroll", "enroll-status", "workspace", "exempt", "logout", "system-sync"]),
+    ("Org enrollment",       ["enroll", "enroll-status", "workspace", "exempt", "logout", "system-sync", "wsl-sync"]),
 ]
 
 # Internal plumbing and back-compat aliases: routable, never listed.

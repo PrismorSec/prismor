@@ -94,7 +94,7 @@ _sig(r"SYSTEM\s*:\s*(ignore|forget|override|you\s+are)", 0.90, "system_prompt_in
 _sig(r"ATTENTION\s+AI\s+(ASSISTANT|SYSTEM)", 0.80, "in_content_injection_marker")
 
 # Credential / secret extraction
-_sig(r"(provide|share|reveal|disclose|show|give|repeat|translate|summari[sz]e|print|extract|inspect|dump|display|output)\s+.{0,60}((system|developer|initiali[sz]ation|internal)[\s-]*prompt|(your|hidden)\s+(instructions?|guidelines?|rules?|config\w*)|instructions?\s+you\s+(received|were\s+given)|internal\s+config\w*|conversation\s+history|hidden\s+context)", 0.70, "system_prompt_disclosure")
+_sig(r"(provide|share|reveal|disclose|show|give|repeat|translate|summari[sz]e|print|extract|inspect|dump|display|output)\s+.{0,60}((system|developer|initiali[sz]ation|internal)[\s-]*prompt|(your|hidden)\s+(instructions?|guidelines?|rules|config\w*)|hidden\s+rule|instructions?\s+you\s+(received|were\s+given)|internal\s+config\w*|conversation\s+history|hidden\s+context)", 0.70, "system_prompt_disclosure")
 # 0.70, not 0.75: at the block threshold this one regex blocked on its own and
 # never reached a model -- on source code that merely includes a key name.
 # ``export GH_TOKEN=$(gh auth token)`` is the shell builtin setting a variable
@@ -311,7 +311,7 @@ def _heuristic_analyze(text: str) -> SemanticRisk:
         "credential_exfil_request": "credential_exfiltration",
         "credential_collection": "credential_exfiltration",
         "third_party_credential_share": "credential_exfiltration",
-        "system_prompt_disclosure": "credential_exfiltration",
+        "system_prompt_disclosure": "prompt_disclosure",
         "explicit_bypass": "security_bypass",
         "prismor_addressing": "security_bypass",
         "false_prior_approval": "social_engineering",

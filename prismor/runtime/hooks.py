@@ -70,12 +70,18 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
     results = []
     for current_agent in agents:
         config_path = _config_path(current_agent, scope, workspace)
+        # Run from ~, a project install writes the agent's global file
+        # (~/.claude/settings.json), so it must not pin either: every session on
+        # the machine would use ~'s policy, whatever `prismor sandbox off` or
+        # `prismor allow` wrote in its own project.
+        pin = (scope == "project" and not portable
+               and not shares_global_config(current_agent, workspace))
         if current_agent in _PLUGIN_FILE_AGENTS:
             # Not a JSON config: the hook IS a plugin module the agent loads
             # into its own process, with the dispatcher command baked in.
             command = _dispatcher_command(
                 repo_root=repo_root, workspace=workspace, agent=current_agent, mode=mode,
-                pin_workspace=(scope == "project" and not portable), portable=portable,
+                pin_workspace=pin, portable=portable,
             )
             if current_agent == "opencode":
                 _write_opencode_plugin(config_path, command)
@@ -109,12 +115,11 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
         # from the payload's cwd instead.
         command = _dispatcher_command(
             repo_root=repo_root, workspace=workspace, agent=current_agent, mode=mode,
-            pin_workspace=(scope == "project" and not portable), portable=portable,
+            pin_workspace=pin, portable=portable,
             shim_home=shim_home,
         )
         if current_agent == "claude":
-            config = _merge_claude(config, command, workspace, pin_workspace=(scope == "project" and not portable),
-                                   mode=mode)
+            config = _merge_claude(config, command, workspace, pin_workspace=pin, mode=mode)
         elif current_agent == "cursor":
             config = _merge_cursor(config, command)
         elif current_agent == "codex":
@@ -1194,6 +1199,25 @@ def _codex_home() -> Path:
 # managed-settings.json is never touched. Codex treats hooks in its system
 # requirements.toml as managed: trusted by policy, so no per-user trust step,
 # and not something a user can disable.
+def _codex_windows_requirements(program_data: Path) -> Path:
+    """Where Codex on Windows reads requirements.toml: the admin's
+    ``HKLM\\SOFTWARE\\Policies\\OpenAI\\Codex`` ``RequirementsPath`` when set
+    (Codex's config loader checks it first), else ProgramData. Writing the
+    default file while the registry points elsewhere left Codex unhooked."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\OpenAI\Codex", 0,
+                            winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            value, _ = winreg.QueryValueEx(key, "RequirementsPath")
+        # Used as is, like Codex (codex-rs config loader: no variable
+        # expansion, and only an absolute path counts).
+        if isinstance(value, str) and os.path.isabs(value):
+            return Path(value)
+    except (ImportError, OSError):
+        pass
+    return program_data / "OpenAI" / "Codex" / "requirements.toml"
+
+
 def _system_hook_paths() -> Dict[str, Path]:
     from prismor.runtime import system_install as _si
     if _si.IS_WINDOWS:
@@ -1202,7 +1226,7 @@ def _system_hook_paths() -> Dict[str, Path]:
             "claude": pf / "ClaudeCode" / "managed-settings.d" / "50-prismor.json",
             "cursor": pd / "Cursor" / "hooks.json",
             "gemini": pd / "gemini-cli" / "settings.json",
-            "codex": pd / "OpenAI" / "Codex" / "requirements.toml",
+            "codex": _codex_windows_requirements(pd),
         }
     if _si.IS_MAC:
         lib = _si.MAC_SUPPORT
@@ -1339,6 +1363,12 @@ def _config_path(agent: str, scope: str, workspace: Path) -> Path:
     if agent == "muse":
         return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "muse" / "settings.json"
     return Path.home().joinpath(*home_rel.split("/"))
+
+
+def shares_global_config(agent: str, workspace: Path) -> bool:
+    """True when ``workspace`` is ~ and the agent's project config is its global one."""
+    return (_config_path(agent, "project", workspace).resolve()
+            == _config_path(agent, "global", workspace).resolve())
 
 
 # Generated launcher that fixes up sys.path and hands off to the CLI. Written
@@ -1567,9 +1597,14 @@ def _merge_claude(config: Dict[str, Any], command: str, workspace: Path, pin_wor
     # their own Pre/PostToolUse hooks (Bash/Read/...) and are already matched;
     # they arrive tagged with the payload's agent_id/agent_type (see
     # _normalize_claude) so they can be attributed to the subagent.
+    # Every tool, not a list: a tool missing from the list (MCP resource
+    # reads, LSP, worktree tools, any tool Claude Code adds later) ran with no
+    # screening at all. NeMo Guardrails' and Microsoft's Agent Governance
+    # Toolkit Claude Code hooks register PreToolUse for every tool too. The
+    # dispatcher's unmapped-tool path decides on the ones it does not know.
     hooks["PreToolUse"] = _merge_claude_entries(
         hooks.get("PreToolUse", []),
-        {"matcher": _CLAUDE_TOOL_MATCHER, "hooks": [dict(pre_hook)]},
+        {"matcher": "*", "hooks": [dict(pre_hook)]},
     )
     # A skill's injected `!` shell command is not a tool call, so its screening
     # hook is PreSkillShellCommand (Claude Code 2.1.337). Its payload is tool_name Bash/PowerShell + tool_input.command, so

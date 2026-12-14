@@ -200,7 +200,7 @@ def is_admin() -> bool:
     return is_system_managed() and is_elevated()
 
 
-def write_marker(*, mode: str, selected: int) -> Path:
+def write_marker(*, mode: str, selected: int, wsl: bool = True) -> Path:
     mkdir_public(SYSTEM_DIR)
     if IS_WINDOWS:
         lock_down(SYSTEM_DIR)  # ours even if it already existed
@@ -209,6 +209,9 @@ def write_marker(*, mode: str, selected: int) -> Path:
         "schema": _SCHEMA,
         "mode": mode,
         "enforced_rules": selected,
+        # Windows only: the "Prismor WSL Sync" task installs Prismor inside
+        # each running WSL2 distro (see prismor.runtime.wsl). False turns it off.
+        "wsl": wsl,
         "python": sys.executable,
         "prismor_version": _v,
         "installed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -370,7 +373,18 @@ def install_sync_schedule() -> str:
         subprocess.run(["schtasks", "/Create", "/TN", _TASK, "/SC", "MINUTE", "/MO", "1",
                         "/RU", "SYSTEM", "/RL", "HIGHEST", "/TR", tr, "/F"],
                        check=True, capture_output=True)
-        return f"scheduled task '{_TASK}' (every minute, as SYSTEM)"
+        done = f"scheduled task '{_TASK}' (every minute, as SYSTEM)"
+        # WSL distros belong to the signed-in user, so their coverage runs in
+        # that user's session, not as SYSTEM (see prismor.runtime.wsl).
+        from prismor.runtime import wsl
+        if (info() or {}).get("wsl", True) is not False:
+            try:
+                done += "; " + wsl.install_user_task(sys.executable)
+            except (OSError, subprocess.SubprocessError) as exc:
+                done += f"; WSL task not registered ({exc.__class__.__name__})"
+        else:
+            wsl.remove_user_task()
+        return done
     if IS_MAC:
         import plistlib
         _LAUNCHD_PLIST.write_bytes(plistlib.dumps({
@@ -400,6 +414,8 @@ def install_sync_schedule() -> str:
 def remove_sync_schedule() -> None:
     if IS_WINDOWS:
         subprocess.run(["schtasks", "/Delete", "/TN", _TASK, "/F"], capture_output=True)
+        from prismor.runtime import wsl
+        wsl.remove_user_task()
         return
     if IS_MAC:
         subprocess.run(["launchctl", "bootout", f"system/{_LAUNCHD}"], capture_output=True)

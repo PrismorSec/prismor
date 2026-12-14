@@ -102,6 +102,39 @@ class TestPolicyMapping(unittest.TestCase):
         self.assertIn(".claude", seen["protect"])
 
 
+class TestProbe(unittest.TestCase):
+    def test_probe_uses_the_flags_a_run_uses(self):
+        # A container can allow the namespaces and still refuse a new /proc.
+        def bwrap(argv, **_):
+            bad = "--proc" in argv
+            return mock.Mock(returncode=int(bad), stdout="",
+                             stderr="bwrap: Can't mount proc on /newroot/proc: Operation not permitted" if bad else "")
+        with mock.patch.object(sn.platform, "system", return_value="Linux"), \
+                mock.patch.object(sn.shutil, "which", return_value="/usr/bin/bwrap"), \
+                mock.patch.object(sn.subprocess, "run", bwrap):
+            st = sn.status()
+        self.assertFalse(st["ready"])
+        self.assertIn("systempaths=unconfined", st["error"])
+        argv = sn.bwrap_argv(Path("/tmp"), _cfg(), unshare_net=False)
+        self.assertEqual(tuple(argv[1:1 + len(sn._BASE_ARGS)]), sn._BASE_ARGS)
+
+
+class TestOpenRing(unittest.TestCase):
+    def test_open_network_sets_no_proxy(self):
+        # The proxy refused off-list hosts to tools that honour it, in the open ring.
+        seen = {}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(sn, "status", return_value={"ready": True, "engine": "bubblewrap"}), \
+                mock.patch.object(sn, "EgressProxy", side_effect=AssertionError("proxy started")), \
+                mock.patch.object(sn.subprocess, "run",
+                                  lambda argv, **kw: seen.update(kw["env"]) or mock.Mock(returncode=0)), \
+                mock.patch.dict(os.environ):
+            for key in [k for k in os.environ if k.lower().endswith("_proxy")]:
+                del os.environ[key]
+            self.assertEqual(sn.run("true", workspace=Path(d), cfg=_cfg(network="bridge")), 0)
+        self.assertEqual([k for k in seen if k.lower().endswith("_proxy")], [])
+
+
 class TestMissingProtected(unittest.TestCase):
     def setUp(self):
         self.ws = Path(os.path.realpath(tempfile.mkdtemp()))

@@ -105,6 +105,37 @@ load() {
 }
 loaded=""
 
+# Minted credentials (../mint.py): a placeholder with a recipe gets a fresh
+# credential for this command alone. Here, not in the hook: the checks above
+# have passed and nothing can refuse the command any more. The values land in
+# vault entries of their own (so the output scrubber masks them) and only the
+# entry names come back. No credential, no run.
+mint_ids="" mint_names=()
+if [[ -d "$SECRETS_DIR/.meta/mint" && "$cmd" == *"@@SECRET:"* ]]; then
+  _rest="$cmd"
+  while [[ "$_rest" =~ @@SECRET:([a-zA-Z0-9_-]+)@@ ]]; do
+    _n="${BASH_REMATCH[1]}"; _rest="${_rest#*"${BASH_REMATCH[0]}"}"
+    [[ -f "$SECRETS_DIR/.meta/mint/$_n" ]] && mint_names+=("$_n")
+  done
+fi
+if (( ${#mint_names[@]} )); then
+  _py="" _mint=""
+  { IFS= read -r _py; IFS= read -r _mint; } 2>/dev/null < "$SECRETS_DIR/.meta/mint-run"
+  if [[ ! -x "$_py" || ! -f "$_mint" ]]; then
+    echo "prismor cloak refused: no credential could be minted, Prismor has moved since it was set up (add the secret again with --from-ref)" >&2
+    exit 126
+  fi
+  _issued="$("$_py" -I "$_mint" issue "$SECRETS_DIR" "${mint_names[@]}" </dev/null)" || exit 126
+  while read -r _n _entry; do
+    if [[ "$_n" == id ]] && [[ "$_entry" != minted_* ]]; then mint_ids+=" $_entry"; continue; fi
+    var="${_n//_/__}"; var="_PRISMOR_SECRET_${var//-/_D}"
+    printf -v "$var" '%s' "$(cat "$SECRETS_DIR/$_entry")"
+    export -n "${var?}"
+    [[ -n "${!var}" ]] || { echo "prismor cloak refused: the minted credential is missing" >&2; exit 126; }
+    loaded+=" $var"
+  done <<<"$_issued"
+fi
+
 # Placeholder line of a heredoc body. $2=1: the heredoc was quoted, so the
 # literal text is escaped for the unquoted heredoc it is rewritten into.
 # Appends to $out directly: a $(...) subshell would lose what load() sets.
@@ -251,4 +282,16 @@ fi
 
 if [[ -n "$had_lc" ]]; then export LC_ALL="$saved_lc"; else unset LC_ALL; fi
 
-eval "$out"
+if [[ -z "$mint_ids" ]]; then
+  eval "$out"
+  exit
+fi
+# A subshell, so `exit` or `exec` in the command still comes back here to end
+# the credential. A signal kills the command, not this shell; after a SIGKILL
+# the credential dies at its own expiry.
+trap : HUP INT TERM
+( eval "$out" )
+status=$?
+# shellcheck disable=SC2086
+"$_py" -I "$_mint" revoke "$SECRETS_DIR" $mint_ids </dev/null
+exit "$status"

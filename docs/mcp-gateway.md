@@ -167,6 +167,18 @@ agent probing for denied tools shows up in the console. Observe mode hides
 nothing (except tools a server entry's tool selection leaves out, below).
 The gateway also passes each call's arguments to `when:` rules as `args.*`.
 
+### Cloaked secrets in headers
+
+A `headers` value of an HTTP server can name a [cloaked secret](sweep-and-cloak.md)
+by its placeholder, so no token sits in the config. The gateway fills it in for
+each request, after the secret's agent list and host binding have passed, and
+masks it in the reply. With a [minted reference](sweep-and-cloak.md#minted-per-command)
+every request, `initialize` and `tools/list` included, gets a credential of its
+own. That is up to two more provider calls per request, which count against its
+rate limits, and a server that ties a session to the token that opened it may
+refuse the next request. A placeholder that is not registered fails the request. `env` values of
+stdio servers are not filled in.
+
 ### Exposing only some of a server's tools
 
 A server entry can name the tools the gateway exposes, by the names the server

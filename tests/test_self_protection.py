@@ -104,6 +104,7 @@ BLOCKED_COMMANDS = [
     "cd /x && prismor cloak add k --from-ref agentcore://us-east-1/cli/openai",
     "python3 -m prismor.runtime.cli cloak add k --from-ref okta-pam://t/g/p/s",
     "bash -c 'prismor cloak add k --from-ref op://v/i/f'",
+    "prismor cloak add k --from-ref 'aws-sts://us-east-1/arn:aws:iam::123456789012:role/admin'",
     "echo '{}' > ~/.prismor/secret-sources.json",
 ]
 
@@ -228,6 +229,8 @@ class TestSelfProtectionCannotBeSwitchedOff(unittest.TestCase):
         self.assertIsNotNone(should_block(findings, {**PRE, "type": "shell"}))
 
     def test_device_mode_observe_cannot_downgrade_self_protection(self):
+        # The finding only. Whether the hook then denies the call depends on the
+        # install and enrollment: see test_hook_verdict_matrix.py.
         eng = _engine(
             'version: "1.0"\nsettings:\n  device_mode: observe\n  default_mode: observe\n'
         )

@@ -2,11 +2,16 @@
 # system install has drifted: marker or a hook config missing, or a hook
 # config no longer pointing at Prismor.
 $sys = Join-Path $env:ProgramData "Prismor"
+# Codex reads requirements.toml from HKLM RequirementsPath when set (an
+# absolute path, used as is), else ProgramData; setup --system writes there.
+$codexReq = Join-Path $env:ProgramData "OpenAI\Codex\requirements.toml"
+$reqPath = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Policies\OpenAI\Codex" -Name RequirementsPath -ErrorAction SilentlyContinue).RequirementsPath
+if ($reqPath -and [System.IO.Path]::IsPathRooted($reqPath)) { $codexReq = $reqPath }
 $checks = @(
     (Join-Path $sys "system.json"),
     (Join-Path $sys "hook-dispatch.py"),
     (Join-Path $env:ProgramFiles "ClaudeCode\managed-settings.d\50-prismor.json"),
-    (Join-Path $env:ProgramData "OpenAI\Codex\requirements.toml")
+    $codexReq
 )
 foreach ($f in $checks) {
     if (-not (Test-Path $f)) { Write-Output "missing: $f"; exit 1 }

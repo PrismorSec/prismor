@@ -116,6 +116,7 @@ prismor
     ├─ enroll <token>         Enroll this machine against your org's control plane
     ├─ enroll-status          Show enrollment + applied policy version
     ├─ system-sync            System install: pull org policy, upload every user's telemetry (timer)
+    ├─ wsl-sync               Windows system install: install Prismor inside running WSL2 distros (task)
     ├─ workspace <action>     Show/set whether this workspace is org-managed or personal
     ├─ exempt <action>        Request an admin exemption for this repo
     ├─ report-fp <event-id>   Ask a reviewer to check a block as a false positive
@@ -190,7 +191,7 @@ installs with nothing blocking and tells you so.
 
 Two things the selection does not reach:
 
-- **Prismor's self-protection rules** always block. They are what stops the
+- **Prismor's self-protection rules** block here whatever you select. They are what stops the
   agent editing the choices above, so offering them as a checkbox would make
   every other checkbox decorative.
 - **Org-managed workspaces** keep the full safety floor. `selection: explicit`
@@ -229,8 +230,9 @@ ordinary developer commands through each compiled mode and pins the declared
 | **Friction** | 9% | 9% | 90% |
 | **Intended for** | daily development | trusted internal repos | regulated / PII |
 
-Prismor's self-protection rules always enforce in every mode — a mode cannot be
-used as cover for disabling Prismor.
+No mode turns off Prismor's self-protection rules, so a mode cannot be used as
+cover for disabling Prismor. Like every rule, they only report on an observe
+install of a machine that is not enrolled.
 
 **Axis by axis**
 
@@ -616,6 +618,7 @@ Deep dive: [Learning](learning.md).
 | `prismor enroll <token>` | `--token`, `--token-file`, `--label`, `--api-base` | Exchange a single-use org token (minted in the dashboard) for this machine's device identity; pulls the signed org policy. `--token-file` (or `$PRISMOR_ENROLL_TOKEN`) keeps a fleet token out of `ps` and shell history. |
 | `prismor enroll-status` | — | Show enrollment state, device label, and the applied policy version. Exits 1 when the machine is not enrolled or its key was revoked or refused, so an MDM compliance script can use it; an unreachable control plane still exits 0. |
 | `prismor system-sync` | `--quiet` | System installs only (admin): pull the org policy and upload every user's spooled telemetry with the machine's device key. Run every minute by the timer the system installer sets up; you rarely run it by hand. See [System install](system-install.md#the-device-key-and-system-sync). |
+| `prismor wsl-sync` | `--force`, `--json`, `--quiet` | Windows system installs only, run as the signed-in user: install or repair Prismor inside each running WSL2 distro (`wsl -u root`), skipping WSL1 and container-engine distros. Run every 10 minutes by the `Prismor WSL Sync` task. See [System install](system-install.md#wsl-windows). |
 | `prismor workspace [managed\|personal\|auto]` | — | With no argument, shows whether this workspace is org-managed (org policy + telemetry) or personal (local-only). Pass `managed`/`personal`/`auto` to set it. Org-claimed repos can't be downgraded, and `personal` is ignored entirely when the org policy sets `allow_personal_workspaces: false`. |
 | `prismor exempt request` | `--reason` | Ask an org admin to relax specific non-floor rules for this repo; served back in the signed policy. |
 | `prismor report-fp <event-id>` | `--reason` | Report a block as a likely false positive. Only asks: a reviewer labels it on the console, nothing is unblocked. |

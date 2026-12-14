@@ -1370,7 +1370,7 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                         self._send_json({"error": f"no secret named {name}"}, status=404)
                         return
                 elif path == "/api/vault/agents":
-                    if not (secrets_store.secrets_dir() / secrets_store._validate_name(name)).is_file():
+                    if not secrets_store.is_registered(secrets_store._validate_name(name)):
                         self._send_json({"error": f"no secret named {name}"}, status=404)
                         return
                     secrets_store.set_agents(name, agents)

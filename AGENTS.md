@@ -193,6 +193,7 @@ The cloaking subsystem in [`prismor/runtime/cloaking/`](./prismor/runtime/cloaki
 |------|---------|
 | `prismor/runtime/cloaking/installer.py` | Merges hooks into `.claude/settings.json` with a marker-based clean uninstall |
 | `prismor/runtime/cloaking/secrets_store.py` | add/list/remove operations on `$PRISMOR_SECRETS_DIR` (default `~/.prismor/secrets`) with `0700`/`0600` perms |
+| `prismor/runtime/cloaking/mint.py` | `cloak add --from-ref aws-sts:// / github-app:// / vault-lease://` — one short-lived credential per command or MCP request, minted after every gate has passed and revoked when the call ends. Must fail closed, and never print a value |
 | `prismor/runtime/cloaking/hooks/decloak.sh` | PreToolUse:Bash — substitutes `@@SECRET:name@@` + wraps with `sed` to scrub stdout |
 | `prismor/runtime/cloaking/hooks/recloak-mcp.sh` | PostToolUse:mcp__.* — scrubs real values from MCP responses |
 | `prismor/runtime/cloaking/hooks/userprompt-guard.sh` | UserPromptSubmit soft-block — detects pasted secrets, auto-cloaks, asks user to resubmit |

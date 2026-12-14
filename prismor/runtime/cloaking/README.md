@@ -151,6 +151,20 @@ prismor cloak run -- curl https://api.example.com -H "Authorization: Bearer @@SE
 
 Secrets live under `$PRISMOR_HOME/secrets/` (default `~/.prismor/secrets/`) with the directory at `0700` and each file at `0600`. The directory should be **excluded from backups and sync** (Time Machine, iCloud, Dropbox). Override the location with `PRISMOR_SECRETS_DIR`.
 
+### Minted credentials (`mint.py`)
+
+A placeholder can have a recipe under `.meta/mint/` instead of a value
+(`prismor cloak add NAME --from-ref aws-sts://… | github-app://… | vault-lease://…`).
+`decloak-exec.sh` then mints a credential for that command, after the agent list
+and host binding have passed, and revokes it when the command ends. No mint, no
+run.
+
+Every mint gets a vault entry of its own, `minted_<name>_<id>`, so the scrubbers
+and guards mask it with no code of their own, and a value stashed in one call
+is still masked in the next. Its agent list is empty, so no placeholder can
+name it. The entry is dropped once the credential is dead. See
+[docs/sweep-and-cloak.md](../../../docs/sweep-and-cloak.md#minted-per-command).
+
 ### Writing the literal placeholder syntax (escape form)
 
 `decloak.sh` runs over the whole Bash command string and fails closed on any
@@ -301,6 +315,7 @@ prismor/runtime/cloaking/
 ├── __init__.py             # public API re-exports
 ├── installer.py            # install/uninstall settings.json merger
 ├── secrets_store.py        # add/list/remove operations on $PRISMOR_SECRETS_DIR
+├── mint.py                 # short-lived credential per command or MCP request
 ├── env_guard.py            # unimported-entry check shared with env-guard.sh
 ├── patterns.py             # built-in + custom detection-pattern management
 ├── builtin_patterns.txt    # single source of truth for detection regexes

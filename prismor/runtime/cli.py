@@ -64,7 +64,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 if __package__ in {None, ""}:
     # Run as a standalone script (prismor/runtime/cli.py): put the repo root
@@ -783,6 +783,39 @@ def _cmd_enroll(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     except Exception:
         pass
     return
+
+
+def _cmd_wsl_sync(args: argparse.Namespace, **_: Any) -> Any:
+    """Cover the signed-in user's WSL2 distros from a Windows system install.
+    Run by the "Prismor WSL Sync" task as that user (distros are per user)."""
+    from prismor.runtime import system_install as _sys, wsl as _wsl
+    from prismor.runtime.store import prismor_home
+    if not _sys.IS_WINDOWS or not _sys.is_system_managed():
+        sys.stderr.write("prismor wsl-sync runs on a Windows machine with a system install "
+                         "(prismor setup --system).\n")
+        raise SystemExit(1)
+    report = _wsl.provision_all(system_dir=_sys.system_dir(), marker=_sys.info() or {},
+                                state_path=prismor_home() / "wsl.json",
+                                force=bool(getattr(args, "force", False)),
+                                bundle=_wsl.bundle_path())
+    if report is None:
+        if not getattr(args, "quiet", False):
+            print("WSL coverage is off (setup --no-wsl)" if (_sys.info() or {}).get("wsl") is False
+                  else "not due yet (every 10 minutes); --force to run now")
+        return
+    if _wsl.claude_inherits_windows():
+        sys.stderr.write("prismor wsl-sync: wslInheritsWindowsSettings is set in this machine's Claude "
+                         "Code policy, so Claude Code in WSL ignores the distro's hooks and runs the "
+                         "Windows hook command, which cannot start there.\n")
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    elif not getattr(args, "quiet", False):
+        for d in report["distros"]:
+            print(f"{d['distro']:<24} {d['status']}" + (f"  ({d['detail']})" if d.get("detail") else ""))
+            if d.get("unhooked"):
+                print(f"{'':<24} no Prismor hook for: {', '.join(d['unhooked'])}")
+        if not report["distros"]:
+            print("no running WSL distros")
 
 
 def _cmd_system_sync(args: argparse.Namespace, **_: Any) -> Any:
@@ -2134,11 +2167,28 @@ def _cmd_hook_dispatch(args: argparse.Namespace, workspace: Path, repo_root: Pat
 
 # ── sandbox ────────────────────────────────────────────────────────
 def _cmd_sandbox(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    import shlex
     from prismor.runtime import sandbox as _sandbox
     engine = PolicyEngine(workspace=workspace)
     cfg = _sandbox.effective_config(getattr(engine, "sandbox_config", {}))
     subcmd = getattr(args, "sandbox_command", None) or "status"
     _engine_names = {"seatbelt": "Seatbelt (macOS)", "bubblewrap": "bubblewrap (Linux)"}
+
+    def _short(path: Any) -> str:
+        return str(path).replace(str(Path.home()), "~", 1)
+
+    def _pin_note() -> None:
+        pin = _sandbox.claude_pin(workspace)
+        if pin:
+            from prismor.runtime.hooks import hook_mode
+            scope = "user" if pin[1].parent.parent == Path.home() else "project"
+            mode = hook_mode("claude", "global" if scope == "user" else scope, workspace)
+            print(_color(f"  Claude Code sessions here do not use this setting: {_short(pin[1])} pins them "
+                         f"to {_short(pin[0])} (env.PRISMOR_WORKSPACE).\n"
+                         f"  Change it there:  prismor sandbox --workspace {shlex.quote(pin[0])} {'on' if subcmd == 'on' else 'off'}\n"
+                         "  Or reinstall the hook, so each session uses its own folder:  prismor install-hooks "
+                         f"--agent claude --scope {scope} --mode {mode if mode in ('observe', 'enforce') else 'enforce'}",
+                         _YELLOW))
 
     if subcmd in ("run", "try"):
         # `run` is what the hook rewrite calls: the command arrives on fd 3
@@ -2147,7 +2197,6 @@ def _cmd_sandbox(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         if pieces[:1] == ["--"]:
             pieces = pieces[1:]
         if pieces:
-            import shlex
             cmd = pieces[0] if len(pieces) == 1 else shlex.join(pieces)
         else:
             cmd = _sandbox.read_command_fd()
@@ -2179,13 +2228,22 @@ def _cmd_sandbox(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
             print(json.dumps(report, indent=2))
             return
         ctl = report["controls"]
-        colour = {"enforced": _GREEN, "open": _YELLOW, "unavailable": _RED}
+        colour = {"enforced": _GREEN, "open": _YELLOW, "unavailable": _RED,
+                  "off": _YELLOW, "observe": _YELLOW}
+        # Off or observe: the limits are what enforce would apply, not what happens now.
+        would = "" if _sandbox.enforcing(cfg) else "when enforced, "
         on = (f"on ({report['mode']})" if report["enabled"] else "off")
         print()
         print(f"  {_color('PRISMOR', _BOLD)}  sandbox status")
         print(f"  {_color('─' * 50, _DIM)}")
         print()
+        print(f"  {_color('Workspace:', _GREEN)}    {_short(workspace)}")
         print(f"  {_color('Sandbox:', _GREEN)}      {on}")
+        print(f"  {_color('Policy:', _GREEN)}       {_policy_layers(engine, workspace)}")
+        if engine.project_policy_ignored:
+            print(_color(f"                {_short(engine.project_policy_ignored)} is ignored: this is a system "
+                         "install, and its policy does not set settings.allow_project_policy", _YELLOW))
+        _pin_note()
         if report["nested"]:
             print(f"  {_color('Engine:', _YELLOW)}       not used: this runs inside an outer sandbox")
             if report["enabled"] and report["mode"] == "enforce":
@@ -2208,10 +2266,10 @@ def _cmd_sandbox(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         writes = ("tmp only" if report["workspace_mount"] == "ro"
                   else "project, tmp, package caches")
         extra = f" + {', '.join(report['writable'])}" if report["writable"] else ""
-        print(f"  {_color('Files:', colour[ctl['files']])}        {ctl['files']} — writes: {writes}{extra}")
+        print(f"  {_color('Files:', colour[ctl['files']])}        {ctl['files']} — {would}writes: {writes}{extra}")
         hidden = f" + {', '.join(report['hide'])}" if report["hide"] else ""
         print(f"  {_color('Credentials:', colour[ctl['credentials']])}  {ctl['credentials']} — "
-              f"cloud, registry and Prismor key stores hidden{hidden}")
+              f"{would}cloud, registry and Prismor key stores hidden{hidden}")
         net = report["network"]
         if net == "proxy":
             if not report["egress_allowlist"]:
@@ -2226,7 +2284,7 @@ def _cmd_sandbox(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
             net_line = f"HTTP(S) through the proxy ({allow})" + (f"; direct ports {ports}" if ports else "")
         else:
             net_line = {"none": "no network", "open": "open, not restricted"}[net]
-        print(f"  {_color('Network:', colour[ctl['network']])}      {ctl['network']} — {net_line}")
+        print(f"  {_color('Network:', colour[ctl['network']])}      {ctl['network']} — {would}{net_line}")
         if report["legacy_keys"]:
             print(_color(f"  Ignored:      {', '.join(report['legacy_keys'])} "
                          "(Docker-only settings, no longer used)", _DIM))
@@ -2252,13 +2310,44 @@ def _cmd_sandbox(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
                     "prismor sandbox off needs a terminal. Run it yourself, not through an "
                     "agent (or open a window first with `prismor unlock`).\n")
                 raise SystemExit(2)
+        from prismor.runtime.egress_cli import _policy_path
+        _file = _policy_path(workspace)
+        _before = _file.read_bytes() if _file.exists() else None
         path = _sandbox.set_enabled(workspace, want)
+        # This file is one layer. A system install or the org's signed policy can
+        # decide the sandbox instead, and then "sandbox on" here means nothing.
+        after = PolicyEngine(workspace=workspace)
+        if _sandbox.enforcing(_sandbox.effective_config(after.sandbox_config)) != want:
+            if _before is None:
+                _file.unlink()
+            else:
+                _file.write_bytes(_before)
+            if after.project_policy_ignored:
+                from prismor.runtime import system_install
+                why = ("this is a system install, and it ignores project policy files. An admin can set "
+                       f"settings.sandbox in {system_install.policy_home() / 'policy.yaml'}, or set "
+                       "settings.allow_project_policy: true there to let projects choose")
+            elif after.remote_policy_meta:
+                why = "your organization's policy sets the sandbox for this workspace. Ask an admin to change it"
+            else:
+                why = "another policy layer sets it"
+            sys.stderr.write(f"prismor sandbox {subcmd}: no effect in {_short(workspace)}, so nothing was "
+                             f"changed: {why}.\n  Policy in effect: {_policy_layers(after, workspace)}\n")
+            raise SystemExit(1)
         # The hook keeps this in step on every call; doing it here too makes
         # the next command sandboxed rather than the one after.
         _sandbox.set_index_entry(str(workspace), _sandbox.runner(workspace)
                                  if want and _sandbox.decloak_wraps(str(workspace)) else None)
         state = _color("on", _GREEN) if want else _color("off", _YELLOW)
-        print(f"sandbox {state}  ({path})")
+        print(f"sandbox {state} for {_short(workspace)}  ({path})")
+        if workspace.resolve() == Path.home().resolve():
+            print(_color("  this is your user policy: it applies in every folder that has no sandbox "
+                         "setting of its own", _DIM))
+        elif not want and _sandbox.enforcing(_sandbox.effective_config(
+                PolicyEngine(workspace=Path.home()).sandbox_config)):
+            print(_color("  this folder only: your user policy keeps it on elsewhere. To turn that off too:  "
+                         "prismor sandbox --workspace ~ off", _DIM))
+        _pin_note()
         if not want:
             print(_color("commands now run unconfined. Policy screening, egress "
                          "and cloaking are unaffected.", _DIM))
@@ -2304,6 +2393,7 @@ def _cmd_setup(args: argparse.Namespace, repo_root: Path, **_: Any) -> Any:
             agents=[a.strip() for a in agents_str.split(",")] if agents_str else None,
             enforce_rules=[r.strip() for r in rules_str.split(",") if r.strip()] if rules_str else None,
             recommended=bool(getattr(args, "recommended", False)),
+            wsl=getattr(args, "wsl", None),
         )
         return
     scope = getattr(args, "scope", None) or os.environ.get("PRISMOR_SCOPE", "project")
@@ -2819,6 +2909,18 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
             if args.value_file:
                 sys.stderr.write("error: --from-ref cannot be combined with --from-file\n")
                 raise SystemExit(1)
+            from prismor.runtime.cloaking import mint
+            if mint.is_mint_ref(args.ref):
+                try:
+                    names = mint.add(name, args.ref)
+                except (SourceError, ValueError) as exc:
+                    sys.stderr.write(f"error: {exc}\n")
+                    raise SystemExit(1)
+                print("Registered. Each command that names one of these gets its own short-lived credential:")
+                for n in names:
+                    print(f"  {_color(f'@@SECRET:{n}@@', _CYAN)}")
+                    _save_hosts(n, args.hosts)
+                return
             try:
                 path = add_from_ref(name, args.ref)
             except (SourceError, ValueError) as exc:
@@ -2869,7 +2971,8 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
             print(f"@@SECRET:{name}@@ may be sent to: {', '.join(hosts)}" if hosts
                   else f"@@SECRET:{name}@@ is not bound: any command may use it")
             return
-        if not (secrets_dir() / name).is_file():
+        from prismor.runtime.cloaking.secrets_store import is_registered
+        if not is_registered(name):
             sys.stderr.write(f"error: no secret named {name!r}\n")
             raise SystemExit(1)
         if str(load_sources().get(name, {}).get("ref", "")).startswith("prismor://"):
@@ -2888,9 +2991,17 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         return
 
     if sub == "list":
-        secrets = list_secrets()
+        from prismor.runtime.cloaking import mint
+        secrets, minted = list_secrets(), mint.recipes()
+        if minted:
+            print("Minted for each command that uses them (no value is stored):")
+            print()
+            for n, r in minted.items():
+                print(f"  @@SECRET:{n}@@  (from {r['ref']})")
+            print()
         if not secrets:
-            print(f"No secrets registered at {secrets_dir()}")
+            if not minted:
+                print(f"No secrets registered at {secrets_dir()}")
             return
         from prismor.runtime.cloaking.sources import load_sources
         sources = load_sources()
@@ -2960,17 +3071,21 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         if str(load_sources().get(args.name, {}).get("ref", "")).startswith("prismor://"):
             print(f"@@SECRET:{args.name}@@ comes from your org vault. It comes back on the next sync "
                   "unless an admin removes your access in the console.")
+        from prismor.runtime.cloaking import mint
         try:
             removed = remove_secret(args.name)
+            minted = mint.remove(args.name)  # every field of a minted credential
         except ValueError as exc:
             sys.stderr.write(f"error: {exc}\n")
             raise SystemExit(1)
         forget(args.name)
         from prismor.runtime.cloaking import bindings
-        if args.name in bindings.load(secrets_dir()):
-            bindings.save(secrets_dir(), args.name, None)
-        if removed:
-            print(f"Removed @@SECRET:{args.name}@@")
+        gone = minted or [args.name]
+        for n in gone:
+            if n in bindings.load(secrets_dir()):
+                bindings.save(secrets_dir(), n, None)
+        if removed or minted:
+            print("Removed " + ", ".join(f"@@SECRET:{n}@@" for n in gone))
         else:
             print(f"No secret named {args.name!r}")
         return
@@ -3619,6 +3734,7 @@ _COMMANDS: Dict[str, Any] = {
     "login": _cmd_login,
     "enroll": _cmd_enroll,
     "system-sync": _cmd_system_sync,
+    "wsl-sync": _cmd_wsl_sync,
     "enroll-status": _cmd_enroll_status,
     "doctor": _cmd_doctor,
     "trail": _cmd_trail,
@@ -4782,6 +4898,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="System install: pull org policy and upload every user's telemetry (admin; runs on a timer)")
     sync_p.add_argument("--quiet", action="store_true", help="Print only errors (for the timer)")
 
+    wsl_p = subparsers.add_parser(
+        "wsl-sync",
+        help="Windows system install: install or repair Prismor inside the signed-in user's running "
+             "WSL2 distros (run every 10 minutes by the 'Prismor WSL Sync' task)",
+    )
+    wsl_p.add_argument("--force", action="store_true", help="Run now instead of waiting 10 minutes since the last pass")
+    wsl_p.add_argument("--json", action="store_true", help="Print the per-distro report as JSON")
+    wsl_p.add_argument("--quiet", action="store_true", help="Print only warnings (for the task)")
+
     doctor_parser = subparsers.add_parser(
         "doctor",
         help="Health-check every runtime subsystem: hooks, policy, remote policy signature, enrollment, telemetry sink, chain state",
@@ -4911,7 +5036,11 @@ def build_parser() -> argparse.ArgumentParser:
                             "vault://mount/path[#field] or openbao://… (HashiCorp Vault / OpenBao KV), "
                             "infisical://project_id/env[/folder]/NAME (Infisical), "
                             "aws-sm://region/secret_id[#field] (AWS Secrets Manager). "
-                            "Only the reference is kept; `prismor cloak sync` fetches it again")
+                            "Only the reference is kept; `prismor cloak sync` fetches it again. "
+                            "Or a credential minted for each command and revoked after it: "
+                            "aws-sts://region/role_arn, "
+                            "github-app://app_id/installation_id?key=NAME&permissions=contents:read&repos=a,b, "
+                            "vault-lease://mount/path (Vault dynamic secrets)")
     t_add.add_argument("--host", dest="hosts", action="append", metavar="HOST",
                        help="Only send this secret to HOST (repeatable; *.example.com for subdomains). "
                             "A bound secret is decloaked only into a curl/wget/http/xh call to these hosts")
@@ -5147,6 +5276,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Machine-wide install for every user (Linux, run as root; for MDM / config "
              "management). Hooks go where each agent reads admin policy, and policy, pause "
              "and unlock become root-only. Takes --mode/--recommended/--enforce-rules/--agents",
+    )
+    # Two flags, not BooleanOptionalAction: that needs Python 3.9.
+    setup_parser.add_argument(
+        "--wsl", dest="wsl", action="store_const", const=True, default=None,
+        help="With --system on Windows: install Prismor inside each running WSL2 distro "
+             "(the default; system-sync re-checks every 10 minutes)",
+    )
+    setup_parser.add_argument(
+        "--no-wsl", dest="wsl", action="store_const", const=False,
+        help="With --system on Windows: leave WSL distros alone. A re-run of setup keeps "
+             "whichever of --wsl/--no-wsl was last given",
     )
     setup_parser.add_argument(
         "--enforce-rules",
@@ -5561,8 +5701,11 @@ def _warn_other_scope_hooks(workspace: Path, scope: str, agents: List[str], *, i
     the OTHER scope: both dispatch, so an install doubles screening and an
     uninstall leaves screening on."""
     from prismor.runtime.hooks import hook_installed as _hook_installed
+    from prismor.runtime.hooks import shares_global_config as _shares_global_config
     other = "project" if scope != "project" else "global"
-    still = [a for a in agents if _hook_installed(a, other, workspace)]
+    # In ~ both scopes are one file: "remove one" would remove the only hook.
+    still = [a for a in agents if _hook_installed(a, other, workspace)
+             and (scope == "system" or not _shares_global_config(a, workspace))]
     if not still:
         return
     if installed:
@@ -5628,6 +5771,12 @@ def _warn_enrolled_self_heal(workspace: Path, scope: str, agents: List[str]) -> 
         "global hooks on the next policy refresh triggered by another hooked agent or running session."
     )
     print(f"    To keep hooks removed, un-enroll first:  {_color('prismor logout', _CYAN)}\n")
+
+
+def _hooked_twice(project: Iterable[str], global_: Iterable[str], workspace: Path) -> List[str]:
+    """Agents hooked at both scopes. In ~ both can be one file, hooked once."""
+    from prismor.runtime.hooks import shares_global_config
+    return sorted(a for a in set(project) & set(global_) if not shares_global_config(a, workspace))
 
 
 def _hooks_by_scope(workspace: Path, checks: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Dict[str, Optional[str]]]:
@@ -6184,7 +6333,7 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
             _parts.append(f"project: {', '.join(_hooked['project'])}")
         if _hooked["global"]:
             _parts.append(f"global: {', '.join(_hooked['global'])}")
-        _dup = sorted(set(_hooked["project"]) & set(_hooked["global"]))
+        _dup = _hooked_twice(_hooked["project"], _hooked["global"], workspace)
         if _dup:
             add("warn", "hooks", f"{' · '.join(_parts)} — {', '.join(_dup)} at both scopes (double dispatch); "
                                  f"remove one with prismor uninstall-hooks --scope project|global")
@@ -6606,7 +6755,7 @@ def _print_status_overview(workspace: Path) -> None:
             _cp_line = copilot_trust_line(workspace)
             if _cp_line:
                 print(f"  {_color('Copilot:', _YELLOW)}     {_cp_line}")
-        _both = sorted(set(hooks_by_scope["project"]) & set(hooks_by_scope["global"]))
+        _both = _hooked_twice(hooks_by_scope["project"], hooks_by_scope["global"], workspace)
         if _both:
             print(f"  {_color('Note:', _YELLOW)}        {', '.join(_both)} hooked at both scopes — each tool call is "
                   f"screened twice. Remove one: prismor uninstall-hooks --agent {_both[0]} --scope project|global")

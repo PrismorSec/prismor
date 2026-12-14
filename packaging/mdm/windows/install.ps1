@@ -6,13 +6,16 @@
 #
 # -Mode enforce|observe   -Rules id1,id2 (default: the recommended set)
 # -ApiBase https://...    -Label <device label> (default: computer name)
+# -NoWsl: don't install Prismor inside running WSL2 distros (on by default;
+#         the "Prismor WSL Sync" task re-checks every 10 minutes as the signed-in user)
 param(
     [string]$Token = "",
     [string]$Mode = "enforce",
     [string]$Rules = "",
     [string]$ApiBase = "",
     [string]$Label = "",
-    [switch]$Discover
+    [switch]$Discover,
+    [switch]$NoWsl
 )
 $ErrorActionPreference = "Stop"
 
@@ -48,12 +51,25 @@ try {
         [Environment]::SetEnvironmentVariable("Path", "$machinePath;$root\bin", "Machine")
     }
 
+    # The Linux runtime "Prismor WSL Sync" copies into each running WSL2
+    # distro, so a distro needs no python3-venv or PyPI access of its own.
+    # Packages built with --no-wsl carry none; pip in the distro is the fallback.
+    $wslDir = Join-Path $root "wsl"
+    $bundle = Join-Path $PSScriptRoot "wsl\prismor-linux-x86_64.tar.gz"
+    if ((Test-Path $bundle) -and -not $NoWsl) {
+        New-Item -ItemType Directory -Force $wslDir | Out-Null
+        Copy-Item $bundle (Join-Path $wslDir "prismor-linux-x86_64.tar.gz") -Force
+    } elseif (Test-Path $wslDir) {
+        Remove-Item -Recurse -Force $wslDir
+    }
+
     $py = Join-Path $cur "python.exe"
     $env:PRISMOR_NO_UPDATE_CHECK = "1"
     # [string[]], not a bare assignment: PowerShell unwraps a one-element array
     # to a string, and splatting a string passes it one character at a time.
     [string[]]$sel = @()
     if ($Mode -ne "observe") { $sel = if ($Rules) { @("--enforce-rules", $Rules) } else { @("--recommended") } }
+    if ($NoWsl) { $sel += @("--no-wsl") }
     # `$null |`: no Prismor command may wait on stdin under an MDM agent.
     $null | & $py -m prismor.runtime.immunity_cli setup --system --mode $Mode @sel
     if ($LASTEXITCODE -ne 0) { throw "prismor setup --system failed ($LASTEXITCODE)" }

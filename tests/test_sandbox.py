@@ -595,6 +595,13 @@ class TestCli(unittest.TestCase):
         self.assertEqual(report["legacy_keys"], ["image"])
         self.assertIn(report["controls"]["network"], ("enforced", "unavailable"))
 
+    def test_status_claims_nothing_when_off_or_observing(self):
+        for state, cfg in (("off", {"enabled": False}), ("observe", {"enabled": True, "mode": "observe"})):
+            for net in ("proxy", "open"):
+                with mock.patch.object(sandbox, "_inside_sandbox", return_value=False):
+                    report = sandbox.status_report(dict(cfg, network=net))
+                self.assertEqual(set(report["controls"].values()), {state})
+
 
 def _cli(ws: Path, *args, home: Path = None):
     env = dict(os.environ, PYTHONPATH=str(REPO))

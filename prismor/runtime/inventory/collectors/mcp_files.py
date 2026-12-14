@@ -111,6 +111,13 @@ def _env_names(cfg: Dict[str, Any]) -> List[str]:
 def servers_from_mapping(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Pull server entries out of an MCP JSON object. Values of env/headers are dropped."""
     blocks = [data[k] for k in ("mcpServers", "mcp_servers", "servers") if isinstance(data.get(k), dict)]
+    # Claude Code's default (local) scope: ~/.claude.json keeps each project's
+    # servers under projects.<path>.mcpServers (code.claude.com/docs/en/mcp;
+    # Snyk agent-scan reads the same block). `claude mcp add` writes there.
+    projects = data.get("projects")
+    if isinstance(projects, dict):
+        blocks += [proj["mcpServers"] for proj in projects.values()
+                   if isinstance(proj, dict) and isinstance(proj.get("mcpServers"), dict)]
     out: List[Dict[str, Any]] = []
     for name, cfg in (item for block in blocks for item in block.items()):
         if not isinstance(cfg, dict):

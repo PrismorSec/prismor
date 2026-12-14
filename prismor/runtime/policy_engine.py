@@ -180,6 +180,7 @@ _SHELL_SYNTAX_RULE_IDS = frozenset({
     "remote-execution",
     "rce-canary",
     "git-remote-hijack",
+    "nudge-git-force-push",
     "git-branch-force-delete",
     "git-clean-force",
     "git-reset-hard",
@@ -418,6 +419,7 @@ _EVENT_SOURCE: Dict[str, str] = {
 # credential exfiltration. The prismor-web dashboard maps older titles the same way.
 _SEMANTIC_LABELS = {
     "credential_exfiltration": "Credential exfiltration",
+    "prompt_disclosure": "Prompt disclosure",
     "security_bypass": "Security bypass",
     "privilege_escalation": "Privilege escalation",
     "social_engineering": "Social engineering",
@@ -3039,7 +3041,13 @@ class PolicyEngine:
                     # every rewrite: nothing left means only data matched.
                     # Self-protection rules stay out: their paths are files a
                     # Python script really opens.
-                    if (not context_inert and _shell_syntax_rule(rule.id)
+                    # For these Git rules, a data-only match is not a finding.
+                    suppress_data_heredoc = (
+                        rule.id in ("git-remote-hijack", "nudge-git-force-push")
+                        and len(check_fields) == 1 and check_fields[0] == "command"
+                        and not rule.match_all
+                    )
+                    if ((not context_inert or suppress_data_heredoc) and _shell_syntax_rule(rule.id)
                             and rule.id not in _SELF_PROTECTION_RULE_IDS
                             # ponytail: any mention keeps it live, even in a
                             # .md body; narrow to Python bodies if that bites.
@@ -3053,11 +3061,18 @@ class PolicyEngine:
                         _data = data_heredoc_spans(_raw)
                         if _data:
                             _rest = blank_keep_lines(_raw, _data)
-                            _views = [_rest, _normalize_command(_rest)]
+                            _cwd = str((event.get("metadata") or {}).get("cwd") or "")
+                            _views = [_rest, _normalize_command(_rest, _cwd)]
+                            _views += [w for w in map(_respell_windows, list(_views)) if w]
                             _views += [d for d in map(_dequote_shell, list(_views)) if d]
                             _views += [_fold_confusables(v) for v in list(_views)]
                             _views += _statement_spellings(_rest, not _local_jurisdiction(rule.id))
-                            context_inert = not any(_rule_hits(rule, v) for v in _views)
+                            heredoc_only = not any(_rule_hits(rule, v) for v in _views)
+                            if heredoc_only and suppress_data_heredoc:
+                                if trace:
+                                    trace[-1]["fired"] = False
+                                continue
+                            context_inert = context_inert or heredoc_only
                 except Exception as exc:  # never let context checking drop a finding
                     sys.stderr.write(f"[prismor] context check error: {exc}\n")
                     context_inert = False
@@ -6049,6 +6064,7 @@ def _normalize_command(cmd: str, cwd: str = "") -> str:
 # Derived from exec_targets.COMMAND_WRAPPERS so wrapper lists stay in sync.
 from prismor.runtime.exec_targets import (
     build_lead_wrapper_pattern as _build_lead_wrapper_pattern,
+    is_python_stdin_data as _is_python_stdin_data,
     unwrap_command_segments as _unwrap_command_segments,
 )
 
@@ -6176,6 +6192,8 @@ def _extract_invoked_scripts(command: str) -> List[str]:
             continue
         argv0 = tokens[0].rsplit("/", 1)[-1]
         if argv0 in _INVOKED_INTERPRETERS:
+            if _is_python_stdin_data(command, argv0, tokens[1:]):
+                continue
             for tok in tokens[1:]:
                 if not tok.startswith("-"):
                     if _add(tok):

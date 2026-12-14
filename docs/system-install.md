@@ -40,6 +40,7 @@ Claude Code, Codex, Grok Build (Cursor) or Gemini CLI, its tool calls go through
 | `/etc/gemini-cli/settings.json` | `/Library/Application Support/GeminiCli/settings.json` | `C:\ProgramData\gemini-cli\settings.json` | Gemini CLI system settings (merged) |
 | `/etc/prismor/` | `/Library/Application Support/Prismor/` | `C:\ProgramData\Prismor\` | Marker (`system.json`), rule selection (`policy.yaml`), the hook launcher, the device identity and the org policy cache |
 | systemd `prismor-sync.timer` | launchd `/Library/LaunchDaemons/dev.prismor.system-sync.plist` | scheduled task `Prismor System Sync` (SYSTEM) | Runs `prismor system-sync` every minute |
+| | | scheduled task `Prismor WSL Sync` (signed-in user) | Installs Prismor inside running WSL2 distros every 10 minutes ([WSL](#wsl-windows)) |
 
 Everything is admin-owned and readable by every user, except the device key.
 On Windows, `C:\ProgramData\Prismor` gets an explicit ACL (SYSTEM and
@@ -71,6 +72,62 @@ repointing `%ProgramData%` changes nothing.
 
 Other agents (Copilot CLI, Windsurf, …) have no machine-wide hook location
 that Prismor writes yet; they still need a per-user `prismor setup --scope global`.
+
+## WSL (Windows)
+
+Every agent reads policy from the OS it runs on, so Claude Code, Codex,
+Cursor or Gemini CLI inside a WSL distro reads the distro's
+`/etc/claude-code`, `/etc/codex` and so on. The Windows files above don't
+reach them. A Windows system install covers WSL the way endpoint agents
+such as Aikido Device Protection do: by installing its Linux side inside
+each distro.
+
+- **Who runs it:** the scheduled task `Prismor WSL Sync`, which runs as the
+  signed-in user (BUILTIN\Users, not elevated) at logon and every 10 minutes.
+  WSL distros are registered per user, so a task running as SYSTEM sees none.
+  `wsl -u root` needs no Windows admin rights.
+- **Which distros:** running WSL2 distros only. A stopped distro is never
+  started. WSL1 is skipped, and so are `docker-desktop`, `rancher-desktop` and
+  `podman-machine-*`.
+- **What it installs:** the Linux system install from the top of this page,
+  as root inside the distro. The Windows package carries a pinned Linux
+  runtime, which is copied into the distro and unpacked as `/opt/prismor`, so
+  the distro needs no Python or network. Without it (a wheel install, a
+  package built with `--no-wsl`, or an arm64 distro), a venv at `/opt/prismor`
+  gets `prismor==<the Windows version>` from PyPI, which needs `python3` with
+  `venv` and PyPI access; otherwise the distro is reported as `no_python` or
+  `error`. Then `prismor setup --system` runs with the Windows install's mode.
+  The Windows `policy.yaml`, the signed org policy and the public device
+  identity are copied verbatim; the device key is not. Agents whose
+  machine-wide hook file in the distro doesn't route to Prismor are reported
+  as `unhooked`. Details: [WSL2 coverage](deploy-wsl.md).
+- **When:** a healthy distro (same version, mode and policy, Claude Code
+  drop-in present) is left alone. At most one distro is installed per pass.
+  A failed install is retried after 10, 20, then 30 minutes.
+- **Check it:** `prismor wsl-sync --force` from the user's own Windows shell
+  prints one line per distro. The last report is in the user's
+  `%USERPROFILE%\.prismor\wsl.json`. Inside the distro, run `/status` in
+  Claude Code; it should list `/etc/claude-code` among its setting sources.
+- **Turn it off:** `prismor setup --system --no-wsl` (or `install.ps1 -NoWsl`).
+  A later re-run of setup keeps that choice. Turning it off, or uninstalling
+  on Windows, leaves what is already installed inside distros. Remove it
+  there with `sudo /opt/prismor/bin/prismor uninstall-hooks --scope system
+  --agent all`, then `sudo rm -rf /opt/prismor /etc/prismor`.
+
+Root inside a WSL distro is usually the developer, and Microsoft does not
+support controlling it from Windows. So the WSL layer can be detected when it
+is tampered with, but it is not locked: the next pass reinstalls it.
+
+**Claude Code's `wslInheritsWindowsSettings`.** When an org sets this key,
+Claude Code in WSL reads the Windows policy instead of `/etc/claude-code`.
+Prismor's Windows hook command is a Windows path. It cannot start under WSL's
+`sh -c`, and the in-distro hooks would be ignored. So Prismor does not set
+the key itself, and `wsl-sync` warns when this machine's HKLM policy or
+`C:\Program Files\ClaudeCode` files set it. Keep WSL interop on, because
+Claude Code reads inherited policy through `reg.exe` and `/mnt/c`.
+
+Inside WSL, device status reports `platform: "wsl"` with the distro name,
+not `linux`.
 
 ## What users can no longer change
 

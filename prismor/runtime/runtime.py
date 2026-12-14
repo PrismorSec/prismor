@@ -38,6 +38,7 @@ from prismor.runtime.store import (
     persist_runtime_findings,
     read_session_events_since,
     save_session_snapshot,
+    session_snapshot_lock,
 )
 
 # ``Decision`` lives in contract.py (the surface-facing boundary) and is
@@ -603,25 +604,26 @@ def evaluate_tool_call(
                 _defer_session_analysis = True
             # Always read: it decodes only the tail past the sidecar offset, and
             # the event index (finding ids, session_seq) must not go stale.
-            events = read_session_events_since(workspace, session_id) or [event]
-            if not _defer_session_analysis and _budget_allows():
-                from prismor.runtime.analysis import analyze_session_incremental  # lazy: avoid import cycle
-                analysis = analyze_session_incremental(
-                    events, repo_root=repo_root, workspace=workspace, session_id=session_id
-                )
-                save_session_snapshot(
-                    workspace=workspace,
-                    session_id=session_id,
-                    agent=agent,
-                    agent_name=_agent_name,
-                    source="hook",
-                    repo_url=None,
-                    events=events,
-                    analysis=analysis,
-                    append_only=True,
-                )
-            elif not _defer_session_analysis:
-                perf.degraded("session_analysis:budget")
+            with session_snapshot_lock(workspace, session_id):
+                events = read_session_events_since(workspace, session_id) or [event]
+                if not _defer_session_analysis and _budget_allows():
+                    from prismor.runtime.analysis import analyze_session_incremental  # lazy: avoid import cycle
+                    analysis = analyze_session_incremental(
+                        events, repo_root=repo_root, workspace=workspace, session_id=session_id
+                    )
+                    save_session_snapshot(
+                        workspace=workspace,
+                        session_id=session_id,
+                        agent=agent,
+                        agent_name=_agent_name,
+                        source="hook",
+                        repo_url=None,
+                        events=events,
+                        analysis=analysis,
+                        append_only=True,
+                    )
+                elif not _defer_session_analysis:
+                    perf.degraded("session_analysis:budget")
         except Exception as exc:  # recording must never bypass enforcement
             sys.stderr.write(f"[prismor] session recording/analysis error: {exc}\n")
     if not _defer_session_analysis:
@@ -1325,7 +1327,7 @@ def evaluate_tool_call(
     findings.extend(dict(f) for f in extra_findings)
     try:
         from prismor.runtime.sandbox import denial_finding
-        _denied = denial_finding(event, engine.sandbox_config)
+        _denied = denial_finding(event, engine.sandbox_config, workspace)
         if _denied:
             findings.append({**_denied, "id": f"{session_id}:sandbox-denied-{_session_seq}"})
     except Exception as exc:
@@ -1350,10 +1352,13 @@ def evaluate_tool_call(
     _to_persist = findings if persist else (
         [f for f in findings if "rateLimit" in f] if record else [])
     if _to_persist:
-        try:
-            persist_runtime_findings(workspace, session_id, _to_persist, _session_seq)
-        except Exception as exc:
-            sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
+        if _budget_allows(1.0):
+            try:
+                persist_runtime_findings(workspace, session_id, _to_persist, _session_seq)
+            except Exception as exc:
+                sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
+        else:
+            perf.degraded("finding_persistence:budget")
 
     # Per-call inspected-volume heartbeat (org observability), managed repos only.
     # Only the local counter update runs before the verdict; the network flush
@@ -1461,12 +1466,15 @@ def evaluate_tool_call(
         _action = blocking.get("action")
         if persist and (_action in (None, "", "warn", "observe")
                         or (_action == "block" and _saved_mode != "enforce")):
-            try:
-                persist_runtime_findings(
-                    workspace, session_id, [dict(blocking, action="block")], _session_seq,
-                )
-            except Exception as exc:
-                sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
+            if _budget_allows(1.0):
+                try:
+                    persist_runtime_findings(
+                        workspace, session_id, [dict(blocking, action="block")], _session_seq,
+                    )
+                except Exception as exc:
+                    sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
+            else:
+                perf.degraded("finding_persistence:budget")
 
     # The mode this call was governed under, for telemetry and the audit
     # record. The hook's --mode flag is only an install default: enforcement
@@ -1494,6 +1502,8 @@ def evaluate_tool_call(
     try:
         from prismor.runtime.enterprise import audit_trail as _audit
         if record and _audit.enabled():
+            if not _budget_allows(1.0):
+                raise TimeoutError("audit trail skipped: hook budget nearly exhausted")
             _authority = None
             try:
                 from prismor.runtime.enterprise import authority as _authz
@@ -1516,6 +1526,8 @@ def evaluate_tool_call(
                 eval_ms=_eval_ms,
             )
     except Exception as exc:
+        if isinstance(exc, TimeoutError):
+            perf.degraded("audit_trail:budget")
         sys.stderr.write(f"[prismor] audit trail error: {exc}\n")
         if os.environ.get("PRISMOR_AUDIT_STRICT", "").lower() in ("1", "true", "yes", "on"):
             # Blocked below, after telemetry: the SIEM still sees the call
@@ -1527,6 +1539,7 @@ def evaluate_tool_call(
                 "ruleId": "audit-trail-strict",
                 "title": "Audit trail write failed — action blocked (PRISMOR_AUDIT_STRICT=1)",
             }
+    perf.lap("audit_trail")
 
     if record:
         _dispatch_telemetry(
@@ -1561,10 +1574,17 @@ def evaluate_tool_call(
                 session_id=_owner_sid, subject=_owner_subject, eval_ms=_eval_ms,
                 session_seq=_session_seq, outputs=_owner_outputs, capture=_cap)
         if event.get("agent_event") == "UserPromptSubmit":
-            _dispatch_refusals(engine=engine, event=event, workspace=workspace, agent=agent,
-                               session_id=session_id, subject=subject)
-        _dispatch_cloak_ledger(engine=engine, workspace=workspace, agent=agent,
-                               session_id=session_id, subject=subject)
+            if _budget_allows(1.0):
+                _dispatch_refusals(engine=engine, event=event, workspace=workspace, agent=agent,
+                                   session_id=session_id, subject=subject)
+            else:
+                perf.degraded("refusals:budget")
+        if _budget_allows(1.0):
+            _dispatch_cloak_ledger(engine=engine, workspace=workspace, agent=agent,
+                                   session_id=session_id, subject=subject)
+        else:
+            perf.degraded("cloak_ledger:budget")
+    perf.lap("telemetry_sinks")
 
     if _strict_block is not None:
         _delegations.release(event, _scope)
@@ -1594,22 +1614,23 @@ def evaluate_tool_call(
                 # Re-read: a parallel call may have appended since our verdict
                 # read, and snapshotting an older, shorter view rewrites the
                 # session's SQLite rows without the newer events.
-                events = read_session_events_since(workspace, session_id) or [event]
-                from prismor.runtime.analysis import analyze_session_incremental
-                analysis = analyze_session_incremental(
-                    events, repo_root=repo_root, workspace=workspace, session_id=session_id
-                )
-                save_session_snapshot(
-                    workspace=workspace,
-                    session_id=session_id,
-                    agent=agent,
-                    agent_name=_agent_name,
-                    source="hook",
-                    repo_url=None,
-                    events=events,
-                    analysis=analysis,
-                    append_only=True,
-                )
+                with session_snapshot_lock(workspace, session_id):
+                    events = read_session_events_since(workspace, session_id) or [event]
+                    from prismor.runtime.analysis import analyze_session_incremental
+                    analysis = analyze_session_incremental(
+                        events, repo_root=repo_root, workspace=workspace, session_id=session_id
+                    )
+                    save_session_snapshot(
+                        workspace=workspace,
+                        session_id=session_id,
+                        agent=agent,
+                        agent_name=_agent_name,
+                        source="hook",
+                        repo_url=None,
+                        events=events,
+                        analysis=analysis,
+                        append_only=True,
+                    )
             except Exception as exc:  # recording must never bypass enforcement
                 sys.stderr.write(f"[prismor] session recording/analysis error: {exc}\n")
         else:
@@ -1759,11 +1780,19 @@ def _dispatch_refusals(
         if not fresh:
             return
         seen_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(seen_file, "a", encoding="utf-8") as fh:
-            fh.writelines(r["uuid"] + "\n" for r in fresh)
     except Exception:
         return
     for r in fresh:
+        # Marked one at a time: a refusal the budget leaves no room for stays
+        # unseen, and the next prompt ships it.
+        if not _budget_allows(1.0):
+            perf.degraded("refusals:budget")
+            return
+        try:
+            with open(seen_file, "a", encoding="utf-8") as fh:
+                fh.write(r["uuid"] + "\n")
+        except OSError:
+            return
         _dispatch_telemetry(
             engine=engine,
             findings=[{"action": "allow", "severity": "info", "category": r["category"],
@@ -1786,7 +1815,13 @@ def _dispatch_cloak_ledger(
         records = _ledger.drain()
     except Exception:
         return
-    for rec in records:
+    for i, rec in enumerate(records):
+        # drain() already removed these lines, so a watchdog exit mid-loop would
+        # lose them: hand the rest back for the next call instead.
+        if not _budget_allows(1.0):
+            _ledger.requeue(records[i:])
+            perf.degraded("cloak_ledger:budget")
+            return
         finding = _ledger.to_finding(rec)
         sid = str(rec.get("session_id") or "") or session_id
         # Only the guards that stop a call: routine output scrubs would raise

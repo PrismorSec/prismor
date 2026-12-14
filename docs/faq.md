@@ -50,8 +50,8 @@ prismor allow --undo allow-secret-exfiltration    # remove one
 
 Some things cannot be allowed this way:
 
-- **Self-protection rules** always block. They stop the agent from editing
-  Prismor itself.
+- **Self-protection rules** cannot be turned off by policy. They stop the agent
+  from editing Prismor itself.
 - **Safety floor rules** can be narrowed, but not turned off.
 - **Org-managed projects** follow your organization's signed policy. Ask an
   admin instead: `prismor exempt request --reason "why you need it"`.
@@ -320,11 +320,13 @@ To see what a stricter setup would block before turning it on:
 prismor mode apply dev-safe --observe
 ```
 
-Prismor's self-protection rules block in every mode. See [Modes](modes.md).
+Prismor's self-protection rules block on an enforce install and on any enrolled
+machine, whatever mode you apply. An observe install on a machine that is not
+enrolled only reports them. See [Modes](modes.md).
 
 ## Still getting blocked in observe mode?
 
-Observe mode blocks nothing — except the self-protection rules above. If actions are still being stopped after you switched to observe, work through these in order:
+An observe install on a machine that is not enrolled blocks nothing. On an enrolled machine, or with hooks installed by `--mode enforce`, the safety floor, the self-protection rules and rules set to `enforce` still block. If actions are still being stopped after you switched to observe, work through these in order:
 
 1. **Check the mode applies to this project and agent.** Mode lives in the project's `.prismor/policy.yaml` and `.prismor/agents.yaml`, not in the installed binary, so reinstalling Prismor does not reset it. A mode set for one agent does not cover the others. Set it where the block happens:
 

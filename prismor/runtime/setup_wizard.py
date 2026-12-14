@@ -2003,6 +2003,7 @@ def run_system_install(
     agents: Optional[List[str]] = None,
     enforce_rules: Optional[List[str]] = None,
     recommended: bool = False,
+    wsl: Optional[bool] = None,
 ) -> None:
     """`prismor setup --system`: one root install that governs every user.
 
@@ -2050,7 +2051,9 @@ def run_system_install(
         selected = [r["id"] for r in rules
                     if r["id"] in wanted or (recommended and r.get("recommended", False))]
 
-    system_install.write_marker(mode=mode, selected=len(selected))
+    if wsl is None:  # a re-run (remediation, upgrade) keeps the admin's choice
+        wsl = (system_install.info() or {}).get("wsl", True) is not False
+    system_install.write_marker(mode=mode, selected=len(selected), wsl=wsl)
     policy = system_install.system_dir() / "policy.yaml"
     if mode == "enforce":
         system_install.write_shared(policy, _render_selection_policy(selected))

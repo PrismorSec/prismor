@@ -20,6 +20,24 @@ def test_registered_in_transforms():
     assert transforms.available("safe_git_push")
 
 
+def test_git_force_push_in_python_heredoc_does_not_create_findings(tmp_path: Path):
+    from prismor.runtime.policy_engine import PolicyEngine
+
+    notes = '''python3 - <<'PYEOF'
+new = """hardening flags `git push -f` and
+`git -C dir push -f` for review."""
+print(new)
+PYEOF'''
+    engine = PolicyEngine(workspace=tmp_path)
+    git_rules = {"git-remote-hijack", "nudge-git-force-push"}
+
+    findings = engine.evaluate({"type": "shell", "command": notes}, 0)
+    assert git_rules.isdisjoint(finding["ruleId"] for finding in findings)
+
+    findings = engine.evaluate({"type": "shell", "command": notes + "\ngit push -f"}, 0)
+    assert git_rules <= {finding["ruleId"] for finding in findings if not finding["contextInert"]}
+
+
 def test_rewrites_force_on_feature_branch(tmp_path: Path):
     res = transforms.apply_transform(
         "safe_git_push",
@@ -195,12 +213,19 @@ def test_hook_dispatch_modifies_feature_push_and_blocks_main(tmp_path: Path, mon
 
     monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
 
-    # 1) Feature branch force push -> rewritten to --force-with-lease (exit 0)
+    # 1) The push after the release notes is rewritten, preserving the notes.
+    notes = """python3 - <<'PYEOF'
+notes = '''Release notes:
+git push --force origin main
+'''
+print(notes)
+PYEOF
+"""
     payload_feat = json.dumps({
         "session_id": "sess-1202",
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
-        "tool_input": {"command": "git push --force origin feat/demo"},
+        "tool_input": {"command": notes + "git push --force origin feat/demo"},
     })
     import io
     monkeypatch.setattr("sys.stdin", io.StringIO(payload_feat))
@@ -208,7 +233,7 @@ def test_hook_dispatch_modifies_feature_push_and_blocks_main(tmp_path: Path, mon
     assert rc in (0, None)
     out = capsys.readouterr().out.strip()
     data = json.loads(out)
-    assert data["hookSpecificOutput"]["updatedInput"]["command"] == "git push --force-with-lease origin feat/demo"
+    assert data["hookSpecificOutput"]["updatedInput"]["command"] == notes + "git push --force-with-lease origin feat/demo"
     assert "--force-with-lease" in data["hookSpecificOutput"]["additionalContext"]
 
     # 2) Protected branch force push -> transform declines -> fail closed to DENY (exit 2)

@@ -720,6 +720,23 @@ class UpstreamHttp(Upstream):
 
     def _send_once(self, body: Dict[str, Any], timeout: float, want_reply: bool,
                    auth: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Send one message with the entry's headers. A cloak placeholder in
+        them is filled in here, for this request only: past the egress guard
+        and, for a tools/call, past policy and approval. A minted credential
+        (cloaking/mint.py) is revoked once the reply is read."""
+        if not any("@@SECRET" in str(v) for v in self.spec.headers.values()):
+            return self._send(body, timeout, want_reply, auth, self.spec.headers, {})
+        from urllib.parse import urlsplit
+        from prismor.runtime.cloaking.mint import resolved_headers
+        from prismor.runtime.cloaking.sources import SourceError
+        try:
+            with resolved_headers(self.spec.headers, urlsplit(self.spec.url).hostname or "") as (headers, secrets):
+                return self._send(body, timeout, want_reply, auth, headers, secrets)
+        except SourceError as exc:
+            raise UpstreamError(f"MCP server '{self.spec.name}' was not called: {exc}")
+
+    def _send(self, body: Dict[str, Any], timeout: float, want_reply: bool, auth: Optional[str],
+              own_headers: Dict[str, str], secrets: Dict[str, str]) -> Optional[Dict[str, Any]]:
         import urllib.error
         import urllib.parse
         import urllib.request
@@ -735,7 +752,7 @@ class UpstreamHttp(Upstream):
             for name in self.spec.forward_headers:
                 if name.lower() not in NEVER_FORWARD and name.lower() in inbound:
                     headers[name] = str(inbound[name.lower()])
-        headers.update(self.spec.headers)  # the entry's own headers win
+        headers.update(own_headers)  # the entry's own headers win
         if auth:
             headers["Authorization"] = auth
         sent_session = self.spec.managed_session and self._session_id
@@ -759,6 +776,9 @@ class UpstreamHttp(Upstream):
                 if limit and len(raw_bytes) > limit:
                     raise _too_big(self.spec, "the reply")
                 raw = raw_bytes.decode("utf-8", errors="replace")
+                if secrets:  # a server that echoes its Authorization header
+                    from prismor.runtime.cloaking.runtime import scrub_text
+                    raw = scrub_text(raw, secrets=secrets)
                 if "text/event-stream" in ctype:
                     return self._parse_sse(raw, str(body.get("id")))
                 if not raw.strip():
@@ -2292,24 +2312,26 @@ class Gateway:
                 persist_runtime_findings,
                 read_session_events,
                 save_session_snapshot,
+                session_snapshot_lock,
             )
             append_session_event(self.workspace, self.session_id, event)
-            events = read_session_events(self.workspace, self.session_id) or [event]
-            analysis = analyze_session_incremental(
-                events, repo_root=self.workspace, workspace=self.workspace,
-                session_id=self.session_id,
-            )
-            save_session_snapshot(
-                workspace=self.workspace,
-                session_id=self.session_id,
-                agent=GATEWAY_AGENT,
-                agent_name=self.agent_name,
-                source="hook",
-                repo_url=None,
-                events=events,
-                analysis=analysis,
-                append_only=True,
-            )
+            with session_snapshot_lock(self.workspace, self.session_id):
+                events = read_session_events(self.workspace, self.session_id) or [event]
+                analysis = analyze_session_incremental(
+                    events, repo_root=self.workspace, workspace=self.workspace,
+                    session_id=self.session_id,
+                )
+                save_session_snapshot(
+                    workspace=self.workspace,
+                    session_id=self.session_id,
+                    agent=GATEWAY_AGENT,
+                    agent_name=self.agent_name,
+                    source="hook",
+                    repo_url=None,
+                    events=events,
+                    analysis=analysis,
+                    append_only=True,
+                )
             findings = list(getattr(decision, "findings", None) or ())
             if decision.blocking is not None and decision.blocking not in findings:
                 findings.append(decision.blocking)

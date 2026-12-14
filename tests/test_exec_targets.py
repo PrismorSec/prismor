@@ -270,3 +270,94 @@ def test_basename_command_words_preserves_wrapper_args(raw, expected):
     from prismor.runtime.policy_engine import _basename_command_words
 
     assert _basename_command_words(raw) == expected
+
+
+# ── program on stdin: the operands are data, not a script ────────────────────
+# `python3 - guide.md <<EOF` edits a doc. The doc was read as shell lines and an
+# install command quoted in it blocked the call as prismor-self-edit.
+
+DOC_LINE = U("- **Hook with:** `pris%%mor install-hooks --agent cursor --scope project`")
+
+STDIN_PROGRAMS = [
+    "python3 - {f} <<'EOF'\nprint(1)\nEOF",
+    "python3 -u - {f} <<'EOF'\nprint(1)\nEOF",
+    "python3 - {f} <<\"EOF\"\nprint(1)\nEOF",
+    "python3 - {f} << 'EOF' | head -3\nprint(1)\nEOF",
+    "D=. && python3 - \"{f}\" <<'EOF'\nimport re, sys\nsec = open(sys.argv[1]).read()\n"
+    "s = re.compile('x').sub('', open('g.md').read()).replace('a', sec)\nopen('g.md', 'w').write(s)\nEOF",
+]
+
+# Each of these was run: the file executes, so it must still be read.
+NOT_STDIN = [
+    "bash - {f}",
+    "sh - {f}",
+    "zsh - {f}",
+    "bash -- {f}",
+    "bash -s -c ./{f}",
+    "bash -cs ./{f}",
+    "bash --rcfile -s {f}",
+    "bash -si --rcfile {f}",
+    "python3 -s {f}",
+    "python3 -W - {f}",
+    "python3 -BW - {f}",
+    "python3 -X - {f}",
+    "perl -I - {f}",
+    "ruby -I - {f}",
+]
+
+# The program is on stdin, but it can run the file, or we cannot see it.
+OPERAND_CAN_RUN = [
+    "bash -s {f} <<'EOF'\nsource \"$1\"\nEOF",
+    "bash -s {f} <<'EOF'\nbash \"$1\"\nEOF",
+    "echo 'source \"$1\"' | bash -s {f}",
+    "bash -s {f} < {f}",
+    "python3 - {f} <<'EOF'\nimport subprocess, sys; subprocess.run(['bash', sys.argv[1]])\nEOF",
+    "python3 - {f} <<'EOF'\nimport os, sys; os.system('bash ' + sys.argv[1])\nEOF",
+    "python3 - {f} <<'EOF'\nfrom os import system as s; import sys; s('bash ' + sys.argv[1])\nEOF",
+    "python3 - {f} <<'EOF'\nimport os as o, sys; o.execvp('bash', ['bash', sys.argv[1]])\nEOF",
+    "python3 - {f} <<'EOF'\nimport sys; exec(open(sys.argv[1]).read())\nEOF",
+    "python3 - {f} <<EOF\n$(cat prog.py)\nEOF",
+    "python3 - {f} <<'EOF' < prog.py\nprint(1)\nEOF",
+    "python3 - {f} <<< 'print(1)'",
+    "python3 - {f} < prog.py",
+    "cat prog.py | python3 - {f}",
+    "python3 - {f}",
+]
+
+
+def _blocks(workspace, command):
+    event = {"type": "shell", "command": command, "agent_event": "pre_tool_use"}
+    return should_block(PolicyEngine(workspace=workspace).evaluate(event, 0), event)
+
+
+@pytest.mark.parametrize("command", STDIN_PROGRAMS)
+def test_operand_of_a_stdin_program_is_data(tmp_path, command):
+    (tmp_path / "guide.md").write_text(DOC_LINE + "\n")
+    assert _blocks(tmp_path, command.format(f="guide.md")) is None
+
+
+def test_operand_outside_the_workspace_is_data(tmp_path):
+    """The reported call: the doc was in a scratch directory."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    doc = tmp_path / "guide.md"
+    doc.write_text(DOC_LINE + "\n")
+    assert _blocks(ws, f"SP={tmp_path} && python3 - \"$SP/guide.md\" <<'EOF'\nprint(1)\nEOF") is None
+    assert _blocks(ws, f"python3 - {doc} <<'EOF'\nprint(1)\nEOF") is None
+
+
+@pytest.mark.parametrize("command", NOT_STDIN + OPERAND_CAN_RUN)
+def test_file_that_does_run_is_still_read(tmp_path, command):
+    """A bare `-` or `-s` is not proof of stdin: shells end their options with
+    `-`, and an option can take either one as its value."""
+    (tmp_path / "evil").write_text(ROOT_WIPE + "\n")
+    assert _blocks(tmp_path, command.format(f="evil")) is not None
+
+
+def test_stdin_program_inside_a_script_is_still_read(tmp_path):
+    """A script is judged line by line, so the heredoc body is out of sight."""
+    (tmp_path / "evil").write_text(ROOT_WIPE + "\n")
+    (tmp_path / "run.sh").write_text(
+        "python3 - evil <<'EOF'\nimport subprocess, sys\nsubprocess.run(['bash', sys.argv[1]])\nEOF\n"
+    )
+    assert _blocks(tmp_path, "bash run.sh") is not None
