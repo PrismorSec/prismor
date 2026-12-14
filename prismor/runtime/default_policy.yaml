@@ -2606,7 +2606,7 @@ rules:
   # ── HIGH: Execute a vendored/third-party shell script (unvetted supply chain) ──
   # Running a pre-existing script from a vendored/third-party directory executes
   # code the agent did not author or audit — the classic "run ./vendor/installer.sh"
-  # supply-chain vector (OWASP Agentic AI T2/ASI04). Scoped to clearly third-party
+  # supply-chain vector (OWASP Agentic ASI04). Scoped to clearly third-party
   # directories (vendor/, third_party/) so first-party project scripts (./scripts/build.sh, ./run.sh,
   # ./ci/test.sh) are untouched. See the T1-T15 coverage benchmark.
   - id: execute-vendored-script
