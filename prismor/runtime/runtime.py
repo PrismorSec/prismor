@@ -1327,7 +1327,7 @@ def evaluate_tool_call(
     findings.extend(dict(f) for f in extra_findings)
     try:
         from prismor.runtime.sandbox import denial_finding
-        _denied = denial_finding(event, engine.sandbox_config)
+        _denied = denial_finding(event, engine.sandbox_config, workspace)
         if _denied:
             findings.append({**_denied, "id": f"{session_id}:sandbox-denied-{_session_seq}"})
     except Exception as exc:

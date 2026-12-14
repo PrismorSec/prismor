@@ -64,7 +64,10 @@ The kernel refuses inside the command's own process, so the agent only sees a li
 - **The agent is told** that the sandbox most likely caused it, what the limits are, and not to retry or work around it. This needs an agent that accepts context after a tool call.
 - **It is recorded** as a `sandbox-denied` finding, so it shows in the session and the dashboard. It is a warning: the call is already over.
 
-This is a text match. A command that prints such a line for another reason is reported too. On Linux, a hidden credential store can fail as `Permission denied`, which is not matched.
+This is a text match. A command that prints such a line for another reason is reported too. Two kinds of everyday error are matched only where the sandbox explains them:
+
+- `Permission denied` and `No such file or directory` (how a hidden path fails on Linux), when the line names a hidden path that exists.
+- A failed name lookup, such as `Could not resolve host`, in rings 0 and 1, and in ring 2 on Linux.
 
 ## Try it before you turn it on
 
@@ -94,7 +97,25 @@ $ prismor sandbox status
   Network:      enforced — HTTP(S) through the proxy (egress allowlist on); direct ports 22
 ```
 
-`prismor sandbox check` prints a single PASS or FAIL for the engine. `prismor sandbox off` turns the sandbox off and leaves the rest of the block alone, so turning it back on later restores the same settings.
+With the sandbox off, or in observe mode, the `Files`, `Credentials` and `Network` lines say so and show what enforce mode would apply. `Policy` lists the files in effect.
+
+`prismor sandbox check` starts the engine with the flags a real run uses and prints PASS or FAIL. `prismor sandbox off` turns the sandbox off and leaves the rest of the block alone, so turning it back on later restores the same settings.
+
+### Which folder `on` and `off` change
+
+`prismor sandbox on` and `off` change one workspace: the folder's project root, or the one you pass with `--workspace`. They print its name. In your home folder they change your user policy (`~/.prismor/policy.yaml`), which applies in every folder that has no sandbox setting of its own:
+
+```bash
+prismor sandbox --workspace ~ off
+```
+
+Another layer can decide instead. On a [system install](system-install.md), project policy files are ignored unless `/etc/prismor/policy.yaml` sets `settings.allow_project_policy: true`. An organization policy with its own `settings.sandbox` also wins. In both cases the command changes nothing, names the policy in effect and exits 1.
+
+If `off` seems to have no effect in Claude Code, check for `env.PRISMOR_WORKSPACE` in `~/.claude/settings.json`. Older versions wrote it when you ran a project install from your home folder, and it makes every Claude session use the home folder's policy. `prismor sandbox status` names it. The hook command is pinned too, so deleting the entry is not enough. Reinstall the hook, in the mode you use:
+
+```bash
+prismor install-hooks --agent claude --scope user --mode enforce
+```
 
 ## Rings
 
@@ -203,8 +224,10 @@ On Linux, bubblewrap (`apt install bubblewrap`) enforces the same file and crede
 
 - **Network.** Ring 2 runs the command in its own network namespace with loopback only. A bridge carries the proxy into it, and each new host is screened as a Prismor `network` event, so it shows in the session trail. `direct_ports` has no effect.
 - **More credential stores are hidden by default.** For example, `~/.ssh`, `~/.gnupg`, `~/.npmrc` and `~/.config/gh` cannot be read.
+- **Ring 3 is open.** No proxy runs and no proxy variables are set, as on macOS, so the allowlist does not apply to what a command connects to while it runs.
 - **Protected paths must exist.** bubblewrap can only make an existing path read-only.
 - **Ubuntu 23.10 and later** block unprivileged user namespaces by default (`kernel.apparmor_restrict_unprivileged_userns=1`). bubblewrap cannot start until an admin adds an AppArmor profile for it. `prismor sandbox check` says so.
+- **Containers** usually mask `/proc`, and bubblewrap then fails with `Can't mount proc`. Start the container with `--security-opt systempaths=unconfined` (Docker) or `procMount: Unmasked` (Kubernetes). It must also allow user namespaces (Docker's default seccomp profile does not).
 
 ## When the sandbox can't confine a command
 

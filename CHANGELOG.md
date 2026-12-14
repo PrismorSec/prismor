@@ -17,6 +17,13 @@
 
 ### Fixed
 
+- **Sandbox.**
+  - `prismor sandbox on|off` no longer reports success when a system install or the org policy decides the sandbox. It changes nothing, names the policy in effect and exits 1.
+  - `on` and `off` print the folder they changed. `off` says when your user policy keeps the sandbox on elsewhere, and `status` shows the workspace and the policy files in effect. With the sandbox off, `status` no longer calls the limits "enforced".
+  - A project install run from the home folder wrote `PRISMOR_WORKSPACE=~` into the global `~/.claude/settings.json`, so every Claude session used the home folder's policy and `sandbox off` in a project did nothing. It is no longer pinned. `prismor sandbox` commands name an existing pin; re-run `prismor install-hooks --agent claude --scope user --mode enforce` (or your mode) to remove it.
+  - `prismor sandbox check` starts bubblewrap with the flags a real run uses, so it no longer passes in a container where every command then fails with `Can't mount proc`.
+  - Ring 3 on Linux no longer runs the egress proxy. Tools that honor proxy variables got a 403 for off-list hosts while direct connections went through. Connections made by a running ring 3 command are no longer recorded as network events.
+  - The agent is told about more refusals: hidden paths that fail as `Permission denied` or `No such file or directory` on Linux, and failed DNS lookups where the ring has no DNS.
 - **WSL in the SYSTEM fleet scan.** `wsl.exe` refuses to run as LocalSystem, and its error text could be read as distro names. The scan now checks the exit code. As SYSTEM it reports each user's last `wsl-sync` result instead (`wsl_no_python`, `wsl_error`, `wsl_timeout`, ...), or `wsl_not_reported` when no user has run one.
 - **Codex on Windows with `RequirementsPath`.** When HKLM `SOFTWARE\Policies\OpenAI\Codex` sets `RequirementsPath`, Codex reads requirements.toml there, so the system install wrote a file Codex never read. It now writes to that path, used as is and only when absolute, like Codex. The Intune detection script checks the same file.
 - **MCP discovery misses.** Servers added with `claude mcp add` (kept per project in `~/.claude.json`) are reported. `~/.claude.json`, `~/.cursor/mcp.json` and `~/.codex/config.toml` are read for every scanned profile, and VS Code Insiders and VSCodium are read like VS Code.

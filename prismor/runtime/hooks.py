@@ -70,12 +70,18 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
     results = []
     for current_agent in agents:
         config_path = _config_path(current_agent, scope, workspace)
+        # Run from ~, a project install writes the agent's global file
+        # (~/.claude/settings.json), so it must not pin either: every session on
+        # the machine would use ~'s policy, whatever `prismor sandbox off` or
+        # `prismor allow` wrote in its own project.
+        pin = (scope == "project" and not portable
+               and not shares_global_config(current_agent, workspace))
         if current_agent in _PLUGIN_FILE_AGENTS:
             # Not a JSON config: the hook IS a plugin module the agent loads
             # into its own process, with the dispatcher command baked in.
             command = _dispatcher_command(
                 repo_root=repo_root, workspace=workspace, agent=current_agent, mode=mode,
-                pin_workspace=(scope == "project" and not portable), portable=portable,
+                pin_workspace=pin, portable=portable,
             )
             if current_agent == "opencode":
                 _write_opencode_plugin(config_path, command)
@@ -109,12 +115,11 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
         # from the payload's cwd instead.
         command = _dispatcher_command(
             repo_root=repo_root, workspace=workspace, agent=current_agent, mode=mode,
-            pin_workspace=(scope == "project" and not portable), portable=portable,
+            pin_workspace=pin, portable=portable,
             shim_home=shim_home,
         )
         if current_agent == "claude":
-            config = _merge_claude(config, command, workspace, pin_workspace=(scope == "project" and not portable),
-                                   mode=mode)
+            config = _merge_claude(config, command, workspace, pin_workspace=pin, mode=mode)
         elif current_agent == "cursor":
             config = _merge_cursor(config, command)
         elif current_agent == "codex":
@@ -1358,6 +1363,12 @@ def _config_path(agent: str, scope: str, workspace: Path) -> Path:
     if agent == "muse":
         return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "muse" / "settings.json"
     return Path.home().joinpath(*home_rel.split("/"))
+
+
+def shares_global_config(agent: str, workspace: Path) -> bool:
+    """True when ``workspace`` is ~ and the agent's project config is its global one."""
+    return (_config_path(agent, "project", workspace).resolve()
+            == _config_path(agent, "global", workspace).resolve())
 
 
 # Generated launcher that fixes up sys.path and hands off to the CLI. Written

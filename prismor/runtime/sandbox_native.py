@@ -84,6 +84,22 @@ def _real(p: str) -> str:
     return os.path.realpath(os.path.expanduser(p))
 
 
+# What every confined run starts with. status() probes with the same flags, so
+# `prismor sandbox check` cannot pass on a host where each run then fails.
+# --unshare-pid: no /proc/<pid>/environ of the user's other processes, no
+# signals to them. --new-session: no TIOCSTI typing into the agent's tty.
+_BASE_ARGS = ("--die-with-parent", "--new-session", "--unshare-pid",
+              "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc")
+
+
+def _proc_hint(error: str) -> str:
+    """A container masks parts of /proc, and the kernel then refuses a new proc mount."""
+    if "mount proc" not in error:
+        return ""
+    return ("; this is usually a container whose /proc is masked. Start it with "
+            "`--security-opt systempaths=unconfined` (Docker) or `procMount: Unmasked` (Kubernetes)")
+
+
 def _userns_hint() -> str:
     """Ubuntu 23.10+ blocks unprivileged user namespaces unless AppArmor allows bwrap."""
     try:
@@ -106,13 +122,14 @@ def status() -> Dict[str, Any]:
             return {"backend": "native", "engine": "bubblewrap", "ready": False,
                     "error": "bwrap not found (apt install bubblewrap)"}
         try:
-            probe = subprocess.run([exe, "--ro-bind", "/", "/", "--unshare-net", "true"],
+            probe = subprocess.run([exe, *_BASE_ARGS, "--unshare-net", "true"],
                                    capture_output=True, text=True, timeout=5, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"backend": "native", "engine": "bubblewrap", "ready": False, "error": str(exc)}
         if probe.returncode != 0:
+            err = (probe.stderr or "bwrap failed").strip()
             return {"backend": "native", "engine": "bubblewrap", "ready": False,
-                    "error": (probe.stderr or "bwrap failed").strip() + _userns_hint()}
+                    "error": err + (_proc_hint(err) or _userns_hint())}
         return {"backend": "native", "engine": "bubblewrap", "ready": True, "path": exe}
     return {"backend": "native", "engine": None, "ready": False,
             "error": f"no native sandbox on {system}"}
@@ -142,10 +159,7 @@ def _paths(workspace: Path, cfg: Dict[str, Any]) -> Dict[str, List[str]]:
 def bwrap_argv(workspace: Path, cfg: Dict[str, Any], *, unshare_net: bool,
                extra_binds: List[str] = ()) -> List[str]:
     p = _paths(workspace, cfg)
-    # --unshare-pid: no /proc/<pid>/environ of the user's other processes, no
-    # signals to them. --new-session: no TIOCSTI typing into the agent's tty.
-    argv = [shutil.which("bwrap") or "bwrap", "--die-with-parent", "--new-session", "--unshare-pid",
-            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    argv = [shutil.which("bwrap") or "bwrap", *_BASE_ARGS]
     for w in p["writable"] + list(extra_binds):
         if os.path.exists(w):
             argv += ["--bind", w, w]
@@ -474,7 +488,9 @@ def run(command: str, *, workspace: Path, cfg: Dict[str, Any], agent: str = "",
     enforce = mode == "enforce"
     network = cfg.get("network", "none")
     restrict = enforce and network in ("none", "allowlist")
-    use_proxy = network != "none"
+    # "bridge" is ring 3, open: a proxy there would refuse off-list hosts to the
+    # tools that honour it while a direct connection goes through.
+    use_proxy = network == "allowlist"
     timeout = (cfg.get("resource_limits") or {}).get("timeout_seconds") or None
     decide = make_decider(workspace=workspace, agent=agent, session_id=session_id,
                           mode=mode, command=command, egress=egress)
