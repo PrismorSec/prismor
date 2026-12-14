@@ -89,8 +89,10 @@ token instead of getting a random one per start.
 | `GET /api/network-calls` | Destinations the recorded sessions reached, busiest first (`?days`) |
 | `GET /api/dependencies` | External dependencies used: secrets, MCP servers, skills, packages (`?days`) |
 | `GET /api/agents` | Agent registry merged with per-agent call stats |
-| `POST /api/agents/<name>` | Update per-agent controls: `{enabled?, mode?, iam_profile?}` |
-| `GET /api/policy` | Effective policy state: mode, blocking/total rule counts, `explicitSelection`, editability |
+| `POST /api/agents/<name>` | Update per-agent controls: `{enabled?, mode?, iam_profile?, scope?}`. `scope: "device"` saves to `~/.prismor/agents.yaml`, for every project; without it, only the project the dashboard was started in |
+| `GET /api/get-started` | What the Get started page shows: each agent's switch and the suggestions (`?fresh=1` reads the sessions again) |
+| `POST /api/vault/import-env` | Add the credentials in this project's `.env` files to the vault. Returns names, never values |
+| `GET /api/policy` | Effective policy state: mode, blocking/total rule counts, how many agents are blocking (`agentsBlocking` of `agentsCovered`), `explicitSelection`, editability |
 | `GET/PUT /api/policy/egress` | Read / edit `settings.egress` (`{action: set|add|remove, …}`); hostnames are validated |
 | `PUT /api/policy/rules` | Toggle rule enable/mode from the Policy tab |
 | `GET /api/discover` | What the Discovery tab shows: the `discover` report, agents running now, desktop apps and browser extensions. A scan is reused for 60 seconds; `?fresh=1` forces a new one |
@@ -119,6 +121,36 @@ Every request must come from the dashboard's own origin (no CORS); when the dash
 
 If you run `dashboard` before installing hooks anywhere, it warns that no workspaces
 are registered yet — install hooks in a project first to collect data.
+
+### Get started
+
+The dashboard opens on this page the first time, while nothing is blocked yet.
+
+**Suggestions for you** come from the agent sessions already on this computer.
+Prismor reads the newest ones from the last 90 days, for about a minute of
+processor time, and says how many calls that covered. Nothing is sent anywhere
+and no site an old command named is contacted.
+
+| Suggestion | Offered when |
+|---|---|
+| Stop destructive commands and leaked secrets | An agent is on Watch. Shows how many past calls it would have stopped |
+| Hide the keys in `.env` files | The project has credentials the vault does not hold, and cloaking is installed for Claude Code |
+| Ask me before … | A risky command (force push, `npm publish`, cloud changes) ran, but rarely |
+| Block … | Your agents never used `sudo`, or never dropped a database, in at least 500 calls |
+
+A suggestion only ever adds a limit. Past sessions can contain an attack, so
+having done something before is never offered as a reason to allow it.
+
+**Your agents** has one switch per agent. It applies in every project on this
+computer, from the agent's next call.
+
+- **Watch** records every call and flags the risky ones. It stops only what you set a limit on.
+- **Block** also stops destructive commands, secrets being sent out and reverse shells.
+- **Stop** refuses every tool call until you switch it back.
+
+An agent whose hook was installed with `--mode enforce` stays on Block; the page
+shows the command that changes it. On an enrolled device the organization's
+policy decides between Watch and Block.
 
 ### Top network calls (overview)
 
