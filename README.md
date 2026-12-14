@@ -120,14 +120,14 @@ Every mode states its residual risk. Full breakdown: [docs/modes.md](docs/modes.
 
 ### Observe / Enforce (per-rule, policy-authoritative)
 
-Enforcement is decided **per rule by your policy**, not by a single global switch. Each rule carries a `mode`, and `settings.default_mode` (default `observe`) covers any rule that doesn't set one:
+Your policy decides **per rule** what may block. The install decides whether a block is carried out ([table below](#what-blocks-on-which-install)). Each rule carries a `mode`, and `settings.default_mode` (default `observe`) covers any rule that doesn't set one:
 
 | Mode | Behavior |
 |---|---|
 | `observe` (default) | Logs the tool call and the finding. Never blocks. Safe for onboarding and auditing. |
 | `enforce` | Blocks the action in real time before the agent executes it. |
 
-Out of the box **everything observes** — nothing is blocked until you flip rules (or `default_mode`) to `enforce` in your policy:
+`install-hooks` defaults to an **observe** install, which on a machine that is not enrolled reports everything and blocks nothing. To block, install with `--mode enforce` and set rules (or `default_mode`) to `enforce` in your policy:
 
 ```yaml
 # .prismor/policy.yaml
@@ -135,17 +135,25 @@ settings:
   default_mode: observe        # global default for rules without their own mode
 rules:
   - id: destructive-rm-rf
-    mode: enforce              # this rule blocks; the rest still just observe
+    mode: enforce              # blocks on an enforce install or an enrolled machine
 ```
 
-Policy is authoritative: a rule set to `enforce` blocks **regardless of how the hook was installed** (`--mode`), so an admin who flips a rule to enforce via the [control plane](docs/live-telemetry.md) blocks even on observe-installed devices. See [Layered Policy & Exemptions](docs/policy-layers-and-exemptions.md) for org / project / repo precedence and the non-overridable floor.
+<a name="what-blocks-on-which-install"></a>What happens to a call before it runs, by install and enrollment:
 
-`prismor setup` makes the choice explicit rather than implied: an **observe** install ships with the defaults on, while an **enforce** install starts with *nothing selected* and asks you to pick what blocks (the safety floor is pre-marked *recommended* — press `a` to take it). Your selection is written to `.prismor/policy.yaml` as `settings.selection: explicit` plus one line per rule, so what blocks is readable in the file. When a rule then blocks something legitimate, the deny message prints the exact `prismor allow <rule> --pattern '<literal>'` that fixes it — for the human to run; agents are stopped from editing Prismor's own config by always-on self-protection rules, unless the human opens a short password-gated window with `prismor unlock`. See [Choosing what blocks](docs/cli-reference.md#choosing-what-blocks) and [Making exceptions](docs/cli-reference.md#making-exceptions).
+| Hook installed with | Machine | Self-protection and safety floor | Rules set to `enforce` | Hook crashes or times out |
+|---|---|---|---|---|
+| `--mode observe` (default) | not enrolled | reported, **not blocked** | reported, **not blocked** | not blocked |
+| `--mode observe` | enrolled | blocked | blocked | not blocked, unless the org policy enforces |
+| `--mode enforce` | either | blocked | blocked | blocked, except reads and searches |
 
-The install flag still sets the starting posture, and an observe install combined with `PRISMOR_LOCAL_DRY_RUN=1` acts as a local dry-run kill-switch that suppresses all blocking:
+So an admin who flips a rule to enforce via the [control plane](docs/live-telemetry.md) blocks even on observe-installed devices, once they are enrolled. Two things narrow the table: an org can pin one agent to observe, and an enforce setup on a machine no org manages blocks only the floor rules you selected. `tests/test_hook_verdict_matrix.py` checks these rows against the installed Claude Code hook. See [Layered Policy & Exemptions](docs/policy-layers-and-exemptions.md) for org / project / repo precedence and the non-overridable floor.
+
+`prismor setup` makes the choice explicit rather than implied: an **observe** install ships with the defaults on, while an **enforce** install starts with *nothing selected* and asks you to pick what blocks (the safety floor is pre-marked *recommended* — press `a` to take it). Your selection is written to `.prismor/policy.yaml` as `settings.selection: explicit` plus one line per rule, so what blocks is readable in the file. When a rule then blocks something legitimate, the deny message prints the exact `prismor allow <rule> --pattern '<literal>'` that fixes it — for the human to run; on an enforce install or an enrolled machine, agents are stopped from editing Prismor's own config by self-protection rules you cannot deselect, unless the human opens a short password-gated window with `prismor unlock`. See [Choosing what blocks](docs/cli-reference.md#choosing-what-blocks) and [Making exceptions](docs/cli-reference.md#making-exceptions).
+
+An observe install combined with `PRISMOR_LOCAL_DRY_RUN=1` suppresses blocking on an enrolled machine too. The variable does nothing on an enforce install:
 
 ```bash
-prismor install-hooks --agent all --mode observe    # start in observe everywhere
+prismor install-hooks --agent all --mode observe    # report only, until the machine is enrolled
 prismor install-hooks --agent all --mode enforce    # honor policy enforce rules
 ```
 

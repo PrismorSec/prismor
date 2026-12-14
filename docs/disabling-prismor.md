@@ -57,6 +57,6 @@ prismor install-hooks --agent all --scope project --mode observe
 PRISMOR_LOCAL_DRY_RUN=1   # set in your shell/session env
 ```
 
-`--mode observe` logs findings without blocking. `PRISMOR_LOCAL_DRY_RUN=1` additionally suppresses blocking for any finding that would otherwise block under observe-installed hooks (`prismor/runtime/cli.py`, checked when `args.mode == "observe"`). This is the right lever if you want Prismor's telemetry/logging to keep working while you temporarily stop enforcement.
+On a machine that is not enrolled, `--mode observe` is enough: it logs findings and blocks nothing, including rules set to `mode: enforce` and the self-protection rules. On an enrolled machine those still block, and `PRISMOR_LOCAL_DRY_RUN=1` suppresses them too (`prismor/runtime/hook_dispatch.py`, checked when `args.mode == "observe"`). This is the right lever if you want Prismor's telemetry/logging to keep working while you temporarily stop enforcement.
 
-This does **not** affect policy rules set to `mode: enforce` in `.prismor/policy.yaml` — those remain policy-authoritative regardless of how the hook was installed (see [Observe / Enforce](../README.md#observe--enforce-per-rule-policy-authoritative) above).
+The variable has no effect on hooks installed with `--mode enforce`. See the table in [Observe / Enforce](../README.md#observe--enforce-per-rule-policy-authoritative) for what blocks on which install.

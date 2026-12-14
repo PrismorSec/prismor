@@ -23,7 +23,7 @@ signed + time-boxed, and **telemetry shows it**.
 ## Policy layers (precedence; the floor always wins)
 
 ```
-  floor  ── destructive cmd · secret exfil · RCE · priv-esc · DoS  (ALWAYS on, every layer)
+  floor  ── destructive cmd · secret exfil · RCE · priv-esc · DoS  (on in every layer)
    │
   org    ── global policy, applies to all managed repos
    │
@@ -31,6 +31,12 @@ signed + time-boxed, and **telemetry shows it**.
    │
   repo   ── a repo-scoped exemption: relaxes specific NON-floor rules for one repo
 ```
+
+These layers decide which rules *may* block. Whether a block is carried out also
+depends on the install: hooks installed with `--mode observe` on a machine that
+is not enrolled report every finding, floor and self-protection included, and
+block none. See the table in
+[Observe / Enforce](../README.md#observe--enforce-per-rule-policy-authoritative).
 
 Most-specific wins for non-floor rules. The floor (`_NON_OVERRIDABLE_RULE_IDS` +
 core block categories) survives every layer — an exemption literally cannot let
@@ -45,8 +51,8 @@ arrives via a signed org bundle, and enrolled/org-managed devices always keep
 the full blocking floor. Prismor's **self-protection rules**
 (`agent-config-tampering`, `agent-config-tampering-path`, `prismor-self-edit`,
 `audit-trail-tampering`, `memory-integrity-mismatch`, `prismor-package-tampering`,
-`prismor-package-tampering-shell`) are never selectable and force-enforce in every
-configuration — they are what keeps the selection itself honest. The only
+`prismor-package-tampering-shell`) are never selectable, and no policy, mode or
+allowlist can turn them off — they are what keeps the selection itself honest. The only
 sanctioned relaxation is the human-opened, password-gated
 [`prismor unlock` window](cli-reference.md#making-exceptions), during which an
 agent may edit policy (fully logged) but still cannot touch the self-protection
