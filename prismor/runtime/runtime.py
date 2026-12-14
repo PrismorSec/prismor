@@ -1352,10 +1352,13 @@ def evaluate_tool_call(
     _to_persist = findings if persist else (
         [f for f in findings if "rateLimit" in f] if record else [])
     if _to_persist:
-        try:
-            persist_runtime_findings(workspace, session_id, _to_persist, _session_seq)
-        except Exception as exc:
-            sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
+        if _budget_allows(1.0):
+            try:
+                persist_runtime_findings(workspace, session_id, _to_persist, _session_seq)
+            except Exception as exc:
+                sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
+        else:
+            perf.degraded("finding_persistence:budget")
 
     # Per-call inspected-volume heartbeat (org observability), managed repos only.
     # Only the local counter update runs before the verdict; the network flush
@@ -1463,12 +1466,15 @@ def evaluate_tool_call(
         _action = blocking.get("action")
         if persist and (_action in (None, "", "warn", "observe")
                         or (_action == "block" and _saved_mode != "enforce")):
-            try:
-                persist_runtime_findings(
-                    workspace, session_id, [dict(blocking, action="block")], _session_seq,
-                )
-            except Exception as exc:
-                sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
+            if _budget_allows(1.0):
+                try:
+                    persist_runtime_findings(
+                        workspace, session_id, [dict(blocking, action="block")], _session_seq,
+                    )
+                except Exception as exc:
+                    sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
+            else:
+                perf.degraded("finding_persistence:budget")
 
     # The mode this call was governed under, for telemetry and the audit
     # record. The hook's --mode flag is only an install default: enforcement
@@ -1496,6 +1502,8 @@ def evaluate_tool_call(
     try:
         from prismor.runtime.enterprise import audit_trail as _audit
         if record and _audit.enabled():
+            if not _budget_allows(1.0):
+                raise TimeoutError("audit trail skipped: hook budget nearly exhausted")
             _authority = None
             try:
                 from prismor.runtime.enterprise import authority as _authz
@@ -1518,6 +1526,8 @@ def evaluate_tool_call(
                 eval_ms=_eval_ms,
             )
     except Exception as exc:
+        if isinstance(exc, TimeoutError):
+            perf.degraded("audit_trail:budget")
         sys.stderr.write(f"[prismor] audit trail error: {exc}\n")
         if os.environ.get("PRISMOR_AUDIT_STRICT", "").lower() in ("1", "true", "yes", "on"):
             # Blocked below, after telemetry: the SIEM still sees the call

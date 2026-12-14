@@ -44,9 +44,11 @@ unsigned (install ``prismor[signing]``).
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +58,8 @@ from prismor.runtime.enterprise import identity as _identity
 from prismor.runtime.enterprise import receipt_signing as _signing
 
 GENESIS = "0" * 64
+_HOOK_LOCK_RESERVE_S = 1.0
+_LOCK_POLL_INTERVAL_S = 0.005
 
 # Fields attached by signing, never part of the chained hash.
 _SIGNATURE_FIELDS = frozenset(
@@ -97,11 +101,63 @@ def state_path() -> Path:
 
 @contextmanager
 def _locked(path: Path) -> Iterator[Any]:
-    # Delegates to the one guarded implementation. A bare `import fcntl`
-    # here raised ImportError on every tool call on Windows.
-    from prismor.runtime.store import file_lock
-    with file_lock(path):
+    # Delegates to the one guarded implementation when no hook watchdog is
+    # armed. When inside a hook budget, poll non-blocking so a contended audit
+    # lock aborts before the watchdog instead of costing the whole call.
+    from prismor.runtime.hook_failclosed import time_left
+    from prismor.runtime.store import fcntl, file_lock, msvcrt
+
+    if time_left() is None:
+        with file_lock(path):
+            yield
+        return
+    if fcntl is None and msvcrt is None:
         yield
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_suffix(path.suffix + ".lock")
+    with open(lock, "a+", encoding="utf-8") as handle:
+        locked = False
+        try:
+            while True:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    else:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError as exc:
+                    contention = (
+                        fcntl is None
+                        or exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+                    )
+                    if not contention:
+                        break  # filesystem refuses locking; proceed unserialized
+                    rem = time_left()
+                    if rem is not None and rem <= _HOOK_LOCK_RESERVE_S:
+                        raise TimeoutError(
+                            "audit trail lock wait exceeded remaining hook budget"
+                        ) from exc
+                    sleep_s = (
+                        _LOCK_POLL_INTERVAL_S
+                        if rem is None
+                        else min(_LOCK_POLL_INTERVAL_S, max(0.0, (rem - _HOOK_LOCK_RESERVE_S) * 0.5))
+                    )
+                    time.sleep(sleep_s)
+            yield
+        finally:
+            if locked:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    else:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
 
 
 def _read_state(path: Path) -> Dict[str, Any]:

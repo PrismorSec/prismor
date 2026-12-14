@@ -457,3 +457,159 @@ def test_watchdog_expiry_mid_append_leaves_no_gap(tmp_path):
     lines = (tmp_path / "audit" / "trail.jsonl").read_text().splitlines()
     state = json.loads((tmp_path / "audit" / "chain.json").read_text())
     assert len(lines) == 1 and json.loads(lines[0])["seq"] == state["seq"] == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fcntl.flock contention harness is POSIX-only")
+def test_audit_trail_lock_contention_respects_hook_budget_and_strict_mode(trail, tmp_path, monkeypatch):
+    """Issue #1263: holding the chain lock must never stall a hook into the watchdog."""
+    import os
+    import subprocess
+    import textwrap
+    import time
+
+    from prismor.runtime import hook_failclosed, perf, runtime
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    lock_path = trail.state_path().with_suffix(trail.state_path().suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    ready_file = tmp_path / "lock.ready"
+
+    holder_script = textwrap.dedent("""
+        import fcntl, sys, time
+        from pathlib import Path
+        lock_path = Path(sys.argv[1])
+        ready_path = Path(sys.argv[2])
+        hold_s = float(sys.argv[3])
+        with open(lock_path, "a+") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            ready_path.write_text("locked", encoding="utf-8")
+            time.sleep(hold_s)
+    """)
+
+    prompt_event = {
+        "type": "prompt",
+        "agent": "claude",
+        "agent_event": "UserPromptSubmit",
+        "prompt": "summarize this repo",
+        "ts": "2026-01-01T00:00:00Z",
+        "metadata": {"raw": {"transcript_path": str(tmp_path / "missing.jsonl")}},
+    }
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder_script, str(lock_path), str(ready_file), "5.0"],
+        env=os.environ,
+    )
+    try:
+        deadline_wait = time.monotonic() + 5.0
+        while not ready_file.exists():
+            assert time.monotonic() < deadline_wait, "lock holder did not acquire lock"
+            time.sleep(0.01)
+
+        # Default best-effort mode with 1.3s remaining budget: wait aborts at ~1.0s reserve
+        # so the hook finishes screening and returns without hitting the watchdog.
+        perf.reset()
+        monkeypatch.delenv("PRISMOR_AUDIT_STRICT", raising=False)
+        monkeypatch.setattr(hook_failclosed, "_DEADLINE", time.monotonic() + 1.3)
+        t0 = time.perf_counter()
+        dec = runtime.evaluate_tool_call(
+            event=prompt_event,
+            workspace=ws,
+            agent="claude",
+            mode="enforce",
+            session_id="lock-budget-1263",
+        )
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.9, f"audit lock blocked too long: {elapsed:.2f}s"
+        assert dec.allow is True
+        assert "audit_trail:budget" in perf.DEGRADED
+
+        # Blocking call under best-effort mode and lock contention still returns the
+        # real policy block instead of stalling on the audit lock.
+        perf.reset()
+        monkeypatch.setattr(hook_failclosed, "_DEADLINE", time.monotonic() + 1.3)
+        t0 = time.perf_counter()
+        block_dec = runtime.evaluate_tool_call(
+            event={
+                "type": "shell",
+                "agent": "claude",
+                "agent_event": "PreToolUse",
+                "command": "rm -" + "rf /",
+                "ts": "2026-01-01T00:00:01Z",
+                "metadata": {"tool_name": "Bash"},
+            },
+            workspace=ws,
+            agent="claude",
+            mode="enforce",
+            session_id="lock-budget-block-1263",
+        )
+        block_elapsed = time.perf_counter() - t0
+        assert block_elapsed < 0.9, f"blocking call stalled on audit lock: {block_elapsed:.2f}s"
+        assert block_dec.allow is False
+        assert block_dec.blocking is not None
+        assert block_dec.blocking["ruleId"] == "destructive-command"
+        assert "audit_trail:budget" in perf.DEGRADED
+
+        # PRISMOR_AUDIT_STRICT=1 fails closed cleanly before the watchdog fires.
+        perf.reset()
+        monkeypatch.setenv("PRISMOR_AUDIT_STRICT", "1")
+        monkeypatch.setattr(hook_failclosed, "_DEADLINE", time.monotonic() + 1.3)
+        t0 = time.perf_counter()
+        strict_dec = runtime.evaluate_tool_call(
+            event=prompt_event,
+            workspace=ws,
+            agent="claude",
+            mode="enforce",
+            session_id="lock-budget-strict-1263",
+        )
+        strict_elapsed = time.perf_counter() - t0
+        assert strict_elapsed < 0.9, f"strict audit lock blocked too long: {strict_elapsed:.2f}s"
+        assert strict_dec.allow is False
+        assert strict_dec.blocking is not None
+        assert strict_dec.blocking["ruleId"] == "audit-trail-strict"
+        assert "audit_trail:budget" in perf.DEGRADED
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+        monkeypatch.setattr(hook_failclosed, "_DEADLINE", None)
+        perf.reset()
+
+
+def test_low_budget_skips_post_verdict_finding_persistence_and_audit_trail(trail, tmp_path, monkeypatch):
+    """Issue #1263: <=1.0s remaining skips post-verdict SQLite upsert and audit append."""
+    import time
+
+    from prismor.runtime import hook_failclosed, perf, runtime
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("post-verdict persistence/audit must not run below reserve")
+
+    monkeypatch.setattr(runtime, "persist_runtime_findings", _boom)
+    monkeypatch.setattr(trail, "append_action_record", _boom)
+    monkeypatch.setattr(hook_failclosed, "_DEADLINE", time.monotonic() + 0.5)
+    perf.reset()
+    try:
+        dec = runtime.evaluate_tool_call(
+            event={
+                "type": "shell",
+                "agent": "claude",
+                "agent_event": "PreToolUse",
+                "command": "rm -" + "rf /",
+                "ts": "2026-01-01T00:00:00Z",
+                "metadata": {"tool_name": "Bash"},
+            },
+            workspace=ws,
+            agent="claude",
+            mode="enforce",
+            session_id="low-budget-persist-1263",
+        )
+        assert dec.allow is False
+        assert dec.blocking is not None
+        assert "finding_persistence:budget" in perf.DEGRADED
+        assert "audit_trail:budget" in perf.DEGRADED
+    finally:
+        monkeypatch.setattr(hook_failclosed, "_DEADLINE", None)
+        perf.reset()
