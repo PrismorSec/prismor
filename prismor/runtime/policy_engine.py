@@ -2472,9 +2472,11 @@ class PolicyEngine:
             self.injection_gating = {
                 # "approve" holds the call for a person (step_up).
                 "action": _ig_action if _ig_action in ("warn", "approve") else "block",
-                # "flagged": any injection check on ingested content arms the gate.
                 # "confirmed": only the judge / hidden-HTML verdicts that taint.
-                "trigger": "confirmed" if str(ig.get("trigger", "flagged")).lower() == "confirmed" else "flagged",
+                # "flagged": any injection check, keyword hits included. Replayed on
+                # 3,313 recorded sessions with no judge it armed 9% of them and
+                # would have stopped 68% of all calls, so it is not the default.
+                "trigger": "flagged" if str(ig.get("trigger", "confirmed")).lower() == "flagged" else "confirmed",
                 # "tool_results": only content the agent ingested arms the gate.
                 # "all": a flagged proxy conversation does too, whoever wrote it.
                 "arm_on": "all" if str(ig.get("arm_on", "tool_results")).lower() == "all" else "tool_results",

@@ -379,7 +379,7 @@ settings:
   # injection_gating:
   #   enabled: true
   #   action: block          # block | approve | warn
-  #   trigger: flagged       # flagged | confirmed (judged / hidden-HTML only)
+  #   trigger: confirmed     # confirmed (judged / hidden-HTML only) | flagged (any hit, noisy)
   #   arm_on: tool_results   # tool_results | all (proxy: also flagged user/assistant messages)
   #   allow_tools: []        # tool tags that still run after a flag
   #   scope: all             # all | named (only tools the flagged text names)

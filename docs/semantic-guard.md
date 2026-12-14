@@ -597,7 +597,7 @@ settings:
   injection_gating:
     enabled: true
     action: block        # block | approve | warn
-    trigger: flagged     # flagged | confirmed
+    trigger: confirmed   # confirmed | flagged
     arm_on: tool_results # tool_results | all
     allow_tools: [Glob]  # still callable after a flag
     scope: all           # all | named
@@ -605,11 +605,12 @@ settings:
 
 - `action: approve` holds the call for a person (Claude Code asks inline; other
   hosts post an approval request). `warn` only records it.
-- `trigger: flagged` arms the gate on any injection check that fires on ingested
-  content, including the built-in rules with no judge configured. It catches
-  more and also fires on pages that merely discuss injection; `approve` keeps
-  that cheap. `trigger: confirmed` arms only on the verdicts that already taint
-  a session: a judged semantic hit, or CRITICAL hidden HTML.
+- `trigger: confirmed` arms only on the verdicts that already taint a session: a
+  judged semantic hit, or CRITICAL hidden HTML. Configure a judge, or it will
+  rarely fire. `trigger: flagged` arms on any injection check, keyword hits
+  included. It is noisy: on 30 days of one developer's recorded sessions with no
+  judge it armed 9% of sessions and would have stopped 68% of calls, against 0.2%
+  and 1.3% for `confirmed`.
 - `arm_on: tool_results` arms on what the agent ingested. On the LLM proxy, a
   flagged user or assistant message is reported and does not arm the gate, so
   pasting an injection-like document does not lock your own session. `arm_on: all`

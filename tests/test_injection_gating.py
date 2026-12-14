@@ -103,7 +103,7 @@ class InjectionGating(unittest.TestCase):
             "version: '1.0'\nsettings:\n  injection_gating:\n    enabled: true\n"
             "    action: block\n    allow_tools: [Read]\n")
         eng = PolicyEngine(workspace=ws)
-        self.assertEqual(eng.injection_gating, {"action": "block", "trigger": "flagged", "arm_on": "tool_results", "allow_tools": ["Read"], "scope": "all", "intent": ""})
+        self.assertEqual(eng.injection_gating, {"action": "block", "trigger": "confirmed", "arm_on": "tool_results", "allow_tools": ["Read"], "scope": "all", "intent": ""})
         self.assertEqual(PolicyEngine(workspace=Path(tempfile.mkdtemp())).injection_gating, {})
 
 

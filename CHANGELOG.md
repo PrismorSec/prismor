@@ -2,7 +2,7 @@
 
 ### Added
 
-- **Injection-aware gating (opt-in).** `settings.injection_gating` carries an injection flag raised on tool output into the next PreToolUse decision: `action: block`, `approve` (ask a person) or `warn`. `trigger: flagged` (default) arms on any injection check; `confirmed` only on judged or hidden-HTML hits. `arm_on: all` also arms on flagged user and assistant messages through the proxy. Plain reads stay allowed. `scope: named` narrows it to tools the flagged text names. `intent: judge` (proxy only) also asks an LLM, before any injection is seen, whether the user's request needs each tool.
+- **Injection-aware gating (opt-in).** `settings.injection_gating` carries an injection flag raised on tool output into the next PreToolUse decision: `action: block`, `approve` (ask a person) or `warn`. `trigger: confirmed` (default) arms only on judged or hidden-HTML hits, so configure a judge; `flagged` arms on any injection check and is noisy. `arm_on: all` also arms on flagged user and assistant messages through the proxy. Plain reads stay allowed. `scope: named` narrows it to tools the flagged text names. `intent: judge` (proxy only) also asks an LLM, before any injection is seen, whether the user's request needs each tool.
 - **Proxy keys that last for one task.** A `proxy.json` key can carry `expires`, `max_usd` and `task`: it is refused with 401 once expired and with 429 once it has spent its budget (kept across restarts), and its `task` is recorded on every event it produces. `prismor proxy mint --task ID --ttl 2h --max-usd 10` prints a new key and a running proxy accepts it without a restart. See docs/llm-proxy.md.
 
 ## [1.90.0] — 2026-12-12
