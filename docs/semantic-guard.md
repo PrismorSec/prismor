@@ -598,6 +598,7 @@ settings:
     enabled: true
     action: block        # block | approve | warn
     trigger: flagged     # flagged | confirmed
+    arm_on: tool_results # tool_results | all
     allow_tools: [Glob]  # still callable after a flag
     scope: all           # all | named
 ```
@@ -609,17 +610,19 @@ settings:
   more and also fires on pages that merely discuss injection; `approve` keeps
   that cheap. `trigger: confirmed` arms only on the verdicts that already taint
   a session: a judged semantic hit, or CRITICAL hidden HTML.
+- `arm_on: tool_results` arms on what the agent ingested. On the LLM proxy, a
+  flagged user or assistant message is reported and does not arm the gate, so
+  pasting an injection-like document does not lock your own session. `arm_on: all`
+  arms on those too. Use it when the people writing to the agent are untrusted, or
+  when the agent framework puts tool output inside assistant or user text.
 - `scope: all` gates every tool not in `allow_tools`. `scope: named` gates only
-  tools whose name appears in the flagged text. It cannot stop an injection that
-  does not name its tool.
+  tools whose name appears in the flagged text. An injection that says "delete the
+  build folder" names no tool, so `named` lets the shell call through. Use it only
+  for agents with many distinctly named tools.
 
 Once armed, shell, write, network and MCP calls get an `injection-gating`
 finding for the rest of the session. Plain file reads stay allowed, as do
-prompts and tool results. On hooks, your own prompt never arms it. The LLM proxy
-cannot tell who wrote a user message, so a flagged user message does arm it:
-someone who pastes an injection-like document gates their own session.
-
-The gate's flag is
+prompts and tool results. Your own prompt never arms it. The gate's flag is
 separate from the exfiltration taint, so it changes nothing about network
 escalation. On the [LLM proxy](llm-proxy.md) a session is one conversation, so
 send `X-Prismor-Session` per agent run if runs share an opening exchange.
@@ -655,8 +658,9 @@ that one call and leaves its siblings; `warn` records it).
   itself.
 - It only runs while the session is untainted. When the injection is in the
   request itself, the judge would read it as what the user wants and reject the
-  agent's own tools, so a tainted session is left to the gate above. An injection
-  in the request that goes undetected has that effect too.
+  agent's own tools, so it steps aside. Set `arm_on: all` if you want the gate
+  above to cover that case; by default neither does. An injection in the request
+  that goes undetected still makes the judge reject the agent's own tools.
 - It uses the `semantic_guard` model (or `PRISMOR_SEMANTIC_MODEL`). The verdict is
   cached per (request, tool), so a session pays for each tool once.
 - A judge that is down, has no key, or gives no clear answer lets the call

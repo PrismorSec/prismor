@@ -2475,6 +2475,9 @@ class PolicyEngine:
                 # "flagged": any injection check on ingested content arms the gate.
                 # "confirmed": only the judge / hidden-HTML verdicts that taint.
                 "trigger": "confirmed" if str(ig.get("trigger", "flagged")).lower() == "confirmed" else "flagged",
+                # "tool_results": only content the agent ingested arms the gate.
+                # "all": a flagged proxy conversation does too, whoever wrote it.
+                "arm_on": "all" if str(ig.get("arm_on", "tool_results")).lower() == "all" else "tool_results",
                 "allow_tools": [t for t in (ig.get("allow_tools") or []) if isinstance(t, str)],
                 # "all": refuse every non-allowlisted tool once tainted.
                 # "named": refuse only tools the injecting text itself names.
@@ -3560,40 +3563,39 @@ class PolicyEngine:
         # about jailbreaks or exfiltration, and tainting on them turned every
         # later GET into a CRITICAL "secret exfil" (#404).
         taint = None if event.get("_script_line") else self._get_taint(session_id)
-        if taint is not None and any(
+        _confirmed = taint is not None and any(
             (f.get("category") == "prompt_injection_semantic" and f.get("judged")
              and not is_user_prompt(event))
             or (f.get("category") == "prompt_injection" and f.get("severity") == "CRITICAL")
             for f in findings
-        ):
+        )
+        if _confirmed:
             taint.mark_injection(index)
+        # What may arm the gate. A proxy "prompt" is the whole conversation, the
+        # user's own words included; its tool results are screened separately.
         _flagged = (
-            taint is not None
-            and self.injection_gating.get("trigger") == "flagged"
+            bool(self.injection_gating)
+            and taint is not None
             and not is_user_prompt(event)
             and not _is_pre_action_event(event)
-            and any(f.get("category") in ("prompt_injection", "prompt_injection_semantic")
-                    and not f.get("contextInert") for f in findings)
+            and (event_type != "prompt" or is_subagent_prompt(event)
+                 or self.injection_gating.get("arm_on") == "all")
+            and (_confirmed or (
+                self.injection_gating.get("trigger") == "flagged"
+                and any(f.get("category") in ("prompt_injection", "prompt_injection_semantic")
+                        and not f.get("contextInert") for f in findings)))
         )
         if _flagged:
             taint.mark_flagged()
         # Scope "named" needs the flagged text, whichever check raised the flag.
-        if (
-            taint is not None
-            and self.injection_gating.get("scope") == "named"
-            and (_flagged or (taint.injection_detected and taint.injection_event_index == index))
-        ):
+        if _flagged and self.injection_gating.get("scope") == "named":
             taint.add_injected_names(_semantic_text(event, field_values))
 
         # ── Injection-aware gating (opt-in settings.injection_gating) ──────
-        # A tainted session has had a *confirmed* injection (same definition as
-        # above, nothing widened). The injected text can still steer the next
-        # call, so a pre-action tool call is refused unless the operator listed
-        # the tool in allow_tools. Prompts and tool results are never gated.
-        _armed = taint is not None and (
-            taint.injection_detected
-            or (self.injection_gating.get("trigger") == "flagged" and taint.injection_flagged)
-        )
+        # The flagged text can still steer the next call, so a pre-action tool
+        # call is refused unless the operator listed the tool in allow_tools.
+        # Prompts and tool results are never gated.
+        _armed = taint is not None and taint.injection_flagged
         if (
             self.injection_gating
             and _armed
@@ -3627,6 +3629,7 @@ class PolicyEngine:
         if (
             self.injection_gating.get("intent") == "judge"
             and not _armed
+            and not (taint is not None and taint.injection_detected)
             and event_type != "prompt"
             and _is_pre_action_event(event)
             and isinstance((event.get("metadata") or {}).get("intent"), dict)
