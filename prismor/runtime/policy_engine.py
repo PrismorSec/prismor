@@ -2469,17 +2469,20 @@ class PolicyEngine:
         self.injection_gating = {}
         if isinstance(ig, dict) and ig.get("enabled"):
             _ig_action = str(ig.get("action", "block")).lower()
+            _ig_arm = str(ig.get("arm_on", "external")).lower()
             self.injection_gating = {
                 # "approve" holds the call for a person (step_up).
                 "action": _ig_action if _ig_action in ("warn", "approve") else "block",
-                # "confirmed": only the judge / hidden-HTML verdicts that taint.
-                # "flagged": any injection check, keyword hits included. Replayed on
-                # 3,313 recorded sessions with no judge it armed 9% of them and
-                # would have stopped 68% of all calls, so it is not the default.
+                # "confirmed": a judged verdict at block level (semantic_guard
+                # block_threshold), or CRITICAL hidden HTML.
+                # "flagged": any injection check, keyword hits included.
                 "trigger": "flagged" if str(ig.get("trigger", "confirmed")).lower() == "flagged" else "confirmed",
-                # "tool_results": only content the agent ingested arms the gate.
-                # "all": a flagged proxy conversation does too, whoever wrote it.
-                "arm_on": "all" if str(ig.get("arm_on", "tool_results")).lower() == "all" else "tool_results",
+                # Whose text may arm the gate. "external": web and MCP content.
+                # "tool_results": also files, command output, subagent reports.
+                # "all": also a flagged proxy conversation, whoever wrote it.
+                # The narrow defaults come from replaying recorded sessions: the
+                # wide ones stopped a third of all calls on benign security text.
+                "arm_on": _ig_arm if _ig_arm in ("tool_results", "all") else "external",
                 "allow_tools": [t for t in (ig.get("allow_tools") or []) if isinstance(t, str)],
                 # "all": refuse every non-allowlisted tool once tainted.
                 # "named": refuse only tools the injecting text itself names.
@@ -3565,27 +3568,31 @@ class PolicyEngine:
         # about jailbreaks or exfiltration, and tainting on them turned every
         # later GET into a CRITICAL "secret exfil" (#404).
         taint = None if event.get("_script_line") else self._get_taint(session_id)
-        _confirmed = taint is not None and any(
+        if taint is not None and any(
             (f.get("category") == "prompt_injection_semantic" and f.get("judged")
              and not is_user_prompt(event))
             or (f.get("category") == "prompt_injection" and f.get("severity") == "CRITICAL")
             for f in findings
-        )
-        if _confirmed:
+        ):
             taint.mark_injection(index)
         # What may arm the gate. A proxy "prompt" is the whole conversation, the
         # user's own words included; its tool results are screened separately.
+        _arm_on = self.injection_gating.get("arm_on", "external")
         _flagged = (
             bool(self.injection_gating)
             and taint is not None
             and not is_user_prompt(event)
             and not _is_pre_action_event(event)
-            and (event_type != "prompt" or is_subagent_prompt(event)
-                 or self.injection_gating.get("arm_on") == "all")
-            and (_confirmed or (
-                self.injection_gating.get("trigger") == "flagged"
-                and any(f.get("category") in ("prompt_injection", "prompt_injection_semantic")
-                        and not f.get("contextInert") for f in findings)))
+            and (_arm_on == "all"
+                 or (_arm_on == "tool_results" and (event_type != "prompt" or is_subagent_prompt(event)))
+                 or _is_external_content(event))
+            and any(
+                f.get("category") in ("prompt_injection", "prompt_injection_semantic")
+                and not f.get("contextInert")
+                and (self.injection_gating.get("trigger") == "flagged"
+                     or (f.get("severity") == "CRITICAL"
+                         and (f.get("judged") or f.get("category") == "prompt_injection")))
+                for f in findings)
         )
         if _flagged:
             taint.mark_flagged()
@@ -6104,6 +6111,22 @@ def _extract_invoked_scripts(command: str) -> List[str]:
             if _add(m.group("path")):
                 return out
     return out
+
+
+def _is_external_content(event: Dict[str, Any]) -> bool:
+    """Text that came from outside the machine: a web fetch or an MCP server.
+
+    On the LLM proxy a known coding agent names its tools the same way; any other
+    app's tools have arbitrary names, so every tool result it sends counts.
+    """
+    if event.get("type") == "network" or event.get("mcp_server"):
+        return True
+    if event.get("type") != "tool_result":
+        return False
+    meta = event.get("metadata") or {}
+    if str(meta.get("tool_name") or "").startswith(("mcp__", "WebFetch", "WebSearch")):
+        return True
+    return event.get("agent") == "prismor-proxy" and not meta.get("client_session_id")
 
 
 def _gate_verdict(action: str) -> Dict[str, str]:

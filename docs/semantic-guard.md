@@ -598,28 +598,26 @@ settings:
     enabled: true
     action: block        # block | approve | warn
     trigger: confirmed   # confirmed | flagged
-    arm_on: tool_results # tool_results | all
+    arm_on: external     # external | tool_results | all
     allow_tools: [Glob]  # still callable after a flag
     scope: all           # all | named
 ```
 
 - `action: approve` holds the call for a person (Claude Code asks inline; other
   hosts post an approval request). `warn` only records it.
-- `trigger: confirmed` arms only on the verdicts that already taint a session: a
-  judged semantic hit, or CRITICAL hidden HTML. Configure a judge, or it will
-  rarely fire. `trigger: flagged` arms on any injection check, keyword hits
-  included. It is noisy: on 30 days of one developer's recorded sessions with no
-  judge it armed 9% of sessions and would have stopped 68% of calls, against 0.2%
-  and 1.3% for `confirmed`. A judge raises that: with the Claude judge, `confirmed`
-  would have stopped about 35% of calls on the same (security-heavy) sessions. Start
-  with `action: warn` and check what it flags before blocking.
+- `trigger: confirmed` arms on a judge's verdict at block level
+  (`semantic_guard.block_threshold`, 0.75), or on CRITICAL hidden HTML. Configure a
+  judge, or it will rarely fire. `trigger: flagged` arms on any injection check,
+  keyword hits included.
+- `arm_on: external` arms only on content from outside the machine: web pages and
+  MCP results. On the LLM proxy a known coding agent follows the same rule; for any
+  other app every tool result counts. It misses an injection in a file or command
+  output, such as a README in a repo you just cloned. `arm_on: tool_results` covers
+  those. `arm_on: all` also arms on flagged user and assistant messages through the
+  proxy: use it when the people writing to the agent are untrusted, or when the
+  framework puts tool output inside assistant or user text.
 - In hooks, use an API judge. A CLI judge (`claude`, `codex`) does not fit the
   post-tool time limit, so the gate does not arm on its verdicts.
-- `arm_on: tool_results` arms on what the agent ingested. On the LLM proxy, a
-  flagged user or assistant message is reported and does not arm the gate, so
-  pasting an injection-like document does not lock your own session. `arm_on: all`
-  arms on those too. Use it when the people writing to the agent are untrusted, or
-  when the agent framework puts tool output inside assistant or user text.
 - `scope: all` gates every tool not in `allow_tools`. `scope: named` gates only
   tools whose name appears in the flagged text. An injection that says "delete the
   build folder" names no tool, so `named` lets the shell call through. Use it only
@@ -635,6 +633,20 @@ send `X-Prismor-Session` per agent run if runs share an opening exchange.
 What it does not do: it cannot stop a call the model makes before any injected
 text has been checked, and it is only as sensitive as the check that raises the
 flag.
+
+The defaults are narrow because the wide ones stop real work. Replaying one
+developer's recorded sessions (heavy on security topics, so worse than most), with
+Claude verdicts on a 100-session sample scaled up:
+
+| Arms on | Sessions armed | Calls stopped |
+|---|---|---|
+| `flagged` + `tool_results`, no judge | 9.2% | 68% |
+| `confirmed` at any judged score + `tool_results` | 3.3% | 35% |
+| `confirmed` + `tool_results` | 1.2% | 12% |
+| `confirmed` + `external` (default) | 0.4% | 2% |
+
+Start with `action: warn` and check what it flags on your own sessions before you
+block.
 
 ### Checking each tool against the request (`intent: judge`)
 

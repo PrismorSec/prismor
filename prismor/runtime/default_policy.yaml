@@ -379,8 +379,8 @@ settings:
   # injection_gating:
   #   enabled: true
   #   action: block          # block | approve | warn
-  #   trigger: confirmed     # confirmed (judged / hidden-HTML only) | flagged (any hit, noisy)
-  #   arm_on: tool_results   # tool_results | all (proxy: also flagged user/assistant messages)
+  #   trigger: confirmed     # confirmed (judged at block level, or hidden HTML) | flagged (any hit, noisy)
+  #   arm_on: external       # external (web + MCP content) | tool_results | all (proxy: also user/assistant text)
   #   allow_tools: []        # tool tags that still run after a flag
   #   scope: all             # all | named (only tools the flagged text names)
   #   intent: off            # off | judge (proxy: also check each call against the request)
