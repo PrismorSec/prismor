@@ -1770,11 +1770,19 @@ def _dispatch_refusals(
         if not fresh:
             return
         seen_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(seen_file, "a", encoding="utf-8") as fh:
-            fh.writelines(r["uuid"] + "\n" for r in fresh)
     except Exception:
         return
     for r in fresh:
+        # Marked one at a time: a refusal the budget leaves no room for stays
+        # unseen, and the next prompt ships it.
+        if not _budget_allows(1.0):
+            perf.degraded("refusals:budget")
+            return
+        try:
+            with open(seen_file, "a", encoding="utf-8") as fh:
+                fh.write(r["uuid"] + "\n")
+        except OSError:
+            return
         _dispatch_telemetry(
             engine=engine,
             findings=[{"action": "allow", "severity": "info", "category": r["category"],
@@ -1797,7 +1805,13 @@ def _dispatch_cloak_ledger(
         records = _ledger.drain()
     except Exception:
         return
-    for rec in records:
+    for i, rec in enumerate(records):
+        # drain() already removed these lines, so a watchdog exit mid-loop would
+        # lose them: hand the rest back for the next call instead.
+        if not _budget_allows(1.0):
+            _ledger.requeue(records[i:])
+            perf.degraded("cloak_ledger:budget")
+            return
         finding = _ledger.to_finding(rec)
         sid = str(rec.get("session_id") or "") or session_id
         # Only the guards that stop a call: routine output scrubs would raise

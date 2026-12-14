@@ -78,6 +78,16 @@ def drain() -> List[Dict[str, Any]]:
     return records
 
 
+def requeue(records: List[Dict[str, Any]]) -> None:
+    """Put drained lines back for the next call. One append, so a hook logging
+    at the same moment does not interleave. Best-effort, like the writer."""
+    try:
+        with open(ledger_path(), "a", encoding="utf-8") as fh:
+            fh.write("".join(json.dumps(r) + "\n" for r in records))
+    except OSError:
+        pass
+
+
 def to_finding(rec: Dict[str, Any]) -> Dict[str, Any]:
     """One ledger line as a finding. A redaction or a block already happened
     on the device, so the finding reports what was done (mode=enforce for a
