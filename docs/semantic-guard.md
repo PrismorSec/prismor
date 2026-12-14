@@ -610,7 +610,11 @@ settings:
   rarely fire. `trigger: flagged` arms on any injection check, keyword hits
   included. It is noisy: on 30 days of one developer's recorded sessions with no
   judge it armed 9% of sessions and would have stopped 68% of calls, against 0.2%
-  and 1.3% for `confirmed`.
+  and 1.3% for `confirmed`. A judge raises that: with the Claude judge, `confirmed`
+  would have stopped about 35% of calls on the same (security-heavy) sessions. Start
+  with `action: warn` and check what it flags before blocking.
+- In hooks, use an API judge. A CLI judge (`claude`, `codex`) does not fit the
+  post-tool time limit, so the gate does not arm on its verdicts.
 - `arm_on: tool_results` arms on what the agent ingested. On the LLM proxy, a
   flagged user or assistant message is reported and does not arm the gate, so
   pasting an injection-like document does not lock your own session. `arm_on: all`
