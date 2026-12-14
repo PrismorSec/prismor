@@ -11,9 +11,11 @@ from __future__ import annotations
 import base64
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
+import time
 import types
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -48,7 +50,7 @@ def home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def provider(home, monkeypatch):
-    st = {"n": 0, "live": {}, "seen": [], "down": False, "revoke_down": False}
+    st = {"n": 0, "live": {}, "seen": [], "down": False, "revoke_down": False, "slow": 0}
 
     class H(BaseHTTPRequestHandler):
         def _go(self):
@@ -61,6 +63,7 @@ def provider(home, monkeypatch):
                 st["n"] += 1
                 value = f"dynamic-{st['n']}-{TAIL}"
                 st["live"][f"lease/{st['n']}"] = value
+                time.sleep(st["slow"])
                 status, out = 200, {"lease_id": f"lease/{st['n']}", "lease_duration": 600,
                                     "data": {"username": f"v-token-ro-{st['n']}-user", "password": value}}
             elif self.path == "/v1/secret/static":
@@ -438,3 +441,44 @@ def test_hermes_terminal(db):
         ["bash", "-c", a["command"]], capture_output=True, text=True, timeout=60).stdout)
     assert out == f"dynamic-2-{TAIL}" and not db["live"]
     assert TAIL not in mod.on_transform_terminal_output(output=out)
+
+
+# ── a timeout ───────────────────────────────────────────────────────────────
+
+def _kill_while(db, argv, sig_to, when, **kw):
+    """Start argv, SIGTERM it once ``when()``, and wait for what it minted to end."""
+    p = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **kw)
+    end = time.time() + 60
+    while not when() and time.time() < end:
+        time.sleep(0.02)
+    assert db["live"]
+    sig_to(p.pid, signal.SIGTERM)
+    p.wait(timeout=60)
+    while db["live"] and time.time() < end:
+        time.sleep(0.05)
+    assert not db["live"]
+    return p.returncode
+
+
+@posix
+@pytest.mark.parametrize("during_mint", [True, False])
+def test_shell_timeout_still_revokes(db, tmp_path, during_mint):
+    # The provider has made the credential but not answered yet: the resolver
+    # does not know it, so nothing but finishing the mint can end it.
+    db["slow"] = 1.0 if during_mint else 0
+    ran = tmp_path / "ran"
+    command = hook(f"touch {ran}; sleep 50 # {ph('db_password')}")["updatedInput"]["command"]
+    _kill_while(db, ["bash", "-c", command], os.killpg, (lambda: db["live"]) if during_mint else ran.exists)
+    assert ran.exists() is not during_mint  # told to stop before it began
+
+
+@posix
+@pytest.mark.parametrize("during_mint", [True, False])
+def test_cloak_run_timeout_still_revokes(db, tmp_path, during_mint):
+    db["slow"] = 1.0 if during_mint else 0
+    ran = tmp_path / "ran"
+    code = "import sys; from prismor.runtime.cloaking.runtime import run_decloaked_command as r; sys.exit(r(sys.argv[1:]))"
+    argv = [sys.executable, "-c", code, f"PW={ph('db_password')}", "sh", "-c", f"touch {ran}; exec sleep 50"]
+    assert _kill_while(db, argv, os.kill, (lambda: db["live"]) if during_mint else ran.exists,
+                       env={**os.environ, "PYTHONPATH": str(Path(mint.__file__).parents[3])}) == 143
+    assert ran.exists() is not during_mint

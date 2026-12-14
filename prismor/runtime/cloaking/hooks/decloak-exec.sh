@@ -125,7 +125,13 @@ if (( ${#mint_names[@]} )); then
     echo "prismor cloak refused: no credential could be minted, Prismor has moved since it was set up (add the secret again with --from-ref)" >&2
     exit 126
   fi
-  _issued="$("$_py" -I "$_mint" issue "$SECRETS_DIR" "${mint_names[@]}" </dev/null)" || exit 126
+  # A timeout signals the whole process group. The mint ignores it and finishes:
+  # a credential the provider made but nobody recorded could not be revoked.
+  # PIPE: the same timeout kills the scrubber reading this output, and bash
+  # reports the killed command into that pipe before it gets to the revoke.
+  _stopped=""
+  trap '_stopped=1' HUP INT TERM PIPE
+  _issued="$(trap '' HUP INT TERM; exec "$_py" -I "$_mint" issue "$SECRETS_DIR" "${mint_names[@]}" </dev/null)" || exit 126
   while read -r _n _entry; do
     if [[ "$_n" == id ]] && [[ "$_entry" != minted_* ]]; then mint_ids+=" $_entry"; continue; fi
     var="${_n//_/__}"; var="_PRISMOR_SECRET_${var//-/_D}"
@@ -289,9 +295,11 @@ fi
 # A subshell, so `exit` or `exec` in the command still comes back here to end
 # the credential. A signal kills the command, not this shell; after a SIGKILL
 # the credential dies at its own expiry.
-trap : HUP INT TERM
-( eval "$out" )
-status=$?
+status=143
+if [[ -z "$_stopped" ]]; then
+  ( eval "$out" )
+  status=$?
+fi
 # shellcheck disable=SC2086
-"$_py" -I "$_mint" revoke "$SECRETS_DIR" $mint_ids </dev/null
+( trap '' HUP INT TERM; exec "$_py" -I "$_mint" revoke "$SECRETS_DIR" $mint_ids </dev/null )
 exit "$status"

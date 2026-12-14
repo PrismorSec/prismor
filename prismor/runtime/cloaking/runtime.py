@@ -920,6 +920,11 @@ def run_decloaked_command(argv: Iterable[str]) -> int:
         sys.stderr.write(f"error: prismor cloak run refused: {blocked}\n")
         return 2
     from prismor.runtime.cloaking.sources import SourceError
+    old_term = None
+    if names & mint.stand_ins().keys():
+        # A timeout must still reach the revoke, so SIGTERM unwinds instead of killing.
+        import signal
+        old_term = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
         with mint.minted(sorted(names)) as fresh:
             if fresh:
@@ -930,6 +935,9 @@ def run_decloaked_command(argv: Iterable[str]) -> int:
     except SourceError as exc:
         sys.stderr.write(f"error: prismor cloak run refused: no credential could be minted: {exc}\n")
         return 2
+    finally:
+        if old_term is not None:
+            signal.signal(signal.SIGTERM, old_term)
     # Stand-ins are not secrets: mask what was stored or minted, nothing else.
     secrets = {**_read_secret_map(), **fresh}
     if proc.stdout:
