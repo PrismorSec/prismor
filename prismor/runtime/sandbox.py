@@ -547,19 +547,67 @@ _NET_DENIAL = re.compile(r"\[prismor\] sandbox:? blocked (?:connection to )?\S+?
 _FS_DENIAL = re.compile(
     r": Operation not permitted\s*$|EPERM: operation not permitted|"
     r"operation not permitted: \S|\[Errno 1\] Operation not permitted|Read-only file system\s*$")
+# bubblewrap hides a file behind /dev/null and a directory behind an empty one,
+# so a hidden path fails with everyday errors. They count only when the line
+# names a hidden path that does exist out here, where this hook runs.
+_HIDDEN_DENIAL = re.compile(r"permission denied|no such file or directory|connection refused", re.I)
+_PATH_SPLIT = re.compile(r"[\s'\"`:,;()<>\[\]]+")
+# A failed name lookup, as curl, git, wget, Python, Go, Node and ssh print it.
+_DNS_DENIAL = re.compile(
+    r"could not resolve (?:host|proxy)|unable to resolve host address|temporary failure in name resolution|"
+    r"name or service not known|nodename nor servname provided|getaddrinfo (?:EAI_AGAIN|ENOTFOUND) \S|"
+    r"network is unreachable", re.I)
 
 
-def denials(output: str) -> List[Tuple[str, str]]:
+def _hidden_paths(config: Dict[str, Any], root: Path) -> Tuple[str, ...]:
+    profile = build_profile(config, root)
+    hidden = profile.hidden + profile.sockets
+    if sys.platform != "darwin":
+        from prismor.runtime.sandbox_native import SECRET_PATHS
+        hidden += tuple(_real(p) for p in SECRET_PATHS)
+    return _uniq(hidden)
+
+
+def _names_hidden(line: str, hidden: Tuple[str, ...], cwd: str) -> bool:
+    for word in _PATH_SPLIT.split(line):
+        if not word:
+            continue
+        path = _real(os.path.join(cwd, os.path.expanduser(word)))
+        if any(path == h or path.startswith(h + os.sep) for h in hidden) and os.path.lexists(path):
+            return True
+    return False
+
+
+def _no_dns(network: str) -> bool:
+    """Whether a name lookup cannot work in this network mode: always in ``none``,
+    and on Linux in ``proxy`` too (its own network namespace)."""
+    return network == "none" or (network == "proxy" and sys.platform != "darwin")
+
+
+def denials(output: str, *, hidden: Tuple[str, ...] = (), cwd: str = "",
+            no_dns: bool = False) -> List[Tuple[str, str]]:
     """``(kind, line)`` for each distinct line of ``output`` that shows a refusal."""
     found: Dict[str, str] = {}
+    lookups = 50   # each one stats paths: a huge `find` error log must not slow the hook
     for line in output.splitlines():
-        kind = "network" if _NET_DENIAL.search(line) else "file" if _FS_DENIAL.search(line) else ""
+        if len(found) == 5:
+            break
+        if _NET_DENIAL.search(line) or (no_dns and _DNS_DENIAL.search(line)):
+            kind = "network"
+        elif _FS_DENIAL.search(line):
+            kind = "file"
+        elif hidden and lookups and _HIDDEN_DENIAL.search(line):
+            lookups -= 1
+            kind = "file" if _names_hidden(line[:1000], hidden, cwd) else ""
+        else:
+            kind = ""
         if kind:
             found.setdefault(line.strip()[:200], kind)
-    return [(kind, line) for line, kind in found.items()][:5]
+    return [(kind, line) for line, kind in found.items()]
 
 
-def denial_finding(event: Dict[str, Any], config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def denial_finding(event: Dict[str, Any], config: Dict[str, Any],
+                   workspace: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """A finding for a finished shell call the sandbox refused something to, else None."""
     cfg = effective_config(config)
     if (event.get("type") != "shell" or str(event.get("agent_event") or "").startswith("Pre")
@@ -567,7 +615,10 @@ def denial_finding(event: Dict[str, Any], config: Dict[str, Any]) -> Optional[Di
             or is_exempt(str(event.get("command") or ""))):
         return None
     texts = [str(event.get(k) or "") for k in ("response", "stdout", "stderr")]
-    hits = denials("\n".join(dict.fromkeys(texts)))
+    cwd = str((event.get("metadata") or {}).get("cwd") or workspace or "")
+    root = project_root({"cwd": cwd}, Path(cwd or "/"))
+    hits = denials("\n".join(dict.fromkeys(texts)), hidden=_hidden_paths(cfg, root), cwd=cwd,
+                   no_dns=_no_dns(cfg["network"]))
     if not hits:
         return None
     return {
@@ -585,9 +636,11 @@ def explain_denial(finding: Dict[str, Any]) -> str:
     why = []
     if "file" in title:
         why.append("Commands may write only the project, temp dirs and package caches (plus "
-                   "settings.sandbox.writable); git hooks, agent config and credential stores are locked.")
+                   "settings.sandbox.writable); git hooks, agent config and credential stores are locked, "
+                   "and a hidden credential file can look missing or unreadable.")
     if "network" in title:
-        why.append("Network goes through a proxy that allows only what settings.egress allows.")
+        why.append("Network, if this ring has any, goes through a proxy that allows only what "
+                   "settings.egress allows. Direct connections fail, and so can name lookups.")
     return ("Prismor sandbox: the refused access in the output above is most likely the OS sandbox, "
             "not a bug in the command or the machine. " + " ".join(why) + " Do not retry unchanged or work around it. "
             "If the access is needed, tell the user what was refused; only they can change the policy "
@@ -767,14 +820,32 @@ def set_enabled(workspace: Path, enabled: bool) -> Path:
     return _policy_path(workspace)
 
 
+def claude_pin(workspace: Path) -> Optional[Tuple[str, Path]]:
+    """``(other workspace, settings file)`` when Claude Code sessions opened in
+    ``workspace`` use another folder's policy: PRISMOR_WORKSPACE in its settings.
+    """
+    for path in reversed(_settings_files(str(workspace))):   # the order Claude applies them
+        try:
+            pin = (json.loads(path.read_text(encoding="utf-8")).get("env") or {}).get("PRISMOR_WORKSPACE")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if pin:
+            return None if _real(pin) == _real(workspace) else (str(pin), path)
+    return None
+
+
 def status_report(config: Dict[str, Any], *, egress_enabled: bool = False) -> Dict[str, Any]:
     cfg = effective_config(config)
     engine = backend_status()
     nested = _inside_sandbox()
-    on = engine["available"] and not nested
+    # The hook confines commands only in enforce mode: never claim more.
+    if nested:
+        state = "not applied"
+    elif not enforcing(cfg):
+        state = "observe" if cfg["enabled"] else "off"
+    else:
+        state = "enforced" if engine["available"] else "unavailable"
     net = cfg["network"]
-    net_state = "open" if net == "open" else ("enforced" if on else "unavailable")
-    off = "not applied" if nested else "unavailable"
     return {
         "enabled": cfg["enabled"],
         "mode": cfg["mode"],
@@ -789,9 +860,9 @@ def status_report(config: Dict[str, Any], *, egress_enabled: bool = False) -> Di
         "nested": nested,
         "outer": "trust" if cfg.get("outer") == "trust" else "refuse",
         "controls": {
-            "files": "enforced" if on else off,
-            "credentials": "enforced" if on else off,
-            "network": off if nested else net_state,
+            "files": state,
+            "credentials": state,
+            "network": "open" if net == "open" and state == "enforced" else state,
         },
         "egress_allowlist": bool(egress_enabled),
         "legacy_keys": cfg["legacy_keys"],
