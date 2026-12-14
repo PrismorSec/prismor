@@ -443,3 +443,78 @@ def test_watchdog_timeout_leaves_trail_record_and_spooled_event(tmp_path):
     ev = [r for r in spool if r.get("rule_id") == "hook-timeout"]
     assert len(ev) == 1
     assert ev[0]["decision_basis"] == "timeout" and ev[0]["verdict"] == "blocked" and ev[0].get("hash")
+
+
+def test_low_budget_skips_post_verdict_refusals_and_cloak_ledger_and_records_stages(tmp_path, monkeypatch):
+    from prismor.runtime import hook_failclosed, perf, runtime
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    prompt_event = {
+        "type": "prompt",
+        "agent": "claude",
+        "agent_event": "UserPromptSubmit",
+        "prompt": "summarize this repo",
+        "ts": "2026-01-01T00:00:00Z",
+        "metadata": {"raw": {"transcript_path": str(tmp_path / "missing.jsonl")}},
+    }
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("post-verdict sidecar must not run below remaining hook budget")
+
+    monkeypatch.setattr(runtime, "_dispatch_refusals", _boom)
+    monkeypatch.setattr(runtime, "_dispatch_cloak_ledger", _boom)
+    monkeypatch.setattr(hook_failclosed, "_DEADLINE", time.monotonic() + 0.5)
+
+    dec = runtime.evaluate_tool_call(
+        event=prompt_event,
+        workspace=ws,
+        agent="claude",
+        mode="enforce",
+        session_id="budget-post-verdict",
+    )
+    assert dec.allow is True
+    assert "refusals:budget" in perf.DEGRADED
+    assert "cloak_ledger:budget" in perf.DEGRADED
+    assert "audit_trail" in perf.STAGES
+    assert "telemetry_sinks" in perf.STAGES
+
+
+def test_budget_running_out_mid_dispatch_keeps_the_rest_for_the_next_call(tmp_path, monkeypatch):
+    """Ledger lines are drained and refusals marked seen before they ship, so
+    running out of time midway must hand the remainder to the next call."""
+    from prismor.runtime import hook_failclosed, perf, runtime
+    from prismor.runtime.cloaking import ledger
+
+    monkeypatch.delenv("PRISMOR_CLOAK_LEDGER", raising=False)
+    ledger.ledger_path().write_text("".join(
+        json.dumps({"source": "output", "action": "redacted", "name": f"n{i}", "session_id": "s"}) + "\n"
+        for i in range(3)))
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text("".join(
+        json.dumps({"type": "system", "subtype": "model_refusal_fallback", "uuid": f"r{i}",
+                    "timestamp": f"2026-01-01T00:00:0{i}Z", "refusedUserMessageUuid": f"u{i}"}) + "\n"
+        for i in range(3)))
+    event = {"metadata": {"raw": {"transcript_path": str(transcript)}}}
+    sent: list = []
+
+    def _slow_dispatch(**kw):  # the first one uses up the budget
+        sent.append(kw["findings"][0].get("secretName") or kw["event"]["ts"])
+        if hook_failclosed._DEADLINE is not None:
+            hook_failclosed._DEADLINE = time.monotonic() + 0.5
+
+    monkeypatch.setattr(runtime, "_dispatch_telemetry", _slow_dispatch)
+    common = dict(engine=None, workspace=tmp_path, agent="claude", session_id="s", subject=None)
+
+    def _run(deadline):
+        sent.clear()
+        for step in (lambda: runtime._dispatch_cloak_ledger(**common),
+                     lambda: runtime._dispatch_refusals(event=event, **common)):
+            monkeypatch.setattr(hook_failclosed, "_DEADLINE", deadline and time.monotonic() + deadline)
+            step()
+        return list(sent)
+
+    assert _run(5.0) == ["n0", "2026-01-01T00:00:00Z"]
+    assert {"cloak_ledger:budget", "refusals:budget"} <= set(perf.DEGRADED)
+    assert _run(None) == ["n1", "n2", "2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z"]
+    assert _run(None) == []
