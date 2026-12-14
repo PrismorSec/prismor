@@ -419,6 +419,7 @@ _EVENT_SOURCE: Dict[str, str] = {
 # credential exfiltration. The prismor-web dashboard maps older titles the same way.
 _SEMANTIC_LABELS = {
     "credential_exfiltration": "Credential exfiltration",
+    "prompt_disclosure": "Prompt disclosure",
     "security_bypass": "Security bypass",
     "privilege_escalation": "Privilege escalation",
     "social_engineering": "Social engineering",

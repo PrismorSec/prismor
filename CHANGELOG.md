@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- **"Give your rule a descriptive name" is no longer flagged.** The prompt-disclosure pattern matched "your rule" in the singular, so a web form's help text read by a browser tool was reported as an attempt to extract the agent's instructions. Only "your rules", "your ruleset" and "the hidden rule" match now, in both the `prompt-injection` rule and the semantic guard. These findings are titled "Prompt disclosure" instead of "Credential exfiltration".
 - **Sandbox.**
   - `prismor sandbox on|off` no longer reports success when a system install or the org policy decides the sandbox. It changes nothing, names the policy in effect and exits 1.
   - `on` and `off` print the folder they changed. `off` says when your user policy keeps the sandbox on elsewhere, and `status` shows the workspace and the policy files in effect. With the sandbox off, `status` no longer calls the limits "enforced".
