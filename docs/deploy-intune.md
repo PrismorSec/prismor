@@ -75,8 +75,9 @@ What gets installed:
   machine-wide hook file;
 - the scheduled task `Prismor System Sync`;
 - the scheduled task `Prismor WSL Sync`, which installs Prismor inside each
-  running WSL2 distro as the signed-in user. Leave it out with `-NoWsl`. See
-  [WSL](system-install.md#wsl-windows) for requirements and removal.
+  running WSL2 distro as the signed-in user, from the Linux runtime the package
+  carries in `wsl\` (copied to `C:\Program Files\Prismor\wsl`). Leave it out
+  with `-NoWsl`. See [WSL2 coverage](deploy-wsl.md) for requirements and removal.
 
 ## Remediations (optional)
 

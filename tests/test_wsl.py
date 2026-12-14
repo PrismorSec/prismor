@@ -244,7 +244,7 @@ def test_provision_script_installs_pinned_version_and_copies_policy(tmp_path, in
     # A policy change on Windows makes it unhealthy again.
     proc, _, _ = _sandbox_script(tmp_path, "9.9.9", wsl._provision_script(
         "9.9.9", "enforce", _POLICY + "# more\n", check_only=True))
-    assert proc.returncode == 1
+    assert proc.returncode == wsl.EXIT_SAME_VERSION
 
 
 @pytest.mark.skipif(sys.platform == "win32" or not shutil.which("sha256sum"), reason="runs the POSIX script")
@@ -413,3 +413,161 @@ def test_codex_requirements_default_without_registry(monkeypatch, tmp_path):
     from prismor.runtime import hooks
     monkeypatch.setitem(sys.modules, "winreg", None)
     assert hooks._codex_windows_requirements(tmp_path) == tmp_path / "OpenAI" / "Codex" / "requirements.toml"
+
+
+# ── packaged Linux runtime, org policy mirror, unhooked agents ──────────────
+
+def _make_bundle(tmp_path, version="9.9.9"):
+    """A stand-in for prismor-linux-x86_64.tar.gz: bin/prismor reports
+    ``version`` and logs its calls."""
+    import io
+    import tarfile
+    log = tmp_path / "log"
+    stub = (f'#!/bin/sh\nif [ "$1" = --version ]; then echo "prismor {version}"; exit 0; fi\n'
+            f'echo "bundle-prismor $*" >> "{log}"\n').encode()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data, mode in (("bin/prismor", stub, 0o755), ("bin/python3", b"#!/bin/sh\n", 0o755)):
+            ti = tarfile.TarInfo(name)
+            ti.size, ti.mode = len(data), mode
+            tar.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+_X86 = pytest.mark.skipif(sys.platform == "win32" or os.uname().machine != "x86_64"
+                          or not shutil.which("sha256sum"), reason="runs the POSIX script on x86_64")
+
+
+def _staged_script(tmp_path, script):
+    return script.replace(wsl._STAGED, str(tmp_path / "staged.tgz"))
+
+
+@_X86
+def test_bundle_installs_without_pip_and_is_removed_after(tmp_path):
+    import hashlib
+    bundle = _make_bundle(tmp_path)
+    (tmp_path / "staged.tgz").write_bytes(bundle)
+    script = _staged_script(tmp_path, wsl._provision_script(
+        "9.9.9", "observe", None, bundle_sha=hashlib.sha256(bundle).hexdigest()))
+    proc, calls, _ = _sandbox_script(tmp_path, "0.0.1", script)
+    assert proc.returncode == 0, proc.stderr
+    assert not any(c.startswith("pip ") for c in calls)
+    assert "bundle-prismor setup --system --mode observe" in calls
+    assert not (tmp_path / "staged.tgz").exists()
+    assert not (tmp_path / "opt.new").exists() and not (tmp_path / "opt.old").exists()
+
+
+@_X86
+def test_bundle_with_wrong_checksum_is_not_unpacked(tmp_path):
+    bundle = _make_bundle(tmp_path)
+    (tmp_path / "staged.tgz").write_bytes(bundle)
+    script = _staged_script(tmp_path, wsl._provision_script("9.9.9", "observe", None, bundle_sha="0" * 64))
+    proc, calls, _ = _sandbox_script(tmp_path, "0.0.1", script)
+    assert proc.returncode == 0, proc.stderr
+    assert any(c.startswith("pip install") for c in calls)  # fell back to PyPI
+    assert not any(c.startswith("bundle-prismor") for c in calls)
+    assert not (tmp_path / "staged.tgz").exists()
+
+
+def _probe_runner(check_rc, calls):
+    def run(argv, timeout=30, input=None):
+        calls.append((argv, input))
+        if argv[-2:] == ["-c", wsl._STAGE_CMD]:
+            return SimpleNamespace(stdout=b"", stderr=b"", returncode=0)
+        if input and input.rstrip().endswith(b"exit 1"):
+            return SimpleNamespace(stdout=b"", stderr=b"", returncode=check_rc)
+        return SimpleNamespace(stdout=b"unhooked codex\n", stderr=b"", returncode=0)
+    return run
+
+
+@pytest.mark.parametrize("check_rc,staged", [
+    (1, True),                         # older version, x86_64: copy the runtime in
+    (wsl.EXIT_SAME_VERSION, False),    # only policy or mode drifted
+    (wsl.EXIT_FOREIGN_ARCH, False),    # arm64 distro: pip fallback
+])
+def test_bundle_is_copied_only_when_the_version_is_stale_on_x86_64(check_rc, staged):
+    calls = []
+    res = wsl.provision("Ubuntu", version="9.9.9", mode="observe", run=_probe_runner(check_rc, calls),
+                        mirror={}, bundle=b"RUNTIME")
+    copies = [c for c in calls if c[1] == b"RUNTIME"]
+    assert bool(copies) is staged
+    if staged:
+        argv = copies[0][0]
+        assert argv[:6] == ["wsl.exe", "-d", "Ubuntu", "-u", "root", "--exec"]
+        assert res["via"] == "bundle"
+        import hashlib
+        assert hashlib.sha256(b"RUNTIME").hexdigest().encode() in calls[-1][1]
+    assert res["status"] == "installed" and res["unhooked"] == ["codex"]
+
+
+def test_mirror_never_carries_the_device_key_and_drops_policy_when_revoked(tmp_path):
+    for name in wsl.MIRROR_FILES + ("identity.json", "device-revoked.json"):
+        (tmp_path / name).write_text(name)
+    mirror = wsl.mirror_files(tmp_path)
+    assert set(mirror) == set(wsl.MIRROR_FILES)
+    assert "identity.json" not in mirror and all(v is not None for v in mirror.values())
+    revoked = wsl.mirror_files(tmp_path, revoked=True)
+    assert revoked["identity-public.json"] is not None
+    assert all(v is None for k, v in revoked.items() if k.startswith("remote-policy"))
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not shutil.which("sha256sum"), reason="runs the POSIX script")
+def test_org_policy_is_mirrored_and_its_change_is_drift(tmp_path):
+    mirror = {"remote-policy.yaml": b"rules: []\n", "remote-policy.yaml.sig": b"c2ln\n",
+              "remote-policy.meta.json": None, "identity-public.json": b'{"device_id": "d"}'}
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    (etc / "remote-policy.meta.json").write_text("stale")
+    proc, _, etc = _sandbox_script(tmp_path, "9.9.9", wsl._provision_script("9.9.9", "observe", None, mirror=mirror))
+    assert proc.returncode == 0, proc.stderr
+    assert (etc / "remote-policy.yaml").read_bytes() == b"rules: []\n"
+    assert (etc / "remote-policy.yaml.sig").read_bytes() == b"c2ln\n"
+    assert not (etc / "remote-policy.meta.json").exists()
+    assert oct((etc / "identity-public.json").stat().st_mode & 0o777) == "0o644"
+    proc, _, _ = _sandbox_script(tmp_path, "9.9.9", wsl._provision_script("9.9.9", "observe", None, mirror=mirror))
+    assert proc.returncode == wsl.EXIT_HEALTHY
+    changed = dict(mirror, **{"remote-policy.yaml": b"rules: [x]\n"})
+    proc, _, _ = _sandbox_script(tmp_path, "9.9.9", wsl._provision_script(
+        "9.9.9", "observe", None, mirror=changed, check_only=True))
+    assert proc.returncode == wsl.EXIT_SAME_VERSION
+
+
+def test_system_scan_reports_unhooked_agents_in_a_distro(tmp_path, monkeypatch):
+    from prismor.runtime import system_install
+    from prismor.runtime.inventory.collectors import endpoint_wsl
+    from prismor.runtime.inventory.context import ScanContext
+    home = tmp_path / "u" / ".prismor"
+    home.mkdir(parents=True)
+    (home / "wsl.json").write_text(json.dumps({"distros": [
+        {"distro": "Ubuntu", "status": "healthy", "unhooked": ["codex", "gemini"]}]}))
+    monkeypatch.setattr(system_install, "user_prismor_homes", lambda: [home])
+    ctx = ScanContext(os_name="windows", workspace=tmp_path)
+    ctx.run = lambda argv, timeout=15: SimpleNamespace(stdout=_LOCAL_SYSTEM, stderr=b"", returncode=-2147220690)
+    text = json.dumps([r.to_dict() if hasattr(r, "to_dict") else r for r in endpoint_wsl.collect(ctx)], default=str)
+    assert "wsl_unhooked" in text and "codex, gemini" in text
+
+
+def test_bundle_path_is_none_off_windows(monkeypatch):
+    from prismor.runtime import system_install
+    monkeypatch.setattr(system_install, "PROGRAM_FILES", None)
+    assert wsl.bundle_path() is None
+
+
+def test_provision_all_copies_the_bundle_once_per_pass(tmp_path):
+    bundle = tmp_path / "rt.tgz"
+    bundle.write_bytes(b"RUNTIME")
+    calls = []
+    run = _probe_runner(1, calls)
+
+    def listing(argv, timeout=30, input=None):
+        if argv[1:] == ["-l", "--running", "-q"]:
+            return SimpleNamespace(stdout=_utf16("Ubuntu\r\nDebian\r\n"), stderr=b"", returncode=0)
+        if argv[1:] == ["-l", "-v"]:
+            return SimpleNamespace(stdout=_utf16("  NAME STATE VERSION\r\n* Ubuntu Running 2\r\n  Debian Running 2\r\n"),
+                                   stderr=b"", returncode=0)
+        return run(argv, timeout, input)
+
+    r = _pass(tmp_path, listing, force=True, now=5, bundle=bundle, revoked=False)
+    statuses = {d["distro"]: d["status"] for d in r["distros"]}
+    assert statuses == {"Ubuntu": "installed", "Debian": "needs_install"}
+    assert sum(1 for c in calls if c[1] == b"RUNTIME") == 1

@@ -796,7 +796,8 @@ def _cmd_wsl_sync(args: argparse.Namespace, **_: Any) -> Any:
         raise SystemExit(1)
     report = _wsl.provision_all(system_dir=_sys.system_dir(), marker=_sys.info() or {},
                                 state_path=prismor_home() / "wsl.json",
-                                force=bool(getattr(args, "force", False)))
+                                force=bool(getattr(args, "force", False)),
+                                bundle=_wsl.bundle_path())
     if report is None:
         if not getattr(args, "quiet", False):
             print("WSL coverage is off (setup --no-wsl)" if (_sys.info() or {}).get("wsl") is False
@@ -811,6 +812,8 @@ def _cmd_wsl_sync(args: argparse.Namespace, **_: Any) -> Any:
     elif not getattr(args, "quiet", False):
         for d in report["distros"]:
             print(f"{d['distro']:<24} {d['status']}" + (f"  ({d['detail']})" if d.get("detail") else ""))
+            if d.get("unhooked"):
+                print(f"{'':<24} no Prismor hook for: {', '.join(d['unhooked'])}")
         if not report["distros"]:
             print("no running WSL distros")
 

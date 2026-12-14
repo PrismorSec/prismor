@@ -90,11 +90,17 @@ each distro.
   started. WSL1 is skipped, and so are `docker-desktop`, `rancher-desktop` and
   `podman-machine-*`.
 - **What it installs:** the Linux system install from the top of this page,
-  as root inside the distro. It creates a venv at `/opt/prismor`, installs
-  `prismor==<the Windows version>` from PyPI, runs `prismor setup --system`
-  with the Windows install's mode, and copies the Windows `policy.yaml`
-  verbatim. The distro needs `python3` with `venv` and access to PyPI;
-  without them the distro is reported as `no_python` or `error`.
+  as root inside the distro. The Windows package carries a pinned Linux
+  runtime, which is copied into the distro and unpacked as `/opt/prismor`, so
+  the distro needs no Python or network. Without it (a wheel install, a
+  package built with `--no-wsl`, or an arm64 distro), a venv at `/opt/prismor`
+  gets `prismor==<the Windows version>` from PyPI, which needs `python3` with
+  `venv` and PyPI access; otherwise the distro is reported as `no_python` or
+  `error`. Then `prismor setup --system` runs with the Windows install's mode.
+  The Windows `policy.yaml`, the signed org policy and the public device
+  identity are copied verbatim; the device key is not. Agents whose
+  machine-wide hook file in the distro doesn't route to Prismor are reported
+  as `unhooked`. Details: [WSL2 coverage](deploy-wsl.md).
 - **When:** a healthy distro (same version, mode and policy, Claude Code
   drop-in present) is left alone. At most one distro is installed per pass.
   A failed install is retried after 10, 20, then 30 minutes.

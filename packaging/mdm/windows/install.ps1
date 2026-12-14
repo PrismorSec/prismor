@@ -51,6 +51,18 @@ try {
         [Environment]::SetEnvironmentVariable("Path", "$machinePath;$root\bin", "Machine")
     }
 
+    # The Linux runtime "Prismor WSL Sync" copies into each running WSL2
+    # distro, so a distro needs no python3-venv or PyPI access of its own.
+    # Packages built with --no-wsl carry none; pip in the distro is the fallback.
+    $wslDir = Join-Path $root "wsl"
+    $bundle = Join-Path $PSScriptRoot "wsl\prismor-linux-x86_64.tar.gz"
+    if ((Test-Path $bundle) -and -not $NoWsl) {
+        New-Item -ItemType Directory -Force $wslDir | Out-Null
+        Copy-Item $bundle (Join-Path $wslDir "prismor-linux-x86_64.tar.gz") -Force
+    } elseif (Test-Path $wslDir) {
+        Remove-Item -Recurse -Force $wslDir
+    }
+
     $py = Join-Path $cur "python.exe"
     $env:PRISMOR_NO_UPDATE_CHECK = "1"
     # [string[]], not a bare assignment: PowerShell unwraps a one-element array

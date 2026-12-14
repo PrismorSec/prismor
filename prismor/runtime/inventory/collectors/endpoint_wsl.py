@@ -35,6 +35,11 @@ def _recorded_coverage() -> Iterable[InventoryRecord]:
         seen = True
         for d in report.get("distros") or []:
             status = str(d.get("status") or "unknown")
+            if d.get("unhooked"):
+                yield diagnostic(SURFACE, error_code="wsl_unhooked", surface="endpoint",
+                                 name=str(d.get("distro") or ""),
+                                 hint="no Prismor machine-wide hook in this WSL distro for: "
+                                      + ", ".join(str(a) for a in d["unhooked"]))
             if status in _OK:
                 continue
             yield diagnostic(SURFACE, error_code="wsl_" + status, surface="endpoint",
