@@ -177,7 +177,11 @@ EXIT_SAME_VERSION, EXIT_FOREIGN_ARCH = 11, 12
 # distro. Without it (a wheel install, or an arm64 distro) pip is the fallback.
 BUNDLE_NAME = "prismor-linux-x86_64.tar.gz"
 BUNDLE_ARCH = "x86_64"
-_STAGED = "/var/tmp/prismor-wsl-runtime.tar.gz"
+# Root-only directory: in a world-writable one (/var/tmp) another distro
+# user could plant a symlink for root's write to follow.
+_STAGE_DIR = "/var/lib/prismor-wsl"
+_STAGED = _STAGE_DIR + "/runtime.tar.gz"
+_STAGE_CMD = f"umask 077; mkdir -p {_STAGE_DIR} && chmod 700 {_STAGE_DIR} && rm -f {_STAGED} && cat > {_STAGED}"
 
 # The org policy the Windows system-sync pulled, as Linux reads it from
 # /etc/prismor. Never identity.json: the device key stays on Windows, so the
@@ -343,8 +347,7 @@ def _in_distro(distro: str, script: str, run: Runner, timeout: float) -> Any:
 def _stage_bundle(distro: str, bundle: bytes, run: Runner, timeout: float) -> bool:
     """Copy the runtime into the distro over stdin: it needs no network and
     no /mnt/c automount. The install script checks its sha256 before use."""
-    argv = ["wsl.exe", "-d", distro, "-u", "root", "--exec", "sh", "-c",
-            f"umask 077; cat > {_STAGED}"]
+    argv = ["wsl.exe", "-d", distro, "-u", "root", "--exec", "sh", "-c", _STAGE_CMD]
     proc = run(argv, timeout=timeout, input=bundle)
     return getattr(proc, "returncode", 1) == 0
 

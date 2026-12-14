@@ -472,7 +472,7 @@ def test_bundle_with_wrong_checksum_is_not_unpacked(tmp_path):
 def _probe_runner(check_rc, calls):
     def run(argv, timeout=30, input=None):
         calls.append((argv, input))
-        if argv[-2:] == ["-c", f"umask 077; cat > {wsl._STAGED}"]:
+        if argv[-2:] == ["-c", wsl._STAGE_CMD]:
             return SimpleNamespace(stdout=b"", stderr=b"", returncode=0)
         if input and input.rstrip().endswith(b"exit 1"):
             return SimpleNamespace(stdout=b"", stderr=b"", returncode=check_rc)
