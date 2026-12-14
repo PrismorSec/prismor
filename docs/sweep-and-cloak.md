@@ -92,6 +92,40 @@ placeholder unlocks, so `prismor-self-edit` blocks an agent running
 `cloak add --from-ref` or editing `secret-sources.json`. An agent may run
 `prismor cloak sync`.
 
+### Minted per command
+
+Some references store no value at all. Prismor mints a short-lived credential
+when the placeholder is resolved, gives it to that one command or MCP request,
+and revokes it when the command ends.
+
+```bash
+prismor cloak add db --from-ref vault-lease://database/creds/readonly
+prismor cloak add gh_app_key --from-file ~/Downloads/my-app.pem
+prismor cloak add gh --from-ref 'github-app://<app_id>/<installation_id>?key=gh_app_key&permissions=contents:read&repos=web'
+prismor cloak add aws --from-ref 'aws-sts://us-east-1/arn:aws:iam::<account>:role/agent-readonly'
+```
+
+| Reference | Placeholders | Ends |
+|---|---|---|
+| `aws-sts://region/role_arn[?duration=900&policy_arn=…]` | `NAME_access_key_id`, `NAME_secret_access_key`, `NAME_session_token` | At expiry. AWS cannot revoke a session, and 15 minutes is its minimum. Needs `boto3` and AWS credentials allowed `sts:AssumeRole`. |
+| `github-app://app_id/installation_id?key=…&permissions=…[&repos=…][&api=…]` | `NAME` | Revoked when the command ends. `permissions` is required. `key` names the app's private key in the vault, which no agent can use directly. |
+| `vault-lease://mount/path`, `openbao-lease://mount/path` | `NAME_<field>`, e.g. `NAME_username` | Lease revoked when the command ends. Needs `VAULT_ADDR` and `VAULT_TOKEN`. |
+
+Adding one mints a test credential and revokes it. Minting happens after
+policy, approval, the secret's agent list and its host binding have passed. If
+it fails, the command does not run. Output is masked as for any other secret.
+
+Limits:
+
+- The credential that does the minting (AWS profile, GitHub App key, Vault
+  token) stays on this machine.
+- A process the command leaves in the background loses the credential when the
+  command ends.
+- A command that runs longer than the credential lives loses it partway. For AWS,
+  raise `duration`.
+- If revoking fails, or the command is killed with `SIGKILL`, the credential
+  lasts until it expires.
+
 ### From your org console
 
 On an enrolled machine, an org admin can hold a secret in the console instead

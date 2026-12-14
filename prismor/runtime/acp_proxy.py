@@ -693,7 +693,8 @@ class AcpProxy:
         script = "".join(
             f"export {e['name']}={shlex.quote(e['value'])}\n" for e in cloaked_env
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(e.get("name") or ""))) + script
-        secrets = _read_secret_map()
+        from prismor.runtime.cloaking import mint
+        secrets = {**_read_secret_map(), **mint.stand_ins()}  # decloak-exec.sh mints the real one
         for name in placeholder_names(script):
             if name not in secrets:
                 raise KeyError(name)

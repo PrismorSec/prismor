@@ -55,7 +55,7 @@ if [[ -n "$placeholders" ]]; then
     name="${placeholder#@@SECRET:}"
     name="${name%@@}"
     secret_file="$SECRETS_DIR/$name"
-    if [[ ! -f "$secret_file" ]]; then
+    if [[ ! -f "$secret_file" && ! -f "$SECRETS_DIR/.meta/mint/$name" ]]; then  # no value, no mint recipe
       # Fail closed: deny rather than leaving a dangling placeholder that would
       # confuse the downstream command. The escaped form (backslash before the
       # colon) is deliberately NOT matched by the grep above, so it reaches the

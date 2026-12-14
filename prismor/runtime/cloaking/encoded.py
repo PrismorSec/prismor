@@ -156,10 +156,15 @@ def write_cache(secrets_dir: str) -> Path:
 
 def scrub_lines(secrets_dir: str, src, dst) -> None:
     """Scrub each line as it arrives and flush it (Monitor streams its output
-    as events). The vault is read once. A value split across lines is not
+    as events). The vault is read again only when an entry came or went, e.g. a
+    credential minted for the command being watched. A value split across lines is not
     matched: each line is scrubbed on its own."""
-    pairs = sorted(_vault_pairs(secrets_dir), key=lambda p: len(p[0]), reverse=True)
+    pairs, seen = [], None
     for raw in iter(src.readline, b""):
+        now = os.stat(secrets_dir).st_mtime_ns
+        if now != seen:
+            seen = now
+            pairs = sorted(_vault_pairs(secrets_dir), key=lambda p: len(p[0]), reverse=True)
         line = raw.decode("utf-8", "surrogateescape")
         for form, name in pairs:
             if form in line:

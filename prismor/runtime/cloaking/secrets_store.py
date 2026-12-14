@@ -133,7 +133,15 @@ def add_secret(name: str, value: str) -> Path:
         path.chmod(0o600)
     except PermissionError:
         pass
+    # A stored value replaces a recipe of the same name (mint.py).
+    (path.parent / ".meta" / "mint" / name).unlink(missing_ok=True)
     return path
+
+
+def is_registered(name: str) -> bool:
+    """Whether a placeholder resolves: to a stored value, or to one minted per call."""
+    base = secrets_dir()
+    return (base / name).is_file() or (base / ".meta" / "mint" / name).is_file()
 
 
 def _parse_env_line(raw_line: str, line_no: int) -> tuple[str, str] | None:
@@ -261,9 +269,10 @@ def list_secrets() -> List[dict]:
     path = secrets_dir()
     if not path.exists():
         return []
+    from prismor.runtime.cloaking.mint import is_entry
     entries: List[dict] = []
     for child in sorted(path.iterdir()):
-        if not child.is_file():
+        if not child.is_file() or is_entry(child.name):  # a credential one call is using
             continue
         try:
             st = child.stat()
