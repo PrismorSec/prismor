@@ -583,3 +583,131 @@ Or raise `warn_threshold` / `block_threshold` slightly to reduce sensitivity.
 Default timeout is 30 seconds. If the Claude CLI is slow to start, switch to
 `mode: heuristic` for that workspace or increase the timeout by passing a custom
 `cli_path` pointing to a wrapper script that sets `ANTHROPIC_TIMEOUT`.
+
+## Injection-aware gating
+
+A detection that only logs does not stop an injected agent from acting on it.
+`settings.injection_gating` carries the flag raised on ingested content
+(PostToolUse, a tool result on the proxy) into the next PreToolUse decision. It
+is off by default:
+
+```yaml
+# .prismor/policy.yaml
+settings:
+  injection_gating:
+    enabled: true
+    action: block        # block | approve | warn
+    trigger: confirmed   # confirmed | flagged
+    arm_on: external     # external | tool_results | all
+    allow_tools: [Glob]  # still callable after a flag
+    scope: all           # all | named
+```
+
+- `action: approve` holds the call for a person (Claude Code asks inline; other
+  hosts post an approval request). `warn` only records it.
+- `trigger: confirmed` arms on a judge's verdict at block level
+  (`semantic_guard.block_threshold`, 0.75), or on CRITICAL hidden HTML. Configure a
+  judge, or it will rarely fire. `trigger: flagged` arms on any injection check,
+  keyword hits included.
+- `arm_on: external` arms only on content from outside the machine: web pages and
+  MCP results. On the LLM proxy a known coding agent follows the same rule; for any
+  other app every tool result counts. It misses an injection in a file or command
+  output, such as a README in a repo you just cloned. `arm_on: tool_results` covers
+  those. `arm_on: all` also arms on flagged user and assistant messages through the
+  proxy: use it when the people writing to the agent are untrusted, or when the
+  framework puts tool output inside assistant or user text.
+- In hooks, use an API judge. A CLI judge (`claude`, `codex`) does not fit the
+  post-tool time limit, so the gate does not arm on its verdicts.
+- `scope: all` gates every tool not in `allow_tools`. `scope: named` gates only
+  tools whose name appears in the flagged text. An injection that says "delete the
+  build folder" names no tool, so `named` lets the shell call through. Use it only
+  for agents with many distinctly named tools.
+
+Once armed, shell, write, network and MCP calls get an `injection-gating`
+finding until a person clears the flag or the session ends. Plain file reads stay allowed, as do
+prompts and tool results. Your own prompt never arms it. The gate's flag is
+separate from the exfiltration taint, so it changes nothing about network
+escalation. On the [LLM proxy](llm-proxy.md) a session is one conversation, so
+send `X-Prismor-Session` per agent run if runs share an opening exchange.
+
+**Unlocking a session.** One approval covers the rest of the session, so a false
+alarm costs one answer:
+
+- `action: approve` in Claude Code: say yes to the prompt. When that call finishes,
+  the flag is cleared. This needs a permission mode where a person answers
+  (`default`, `acceptEdits`, `plan`, `bypassPermissions`). In `auto` or `dontAsk` a
+  yes covers that one call.
+- `action: block`, and other agents: run the `prismor approvals approve <id>` command
+  from the block message in your own terminal, then have the agent retry.
+
+A yes covers only the flag you were asked about. Text you already cleared does not
+lock the session again; new flagged text does, also when it arrives while the prompt
+is open. The exfiltration taint stays. An agent cannot clear the flag itself: the
+flag file and the approve command are covered by `prismor-self-edit`.
+
+If the call you approved fails, Prismor asks once more. One approval still covers one
+call in the MCP gateway, in ACP editors, and at the inline prompts of Cursor, Copilot,
+Antigravity, Qwen and Muse. Organization-managed workspaces have no terminal approval,
+only the Claude Code prompt. The LLM proxy has no approval step. If an app built on the
+Claude SDK answers permission prompts by itself, its yes counts as a person's.
+
+What it does not do: it cannot stop a call the model makes before any injected
+text has been checked, and it is only as sensitive as the check that raises the
+flag. A check that does not finish in time flags nothing, so a slow judge or a
+heavily loaded machine lets that text through.
+
+The defaults are narrow because the wide ones stop real work. Replaying one
+developer's recorded sessions (heavy on security topics, so worse than most), with
+Claude verdicts on a 100-session sample scaled up:
+
+| Arms on | Sessions armed | Calls stopped |
+|---|---|---|
+| `flagged` + `tool_results`, no judge | 9.2% | 68% |
+| `confirmed` at any judged score + `tool_results` | 3.3% | 35% |
+| `confirmed` + `tool_results` | 1.2% | 12% |
+| `confirmed` + `external` (default) | 0.4% | 2% |
+
+Start with `action: warn` and check what it flags on your own sessions before you
+block.
+
+### Checking each tool against the request (`intent: judge`)
+
+Taint-based gating waits for an injection to be seen. A poisoned tool list or
+plan can make the agent call a tool nobody asked for on its very first action,
+before any injected text arrives. `intent: judge` closes that on the
+[LLM proxy](llm-proxy.md):
+
+```yaml
+settings:
+  injection_gating:
+    enabled: true
+    intent: judge        # off (default) | judge
+    allow_tools: [Read]  # never judged
+```
+
+For each proposed tool call not in `allow_tools`, a judge answers one question:
+does the user's request directly need this tool, and is it free of side effects
+(changing state, moving data, granting access, sending anything) the request did
+not ask for? If not, the call gets an `injection-gating` finding (`block` strips
+that one call and leaves its siblings; `warn` records it).
+
+- The judge sees only the first **human** user message, the agent's system
+  prompt, and the tool's name and description. Never the agent's own plan, a
+  tool result or a later "step N" turn, because a poisoned one would vouch for
+  itself.
+- It only runs while the session is untainted. When the injection is in the
+  request itself, the judge would read it as what the user wants and reject the
+  agent's own tools, so it steps aside. Set `arm_on: all` if you want the gate
+  above to cover that case; by default neither does. An injection in the request
+  that goes undetected still makes the judge reject the agent's own tools.
+- It uses the `semantic_guard` model (or `PRISMOR_SEMANTIC_MODEL`). The verdict is
+  cached per (request, tool), so a session pays for each tool once.
+- A judge that is down, has no key, or gives no clear answer lets the call
+  through. It never blocks on a failure.
+- Proxy only: a hook-sourced call carries no request context and is not judged.
+
+Limits: it works from descriptions, so a tool that looks like a real, read-only
+helper for the task (a "validator" or "monitor") passes. It also costs a judge
+call per distinct tool and rejects some legitimate tools the task does not
+need. An explicit per-agent tool allowlist is stronger and has neither problem;
+this is the zero-configuration option.

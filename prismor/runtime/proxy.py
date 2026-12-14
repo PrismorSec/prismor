@@ -1516,10 +1516,47 @@ class Screen:
         event.update({"type": "prompt", "prompt": prompt})
         return event
 
+    def intent_on(self) -> bool:
+        """settings.injection_gating.intent is "judge" (re-read every few seconds)."""
+        if time.monotonic() - getattr(self, "_intent_at", -99.0) > 5:
+            try:
+                from prismor.runtime.policy_engine import PolicyEngine
+                self._intent_flag = PolicyEngine(workspace=self.workspace).injection_gating.get(
+                    "intent") == "judge"
+            except Exception:
+                self._intent_flag = False
+            self._intent_at = time.monotonic()
+        return bool(getattr(self, "_intent_flag", False))
+
+    def note_intent_context(self, session_id: str, body: Dict[str, Any]) -> None:
+        """Remember the human request, role and tool list this session's calls are judged against."""
+        from prismor.runtime import tool_intent
+        ctx = tool_intent.context(body)
+        if ctx is None:
+            return
+        store = self.__dict__.setdefault("_intent_ctx", OrderedDict())
+        store[session_id] = ctx
+        store.move_to_end(session_id)
+        while len(store) > MAX_TRACKED_CONVERSATIONS:
+            store.popitem(last=False)
+
     def tool_event(self, tool_name: str, arguments: Any, provider: str,
                    model: str, subject: Optional[str],
                    session_id: str = "", thread: str = "",
                    antigravity: bool = False) -> Dict[str, Any]:
+        event = self._tool_event(tool_name, arguments, provider, model, subject,
+                                 session_id=session_id, thread=thread, antigravity=antigravity)
+        ctx = (self.__dict__.get("_intent_ctx") or {}).get(session_id or event.get("session_id"))
+        if ctx:
+            event["metadata"]["intent"] = {
+                "task": ctx["task"], "role": ctx["role"],
+                "tool_description": ctx["tools"].get(tool_name, "")}
+        return event
+
+    def _tool_event(self, tool_name: str, arguments: Any, provider: str,
+                    model: str, subject: Optional[str],
+                    session_id: str = "", thread: str = "",
+                    antigravity: bool = False) -> Dict[str, Any]:
         """Shape a model-proposed tool call as the event a hook would produce.
 
         This is the whole reason the surface earns its place. ``shape_call_event``
@@ -3511,6 +3548,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if provider != "a2a":
             self.screen.screen_content(provider, model, body, subject, self._session_id,
                                        self._thread, coding_agent=bool(client))
+            if self.screen.intent_on():
+                self.screen.note_intent_context(self._session_id, body)
         new: Optional[List[Tuple[str, str]]] = None
         if declared and provider in ("openai", "anthropic") and _turns(body):
             prompt, new = self.screen.conversation_delta(self._session_id, body)

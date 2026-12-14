@@ -371,6 +371,21 @@ settings:
       - stderr
       - command
 
+  # ── Injection-aware gating — optional, off by default ──────────────────
+  # Once an injection check flags ingested content (tool output), later shell,
+  # write, network and MCP calls in that session are blocked, held for approval
+  # or warned. Plain reads stay allowed. One human approval unlocks the rest of
+  # the session. See docs/semantic-guard.md.
+  #
+  # injection_gating:
+  #   enabled: true
+  #   action: block          # block | approve | warn
+  #   trigger: confirmed     # confirmed (judged at block level, or hidden HTML) | flagged (any hit, noisy)
+  #   arm_on: external       # external (web + MCP content) | tool_results | all (proxy: also user/assistant text)
+  #   allow_tools: []        # tool tags that still run after a flag
+  #   scope: all             # all | named (only tools the flagged text names)
+  #   intent: off            # off | judge (proxy: also check each call against the request)
+
   # ── NER PII (Microsoft Presidio) — optional, off by default ─────────────
   # Names, locations and NHS numbers that the regex `pii-exposure` rule and
   # the data-boundary classifier do not see. Nothing here runs until
@@ -1965,6 +1980,10 @@ rules:
       # here (e.g. one carrying device_pause: paused) would be accepted.
       - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*|\b(?:rm|mv|cp|truncate|tee|shred|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?)\.prismor/remote-policy[\w.-]*'
       - '(^|/)\.prismor/remote-policy(\.yaml|\.yaml\.sig|\.meta\.json|\.hwm\.json)$'
+      # Per-session injection flags and the approvals that clear them
+      # (_TaintStore): writing one is clearing your own flag.
+      - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*|\b(?:rm|mv|cp|truncate|tee|shred|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?)\.prismor/taint\b'
+      - '(^|/)\.prismor/taint/[^/\s]+\.json$'
       # Installed policy packs and their hash lockfile (policy_packs.py).
       - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*|\b(?:rm|mv|cp|truncate|tee|shred|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?)(?:\.prismor|etc/prismor)/packs/'
       # System install: world-readable so every user's hook can load it, which

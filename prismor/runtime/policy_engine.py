@@ -528,6 +528,10 @@ def is_self_protection_rule(rule_id: str) -> bool:
     return rule_id in _SELF_PROTECTION_RULE_IDS
 
 
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]{2,63}")
+_MAX_INJECTED_NAMES = 4000
+
+
 class _TaintStore:
     """Per-session taint state persisted across hook invocations.
 
@@ -552,6 +556,12 @@ class _TaintStore:
         # data_boundary.DataBoundaryPolicy.evaluate. Append-only like the rest.
         self.sources: list = []
         self.installed: set = set()
+        # Identifier tokens of the text that tainted the session; read by
+        # settings.injection_gating scope "named".
+        self.injected_names: set = set()
+        self.injection_flagged: bool = False
+        # What raised the flag, and what a person was asked about it. See clear_flag.
+        self.flag: Dict[str, Any] = {}
         self._load()
 
     def _load(self) -> None:
@@ -561,9 +571,12 @@ class _TaintStore:
             data = json.loads(self._path.read_text(encoding="utf-8"))
             self.injection_detected = bool(data.get("injection_detected", False))
             self.injection_event_index = data.get("injection_event_index")
+            self.injection_flagged = bool(data.get("injection_flagged", False))
+            self.flag = data["flag"] if isinstance(data.get("flag"), dict) else {}
             self.seen_domains = set(data.get("seen_domains", []))
             self.sources = [x for x in data.get("sources", []) if isinstance(x, dict)]
             self.installed = set(data.get("installed", []))
+            self.injected_names = set(data.get("injected_names", []))
         except Exception:
             pass
 
@@ -572,7 +585,8 @@ class _TaintStore:
 
         Taint is monotonic — it is only ever set, never cleared — so merging
         with OR/union semantics is safe under concurrency and never resurrects
-        state a writer intended to drop. Concurrent subagents write this file
+        state a writer intended to drop. (The injection_gating flag is the one
+        exception, and does not go through here: see ``_edit_flag``.) Concurrent subagents write this file
         from separate processes; an unlocked read-modify-write silently drops
         an injection flag, which is a fail-open.
         """
@@ -603,6 +617,12 @@ class _TaintStore:
                         sources = []
                     sources.append(source)
                     state["sources"] = sources[-50:]
+                names = fields.get("injected_names")
+                if names:
+                    have = state.get("injected_names")
+                    if not isinstance(have, list):
+                        have = []
+                    state["injected_names"] = sorted(set(have) | set(names))[:_MAX_INJECTED_NAMES]
                 installed = fields.get("installed")
                 if installed:
                     have = state.get("installed")
@@ -617,6 +637,83 @@ class _TaintStore:
         self.injection_detected = True
         self.injection_event_index = event_index
         self._update(injection_detected=True, injection_event_index=event_index)
+
+    # ── settings.injection_gating flag ────────────────────────────────────
+    # Unlike the taint above, a person can clear this one. ``flag`` holds:
+    #   seq   which flag this is; goes up with every newly flagged text
+    #   from  the tool whose output raised it
+    #   seen  hashes of flagged texts, so re-analysing (or re-reading) the same
+    #         text never re-locks a session a person has cleared
+    #   asks  prompt key -> the seq that person was shown
+
+    def _edit_flag(self, edit: Any) -> Any:
+        """Run ``edit(state)`` on the stored flag, under the lock. Raises on failure."""
+        from prismor.runtime.store import locked_json_update
+        with locked_json_update(self._path) as state:
+            if not isinstance(state.get("flag"), dict):
+                state["flag"] = {}
+            result = edit(state)
+            self.injection_flagged = bool(state.get("injection_flagged"))
+            self.injected_names = set(state.get("injected_names") or [])
+            self.flag = state["flag"]
+        return result
+
+    def mark_flagged(self, text: str = "", source: str = "") -> None:
+        """An injection check fired on ingested content: lock the session."""
+        import hashlib
+        digest = hashlib.sha256((text or "").encode("utf-8", "replace")).hexdigest()
+
+        def edit(state: Dict[str, Any]) -> None:
+            flag = state["flag"]
+            seen = flag.setdefault("seen", [])
+            if digest in seen:
+                return
+            flag["seen"] = (seen + [digest])[-200:]
+            flag["seq"] = int(flag.get("seq") or 0) + 1
+            flag["from"] = str(source or "")[:120]
+            state["injection_flagged"] = True
+        try:
+            self._edit_flag(edit)
+        except Exception:
+            self.injection_flagged = True   # at least this call is gated
+
+    def ask_to_clear(self, key: str) -> None:
+        """A person is about to be asked, under ``key``, about the current flag."""
+        def edit(state: Dict[str, Any]) -> None:
+            asks = state["flag"].setdefault("asks", {})
+            # First ask wins: a repeat of the same prompt does not cover a flag
+            # raised after the person was shown it.
+            asks.setdefault(key, state["flag"].get("seq"))
+            for old in list(asks)[:-50]:
+                del asks[old]
+        try:
+            self._edit_flag(edit)
+        except Exception:
+            pass    # the call then runs once and the session stays locked
+
+    def clear_flag(self, key: str) -> bool:
+        """The person asked under ``key`` said yes: unlock, if nothing new was flagged since."""
+        if not self.injection_flagged or key not in (self.flag.get("asks") or {}):
+            return False
+
+        def edit(state: Dict[str, Any]) -> bool:
+            flag = state["flag"]
+            asked = (flag.get("asks") or {}).pop(key, None)
+            if asked is None or asked != flag.get("seq"):
+                return False
+            state["injection_flagged"] = False
+            state["injected_names"] = []
+            return True
+        try:
+            return bool(self._edit_flag(edit))
+        except Exception:
+            return False
+
+    def add_injected_names(self, text: str) -> None:
+        names = {m.lower() for m in _IDENT_RE.findall(text or "")}
+        names = set(sorted(names)[:_MAX_INJECTED_NAMES])
+        self.injected_names |= names
+        self._update(injected_names=sorted(names))
 
     def add_domain(self, domain: str) -> None:
         self.seen_domains.add(domain.lower())
@@ -668,15 +765,28 @@ class InMemoryTaintStore:
         self.seen_domains: set = set()
         self.sources: list = []
         self.installed: set = set()
+        self.injected_names: set = set()
+        self.injection_flagged: bool = False
 
     def _update(self, **fields: Any) -> None:
         """No disk: the attribute writes in the shared methods are the whole store."""
+
+    def mark_flagged(self, text: str = "", source: str = "") -> None:
+        self.injection_flagged = True
+
+    # A hosted or replayed batch has nobody to ask, so nothing clears the flag.
+    def ask_to_clear(self, key: str) -> None:
+        pass
+
+    def clear_flag(self, key: str) -> bool:
+        return False
 
     # Doc/skill provenance, shared verbatim with the disk store so the two can't
     # drift — data-boundary screening calls these and silently skipped itself
     # when they were missing (GHSA-5vjv-5xrf-37jj).
     add_source = _TaintStore.add_source
     add_installed = _TaintStore.add_installed
+    add_injected_names = _TaintStore.add_injected_names
     latest_source = _TaintStore.latest_source
 
     def mark_injection(self, event_index: int) -> None:
@@ -1603,6 +1713,8 @@ class PolicyEngine:
         self.rate_limit_error: Optional[str] = None
         self.outputs: List[Dict[str, Any]] = []
         self.semantic_guard_config: Dict[str, Any] = {}
+        # settings.injection_gating (opt-in): empty = off. See _gate_after_injection.
+        self.injection_gating: Dict[str, Any] = {}
         self.sandbox_config: Dict[str, Any] = {}
         # Off until settings.pii.enabled. The object exists so a caller can
         # read it before _load finishes; evaluate() does not scan while disabled.
@@ -2429,7 +2541,36 @@ class PolicyEngine:
         if isinstance(sg, dict):
             self.semantic_guard_config = sg
 
-        self.pii = PiiSettings.from_mapping(settings.get("pii"))
+        # Injection-aware gating (opt-in): once a session is tainted by a
+        # confirmed injection, later tool calls are refused unless allowlisted.
+        ig = settings.get("injection_gating")
+        self.injection_gating = {}
+        if isinstance(ig, dict) and ig.get("enabled"):
+            _ig_action = str(ig.get("action", "block")).lower()
+            _ig_arm = str(ig.get("arm_on", "external")).lower()
+            self.injection_gating = {
+                # "approve" holds the call for a person (step_up).
+                "action": _ig_action if _ig_action in ("warn", "approve") else "block",
+                # "confirmed": a judged verdict at block level (semantic_guard
+                # block_threshold), or CRITICAL hidden HTML.
+                # "flagged": any injection check, keyword hits included.
+                "trigger": "flagged" if str(ig.get("trigger", "confirmed")).lower() == "flagged" else "confirmed",
+                # Whose text may arm the gate. "external": web and MCP content.
+                # "tool_results": also files, command output, subagent reports.
+                # "all": also a flagged proxy conversation, whoever wrote it.
+                # The narrow defaults come from replaying recorded sessions: the
+                # wide ones stopped a third of all calls on benign security text.
+                "arm_on": _ig_arm if _ig_arm in ("tool_results", "all") else "external",
+                "allow_tools": [t for t in (ig.get("allow_tools") or []) if isinstance(t, str)],
+                # "all": refuse every non-allowlisted tool once tainted.
+                # "named": refuse only tools the injecting text itself names.
+                "scope": "named" if str(ig.get("scope", "all")).lower() == "named" else "all",
+                # "judge": also ask whether the user's request needs each tool,
+                # before any injection has been seen (proxy-sourced calls only).
+                "intent": "judge" if str(ig.get("intent", "off")).lower() == "judge" else "",
+            }
+
+        self.pii =PiiSettings.from_mapping(settings.get("pii"))
         for _pii_err in self.pii.errors:
             sys.stderr.write(f"[prismor] pii policy: {_pii_err}\n")
 
@@ -3525,6 +3666,97 @@ class PolicyEngine:
             for f in findings
         ):
             taint.mark_injection(index)
+        # What may arm the gate. A proxy "prompt" is the whole conversation, the
+        # user's own words included; its tool results are screened separately.
+        _arm_on = self.injection_gating.get("arm_on", "external")
+        _flagged = (
+            bool(self.injection_gating)
+            and taint is not None
+            and not is_user_prompt(event)
+            and not _is_pre_action_event(event)
+            and (_arm_on == "all"
+                 or (_arm_on == "tool_results" and (event_type != "prompt" or is_subagent_prompt(event)))
+                 or _is_external_content(event))
+            and any(
+                f.get("category") in ("prompt_injection", "prompt_injection_semantic")
+                and not f.get("contextInert")
+                and (self.injection_gating.get("trigger") == "flagged"
+                     or (f.get("severity") == "CRITICAL"
+                         and (f.get("judged") or f.get("category") == "prompt_injection")))
+                for f in findings)
+        )
+        if _flagged:
+            taint.mark_flagged(_semantic_text(event, field_values),
+                               str((event.get("metadata") or {}).get("tool_name") or event_type))
+        # Scope "named" needs the flagged text, whichever check raised the flag.
+        if _flagged and self.injection_gating.get("scope") == "named":
+            taint.add_injected_names(_semantic_text(event, field_values))
+
+        # ── Injection-aware gating (opt-in settings.injection_gating) ──────
+        # The flagged text can still steer the next call, so a pre-action tool
+        # call is refused unless the operator listed the tool in allow_tools.
+        # Prompts and tool results are never gated.
+        _armed = taint is not None and taint.injection_flagged
+        if (
+            self.injection_gating
+            and _armed
+            and event_type != "prompt"
+            and _is_pre_action_event(event)
+        ):
+            from prismor.runtime.scoped_agent import _resolve_tool_name, _tool_matches
+            _tool = _resolve_tool_name(event) or event_type
+            _named = self.injection_gating.get("scope") != "named" or (
+                _tool.lower() in getattr(taint, "injected_names", ())
+            )
+            if _named and not _tool_matches(_tool, self.injection_gating["allow_tools"]):
+                finding_id = f"injection-gating-{index}"
+                _from = str(getattr(taint, "flag", {}).get("from") or "")
+                findings.append({
+                    "id": f"{session_id}:{finding_id}" if session_id else finding_id,
+                    "severity": "HIGH",
+                    "category": "prompt_injection",
+                    "title": f"Tool call '{_tool}' after a prompt injection was flagged in "
+                             + (f"the output of {_from}" if _from else "this session"),
+                    "evidence": _truncate(f"tool={_tool}"),
+                    "eventIndex": index,
+                    "ruleId": "injection-gating",
+                    **_gate_verdict(self.injection_gating["action"]),
+                })
+
+        # Task-based check (settings.injection_gating.intent: judge). Covers the
+        # window before any detection: the first call of a poisoned plan or tool
+        # list. Once the session is tainted the gate above takes over, because
+        # the "request" the judge would trust may itself be the injection (it
+        # then rejects the agent's own tools). Needs the request context the
+        # proxy attaches, so hook-sourced calls are never judged.
+        if (
+            self.injection_gating.get("intent") == "judge"
+            and not _armed
+            and not (taint is not None and taint.injection_detected)
+            and event_type != "prompt"
+            and _is_pre_action_event(event)
+            and isinstance((event.get("metadata") or {}).get("intent"), dict)
+        ):
+            from prismor.runtime.scoped_agent import _resolve_tool_name, _tool_matches
+            _tool = _resolve_tool_name(event) or event_type
+            if not _tool_matches(_tool, self.injection_gating["allow_tools"]):
+                from prismor.runtime import tool_intent
+                _ctx = event["metadata"]["intent"]
+                _model = str(self.semantic_guard_config.get("model") or "") or \
+                    __import__("prismor.runtime.semantic_guard", fromlist=["default_model"]).default_model()
+                if tool_intent.approves(_ctx.get("task", ""), _ctx.get("role", ""), _tool,
+                                        _ctx.get("tool_description", ""), _model) is False:
+                    finding_id = f"injection-gating-intent-{index}"
+                    findings.append({
+                        "id": f"{session_id}:{finding_id}" if session_id else finding_id,
+                        "severity": "HIGH",
+                        "category": "prompt_injection",
+                        "title": f"Tool '{_tool}' is not needed for the user's request",
+                        "evidence": _truncate(f"tool={_tool} intent=not-needed"),
+                        "eventIndex": index,
+                        "ruleId": "injection-gating",
+                        **_gate_verdict(self.injection_gating["action"]),
+                    })
 
         # ── Network event: cloaking-secret check + taint escalation ───────
         if event_type == "network":
@@ -5976,6 +6208,29 @@ def _extract_invoked_scripts(command: str) -> List[str]:
             if _add(m.group("path")):
                 return out
     return out
+
+
+def _is_external_content(event: Dict[str, Any]) -> bool:
+    """Text that came from outside the machine: a web fetch or an MCP server.
+
+    On the LLM proxy a known coding agent names its tools the same way; any other
+    app's tools have arbitrary names, so every tool result it sends counts.
+    """
+    if event.get("type") == "network" or event.get("mcp_server"):
+        return True
+    if event.get("type") != "tool_result":
+        return False
+    meta = event.get("metadata") or {}
+    if str(meta.get("tool_name") or "").startswith(("mcp__", "WebFetch", "WebSearch")):
+        return True
+    return event.get("agent") == "prismor-proxy" and not meta.get("client_session_id")
+
+
+def _gate_verdict(action: str) -> Dict[str, str]:
+    """injection_gating action -> finding action and mode."""
+    if action == "warn":
+        return {"action": "warn", "mode": "observe"}
+    return {"action": "step_up" if action == "approve" else "block", "mode": "enforce"}
 
 
 def _is_pre_action_event(event: Dict[str, Any]) -> bool:
