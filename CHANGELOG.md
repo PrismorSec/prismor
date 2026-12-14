@@ -9,19 +9,13 @@
 
 - **WSL is reported as its own platform.** Device status sends `platform: "wsl"` plus `wsl_distro` inside WSL, as Claude Code does, instead of `linux`. Detection checks `WSL_DISTRO_NAME`/`WSL_INTEROP` first, then the kernel release.
 - **WSL discovery skips container-engine distros.** `prismor discover wsl` and endpoint scans no longer read `docker-desktop`, `rancher-desktop` or `podman-machine` distros.
-
-### Fixed
-
-- **WSL in the SYSTEM fleet scan.** `wsl.exe` refuses to run as LocalSystem, and its error text could be read as distro names. The scan now checks the exit code. As SYSTEM it reports each user's last `wsl-sync` result instead (`wsl_no_python`, `wsl_error`, `wsl_timeout`, ...), or `wsl_not_reported` when no user has run one.
-- **Codex on Windows with `RequirementsPath`.** When HKLM `SOFTWARE\Policies\OpenAI\Codex` sets `RequirementsPath`, Codex reads requirements.toml there, so the system install wrote a file Codex never read. It now writes to that path, used as is and only when absolute, like Codex. The Intune detection script checks the same file.
-
-### Changed
-
 - **Claude Code PreToolUse hooks match every tool (`"*"`).** A tool Claude Code adds or renames is now screened before it runs instead of slipping past a fixed list. PostToolUse keeps its list. Re-run `prismor install-hooks` to pick it up.
 - **OWASP Agentic Top 10 labels follow the 2026 list.** Prompt injection maps to ASI01 Agent Goal Hijack (was ASI06); ASI04 and ASI06 carry their 2026 titles.
 
 ### Fixed
 
+- **WSL in the SYSTEM fleet scan.** `wsl.exe` refuses to run as LocalSystem, and its error text could be read as distro names. The scan now checks the exit code. As SYSTEM it reports each user's last `wsl-sync` result instead (`wsl_no_python`, `wsl_error`, `wsl_timeout`, ...), or `wsl_not_reported` when no user has run one.
+- **Codex on Windows with `RequirementsPath`.** When HKLM `SOFTWARE\Policies\OpenAI\Codex` sets `RequirementsPath`, Codex reads requirements.toml there, so the system install wrote a file Codex never read. It now writes to that path, used as is and only when absolute, like Codex. The Intune detection script checks the same file.
 - **MCP discovery misses.** Servers added with `claude mcp add` (kept per project in `~/.claude.json`) are reported. `~/.claude.json`, `~/.cursor/mcp.json` and `~/.codex/config.toml` are read for every scanned profile, and VS Code Insiders and VSCodium are read like VS Code.
 
 ## [1.90.0] — 2026-12-12
