@@ -191,7 +191,7 @@ installs with nothing blocking and tells you so.
 
 Two things the selection does not reach:
 
-- **Prismor's self-protection rules** always block. They are what stops the
+- **Prismor's self-protection rules** block here whatever you select. They are what stops the
   agent editing the choices above, so offering them as a checkbox would make
   every other checkbox decorative.
 - **Org-managed workspaces** keep the full safety floor. `selection: explicit`
@@ -230,8 +230,9 @@ ordinary developer commands through each compiled mode and pins the declared
 | **Friction** | 9% | 9% | 90% |
 | **Intended for** | daily development | trusted internal repos | regulated / PII |
 
-Prismor's self-protection rules always enforce in every mode — a mode cannot be
-used as cover for disabling Prismor.
+No mode turns off Prismor's self-protection rules, so a mode cannot be used as
+cover for disabling Prismor. Like every rule, they only report on an observe
+install of a machine that is not enrolled.
 
 **Axis by axis**
 
