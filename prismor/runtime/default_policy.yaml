@@ -748,6 +748,30 @@ rules:
       - '\bwget\b(?!(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s[''"]?(?:https?://)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?=[:/\s''"]|$))[^\n;&|]*--(?:post|body)-file[\s=][''"]?[^\s''";&|]*(?<![\w.])(?:\.env|id_rsa|id_ed25519|\.npmrc|\.pypirc|\.netrc|\.git-credentials|credentials)(?![\w.])'
     action: block
 
+  # ── CRITICAL: Obfuscated code execution ───────────────────────────────
+  # Raised by the AST scanner over an executed .py body, NOT by this pattern:
+  # a hook reads the command and the script scanner reads each line, but
+  # neither can un-reverse or decode a payload the script assembles at runtime.
+  #   cmd = open('data.txt').read()[::-1]
+  #   os.system(cmd)
+  # reads as two harmless lines, so the real command never reaches a rule, and
+  # the payload lives in a data file that is never executed. The scanner parses
+  # the body and flags a shell/eval sink (os.system/popen, subprocess shell=True,
+  # eval/exec/compile) whose argument is computed by a reverse/base64/hex/decode
+  # transform or a file read, following one assignment hop. It catches the act
+  # of obfuscating, so a literal `os.system("make")` never trips it. This entry
+  # only sets the category, severity and enforce floor for that finding; the
+  # pattern is a sentinel the scanner never feeds, so it matches no real command.
+  - id: obfuscated-execution
+    severity: CRITICAL
+    category: remote_execution
+    title: Blocks a shell/eval sink fed a reversed or decoded command in an executed script
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - '__prismor_obfuscated_exec_sentinel__(?!x)x'
+    action: block
+
   # ── CRITICAL: DoS / resource exhaustion ───────────────────────────────
   - id: dos-resource-exhaustion
     severity: CRITICAL
