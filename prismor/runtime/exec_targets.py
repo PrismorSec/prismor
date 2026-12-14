@@ -406,6 +406,47 @@ def build_lead_wrapper_pattern() -> str:
     return r"(?:" + "|".join(parts) + r")"
 
 
+# Python options that take no value. `python3 -W - x.py` runs x.py: there the
+# `-` is the argument of -W.
+_PY_BOOL_FLAGS = re.compile(r"-[bBdEiIOPqsSuvx]+")
+# A quoted heredoc whose body is in the command, and one the shell expands first.
+_VISIBLE_HEREDOC = re.compile(r"""<<-?[ \t]*['"\\][^\n]*\n\s*\S""")
+_EXPANDED_HEREDOC = re.compile(r"<<-?[ \t]*\w")
+# Ways a Python program starts another one, or runs text as code.
+_PY_RUNS_CODE = re.compile(
+    r"subprocess|\b(?:runpy|pty|importlib|import_module|__import__|ctypes)\b"
+    r"|\bos\s*\.\s*(?:system|popen|exec|spawn|posix_spawn)|\bfrom\s+os\s+import\b"
+    r"|\b(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|eval)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def is_python_stdin_data(command: str, argv0: str, rest: List[str]) -> bool:
+    """True when the file named after ``python3 -`` is data for a program we can
+    read: ``python3 - notes.md <<'EOF'``.
+
+    The operand stays a script to inspect when the program is out of sight (a
+    pipe, ``< prog.py``) or could run the file itself (``subprocess``, ``exec``).
+    Shells are left out on purpose: ``bash - x.sh`` runs x.sh, and
+    ``bash -s x.sh`` can ``source "$1"``.
+    """
+    # ponytail: keyword check over the whole command, so a doc edit that also
+    # calls subprocess is still inspected; parse the body with ast if that bites.
+    if not argv0.startswith("python"):
+        return False
+    first = next((t for t in rest if not _PY_BOOL_FLAGS.fullmatch(t)), None)
+    redirects = [t for t in rest if "<" in t]
+    return (
+        first == "-"
+        and len(redirects) == 1
+        and redirects[0].startswith("<<")
+        and not redirects[0].startswith("<<<")
+        and _VISIBLE_HEREDOC.search(command) is not None
+        and _EXPANDED_HEREDOC.search(command) is None
+        and _PY_RUNS_CODE.search(command) is None
+    )
+
+
 def _first_non_flag(tokens: Iterable[str]) -> Optional[str]:
     for tok in tokens:
         if not tok.startswith("-"):
@@ -421,7 +462,7 @@ def resolve_targets(command: str, cwd: Path) -> List[Target]:
         rest = tokens[1:]
 
         if argv0 in _SCRIPT_INTERPRETERS:
-            script = _first_non_flag(rest)
+            script = None if is_python_stdin_data(command, argv0, rest) else _first_non_flag(rest)
             if script:
                 targets.append(Target(cwd / script, "interpreter"))
         elif argv0 in _SOURCE_BUILTINS:

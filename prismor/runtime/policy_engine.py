@@ -5831,6 +5831,7 @@ def _normalize_command(cmd: str, cwd: str = "") -> str:
 # Derived from exec_targets.COMMAND_WRAPPERS so wrapper lists stay in sync.
 from prismor.runtime.exec_targets import (
     build_lead_wrapper_pattern as _build_lead_wrapper_pattern,
+    is_python_stdin_data as _is_python_stdin_data,
     unwrap_command_segments as _unwrap_command_segments,
 )
 
@@ -5958,6 +5959,8 @@ def _extract_invoked_scripts(command: str) -> List[str]:
             continue
         argv0 = tokens[0].rsplit("/", 1)[-1]
         if argv0 in _INVOKED_INTERPRETERS:
+            if _is_python_stdin_data(command, argv0, tokens[1:]):
+                continue
             for tok in tokens[1:]:
                 if not tok.startswith("-"):
                     if _add(tok):
