@@ -168,57 +168,170 @@ INTERVAL_SECONDS = 600
 MAX_BACKOFF_SECONDS = 1800
 _STATE = "wsl.json"
 EXIT_HEALTHY, EXIT_NO_PYTHON = 10, 3
+# check_only exits: the version is current (only mode, policy or hooks
+# drifted), or it is not and the bundle cannot serve this CPU.
+EXIT_SAME_VERSION, EXIT_FOREIGN_ARCH = 11, 12
+
+# The Linux runtime the Windows package carries (build_package.py), like
+# Aikido's own Linux agent: an install needs no python3, venv or PyPI in the
+# distro. Without it (a wheel install, or an arm64 distro) pip is the fallback.
+BUNDLE_NAME = "prismor-linux-x86_64.tar.gz"
+BUNDLE_ARCH = "x86_64"
+_STAGED = "/var/tmp/prismor-wsl-runtime.tar.gz"
+
+# The org policy the Windows system-sync pulled, as Linux reads it from
+# /etc/prismor. Never identity.json: the device key stays on Windows, so the
+# distro applies the org policy but cannot call the control plane.
+MIRROR_FILES = ("remote-policy.yaml", "remote-policy.yaml.sig", "remote-policy.meta.json",
+                "identity-public.json")
+_MIRROR_STAMP = "/etc/prismor/wsl-mirror.sha256"
+
+# Machine-wide hook files `setup --system` writes inside a distro.
+LINUX_HOOK_FILES = {
+    "claude": "/etc/claude-code/managed-settings.d/50-prismor.json",
+    "cursor": "/etc/cursor/hooks.json",
+    "gemini": "/etc/gemini-cli/settings.json",
+    "codex": "/etc/codex/requirements.toml",
+}
+
+
+def bundle_path() -> Optional[Path]:
+    """The packaged Linux runtime, when the MSI carried one."""
+    from prismor.runtime import system_install
+    if system_install.PROGRAM_FILES is None:
+        return None
+    path = Path(system_install.PROGRAM_FILES) / "Prismor" / "wsl" / BUNDLE_NAME
+    return path if path.is_file() else None
+
+
+def _sha256(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
 
 
 def _policy_digest(policy: Optional[str]) -> str:
-    import hashlib
-    return hashlib.sha256(policy.encode("utf-8")).hexdigest() if policy is not None else "-"
+    return _sha256(policy.encode("utf-8")) if policy is not None else "-"
 
 
-def _health_script(version: str, mode: str, policy: Optional[str]) -> List[str]:
-    """Exit EXIT_HEALTHY when the distro already has this version, mode and
-    policy and Claude Code's drop-in; otherwise fall through to install."""
+def mirror_files(system_dir: Path, *, revoked: bool = False) -> Dict[str, Optional[bytes]]:
+    """What /etc/prismor in each distro should hold, by name; None removes
+    it. A revoked device mirrors no org policy: the distro has no key to
+    check revocation itself."""
+    out: Dict[str, Optional[bytes]] = {}
+    for name in MIRROR_FILES:
+        data: Optional[bytes] = None
+        if not (revoked and name.startswith("remote-policy")):
+            try:
+                data = (system_dir / name).read_bytes()
+            except OSError:
+                data = None
+        out[name] = data
+    return out
+
+
+def _mirror_digest(mirror: Mapping[str, Optional[bytes]]) -> str:
+    return _sha256("\n".join(f"{n} {_sha256(d) if d is not None else '-'}"
+                             for n, d in sorted(mirror.items())).encode("utf-8"))
+
+
+def _hook_report() -> List[str]:
+    """Print the agents whose machine-wide hook file does not route to Prismor."""
+    files = " ".join(f"{a}:{p}" for a, p in LINUX_HOOK_FILES.items())
+    return [
+        f"for e in {files}; do",
+        "  grep -q hook-dispatch \"${e#*:}\" 2>/dev/null || echo \"unhooked ${e%%:*}\"",
+        "done",
+    ]
+
+
+def _health_script(version: str, mode: str, policy: Optional[str],
+                   mirror: Optional[Mapping[str, Optional[bytes]]] = None) -> List[str]:
+    """Exit EXIT_HEALTHY when the distro already has this version, mode,
+    policy and org policy and Claude Code's drop-in; otherwise fall through
+    to install."""
     import json
     q = shlex.quote
     p = LINUX_PREFIX
     want = _policy_digest(policy if mode == "enforce" else None)
+    mirror_ok = (f"   && [ \"$(cat {_MIRROR_STAMP} 2>/dev/null)\" = {q(_mirror_digest(mirror))} ] \\"
+                 if mirror is not None else None)
     return [
         f"v=$({p}/bin/prismor --version 2>/dev/null | sed 's/^prismor //')",
         "d=-; [ -f /etc/prismor/policy.yaml ] && d=$(sha256sum /etc/prismor/policy.yaml | cut -d' ' -f1)",
         f"if [ \"$v\" = {q(version)} ] && [ \"$d\" = {q(want)} ] \\",
         f"   && grep -q {q(json.dumps({'mode': mode})[1:-1])} /etc/prismor/system.json 2>/dev/null \\",
+        *([mirror_ok] if mirror_ok else []),
         "   && grep -q hook-dispatch /etc/claude-code/managed-settings.d/50-prismor.json 2>/dev/null; then",
+        *("  " + line for line in _hook_report()),
         f"  exit {EXIT_HEALTHY}",
         "fi",
     ]
 
 
-def _provision_script(version: str, mode: str, policy: Optional[str], *, check_only: bool = False) -> str:
+def _bundle_install(bundle_sha: str) -> List[str]:
+    """Unpack the staged runtime as /opt/prismor, swapped in whole so a
+    failed unpack leaves the old install working."""
+    q = shlex.quote
+    p = LINUX_PREFIX
+    return [
+        f"  if [ \"$(uname -m)\" = {BUNDLE_ARCH} ] && [ -f {_STAGED} ] \\",
+        f"     && echo {q(bundle_sha + '  ' + _STAGED)} | sha256sum -c - >/dev/null 2>&1; then",
+        f"    rm -rf {p}.new {p}.old && mkdir -p {p}.new",
+        f"    tar -xzf {_STAGED} -C {p}.new --no-same-owner",
+        f"    rm -f {_STAGED}",
+        f"    if [ -e {p} ]; then mv {p} {p}.old; fi",
+        f"    mv {p}.new {p} && rm -rf {p}.old",
+        "    staged=1",
+        "  fi",
+        f"  rm -f {_STAGED}",
+    ]
+
+
+def _provision_script(version: str, mode: str, policy: Optional[str], *, check_only: bool = False,
+                      mirror: Optional[Mapping[str, Optional[bytes]]] = None,
+                      bundle_sha: Optional[str] = None) -> str:
     """POSIX sh run as root inside the distro. The Windows install's
     policy.yaml is copied verbatim, so the rule selection and any `prismor
-    allow` exceptions match on both sides. Exits EXIT_HEALTHY with nothing
-    to do, EXIT_NO_PYTHON without python3 + venv, 0 after an install."""
+    allow` exceptions match on both sides, and so is the org policy the
+    Windows sync pulled. Exits EXIT_HEALTHY with nothing to do,
+    EXIT_NO_PYTHON when neither the bundle nor python3 + venv can install,
+    0 after an install. Prints ``unhooked <agent>`` for each agent whose
+    machine-wide hook file does not route to Prismor."""
     import base64
     q = shlex.quote
     p = LINUX_PREFIX
-    lines = ["set -e", "umask 022", *_health_script(version, mode, policy)]
+    lines = ["set -e", "umask 022", *_health_script(version, mode, policy, mirror)]
     if check_only:
-        return "\n".join(lines + ["exit 1"]) + "\n"
+        return "\n".join(lines + [
+            f"[ \"$v\" = {q(version)} ] && exit {EXIT_SAME_VERSION}",
+            f"[ \"$(uname -m)\" = {BUNDLE_ARCH} ] || exit {EXIT_FOREIGN_ARCH}",
+            "exit 1"]) + "\n"
     lines += [
         f"if [ \"$v\" != {q(version)} ]; then",
-        f"  command -v python3 >/dev/null 2>&1 || exit {EXIT_NO_PYTHON}",
-        f"  [ -x {p}/bin/python3 ] || python3 -m venv {p} >/dev/null 2>&1 || exit {EXIT_NO_PYTHON}",
-        f"  PRISMOR_NO_UPDATE_CHECK=1 {p}/bin/pip install --disable-pip-version-check -q {q('prismor==' + version)}",
+        "  staged=",
+        *(_bundle_install(bundle_sha) if bundle_sha else []),
+        "  if [ -z \"$staged\" ]; then",
+        f"    command -v python3 >/dev/null 2>&1 || exit {EXIT_NO_PYTHON}",
+        f"    [ -x {p}/bin/pip ] || python3 -m venv {p} >/dev/null 2>&1 || exit {EXIT_NO_PYTHON}",
+        f"    PRISMOR_NO_UPDATE_CHECK=1 {p}/bin/pip install --disable-pip-version-check -q {q('prismor==' + version)}",
+        "  fi",
         "fi",
         f"PRISMOR_NO_UPDATE_CHECK=1 {p}/bin/prismor setup --system --mode {q(mode)} </dev/null >/dev/null",
     ]
+
+    def _put(name: str, data: bytes) -> List[str]:
+        b64 = base64.b64encode(data).decode("ascii")
+        return [f"printf %s {b64} | base64 -d > /etc/prismor/{name}.tmp",
+                f"chmod 0644 /etc/prismor/{name}.tmp",
+                f"mv -f /etc/prismor/{name}.tmp /etc/prismor/{name}"]
+
     if mode == "enforce" and policy is not None:
-        b64 = base64.b64encode(policy.encode("utf-8")).decode("ascii")
-        lines += [
-            f"printf %s {b64} | base64 -d > /etc/prismor/policy.yaml.tmp",
-            "chmod 0644 /etc/prismor/policy.yaml.tmp",
-            "mv -f /etc/prismor/policy.yaml.tmp /etc/prismor/policy.yaml",
-        ]
+        lines += _put("policy.yaml", policy.encode("utf-8"))
+    if mirror is not None:
+        for name, data in sorted(mirror.items()):
+            lines += _put(name, data) if data is not None else [f"rm -f /etc/prismor/{name}"]
+        lines += [f"printf %s {q(_mirror_digest(mirror))} > {_MIRROR_STAMP}"]
+    lines += _hook_report()
     return "\n".join(lines) + "\n"
 
 
@@ -227,33 +340,71 @@ def _in_distro(distro: str, script: str, run: Runner, timeout: float) -> Any:
     return run(argv, timeout=timeout, input=script.encode("utf-8"))
 
 
+def _stage_bundle(distro: str, bundle: bytes, run: Runner, timeout: float) -> bool:
+    """Copy the runtime into the distro over stdin: it needs no network and
+    no /mnt/c automount. The install script checks its sha256 before use."""
+    argv = ["wsl.exe", "-d", distro, "-u", "root", "--exec", "sh", "-c",
+            f"umask 077; cat > {_STAGED}"]
+    proc = run(argv, timeout=timeout, input=bundle)
+    return getattr(proc, "returncode", 1) == 0
+
+
+def _unhooked(proc: Any) -> List[str]:
+    return [line.split(None, 1)[1].strip() for line in _decode(getattr(proc, "stdout", b"")).splitlines()
+            if line.startswith("unhooked ") and len(line.split()) == 2]
+
+
 def provision(distro: str, *, version: str, mode: str, policy: Optional[str] = None,
-              run: Runner = _default_run, timeout: float = 600, check_only: bool = False) -> Dict[str, Any]:
-    """Check, and unless ``check_only`` install or repair, one distro."""
-    script = _provision_script(version, mode, policy, check_only=check_only)
+              run: Runner = _default_run, timeout: float = 600, check_only: bool = False,
+              mirror: Optional[Mapping[str, Optional[bytes]]] = None,
+              bundle: Optional[bytes] = None) -> Dict[str, Any]:
+    """Check, and unless ``check_only`` install or repair, one distro.
+    ``bundle`` is the packaged Linux runtime; it is copied in only when the
+    distro's version is out of date and its CPU can run it."""
+    def _run(script: str, limit: float) -> Any:
+        return _in_distro(distro, script, run, limit)
+
+    bundle_sha = None
     try:
-        proc = _in_distro(distro, script, run, 60 if check_only else timeout)
+        if bundle is not None and not check_only:
+            code = getattr(_run(_provision_script(version, mode, policy, check_only=True,
+                                                  mirror=mirror), 60), "returncode", 1)
+            if code == 1 and _stage_bundle(distro, bundle, run, timeout):
+                bundle_sha = _sha256(bundle)
+        script = _provision_script(version, mode, policy, check_only=check_only,
+                                   mirror=mirror, bundle_sha=bundle_sha)
+        proc = _run(script, 60 if check_only else timeout)
     except subprocess.TimeoutExpired:
         return {"distro": distro, "status": "timeout"}
     except OSError as exc:
         return {"distro": distro, "status": "error", "detail": str(exc)[:200]}
     code = getattr(proc, "returncode", 1)
+    res: Dict[str, Any]
     if code == EXIT_HEALTHY:
-        return {"distro": distro, "status": "healthy"}
-    if check_only:
+        res = {"distro": distro, "status": "healthy"}
+    elif check_only:
         return {"distro": distro, "status": "needs_install"}
-    if code == 0:
-        return {"distro": distro, "status": "installed"}
-    if code == EXIT_NO_PYTHON:
+    elif code == 0:
+        res = {"distro": distro, "status": "installed"}
+        if bundle_sha:
+            res["via"] = "bundle"
+    elif code == EXIT_NO_PYTHON:
         return {"distro": distro, "status": "no_python",
-                "detail": "install python3 and python3-venv in the distro"}
-    tail = _decode(getattr(proc, "stderr", b"")).strip().splitlines()[-1:] or [""]
-    return {"distro": distro, "status": "error", "detail": tail[0][:200]}
+                "detail": "install python3 and python3-venv in the distro"
+                          + ("" if bundle is not None else ", or deploy the Windows package with its WSL runtime")}
+    else:
+        tail = _decode(getattr(proc, "stderr", b"")).strip().splitlines()[-1:] or [""]
+        return {"distro": distro, "status": "error", "detail": tail[0][:200]}
+    unhooked = _unhooked(proc)
+    if unhooked:
+        res["unhooked"] = unhooked
+    return res
 
 
 def provision_all(*, system_dir: Path, marker: Dict[str, Any], state_path: Path,
                   run: Runner = _default_run, now: Optional[float] = None,
-                  force: bool = False) -> Optional[Dict[str, Any]]:
+                  force: bool = False, bundle: Optional[Path] = None,
+                  revoked: Optional[bool] = None) -> Optional[Dict[str, Any]]:
     """One pass over the signed-in user's running WSL2 distros. Returns None
     when skipped (WSL coverage off, or the pass is not due unless ``force``)."""
     import json
@@ -273,6 +424,14 @@ def provision_all(*, system_dir: Path, marker: Dict[str, Any], state_path: Path,
         policy = (system_dir / "policy.yaml").read_text(encoding="utf-8") if mode == "enforce" else None
     except OSError:
         policy = None
+    if revoked is None:
+        try:
+            from prismor.runtime.enterprise import identity
+            revoked = identity.policy_revoked()
+        except Exception:
+            revoked = False
+    mirror = mirror_files(system_dir, revoked=bool(revoked))
+    bundle_bytes: Optional[bytes] = None
     retry: Dict[str, Any] = state.get("retry") or {}
     distros = running_distros(run)
     results: List[Dict[str, Any]] = []
@@ -280,8 +439,14 @@ def provision_all(*, system_dir: Path, marker: Dict[str, Any], state_path: Path,
     for d in eligible(distros):
         r = retry.get(d.name) or {}
         due = force or now >= float(r.get("next", 0))
+        check_only = installed_one or not due
+        if bundle is not None and bundle_bytes is None and not check_only:
+            try:
+                bundle_bytes = bundle.read_bytes()
+            except OSError:
+                bundle = None
         res = provision(d.name, version=__version__, mode=mode, policy=policy, run=run,
-                        check_only=installed_one or not due)
+                        check_only=check_only, mirror=mirror, bundle=bundle_bytes)
         if res["status"] == "needs_install":
             res["detail"] = "waiting for retry" if not due else "next pass (one install per pass)"
         elif res["status"] in ("installed", "healthy"):

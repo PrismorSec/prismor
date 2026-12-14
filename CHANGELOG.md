@@ -12,6 +12,8 @@
 - **WSL discovery skips container-engine distros.** `prismor discover wsl` and endpoint scans no longer read `docker-desktop`, `rancher-desktop` or `podman-machine` distros.
 - **Claude Code PreToolUse hooks match every tool (`"*"`).** A tool Claude Code adds or renames is now screened before it runs instead of slipping past a fixed list. PostToolUse keeps its list. Re-run `prismor install-hooks` to pick it up.
 - **OWASP Agentic Top 10 labels follow the 2026 list.** Prompt injection maps to ASI01 Agent Goal Hijack (was ASI06); ASI04 and ASI06 carry their 2026 titles.
+- **WSL distros install from a runtime the Windows package carries.** `build_package.py` adds a pinned Linux runtime (`wsl\prismor-linux-x86_64.tar.gz`), and `install.ps1` copies it to `C:\Program Files\Prismor\wsl`. `wsl-sync` copies it into an out-of-date x86_64 distro, checks its SHA-256 and unpacks it as `/opt/prismor`, so the distro no longer needs `python3-venv` or PyPI access. PyPI remains the fallback without it. `build_package.py --no-wsl` leaves it out.
+- **WSL distros get the org policy.** Each pass also copies the signed org policy and the public device identity into the distro's `/etc/prismor`, so agents in WSL apply the same org policy as Windows. The device key stays on Windows, and a revoked device's org policy is removed. Agents whose hook file in a distro doesn't route to Prismor are listed under `unhooked` in `wsl.json`, by `wsl-sync`, and as `wsl_unhooked` in the fleet inventory. See docs/deploy-wsl.md.
 
 ### Fixed
 
