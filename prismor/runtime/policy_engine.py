@@ -4761,6 +4761,18 @@ class PolicyEngine:
             seen_rules: set[str] = set()
             lines, line_truncated = _executable_lines(body)
 
+            # Obfuscated execution: a .py body that computes its command (reverse,
+            # base64/hex decode, file read) and shells it out defeats line-by-line
+            # scanning, which can't un-transform the payload. Parse the body and
+            # flag the sink directly. Only for Python — the transform grammar is
+            # Python's. First site only, to honor "one finding per script".
+            if rel.endswith(".py"):
+                for lineno, snippet in _obfuscated_exec_sites(body):
+                    f = self._obfuscated_exec_finding(index, session_id, subject, rel, lineno, snippet)
+                    if f is not None:
+                        findings.append(f)
+                    break
+
             # Silently stopping inspection is exactly what padding a script
             # counts on, so say so out loud. Warn-level: not knowing is not
             # itself proof of malice, but it must never look like a clean scan.
@@ -4827,6 +4839,41 @@ class PolicyEngine:
                         f["id"] = f"{f['id']}~s{n}"
                     findings.append(f)
         return findings
+
+    def _obfuscated_exec_finding(
+        self,
+        index: int,
+        session_id: str,
+        subject: Optional[Any],
+        rel: str,
+        lineno: int,
+        snippet: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Build the block finding for an obfuscated-exec site in an executed
+        script. Mode is resolved through the registered ``obfuscated-execution``
+        rule, so it honors the safety floor (remote_execution is core) and any
+        explicit-selection waiver exactly as an inline finding would. Returns
+        None if that rule is absent or disabled (a stripped-down policy)."""
+        rule = next((r for r in self.rules if r.id == "obfuscated-execution"), None)
+        if rule is None or not rule.enabled:
+            return None
+        finding_id = f"{rule.id}-{index}"
+        return {
+            "id": f"{session_id}:{finding_id}" if session_id else finding_id,
+            "severity": rule.severity,
+            "category": rule.category,
+            "title": rule.title,
+            "evidence": _truncate(f"[{rel}:{lineno}] obfuscated command execution: {snippet}"),
+            "eventIndex": index,
+            "ruleId": rule.id,
+            "action": rule.action,
+            "subject": subject.as_dict() if subject is not None else None,
+            "source": _SCRIPT_SOURCE,
+            "viaScript": rel,
+            "viaScriptLine": lineno,
+            "mode": self._resolve_mode(rule),
+            "policyLayer": self.decision_layer(rule),
+        }
 
     def check_command(self, command: str) -> List[Dict[str, Any]]:
         """Quick check: evaluate a shell command string. Returns findings."""
@@ -5997,6 +6044,113 @@ def _is_pre_action_event(event: Dict[str, Any]) -> bool:
         or lower.endswith(".before")
         or agent_event in {"PreToolUse", "UserPromptSubmit", "PermissionRequest"}
     )
+
+
+# Functions whose return value is a decoded/transformed blob. A shell or code
+# sink fed one of these is running a command it computed to hide, not one it
+# wrote out. Matched on the trailing attribute/name, so `base64.b64decode`,
+# `codecs.decode` and a bare `unhexlify` all count.
+_DECODE_FUNCS = frozenset({
+    "b64decode", "standard_b64decode", "urlsafe_b64decode", "b32decode",
+    "b16decode", "b85decode", "a85decode", "decodebytes", "unhexlify",
+    "fromhex", "decompress", "decode", "rot13",
+})
+# Python sinks that run their argument as a command or as code.
+_PY_EXEC_NAMES = frozenset({"eval", "exec", "compile"})
+
+
+def _py_func_name(func: "ast.expr") -> str:
+    """Trailing name of a call target: ``os.system`` -> ``system``, ``exec`` -> ``exec``."""
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    if isinstance(func, ast.Name):
+        return func.id
+    return ""
+
+
+def _is_transform(node: "ast.AST") -> bool:
+    """True if ``node``'s subtree reverses, decodes, or reads a file to build a
+    value, i.e. the value is computed rather than written out as a literal."""
+    for sub in ast.walk(node):
+        # x[::-1] and other negative-step slices (reversal).
+        if isinstance(sub, ast.Slice) and sub.step is not None:
+            step = sub.step
+            if isinstance(step, ast.UnaryOp) and isinstance(step.op, ast.USub):
+                return True
+            if isinstance(step, ast.Constant) and isinstance(step.value, int) and step.value < 0:
+                return True
+        if isinstance(sub, ast.Call):
+            if _py_func_name(sub.func) in _DECODE_FUNCS:
+                return True
+            # open(...).read() / open(...).readlines(): file contents in, no literal.
+            fn = sub.func
+            if (isinstance(fn, ast.Attribute) and fn.attr in ("read", "readlines")
+                    and isinstance(fn.value, ast.Call)
+                    and _py_func_name(fn.value.func) == "open"):
+                return True
+    return False
+
+
+def _sink_command_arg(call: "ast.Call") -> "Optional[ast.expr]":
+    """The argument a shell/code sink would run, or None if ``call`` is not one."""
+    name = _py_func_name(call.func)
+    func = call.func
+    if not call.args:
+        return None
+    # os.system / os.popen / os.exec* / os.spawn* — attribute on a name/module.
+    if isinstance(func, ast.Attribute) and (name == "system" or name == "popen"
+            or name.startswith("exec") or name.startswith("spawn")):
+        return call.args[0]
+    # subprocess.<run|call|Popen|...>(cmd, shell=True): only shell=True runs a
+    # string through /bin/sh; an argv list is not shell-interpreted.
+    if isinstance(func, ast.Attribute):
+        for kw in call.keywords:
+            if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                return call.args[0]
+    # eval / exec / compile — bare calls that run their first argument as code.
+    if isinstance(func, ast.Name) and name in _PY_EXEC_NAMES:
+        return call.args[0]
+    return None
+
+
+def _obfuscated_exec_sites(body: str) -> List[Tuple[int, str]]:
+    """Lines in a Python body where a shell/code sink runs a computed command.
+
+    Parses ``body`` and flags a sink (os.system/popen, subprocess shell=True,
+    eval/exec/compile) whose argument is a transform (reverse/decode/file read)
+    or a name assigned such a transform one hop back. A plain string-literal
+    command never qualifies, so ``os.system("make")`` is left alone.
+
+    Returns ``[(lineno, source_snippet), ...]``; empty on a syntax error (the
+    caller still scans the body line by line for literal payloads).
+
+    ponytail: one assignment hop and a fixed transform set. A longer data-flow
+    chain, `getattr(os, 'sys'+'tem')`, or `__import__`-built sinks slip past;
+    those need a dataflow pass, which this deliberately is not.
+    """
+    try:
+        tree = ast.parse(body)
+    except (SyntaxError, ValueError):
+        return []
+    # Names assigned a transform expression (one hop): `cmd = open(x).read()[::-1]`.
+    tainted: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and _is_transform(node.value):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    tainted.add(tgt.id)
+    out: List[Tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        arg = _sink_command_arg(node)
+        if arg is None or isinstance(arg, ast.Constant):
+            continue  # not a sink, or a plain literal command — not obfuscation
+        uses_tainted = any(isinstance(s, ast.Name) and s.id in tainted for s in ast.walk(arg))
+        if _is_transform(arg) or uses_tainted:
+            snippet = (ast.get_source_segment(body, node) or _py_func_name(node.func))
+            out.append((node.lineno, snippet.splitlines()[0][:200]))
+    return out
 
 
 def _executable_lines(body: str) -> Tuple[List[Tuple[int, str]], bool]:
