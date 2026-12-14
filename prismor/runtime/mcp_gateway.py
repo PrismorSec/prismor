@@ -324,6 +324,10 @@ class Upstream:
     def notify(self, method: str, params: Dict[str, Any]) -> None:
         raise NotImplementedError
 
+    def cancel(self, request_id: str, reason: str) -> None:
+        """Ask the server to stop ``request_id``, an id this gateway sent it."""
+        self.notify("notifications/cancelled", {"requestId": request_id, "reason": reason})
+
     def close(self) -> None:
         pass
 
@@ -567,6 +571,15 @@ class UpstreamStdio(Upstream):
             self._write({"jsonrpc": "2.0", "method": method, "params": params})
         except UpstreamError:
             pass
+
+    def cancel(self, request_id: str, reason: str) -> None:
+        super().cancel(request_id, reason)
+        # A server sends no reply for a request it was told to cancel, so stop
+        # waiting for one now instead of at the call's timeout.
+        pending = self._pending.pop(request_id, None)
+        if pending is not None:
+            pending.resolve({"error": {"code": -32603, "message":
+                                       f"MCP server '{self.spec.name}': request cancelled ({reason})"}})
 
     def close(self) -> None:
         proc = self._proc
@@ -970,6 +983,16 @@ _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-/:]{1,128}\Z")
 _META_TAG_CAP = 8
 
 
+def _request_key(req_id: Any) -> Optional[str]:
+    """A client's JSON-RPC id as a dict key (``7`` and ``"7"`` stay distinct)."""
+    if req_id is None:
+        return None
+    try:
+        return json.dumps(req_id, sort_keys=True)
+    except (TypeError, ValueError):
+        return None
+
+
 def _call_id(params: Dict[str, Any]) -> str:
     """One id for this call's events and its approval request, so the console
     folds them into one call. Claude Code sends its own in ``_meta``; for other
@@ -1082,6 +1105,10 @@ class Gateway:
         self._session_tools: set = set()  # (server, tool) pairs this session has called
         self._executor = ThreadPoolExecutor(max_workers=8,
                                             thread_name_prefix="mcp-gw")
+        #: client request id -> (upstream, ids the gateway sent it) for every
+        #: tools/call in flight, so a client's cancel can be translated.
+        self._upstream_calls: Dict[str, Tuple[Upstream, List[str]]] = {}
+        self._calls_lock = threading.Lock()
         self._initialized = False
         self._client_protocol = PROTOCOL_VERSION_FALLBACK
         #: Upstreams whose `initialize` is still in flight, and those a
@@ -1184,6 +1211,12 @@ class Gateway:
         if method == "notifications/initialized":
             self._initialized = True
             return
+        if method == "notifications/cancelled":
+            # The client names its own request id, but the upstream knows the
+            # call by the gw-N id the gateway sent it, and only that upstream
+            # has it: passed on unchanged, the cancel matched nothing.
+            self._cancel_upstream_call(params)
+            return
         # A request with its id left out (`tools/call`) gets no policy check here,
         # and a lenient server would still run it.
         if not str(method).startswith("notifications/"):
@@ -1192,6 +1225,19 @@ class Gateway:
         for up in self.upstreams:
             try:
                 up.notify(method, params)
+            except Exception:
+                pass
+
+    def _cancel_upstream_call(self, params: Dict[str, Any]) -> None:
+        with self._calls_lock:
+            entry = self._upstream_calls.get(_request_key(params.get("requestId")) or "")
+        if entry is None:
+            return  # not forwarded yet, already answered, or not a tools/call
+        upstream, ids = entry
+        reason = str(params.get("reason") or "cancelled by the client")
+        for upstream_id in list(ids):
+            try:
+                upstream.cancel(upstream_id, reason)
             except Exception:
                 pass
 
@@ -1682,7 +1728,7 @@ class Gateway:
         try:
             result = self._call_upstream(route, name, arguments, decision,
                                          watch=self.mode == "enforce" and not passthrough,
-                                         approval_id=approval_id)
+                                         approval_id=approval_id, req_id=req_id)
         except _InFlightRefused as exc:
             self._reply(req_id, _blocked_result("Blocked by Prismor", {
                 "severity": "high", "ruleId": exc.rule,
@@ -1779,17 +1825,40 @@ class Gateway:
 
     def _call_upstream(self, route: "_Route", name: str, arguments: Any,
                        decision: Any, watch: bool,
-                       approval_id: Optional[str] = None) -> Dict[str, Any]:
+                       approval_id: Optional[str] = None,
+                       req_id: Any = None) -> Dict[str, Any]:
         """Forward a tools/call. When ``watch``, the call is re-checked on every
         policy refresh while it runs; if the agent was paused or restricted
         meanwhile, the upstream gets ``notifications/cancelled`` and the client
-        a refusal (#942)."""
+        a refusal (#942). While it runs, the ids sent upstream are kept under
+        the client's ``req_id`` so the client can cancel it."""
+        ids: List[str] = []
+        key = _request_key(req_id)
+        entry = (route.upstream, ids)
+        if key is not None:
+            with self._calls_lock:
+                self._upstream_calls[key] = entry
+        try:
+            return self._forward_call(route, name, arguments, decision, watch,
+                                      approval_id, ids)
+        finally:
+            if key is not None:
+                with self._calls_lock:
+                    if self._upstream_calls.get(key) is entry:
+                        del self._upstream_calls[key]
+
+    def _forward_call(self, route: "_Route", name: str, arguments: Any,
+                      decision: Any, watch: bool, approval_id: Optional[str],
+                      ids: List[str]) -> Dict[str, Any]:
         timeout = route.upstream.spec.call_timeout or CALL_TIMEOUT
         params = {"name": route.tool, "arguments": arguments}
         if not watch or getattr(decision, "recheck", None) is None:
-            return route.upstream.request("tools/call", params, timeout=timeout)
+            _call_ids.holder = ids
+            try:
+                return route.upstream.request("tools/call", params, timeout=timeout)
+            finally:
+                _call_ids.holder = None
         from prismor.runtime import inflight as _inflight
-        ids: List[str] = []
         inbound = getattr(_inbound, "headers", None)  # forwardHeaders, per thread
 
         def _call() -> Dict[str, Any]:
