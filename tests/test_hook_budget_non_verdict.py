@@ -443,3 +443,38 @@ def test_watchdog_timeout_leaves_trail_record_and_spooled_event(tmp_path):
     ev = [r for r in spool if r.get("rule_id") == "hook-timeout"]
     assert len(ev) == 1
     assert ev[0]["decision_basis"] == "timeout" and ev[0]["verdict"] == "blocked" and ev[0].get("hash")
+
+
+def test_low_budget_skips_post_verdict_refusals_and_cloak_ledger_and_records_stages(tmp_path, monkeypatch):
+    from prismor.runtime import hook_failclosed, perf, runtime
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    prompt_event = {
+        "type": "prompt",
+        "agent": "claude",
+        "agent_event": "UserPromptSubmit",
+        "prompt": "summarize this repo",
+        "ts": "2026-01-01T00:00:00Z",
+        "metadata": {"raw": {"transcript_path": str(tmp_path / "missing.jsonl")}},
+    }
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("post-verdict sidecar must not run below remaining hook budget")
+
+    monkeypatch.setattr(runtime, "_dispatch_refusals", _boom)
+    monkeypatch.setattr(runtime, "_dispatch_cloak_ledger", _boom)
+    monkeypatch.setattr(hook_failclosed, "_DEADLINE", time.monotonic() + 0.5)
+
+    dec = runtime.evaluate_tool_call(
+        event=prompt_event,
+        workspace=ws,
+        agent="claude",
+        mode="enforce",
+        session_id="budget-post-verdict",
+    )
+    assert dec.allow is True
+    assert "refusals:budget" in perf.DEGRADED
+    assert "cloak_ledger:budget" in perf.DEGRADED
+    assert "audit_trail" in perf.STAGES
+    assert "telemetry_sinks" in perf.STAGES

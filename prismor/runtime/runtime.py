@@ -1529,6 +1529,7 @@ def evaluate_tool_call(
                 "ruleId": "audit-trail-strict",
                 "title": "Audit trail write failed — action blocked (PRISMOR_AUDIT_STRICT=1)",
             }
+    perf.lap("audit_trail")
 
     if record:
         _dispatch_telemetry(
@@ -1563,10 +1564,17 @@ def evaluate_tool_call(
                 session_id=_owner_sid, subject=_owner_subject, eval_ms=_eval_ms,
                 session_seq=_session_seq, outputs=_owner_outputs, capture=_cap)
         if event.get("agent_event") == "UserPromptSubmit":
-            _dispatch_refusals(engine=engine, event=event, workspace=workspace, agent=agent,
-                               session_id=session_id, subject=subject)
-        _dispatch_cloak_ledger(engine=engine, workspace=workspace, agent=agent,
-                               session_id=session_id, subject=subject)
+            if _budget_allows(1.0):
+                _dispatch_refusals(engine=engine, event=event, workspace=workspace, agent=agent,
+                                   session_id=session_id, subject=subject)
+            else:
+                perf.degraded("refusals:budget")
+        if _budget_allows(1.0):
+            _dispatch_cloak_ledger(engine=engine, workspace=workspace, agent=agent,
+                                   session_id=session_id, subject=subject)
+        else:
+            perf.degraded("cloak_ledger:budget")
+    perf.lap("telemetry_sinks")
 
     if _strict_block is not None:
         _delegations.release(event, _scope)

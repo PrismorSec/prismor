@@ -5283,25 +5283,38 @@ def transcript_refusals(transcript: str) -> List[Dict[str, str]]:
     the refused prompt's text. The agent ran nothing for them, and the person
     usually edits and resends, so unmarked they read as near-identical empty
     turns. Claude Code logs each as a system record naming the refused message."""
-    texts: Dict[str, str] = {}
     found: List[Dict[str, str]] = []
     try:
         with open(transcript, encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                if '"type":"user"' not in line and "model_refusal_fallback" not in line:
+                if "model_refusal_fallback" not in line:
                     continue
                 try:
                     rec = json.loads(line)
                 except ValueError:
                     continue
-                if not isinstance(rec, dict):
-                    continue
-                if rec.get("subtype") == "model_refusal_fallback" and rec.get("refusedUserMessageUuid"):
+                if (
+                    isinstance(rec, dict)
+                    and rec.get("subtype") == "model_refusal_fallback"
+                    and rec.get("refusedUserMessageUuid")
+                ):
                     tag = re.search(r"Details: `\[([^\]]+)\]`", str(rec.get("content") or ""))
                     found.append({"uuid": str(rec.get("uuid") or ""), "ts": str(rec.get("timestamp") or ""),
                                   "category": tag[1] if tag else "policy",
                                   "refused": str(rec["refusedUserMessageUuid"])})
-                elif rec.get("type") == "user" and isinstance((rec.get("message") or {}).get("content"), str):
+        if not found:
+            return []
+        needed = {r["refused"] for r in found}
+        texts: Dict[str, str] = {}
+        with open(transcript, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not any(uid in line for uid in needed):
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("type") == "user" and isinstance((rec.get("message") or {}).get("content"), str):
                     texts[str(rec.get("uuid"))] = rec["message"]["content"].strip()
     except OSError:
         return []
