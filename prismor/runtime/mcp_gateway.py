@@ -53,7 +53,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from prismor.runtime.canary import agent_view
 from prismor.runtime.hooks import _extract_mcp_response_text, _mcp_endpoint_meta
-from prismor.runtime.tui_format import safe_text as _safe_text
+from prismor.runtime.tui_format import mark, safe_text as _safe_text
 from prismor.runtime import tool_webhook as _tool_webhook
 from prismor.runtime.stdio_lines import stdin_lines, write_line
 
@@ -2998,13 +2998,13 @@ def _run_pins(action: str, args) -> int:
         names = list(getattr(args, "tool_names", None) or [])
         out = pins.approve(specs[0].identity, names or None)
         if out["approved"]:
-            print(_safe_text(f"Approved {len(out['approved'])} tool definition(s) on {target}: "
-                  f"{', '.join(out['approved'])}. A running gateway lists them on its next tools/list."))
+            print(mark("ok", _safe_text(f"Approved {len(out['approved'])} tool definition(s) on {target}: "
+                  f"{', '.join(out['approved'])}. A running gateway lists them on its next tools/list.")))
         if out["stale"]:
-            print(_safe_text(f"Not approved, changed again since you reviewed it: {', '.join(out['stale'])}. "
-                  f"Run `prismor mcp-gateway tools {target}` and review the current version."))
+            print(mark("err", _safe_text(f"Not approved, changed again since you reviewed it: {', '.join(out['stale'])}. "
+                  f"Run `prismor mcp-gateway tools {target}` and review the current version.")))
         if out["missing"] or not (out["approved"] or out["stale"]):
-            print(f"Nothing pending for: {', '.join(out['missing']) if out['missing'] else target}")
+            print(mark("ask", _safe_text(f"Nothing pending for: {', '.join(out['missing']) if out['missing'] else target}")))
         return 1 if out["stale"] else 0
     for spec in specs:
         data = pins.load(spec.identity)
