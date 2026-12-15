@@ -221,14 +221,14 @@ list`, not hardcoded here — they move as rules are added. Friction is likewise
 **measured**, not estimated: `tests/test_modes.py` runs a benign corpus of
 ordinary developer commands through each compiled mode and pins the declared
 `friction_index` to the share it interrupts. The figures below are from a
-91-rule policy.
+127-rule policy. In `guarded`, rules that ask a person are not counted as blocking.
 
-| | `dev-safe` | `trusted-workspace` | `regulated-airgap` |
-|---|---|---|---|
-| **Rules blocking** | 26/91 | 28/91 | 91/91 |
-| **Coverage** | 29% | 31% | 100% |
-| **Friction** | 9% | 9% | 90% |
-| **Intended for** | daily development | trusted internal repos | regulated / PII |
+| | `dev-safe` | `trusted-workspace` | `regulated-airgap` | `guarded` |
+|---|---|---|---|---|
+| **Rules blocking** | 39/127 | 41/127 | 127/127 | 106/127 |
+| **Coverage** | 31% | 32% | 100% | 83% |
+| **Friction** | 9% | 9% | 90% | 9% |
+| **Intended for** | daily development | trusted internal repos | regulated / PII | infra and release work |
 
 No mode turns off Prismor's self-protection rules, so a mode cannot be used as
 cover for disabling Prismor. Like every rule, they only report on an observe

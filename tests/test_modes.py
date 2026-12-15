@@ -55,13 +55,13 @@ ALL_MODES = list(modes.load_modes())
 
 
 class TestCatalog(unittest.TestCase):
-    def test_three_starter_modes(self):
+    def test_starter_modes(self):
         """audit-only was dropped: it was the default state plus tag telemetry,
         and `apply <id> --observe` answers the better question (what would THIS
         posture block) for every mode instead of only for a blank one."""
         self.assertEqual(
             ALL_MODES,
-            ["dev-safe", "trusted-workspace", "regulated-airgap"],
+            ["dev-safe", "trusted-workspace", "regulated-airgap", "guarded"],
         )
 
     def test_every_mode_states_its_residual_risk(self):
@@ -623,7 +623,7 @@ class TestMeasuredFriction(unittest.TestCase):
         return round(len(stopped) / len(BENIGN_CORPUS) * 100), stopped
 
     def test_declared_friction_matches_the_measured_rate(self):
-        for mode_id in ("dev-safe", "trusted-workspace"):
+        for mode_id in ("dev-safe", "trusted-workspace", "guarded"):
             declared = int(modes.get_mode(mode_id).get("friction_index", 0))
             measured, stopped = self._interruption_rate(mode_id)
             self.assertLessEqual(
@@ -634,7 +634,7 @@ class TestMeasuredFriction(unittest.TestCase):
 
     def test_only_package_installs_interrupt_ordinary_work(self):
         """Whatever the rate is, the things it stops must be defensible."""
-        for mode_id in ("dev-safe", "trusted-workspace"):
+        for mode_id in ("dev-safe", "trusted-workspace", "guarded"):
             _, stopped = self._interruption_rate(mode_id)
             for cmd in stopped:
                 self.assertRegex(

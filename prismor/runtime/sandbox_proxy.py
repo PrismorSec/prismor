@@ -20,11 +20,31 @@ Decision = Tuple[bool, str]   # (blocked, reason)
 _NO_PROXY = "localhost,127.0.0.1,::1"
 
 
-def egress_decider(engine: Any, log: Callable[[str], None]) -> Callable[[str, int, str], Decision]:
-    """``(host, port, scheme) -> (blocked, reason)`` from ``engine.egress``."""
+def default_policy(mode: str = "enforce") -> Any:
+    """The egress allowlist a sandbox uses when ``settings.egress`` is off.
+
+    A sandbox whose proxy allowed every host would contain nothing that matters
+    for exfiltration. Same developer hosts and cloud-metadata denies as the
+    templates (modes.yaml), so `prismor sandbox on` alone is not an open door.
+    """
+    from prismor.runtime import modes
+    from prismor.runtime.egress import EgressPolicy
+    eg = dict(modes.get_mode("dev-safe")["egress"])
+    eg.update(enabled=True, mode=mode)
+    return EgressPolicy._from_dict(eg, source="sandbox default")
+
+
+def egress_decider(engine: Any, log: Callable[[str], None],
+                   mode: str = "enforce") -> Callable[[str, int, str], Decision]:
+    """``(host, port, scheme) -> (blocked, reason)`` from ``engine.egress``, or the
+    sandbox's default allowlist when that is off. ``mode`` is the sandbox's."""
     pol = getattr(engine, "egress", None)
     if pol is None or not getattr(pol, "enabled", False):
-        return lambda host, port, scheme: (False, "")
+        try:
+            pol = default_policy(mode)
+        except Exception as exc:   # fail closed only when the sandbox enforces
+            log(f"sandbox egress default unavailable ({exc})")
+            return lambda host, port, scheme: (mode == "enforce", "egress default unavailable")
     from prismor.runtime.egress import Destination
 
     def decide(host: str, port: int, scheme: str) -> Decision:
@@ -151,8 +171,9 @@ class EgressProxy:
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
 
     @classmethod
-    def for_engine(cls, engine: Any, log: Callable[[str], None]) -> "EgressProxy":
-        return cls(egress_decider(engine, log), log)
+    def for_engine(cls, engine: Any, log: Callable[[str], None],
+                   mode: str = "enforce") -> "EgressProxy":
+        return cls(egress_decider(engine, log, mode), log)
 
     def env(self) -> Dict[str, str]:
         url = f"http://127.0.0.1:{self.port}"

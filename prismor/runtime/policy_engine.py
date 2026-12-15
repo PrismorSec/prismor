@@ -389,6 +389,11 @@ _MCP_ALIAS_DEFAULT_FIELDS: List[str] = ["tool_name"]
 # Rule event-types a synthetic "text" check is evaluated against.
 _TEXT_CONTENT_TYPES = frozenset({"prompt", "tool_result"})
 
+# Fields whose values are URLs or request bodies: the fold fallback also
+# percent-decodes these, so `%EF%BD%90asswd` and `%00` meet the same rules
+# as the characters they encode. Not commands: `%` there is printf/date syntax.
+_PCT_DECODE_FIELDS = frozenset({"url", "outbound_payload", "mcp_args"})
+
 # Event sources whose content is untrusted and must be scrutinized by every
 # content rule that scrutinizes tool output. `memory` (CLAUDE.md/AGENTS.md,
 # loaded at session start) is folded in here so no rule can silently exempt the
@@ -1604,6 +1609,7 @@ class PolicyEngine:
         self.outputs: List[Dict[str, Any]] = []
         self.semantic_guard_config: Dict[str, Any] = {}
         self.sandbox_config: Dict[str, Any] = {}
+        self.agent_notices: bool = False
         # Off until settings.pii.enabled. The object exists so a caller can
         # read it before _load finishes; evaluate() does not scan while disabled.
         self.pii: PiiSettings = PiiSettings()
@@ -2429,6 +2435,10 @@ class PolicyEngine:
         if isinstance(sg, dict):
             self.semantic_guard_config = sg
 
+        # settings.agent_notices: HIGH/CRITICAL findings that do not block are
+        # also put in the model's context, not only printed to stderr.
+        self.agent_notices = settings.get("agent_notices") is True
+
         self.pii = PiiSettings.from_mapping(settings.get("pii"))
         for _pii_err in self.pii.errors:
             sys.stderr.write(f"[prismor] pii policy: {_pii_err}\n")
@@ -2516,9 +2526,19 @@ class PolicyEngine:
 
         def _folded(field_name: str, value: str) -> Optional[str]:
             if field_name not in folded_cache:
-                folded = _fold_confusables(value)
+                view = value
+                if field_name in _PCT_DECODE_FIELDS and "%" in view:
+                    # `%EF%BD%90`, `%E2%80%AE`, `%00`: the same evasions, spelled
+                    # in ASCII so the non-ASCII fold below would never see them.
+                    view = unquote(view, errors="replace")
+                folded = _fold_confusables(view.replace("\x00", ""))
                 folded_cache[field_name] = folded if folded != value else None
             return folded_cache[field_name]
+
+        def _plain(field_name: str, value: str) -> bool:
+            """Nothing a fold could change: skip the rescan (the common case)."""
+            return value.isascii() and "\x00" not in value and not (
+                field_name in _PCT_DECODE_FIELDS and "%" in value)
 
         # Dequoted spellings of the shell command, computed once per event:
         # the normalized field (command substitutions unwrapped) and the raw
@@ -2645,13 +2665,13 @@ class PolicyEngine:
                 # that already failed to match.
                 if rule.condition is not None:
                     folded_fields = [
-                        (_folded(f, v) or v) if (v and not v.isascii()) else v
+                        (_folded(f, v) or v) if (v and not _plain(f, v)) else v
                         for f, v in ((f, field_values.get(f, "")) for f in check_fields)
                     ]
                     hit = rule.evaluate_condition(folded_fields)
                     if hit is not None and any(
-                        v and not v.isascii() for v in
-                        (field_values.get(f, "") for f in check_fields)
+                        v and not _plain(f, v) for f, v in
+                        ((f, field_values.get(f, "")) for f in check_fields)
                     ):
                         # Report the original text for whichever field the fold
                         # produced this evidence from.
@@ -2663,7 +2683,7 @@ class PolicyEngine:
                 else:
                     for field_name in check_fields:
                         value = field_values.get(field_name, "")
-                        if not value or value.isascii():
+                        if not value or _plain(field_name, value):
                             continue
                         folded = _folded(field_name, value)
                         if folded is not None and rule.patterns.search(folded):
@@ -3526,6 +3546,27 @@ class PolicyEngine:
         ):
             taint.mark_injection(index)
 
+        # ── MCP call arguments: enrolled (cloaked) secret by value ─────────
+        # A tool call ships its arguments to the server: in the request body
+        # for a remote server, over stdio for a local one (which may forward
+        # them anywhere). _extract_mcp_args covers both and is empty post-call.
+        _secret_in_args = _check_cloaked_secrets_in_text(_extract_mcp_args(event))
+        if _secret_in_args:
+            finding_id = f"cloaked-secret-in-mcp-args-{index}"
+            findings.append({
+                "id": f"{session_id}:{finding_id}" if session_id else finding_id,
+                "severity": "CRITICAL",
+                "category": "secret_exfiltration",
+                "title": (
+                    f"Enrolled secret '@@SECRET:{_secret_in_args}@@' "
+                    f"detected in outbound MCP tool arguments"
+                ),
+                "evidence": "[secret value redacted from evidence]",
+                "eventIndex": index,
+                "ruleId": "cloaked-secret-in-mcp-args",
+                "action": "block",
+            })
+
         # ── Network event: cloaking-secret check + taint escalation ───────
         if event_type == "network":
             url = field_values.get("url", "")
@@ -3548,30 +3589,6 @@ class PolicyEngine:
                         "evidence": "[secret value redacted from evidence]",
                         "eventIndex": index,
                         "ruleId": "cloaked-secret-in-url",
-                        "action": "block",
-                    })
-
-            # MCP / request-body exfiltration: a remote MCP tool call carries
-            # its arguments in the request body, not the URL. Scan the serialized
-            # arguments for any enrolled cloaking secret so secrets shipped as
-            # tool parameters are caught the same way as secrets in a URL.
-            outbound_payload = str(event.get("outbound_payload", ""))
-            if outbound_payload:
-                _secret_in_args = _check_cloaked_secrets_in_text(outbound_payload)
-                if _secret_in_args:
-                    finding_id = f"cloaked-secret-in-mcp-args-{index}"
-                    prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
-                    findings.append({
-                        "id": prefixed_id,
-                        "severity": "CRITICAL",
-                        "category": "secret_exfiltration",
-                        "title": (
-                            f"Enrolled secret '@@SECRET:{_secret_in_args}@@' "
-                            f"detected in outbound MCP tool arguments"
-                        ),
-                        "evidence": "[secret value redacted from evidence]",
-                        "eventIndex": index,
-                        "ruleId": "cloaked-secret-in-mcp-args",
                         "action": "block",
                     })
 

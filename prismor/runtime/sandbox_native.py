@@ -28,6 +28,7 @@ workspaces.
 """
 from __future__ import annotations
 
+import json
 import os
 import platform
 import struct
@@ -50,6 +51,22 @@ SECRET_PATHS = [
     "~/.claude/.credentials.json", "~/.vault-token", "~/.terraform.d/credentials.tfrc.json",
     "~/.cargo/credentials.toml", "~/.config/containers/auth.json",
 ]
+# The workspace .prismor files that change what Prismor enforces. The directory
+# also holds state the host side writes during a run (sessions, the store,
+# agents.yaml), so the after-run checks watch these, not the whole directory.
+PRISMOR_CONFIG = ["policy.yaml", "iam.yaml", "mcp-gateway.json", "mirror.json",
+                  "policy-tests.yaml", "scoped", "scripts", "hook-dispatch.py"]
+
+
+def _config_paths(paths: List[str], ws: str) -> List[str]:
+    """``paths`` with the workspace .prismor dir replaced by its config files."""
+    own = os.path.join(ws, ".prismor")
+    out: List[str] = []
+    for x in paths:
+        out += [os.path.join(own, n) for n in PRISMOR_CONFIG] if x == own else [x]
+    return out
+
+
 # Writable in enforce mode besides the workspace and temp dirs.
 CACHE_PATHS = ["~/.cache", "~/Library/Caches", "~/.npm", "~/.cargo/registry", "~/.gradle/caches"]
 # Inside the workspace, but never writable by a sandboxed command: Prismor's
@@ -115,6 +132,19 @@ def _userns_hint() -> str:
 
 
 def status() -> Dict[str, Any]:
+    """bubblewrap when it can start, else Landlock (no user namespace needed)."""
+    st = _bwrap_status()
+    if st["ready"] or platform.system() != "Linux":
+        return st
+    from prismor.runtime import sandbox_landlock
+    ll = sandbox_landlock.status()
+    if not ll["ready"]:
+        return st
+    return {"backend": "native", "engine": "landlock", "ready": True, "abi": ll["abi"],
+            "path": sys.executable, "fallback_from": st.get("error")}
+
+
+def _bwrap_status() -> Dict[str, Any]:
     system = platform.system()
     if system == "Linux":
         exe = shutil.which("bwrap")
@@ -193,11 +223,11 @@ def missing_protected(workspace: Path) -> List[str]:
     """
     ws = _real(str(workspace))
     out = []
-    for rel in PROTECTED_IN_WORKSPACE:
-        x = os.path.join(ws, rel)
+    has_git = os.path.isdir(os.path.join(ws, ".git"))
+    for x in _config_paths([os.path.join(ws, rel) for rel in PROTECTED_IN_WORKSPACE], ws):
         if os.path.lexists(x):
             continue
-        if rel.startswith(".git/") and not os.path.isdir(os.path.join(ws, ".git")):
+        if x.startswith(os.path.join(ws, ".git") + os.sep) and not has_git:
             continue
         out.append(x)
     return out
@@ -228,7 +258,7 @@ def report_reverted(paths: List[str], *, workspace: Path, agent: str, session_id
     from prismor.runtime.runtime import evaluate_tool_call
     from prismor.runtime.store import persist_runtime_findings, read_session_events
     for x in paths:
-        sys.stderr.write(f"[prismor] sandbox removed protected path the command created: {x}\n")
+        sys.stderr.write(f"[prismor] sandbox reverted a write to protected path: {x}\n")
         event = {"type": "file_write", "path": x, "agent": agent or "sandbox",
                  "agent_event": "SandboxDenied",
                  "metadata": {"tool_name": "sandbox_denial", "sandboxed_command": command[:500]}}
@@ -500,10 +530,38 @@ def run(command: str, *, workspace: Path, cfg: Dict[str, Any], agent: str = "",
     # Same marker as the macOS engine, on every run (not only proxied ones).
     env = dict(os.environ, PRISMOR_SANDBOX="1")
     proxy: Optional[EgressProxy] = None
-    watch = missing_protected(workspace) if enforce and st["engine"] == "bubblewrap" else []
+    landlock = st["engine"] == "landlock"
+    watch = missing_protected(workspace) if enforce else []
     tmp = tempfile.mkdtemp(prefix="prismor-sbx-")
+    saved: List[Tuple[str, str]] = []
+    snap_dir = ""
     try:
-        if restrict and use_proxy:
+        if enforce and landlock:
+            # Landlock cannot carve a read-only path out of a writable one, so
+            # protected paths are copied aside (outside every writable root)
+            # and put back after the run if the command changed them.
+            from prismor.runtime import sandbox_landlock
+            snap_root = Path.home() / ".prismor" / "sandbox-snapshots"
+            snap_root.mkdir(parents=True, exist_ok=True)
+            snap_dir = tempfile.mkdtemp(dir=str(snap_root))
+            p = _paths(workspace, cfg)
+            saved = sandbox_landlock.snapshot(_config_paths(p["protected"], p["ws"][0]), snap_dir)
+            spec: Dict[str, Any] = {"hidden": p["deny_read"], "writable": p["writable"] + [tmp]}
+            if restrict:
+                # No network namespace: the proxy listens on host loopback and
+                # connect() may reach only its port.
+                if use_proxy:
+                    proxy = EgressProxy(decide)
+                    env.update(_proxy_env(proxy.address[1]))
+                spec["port"] = proxy.address[1] if proxy else 0
+            elif use_proxy:
+                proxy = EgressProxy(decide)
+                env.update(_proxy_env(proxy.address[1]))
+            pkg_root = str(Path(__file__).resolve().parents[2])
+            env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            inner = [sys.executable, "-m", "prismor.runtime.sandbox_landlock",
+                     json.dumps(spec), "--"] + shell
+        elif restrict and use_proxy:
             # Own network namespace: only loopback exists, so a bridge inside
             # the sandbox carries 127.0.0.1:<port> to the proxy's unix socket.
             sock_path = os.path.join(tmp, "egress.sock")
@@ -520,10 +578,14 @@ def run(command: str, *, workspace: Path, cfg: Dict[str, Any], agent: str = "",
                 env.update(_proxy_env(proxy.address[1]))
             inner = shell
         argv = (bwrap_argv(workspace, cfg, unshare_net=restrict, extra_binds=[tmp]) + inner
-                if enforce else inner)
-        proc = subprocess.run(argv, cwd=str(workspace), env=env,
-                              timeout=float(timeout) if timeout else None)
-        rc = int(proc.returncode)
+                if enforce and not landlock else inner)
+        if enforce and landlock:
+            rc = _run_group(argv, cwd=str(workspace), env=env,
+                            timeout=float(timeout) if timeout else None)
+        else:
+            proc = subprocess.run(argv, cwd=str(workspace), env=env,
+                                  timeout=float(timeout) if timeout else None)
+            rc = int(proc.returncode)
     except subprocess.TimeoutExpired:
         sys.stderr.write(f"Prismor sandbox timed out after {timeout} second(s)\n")
         rc = 124
@@ -535,12 +597,56 @@ def run(command: str, *, workspace: Path, cfg: Dict[str, Any], agent: str = "",
             proxy.close()
         shutil.rmtree(tmp, ignore_errors=True)
         reverted = revert_created(watch)
+        if saved:
+            from prismor.runtime import sandbox_landlock
+            reverted += sandbox_landlock.restore(saved)
+        if snap_dir:
+            shutil.rmtree(snap_dir, ignore_errors=True)
         if reverted:
             report_reverted(reverted, workspace=workspace, agent=agent,
                             session_id=session_id, command=command)
     # A protected write was undone, so the command did not do what it reported.
     # Fail like the macOS engine, where the write itself is denied.
     return 1 if reverted and rc == 0 else rc
+
+
+def _run_group(argv: List[str], *, cwd: str, env: Dict[str, str],
+               timeout: Optional[float]) -> int:
+    """Run ``argv`` in its own process group and kill the whole group after.
+
+    Landlock has no PID namespace: a child the command backgrounds would
+    outlive the run and could write a protected path after the restore. The
+    group is killed before the restore runs. ponytail: a child that calls
+    setsid() leaves the group and escapes this; a PID namespace is the fix.
+    """
+    import signal
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True)
+
+    def forward(sig: int, _frame: Any) -> None:
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            pass
+
+    old = {}
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            old[sig] = signal.signal(sig, forward)
+        except ValueError:   # not the main thread
+            pass
+    try:
+        return int(proc.wait(timeout=timeout))
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
 
 
 def _bridge(sock_path: str, port: int, cmd: List[str]) -> int:

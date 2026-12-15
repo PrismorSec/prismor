@@ -147,7 +147,7 @@ def outer_trusted(config: Dict[str, Any]) -> bool:
 
 
 def supported() -> bool:
-    """macOS (Seatbelt) and Linux (bubblewrap): elsewhere the hook does not rewrite at all."""
+    """macOS (Seatbelt) and Linux (bubblewrap, else Landlock): elsewhere the hook does not rewrite at all."""
     return sys.platform == "darwin" or sys.platform.startswith("linux")
 
 
@@ -163,6 +163,7 @@ class Profile:
     network: str                 # none | proxy | open
     direct_ports: Tuple[int, ...]
     parents: Tuple[str, ...] = ()  # dirs above a protected path: no rename or rmdir
+    workspace: str = ""            # its own .env files stay readable; others are hidden
 
 
 def _real(path: Any) -> str:
@@ -209,7 +210,8 @@ def build_profile(config: Dict[str, Any], root: Path, *, home: Optional[Path] = 
     return Profile(writable=_uniq(writable), protected=_uniq(protected), hidden=_uniq(hidden),
                    sockets=_uniq(sockets), network=cfg["network"],
                    direct_ports=tuple(cfg["direct_ports"]),
-                   parents=_uniq(_real(d) for d in _parents(root_s, rels)))
+                   parents=_uniq(_real(d) for d in _parents(root_s, rels)),
+                   workspace=root_s)
 
 
 def _protected_rels(root_s: str) -> List[str]:
@@ -235,6 +237,11 @@ def seatbelt_profile(p: Profile) -> str:
         out.append("(deny file-write-unlink" + "".join(f" (literal {_sb(x)})" for x in p.parents) + ")")
     if p.hidden:
         out.append("(deny file-read* file-write*" + "".join(f" (subpath {_sb(h)})" for h in p.hidden) + ")")
+    if p.workspace:
+        # Another project's `.env`: its secrets are not this task's. The
+        # workspace's own stay readable (the app under development needs them).
+        out.append('(deny file-read* (require-all (regex #"/\\.env(\\.[^/]*)?$")'
+                   f" (require-not (subpath {_sb(p.workspace)}))))")
     if p.network != "open":
         out.append("(deny network*)")
     if p.network == "proxy":
@@ -246,6 +253,39 @@ def seatbelt_profile(p: Profile) -> str:
         out.append("(deny network-outbound"
                    + "".join(f" (remote unix-socket (path-literal {_sb(s)}))" for s in p.sockets) + ")")
     return "\n".join(out) + "\n"
+
+
+_DOTENV = re.compile(r"\.env(?:\.(?!example$|sample$|template$|dist$)[^/]+)?$")
+_DOTENV_SKIP = frozenset({"node_modules", "Library", "snap", "go", "venv", "vendor"})
+
+
+def dotenv_outside(root: str, home: Optional[Path] = None, depth: int = 3,
+                   cap: int = 256) -> List[str]:
+    """`.env` files under $HOME (to ``depth`` levels) that are not in ``root``.
+
+    Linux engines cannot match a name pattern, so the files are listed up front.
+    ponytail: depth 3 and ``cap`` files keep this cheap per command; a deeper
+    `.env` stays readable there (Seatbelt's regex has no such limit).
+    """
+    out: List[str] = []
+    root_s = root.rstrip("/") + "/"
+
+    def walk(d: str, level: int) -> None:
+        try:
+            ents = list(os.scandir(d))
+        except OSError:
+            return
+        for e in ents:
+            if len(out) >= cap or (e.path + "/").startswith(root_s):
+                continue
+            if e.is_file(follow_symlinks=False) and _DOTENV.match(e.name):
+                out.append(e.path)
+            elif (level < depth and e.is_dir(follow_symlinks=False)
+                  and not e.name.startswith(".") and e.name not in _DOTENV_SKIP):
+                walk(e.path, level + 1)
+
+    walk(_real(home or Path.home()), 1)
+    return out
 
 
 # ── engine ─────────────────────────────────────────────────────────────────
@@ -262,7 +302,7 @@ def backend_status() -> Dict[str, Any]:
     if sys.platform != "darwin":
         from prismor.runtime import sandbox_native
         st = sandbox_native.status()
-        return {"available": bool(st.get("ready")), "engine": "bubblewrap",
+        return {"available": bool(st.get("ready")), "engine": st.get("engine") or "bubblewrap",
                 "path": st.get("path"), "error": st.get("error")}
     if not os.path.exists(_SANDBOX_EXEC):
         return {"available": False, "engine": "seatbelt", "error": "sandbox-exec not found"}
@@ -483,7 +523,7 @@ def run(command: str, *, root: Path, config: Dict[str, Any], engine: Any = None,
     proxy = None
     if profile.network == "proxy":
         from prismor.runtime.sandbox_proxy import EgressProxy
-        proxy = EgressProxy.for_engine(engine, log=_note)
+        proxy = EgressProxy.for_engine(engine, log=_note, mode=effective_config(config)["mode"])
         env.update(proxy.env())
     try:
         child = subprocess.Popen(argv, env=env, pass_fds=(fd,))
@@ -531,9 +571,11 @@ def _run_bwrap(command: str, root: Path, config: Dict[str, Any], engine: Any = N
               "allow_write": [_at(p) for p in cfg["writable"]],
               # daemon sockets: a bind of /dev/null over one stops connect()
               "deny_read": ([_real(Path.home() / p) for p in _HIDDEN_HOME] + [_secrets_dir()]
-                            + [_real(s) for s in _DAEMON_SOCKETS] + [_at(p) for p in cfg["hide"]])}
+                            + [_real(s) for s in _DAEMON_SOCKETS] + [_at(p) for p in cfg["hide"]]
+                            + dotenv_outside(root_s))}
     return sandbox_native.run(command, workspace=root, cfg=native,
-                              egress=egress_decider(engine, _note) if engine is not None else None)
+                              egress=(egress_decider(engine, _note, cfg["mode"])
+                                      if engine is not None else None))
 
 
 # ── denials ────────────────────────────────────────────────────────────────
