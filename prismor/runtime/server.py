@@ -24,6 +24,7 @@ Read endpoints:
     GET /api/policy        → all policy layers for a workspace (?workspace=…)
     GET /api/agents        → agent registry merged with per-agent call stats
     GET /api/get-started   → agent switches + suggestions from past sessions (?fresh=1 reads them again)
+    POST /api/agents/skills → add or remove a bundled security skill for every agent found ({id, remove})
     POST /api/extensions/toggle → turn an extension off or on ({id, enabled})
     GET /api/docs          → bundled docs (?name=<file.md> one doc, ?q=… search)
     GET /api/query-prompt  → copy-paste prompt teaching an agent to query the store
@@ -1558,6 +1559,25 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                                  "disabled_tools": cfg["disabled_tools"]})
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
+        # POST /api/agents/skills {id, remove?} adds one bundled security skill
+        # to every agent found here (security_skills.py). Kept under
+        # /api/agents so the self-edit rule already covers it.
+        if path == "/api/agents/skills":
+            try:
+                from prismor.runtime import security_skills
+                from prismor.runtime.suggestions import switches
+                from prismor.runtime.policy_engine import PolicyEngine
+                body = self._read_json_body()
+                workspace = _SERVER_WORKSPACE or Path.cwd()
+                rows = switches(workspace, PolicyEngine(workspace=workspace))
+                security_skills.apply(str(body.get("id") or ""), rows, remove=bool(body.get("remove")), workspace=workspace)
+                self._send_json({"ok": True, "skills": security_skills.status(rows)})
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except OSError as exc:
+                self._send_json({"error": str(exc)}, status=500)
             return
 
         # POST /api/agents/<name> — update per-agent control settings

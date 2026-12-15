@@ -3156,28 +3156,50 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .seg button:disabled:not(.on) { opacity: .5; cursor: default; }
   .tp-toggle.on { background: var(--sui-fg); border-color: var(--sui-fg); }
   /* Get started: suggestions, then one switch per agent. */
-  .gs-wrap { max-width: 880px; }
-  .gs-head { display: flex; align-items: baseline; gap: 12px; margin: 28px 0 8px; }
-  .gs-head h2 { flex: 1; font-size: 15px; font-weight: 600; color: var(--sui-fg); margin: 0; }
-  .gs-note { font-size: 13px; color: var(--sui-fg-muted); margin: 0 0 12px; }
-  .gs-list { border: 1px solid var(--sui-border); border-radius: var(--r-card); background: var(--sui-surface); }
-  .gs-row { display: flex; align-items: flex-start; gap: 16px; padding: 14px 16px; }
-  .gs-row + .gs-row { border-top: 1px solid var(--sui-border-muted); }
-  .gs-main { flex: 1; min-width: 0; }
-  .gs-main b { display: block; font-size: 14px; font-weight: 500; color: var(--sui-fg); }
-  .gs-main p { margin: 3px 0 0; font-size: 13px; color: var(--sui-fg-muted); }
-  .gs-main details { margin-top: 6px; font-size: 12.5px; color: var(--sui-fg-muted); }
-  .gs-main summary { cursor: pointer; width: fit-content; }
-  .gs-main summary:hover { color: var(--sui-fg); }
+  /* Get started: three step cards built from the gsCard/gsRow/gsSw helpers. */
+  .gs-wrap { max-width: 860px; }
+  .gs-steps { display: flex; flex-direction: column; gap: 16px; margin-top: 20px; }
+  .gs-card { border: 1px solid var(--sui-border); border-radius: var(--r-card); background: var(--sui-surface); overflow: hidden; }
+  .gs-card-head { display: flex; align-items: flex-start; gap: 12px; padding: 16px; }
+  .gs-num { flex: none; width: 24px; height: 24px; margin-top: -1px; border-radius: 50%; border: 1px solid var(--sui-border-emph); display: grid; place-items: center;
+    font-size: 12px; font-weight: 600; color: var(--sui-fg-muted); font-variant-numeric: tabular-nums; }
+  .gs-num.done { background: var(--sui-fg); border-color: var(--sui-fg); color: var(--sui-surface); }
+  .gs-num .icon { width: 13px; height: 13px; }
+  .gs-card-title { flex: 1; min-width: 0; }
+  .gs-card-title h2 { margin: 0; font-size: 15px; font-weight: 600; color: var(--sui-fg); }
+  .gs-card-title > p { margin: 3px 0 0; font-size: 13px; line-height: 1.45; color: var(--sui-fg-muted); }
+  .gs-side { display: flex; align-items: center; gap: 12px; flex: none; }
+  .gs-meta { font-size: 12.5px; color: var(--sui-fg-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .gs-row { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-top: 1px solid var(--sui-border-muted); }
+  .gs-row-main { flex: 1; min-width: 0; }
+  .gs-row-main b { display: block; font-size: 14px; font-weight: 500; color: var(--sui-fg); }
+  .gs-row-main p { margin: 2px 0 0; font-size: 13px; line-height: 1.45; color: var(--sui-fg-muted); }
+  .gs-ctl { display: flex; align-items: center; gap: 10px; flex: none; }
+  .gs-ico { flex: none; width: 28px; height: 28px; display: grid; place-items: center; font-size: 12px; font-weight: 600; color: var(--sui-fg-muted); }
+  .gs-ico-more { border: 1px dashed var(--sui-border-emph); border-radius: 50%; }
+  .gs-more { margin-top: 6px; font-size: 12.5px; color: var(--sui-fg-muted); }
+  .gs-more summary { cursor: pointer; width: fit-content; }
+  .gs-more summary:hover { color: var(--sui-fg); }
   .gs-call { margin-top: 8px; color: var(--sui-fg); overflow-wrap: anywhere; }
   .gs-call small { display: block; font-size: 12px; color: var(--sui-fg-subtle); }
-  .gs-act { display: flex; align-items: center; gap: 8px; flex: none; }
-  .gs-agent { align-items: center; }
-  .gs-agent .mcp-cmd { max-width: 560px; }
+  .gs-cmd { margin-top: 10px; }
+  .gs-cmd .mcp-cmd { margin-top: 4px; }
+  .gs-foot { padding: 10px 16px; border-top: 1px solid var(--sui-border-muted); font-size: 12.5px; color: var(--sui-fg-muted); }
+  .gs-card .empty { border-top: 1px solid var(--sui-border-muted); }
   .gs-seg button { height: 26px; padding: 0 12px; font-size: 13px; }
-  .gs-defs { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 12px 0 0; font-size: 13px; color: var(--sui-fg-muted); }
-  .gs-defs dt { color: var(--sui-fg); font-weight: 500; } .gs-defs dd { margin: 0; }
-  @media (max-width: 640px) { .gs-row { flex-direction: column; align-items: stretch; gap: 10px; } .gs-agent .ag-ico { display: none; } .gs-seg { display: flex; } .gs-seg button { flex: 1; height: 32px; } }
+  /* On/off switch: a native checkbox, so it keeps keyboard and screen reader support. */
+  .gs-sw, html[data-theme="dark"] .gs-sw { appearance: none; -webkit-appearance: none; flex: none; position: relative; width: 34px; height: 20px; margin: 0; border: 0; border-radius: 10px;
+    background: oklch(from var(--sui-fg) l c h / .2); cursor: pointer; transition: background-color .15s; }
+  .gs-sw::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff;
+    box-shadow: var(--sui-shadow-xs); transition: transform .15s; }
+  .gs-sw:checked, html[data-theme="dark"] .gs-sw:checked { background: var(--sui-fg); }
+  .gs-sw:checked::after { transform: translateX(14px); background: var(--sui-surface); }
+  .gs-sw:disabled { opacity: .5; cursor: default; }
+  .gs-sw:focus-visible { outline: 2px solid var(--sui-fg); outline-offset: 2px; }
+  @media (max-width: 640px) {
+    .gs-card-head { flex-wrap: wrap; } .gs-side { width: 100%; justify-content: space-between; padding-left: 36px; }
+    .gs-agent { flex-wrap: wrap; } .gs-agent .gs-ctl { width: 100%; } .gs-seg { display: flex; flex: 1; } .gs-seg button { flex: 1; height: 32px; }
+  }
   @media (max-width: 720px) { .mcp-stats { grid-template-columns: repeat(2, 1fr); } .mcp-stats > div:nth-child(3) { border-left: 0; } .mcp-table th:nth-child(n+3):not(:last-child), .mcp-table td:nth-child(n+3):not(:last-child) { display: none; } }
 
   /* ═══ Status layer ════════════════════════════════════════════════════
@@ -3987,10 +4009,9 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
   <div class="gs-wrap">
     <div class="pg-head"><div>
       <h1 class="ov-h1">Get started</h1>
-      <p class="ov-sub" id="gsSub">Reading your past sessions…</p>
+      <p class="ov-sub">Three steps to control what your AI agents can do. Each change applies from the agent's next call and can be undone here.</p>
     </div></div>
-    <div id="gsSuggest"></div>
-    <div id="gsAgents"><div class="empty">Looking for agents on this computer…</div></div>
+    <div id="gsSteps" class="gs-steps"><div class="empty">Looking for agents on this computer…</div></div>
   </div>
 </div>
 
@@ -10108,14 +10129,12 @@ async function agentToggle(name, cb) {
   agentSet(name, { enabled: enabling });
 }
 
-// ── Get started: suggestions from past sessions, then one switch per agent ──
+// ── Get started: 1 agents, 2 limits from past sessions, 3 security skills ──
 // GET /api/get-started only reads. Everything here is saved through the routes
 // the rest of the dashboard uses, so it shows up (and can be undone) there too.
-let _gs = null, _gsSig = '', _gsTimer = 0, _gsBusy = false, _gsShowSkipped = false;
+let _gs = null, _gsSig = '', _gsTimer = 0, _gsBusy = false;
 const _gsDone = {};        // suggestion id -> {item, undo} turned on in this visit
-const _gsOpen = new Set(); // "What this is based on" panels the person opened
-let _gsSkip = new Set();
-try { _gsSkip = new Set(JSON.parse(localStorage.getItem('prismor.gsSkip') || '[]')); } catch (e) {}
+const _gsOpen = new Set(); // disclosures the person opened, kept across redraws
 const gsActive = () => !!document.getElementById('page-get-started')?.classList.contains('active');
 
 async function loadGetStarted(fresh) {
@@ -10127,7 +10146,7 @@ async function loadGetStarted(fresh) {
     if (!_gsBusy) for (const s of _gs.suggestions || []) if (!s.decisionId) delete _gsDone[s.id];
     renderGetStarted();
   } catch (e) {
-    if (!_gs) document.getElementById('gsAgents').innerHTML = '<div class="empty">' + safe(e.message) + '. <button class="btn-ghost" onclick="loadGetStarted()">Try again</button></div>';
+    if (!_gs) document.getElementById('gsSteps').innerHTML = '<div class="empty">' + safe(e.message) + '. <button class="btn-ghost" onclick="loadGetStarted()">Try again</button></div>';
   }
   if (gsActive() && (!_gs || _gs.scan.status === 'reading')) _gsTimer = setTimeout(loadGetStarted, 3000);
 }
@@ -10139,74 +10158,104 @@ function gsItems() {
   return list.sort((a, b) => rank(a) - rank(b));
 }
 const gsIsOn = s => !!(s.decisionId || _gsDone[s.id]);
+const gsPlural = (n, word) => fmtNum(n) + ' ' + word + (n === 1 ? '' : 's');
+
+// Components. Text arguments are HTML already escaped by the caller.
+function gsCard({n, done, title, sub, meta, action, rows, foot}) {
+  return '<section class="gs-card" aria-label="' + safeAttr(title) + '"><div class="gs-card-head">' +
+    '<span class="gs-num' + (done ? ' done' : '') + '">' + (done ? '<svg class="icon"><use href="#i-check"/></svg>' : n) + '</span>' +
+    '<div class="gs-card-title"><h2>' + safe(title) + '</h2>' + (sub ? '<p>' + sub + '</p>' : '') + '</div>' +
+    (meta || action ? '<div class="gs-side">' + (meta ? '<span class="gs-meta">' + meta + '</span>' : '') + (action || '') + '</div>' : '') +
+    '</div>' + rows + (foot ? '<div class="gs-foot">' + foot + '</div>' : '') + '</section>';
+}
+const gsRow = ({ico, title, text, more, ctl, cls}) => '<div class="gs-row' + (cls ? ' ' + cls : '') + '">' + (ico || '') +
+  '<div class="gs-row-main"><b>' + safe(title) + '</b>' + (text ? '<p>' + text + '</p>' : '') + (more || '') + '</div>' +
+  (ctl ? '<div class="gs-ctl">' + ctl + '</div>' : '') + '</div>';
+const gsSw = (on, call, label) => '<input type="checkbox" role="switch" class="gs-sw" aria-label="' + safeAttr(label) + '"' +
+  (on ? ' checked' : '') + (_gsBusy ? ' disabled' : '') + ' onchange="' + call + '">';
+const gsMore = (key, label, html) => html ? '<details class="gs-more"' + (_gsOpen.has(key) ? ' open' : '') +
+  ' ontoggle="_gsOpen[this.open?\'add\':\'delete\'](\'' + safeJsArg(key) + '\')"><summary>' + safe(label) + '</summary>' + html + '</details>' : '';
+const gsCmd = (label, text) => '<div class="gs-cmd">' + safe(label) + '<div class="mcp-cmd"><code>' + safe(text) + '</code>' + mcpCopyBtn(text) + '</div></div>';
+const gsBtn = (label, call, primary) => '<button class="' + (primary ? 'btn-primary' : 'btn-line') + '" onclick="' + call + '"' + (_gsBusy ? ' disabled' : '') + '>' + safe(label) + '</button>';
+const gsExamples = s => (s.names || []).length
+  ? '<div class="gs-call">' + safe(s.names.join(', ')) + '</div>'
+  : (s.samples || []).map(c => '<div class="gs-call">' + safe(c.text) + '<small>' + safe([c.agent, c.when && fmtLastSeen(c.when), c.why].filter(Boolean).join(' · ')) + '</small></div>').join('');
+const gsIds = list => safeAttr(JSON.stringify(list.map(x => x.id)));
+
 function renderGetStarted() {
-  const sc = _gs.scan, since = sc.oldest ? ' since ' + new Date(sc.oldest + 'T00:00').toLocaleDateString(undefined, {month: 'long', day: 'numeric'}) : '';
-  const read = fmtNum(sc.calls) + ' call' + (sc.calls === 1 ? '' : 's') + ' from ' + fmtNum(sc.sessions) + ' session' + (sc.sessions === 1 ? '' : 's');
-  document.getElementById('gsSub').textContent =
-    sc.status === 'reading' ? 'Reading your past sessions: ' + read + ' so far. They stay on this computer.'
-    : sc.status === 'failed' ? 'Your past sessions could not be read, so these suggestions come from this project only.'
-    : !sc.calls ? 'No past sessions found yet. These suggestions come from this project.'
-    : 'Based on your ' + (sc.sessions < sc.total ? 'latest ' : '') + read + since + '. They were read on this computer and not sent anywhere.';
   // Redraw only on a real change: a poll must not move focus or close a menu.
-  const sig = JSON.stringify([_gs.suggestions, _gs.agents, _gs.managed, sc.status, Object.keys(_gsDone), [..._gsSkip], _gsShowSkipped, _gsBusy]);
+  const sig = JSON.stringify([_gs, Object.keys(_gsDone), _gsBusy]);
   if (sig === _gsSig) return;
   _gsSig = sig;
-  renderGsSuggestions(sc);
-  renderGsAgents();
+  document.getElementById('gsSteps').innerHTML = gsStepAgents() + gsStepLimits() + gsStepSkills();
 }
-function renderGsSuggestions(sc) {
-  const all = gsItems(), shown = all.filter(s => gsIsOn(s) || _gsShowSkipped || !_gsSkip.has(s.id));
-  const skipped = all.length - all.filter(s => gsIsOn(s) || !_gsSkip.has(s.id)).length;
-  const open = shown.filter(s => !gsIsOn(s) && !_gsSkip.has(s.id));
-  const dis = _gsBusy ? ' disabled' : '';
-  const row = s => {
-    const id = safeJsArg(s.id), on = gsIsOn(s);
-    const based = (s.names || []).length
-      ? '<div class="gs-call">' + safe(s.names.join(', ')) + '</div>'
-      : (s.samples || []).map(c => '<div class="gs-call">' + safe(c.text) + '<small>' + safe([c.agent, c.when && fmtLastSeen(c.when), c.why].filter(Boolean).join(' · ')) + '</small></div>').join('');
-    return '<div class="gs-row"><div class="gs-main"><b>' + safe(s.title) + '</b><p>' + safe([s.detail, s.cost].filter(Boolean).join(' ')) + '</p>' +
-      (based ? '<details' + (_gsOpen.has(s.id) ? ' open' : '') + ' ontoggle="_gsOpen[this.open?\'add\':\'delete\'](\'' + id + '\')"><summary>' + (s.names ? 'Show the names' : 'Show examples') + '</summary>' + based + '</details>' : '') +
-      '</div><div class="gs-act">' + (on
-        ? '<span class="status-pill status-active"><span class="status-dot"></span>On</span><button class="btn-line" onclick="gsUndo(\'' + id + '\')"' + dis + '>Undo</button>'
-        : _gsSkip.has(s.id) ? '<button class="btn-line" onclick="gsSkip(\'' + id + '\')">Bring back</button>'
-        : '<button class="btn-ghost" onclick="gsSkip(\'' + id + '\')"' + dis + '>Skip</button><button class="btn-line" onclick="gsTurnOn([\'' + id + '\'])"' + dis + '>Turn on</button>') +
-      '</div></div>';
-  };
-  document.getElementById('gsSuggest').innerHTML =
-    '<div class="gs-head"><h2>Suggestions for you</h2>' +
-      (open.length > 1 ? '<button class="btn-primary" onclick="gsTurnOn()"' + dis + '>Turn on all ' + open.length + '</button>' : '') + '</div>' +
-    (_gs.managed ? '<p class="gs-note">Your organization sets the rules here, so only a few things can be changed on this computer.</p>' : '') +
-    (shown.length ? '<div class="gs-list">' + shown.map(row).join('') + '</div>'
-      : '<div class="gs-list"><div class="empty">' + (sc.status === 'reading' ? 'Still reading. Suggestions appear here when it is done.' : 'Nothing more to suggest.') + '</div></div>') +
-    '<p class="gs-note" style="margin-top:10px">Suggestions only add limits. To allow something, you choose the exact call yourself.' +
-      (skipped ? ' <button class="btn-ghost" onclick="_gsShowSkipped=!_gsShowSkipped;renderGetStarted()">' + (_gsShowSkipped ? 'Hide skipped' : 'Show ' + skipped + ' skipped') + '</button>' : '') + '</p>';
-}
-function renderGsAgents() {
-  const rows = _gs.agents || [];
+
+function gsStepAgents() {
+  const all = _gs.agents || [], cov = all.filter(a => a.covered), un = all.filter(a => !a.covered);
+  const blk = gsItems().find(s => s.kind === 'agents' && !gsIsOn(s));
   const seg = a => '<span class="seg gs-seg" role="group" aria-label="' + safeAttr(a.name) + '">' + [['watch', 'Watch', ''], ['block', 'Block', ''], ['stop', 'Stop', ' off']].map(([v, label, cls]) => {
     const on = a.state === v;
     const locked = a.lockedBy === 'org-stop' || (a.lockedBy && v !== 'stop' && v !== a.base);
     return '<button class="' + (on ? 'on' + cls : '') + '" aria-pressed="' + on + '"' + (locked || _gsBusy ? ' disabled' : '') + ' onclick="gsSwitch(\'' + safeJsArg(a.id) + '\',\'' + v + '\')">' + label + '</button>';
   }).join('') + '</span>';
-  const cmd = text => '<div class="mcp-cmd"><code>' + safe(text) + '</code>' + mcpCopyBtn(text) + '</div>';
-  const line = a => {
-    if (!a.covered) return '<p>Prismor does not see this agent yet. To cover it, run this in a terminal:</p>' + cmd('prismor install-hooks --agent ' + a.id + ' --scope global');
-    if (a.note) return '<p>' + safe(a.note) + '</p>';
-    if (a.lockedBy === 'org-stop') return '<p>Stopped by your organization.</p>';
-    if (a.lockedBy === 'org') return '<p>Your organization decides between Watch and Block.</p>';
-    if (a.lockedBy === 'hook') return '<details' + (_gsOpen.has('hook:' + a.id) ? ' open' : '') + ' ontoggle="_gsOpen[this.open?\'add\':\'delete\'](\'hook:' + safeJsArg(a.id) + '\')"><summary>Installed to block. Switch to Watch</summary>' +
-      cmd('prismor install-hooks --agent ' + a.id + ' --scope ' + a.hookScope + ' --mode observe') + '</details>';
-    return '';
-  };
-  document.getElementById('gsAgents').innerHTML = '<div class="gs-head"><h2>Your agents</h2></div>' +
-    (rows.length ? '<div class="gs-list">' + rows.map(a => '<div class="gs-row gs-agent"><span class="ag-ico">' + agentIcon(a.id, a.name) + '</span><div class="gs-main"><b>' + safe(a.name) + '</b>' + line(a) + '</div>' +
-      (a.covered ? '<div class="gs-act">' + seg(a) + '</div>' : '') + '</div>').join('') + '</div>'
-      : '<div class="gs-list"><div class="empty">No AI agent found on this computer.</div></div>') +
-    '<dl class="gs-defs"><dt>Watch</dt><dd>Records every call and flags the risky ones. Stops only what you set a limit on.</dd>' +
-    '<dt>Block</dt><dd>Also stops destructive commands, secrets being sent out and reverse shells, before they run.</dd>' +
-    '<dt>Stop</dt><dd>Refuses every tool call from this agent until you switch it back.</dd></dl>' +
-    '<p class="gs-note" style="margin-top:12px">Applies in every project on this computer, from the agent\'s next call.</p>';
+  const text = a => a.note ? safe(a.note)
+    : a.lockedBy === 'org-stop' ? 'Stopped by your organization.'
+    : a.lockedBy === 'org' ? 'Your organization decides between Watch and Block.'
+    : a.lockedBy === 'hook' ? 'Installed to block, so Watch needs one command.'
+    : {watch: 'Records every call. Stops only the limits you set.', block: 'Stops destructive commands, leaked secrets and reverse shells before they run.', stop: 'Every tool call is refused until you switch it back.'}[a.state];
+  let rows = cov.map(a => gsRow({cls: 'gs-agent', ico: '<span class="gs-ico">' + agentIcon(a.id, a.name) + '</span>', title: a.name, text: text(a),
+    more: a.lockedBy === 'hook' ? gsMore('hook:' + a.id, 'Show the command', gsCmd('Run this in a terminal:', 'prismor install-hooks --agent ' + a.id + ' --scope ' + a.hookScope + ' --mode observe')) : '',
+    ctl: seg(a)})).join('');
+  if (un.length) rows += gsRow({ico: '<span class="gs-ico gs-ico-more">+' + un.length + '</span>', title: gsPlural(un.length, 'more agent') + ' found',
+    text: safe(un.map(a => a.name).join(', ')) + '. Prismor does not see their calls yet.',
+    more: gsMore('uncovered', 'Show how to cover ' + (un.length === 1 ? 'it' : 'them'), un.map(a => gsCmd(a.name, 'prismor install-hooks --agent ' + a.id + ' --scope global')).join(''))});
+  if (!all.length) rows = '<div class="empty">No AI agent found on this computer.</div>';
+  const blocking = cov.filter(a => a.state !== 'watch').length;
+  return gsCard({n: 1, done: cov.length > 0 && blocking === cov.length, title: 'Choose what each agent may do',
+    sub: 'Watch records everything. Block also stops harmful calls before they run. Stop refuses every call.' +
+      (blk ? ' ' + safe(blk.cost || '') + gsMore('block', 'Show examples', gsExamples(blk)) : ''),
+    meta: cov.length ? fmtNum(blocking) + ' of ' + fmtNum(cov.length) + ' blocking' : '',
+    action: blk ? gsBtn('Block all', 'gsTurnOn([\'' + safeJsArg(blk.id) + '\'])', true) : '',
+    rows, foot: 'Applies in every project on this computer.'});
 }
+
+function gsStepLimits() {
+  const sc = _gs.scan, list = gsItems().filter(s => s.kind !== 'agents'), off = list.filter(s => !gsIsOn(s));
+  const since = sc.oldest ? ' since ' + new Date(sc.oldest + 'T00:00').toLocaleDateString(undefined, {month: 'long', day: 'numeric'}) : '';
+  const read = gsPlural(sc.calls, 'call') + ' from ' + gsPlural(sc.sessions, 'session');
+  const sub = (sc.status === 'reading' ? 'Reading your past sessions: ' + read + ' so far. They stay on this computer.'
+    : sc.status === 'failed' ? 'Your past sessions could not be read, so these come from this project only.'
+    : !sc.calls ? 'No past sessions found yet, so these come from this project.'
+    : 'Based on your ' + (sc.sessions < sc.total ? 'latest ' : '') + read + since + '. They were read on this computer and not sent anywhere.') +
+    (_gs.managed ? ' Your organization sets the rules here, so only a few things can be changed on this computer.' : '');
+  const rows = list.length ? list.map(s => {
+    const on = gsIsOn(s), id = safeJsArg(s.id);
+    return gsRow({title: s.title, text: safe([s.detail, s.cost].filter(Boolean).join(' ')),
+      more: gsMore(s.id, s.names ? 'Show the names' : 'Show examples', gsExamples(s)),
+      ctl: gsSw(on, on ? 'gsUndo(\'' + id + '\')' : 'gsTurnOn([\'' + id + '\'])', s.title)});
+  }).join('') : '<div class="empty">' + (sc.status === 'reading' ? 'Still reading. Limits appear here when it is done.' : 'Nothing to suggest from your history.') + '</div>';
+  return gsCard({n: 2, done: list.length > 0 && !off.length, title: 'Add limits from your history', sub,
+    meta: list.length ? fmtNum(list.length - off.length) + ' of ' + fmtNum(list.length) + ' on' : '',
+    action: off.length > 1 ? gsBtn('Turn on all ' + off.length, 'gsTurnOn(' + gsIds(off) + ')') : '',
+    rows, foot: 'Limits only make things stricter. To allow something, you choose the exact call yourself.'});
+}
+
+function gsStepSkills() {
+  const sk = _gs.skills || [], off = sk.filter(k => k.state === 'off');
+  const who = sk.length ? sk[0].agents : [];
+  const rows = sk.length ? sk.map(k => {
+    const id = safeJsArg(k.id);
+    return gsRow({title: k.title, text: safe(k.summary) + (k.state === 'update' ? ' A newer version is available.' : '') + (k.edited ? ' A copy you edited is kept as it is.' : ''),
+      ctl: (k.state === 'update' ? gsBtn('Update', 'gsSkill(\'' + id + '\',true)') : '') + gsSw(k.state !== 'off', 'gsSkill(\'' + id + '\',' + (k.state === 'off') + ')', k.title)});
+  }).join('') : '<div class="empty">None of your agents reads skills from a folder Prismor knows yet.</div>';
+  return gsCard({n: 3, done: sk.length > 0 && !off.length, title: 'Give your agents security skills',
+    sub: 'Short instructions your agents read when the moment comes, such as before an install or a force push.' +
+      (who.length ? ' Added for ' + safe(who.join(' and ')) + ', in every project.' : ''),
+    meta: sk.length ? fmtNum(sk.length - off.length) + ' of ' + fmtNum(sk.length) + ' added' : '',
+    action: off.length > 1 ? gsBtn('Add all ' + off.length, 'gsSkill(' + gsIds(off) + ',true)') : '',
+    rows, foot: 'Each skill is a short text file in the agent\'s skills folder. A copy you edit is never replaced or removed here.'});
+}
+
 const gsPost = (url, body) => apiFetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
 const gsSetAgent = (id, fields) => gsPost('/api/agents/' + encodeURIComponent(id), {...fields, scope: 'device'});
 // One action at a time; every one ends by reading back what is really in force.
@@ -10233,7 +10282,7 @@ async function gsApply(s) {
   return () => gsPost('/api/decisions', {remove: d.id});
 }
 function gsTurnOn(ids) {
-  const list = gsItems().filter(s => !gsIsOn(s) && (ids ? ids.includes(s.id) : !_gsSkip.has(s.id)));
+  const list = gsItems().filter(s => !gsIsOn(s) && ids.includes(s.id));
   return gsRun(async () => { for (const s of list) _gsDone[s.id] = {item: s, undo: await gsApply(s)}; });
 }
 function gsUndo(id) {
@@ -10243,16 +10292,14 @@ function gsUndo(id) {
     delete _gsDone[id];
   });
 }
-function gsSkip(id) {
-  _gsSkip.has(id) ? _gsSkip.delete(id) : _gsSkip.add(id);
-  try { localStorage.setItem('prismor.gsSkip', JSON.stringify([..._gsSkip])); } catch (e) {}
-  renderGetStarted();
+function gsSkill(ids, add) {
+  return gsRun(async () => { for (const id of [].concat(ids)) await gsPost('/api/agents/skills', {id, remove: !add}); });
 }
 async function gsSwitch(id, to) {
   const a = (_gs.agents || []).find(x => x.id === id);
   if (!a || a.state === to) return;
   if (to === 'stop' && !(await askConfirm('Stop ' + a.name + '?\n\nEvery tool call it makes is refused, in every project, until you switch it back here.'))) return;
-  delete _gsDone.block;  // the switches now say something newer than that row
+  delete _gsDone.block;  // the switches now say something newer than that suggestion
   return gsRun(() => gsSetAgent(id, to === 'stop' ? {enabled: false} : {enabled: true, mode: to === 'block' && !a.lockedBy ? 'enforce' : null}));
 }
 
