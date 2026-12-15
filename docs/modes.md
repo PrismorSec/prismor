@@ -150,6 +150,11 @@ Persistence (shell rc files, cron, systemd, LaunchAgents, Windows autorun)
 and disabling host security controls block outright in `dev-safe` and
 `trusted-workspace`.
 
+`credential-in-mcp-args` flags API keys, tokens and private keys passed in an
+MCP tool call's arguments. It blocks in `dev-safe`, `trusted-workspace` and
+`guarded`. Register the value with `prismor cloak add` and pass
+`@@SECRET:<name>@@`, or leave the key out of the call.
+
 `agent_notices: true` puts HIGH and CRITICAL findings that did not block
 into the agent's context (as PreToolUse or UserPromptSubmit context), not only on
 stderr, so the model can change course on its own.
