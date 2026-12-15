@@ -1,5 +1,11 @@
 # Task notes
 
+## 2026-12-14 — `cloak add --env-file` fails on a blank entry (branch fix/env-file-empty-value)
+
+**Goal:** one `KEY=` line made the import store nothing, so the fix the env-guard block printed could not be applied.
+**How:** `secrets_store.parse_env_file` now skips empty values and reports their names (`add_env_secrets` takes an optional `skipped` list); the CLI prints them. Also fixes `discover._dotenv_is_vaulted`, which read any such file as exposed. env-guard and dashboard suggestions behave as before. Test: `tests/test_cloak_env_empty_values.py`.
+**Missing:** a bad key name or a non-`KEY=VALUE` line still aborts the whole import; `KEY= # comment` is stored with `# comment` as its value. The guard also demanded `OBSIDIAN_CATEGORIES`, a setting: a comma list of 16+ characters is treated as a secret (checked with `.env.example` defaults, not real values; `reviewed,verified`, `openai/glm-4.6` and `127.0.0.1:8080` pass too). Not changed, since loosening `is_scrubbable_secret` is a security trade-off across six mirrored copies; once imported, that value is masked wherever it appears.
+
 ## 2026-12-14 — env guard denied recursive grep whose --include globs can't match .env
 
 **Goal:** `grep -rn NAME <dir> --include='*.py' --include='*.md'` was denied as a read of the dir's `.env`.

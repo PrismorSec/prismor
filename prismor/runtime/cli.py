@@ -2874,8 +2874,9 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
             if args.name or args.value_file:
                 sys.stderr.write("error: --env-file cannot be combined with a placeholder name or --from-file\n")
                 raise SystemExit(1)
+            skipped: list = []
             try:
-                created = add_env_secrets(Path(args.env_file))
+                created = add_env_secrets(Path(args.env_file), skipped)
             except (OSError, ValueError) as exc:
                 sys.stderr.write(f"error: {exc}\n")
                 raise SystemExit(1)
@@ -2889,6 +2890,8 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
                 except OSError:
                     pass
             print()
+            if skipped:
+                print(f"Skipped {len(skipped)} entry(ies) with an empty value: {', '.join(skipped)}")
             print("The model can now reference these values by placeholder name.")
             return
 
