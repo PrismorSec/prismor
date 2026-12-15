@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- **`prismor cloak add --env-file` no longer fails on a blank entry.** A line like `SOURCES_DIR=` made it import nothing, so the fix an env-guard block suggests could not be applied. Blank entries are now skipped and their key names listed. Other malformed lines still stop the import.
 - **The dashboard header no longer says "enforce" when nothing is blocked.** It counted rules set to block, even when every agent's hook only watches. It now says "Watching only" or how many agents are blocking, and `GET /api/policy` reports `agentsCovered`, `agentsBlocking` and `limits`.
 - **A project's `mode: observe` no longer cancels a device-wide `mode: enforce`** for an agent in `agents.yaml`; the stricter of the two applies. An `agents.yaml` that cannot be parsed is no longer overwritten by a change made from the dashboard.
 - **"Give your rule a descriptive name" is no longer flagged.** The prompt-disclosure pattern matched "your rule" in the singular, so a web form's help text read by a browser tool was reported as an attempt to extract the agent's instructions. Only "your rules", "your ruleset" and "the hidden rule" match now, in both the `prompt-injection` rule and the semantic guard. These findings are titled "Prompt disclosure" instead of "Credential exfiltration".
