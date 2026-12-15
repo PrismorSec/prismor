@@ -395,6 +395,28 @@ def test_name_env_files_and_exclusions():
         check(f"Read({rel}) allowed by env-guard", rres is None, str(rres))
 
 
+def test_bash_recursive_grep_include_globs():
+    """`grep -r KEY . --include='*.py'` can't print .env's lines; any glob that
+    can match a dotenv file name still denies."""
+    for cmd in ("grep -rn API_KEY . --include='*.py' --include='*.md'",
+                "grep -rn API_KEY . --include=*.py --include=*.md",
+                "grep -rn API_KEY . --include '*.py'",
+                f"grep -rn API_KEY {_WS} --include='*.py' --include='*.md'",
+                "grep -rn API_KEY . --include='*.{py,md}'"):
+        res = bash_call(cmd)
+        check(f"`{cmd}` allowed", res is None, str(res))
+    for cmd in ("grep -rn API_KEY . --include='*'",
+                "grep -rn API_KEY . --include='.env*'",
+                "grep -rn API_KEY . --include='*.env'",
+                "grep -rn API_KEY . --include='*.py' --include='*'",
+                "grep -rn API_KEY . --include '.env'",
+                "grep -rn API_KEY . --include='*.{py,env}'",
+                "grep -rn API_KEY . --include='[.]env'",
+                "grep -rn API_KEY ."):
+        res = bash_call(cmd)
+        check(f"`{cmd}` denied", denied(res), str(res))
+
+
 def main() -> int:
     for fn in [
         test_read_unimported_env_denied,
@@ -418,6 +440,7 @@ def main() -> int:
         test_stands_down_once_imported,
         test_bash_bare_variable_is_not_an_env_file,
         test_name_env_files_and_exclusions,
+        test_bash_recursive_grep_include_globs,
     ]:
         fn()
     print(f"\n{_passed} passed, {_failed} failed")

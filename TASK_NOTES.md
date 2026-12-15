@@ -1,5 +1,11 @@
 # Task notes
 
+## 2026-12-14 — env guard denied recursive grep whose --include globs can't match .env
+
+**Goal:** `grep -rn NAME <dir> --include='*.py' --include='*.md'` was denied as a read of the dir's `.env`.
+**How:** reproduced on `origin/main` (a80b9b61): `env_reads` called `grep_targets(dir)` with no globs. Added `_include_globs` (`--include=G` and `--include G`) in `env_guard.py` and made `grep_targets` accept a list of globs (a file passes if any matches; braces expand as before). `*`, `.env*`, `*.env`, `[.]env`, `*.{py,env}` and a bare recursive grep still deny. Tests: `test_bash_recursive_grep_include_globs` in `tests/test_cloak_env_guard.py` (22 pass). Branch `fix/env-guard-grep-include`, uncommitted.
+**Missing:** `--exclude`/`--exclude-dir` are not used to narrow; rg/ag `-g` globs on the Bash path are still unnarrowed; a glob with a `/` is matched on its basename only (same as the Grep tool path); the live hook was not re-run end to end after the fix.
+
 ## 2026-12-09 — CLI judge timeouts stall hooks (issue 1217)
 
 **Goal:** a CLI semantic judge that keeps timing out must not stall every escalated tool call.

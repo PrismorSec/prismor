@@ -679,6 +679,18 @@ def _recursive(name: str, words: List[str]) -> bool:
                (w.startswith("-") and not w.startswith("--") and ("r" in w or "R" in w)) for w in words)
 
 
+def _include_globs(words: List[str]) -> List[str]:
+    """Every `--include=GLOB` / `--include GLOB` of a grep command: `grep -r
+    KEY . --include='*.py'` can't print a dotenv file's lines."""
+    out = []
+    for i, w in enumerate(words):
+        if w.startswith("--include="):
+            out.append(w[len("--include="):])
+        elif w == "--include" and i + 1 < len(words):
+            out.append(words[i + 1])
+    return out
+
+
 def env_reads(command: str, cwd: str) -> List[str]:
     """Env files ``command`` would read, or ``?<word>`` for one whose directory
     can't be known before it runs (fail closed). Writes (`>> .env`), metadata
@@ -720,7 +732,7 @@ def env_reads(command: str, cwd: str) -> List[str]:
                     and not w.startswith("-") and d != UNKNOWN:
                 p = os.path.join(d, os.path.expanduser(w))
                 if os.path.isdir(p):   # `grep -r KEY .` prints .env's lines too
-                    out.extend(grep_targets(p))
+                    out.extend(grep_targets(p, _include_globs(s["words"])))
         for w in s["redir_in"]:
             # `< .env` feeds the file to whatever runs; `wc -l < .env` prints a count.
             if not safe or name not in _SAFE_CMDS:
@@ -918,14 +930,17 @@ def bash_main() -> None:
                       "vaulted_flow": flow, "publish": publish}))
 
 
-def grep_targets(path: str, glob: str = "", ftype: str = "", limit: int = 20000) -> List[str]:
-    """Env files a content-mode Grep over ``path`` could print lines of."""
+def grep_targets(path: str, glob: "str | List[str]" = "", ftype: str = "", limit: int = 20000) -> List[str]:
+    """Env files a content-mode Grep over ``path`` could print lines of.
+    ``glob`` may be a list (every `grep --include`): a file passes if any matches."""
     import fnmatch
     pats = []
-    if glob:
+    for glob in ([glob] if isinstance(glob, str) else glob):
+        if not glob:
+            continue
         g = glob.rsplit("/", 1)[-1]
         m = re.search(r"\{([^}]*)\}", g)
-        pats = [g[:m.start()] + alt + g[m.end():] for alt in m.group(1).split(",")] if m else [g]
+        pats += [g[:m.start()] + alt + g[m.end():] for alt in m.group(1).split(",")] if m else [g]
     if ftype:
         pats.append(f"*.{ftype}")
     keep = lambda n: not pats or any(fnmatch.fnmatchcase(n, p) for p in pats)  # noqa: E731
