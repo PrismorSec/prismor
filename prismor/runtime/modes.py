@@ -123,17 +123,54 @@ def enforcing_rule_ids(mode: Dict[str, Any]) -> List[str]:
     return picked
 
 
+@lru_cache(maxsize=1)
+def _rule_categories() -> Dict[str, str]:
+    """Default-policy rule id -> category, for `ask_categories`."""
+    import yaml
+    from prismor.runtime.policy_engine import _DEFAULT_POLICY_PATH
+    data = yaml.safe_load(_DEFAULT_POLICY_PATH.read_text(encoding="utf-8")) or {}
+    return {str(r["id"]): str(r.get("category") or "") for r in data.get("rules") or [] if r.get("id")}
+
+
+def ask_rule_ids(mode: Dict[str, Any]) -> List[str]:
+    """Rule ids this mode turns into a human approval (`action: step_up`).
+
+    From `ask_rules` (ids) and `ask_categories` (every rule in the category).
+    The safety floor and self-protection rules can never be softened to an ask:
+    naming one in `ask_rules` fails the compile, and `ask_categories` skips them,
+    so a category that happens to hold a floor rule cannot reach it.
+    """
+    from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS
+    floor = set(_floor_rule_ids()[0]) | set(_SELF_PROTECTION_RULE_IDS)
+    cats = _rule_categories()
+    out: List[str] = []
+    for rid in mode.get("ask_rules") or []:
+        if rid in floor:
+            raise ModeError(f"mode {mode.get('id')}: ask_rules cannot soften floor rule '{rid}'")
+        if rid not in cats:
+            raise ModeError(f"mode {mode.get('id')}: ask_rules names unknown rule '{rid}'")
+        if rid not in out:
+            out.append(rid)
+    wanted = set(mode.get("ask_categories") or [])
+    for rid, cat in cats.items():
+        if cat in wanted and rid not in floor and rid not in out:
+            out.append(rid)
+    return out
+
+
 def coverage(mode: Dict[str, Any]) -> Tuple[int, int]:
     """(rules that block under this mode, total rules) — computed, not asserted.
 
     Derived from the real ruleset so the number in `mode explain` tracks the
     policy as rules are added, instead of drifting into a marketing figure.
+    Rules a mode turns into an ask do not count as blocking.
     """
     _, total = _floor_rule_ids()
+    asks = set(ask_rule_ids(mode))
     selector = str(mode.get("enforce_rules") or "none")
     if selector == "all":
-        return total, total
-    return len(enforcing_rule_ids(mode)), total
+        return total - len(asks), total
+    return len(set(enforcing_rule_ids(mode)) - asks), total
 
 
 # ── Compilation ─────────────────────────────────────────────────────────────
@@ -351,6 +388,8 @@ def compile_mode(mode: Dict[str, Any], observe: bool = False) -> str:
     # enforcement in default_mode and must NOT set it, or the floor turns opt-in.
     if str(mode.get("enforce_rules")) != "all":
         settings["selection"] = "explicit"
+    if mode.get("agent_notices") is not None:
+        settings["agent_notices"] = bool(mode["agent_notices"])
     for key in ("egress", "tool_tags", "sandbox", "data_boundary"):
         value = mode.get(key)
         if not value:
@@ -373,6 +412,16 @@ def compile_mode(mode: Dict[str, Any], observe: bool = False) -> str:
         {"id": rid, "mode": "observe" if observe else "enforce"}
         for rid in enforcing_rule_ids(mode)
     ]
+    # Asks: the rule fires, and a person approves the call instead of it being
+    # refused. Enforced, or an observe-mode step_up would never stop anything.
+    by_id = {r["id"]: r for r in rules}
+    for rid in ask_rule_ids(mode):
+        entry = by_id.get(rid)
+        if entry is None:
+            entry = {"id": rid, "mode": "observe" if observe else "enforce"}
+            rules.append(entry)
+            by_id[rid] = entry
+        entry["action"] = "step_up"
     for rule in _command_rules(mode):
         rules.append({**rule, "mode": "observe"} if observe else rule)
 

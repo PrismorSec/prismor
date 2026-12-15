@@ -562,8 +562,14 @@ class TestEgressDecider(unittest.TestCase):
         self.assertEqual(decide("x.attacker.io", 443, "https"), (False, ""))
         self.assertIn("observe", logs[0])
 
-    def test_egress_off_allows_everything(self):
+    def test_egress_off_falls_back_to_the_developer_allowlist(self):
+        """A sandbox proxy that allowed every host would stop no exfiltration."""
         decide = egress_decider(self._engine({"enabled": False}), lambda _m: None)
+        self.assertEqual(decide("github.com", 443, "https"), (False, ""))
+        self.assertTrue(decide("anything.example", 443, "https")[0])
+
+    def test_egress_off_in_an_observe_sandbox_blocks_nothing(self):
+        decide = egress_decider(self._engine({"enabled": False}), lambda _m: None, mode="observe")
         self.assertEqual(decide("anything.example", 443, "https"), (False, ""))
 
 

@@ -26,7 +26,7 @@ Commands:
   logout        Un-enroll this machine (remove device identity + cached remote policy)
   policy init   Generate a starter policy.yaml for your project
   policy validate  Validate a policy.yaml file
-  mode list     List the governance modes (dev-safe, trusted-workspace, regulated-airgap)
+  mode list     List the governance modes (dev-safe, trusted-workspace, regulated-airgap, guarded)
   mode explain ID  Risk/reward preview for a mode — including what it does NOT stop
   mode apply ID    Compile a whole security posture into .prismor/policy.yaml
   mode show     Which mode this workspace runs, and whether it has drifted
@@ -2172,7 +2172,8 @@ def _cmd_sandbox(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     engine = PolicyEngine(workspace=workspace)
     cfg = _sandbox.effective_config(getattr(engine, "sandbox_config", {}))
     subcmd = getattr(args, "sandbox_command", None) or "status"
-    _engine_names = {"seatbelt": "Seatbelt (macOS)", "bubblewrap": "bubblewrap (Linux)"}
+    _engine_names = {"seatbelt": "Seatbelt (macOS)", "bubblewrap": "bubblewrap (Linux)",
+                     "landlock": "Landlock (Linux, bubblewrap unavailable)"}
 
     def _short(path: Any) -> str:
         return str(path).replace(str(Path.home()), "~", 1)

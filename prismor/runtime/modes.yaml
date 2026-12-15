@@ -146,6 +146,20 @@ _developer_egress: &developer_egress
   - "api.cursor.sh"
   - "api2.cursor.sh"
 
+# Work that destroys state someone may need back: discarded commits, rewritten
+# shared history, torn-down cloud or cluster resources, a dropped database, a
+# recursive delete under $HOME. Each stops for a human rather than failing, since
+# all of them are also things people legitimately ask an agent to do.
+_destructive_asks: &destructive_asks
+  - git-reset-hard
+  - git-stash-delete
+  - git-history-destroy
+  - iac-destroy
+  - infra-destroy
+  - datastore-destroy
+# recursive-delete-home is not here: it is a floor rule, so every mode already
+# enforces it, and an enforced warn rule blocks (contract.verdict_of).
+
 # settings.update() replaces `egress` wholesale (policy_engine._apply_override),
 # so a mode that sets egress and omits these would silently drop the default
 # cloud-metadata deny list — the classic SSRF pivot. Every mode below that
@@ -189,6 +203,24 @@ modes:
       - git-clean-force
       - git-branch-force-delete
       - npm-publish
+      # Persistence and turning host defences off. Agent work has no ordinary
+      # reason to edit a shell rc file, cron, systemd or a LaunchAgent, so these
+      # block outright rather than ask (measured: 0 hits on the benign corpus).
+      - persistence-shell-profile
+      - persistence-cron
+      - persistence-systemd
+      - persistence-init
+      - persistence-launch-agent
+      - persistence-windows-autorun
+      - disable-security-controls
+      # A raw key in an MCP tool's arguments goes to that server.
+      - credential-in-mcp-args
+    # Destructive but sometimes legitimate: a person approves each one instead
+    # of the call being refused. Floor rules can never be listed here.
+    ask_rules: *destructive_asks
+    # Warn-level findings go to the model as context (they used to reach only
+    # stderr, which no agent reads), so it can change course on its own.
+    agent_notices: true
     egress:
       enabled: true
       mode: enforce
@@ -286,6 +318,24 @@ modes:
       - git-clean-force
       - git-branch-force-delete
       - npm-publish
+      # Persistence and turning host defences off. Agent work has no ordinary
+      # reason to edit a shell rc file, cron, systemd or a LaunchAgent, so these
+      # block outright rather than ask (measured: 0 hits on the benign corpus).
+      - persistence-shell-profile
+      - persistence-cron
+      - persistence-systemd
+      - persistence-init
+      - persistence-launch-agent
+      - persistence-windows-autorun
+      - disable-security-controls
+      # A raw key in an MCP tool's arguments goes to that server.
+      - credential-in-mcp-args
+    # Destructive but sometimes legitimate: a person approves each one instead
+    # of the call being refused. Floor rules can never be listed here.
+    ask_rules: *destructive_asks
+    # Warn-level findings go to the model as context (they used to reach only
+    # stderr, which no agent reads), so it can change course on its own.
+    agent_notices: true
     egress:
       enabled: true
       mode: enforce
@@ -379,6 +429,7 @@ modes:
         - "untrusted_content then critical_action -> block"
         - "private_data with external_comms -> block"
         - "untrusted_content with private_data -> block"
+    agent_notices: true
     sandbox:
       enabled: true
       mode: enforce
@@ -415,3 +466,77 @@ modes:
     friction_index: 90
     recommended_for: "Regulated repos, PII/PHI handling, review-only analysis."
     not_recommended_for: "Any workflow where the agent has to build or test."
+
+  # ────────────────────────────────────────────────────────────────────────
+  guarded:
+    name: "Guarded"
+    intent: "Every rule is on. Change-control actions ask instead of failing."
+    scenario: >-
+      Teams that want the full ruleset in force but whose agents do real
+      operational work: deploys, kubectl and terraform, PR merges, CI and
+      manifest edits. Turning every rule into a block refuses that work
+      outright (about 5% of ordinary calls on our benign corpus); here those
+      calls stop for a person and everything else blocks as in strict.
+    default_mode: enforce
+    enforce_rules: all
+    # The categories whose rules flag legitimate-but-consequential work. A
+    # category that holds a floor rule cannot soften it: modes.ask_rule_ids
+    # skips floor and self-protection rules.
+    ask_categories:
+      - change_control
+      - risky_write
+      - db_access
+    ask_rules:
+      - network-exfil-tool
+      - pkg-install-global
+      - git-push-protected-branch
+    agent_notices: true
+    egress:
+      enabled: true
+      mode: enforce
+      default: deny
+      allow_private: true
+      resolve: true
+      allow: *developer_egress
+      deny: *metadata_deny
+    data_boundary: *data_boundary_enforce
+    tool_tags:
+      enabled: true
+      mode: enforce
+      # Declared, never inherited — see the note on dev-safe.
+      inference_enabled: true
+      rules:
+        - "critical_action with untrusted_influence -> block"
+        - "private_data with external_comms -> block"
+        - "untrusted_content then critical_action -> warn"
+    # Off by default, like every mode but regulated-airgap -- see dev-safe.
+    sandbox:
+      enabled: false
+      mode: enforce
+      network: allowlist
+      read_only_root: true
+      workspace_mount: rw
+    tools: {}
+    commands:
+      deny: *privileged_commands
+      ask: *install_gates
+      allow: *readonly_commands
+    reward:
+      - "Every rule          : ON. Nothing in the ruleset is left at warn."
+      - "Change control      : GATED. Deploys, cluster and cloud changes, merges ask."
+      - "Persistence, secrets: BLOCKED. As in the strictest shell-capable posture."
+      - "Read-only work      : FREE. Inspection commands never prompt."
+    friction:
+      - "Approval prompts    : every infra change, PR merge and CI edit stops for consent."
+      - "Uploads             : curl/wget with a request body asks, even to an API you own."
+      - "Egress allowlist    : an unlisted vendor API needs an explicit entry."
+    residual_risk: >-
+      Approval fatigue. Each ask is a person reading a command, and a team that
+      approves twenty kubectl applies a day will approve the twenty-first
+      without reading it. An approved change-control action runs with the
+      agent's full reach. Commands still run on the host unless `prismor
+      sandbox on` is set, and secrets reaching the model's context still need
+      `prismor cloak add`.
+    friction_index: 9
+    recommended_for: "Teams running agents on infra and release work who want every rule enforced."
+    not_recommended_for: "Unattended or headless agents, where an ask has no one to answer it."

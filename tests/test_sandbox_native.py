@@ -165,8 +165,12 @@ class TestMissingProtected(unittest.TestCase):
         self.addCleanup(shutil.rmtree, elsewhere, True)
         (elsewhere / "settings.json").write_text("{}", encoding="utf-8")
         (self.ws / ".claude").symlink_to(elsewhere)
-        self.assertEqual(sn.revert_created(watch), [str(self.ws / ".prismor")])
-        self.assertFalse((self.ws / ".prismor").exists())
+        # Only the config file: .prismor also holds what the host side writes
+        # during the run (sessions, the store), which must survive the revert.
+        (self.ws / ".prismor" / "prismor.db").write_text("host state", encoding="utf-8")
+        self.assertEqual(sn.revert_created(watch), [str(self.ws / ".prismor" / "policy.yaml")])
+        self.assertFalse((self.ws / ".prismor" / "policy.yaml").exists())
+        self.assertTrue((self.ws / ".prismor" / "prismor.db").exists())
         self.assertTrue((elsewhere / "settings.json").exists())
 
     def test_report_is_observe_mode_with_sandbox_finding(self):

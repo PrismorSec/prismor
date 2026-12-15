@@ -27,20 +27,20 @@ rule-by-rule picker only if you choose `custom`.
 
 ---
 
-## The three modes
+## The modes
 
-| | `dev-safe` | `trusted-workspace` | `regulated-airgap` |
-|---|---|---|---|
-| **Intent** | Known developer destinations only | Broad autonomy, guarded at the edges | No network, no shell |
-| **Coverage** | 29% (26/91 rules) | 31% (28/91 rules) | 100% (91/91 rules) |
-| **Friction** | 9% | 9% | 90% |
-| **Enforcement** | observe default | observe default | enforce, all rules |
-| **Egress** | default deny, ~35 dev hosts | default deny, ~35 dev hosts | default deny, nothing allowed |
-| **Sandbox** | enforce, network allowlist, read-only root | observe, network bridge, writable root | enforce, no network, read-only root |
-| **Tools denied** | none | none | `Bash`, `WebFetch`, `WebSearch` |
-| **Tools gated** | none | none | `Write`, `Edit` |
-| **Best for** | Feature branches, PR review, OSS contribution | Trusted internal repos, local Docker work | Regulated repos, PII/PHI, review-only analysis |
-| **Not for** | Private-index installs, multi-cloud infra setup | Repos ingesting untrusted content or PII | Any workflow where the agent must build or test |
+| | `dev-safe` | `trusted-workspace` | `regulated-airgap` | `guarded` |
+|---|---|---|---|---|
+| **Intent** | Known developer destinations only | Broad autonomy, guarded at the edges | No network, no shell | Every rule on; change control asks |
+| **Coverage** | 31% (39/127 rules) | 32% (41/127 rules) | 100% (127/127 rules) | 83% (106/127 rules) |
+| **Friction** | 9% | 9% | 90% | 9% |
+| **Enforcement** | observe default | observe default | enforce, all rules | enforce, all rules |
+| **Egress** | default deny, ~35 dev hosts | default deny, ~35 dev hosts | default deny, nothing allowed | default deny, ~35 dev hosts |
+| **Sandbox** | enforce, network allowlist, read-only root | observe, network bridge, writable root | enforce, no network, read-only root | off unless turned on |
+| **Tools denied** | none | none | `Bash`, `WebFetch`, `WebSearch` | none |
+| **Tools gated** | none | none | `Write`, `Edit` | none |
+| **Best for** | Feature branches, PR review, OSS contribution | Trusted internal repos, local Docker work | Regulated repos, PII/PHI, review-only analysis | Attended agents doing infra and release work |
+| **Not for** | Private-index installs, multi-cloud infra setup | Repos ingesting untrusted content or PII | Any workflow where the agent must build or test | Headless agents (nobody answers an ask) |
 
 Coverage is computed from the real enforcing-rule count, and friction is pinned
 to the measured interruption rate over a benign command corpus in
@@ -116,6 +116,43 @@ tight is one people route around — the realistic failure is a developer runnin
 `prismor uninstall-hooks` to get through an afternoon, which removes every
 control at once rather than one. An offline agent is also still steerable:
 poisoned context in a repo file needs no network to work.
+
+## `guarded` — "every rule on, a person decides the big ones"
+
+Teams whose agents do operational work (deploys, `kubectl` and `terraform`, PR
+merges, CI and manifest edits) but who want the whole ruleset enforced. With
+every rule as a block, that work is refused outright. Here every rule
+enforces, and the rules in `change_control`, `risky_write` and `db_access`,
+plus uploads and global installs, become an approval (`step_up`) instead.
+
+**Protects:** everything `regulated-airgap` blocks on the shell side
+(persistence, secrets, destructive commands, exfiltration), with the
+developer egress allowlist and the shell still available.
+
+**Costs you:** an approval prompt for every infrastructure change, merge and
+upload.
+
+**Does not stop:** approval fatigue. A team that approves twenty `kubectl
+apply` runs a day approves the twenty-first without reading it. Not for
+headless agents, where nobody is there to answer an ask.
+
+## Asks and agent notices (every shell-capable mode)
+
+`dev-safe`, `trusted-workspace` and `guarded` turn destructive-but-legitimate
+work into an approval rather than a refusal: discarded or rewritten git
+history (`git-reset-hard`, `git-stash-delete`, `git-history-destroy`),
+torn-down infrastructure (`iac-destroy`, `infra-destroy`) and dropped
+databases (`datastore-destroy`). A mode lists them under `ask_rules` (rule
+ids) or `ask_categories`. A floor rule can never be softened this way:
+naming one in `ask_rules` fails the compile, and `ask_categories` skips it.
+
+Persistence (shell rc files, cron, systemd, LaunchAgents, Windows autorun)
+and disabling host security controls block outright in `dev-safe` and
+`trusted-workspace`.
+
+`agent_notices: true` puts HIGH and CRITICAL findings that did not block
+into the agent's context (as PreToolUse or UserPromptSubmit context), not only on
+stderr, so the model can change course on its own.
 
 ---
 

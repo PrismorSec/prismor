@@ -106,8 +106,9 @@ Full command map: [docs/cli-reference.md](docs/cli-reference.md).
 | Mode | For | Coverage | Friction |
 |---|---|---|---|
 | `dev-safe` | Feature work on code you haven't read | 31% | 9% |
-| `trusted-workspace` | Trusted internal repos, local Docker work | 34% | 9% |
+| `trusted-workspace` | Trusted internal repos, local Docker work | 32% | 9% |
 | `regulated-airgap` | PII/PHI, SOC 2, EU AI Act — no network, no shell | 100% | 90% |
+| `guarded` | Every rule on; deploys, cluster and cloud changes, merges ask a person | 83% | 9% |
 
 ```bash
 prismor mode list                            # compare the three

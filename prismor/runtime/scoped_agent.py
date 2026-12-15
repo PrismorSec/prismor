@@ -487,6 +487,21 @@ def synthesize_scoped_rules(
     return rules
 
 
+def _notice_once(key: str, text: str) -> None:
+    """Print a setup notice the first time only. Scoped rules are synthesised
+    on every prompt, so a missing SDK printed the same line all session long."""
+    try:
+        from prismor.runtime.store import prismor_home
+        marker = prismor_home() / f".notice-{key}"
+        if marker.exists():
+            return
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        pass
+    sys.stderr.write(text)
+
+
 def _synthesize_scoped_rules(
     goal: str,
     available_tools: List[str],
@@ -495,17 +510,17 @@ def _synthesize_scoped_rules(
     try:
         import anthropic  # noqa: F401
     except ImportError:
-        sys.stderr.write(
+        _notice_once("scoped-sdk",
             "[prismor] anthropic SDK not installed — using static scoped rules. "
-            "Install with: pip3 install anthropic\n"
+            "Install with: pip3 install anthropic (shown once)\n"
         )
         return _static_fallback_rules(goal, available_tools)
 
     import os
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not api_key:
-        sys.stderr.write(
-            "[prismor] ANTHROPIC_API_KEY not set — using static scoped rules.\n"
+        _notice_once("scoped-key",
+            "[prismor] ANTHROPIC_API_KEY not set — using static scoped rules (shown once).\n"
         )
         return _static_fallback_rules(goal, available_tools)
 
