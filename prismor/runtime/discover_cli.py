@@ -154,6 +154,24 @@ def _print_credentials(creds: List[Dict[str, Any]]) -> None:
     print()
 
 
+_ACCOUNT_BADGE = {"personal": ("PERSONAL", _RED), "business": ("business", _GREEN)}
+_AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex"}
+
+
+def _print_accounts(accounts: List[Dict[str, Any]]) -> None:
+    print(f"  {_c('AI ACCOUNTS', _BOLD)}")
+    if not accounts:
+        print(f"    {_c('none signed in', _DIM)}")
+    for acct in accounts:
+        label, color = _ACCOUNT_BADGE.get(acct["kind"], ("unknown", _YELLOW))
+        line = f"    {_c(label, color):<22} {_AGENT_NAMES.get(acct['agent'], acct['agent'])}"
+        line += _c(f"  {acct['plan'] or '?'}  {acct['email_domain']}", _DIM)
+        print(line)
+    if any(a["kind"] == "personal" for a in accounts):
+        print(f"    {_c('A personal plan has no admin controls or retention. Sign in with the company account.', _YELLOW)}")
+    print()
+
+
 def _print_summary(report: Dict[str, Any]) -> None:
     summary = report["summary"]
     context = report["context"]
@@ -320,6 +338,7 @@ def discover_all(workspace: Path, *, as_json: bool = False,
         _print_agents(report["agents"])
         _print_mcp(report["mcp"])
         _print_credentials(report["credentials"])
+        _print_accounts(report.get("accounts") or [])
         _print_summary(report)
         if sent is True:
             print(f"  {_c('Reported to your organization console.', _DIM)}")

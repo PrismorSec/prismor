@@ -129,6 +129,22 @@ class CredentialRecord:
         return not self.managed
 
 
+@dataclass
+class AccountRecord:
+    """The account an agent is signed into: a personal plan on a company
+    laptop sends company code somewhere with no admin controls or retention.
+
+    Carries the email *domain* only. No address, name, uuid or token, because
+    ``discover --json`` prints this record and the report uploads it.
+    """
+
+    agent: str
+    #: "personal" | "business" | "unknown"
+    kind: str
+    plan: str = ""
+    email_domain: str = ""
+
+
 # ── agent inventory ──────────────────────────────────────────────────────────
 
 #: $PATH binaries that indicate an agent is installed, keyed by registry id.
@@ -1296,6 +1312,68 @@ def _dotenv_is_vaulted(path: Path, cloak: Set[str]) -> bool:
 # ── report ───────────────────────────────────────────────────────────────────
 
 
+# ── account inventory ────────────────────────────────────────────────────────
+
+#: Plan strings each agent's auth file carries. Anything not listed is
+#: "unknown": a new business tier must not be reported as personal.
+_CLAUDE_PLANS = {
+    "claude_free": "personal", "claude_pro": "personal", "claude_max": "personal",
+    "claude_team": "business", "claude_enterprise": "business",
+}
+_CHATGPT_PLANS = {
+    "free": "personal", "go": "personal", "plus": "personal", "pro": "personal",
+    "team": "business", "business": "business", "enterprise": "business", "edu": "business",
+}
+
+
+def _domain(email: Any) -> str:
+    return email.rpartition("@")[2].strip().lower() if isinstance(email, str) and "@" in email else ""
+
+
+def _read_json(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def discover_accounts(home: Optional[Path] = None) -> List[AccountRecord]:
+    """Which account Claude Code and Codex are signed into, and whether it is
+    a personal plan. API-key sign-ins report nothing: the credential collector
+    already covers provider keys."""
+    explicit = home is not None
+    home = Path(home) if explicit else Path.home()
+    env = {} if explicit else os.environ  # another profile's scan must not read ours
+    out: List[AccountRecord] = []
+
+    # Claude Code keeps .claude.json in $CLAUDE_CONFIG_DIR when it is set.
+    claude_dir = Path(env["CLAUDE_CONFIG_DIR"]) if env.get("CLAUDE_CONFIG_DIR") else home
+    account = _read_json(claude_dir / ".claude.json").get("oauthAccount")
+    if isinstance(account, dict) and account:
+        plan = str(account.get("organizationType") or "")
+        out.append(AccountRecord("claude", _CLAUDE_PLANS.get(plan, "unknown"), plan,
+                                 _domain(account.get("emailAddress"))))
+
+    codex_dir = Path(env["CODEX_HOME"]) if env.get("CODEX_HOME") else home / ".codex"
+    auth = _read_json(codex_dir / "auth.json")
+    if auth.get("auth_mode") == "chatgpt":
+        # Decode the id_token payload for its claims; nothing verifies or sends it.
+        claims: Dict[str, Any] = {}
+        try:
+            import base64
+            part = str((auth.get("tokens") or {}).get("id_token") or "").split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        except Exception:
+            pass
+        claims = claims if isinstance(claims, dict) else {}
+        openai = claims.get("https://api.openai.com/auth")
+        plan = str((openai if isinstance(openai, dict) else {}).get("chatgpt_plan_type") or "")
+        out.append(AccountRecord("codex", _CHATGPT_PLANS.get(plan, "unknown"), plan,
+                                 _domain(claims.get("email"))))
+    return out
+
+
 def governed_context() -> Dict[str, Any]:
     """What the control plane already knows about this machine."""
     context: Dict[str, Any] = {
@@ -1446,6 +1524,7 @@ def build_report(workspace: Path, *, scan_files: bool = True,
         "agents": [asdict(a) for a in agents],
         "mcp": [asdict(m) for m in mcp],
         "credentials": [asdict(c) for c in credentials],
+        "accounts": [asdict(a) for a in discover_accounts()],
     }
 
 
@@ -1552,6 +1631,15 @@ def report_payload(report: Dict[str, Any]) -> Dict[str, Any]:
         "summary": summary,
         "cli_version": _version,
     }
+    # Its own key, not a fourth finding kind: an older console drops unknown
+    # kinds and then marks the whole payload incomplete (no stale-row clearing,
+    # no summary). An empty list is sent on purpose: it tells the console the
+    # device signed out, so it can clear the old account row.
+    if "accounts" in report:
+        payload["accounts"] = [
+            {k: a.get(k, "") for k in ("agent", "kind", "plan", "email_domain")}
+            for a in report.get("accounts") or []
+        ]
     # Optional. Absent on a legacy report, so existing consumers keep the same
     # object. A version skew should cost a missing column, not a rejected report.
     inventory = report.get("inventory")
