@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -201,7 +202,7 @@ def _record(workspace: Path, session_id: str, agent: str, row: Dict[str, Any],
 
 
 def _record_many(workspace: Path, session_id: str, agent: str, rows: List[Dict[str, Any]],
-                 agent_name: str = "") -> List[bool]:
+                 agent_name: str = "", *, raise_on_error: bool = False) -> List[bool]:
     """Store turns in one write; for each new or grown one, when the device is
     enrolled, also spool an ``llm_usage`` telemetry record (same shape the LLM
     gateway lane emits) so the control plane can show tokens and spend per
@@ -210,7 +211,11 @@ def _record_many(workspace: Path, session_id: str, agent: str, rows: List[Dict[s
     # not a store column; `agent` attributes the turn for per-agent budgets
     rows = [{**{k: v for k, v in r.items() if k != "reasoning_tokens"},
              "agent": r.get("agent") or agent_name or agent} for r in rows]
-    changed = store.record_token_usages(workspace, session_id, rows)
+    changed = (
+        store.record_token_usages(workspace, session_id, rows, raise_on_error=True)
+        if raise_on_error
+        else store.record_token_usages(workspace, session_id, rows)
+    )
     last_new = max((i for i, new in enumerate(changed) if new), default=-1)
     for i, (row, r_tokens, new) in enumerate(zip(rows, reasoning, changed)):
         if new:
@@ -355,10 +360,16 @@ def backfill_session(workspace: Path, session_id: str, transcript_path: Optional
             if scanned.get(str(f)) == stamp:
                 continue  # unchanged since it was last read, by this process or an earlier one
             rows = _iter_codex_usage(f, session_id) if codex else _iter_claude_usage(f)
-            _record_many(workspace, session_id, agent or ("codex" if codex else "claude"), list(rows))
+            _record_many(
+                workspace,
+                session_id,
+                agent or ("codex" if codex else "claude"),
+                list(rows),
+                raise_on_error=True,
+            )
             scanned[str(f)] = stamp
             _scan_state["dirty"] = True
-    except OSError:
+    except (OSError, sqlite3.Error):
         return False
     return True
 
