@@ -1,6 +1,6 @@
 # Prismor Sandbox
 
-Prismor's policy engine decides whether a shell command may run. The sandbox decides what that command, and every process it starts, can touch while it runs. It uses the sandbox the OS already ships: Seatbelt on macOS, bubblewrap on Linux. Commands keep using your real toolchain (`npm`, `.venv`, `cargo`, `git`), and each one starts about 10 ms slower. Windows is not supported yet (see [Platforms](#platforms)).
+Prismor's policy engine decides whether a shell command may run. The sandbox decides what that command, and every process it starts, can touch while it runs. It uses the sandbox the OS already ships: Seatbelt on macOS, bubblewrap on Linux (Landlock where bubblewrap cannot start). Commands keep using your real toolchain (`npm`, `.venv`, `cargo`, `git`), and each one starts about 10 ms slower. Windows is not supported yet (see [Platforms](#platforms)).
 
 ```bash
 prismor sandbox on
@@ -185,7 +185,7 @@ What a device does with it:
 | Claude Code, Gemini CLI or Grok on macOS or Linux | Shell commands run inside the sandbox |
 | Codex, Qwen Code or Muse Code with `PRISMOR_REWRITE_AUTO_APPROVE=1` | Shell commands run inside the sandbox |
 | Codex, Qwen Code and Muse Code without that variable, Copilot CLI, OpenCode, Crush, Goose, Continue, Antigravity, OpenHands, Cursor, Windsurf, Kiro, Hermes, OpenClaw | **Every shell command is blocked** |
-| Linux without a working `bwrap` | Shell commands are blocked |
+| Linux with neither a working `bwrap` nor Landlock (Linux 6.7+) | Shell commands are blocked |
 | Windows | Commands run unconfined |
 
 Prismor 1.80.7 and earlier does not block Cursor, Windsurf or Kiro CLI 2.x: their commands run unconfined, with no message. Upgrade those devices to 1.80.8 or later.
@@ -226,14 +226,22 @@ On Linux, bubblewrap (`apt install bubblewrap`) enforces the same file and crede
 - **More credential stores are hidden by default.** For example, `~/.ssh`, `~/.gnupg`, `~/.npmrc` and `~/.config/gh` cannot be read.
 - **Ring 3 is open.** No proxy runs and no proxy variables are set, as on macOS, so the allowlist does not apply to what a command connects to while it runs.
 - **Protected paths must exist.** bubblewrap can only make an existing path read-only.
-- **Ubuntu 23.10 and later** block unprivileged user namespaces by default (`kernel.apparmor_restrict_unprivileged_userns=1`). bubblewrap cannot start until an admin adds an AppArmor profile for it. `prismor sandbox check` says so.
+- **Ubuntu 23.10 and later** block unprivileged user namespaces by default (`kernel.apparmor_restrict_unprivileged_userns=1`). bubblewrap cannot start until an admin adds an AppArmor profile for it, so Prismor falls back to Landlock (below). `prismor sandbox check` shows which engine is in use.
 - **Containers** usually mask `/proc`, and bubblewrap then fails with `Can't mount proc`. Start the container with `--security-opt systempaths=unconfined` (Docker) or `procMount: Unmasked` (Kubernetes). It must also allow user namespaces (Docker's default seccomp profile does not).
+
+### Landlock fallback
+
+When bubblewrap cannot start, Prismor uses Landlock instead. It needs no user namespace, no setuid and no root, only a Linux 6.7+ kernel with the Landlock LSM enabled (older Landlock cannot hold network traffic to the proxy, so it is not offered). It applies the same limits: credential stores are unreadable, writes go to the workspace, temp and caches, and TCP connections reach only the egress proxy. The differences:
+
+- **Protected paths are restored, not denied.** Landlock cannot carve a read-only path out of a writable folder. Prismor copies the protected paths aside before the command and puts them back if it changed them, reports the revert, and makes the command exit non-zero. A child that detaches from the process group with `setsid()` can still write after the restore.
+- **Only Prismor's config files in `.prismor` are watched**, not the whole folder, because Prismor writes its own state there during a run. bubblewrap makes the whole folder read-only.
+- **UDP is not filtered**, so DNS lookups are not screened. A pathname unix socket such as `docker.sock` stays reachable.
 
 ## When the sandbox can't confine a command
 
 In enforce mode a shell command runs inside the sandbox or it does not run. When Prismor can't confine a command, it blocks the command and runs nothing. These are the cases:
 
-- The engine is missing or can't start (no `bwrap`, an AppArmor block, `sandbox-exec` fails).
+- The engine is missing or can't start (no `bwrap` and no Landlock, an AppArmor block with no Landlock to fall back on, `sandbox-exec` fails).
 - The agent already runs inside another sandbox, and you have not chosen to rely on it (see [Running inside an outer sandbox](#running-inside-an-outer-sandbox)).
 - The agent's hooks can't rewrite a command (see [Agents](#agents)).
 - With Cloak installed, the sandbox settings for the project just changed. One call is blocked, and the agent is told to run it again.
