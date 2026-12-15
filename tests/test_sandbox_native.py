@@ -109,9 +109,11 @@ class TestProbe(unittest.TestCase):
             bad = "--proc" in argv
             return mock.Mock(returncode=int(bad), stdout="",
                              stderr="bwrap: Can't mount proc on /newroot/proc: Operation not permitted" if bad else "")
+        # Landlock is the fallback when bwrap cannot start; keep it out of this probe.
         with mock.patch.object(sn.platform, "system", return_value="Linux"), \
                 mock.patch.object(sn.shutil, "which", return_value="/usr/bin/bwrap"), \
-                mock.patch.object(sn.subprocess, "run", bwrap):
+                mock.patch.object(sn.subprocess, "run", bwrap), \
+                mock.patch("prismor.runtime.sandbox_landlock.status", return_value={"ready": False}):
             st = sn.status()
         self.assertFalse(st["ready"])
         self.assertIn("systempaths=unconfined", st["error"])
@@ -301,9 +303,9 @@ class TestLiveSandbox(unittest.TestCase):
         self.assertFalse((self.outside / "new.txt").exists())
 
     def test_protected_path_denied_even_from_nested_child(self):
-        cmd = f"{sys.executable} -c \"import subprocess;raise SystemExit(subprocess.call(['sh','-c','echo x > .prismor/p.yaml']))\""
+        cmd = f"{sys.executable} -c \"import subprocess;raise SystemExit(subprocess.call(['sh','-c','echo x > .prismor/policy.yaml']))\""
         self.assertNotEqual(self.run_in(cmd), 0)
-        self.assertFalse((self.ws / ".prismor" / "p.yaml").exists())
+        self.assertFalse((self.ws / ".prismor" / "policy.yaml").exists())
 
     def test_denied_read(self):
         self.assertNotEqual(self.run_in(f"cat {self.outside}/secret.txt", deny_read=[str(self.outside)]), 0)
@@ -338,9 +340,11 @@ class TestLiveSandbox(unittest.TestCase):
         shutil.rmtree(self.ws / ".prismor")
         with mock.patch.object(sn, "report_reverted") as rep:
             self.run_in("mkdir -p .prismor && echo x > .prismor/policy.yaml")
-        self.assertFalse((self.ws / ".prismor").exists())
-        if sn.status()["engine"] == "bubblewrap":
-            self.assertEqual(rep.call_args.args[0], [os.path.join(os.path.realpath(self.ws), ".prismor")])
+        # Only the config file is reverted: the dir may hold state the host wrote.
+        self.assertFalse((self.ws / ".prismor" / "policy.yaml").exists())
+        if sn.status()["engine"] in ("bubblewrap", "landlock"):
+            self.assertEqual(rep.call_args.args[0],
+                             [os.path.join(os.path.realpath(self.ws), ".prismor", "policy.yaml")])
 
     @unittest.skipUnless(shutil.which("git"), "git not installed")
     def test_git_init_keeps_hooks_dir(self):
