@@ -10643,6 +10643,7 @@ function renderApprovals() {
         + '<button onclick="apprCopy(\'' + id + '\')">Copy</button>' : '') + '</div>'
       + '<div class="appr-actions">'
       + '<button class="btn-ghost" onclick="decideApproval(\'' + id + '\', false)">Deny</button>'
+      + '<button class="btn-line" title="Let this same call run again without asking for the next hour" onclick="decideApproval(\'' + id + '\', true, 3600)">Approve for 1h</button>'
       + '<button class="btn-primary" onclick="decideApproval(\'' + id + '\', true)">Approve once</button></div></div></article>';
   }).join('');
   // Offer "Show all" only for a command that is actually clipped.
@@ -10671,12 +10672,14 @@ async function apprDenyAll() {
   toast(done === ids.length ? 'Denied ' + done : 'Denied ' + done + ' of ' + ids.length + (bad && bad.err ? ': ' + bad.err : ''), done !== ids.length);
   loadApprovals();
 }
-async function decideApproval(id, approve) {
+async function decideApproval(id, approve, forSeconds) {
   try {
-    const res = await fetch('/api/approvals', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id, approve})});
+    const res = await fetch('/api/approvals', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id, approve, for_seconds: forSeconds || 0})});
     const d = await res.json().catch(() => ({}));
     if (!res.ok) { toast(d.error || ('HTTP ' + res.status), true); return; }
-    toast(!approve ? 'Denied' : d.was_waiting ? 'Approved: the agent continues now' : 'Approved: ask the agent to retry');
+    const span = forSeconds ? ' for ' + Math.round(forSeconds / 3600) + 'h' : '';
+    toast(!approve ? 'Denied' : d.was_waiting ? 'Approved' + span + ': the agent continues now' : 'Approved' + span + ': ask the agent to retry');
     _apprOpen.delete(id);
   } catch (e) { toast(e.message, true); }
   _apprSig = null;   // force a redraw

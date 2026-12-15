@@ -1411,6 +1411,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             unblock_text = (
                 f"To run just this once, the user approves it in their own terminal:\n"
                 f"  {_appr_fmt.approve_command(_approval_req['id'])}\n"
+                f"(add --for 1h to let this same call run again for an hour)\n"
                 "Agent: ask the user to run that, wait for them to say it is done, then retry "
                 "this exact call once. Do not try a different way around the block."
                 + (f"\n\n{unblock_text}" if unblock_text else "")

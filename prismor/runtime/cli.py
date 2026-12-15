@@ -4966,6 +4966,8 @@ def build_parser() -> argparse.ArgumentParser:
     approvals_p.add_argument("id", nargs="?", help="Request id from the block message")
     approvals_p.add_argument("--all", action="store_true", help="With list: include decided and used requests")
     approvals_p.add_argument("--json", action="store_true", help="Machine-readable output")
+    approvals_p.add_argument("--for", dest="for_", metavar="DURATION",
+                             help="With approve: let the same call run again for this long (e.g. 1h, 8h; max 24h)")
 
     workspace_p = subparsers.add_parser("workspace", help="Show or set whether this workspace is org-managed or personal")
     workspace_p.add_argument("action", nargs="?", choices=["managed", "personal", "auto"], help="managed = report to org; personal = local-only; auto = let org patterns decide")
@@ -7256,8 +7258,23 @@ def _approvals_cmd(args: Any) -> int:
         print(mark("err", "prismor approvals approve must be run by you, in a terminal.", sys.stderr),
               file=sys.stderr)
         return 1
+    for_s = 0
+    if getattr(args, "for_", None):
+        if args.action != "approve":
+            print(mark("err", "--for only goes with approve.", sys.stderr), file=sys.stderr)
+            return 2
+        from prismor.runtime.pause import parse_duration as _parse_duration
+        try:
+            for_s = _parse_duration(args.for_)
+        except ValueError:
+            print(mark("err", f"Could not read duration {args.for_!r}. Use e.g. 30m, 2h, 8h.", sys.stderr),
+                  file=sys.stderr)
+            return 2
+        if for_s > _appr.MAX_GRANT:
+            print(mark("err", f"--for is at most {_appr.MAX_GRANT // 3600}h.", sys.stderr), file=sys.stderr)
+            return 2
     try:
-        rec = _appr.decide(args.id, approve=args.action == "approve")
+        rec = _appr.decide(args.id, approve=args.action == "approve", for_seconds=for_s)
     except PermissionError:
         print(mark("err", f"Cannot update approval store {_appr.path()} (permission denied).", sys.stderr),
               file=sys.stderr)
@@ -7274,7 +7291,11 @@ def _approvals_cmd(args: Any) -> int:
         return 1
     agent = safe_text(rec.get("agent") or "the agent")
     approved = rec["status"] == "approved"
-    print(mark("ok" if approved else "err", f"{'Approved once' if approved else 'Denied'}: "
+    until = ""
+    if rec.get("window"):
+        until = _dt.datetime.fromtimestamp(float(rec["valid_until"])).strftime("%H:%M")
+    verb = f"Approved until {until}" if until else ("Approved once" if approved else "Denied")
+    print(mark("ok" if approved else "err", f"{verb}: "
                + safe_text(f"[{rec.get('severity')}] {rec.get('title')}")))
     if rec.get("summary"):
         print(f"  {safe_text(rec['summary'][:200])}")
@@ -7282,6 +7303,11 @@ def _approvals_cmd(args: Any) -> int:
         print(f"It stays blocked. {agent} was already told no; nothing else to do.")
     elif rec.get("was_waiting"):
         print(_color(f"{agent} was holding this call open - it continues now. Nothing to retry.", _GREEN))
+        if until:
+            print(f"The same call runs again without asking until {until}.")
+    elif until:
+        print(f"Tell {agent} to retry. The same call runs without asking until {until}; "
+              "anything different still stops.")
     else:
         mins = _appr.APPROVED_TTL // 60
         print(f"{agent} is not waiting on it, so Prismor cannot resume it for you. Go back to "
