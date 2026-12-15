@@ -113,7 +113,7 @@ from prismor.runtime.hook_dispatch import (  # noqa: F401  (re-exported: callers
     _prompt_secret_notice, _share_console_events, _shown_evidence,
 )
 from prismor.runtime.tui_format import (  # noqa: F401
-    _RED, _YELLOW, _GREEN, _CYAN, _DIM, _BOLD, _NC, _color, safe_text,
+    _RED, _YELLOW, _GREEN, _CYAN, _DIM, _BOLD, _NC, _color, mark, safe_text,
 )
 from prismor.runtime.store import (
     get_session,
@@ -196,9 +196,9 @@ def _run_skills(args) -> None:
             target = resolve_skill(workspace, args.file)
             entry = approve_skill(workspace, target)
         except OSError as exc:
-            print(f"prismor skills approve: {exc}", file=sys.stderr)
+            print(mark("err", f"prismor skills approve: {exc}", sys.stderr), file=sys.stderr)
             raise SystemExit(1)
-        print(f"approved: {target} — baseline {entry['sha256'][:12]}…")
+        print(mark("ok", f"approved: {target} — baseline {entry['sha256'][:12]}…"))
         return
     rows = audit_skills(workspace, record=True)
     if getattr(args, "json", False):
@@ -218,7 +218,7 @@ def _run_extensions(args) -> None:
     as_json = getattr(args, "json", False)
     if sub == "approve":
         for eid in ext.approve(workspace, args.ref)["approved"]:
-            print(f"approved: {eid}")
+            print(mark("ok", f"approved: {eid}"))
     elif sub == "why":
         info = ext.why(workspace, args.ref)
         if as_json:
@@ -275,10 +275,10 @@ def _run_memory(args) -> None:
         file_path = Path(args.file)
         if sub == "trust":
             trust_memory_file(file_path, workspace)
-            print(f"trusted: {file_path} — baseline recorded")
+            print(mark("ok", f"trusted: {file_path} — baseline recorded"))
         else:
             approve_memory_file(file_path, workspace)
-            print(f"approved: {file_path} — baseline updated")
+            print(mark("ok", f"approved: {file_path} — baseline updated"))
         return
 
     if sub == "verify":
@@ -7246,37 +7246,41 @@ def _approvals_cmd(args: Any) -> int:
         return 0
 
     if not args.id:
-        print(f"Usage: prismor approvals {args.action} <id>   (ids: prismor approvals)", file=sys.stderr)
+        print(mark("ask", f"Usage: prismor approvals {args.action} <id>   (ids: prismor approvals)", sys.stderr),
+              file=sys.stderr)
         return 2
     if args.action == "approve" and not sys.stdin.isatty():
         # An agent's shell tool has no terminal. This is the check that still
         # holds inside an unlock window, where the self-edit rule is lifted.
-        print("prismor approvals approve must be run by you, in a terminal.", file=sys.stderr)
+        print(mark("err", "prismor approvals approve must be run by you, in a terminal.", sys.stderr),
+              file=sys.stderr)
         return 1
     try:
         rec = _appr.decide(args.id, approve=args.action == "approve")
     except PermissionError:
-        print(f"Cannot update approval store {_appr.path()} (permission denied).", file=sys.stderr)
+        print(mark("err", f"Cannot update approval store {_appr.path()} (permission denied).", sys.stderr),
+              file=sys.stderr)
         return 1
     if rec is None:
         print(
-            f"No approval request {args.id!r} in {_appr.path()}. "
-            "See: prismor approvals --all",
+            mark("ask", f"No approval request {args.id!r} in {_appr.path()}. "
+                 "See: prismor approvals --all", sys.stderr),
             file=sys.stderr,
         )
         return 1
     if not rec.get("changed", True) or rec.get("decided_at") is None or rec["status"] not in ("approved", "denied"):
-        print(f"{rec['id']} is already {rec['status']}.", file=sys.stderr)
+        print(mark("warn", f"{rec['id']} is already {rec['status']}.", sys.stderr), file=sys.stderr)
         return 1
     agent = safe_text(rec.get("agent") or "the agent")
-    print(f"{'Approved once' if rec['status'] == 'approved' else 'Denied'}: "
-          + safe_text(f"[{rec.get('severity')}] {rec.get('title')}"))
+    approved = rec["status"] == "approved"
+    print(mark("ok" if approved else "err", f"{'Approved once' if approved else 'Denied'}: "
+               + safe_text(f"[{rec.get('severity')}] {rec.get('title')}")))
     if rec.get("summary"):
         print(f"  {safe_text(rec['summary'][:200])}")
     if rec["status"] == "denied":
         print(f"It stays blocked. {agent} was already told no; nothing else to do.")
     elif rec.get("was_waiting"):
-        print(f"{agent} was holding this call open - it continues now. Nothing to retry.")
+        print(_color(f"{agent} was holding this call open - it continues now. Nothing to retry.", _GREEN))
     else:
         mins = _appr.APPROVED_TTL // 60
         print(f"{agent} is not waiting on it, so Prismor cannot resume it for you. Go back to "
