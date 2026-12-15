@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.91.0] — 2026-12-15
+
 ### Added
 
 - **`guarded` mode, and asks in every shell-capable mode.** `guarded` enforces every rule but turns change-control, risky-write and database-access rules into an approval instead of a refusal. `dev-safe` and `trusted-workspace` now ask before discarding or rewriting git history (`git-reset-hard`, `git-stash-delete`, the new `git-history-destroy`), tearing down infrastructure (`iac-destroy`, the new `infra-destroy`) or dropping a database, and block persistence (shell rc files, cron, systemd, LaunchAgents) and disabling host security controls. Modes take `ask_rules` / `ask_categories`; a floor rule can never be softened that way. With `agent_notices: true` (on in these modes), findings that do not block go into the agent's context, not only stderr. See docs/modes.md.
