@@ -1330,18 +1330,35 @@ def _domain(email: Any) -> str:
     return email.rpartition("@")[2].strip().lower() if isinstance(email, str) and "@" in email else ""
 
 
+class _Unreadable(Exception):
+    """An auth file is there but could not be read (e.g. caught mid-write)."""
+
+
 def _read_json(path: Path) -> Dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError):
+        raise _Unreadable(str(path))
+    return data if isinstance(data, dict) else {}
 
 
-def discover_accounts(home: Optional[Path] = None) -> List[AccountRecord]:
+def discover_accounts(home: Optional[Path] = None) -> Optional[List[AccountRecord]]:
     """Which account Claude Code and Codex are signed into, and whether it is
     a personal plan. API-key sign-ins report nothing: the credential collector
-    already covers provider keys."""
+    already covers provider keys.
+
+    None when an auth file exists but could not be read: the report then
+    leaves `accounts` out, so the console keeps the last answer instead of
+    reading a half-written file as "signed out"."""
+    try:
+        return _discover_accounts(home)
+    except _Unreadable:
+        return None
+
+
+def _discover_accounts(home: Optional[Path]) -> List[AccountRecord]:
     explicit = home is not None
     home = Path(home) if explicit else Path.home()
     env = {} if explicit else os.environ  # another profile's scan must not read ours
@@ -1509,7 +1526,7 @@ def build_report(workspace: Path, *, scan_files: bool = True,
     if blind_spots:
         summary.update(blind_spot_counts(workspace) or {})
 
-    return {
+    report: Dict[str, Any] = {
         "workspace": str(workspace),
         "scan": {
             "id": uuid.uuid4().hex,
@@ -1524,8 +1541,11 @@ def build_report(workspace: Path, *, scan_files: bool = True,
         "agents": [asdict(a) for a in agents],
         "mcp": [asdict(m) for m in mcp],
         "credentials": [asdict(c) for c in credentials],
-        "accounts": [asdict(a) for a in discover_accounts()],
     }
+    accounts = discover_accounts()
+    if accounts is not None:
+        report["accounts"] = [asdict(a) for a in accounts]
+    return report
 
 
 def _fix_index(report: Dict[str, Any]) -> Dict[Tuple[str, str], Dict[str, Any]]:

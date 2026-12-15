@@ -73,3 +73,13 @@ def test_payload_carries_accounts_outside_findings_and_leaks_nothing(tmp_path):
 
 def test_legacy_report_without_accounts_sends_no_key():
     assert "accounts" not in discover.report_payload({"summary": {}})
+
+
+def test_half_written_auth_file_leaves_accounts_out(tmp_path, monkeypatch):
+    # Caught mid-write, .claude.json must not read as "signed out": that would
+    # make the console delete the account row and recreate it next scan.
+    home = _home(tmp_path)
+    (home / ".claude.json").write_text('{"oauthAccount": {"organizationTy')
+    assert discover.discover_accounts(home) is None
+    monkeypatch.setattr(discover, "discover_accounts", lambda: None)
+    assert "accounts" not in discover.report_payload({"summary": {}})
