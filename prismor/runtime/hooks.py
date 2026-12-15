@@ -4030,13 +4030,14 @@ _PLUGIN_SKILL_TOOLS = {"skill"}
 
 
 def _strip_bundled_skill(text: str) -> str:
-    """Drop the paragraphs of a skill load that are verbatim Prismor's own
-    bundled SKILL.md. Its prose (self-protection, bypass, block) scored as
+    """Drop the paragraphs of a skill load that are verbatim one of Prismor's
+    own bundled skills (security_skills.CATALOG). Its prose (self-protection, bypass, block) scored as
     model manipulation every time an agent loaded it. Anything not in the
     shipped file, such as an edited or injected paragraph, is still screened."""
     try:
-        from prismor.runtime.paths import skill_manifest_path
-        bundled = skill_manifest_path().read_text(encoding="utf-8")
+        from prismor.runtime import security_skills
+        files = [security_skills.source(sid) for sid, _, _ in security_skills.CATALOG]  # the guide + the Get started skills
+        bundled = "\n\n".join(f.read_text(encoding="utf-8") for f in files if f and f.is_file())
     except Exception:
         return text
     known = {p.strip() for p in bundled.split("\n\n")}

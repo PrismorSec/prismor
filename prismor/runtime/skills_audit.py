@@ -110,6 +110,8 @@ def discover_skill_files(workspace: Path) -> List[Path]:
         workspace / ".agents" / "skills",
         home / ".agents" / "skills",
     ]
+    # Where Claude Code and Codex really read them when their folder is moved.
+    roots += [Path(os.environ[v]) / "skills" for v in ("CLAUDE_CONFIG_DIR", "CODEX_HOME") if os.environ.get(v)]
     # OpenHands: skills and the older microagents folder, project and user.
     roots += [workspace / ".openhands" / "skills", workspace / ".openhands" / "microagents",
               home / ".openhands" / "skills", home / ".openhands" / "skills" / "installed",
@@ -262,10 +264,15 @@ def _is_bundled(path: Path, digest: str) -> bool:
     installed copy that was edited, fails the hash and is audited in full; the
     shipped bytes under any other name are not waved through either.
     """
-    if path.parent.name != "immunity-agent" or path.parent.parent.name != "skills":
+    if path.parent.parent.name != "skills":
         return False
+    if path.parent.name == "immunity-agent":
+        shipped = _shipped_skill()
+    else:  # the security skills the dashboard's Get started page adds
+        from prismor.runtime.security_skills import GUIDE, source
+        shipped = source(path.parent.name) if path.parent.name != GUIDE else None
     try:
-        return digest == _sha256(_shipped_skill())
+        return bool(shipped) and digest == _sha256(shipped)
     except OSError:
         return False
 

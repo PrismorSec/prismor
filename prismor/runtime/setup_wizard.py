@@ -1476,55 +1476,9 @@ def _render_selection_policy(selected: List[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _install_skill(target: Path):
-    """Copy the bundled immunity-agent Claude skill into the workspace.
-
-    Installs to ``<target>/.claude/skills/immunity-agent/`` (SKILL.md plus its
-    docs/) and records the installed SKILL.md's hash in ``.prismor-bundled``.
-    A re-run refreshes a copy that still matches that hash, so agents pick up
-    new guidance after an upgrade; a copy the user edited is kept. A copy from
-    a release that wrote no stamp is refreshed with the old one saved as
-    ``SKILL.md.bak``. Returns ``(ok, detail)`` for the spinner.
-    """
-    import hashlib
-    try:
-        from prismor.runtime.paths import skill_manifest_path, skill_docs_dir
-        skill_md = skill_manifest_path()
-        docs_src = skill_docs_dir()
-    except Exception as e:
-        return False, str(e)[:40]
-    if not skill_md.exists():
-        return True, "skipped (skill not bundled)"
-
-    dest = target / ".claude" / "skills" / "immunity-agent"
-    current, stamp = dest / "SKILL.md", dest / ".prismor-bundled"
-    sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-    detail = "installed"
-    try:
-        if current.exists():
-            if sha(current) == sha(skill_md):
-                if not stamp.exists():
-                    stamp.write_text(sha(skill_md) + "\n", encoding="utf-8")
-                return True, "up to date"
-            recorded = stamp.read_text(encoding="utf-8").strip() if stamp.exists() else ""
-            if recorded and recorded != sha(current):
-                return True, "kept (edited locally; delete it and re-run setup to refresh)"
-            if not recorded:
-                shutil.copy2(current, dest / "SKILL.md.bak")
-                detail = "refreshed (old copy saved as SKILL.md.bak)"
-            else:
-                detail = "refreshed"
-        dest.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(skill_md, current)
-        stamp.write_text(sha(skill_md) + "\n", encoding="utf-8")
-        if docs_src.exists() and docs_src.is_dir():
-            docs_dest = dest / "docs"
-            docs_dest.mkdir(exist_ok=True)
-            for md in docs_src.glob("*.md"):
-                shutil.copy2(md, docs_dest / md.name)
-        return True, detail
-    except OSError as e:
-        return False, str(e)[:40]
+# Lives in security_skills so the dashboard can use it without this module's
+# signal handlers (signal.signal fails outside the main thread).
+from prismor.runtime.security_skills import install_copy as _install_skill  # noqa: E402
 
 
 def refresh_guidance() -> List[str]:

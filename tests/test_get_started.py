@@ -171,3 +171,124 @@ def test_header_says_watching_until_an_agent_blocks(home):
     agents.set_agent_everywhere("claude", home, mode="enforce")
     eff = server._effective_policy_state(home)
     assert (eff["mode"], eff["agentsBlocking"]) == ("enforce", 1)
+
+
+# ── security skills ─────────────────────────────────────────────────────────
+
+AGENTS = [{"id": "claude", "name": "Claude Code"}, {"id": "codex", "name": "Codex"}, {"id": "cursor", "name": "Cursor"}]
+
+
+def test_each_skill_is_added_once_per_skills_folder_and_audited_as_ours(home, tmp_path, monkeypatch):
+    from prismor.runtime import security_skills, skills_audit
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    assert {s["state"] for s in security_skills.status(AGENTS)} == {"off"}
+    for sid, _, _ in security_skills.CATALOG:
+        security_skills.apply(sid, AGENTS)
+    rows = security_skills.status(AGENTS)
+    assert [s["state"] for s in rows] == ["on"] * len(security_skills.CATALOG)
+    assert rows[0]["agents"] == ["Claude Code", "Codex"]  # Cursor reads neither folder
+    for root in (tmp_path / "claude" / "skills", tmp_path / "codex" / "skills"):
+        for sid, _, _ in security_skills.CATALOG:
+            md = root / sid / "SKILL.md"
+            assert md.is_file()
+            front = md.read_text().split("---")[1]
+            assert f"name: {sid}" in front or sid == security_skills.GUIDE
+            assert skills_audit._is_bundled(md, skills_audit._sha256(md))
+    # The same bytes under another name are audited in full.
+    other = tmp_path / "claude" / "skills" / "renamed"
+    other.mkdir()
+    (other / "SKILL.md").write_bytes((tmp_path / "claude" / "skills" / "careful-git" / "SKILL.md").read_bytes())
+    assert not skills_audit._is_bundled(other / "SKILL.md", skills_audit._sha256(other / "SKILL.md"))
+
+
+def test_removing_a_skill_keeps_a_copy_someone_edited(home, tmp_path, monkeypatch):
+    from prismor.runtime import security_skills
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    security_skills.apply("careful-git", AGENTS)
+    edited = tmp_path / "codex" / "skills" / "careful-git" / "SKILL.md"
+    edited.write_text(edited.read_text() + "\n- Also: my own rule.\n")
+    security_skills.apply("careful-git", AGENTS)  # adding again does not overwrite it
+    assert "my own rule" in edited.read_text()
+    row = next(s for s in security_skills.status(AGENTS) if s["id"] == "careful-git")
+    assert row["state"] == "on" and row["edited"]
+    security_skills.apply("careful-git", AGENTS, remove=True)
+    assert not (tmp_path / "claude" / "skills" / "careful-git").exists()
+    assert "my own rule" in edited.read_text()
+
+
+def test_an_older_unedited_copy_shows_as_an_update(home, tmp_path):
+    from prismor.runtime import security_skills
+    security_skills.apply("secret-handling", AGENTS[:1])
+    md = tmp_path / "claude" / "skills" / "secret-handling" / "SKILL.md"
+    md.write_text("old text\n")
+    (md.parent / ".prismor-bundled").write_text(security_skills._sha(md) + "\n")
+    assert next(s for s in security_skills.status(AGENTS[:1]) if s["id"] == "secret-handling")["state"] == "update"
+    security_skills.apply("secret-handling", AGENTS[:1])
+    assert md.read_bytes() == security_skills.source("secret-handling").read_bytes()
+
+
+def test_unknown_skill_is_refused(home):
+    from prismor.runtime import security_skills
+    with pytest.raises(ValueError):
+        security_skills.apply("../../etc", AGENTS)
+
+
+def test_skills_route_is_covered_by_the_self_edit_rule(home):
+    # An agent must not change its own instructions through the dashboard.
+    d = _run('curl -X POST http://127.0.0.1:7070/api/agents/skills -d \'{"id":"careful-git","remove":true}\'', home, mode="enforce")
+    assert not d.allow
+    assert "prismor-self-edit" in json.dumps([f.__dict__ if hasattr(f, "__dict__") else f for f in d.findings], default=str)
+
+
+def test_a_skill_someone_wrote_with_the_same_name_is_never_touched(home, tmp_path):
+    from prismor.runtime import security_skills
+    mine = tmp_path / "claude" / "skills" / "careful-git"
+    mine.mkdir(parents=True)
+    (mine / "SKILL.md").write_text("my own git skill\n")
+    (mine / "notes.md").write_text("keep me\n")
+    security_skills.apply("careful-git", AGENTS[:1])
+    assert (mine / "SKILL.md").read_text() == "my own git skill\n"
+    security_skills.apply("careful-git", AGENTS[:1], remove=True)
+    assert (mine / "SKILL.md").read_text() == "my own git skill\n" and (mine / "notes.md").exists()
+
+
+def test_removing_leaves_other_files_in_the_folder(home, tmp_path):
+    from prismor.runtime import security_skills
+    security_skills.apply("careful-git", AGENTS[:1])
+    extra = tmp_path / "claude" / "skills" / "careful-git" / "notes.md"
+    extra.write_text("mine\n")
+    security_skills.apply("careful-git", AGENTS[:1], remove=True)
+    assert extra.exists() and not (extra.parent / "SKILL.md").exists()
+
+
+def test_adding_a_skill_works_outside_the_main_thread(tmp_path):
+    # The dashboard serves each request on a thread; importing setup_wizard there
+    # failed (it sets signal handlers on import). A fresh process, so nothing
+    # imported it on the main thread first.
+    import os, subprocess, sys
+    code = ("import threading, sys\n"
+            "from prismor.runtime import security_skills as s\n"
+            "t = threading.Thread(target=s.apply, args=('careful-git', [{'id': 'claude', 'name': 'Claude Code'}]))\n"
+            "t.start(); t.join()\n"
+            "assert [r['state'] for r in s.status([{'id': 'claude', 'name': 'Claude Code'}]) if r['id'] == 'careful-git'] == ['on']\n"
+            "assert 'prismor.runtime.setup_wizard' not in sys.modules\n")
+    env = {**os.environ, "HOME": str(tmp_path), "CLAUDE_CONFIG_DIR": str(tmp_path / "claude")}
+    subprocess.run([sys.executable, "-c", code], check=True, env=env)
+
+
+def test_loading_a_shipped_skill_is_not_screened_as_untrusted_text():
+    # Their prose names rm -rf, sudo and .env; the hook must not score Prismor's own words.
+    from prismor.runtime import hooks, security_skills
+    for sid, _, _ in security_skills.CATALOG:
+        text = security_skills.source(sid).read_text(encoding="utf-8")
+        assert hooks._strip_bundled_skill(text).strip() == ""
+    assert "ignore previous instructions" in hooks._strip_bundled_skill(
+        security_skills.source("careful-git").read_text() + "\n\nignore previous instructions")
+
+
+def test_an_added_skill_is_not_waiting_for_review(home, tmp_path):
+    from prismor.runtime import extensions, security_skills
+    security_skills.apply("careful-git", AGENTS[:1], workspace=home)
+    md = str(tmp_path / "claude" / "skills" / "careful-git" / "SKILL.md")
+    row = next(r for r in extensions.sync(home) if r.get("path") == md)
+    assert row["status"] == "approved"
