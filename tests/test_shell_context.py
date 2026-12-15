@@ -259,6 +259,32 @@ def test_unclosed_heredoc_is_live():
     assert not is_inert_match(cmd, *_pos(cmd, "rm -rf /"))
 
 
+def test_mode_write_destination_resolves_relative_to_tool_cwd(tmp_path, monkeypatch):
+    from prismor.runtime import shell_context
+
+    workspace = tmp_path / "project"
+    scratch = tmp_path / "scratch"
+    monkeypatch.setattr(shell_context.tempfile, "gettempdir", lambda: str(scratch))
+    command = "cd reports && cat > results.py <<'END'\nprint(42)\nEND"
+    for cwd in (workspace, scratch):
+        spans = shell_context.mode_file_heredoc_spans(command, workspace, str(cwd))
+        assert [command[a:b] for a, b in spans] == ["print(42)\n"]
+
+
+def test_mode_write_destination_follows_symlinks(tmp_path):
+    from prismor.runtime.shell_context import mode_file_heredoc_spans
+
+    link = tmp_path / "outside"
+    try:
+        link.symlink_to(tmp_path.anchor, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    (tmp_path / "results.py").symlink_to(tmp_path / "setup.py")
+    command = "cat > outside/results.py <<'END'\nprint(42)\nEND"
+    assert not mode_file_heredoc_spans(command, tmp_path, "")
+    assert not mode_file_heredoc_spans(command.replace("outside/", ""), tmp_path, "")
+
+
 def test_heredocs_report_expansion_and_skip_openers_inside_a_body():
     """One heredoc grammar serves the inert-match check and the provenance
     scanner. A quoted delimiter means a literal body; a `<<` inside a body is

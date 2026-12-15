@@ -1,5 +1,11 @@
 # Task notes
 
+## 2026-12-15 — #1283 false positives in security output and dev-safe file writes
+
+Reproduced warnings on generated CLI help and 11 paraphrased benign examples plus four denied literal file writes on origin/main (9cbae08c). Completed the existing fix in prismor-1283. The semantic guard distinguishes descriptions and help rows from directives. Mode command rules discount the body of a single quoted workspace or scratch write after checking its destination and the remaining command. Added tests for embedded instructions, four terminal widths, symlinks and executable commands.
+
+Verification passed on the branch (902 tests and 114 subtests) and on the patch applied to origin/main (286 focused tests and 10 subtests). The original session was unavailable. Complex shell forms remain conservative and dev-safe can still flag denied words in search patterns.
+
 ## 2026-12-14 — `cloak add --env-file` fails on a blank entry (branch fix/env-file-empty-value)
 
 **Goal:** one `KEY=` line made the import store nothing, so the fix the env-guard block printed could not be applied.
