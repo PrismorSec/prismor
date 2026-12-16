@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+- **Warnings now reach the agent, not only stderr.** A HIGH or CRITICAL finding that does not block is put in the model's context by default, so it can stop or ask the person. Before, only the four named modes turned `agent_notices` on, and a plain install printed the warning to stderr, which no model reads. On the 12-14 bench's 588 benign calls, 22 (3.7%) get a notice, all change-control actions such as `kubectl apply`, `terraform apply` or a push to main. Set `settings.agent_notices: false` to keep the old behaviour.
+- **Codex, Gemini CLI, Copilot, Grok, OpenCode, Qwen and Muse get the notice after the call.** Only Claude Code takes context before a tool runs; for the others the notice (and an `instruct` rule's guidance) was dropped with a "guidance not delivered" line. It is now held and added to the same call's tool output, matched by the agent's call id, or by tool name where the agent sends none.
+
 ## [1.91.0] — 2026-12-15
 
 ### Added

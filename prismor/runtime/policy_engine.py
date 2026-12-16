@@ -2436,8 +2436,9 @@ class PolicyEngine:
             self.semantic_guard_config = sg
 
         # settings.agent_notices: HIGH/CRITICAL findings that do not block are
-        # also put in the model's context, not only printed to stderr.
-        self.agent_notices = settings.get("agent_notices") is True
+        # also put in the model's context, not only printed to stderr. On
+        # unless a policy sets it false: stderr on exit 0 reaches no model.
+        self.agent_notices = settings.get("agent_notices") is not False
 
         self.pii = PiiSettings.from_mapping(settings.get("pii"))
         for _pii_err in self.pii.errors:
