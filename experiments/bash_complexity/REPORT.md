@@ -277,3 +277,13 @@ python3 experiments/bash_complexity/evaluate.py                          # det n
 python3 experiments/bash_complexity/evaluate.py --judge claude           # + real judge on the band
 python3 -m pytest -q tests/test_shell_complexity.py
 ```
+
+## Data note
+
+The 327 `transcript:claude-code` rows (real agent commands mined from local
+session history) are **not** published here. They were removed from
+`dataset.jsonl` because, even scrubbed of secrets, they describe private
+projects and infrastructure. `mine_transcripts.py` regenerates them locally into
+`dataset.transcripts.local.jsonl` (gitignored). The aggregate numbers above for
+`transcript:claude-code` were computed with those rows included;
+`evaluate.py` run on the public file alone covers the synthetic rows only.
