@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- **An agent can no longer approve its own instruction-file change.** `prismor-self-edit` now blocks `prismor memory approve`/`trust`/`sign`/`unsign`, `skills approve` and `extensions approve` from an agent, including through `--workspace`, `python -m`, `sh -c`, pty wrappers and a direct `memory_guard` import, and blocks agent writes to `memory-trust.json` and `agent-writes.json`.
+
 ## [1.91.0] — 2026-12-15
 
 ### Added

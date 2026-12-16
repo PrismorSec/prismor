@@ -92,6 +92,7 @@ Together they address the full ASI06 threat surface: content scanning stops the 
 
 - **Git-dependent classification:** Without git, all changes are `unclassified_change` (LOW severity)
 - **Not a block:** Integrity findings are warn-level, never blocking. The philosophy is "inform, don't break"
+- **Approval is the human's:** an agent cannot run `memory approve`/`trust`/`sign`/`unsign` or rewrite `memory-trust.json` or `agent-writes.json` (`prismor-self-edit`). Deleting the whole `.prismor` directory still resets the baseline
 - **File count cap:** Maximum 64 instruction files scanned per session
 - **Scan size limit:** Files truncated at `PRISMOR_MEMORY_SCAN_LIMIT` bytes (default 64KB) for content scanning; integrity hashing uses the full file
 
