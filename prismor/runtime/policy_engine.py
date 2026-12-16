@@ -6464,11 +6464,17 @@ def _judge_window() -> Optional[float]:
     return max(min(left), 0.0) if left else None
 
 
+_SHELL_CX_LOW, _SHELL_CX_HIGH = 0.30, 0.60
+
+
 def _parse_shell_complexity(raw: Any) -> Dict[str, Any]:
     """settings.shell_complexity with defaults. ``action`` is warn, step_up or
     log; ``block`` is refused (downgraded to warn) because this layer scores
     shape, not intent, and agents run complex shell legitimately all day."""
-    from prismor.runtime.shell_complexity import DEFAULT_HIGH, DEFAULT_LOW
+    # Not imported from shell_complexity: that module compiles ~50 regexes
+    # (40-130 ms), which every hook would pay even with the feature off.
+    # tests/test_shell_complexity.py keeps these equal to its defaults.
+    DEFAULT_LOW, DEFAULT_HIGH = _SHELL_CX_LOW, _SHELL_CX_HIGH
     cfg = raw if isinstance(raw, dict) else {}
     action = str(cfg.get("action", "warn")).lower()
     if action not in ("warn", "step_up", "log"):

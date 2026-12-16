@@ -267,3 +267,17 @@ def test_semantic_guard_off_means_no_judge(tmp_path, monkeypatch):
     guard = _FakeGuard(0.9)
     monkeypatch.setattr(engine, "_get_semantic_guard", lambda: guard)
     assert _cx(engine.evaluate(_event(MIDDLE), 0)) == [] and guard.calls == []
+
+
+def test_engine_defaults_match_the_scorer():
+    assert (policy_engine._SHELL_CX_LOW, policy_engine._SHELL_CX_HIGH) == (DEFAULT_LOW, DEFAULT_HIGH)
+
+
+def test_policy_load_does_not_import_the_scorer(tmp_path):
+    import subprocess
+    import sys
+    code = ("import sys; from pathlib import Path; from prismor.runtime.policy_engine import PolicyEngine; "
+            f"PolicyEngine(workspace=Path({str(tmp_path)!r})); "
+            "print('prismor.runtime.shell_complexity' in sys.modules)")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert out.stdout.strip().endswith("False"), out.stderr[-500:]

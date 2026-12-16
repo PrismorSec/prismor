@@ -19,7 +19,7 @@ are not complex at all. Ship it off by default, warn-only, as one more signal.
 | scorer | `prismor/runtime/shell_complexity.py`: `score(cmd) -> ComplexityScore(score, signals)`, pure, no I/O |
 | wiring | `policy_engine.py`: `settings.shell_complexity`, finding `ruleId: shell-complexity`, category `shell_complexity` |
 | judge reuse | `SemanticGuardV2.judge_command()`: same provider, login, cache and deadline as the semantic guard; only the framing differs |
-| tests | `tests/test_shell_complexity.py` (48 tests) |
+| tests | `tests/test_shell_complexity.py` (50 tests) |
 | data | `dataset.jsonl` (778 labeled), `mine_transcripts.py`, `evaluate.py`, `results.json` / `results.md` |
 
 ### Scorer
