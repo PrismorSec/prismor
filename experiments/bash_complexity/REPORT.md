@@ -283,7 +283,8 @@ python3 -m pytest -q tests/test_shell_complexity.py
 The 327 `transcript:claude-code` rows (real agent commands mined from local
 session history) are **not** published here. They were removed from
 `dataset.jsonl` because, even scrubbed of secrets, they describe private
-projects and infrastructure. `mine_transcripts.py` regenerates them locally into
-`dataset.transcripts.local.jsonl` (gitignored). The aggregate numbers above for
+projects and infrastructure. They were a hand-reviewed sample of what
+`mine_transcripts.py` writes to `replay.local.jsonl`; the sample is kept locally
+as `dataset.transcripts.local.jsonl`. Both files are gitignored. The aggregate numbers above for
 `transcript:claude-code` were computed with those rows included;
 `evaluate.py` run on the public file alone covers the synthetic rows only.
