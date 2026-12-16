@@ -155,3 +155,16 @@ def test_backfill_session_does_not_stamp_on_transient_sqlite_error(home, monkeyp
     assert usage["turns"] == 1
     assert usage["by_model"]["claude-sonnet-4-5"]["input"] == 100
     assert usage["by_model"]["claude-sonnet-4-5"]["output"] == 20
+
+
+def test_backfill_survives_a_count_sqlite_cannot_store(home):
+    """A token count past SQLite's 64-bit INTEGER fails every retry the same
+    way: backfill stays fail-open, so one bad transcript can't break a report."""
+    ws = home / "ws"
+    ws.mkdir()
+    transcript = home / "s2.jsonl"
+    transcript.write_text(json.dumps({"timestamp": "2026-11-29T10:00:00Z", "message": {
+        "id": "m-huge", "model": "claude-sonnet-4-5",
+        "usage": {"input_tokens": 10 ** 20, "output_tokens": 1}}}) + "\n", encoding="utf-8")
+    assert tu.backfill_session(ws, "s2", str(transcript)) is True
+    assert tu.sessions_cost(ws, ["s2"], backfill=False)["s2"]["known"] is False

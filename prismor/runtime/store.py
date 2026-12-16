@@ -3864,9 +3864,15 @@ def record_token_usages(
             return changed
         finally:
             connection.close()
-    except Exception:
+    except (sqlite3.Error, OSError):
+        # A lock or a full disk passes; a caller that stamps what it read
+        # must not stamp this.
         if raise_on_error:
             raise
+        return [False] * len(rows)
+    except Exception:
+        # Bad data (a count past SQLite's INTEGER) fails the same way on every
+        # retry: stay fail-open, or one transcript breaks a whole report.
         return [False] * len(rows)
 
 
