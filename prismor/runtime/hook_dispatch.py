@@ -154,6 +154,51 @@ def _pending_memory_notice_path(session_id):
     return prismor_home() / "memory-notice" / f"{safe}.txt"
 
 
+def _carried_notice_path(session_id, payload: Dict[str, Any]) -> Path:
+    """Where a PreToolUse notice waits for the same call's PostToolUse.
+
+    For agents that cannot add context before a tool runs. Keyed on the
+    agent's call id; without one, on the tool name.
+    ponytail: no call id means two parallel calls of one tool can swap
+    notices; key on the input as well if an agent's post payload proves stable."""
+    import hashlib
+    from prismor.runtime.store import prismor_home
+    ident = (payload.get("tool_use_id") or payload.get("toolUseId") or payload.get("callId")
+             or "tool:" + str(payload.get("tool_name") or payload.get("toolName") or ""))
+    key = hashlib.sha256(f"{session_id}|{ident}".encode("utf-8")).hexdigest()[:32]
+    return prismor_home() / "carried-notice" / f"{key}.txt"
+
+
+def _carry_notice(session_id, payload: Dict[str, Any], text: str) -> bool:
+    """Save ``text`` for this call's PostToolUse. False if it could not be saved."""
+    try:
+        path = _carried_notice_path(session_id, payload)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        if int(now) % 50 == 0:   # occasional sweep: calls that never ran
+            for old in path.parent.iterdir():
+                try:
+                    if now - old.stat().st_mtime > 3600:
+                        old.unlink()
+                except OSError:
+                    pass
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def _take_carried_notice(session_id, payload: Dict[str, Any]) -> str:
+    try:
+        path = _carried_notice_path(session_id, payload)
+        text = path.read_text(encoding="utf-8").strip()
+        path.unlink()
+        return text
+    except OSError:
+        return ""
+
+
 def _git_root_or_self(path: Path) -> Path:
     """Nearest ancestor containing .git (the repo root), else the path itself."""
     try:
@@ -1129,6 +1174,10 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
                 _pend.unlink()
         except OSError:
             pass
+        if not _hook_caps.supports_context(args.agent, "PreToolUse"):
+            _carried = _take_carried_notice(normalized["sessionId"], payload)
+            if _carried:
+                _post_ctx.append(_carried)
     if _post_ctx_ok:
         from prismor.runtime.sandbox import explain_denial
         _post_ctx.extend(explain_denial(f) for f in current_findings
@@ -1756,8 +1805,14 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             _steer_text = safe_text("GUIDANCE (Prismor): " + "\n".join(_steer))
             _pre_out = _hook_caps.context_output(args.agent, "PreToolUse", _steer_text)
             if _pre_out is None:
-                sys.stderr.write(f"[prismor] guidance not delivered ({args.agent} cannot add "
-                                 f"context before a tool runs): {_steer_text}\n")
+                # Most agents only take context next to a tool's output: hand
+                # it to this call's PostToolUse, so the model still reads it.
+                if not (_hook_caps.supports_context(args.agent, "PostToolUse")
+                        and _carry_notice(normalized["sessionId"], payload,
+                                          safe_text("Before this call ran (Prismor): "
+                                                    + "\n".join(_steer)))):
+                    sys.stderr.write(f"[prismor] guidance not delivered ({args.agent} cannot add "
+                                     f"context next to a tool call): {_steer_text}\n")
         if _benign_settings_msg:
             _pre_out = _hook_caps.add_user_message(args.agent, _pre_out, _benign_settings_msg)
 

@@ -142,7 +142,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def _dispatch(ws, command, policy_text=None):
+def _dispatch(ws, command, policy_text=None, agent="claude", event="PreToolUse", **extra):
     import json
     import subprocess
     if policy_text is not None:
@@ -152,10 +152,10 @@ def _dispatch(ws, command, policy_text=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("PRISMOR_")}
     env.update(HOME=str(ws), PRISMOR_HOME=str(ws / "home"))
     boot = f"import sys; sys.path.insert(0, {root!r}); from prismor.runtime.immunity_cli import main; main(sys.argv[1:])"
-    payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "s1",
-               "cwd": str(ws), "tool_input": {"command": command}}
+    payload = {"hook_event_name": event, "tool_name": "Bash", "session_id": "s1",
+               "cwd": str(ws), "tool_input": {"command": command}, **extra}
     return subprocess.run(
-        [sys.executable, "-c", boot, "hook-dispatch", "--agent", "claude",
+        [sys.executable, "-c", boot, "hook-dispatch", "--agent", agent,
          "--workspace", str(ws), "--mode", "enforce"],
         input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=60)
 
@@ -172,10 +172,33 @@ class TestAgentNotices(unittest.TestCase):
         self.assertIn("SECURITY NOTICE", run.stdout)
         self.assertIn("kubectl-cluster-change", run.stdout)
 
-    def test_without_the_setting_it_stays_on_stderr(self):
+    def test_on_without_a_mode(self):
         run = _dispatch(Path(tempfile.mkdtemp()), self.CMD)
         self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("SECURITY NOTICE", run.stdout)
+
+    def test_setting_false_keeps_it_on_stderr(self):
+        run = _dispatch(Path(tempfile.mkdtemp()), self.CMD, "settings:\n  agent_notices: false\n")
+        self.assertEqual(run.returncode, 0, run.stderr)
         self.assertNotIn("SECURITY NOTICE", run.stdout)
+
+    def test_agent_without_pre_context_gets_it_after_the_call(self):
+        # Codex takes context next to a tool's output, not before the call.
+        ws = Path(tempfile.mkdtemp())
+        pre = _dispatch(ws, self.CMD, agent="codex", tool_use_id="call_1")
+        self.assertEqual(pre.returncode, 0, pre.stderr)
+        self.assertNotIn("SECURITY NOTICE", pre.stdout)
+        other = _dispatch(ws, "ls", agent="codex", event="PostToolUse",
+                          tool_use_id="call_2", tool_response="a b")
+        self.assertNotIn("SECURITY NOTICE", other.stdout)
+        post = _dispatch(ws, self.CMD, agent="codex", event="PostToolUse",
+                         tool_use_id="call_1", tool_response="pod deleted")
+        self.assertEqual(post.returncode, 0, post.stderr)
+        self.assertIn("Before this call ran (Prismor): SECURITY NOTICE", post.stdout)
+        self.assertIn("kubectl-cluster-change", post.stdout)
+        again = _dispatch(ws, self.CMD, agent="codex", event="PostToolUse",
+                          tool_use_id="call_1", tool_response="pod deleted")
+        self.assertNotIn("Before this call ran", again.stdout)
 
 
 class TestMcpArgSecrets(unittest.TestCase):

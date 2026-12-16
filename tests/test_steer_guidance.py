@@ -2,7 +2,7 @@
 
 guidance on a block rule is appended to the reason the agent sees. An
 instruct rule allows the call and sends its guidance as PreToolUse context
-where the agent's protocol takes it (hook_caps), else logs it.
+where the agent's protocol takes it (hook_caps), else next to the call's output.
 """
 from __future__ import annotations
 
@@ -75,9 +75,17 @@ def test_instruct_allows_and_steers_where_supported(agent, tmp_path):
         assert "STEER_HINT_TEXT" in hso["additionalContext"] and "steer-instruct" in hso["additionalContext"]
         assert "permissionDecision" not in hso  # allowed, not auto-approved
     else:
-        # No verified PreToolUse context on this protocol: plain allow + a log line.
+        # No PreToolUse context on this protocol: plain allow, and the guidance
+        # is added to the same call's PostToolUse output instead.
         assert out is None
-        assert "guidance not delivered" in proc.stderr and "STEER_HINT_TEXT" in proc.stderr
+        assert "guidance not delivered" not in proc.stderr
+        ev_key = "hookEventName" if agent == "copilot" else "hook_event_name"
+        post_payload = {"session_id": f"steer-{agent}", ev_key: "PostToolUse", "tool_name": "Bash",
+                        "tool_input": {"command": "echo STEER_INSTRUCT_MARKER"}, "tool_response": "ok"}
+        _post, post_out = _dispatch(agent, tmp_path / "ws", tmp_path / "home", post_payload)
+        ctx = (post_out or {}).get("additionalContext") or \
+            (post_out or {}).get("hookSpecificOutput", {}).get("additionalContext", "")
+        assert "Before this call ran" in ctx and "STEER_HINT_TEXT" in ctx
 
 
 @pytest.mark.parametrize("agent", sorted(_PAYLOAD))
