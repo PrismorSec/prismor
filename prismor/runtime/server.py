@@ -1299,7 +1299,11 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "An unlock window is open, so approve from your terminal: "
                                           "prismor approvals approve " + str(body.get("id") or "<id>")}, status=403)
                 return
-            rec = approvals_local.decide(str(body.get("id") or ""), bool(body.get("approve")))
+            try:
+                for_s = min(max(int(body.get("for_seconds") or 0), 0), approvals_local.MAX_GRANT)
+            except (TypeError, ValueError):
+                for_s = 0
+            rec = approvals_local.decide(str(body.get("id") or ""), bool(body.get("approve")), for_seconds=for_s)
             if rec is None:
                 self._send_json({"error": "No such request (it may have expired)."}, status=404)
                 return

@@ -8,12 +8,16 @@ So a block now carries a request id, and the human runs:
 
     prismor approvals                  # what is waiting
     prismor approvals approve <id>     # allow that exact action once
+    prismor approvals approve <id> --for 2h   # ...or every time, for 2 hours
     prismor approvals deny <id>
 
 The approval matches only the same agent making the same tool call (tool name
 plus its exact input) in the same session and working directory. Hooks without
 that context fall back to the policy workspace. It is used up by the first call
 it lets through, and lapses after APPROVED_TTL seconds if nothing uses it.
+With `--for`, the approval is a window instead: the same call runs as often as
+the agent repeats it until the window closes (at most MAX_GRANT). The match is
+still the exact call, so a window never covers a different command.
 
 How the agent gets going again, in order of preference:
 
@@ -48,6 +52,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 PENDING_TTL = 24 * 3600  # an unanswered request is dropped after a day
 APPROVED_TTL = 30 * 60  # an unused approval lapses after 30 minutes
+MAX_GRANT = 24 * 3600  # longest `approve --for` window
 SIBLING_HOOK_WINDOW = 5.0  # dual global+project hooks firing on the same call without a call_id
 # Hold-open must end before the agent's own hook timeout: Claude Code treats a
 # hook it had to kill as a non-blocking error and RUNS the call (verified with a
@@ -135,7 +140,8 @@ def _expire(reqs: Dict[str, Dict[str, Any]]) -> None:
         if rec.get("status") == "pending" and now - float(rec.get("created", 0)) > PENDING_TTL:
             rec["status"] = "expired"
         if rec.get("status") == "approved" and now > float(rec.get("valid_until", 0)):
-            rec["status"] = "expired"
+            # A window that let calls through ends as used, not as an expiry.
+            rec["status"] = "used" if rec.get("uses") else "expired"
     # Prune finished records only, oldest decision first. Counting pending ones
     # too dropped an approval the moment it was given once _KEEP were waiting.
     done = sorted((r for r in reqs.values() if r.get("status") not in ("pending", "approved")),
@@ -242,14 +248,22 @@ def consume(fp: str, call_id: str = "", hook_scope: str = "") -> Optional[Dict[s
             if rec.get("fp") != fp:
                 continue
             if rec.get("status") == "approved":
-                rec["status"] = "used"
-                rec["used_at"] = now
-                rec["used_by"] = call_id
-                rec["used_scopes"] = [hook_scope] if hook_scope else []
+                _spend(rec, call_id, hook_scope, now)
                 return dict(rec)
             if rec.get("status") == "used" and _same_call_used(rec, call_id, hook_scope, now):
                 return dict(rec)
     return None
+
+
+def _spend(rec: Dict[str, Any], call_id: str, hook_scope: str, now: float) -> None:
+    """Let one call through on `rec`. A one-shot approval is used up; a window
+    (`approve --for`) stays approved and only counts the use."""
+    rec["uses"] = int(rec.get("uses", 0)) + 1
+    rec["used_at"] = now
+    rec["used_by"] = call_id
+    rec["used_scopes"] = [hook_scope] if hook_scope else []
+    if not rec.get("window"):
+        rec["status"] = "used"
 
 
 def peek(fp: str, call_id: str = "", hook_scope: str = "") -> bool:
@@ -320,10 +334,7 @@ def wait(rid: str, seconds: float, call_id: str = "", hook_scope: str = "") -> b
             if rec.get("status") == "used":
                 return _same_call_used(rec, call_id, hook_scope, now)
             if rec.get("status") == "approved":
-                rec["status"] = "used"
-                rec["used_at"] = now
-                rec["used_by"] = call_id
-                rec["used_scopes"] = [hook_scope] if hook_scope else []
+                _spend(rec, call_id, hook_scope, now)
                 rec["resumed"] = True
                 return True
     with _locked() as state:
@@ -365,9 +376,12 @@ def resolve(fp: str, call_id: str = "", hook_scope: str = "") -> bool:
     return hit
 
 
-def decide(rid: str, approve: bool) -> Optional[Dict[str, Any]]:
+def decide(rid: str, approve: bool, for_seconds: int = 0) -> Optional[Dict[str, Any]]:
     """Approve or deny a pending request. Returns the record as it was decided,
-    including whether a hook was still holding the call open at that moment."""
+    including whether a hook was still holding the call open at that moment.
+
+    ``for_seconds`` turns an approval into a window: the same call keeps
+    running until it ends (capped at MAX_GRANT) instead of exactly once."""
     with _locked() as state:
         _expire(state["requests"])
         rec = state["requests"].get(rid.strip().lower())
@@ -380,7 +394,12 @@ def decide(rid: str, approve: bool) -> Optional[Dict[str, Any]]:
         now = time.time()
         rec["status"] = "approved" if approve else "denied"
         rec["decided_at"] = now
-        rec["valid_until"] = now + APPROVED_TTL
+        window = int(for_seconds or 0) if approve else 0
+        if window > 0:
+            rec["window"] = True
+            rec["valid_until"] = now + min(window, MAX_GRANT)
+        else:
+            rec["valid_until"] = now + APPROVED_TTL
         out = dict(rec)
         out["changed"] = True
         out["was_waiting"] = float(rec.get("waiting_until") or 0) > now

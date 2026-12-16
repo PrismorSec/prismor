@@ -71,6 +71,31 @@ class TestHookApprovals(unittest.TestCase):
         self.assertEqual(again.returncode, 2, "an approval is spent by the call it lets through")
         self.assertNotEqual(self._pending()[0]["id"], req["id"])
 
+    def test_approve_for_window_repeats_same_call_until_it_ends(self):
+        self.assertEqual(self._hook("echo approval-canary").returncode, 2)
+        (req,) = self._pending()
+        rec = approvals_local.decide(req["id"], approve=True, for_seconds=3600)
+        self.assertTrue(rec["window"])
+        for _ in range(3):
+            self.assertEqual(self._hook("echo approval-canary").returncode, 0, "a window is not spent")
+        self.assertEqual(self._hook("echo approval-canary other").returncode, 2,
+                         "a window still covers only the exact call")
+        # Close the window: the next identical call blocks again, and the
+        # record ends as used (it let calls through), not as an expiry.
+        with approvals_local._locked() as state:
+            state["requests"][req["id"]]["valid_until"] = 0
+        self.assertEqual(self._hook("echo approval-canary").returncode, 2)
+        done = {r["id"]: r for r in approvals_local.list_requests(include_done=True)}
+        self.assertEqual(done[req["id"]]["status"], "used")
+        self.assertEqual(done[req["id"]]["uses"], 3)
+
+    def test_approve_for_is_capped(self):
+        req = approvals_local.request("fp-cap", agent="claude", session_id="s1", finding={}, summary="t")
+        rec = approvals_local.decide(req["id"], approve=True, for_seconds=10 * 86400)
+        self.assertLessEqual(rec["valid_until"] - rec["decided_at"], approvals_local.MAX_GRANT)
+        denied = approvals_local.request("fp-deny", agent="claude", session_id="s1", finding={}, summary="t")
+        self.assertNotIn("window", approvals_local.decide(denied["id"], approve=False, for_seconds=3600))
+
     def test_global_and_project_hook_share_one_approval(self):
         # #752: a global hook (no --workspace) and a project hook both screen
         # each call. The first spent the approval, the second blocked the same
@@ -416,3 +441,32 @@ class TestHookApprovals(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestApproveForFlag(unittest.TestCase):
+    """`prismor approvals approve <id> --for 2h` argument handling."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        os.environ["PRISMOR_HOME"] = self.home
+
+    def tearDown(self):
+        os.environ.pop("PRISMOR_HOME", None)
+
+    def _run(self, action, rid, for_):
+        from types import SimpleNamespace
+        from prismor.runtime import cli
+        args = SimpleNamespace(action=action, id=rid, for_=for_, all=False, json=False, since="all")
+        with patch("sys.stdin.isatty", return_value=True):
+            return cli._approvals_cmd(args)
+
+    def test_for_needs_approve_and_a_sane_duration(self):
+        req = approvals_local.request("fp-cli", agent="claude", session_id="s1", finding={}, summary="t")
+        self.assertEqual(self._run("deny", req["id"], "1h"), 2)
+        self.assertEqual(self._run("approve", req["id"], "soon"), 2)
+        self.assertEqual(self._run("approve", req["id"], "3d"), 2)
+        self.assertEqual(approvals_local.list_requests()[0]["status"], "pending", "nothing decided on bad input")
+        self.assertEqual(self._run("approve", req["id"], "2h"), 0)
+        (rec,) = approvals_local.list_requests(include_done=True)
+        self.assertTrue(rec["window"])
+        self.assertAlmostEqual(rec["valid_until"] - rec["decided_at"], 7200, delta=2)
