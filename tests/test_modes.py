@@ -232,6 +232,28 @@ class TestEngineEffect(unittest.TestCase):
             ]
             self.assertEqual(hits, [], f"{benign} should not hit a mode deny rule")
 
+    def test_dev_safe_distinguishes_file_data_from_commands(self):
+        engine = self._engine("dev-safe")
+
+        def denied(command):
+            return any(f["id"].startswith("mode-dev-safe-deny-commands")
+                       for f in engine.check_command(command))
+
+        body = "patterns = r'sudo|exfil|c2|reverse'"
+        write = f"cat > families.py <<'EOF'\n{body}\nEOF"
+        self.assertTrue(denied("sudo echo hello"))
+        for command in (write, "cd /tmp && " + write, write.replace(">", ">>"),
+                        f"tee families.py <<'EOF' >/dev/null\n{body}\nEOF"):
+            with self.subTest(command=command):
+                self.assertFalse(denied(command))
+        for command in ("sudo " + write, write + "\npython families.py",
+                        write.replace("families.py", "setup.py"),
+                        write.replace("families.py", "/etc/families.py"),
+                        write.replace("'EOF'", "EOF").replace(body, "$(sudo echo hello)"),
+                        "sh <<'EOF'\nsudo echo hello\nEOF"):
+            with self.subTest(command=command):
+                self.assertTrue(denied(command))
+
     def test_dev_safe_enforces_the_supply_chain_rules(self):
         engine = self._engine("dev-safe")
         by_id = {r.id: r for r in engine.rules}
