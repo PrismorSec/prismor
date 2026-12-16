@@ -371,6 +371,23 @@ settings:
       - stderr
       - command
 
+  # ── Shell complexity / obfuscation flag — optional, off by default ──────
+  # Scores each shell command 0-1 on shape (decode-then-exec, curl|sh,
+  # command names built from variables or quotes, reverse shells, staged
+  # download-and-run, exfil of dotfiles...). Below low_threshold: silent.
+  # At/above high_threshold: a finding. In between: asked of the
+  # semantic_guard judge when one is configured (judge: true), silent when
+  # not. Never blocks; `action: step_up` asks for approval instead of
+  # warning. Measured on experiments/bash_complexity (see REPORT.md there).
+  shell_complexity:
+    enabled: false
+    low_threshold: 0.30
+    high_threshold: 0.60
+    action: warn               # warn | step_up | log  (block is refused)
+    judge: true                # middle band -> semantic_guard judge
+    judge_flag_threshold: 0.45 # judge risk_score >= this -> finding
+    # budget_ms: 1500          # cap on the judge per command
+
   # ── NER PII (Microsoft Presidio) — optional, off by default ─────────────
   # Names, locations and NHS numbers that the regex `pii-exposure` rule and
   # the data-boundary classifier do not see. Nothing here runs until

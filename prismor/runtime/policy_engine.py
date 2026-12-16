@@ -1608,6 +1608,9 @@ class PolicyEngine:
         self.rate_limit_error: Optional[str] = None
         self.outputs: List[Dict[str, Any]] = []
         self.semantic_guard_config: Dict[str, Any] = {}
+        # settings.shell_complexity: flag long/obfuscated shell commands. Off
+        # until enabled; never blocks (see _parse_shell_complexity).
+        self.shell_complexity: Dict[str, Any] = _parse_shell_complexity(None)
         self.sandbox_config: Dict[str, Any] = {}
         self.agent_notices: bool = False
         # Off until settings.pii.enabled. The object exists so a caller can
@@ -2434,6 +2437,7 @@ class PolicyEngine:
         sg = settings.get("semantic_guard") or {}
         if isinstance(sg, dict):
             self.semantic_guard_config = sg
+        self.shell_complexity = _parse_shell_complexity(settings.get("shell_complexity"))
 
         # settings.agent_notices: HIGH/CRITICAL findings that do not block are
         # also put in the model's context, not only printed to stderr. On
@@ -3102,6 +3106,26 @@ class PolicyEngine:
                     findings.extend(self._check_supply_chain(_cmd, index, session_id))
                 except Exception as exc:
                     sys.stderr.write(f"[prismor] supply chain check error: {exc}\n")
+
+        # ── Shell complexity / obfuscation flag (opt-in, never blocks) ───
+        # A deterministic score (shell_complexity.score) sorts commands into
+        # allow / judge / flag. Only the middle band costs a judge call, and
+        # only when settings.shell_complexity.judge is on and a judge is
+        # configured; without one the band stays silent. The finding is a
+        # warn (or step_up, if the policy asks for approval) -- agents run
+        # shell all day, so this layer is a "look at this", not a gate.
+        if (event_type == "shell" and self.shell_complexity["enabled"]
+                and not event.get("_script_line")
+                and not os.environ.get("PRISMOR_SEMANTIC_SUBAGENT")):
+            _cmd = str(event.get("command") or field_values.get("command") or "")
+            if _cmd:
+                try:
+                    with _perf.stage("shell_complexity"):
+                        _cx = self._check_shell_complexity(event, _cmd, index, session_id)
+                    if _cx:
+                        findings.append(_cx)
+                except Exception as exc:
+                    sys.stderr.write(f"[prismor] shell complexity check error: {exc}\n")
 
         # ── Supply-chain risk from a manifest edit (not just the install
         # command) ───────────────────────────────────────────────────
@@ -4104,6 +4128,61 @@ class PolicyEngine:
             if "mode" not in _f:
                 _f["mode"] = "enforce" if str(_f.get("action")) == "block" else "observe"
         return findings
+
+    def _check_shell_complexity(
+        self, event: Dict[str, Any], command: str, index: int, session_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """One finding for a command that scores as complex/obfuscated, or None."""
+        from prismor.runtime.shell_complexity import score as _cx_score
+        cfg = self.shell_complexity
+        result = _cx_score(command)
+        tier = result.tier(cfg["low_threshold"], cfg["high_threshold"])
+        if tier == "allow":
+            return None
+        judged = False
+        reason = ""
+        if tier == "judge":
+            # The judge is semantic_guard's: a policy that turned that layer
+            # off gets no LLM calls from this one either.
+            if (not cfg["judge"] or not _is_pre_action_event(event)
+                    or not self.semantic_guard_config.get("enabled")):
+                return None
+            guard = self._get_semantic_guard()
+            judge = getattr(guard, "judge_command", None)
+            if judge is None:
+                return None  # no judge configured: the band stays silent
+            budget = float(cfg.get("budget_ms") or 0) / 1000
+            limits = [b for b in (budget if budget > 0 else None, _judge_window()) if b is not None]
+            verdict = _judge_command_within(judge, command, result.score, result.signals,
+                                            min(limits) if limits else None)
+            if verdict is None:
+                return None
+            judged = True
+            reason = str(verdict.reason or "")
+            if float(verdict.risk_score) < cfg["judge_flag_threshold"]:
+                return None
+        action = cfg["action"]
+        finding_id = f"shell-complexity-{index}"
+        signals = ", ".join(result.signals[:6]) or "size/shape"
+        return {
+            "id": f"{session_id}:{finding_id}" if session_id else finding_id,
+            "severity": "HIGH" if result.score >= 0.8 else "MEDIUM",
+            "category": "shell_complexity",
+            "title": ("Complex or obfuscated shell command"
+                      + (" (judge confirmed)" if judged else "")),
+            "evidence": _truncate(f"score={result.score:.2f} signals={signals}"
+                                  + (f" judge={reason}" if reason else "")),
+            "eventIndex": index,
+            "ruleId": "shell-complexity",
+            "action": action,
+            # step_up only prompts in enforce; warn/log stay observe so an
+            # enforcing policy is never surprised by a new block.
+            "mode": (self.device_mode or self.default_mode) if action == "step_up" else "observe",
+            "judged": judged,
+            "complexityScore": result.score,
+            "complexitySignals": list(result.signals),
+            "source": _event_source(event),
+        }
 
     def _get_semantic_guard(self):
         """Lazy-instantiate the configured semantic guard. Returns None on failure."""
@@ -6383,6 +6462,79 @@ def _judge_window() -> Optional[float]:
     hook = time_left()
     left = [v for v in (None if hook is None else hook - _HOOK_RESERVE_S, judge_time_left()) if v is not None]
     return max(min(left), 0.0) if left else None
+
+
+def _parse_shell_complexity(raw: Any) -> Dict[str, Any]:
+    """settings.shell_complexity with defaults. ``action`` is warn, step_up or
+    log; ``block`` is refused (downgraded to warn) because this layer scores
+    shape, not intent, and agents run complex shell legitimately all day."""
+    from prismor.runtime.shell_complexity import DEFAULT_HIGH, DEFAULT_LOW
+    cfg = raw if isinstance(raw, dict) else {}
+    action = str(cfg.get("action", "warn")).lower()
+    if action not in ("warn", "step_up", "log"):
+        if action:
+            sys.stderr.write(f"[prismor] shell_complexity.action {action!r} not allowed; using warn\n")
+        action = "warn"
+
+    def _f(key: str, default: float) -> float:
+        try:
+            v = float(cfg.get(key, default))
+        except (TypeError, ValueError):
+            return default
+        return min(max(v, 0.0), 1.0)
+
+    low, high = _f("low_threshold", DEFAULT_LOW), _f("high_threshold", DEFAULT_HIGH)
+    if low > high:
+        low = high
+    return {
+        "enabled": cfg.get("enabled") is True,
+        "low_threshold": low,
+        "high_threshold": high,
+        "action": action,
+        "judge": cfg.get("judge", True) is not False,
+        "judge_flag_threshold": _f("judge_flag_threshold", 0.45),
+        "budget_ms": cfg.get("budget_ms") or 0,
+    }
+
+
+def _judge_command_within(judge: Any, command: str, score: float, signals: List[str],
+                          budget_s: Optional[float]) -> Any:
+    """``judge(command, score, signals)`` under the hook's deadline, or None
+    when there is no time for it or it fails. Same threading/deadline shape as
+    _analyze_within: a slow judge must not push the hook past its watchdog."""
+    import contextvars
+    import threading
+    from prismor.runtime.semantic_guard_v2 import judge_deadline
+    if budget_s is not None and budget_s <= 0:
+        _perf.degraded("shell_complexity:no_time")
+        return None
+    box: List[Any] = []
+
+    def _run() -> None:
+        try:
+            if budget_s is None:
+                box.append(judge(command, score, signals))
+            else:
+                with judge_deadline(budget_s):
+                    box.append(judge(command, score, signals))
+        except Exception as exc:
+            sys.stderr.write(f"[prismor] shell_complexity judge error: {exc}\n")
+
+    if budget_s is None:
+        _run()
+    else:
+        ctx = contextvars.copy_context()
+        t = threading.Thread(target=ctx.run, args=(_run,), daemon=True)
+        t.start()
+        t.join(budget_s + 0.5)
+    if not box:
+        _perf.degraded("shell_complexity:judge")
+        return None
+    verdict = box[0]
+    # A fallback verdict is keyword scoring of prose, not a judgement.
+    if verdict is None or str(getattr(verdict, "mode", "")) not in ("local_llm", "api"):
+        return None
+    return verdict
 
 
 def _analyze_within(guard: Any, text: str, budget_s: float) -> Any:
