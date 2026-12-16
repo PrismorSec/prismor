@@ -104,6 +104,23 @@ def test_caller_comes_from_the_bearer_token(ws):
     assert seen["subject"].user_id == "a@corp.test"
 
 
+def test_iam_gateway_uses_the_principal(ws):
+    # Shape seen live on an AWS_IAM gateway: the SigV4 header, no Mcp-Session-Id.
+    ev = _gw({})
+    req = ev["mcp"]["gatewayRequest"]
+    req["headers"] = {"Authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261216/us-east-1/bedrock-agentcore/aws4_request, SignedHeaders=host, Signature=ab.cd.ef"}
+    req["context"] = {"identity": {"awsPrincipalArn": "arn:aws:iam::111122223333:role/app"}}
+    seen = {}
+
+    def fake(**kw):
+        seen.update(subject=kw["subject"], session=kw["event"]["session_id"])
+        return mock.Mock(allow=True)
+    with mock.patch("prismor.runtime.runtime.evaluate_tool_call", side_effect=fake):
+        agentcore.handle(ev, ws)
+    assert seen["subject"].user_id == "arn:aws:iam::111122223333:role/app"
+    assert seen["session"] == "agentcore-gateway:arn:aws:iam::111122223333:role/app"
+
+
 def test_non_call_methods_and_responses_pass(ws):
     ev = _gw({}, method="tools/list")
     assert agentcore.handle(ev, ws)["mcp"]["transformedGatewayRequest"]["body"]["method"] == "tools/list"

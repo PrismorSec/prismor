@@ -42,7 +42,9 @@ def _jwt_subject(headers: Dict[str, Any]) -> str:
     """The caller from the gateway's bearer token. The gateway has already
     verified it (inbound JWT auth); only its claims are read here."""
     auth = next((str(v) for k, v in (headers or {}).items() if str(k).lower() == "authorization"), "")
-    parts = auth.split(" ", 1)[-1].split(".")
+    if not auth.lower().startswith("bearer "):   # an AWS_IAM gateway passes its SigV4 header here
+        return ""
+    parts = auth[7:].strip().split(".")
     if len(parts) != 3:
         return ""
     try:
@@ -100,11 +102,14 @@ def _gateway(event: Dict[str, Any], workspace: Path) -> Dict[str, Any]:
     headers = req.get("headers") or {}
     session = next((str(v) for k, v in headers.items() if str(k).lower() == "mcp-session-id"), "")
     identity = ((req.get("context") or {}).get("identity") or {}).get("awsPrincipalArn") or ""
-    ev = {**_base(session or "agentcore-gateway", f"mcp__{target}__{tool}", "agentcore-gateway"),
+    subject = _jwt_subject(headers) or str(identity)
+    # Gateways without MCP sessions send no Mcp-Session-Id: keep each caller's
+    # calls together rather than every caller in one session.
+    ev = {**_base(session or f"agentcore-gateway:{subject or 'anonymous'}", f"mcp__{target}__{tool}",
+                  "agentcore-gateway"),
           "type": "tool_result", "mcp_server": target, "mcp_tool": tool,
           "response": json.dumps(params.get("arguments") or {}, default=str)}
-    reason = _evaluate(ev, workspace, os.environ.get("PRISMOR_AGENTCORE_NAME", "AgentCore gateway"),
-                       _jwt_subject(headers) or str(identity))
+    reason = _evaluate(ev, workspace, os.environ.get("PRISMOR_AGENTCORE_NAME", "AgentCore gateway"), subject)
     if reason is None:
         return passthrough
     return {"interceptorOutputVersion": "1.0", "mcp": {"transformedGatewayResponse": {
