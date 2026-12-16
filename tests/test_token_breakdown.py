@@ -106,3 +106,65 @@ def test_sessions_page_rows_carry_cost(home):
     server._add_session_costs(items)
     assert items[0]["costKnown"] is True and items[0]["costUsd"] > 0 and items[0]["costTurns"] == 1
     assert items[1]["costKnown"] is False and items[1]["costUsd"] is None
+
+
+def test_backfill_session_does_not_stamp_on_transient_sqlite_error(home, monkeypatch):
+    """A transient SQLite write failure during backfill must not mark the
+    transcript as scanned, so a subsequent backfill recovers the session usage."""
+    import sqlite3
+
+    ws = home / "ws"
+    ws.mkdir()
+    transcript = home / "s1.jsonl"
+    transcript.write_text(
+        json.dumps({
+            "timestamp": "2026-11-29T10:00:00Z",
+            "message": {
+                "id": "m-lock-1",
+                "model": "claude-sonnet-4-5",
+                "usage": {"input_tokens": 100, "output_tokens": 20},
+            },
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    # Clear cached scan stamps for isolation and shrink SQLite lock timeout for fast test.
+    tu._scan_state.update({"path": None, "stamps": {}, "dirty": False})
+    db_path = store.initialize_database(ws)
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        store.sqlite3,
+        "connect",
+        lambda *a, **kw: real_connect(*a, **{**kw, "timeout": 0.05}),
+    )
+
+    locker = real_connect(db_path, isolation_level=None)
+    try:
+        locker.execute("BEGIN IMMEDIATE")
+        assert tu.backfill_session(ws, "s1", str(transcript)) is False
+        assert str(transcript) not in tu._scan_stamps()
+        assert store.get_sessions_token_usage(["s1"]) == {}
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+    # Once the lock clears, retrying backfill_session persists the usage.
+    assert tu.backfill_session(ws, "s1", str(transcript)) is True
+    assert str(transcript) in tu._scan_stamps()
+    usage = store.get_sessions_token_usage(["s1"])["s1"]
+    assert usage["turns"] == 1
+    assert usage["by_model"]["claude-sonnet-4-5"]["input"] == 100
+    assert usage["by_model"]["claude-sonnet-4-5"]["output"] == 20
+
+
+def test_backfill_survives_a_count_sqlite_cannot_store(home):
+    """A token count past SQLite's 64-bit INTEGER fails every retry the same
+    way: backfill stays fail-open, so one bad transcript can't break a report."""
+    ws = home / "ws"
+    ws.mkdir()
+    transcript = home / "s2.jsonl"
+    transcript.write_text(json.dumps({"timestamp": "2026-11-29T10:00:00Z", "message": {
+        "id": "m-huge", "model": "claude-sonnet-4-5",
+        "usage": {"input_tokens": 10 ** 20, "output_tokens": 1}}}) + "\n", encoding="utf-8")
+    assert tu.backfill_session(ws, "s2", str(transcript)) is True
+    assert tu.sessions_cost(ws, ["s2"], backfill=False)["s2"]["known"] is False
