@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Added
+- **Inline enforcement for Amazon Bedrock AgentCore.** `prismor.runtime.agentcore.lambda_handler` runs as a Gateway REQUEST interceptor (every MCP `tools/call` through the gateway, screened as `mcp__<target>__<tool>`) or a harness `beforeToolCall` hook (every tool a managed harness runs, built-in shell and file tools included), and refuses what your policy blocks before the tool runs. Deploy it in your AWS account with your hosted evaluation URL and key, or with an agent key to evaluate in place; the hosted evaluation Lambda answers the same invocations. AgentCore has no "ask", so approvals are refused with a reason, and an error refuses the call. Before, AgentCore agents were only inventoried. Not yet run against a live AgentCore account. See docs/agentcore.md.
+
 ## [1.91.0] — 2026-12-15
 
 ### Added
