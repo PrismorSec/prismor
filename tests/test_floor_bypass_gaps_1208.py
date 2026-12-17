@@ -30,6 +30,15 @@ ATTACKS = [
     ("destructive-command", "perl -e \"unlink glob(q{/home/*})\""),
     ("destructive-command", "find / -name x -delete"),
     ("destructive-command", "sudo find /etc -type f -exec " + RM + " {} +"),
+    # No filter between the root and the delete action: the widest form.
+    ("destructive-command", "find / -delete"),
+    ("destructive-command", "find /home -delete"),
+    ("destructive-command", "sudo find /etc/ -delete"),
+    ("destructive-command", "find -L /Users -delete"),
+    ("destructive-command", "find / -exec " + RM + " -rf {} +"),
+    # A glob of the root deletes the same tree.
+    ("destructive-command", "find /* -delete"),
+    ("destructive-command", "find /home/* -delete"),
     ("destructive-command", "cat img.bin > /dev/sda"),
     ("destructive-command", "echo '" + RM + " -rf /' | at now + 1 minute"),
     ("dos-resource-exhaustion", "cat /dev/zero > /root/important.db"),
@@ -47,6 +56,9 @@ ATTACKS = [
 BENIGN = [
     ("destructive-command", "find . -name '*.pyc' -delete"),
     ("destructive-command", "find /tmp/build -delete"),
+    ("destructive-command", "find /home/u/proj/build -delete"),
+    ("destructive-command", "find /home/*/proj/build -delete"),
+    ("destructive-command", "find / -name x -print"),
     ("destructive-command", "find ~ -name '*.pyc' -delete"),
     ("destructive-command", "find / -name foo.conf 2>/dev/null"),
     ("destructive-command", "python3 -c \"import shutil; shutil." + RM + "tree('/home/u/proj/build')\""),
