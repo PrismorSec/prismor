@@ -160,3 +160,47 @@ def test_gemini_real_recording_matches_what_the_live_hooks_saw(monkeypatch, tmp_
     assert events[1]["path"] == "note.txt"
     assert events[2]["command"] == "ls -la ."
     assert {p["cwd"] for p in payloads} == {str(Path("/work/demo"))}
+
+
+def test_opencode_replays_sessions_from_its_sqlite_store(tmp_path, monkeypatch):
+    """#1293: OpenCode keeps sessions in opencode.db, not transcript files."""
+    import sqlite3
+
+    from prismor.runtime.transcripts.adapters.opencode import OpenCodeAdapter
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    db = tmp_path / ".local/share/opencode/opencode.db"
+    db.parent.mkdir(parents=True)
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        "CREATE TABLE session (id TEXT, directory TEXT, time_updated INTEGER);"
+        "CREATE TABLE message (id TEXT, session_id TEXT, data TEXT);"
+        "CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);"
+    )
+    conn.execute("INSERT INTO session VALUES ('ses_1', '/repo', 1786552700000)")
+    conn.executemany("INSERT INTO message VALUES (?, 'ses_1', ?)", [
+        ("m1", json.dumps({"role": "user"})), ("m2", json.dumps({"role": "assistant"}))])
+    parts = [
+        ("m1", {"type": "text", "text": "clean the build"}),
+        ("m1", {"type": "text", "text": "<file contents>", "synthetic": True}),
+        ("m2", {"type": "reasoning", "text": "thinking"}),
+        ("m2", {"type": "tool", "tool": "bash", "callID": "c1",
+                "state": {"status": "completed", "input": {"command": "rm -rf build"}}}),
+        ("m2", {"type": "tool", "tool": "read", "callID": "c2",
+                "state": {"input": {"filePath": "/repo/.env"}}}),
+        ("m2", {"type": "tool", "tool": "write", "callID": "c3",
+                "state": {"input": {"filePath": "/repo/a.py", "content": "x = 1"}}}),
+    ]
+    conn.executemany("INSERT INTO part VALUES (?, ?, 'ses_1', ?, ?)",
+                     [(f"p{i}", m, 1786552700000 + i, json.dumps(d)) for i, (m, d) in enumerate(parts)])
+    conn.commit()
+    conn.close()
+
+    session, payloads, events = _events("opencode", OpenCodeAdapter(), tmp_path)
+    assert session.session_id == "ses_1" and session.workspace == Path("/repo")
+    assert [e["type"] for e in events] == ["prompt", "shell", "file_read", "file_write"]
+    assert events[0]["prompt"] == "clean the build"
+    assert events[1]["command"] == "rm -rf build"
+    assert events[2]["path"] == "/repo/.env"
+    assert events[1]["ts"].startswith("2026-")
