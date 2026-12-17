@@ -1339,7 +1339,7 @@ def mode_file_heredoc_spans(command: str, workspace: Optional[Path], cwd: str) -
     if destination.is_symlink() or (destination.exists() and not destination.is_file()):
         return []
     destination = destination.resolve()
-    roots = [Path("/tmp"), Path(tempfile.gettempdir()), workspace or Path.cwd()]
+    roots = [Path("/tmp"), Path(tempfile.gettempdir()), workspace or Path.cwd()]  # nosec B108 - compared against, never written
     if any(root.resolve() in destination.parents for root in roots):
         return [(h.body_start, h.body_end)]
     return []
