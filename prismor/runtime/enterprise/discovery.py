@@ -59,8 +59,10 @@ _AGENT_CLI_MARKERS = {
 
 # Substring that marks a config as Prismor-governed. The installers write the
 # dispatcher command (`prismor ... hook-dispatch`) into each agent's hook
-# config, so its presence in any config file for that agent means governed.
-_GOVERNED_MARKER = "prismor"
+# config, and hooks.hook_installed checks the same token. The bare word
+# "prismor" also matched skills and MCP entries that only mention the tool
+# (#1294).
+_GOVERNED_MARKER = "hook-dispatch"
 
 
 #: Bounds for scanning a directory-valued config path. Nine registry entries
@@ -69,6 +71,17 @@ _GOVERNED_MARKER = "prismor"
 #: a large tree on a command that must stay fast enough to run at session start.
 _DIR_SCAN_MAX_FILES = 64
 _DIR_SCAN_MAX_BYTES = 512 * 1024
+
+
+def _cli_marker_present(path: Path) -> bool:
+    # OpenCode also uses ~/.claude/skills. Installing a shared skill can
+    # create the entire directory on a machine without Claude Code.
+    if path.name == ".claude" and (path / "skills").is_dir():
+        try:
+            return any(child.name != "skills" for child in path.iterdir())
+        except OSError:
+            pass  # Keep the existing presence signal if we cannot list it.
+    return path.exists()
 
 
 def _config_has_marker(path: Path) -> bool:
@@ -86,7 +99,7 @@ def _config_has_marker(path: Path) -> bool:
             for child in sorted(path.rglob("*")):
                 if scanned >= _DIR_SCAN_MAX_FILES:
                     break
-                if not child.is_file():
+                if child.name == "SKILL.md" or not child.is_file():
                     continue
                 scanned += 1
                 try:
@@ -251,12 +264,12 @@ def discover(workspace: Optional[Path] = None) -> Dict[str, Any]:
     home = Path.home()
     registry = _governed_frameworks(workspace)
 
-    # Config files present, grouped by agent (existence check — discover_configs
-    # returns candidate paths whether or not they exist).
+    # The scanner also reads skill manifests. Their guidance can mention
+    # Prismor, but a shared skill proves neither installation nor hook coverage.
     configs_by_agent: Dict[str, List[Path]] = {}
     for entry in discover_configs(workspace=ws):
         p = entry["path"]
-        if p.exists():
+        if p.name != "SKILL.md" and p.exists():
             configs_by_agent.setdefault(entry["agent"], []).append(p)
 
     for agent, paths in _registry_config_paths(ws).items():
@@ -267,8 +280,9 @@ def discover(workspace: Optional[Path] = None) -> Dict[str, Any]:
     agents_out: List[Dict[str, Any]] = []
     for agent in _known_agent_ids():
         cfgs = configs_by_agent.get(agent, [])
-        cli_present = any((home / m).exists() for m in _AGENT_CLI_MARKERS.get(agent, []))
-        present = bool(cfgs) or cli_present
+        present = bool(cfgs) or any(
+            _cli_marker_present(home / marker) for marker in _AGENT_CLI_MARKERS.get(agent, [])
+        )
         governed = any(_config_has_marker(p) for p in cfgs) or _hooked(agent, ws)
         reg = registry.get(agent, {})
         agents_out.append({
