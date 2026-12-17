@@ -59,8 +59,10 @@ _AGENT_CLI_MARKERS = {
 
 # Substring that marks a config as Prismor-governed. The installers write the
 # dispatcher command (`prismor ... hook-dispatch`) into each agent's hook
-# config, so its presence in any config file for that agent means governed.
-_GOVERNED_MARKER = "prismor"
+# config, and hooks.hook_installed checks the same token. The bare word
+# "prismor" also matched skills and MCP entries that only mention the tool
+# (#1294).
+_GOVERNED_MARKER = "hook-dispatch"
 
 
 #: Bounds for scanning a directory-valued config path. Nine registry entries
