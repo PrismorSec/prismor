@@ -74,7 +74,20 @@ def _claude_usage(entry: Any) -> Optional[Dict[str, Any]]:
         "cache_1h_tokens": creation.get("ephemeral_1h_input_tokens") or 0,
         # Fast mode bills 2x (pricing.FAST_MULTIPLIER); "standard" is the default.
         "tier": "fast" if usage.get("speed") == "fast" else None,
+        # Turns inside a subagent carry its id (same as the hook payload's
+        # agent_id), so the console can split spend per subagent.
+        "subagent_id": str(entry.get("agentId"))[:80] if entry.get("isSidechain") and entry.get("agentId") else None,
     }
+
+
+def _with_persona(rows: List[Dict[str, Any]], path: Any) -> List[Dict[str, Any]]:
+    """Add the subagent's persona from ``agent-<id>.meta.json`` beside its transcript."""
+    try:
+        meta = json.loads(Path(str(path)).with_suffix(".meta.json").read_text(encoding="utf-8"))
+        persona = str(meta.get("agentType") or "")[:60] or None
+    except (OSError, ValueError, AttributeError):
+        return rows
+    return [{**r, "subagent_type": persona} if r.get("subagent_id") else r for r in rows]
 
 
 def _last_usage(transcript_path: str) -> Optional[Dict[str, Any]]:
@@ -179,7 +192,7 @@ def record_turn_end(workspace: Path, session_id: str, agent: str, payload: Dict[
         for key in ("transcript_path", "agent_transcript_path"):
             path = payload.get(key)
             if isinstance(path, str) and path:
-                rows = list(_usage_rows(_tail_lines(path)))
+                rows = _with_persona(list(_usage_rows(_tail_lines(path))), path)
                 if rows:
                     _record_many(workspace, session_id, agent, rows)
     except Exception:
@@ -292,6 +305,8 @@ def _spool_usage(session_id: str, agent: str, row: Dict[str, Any], reasoning: in
             # turn surfaced in the console as a second, unnamed agent (#543).
             "agent_name": agent_name or None,
             "session_id": session_id,
+            "subagent_id": row.get("subagent_id"),
+            "subagent_type": row.get("subagent_type"),
             "provider": provider,
             "model": row["model"],
             "tool_name": f"llm__{provider}__{row['model'] or 'unknown'}",
@@ -371,7 +386,7 @@ def backfill_session(workspace: Path, session_id: str, transcript_path: Optional
             stamp = [st.st_mtime_ns, st.st_size]
             if scanned.get(str(f)) == stamp:
                 continue  # unchanged since it was last read, by this process or an earlier one
-            rows = _iter_codex_usage(f, session_id) if codex else _iter_claude_usage(f)
+            rows = list(_iter_codex_usage(f, session_id)) if codex else _with_persona(list(_iter_claude_usage(f)), f)
             _record_many(
                 workspace,
                 session_id,

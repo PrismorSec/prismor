@@ -173,3 +173,31 @@ def test_context_names_never_paths():
 def test_heartbeat_corrupt_counts_do_not_raise():
     from prismor.runtime.enterprise.heartbeat import _session_counts
     assert _session_counts({"count": 3, "session_id": "a", "sessions": {"a": "x"}}) == [("a", 3)]
+
+
+def test_subagent_turns_carry_id_and_persona(tmp_path, monkeypatch):
+    from prismor.runtime import token_usage
+    from prismor.runtime.enterprise import identity, telemetry_spool
+    sent = []
+    monkeypatch.setattr(identity, "is_enrolled", lambda: True)
+    monkeypatch.setattr(telemetry_spool, "append", lambda recs: sent.extend(recs))
+    main = tmp_path / "s1.jsonl"
+    sub_dir = tmp_path / "s1" / "subagents"
+    sub_dir.mkdir(parents=True)
+
+    def line(mid, **extra):
+        return json.dumps({"timestamp": "2026-12-18T00:00:00Z", **extra, "message": {
+            "id": mid, "model": "claude-opus-5-5", "usage": {"input_tokens": 10, "output_tokens": 5}}}) + "\n"
+    main.write_text(line("m-main"))
+    (sub_dir / "agent-a1.jsonl").write_text(line("m-sub", isSidechain=True, agentId="a1"))
+    (sub_dir / "agent-a1.meta.json").write_text(json.dumps({"agentType": "Explore"}))
+    assert token_usage.backfill_session(tmp_path, "s1", str(main), agent="claude")
+    by_id = {r["event_id"]: r for r in sent}
+    assert by_id["evt_usage_m-main"]["subagent_id"] is None
+    assert (by_id["evt_usage_m-sub"]["subagent_id"], by_id["evt_usage_m-sub"]["subagent_type"]) == ("a1", "Explore")
+
+    # SubagentStop reads the subagent's own transcript and tags the same way
+    sent.clear()
+    (sub_dir / "agent-a1.jsonl").write_text(line("m-sub2", isSidechain=True, agentId="a1"))
+    token_usage.record_turn_end(tmp_path, "s1", "claude", {"agent_transcript_path": str(sub_dir / "agent-a1.jsonl")})
+    assert [(r["subagent_id"], r["subagent_type"]) for r in sent] == [("a1", "Explore")]
