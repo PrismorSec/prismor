@@ -315,7 +315,7 @@ def _verify_system_password(password: str) -> bool:
     agent to ride. Where sudo isn't available the answer is no: an
     unverifiable "yes" here would be the whole feature undone.
     """
-    if not password or "\n" in password or "\r" in password:
+    if not password or any(c in password for c in "\n\r\x00"):  # one stdin line, whole
         return False
     if sys.platform != "darwin" and not sys.platform.startswith("linux"):
         return False
