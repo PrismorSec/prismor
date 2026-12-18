@@ -104,6 +104,74 @@ class TestDashboardQueries(unittest.TestCase):
         self.assertIn("2026-01-01T00:00:01Z", stamps)      # the rm -rf event
         self.assertNotIn("2026-01-01T00:00:00Z", stamps)   # not the ls before it
 
+    def test_events_page_keeps_older_agents_and_stable_totals_across_pages(self):
+        # Regression for #1290: get_events_page previously sampled only page-dependent
+        # global recent rows before filtering by agent/time, dropping older agents and
+        # changing total/pages depending on which page was requested.
+        codex_ts = "2026-01-01T00:00:00Z"
+        save_session_snapshot(
+            workspace=self.workspace,
+            session_id="codex-old",
+            agent="codex",
+            source="ingest",
+            repo_url=None,
+            events=[{"type": "shell", "command": "echo codex", "ts": codex_ts}],
+            analysis={"summary": {"riskScore": 0, "totalFindings": 0}, "findings": []},
+        )
+        claude_events = [
+            {
+                "type": "shell",
+                "command": f"echo claude-{i}",
+                "ts": f"2026-01-01T00:{1 + i // 60:02d}:{i % 60:02d}Z",
+            }
+            for i in range(301)
+        ]
+        save_session_snapshot(
+            workspace=self.workspace,
+            session_id="claude-busy",
+            agent="claude",
+            source="ingest",
+            repo_url=None,
+            events=claude_events,
+            analysis={"summary": {"riskScore": 0, "totalFindings": 0}, "findings": []},
+        )
+
+        # setUp already stored 2 claude events => 304 events total (303 claude + 1 codex).
+        codex_only = get_events_page(agent="codex")
+        self.assertEqual(codex_only["total"], 1)
+        self.assertEqual(codex_only["pages"], 1)
+        self.assertEqual(codex_only["agents"], ["codex"])
+        self.assertIn("echo codex", codex_only["items"][0]["action"])
+
+        page1 = get_events_page(page=1, limit=30)
+        page8 = get_events_page(page=8, limit=30)
+        self.assertEqual(page1["total"], 304)
+        self.assertEqual(page8["total"], 304)
+        self.assertEqual(page1["pages"], page8["pages"])
+        self.assertEqual(page1["agents"], ["claude", "codex"])
+        self.assertEqual(page8["agents"], ["claude", "codex"])
+
+    def test_events_page_breaks_timestamp_ties_deterministically(self):
+        tied_ts = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        save_session_snapshot(
+            workspace=self.workspace,
+            session_id="tied-session",
+            agent="cursor",
+            source="ingest",
+            repo_url=None,
+            events=[
+                {"type": "shell", "command": "echo first", "ts": tied_ts},
+                {"type": "shell", "command": "echo second", "ts": tied_ts},
+                {"type": "shell", "command": "echo third", "ts": tied_ts},
+            ],
+            analysis={"summary": {"riskScore": 0, "totalFindings": 0}, "findings": []},
+        )
+        res = get_events_page(agent="cursor", since_hours=24)
+        self.assertEqual(
+            [item["action"] for item in res["items"]],
+            ["shell: echo third", "shell: echo second", "shell: echo first"],
+        )
+
     def test_events_page_verdict_filter_uses_per_event_match(self):
         allowed_only = get_events_page(verdict="allowed")
         actions = [item["action"] for item in allowed_only["items"]]
