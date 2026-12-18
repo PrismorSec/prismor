@@ -72,6 +72,8 @@ def _claude_usage(entry: Any) -> Optional[Dict[str, Any]]:
         "cache_read_tokens": usage.get("cache_read_input_tokens") or 0,
         "cache_creation_tokens": usage.get("cache_creation_input_tokens") or 0,
         "cache_1h_tokens": creation.get("ephemeral_1h_input_tokens") or 0,
+        # Fast mode bills 2x (pricing.FAST_MULTIPLIER); "standard" is the default.
+        "tier": "fast" if usage.get("speed") == "fast" else None,
     }
 
 
@@ -208,9 +210,8 @@ def _record_many(workspace: Path, session_id: str, agent: str, rows: List[Dict[s
     gateway lane emits) so the control plane can show tokens and spend per
     session. It rides the heartbeat's next flush, never a request of its own."""
     reasoning = [int(r.get("reasoning_tokens") or 0) for r in rows]
-    # not a store column; `agent` attributes the turn for per-agent budgets
-    rows = [{**{k: v for k, v in r.items() if k != "reasoning_tokens"},
-             "agent": r.get("agent") or agent_name or agent} for r in rows]
+    # `agent` attributes the turn for per-agent budgets
+    rows = [{**r, "agent": r.get("agent") or agent_name or agent} for r in rows]
     changed = (
         store.record_token_usages(workspace, session_id, rows, raise_on_error=True)
         if raise_on_error
@@ -249,15 +250,21 @@ def _wire_context(session_id: str) -> Optional[Dict[str, Any]]:
             return None
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.touch()
-        home = str(Path.home())
-        name = lambda n: "~" + n[len(home):] if n.startswith(home + "/") else n
+        # Redacted telemetry: an item name is an identifier (tool, skill, MCP
+        # server), never a path or text. Memory files go as their file name and
+        # system-prompt sections by number, not their first line.
+        def name(key: str, n: str, i: int) -> str:
+            if key == "system_prompt":
+                return f"Section {i + 1}"
+            return n.replace("\\", "/").rsplit("/", 1)[-1] if key == "memory" else n
         return {**{k: ctx.get(k) for k in ("used", "limit", "limit_source", "compact_at", "first", "turns",
                                            "estimated", "model", "models", "compactions")},
                 # Subagents by id, type and size: their task description is model-written content, so it stays local.
                 "subagents": [{k: sa.get(k) for k in ("id", "type", "model", "used", "peak", "limit", "turns")}
                               for sa in (ctx.get("subagents") or [])[:20]],
                 "parts": [{"key": p["key"], "label": p["label"], "tokens": p["tokens"], "count": p.get("count", 0),
-                           "items": [{"name": name(i["name"])[:120], "tokens": i["tokens"]} for i in (p.get("items") or [])[:10]]}
+                           "items": [{"name": name(p["key"], i["name"], n)[:120], "tokens": i["tokens"]}
+                                     for n, i in enumerate((p.get("items") or [])[:10])]}
                           for p in ctx["parts"]]}
     except Exception:
         return None
@@ -271,7 +278,7 @@ def _spool_usage(session_id: str, agent: str, row: Dict[str, Any], reasoning: in
             return
         cache_5m = row["cache_creation_tokens"] - row["cache_1h_tokens"]
         tokens = {"input": row["input_tokens"], "output": row["output_tokens"], "cache_read": row["cache_read_tokens"],
-                  "cache_5m": cache_5m, "cache_1h": row["cache_1h_tokens"]}
+                  "cache_5m": cache_5m, "cache_1h": row["cache_1h_tokens"], "tier": row.get("tier")}
         provider = _provider(row["model"])
         record = {
             "schema": "prismor.runtime.telemetry.v1",
@@ -299,6 +306,11 @@ def _spool_usage(session_id: str, agent: str, row: Dict[str, Any], reasoning: in
             **({"context": ctx} if with_context and (ctx := _wire_context(session_id)) else {}),
         }
         from prismor.runtime.enterprise.capture import stamp_version
+        from prismor.runtime.enterprise.telemetry import assert_redacted
+        try:
+            assert_redacted(record)
+        except AssertionError:
+            record.pop("context", None)  # ship the meter, never a leak
         stamp_version([record])
         _spool.append([record])
     except Exception:
@@ -910,7 +922,7 @@ def _output_size(event: Dict[str, Any]) -> int:
 def record_llm_usage(*, workspace: Path, session_id: str, agent: str,
                      model: str, usage: Dict[str, Any], message_id: str,
                      ts: str = "", agent_name: str = "", subject: str = "",
-                     latency_ms: Optional[int] = None) -> Optional[float]:
+                     latency_ms: Optional[int] = None, service_tier: str = "") -> Optional[float]:
     """Record a provider ``usage`` block seen on the proxy lane.
 
     Normalizes the providers' differing field names so the LLM lane populates
@@ -967,6 +979,10 @@ def record_llm_usage(*, workspace: Path, session_id: str, agent: str,
             "cache_creation_tokens": pick("cache_creation_input_tokens"),
             "cache_1h_tokens": sub("cache_creation", "ephemeral_1h_input_tokens"),
             "reasoning_tokens": reasoning,
+            # Anthropic usage.speed == "fast" bills 2x; OpenAI's response
+            # service_tier ("priority"/"flex") has its own rates.
+            "tier": "fast" if usage.get("speed") == "fast" else (
+                service_tier if service_tier in ("priority", "flex") else None),
             # OpenRouter puts the charge on every response (credits are USD).
             "reported_cost_usd": float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
             "subject": subject or None,
@@ -979,7 +995,7 @@ def record_llm_usage(*, workspace: Path, session_id: str, agent: str,
         return cost_usd({"input": row["input_tokens"], "output": row["output_tokens"],
                          "cache_read": row["cache_read_tokens"],
                          "cache_5m": row["cache_creation_tokens"] - row["cache_1h_tokens"],
-                         "cache_1h": row["cache_1h_tokens"]}, model, fetch=False)
+                         "cache_1h": row["cache_1h_tokens"], "tier": row["tier"]}, model, fetch=False)
     except Exception:
         return None
 

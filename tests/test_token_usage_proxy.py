@@ -91,7 +91,7 @@ def test_telemetry_record_carries_reasoning_and_1h(monkeypatch):
                         usage=usage, message_id="m1")
     tu.record_llm_usage(workspace=Path("/x"), session_id="s", agent="a", model="gemini-2.5-pro",
                         usage=dict(GEMINI, thoughtsTokenCount=6), message_id="m2")
-    assert "reasoning_tokens" not in stored[0]  # not a store column
+    assert stored[1]["reasoning_tokens"] == 6  # stored locally too, not only on the wire
     assert spooled[0]["usage"]["cache_1h_tokens"] == 2
     assert spooled[1]["usage"]["reasoning_tokens"] == 6
     assert spooled[1]["usage"]["input_tokens"] == 35

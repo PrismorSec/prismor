@@ -542,6 +542,13 @@ def assert_redacted(record: Dict[str, Any]) -> None:
             raise AssertionError(
                 "redacted telemetry matched_pattern equals the hashed evidence"
             )
+    # llm_usage context: item names are identifiers, never paths.
+    ctx = record.get("context")
+    for part in (ctx.get("parts") or []) if isinstance(ctx, dict) else []:
+        for item in (part.get("items") or []) if isinstance(part, dict) else []:
+            n = item.get("name") if isinstance(item, dict) else None
+            if isinstance(n, str) and ("/" in n or "\\" in n):
+                raise AssertionError("redacted telemetry context item name looks like a path")
     wp = record.get("workspace_path")
     if isinstance(wp, str) and ("/" in wp or "\\" in wp):
         raise AssertionError("redacted telemetry workspace_path must be a folder name, not a path")
