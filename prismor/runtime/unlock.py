@@ -217,6 +217,63 @@ def clear_password() -> bool:
     return False
 
 
+# ── create or reset with the computer's own password ────────────────────────
+#
+# Creating the first password and replacing a forgotten one both need the
+# operating system account password (on Linux the one sudo asks for). The
+# dashboard is reachable by any local script, so without this an agent could
+# set a password it chose on a fresh install, or after deleting this file,
+# and approve its own blocks with it.
+
+def account_check_available() -> bool:
+    return sys.platform == "darwin" or sys.platform.startswith("linux")
+
+
+def account_attempts_path() -> Path:
+    return prismor_home() / "unlock-account-attempts.json"
+
+
+def account_lockout_remaining() -> int:
+    rec = _read(account_attempts_path()) or {}
+    try:
+        return max(0, int(float(rec.get("locked_until") or 0) - _now()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def verify_account_password(password: str) -> Tuple[bool, str]:
+    """(ok, message) for the OS account password, with its own lockout so this
+    can't be used to guess the login password. ponytail: the counter lives in
+    a file the user owns, so deleting it resets the backoff; the OS check
+    itself (sudo on Linux) still logs and slows each failure."""
+    if not account_check_available():
+        return False, "This computer's password can't be checked here. Run: prismor unlock --reset-password"
+    wait = account_lockout_remaining()
+    if wait:
+        return False, f"Too many failed attempts — try again in {wait}s."
+    ok = bool(password) and _verify_system_password(password)
+    n = 0 if ok else int((_read(account_attempts_path()) or {}).get("failed_attempts") or 0) + 1
+    until = (_now() + min(60 * (2 ** (n - _FREE_ATTEMPTS - 1)), _MAX_LOCKOUT_SECONDS)
+             if n > _FREE_ATTEMPTS else None)
+    _write_private(account_attempts_path(), {"failed_attempts": n, "locked_until": until})
+    return (True, "") if ok else (False, "That is not this computer's password.")
+
+
+def reset_password(new: str, account_password: str) -> Dict[str, Any]:
+    """Create the unlock password, or replace a forgotten one, proven by the
+    OS account password instead of the old Prismor one. Raises
+    PermissionError (or ValueError for a short password) and changes nothing
+    when that fails. When the key is anchored (``--harden``) the new password
+    works only after ``prismor unlock --harden``, which takes sudo or UAC."""
+    if len(new) < 8:
+        raise ValueError("Use at least 8 characters.")
+    ok, msg = verify_account_password(account_password)
+    if not ok:
+        raise PermissionError(msg)
+    clear_password()
+    return set_password(new)
+
+
 def lockout_remaining() -> int:
     """Seconds until guessing is allowed again (0 when not locked out)."""
     rec = _read(credential_path())
@@ -250,34 +307,33 @@ def _record_attempt(success: bool) -> None:
 def _verify_system_password(password: str) -> bool:
     """Check a password against the OS account, without ever putting it in argv.
 
-    macOS asks the login keychain (`security -i`), Linux asks sudo. Both read
-    the password on stdin. Where neither is available the answer is no — an
+    macOS and Linux both ask sudo (`sudo -S -v`), which reads the password on
+    stdin; so this is "the password sudo asks for", and works only for an
+    account that may sudo. macOS used `security -i unlock-keychain`, but that
+    exits 0 for any password, empty included, so it proved nothing. The sudo
+    ticket is dropped before and after, so a check never leaves one for an
+    agent to ride. Where sudo isn't available the answer is no: an
     unverifiable "yes" here would be the whole feature undone.
     """
+    if not password or any(c in password for c in "\n\r\x00"):  # one stdin line, whole
+        return False
+    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+        return False
     try:
-        if sys.platform == "darwin":
-            # `security -i` parses stdin as a batch and returns the status of
-            # its LAST command, so a newline or quote in the password could
-            # append a command that succeeds. Keep the batch one command long.
-            if any(c in password for c in '"\\\n\r\x00'):
-                return False
-            proc = subprocess.run(
-                ["security", "-i", "unlock-keychain"],
-                input=f'unlock-keychain -p "{password}"\n'.encode(),
-                capture_output=True, timeout=15,
-            )
-            return proc.returncode == 0
-        if sys.platform.startswith("linux"):
-            subprocess.run(["sudo", "-k"], capture_output=True, timeout=10)
-            proc = subprocess.run(
-                ["sudo", "-S", "-v"],
-                input=(password + "\n").encode(),
-                capture_output=True, timeout=15,
-            )
-            return proc.returncode == 0
+        subprocess.run(["sudo", "-k"], capture_output=True, timeout=10)
+        proc = subprocess.run(
+            ["sudo", "-S", "-p", "", "-v"],
+            input=(password + "\n").encode(),
+            capture_output=True, timeout=15,
+        )
+        return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
-    return False
+    finally:
+        try:
+            subprocess.run(["sudo", "-k"], capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 def verify(password: str, *, against_anchor: bool = True) -> Tuple[bool, str]:

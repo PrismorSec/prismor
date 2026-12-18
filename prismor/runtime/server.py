@@ -503,6 +503,14 @@ _SERVER_WORKSPACE: Optional[Path] = None
 # Required on every request when bound off loopback (set by run_server).
 _SERVER_TOKEN: Optional[str] = None
 _TOKEN_COOKIE = "prismor_dashboard_token"
+# After the unlock password is typed once, this browser may approve for
+# PERSON_TTL without typing it again. Tokens live only in this process's
+# memory (never on disk, where an agent could read them) and go in an
+# HttpOnly, SameSite=Strict cookie, so neither page scripts nor other sites
+# get them. ponytail: a server restart forgets them; type the password again.
+_PERSON_COOKIE = "prismor_person"
+PERSON_TTL = 30 * 60
+_PERSON_TOKENS: Dict[str, float] = {}
 
 
 def _revocation_state() -> Optional[dict]:
@@ -683,11 +691,14 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         if auth.startswith("Bearer "):
             return auth[7:]
+        return self._cookie(_TOKEN_COOKIE) or parse_qs(urlparse(self.path).query).get("token", [""])[0]
+
+    def _cookie(self, wanted: str) -> str:
         for part in self.headers.get("Cookie", "").split(";"):
             name, _, value = part.strip().partition("=")
-            if name == _TOKEN_COOKIE:
+            if name == wanted:
                 return value
-        return parse_qs(urlparse(self.path).query).get("token", [""])[0]
+        return ""
 
     def _send_token_cookie(self) -> None:
         if _SERVER_TOKEN:
@@ -705,6 +716,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
         body = json.dumps(data, default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        for cookie in self.__dict__.pop("_set_cookies", ()):
+            self.send_header("Set-Cookie", cookie)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -742,6 +755,50 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
         if not length:
             return {}
         return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def _person_refused(self, body: Any, command: str = "") -> bool:
+        """Send a refusal and return True unless the request proves a person.
+
+        For approvals and every change that can loosen policy. The browser
+        gate stops web pages, not a local script: curl with no Origin passes
+        it. So these take the unlock password, as
+        the CLI does (cli._confirm_person). With no password set there is no
+        way to tell the user from an agent's script, so it is refused. A right
+        password leaves a PERSON_TTL cookie so the next approvals don't ask.
+        """
+        import time
+        from prismor.runtime import unlock
+        if not unlock.is_configured():
+            # The dashboard then offers to create one, which takes this
+            # computer's password (POST /api/unlock/password).
+            where = ("approve in your terminal:  " + command + "  or set" if command
+                     else "set")
+            self._send_json({"error": "No Prismor password is set, so the dashboard can't tell you from an agent. "
+                                      "Create one here, or " + where + " one:  prismor unlock --set-password",
+                             "needs_password_set": True}, status=401)
+            return True
+        now = time.time()
+        if _PERSON_TOKENS.get(self._cookie(_PERSON_COOKIE), 0) > now:
+            return False
+        password = str((body or {}).get("password") or "")
+        if not password:  # no attempt made, so nothing toward the lockout
+            self._send_json({"error": "Enter your Prismor unlock password.", "needs_password": True}, status=401)
+            return True
+        ok, msg = unlock.verify(password)  # counts toward the lockout
+        if not ok:
+            self._send_json({"error": msg, "needs_password": True}, status=401)
+            return True
+        self._mint_person_cookie()
+        return False
+
+    def _mint_person_cookie(self) -> None:
+        import time
+        now = time.time()
+        for tok in [t for t, until in _PERSON_TOKENS.items() if until <= now]:
+            _PERSON_TOKENS.pop(tok, None)
+        tok = secrets.token_urlsafe(32)
+        _PERSON_TOKENS[tok] = now + PERSON_TTL
+        self._set_cookies = [f"{_PERSON_COOKIE}={tok}; HttpOnly; SameSite=Strict; Path=/api; Max-Age={PERSON_TTL}"]
 
     def _resolve_workspace(self, qs: Dict[str, list]) -> Optional[Path]:
         """Resolve workspace from query param or fall back to server default."""
@@ -1284,6 +1341,27 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": str(exc)}, status=500)
             return
 
+        if path == "/api/unlock/password":
+            # Create the unlock password, or replace a forgotten one. Proven by
+            # this computer's password, never by nothing: any local script can
+            # reach this route (see _person_refused).
+            from prismor.runtime import unlock
+            try:
+                body = self._read_json_body()
+                unlock.reset_password(str(body.get("password") or ""), str(body.get("account_password") or ""))
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            except PermissionError as exc:
+                self._send_json({"error": str(exc)}, status=401)
+                return
+            self._mint_person_cookie()
+            anchored = unlock.anchored_public_key() is not None
+            self._send_json({"ok": True, "anchored": anchored, "note": (
+                "Your unlock key is anchored. Run  prismor unlock --harden  in your terminal "
+                "(sudo will ask) before the new password works." if anchored else "")})
+            return
+
         if path == "/api/approvals":
             # Approve or deny one blocked call, once (approvals_local.py). Agents
             # are kept off this route by prismor-self-edit; an unlock window
@@ -1298,6 +1376,9 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             if unlock.is_open():
                 self._send_json({"error": "An unlock window is open, so approve from your terminal: "
                                           "prismor approvals approve " + str(body.get("id") or "<id>")}, status=403)
+                return
+            if body.get("approve") and self._person_refused(
+                    body, "prismor approvals approve " + str(body.get("id") or "<id>")):
                 return
             try:
                 for_s = min(max(int(body.get("for_seconds") or 0), 0), approvals_local.MAX_GRANT)
@@ -1322,6 +1403,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 workspace = _SERVER_WORKSPACE or Path.cwd()
                 if action in ("on", "remove") and unlock.is_open():
                     self._send_json({"error": "An unlock window is open. Close it, then try again."}, status=403)
+                    return
+                if action in ("on", "remove") and self._person_refused(body):
                     return
                 if action == "add":
                     aa.add_rule(workspace, str(body.get("kind") or ""), str(body.get("rule") or ""),
@@ -1374,7 +1457,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             password = str(body.get("password") or "")
             ok, msg = unlock.verify(password)
             if not ok:
-                self._send_json({"error": msg}, status=401)
+                self._send_json({"error": msg, "needs_password": unlock.is_configured(),
+                                 "needs_password_set": not unlock.is_configured()}, status=401)
                 return
             unlock.ensure_signing_key(password)
             entry = floor_off.turn_off(rule_id, by=os.environ.get("USER", ""), password=password)
@@ -1395,6 +1479,9 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             from prismor.runtime.cloaking import secrets_store
             try:
                 body = self._read_json_body()
+                # Adding can grant agents a secret; removing stops cloaking its value.
+                if self._person_refused(body):
+                    return
                 name = str(body.get("name") or "")
                 agents = body.get("agents")
                 if agents is not None and not isinstance(agents, list):
@@ -1427,14 +1514,16 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             if body.get("paused"):
                 password = str(body.get("password") or "")
                 try:
-                    if _pause.needs_password():
+                    if _pause.needs_password():  # signs the marker, so the password itself
                         from prismor.runtime import unlock as _unlock
                         ok, msg = _unlock.verify(password)  # counts toward the lockout
                         if not ok:
                             raise PermissionError(msg)
+                    elif self._person_refused(body):
+                        return
                     rec = _pause.set_paused(reason="paused from the dashboard", password=password)
                 except PermissionError as exc:
-                    self._send_json({"error": str(exc)}, status=401)
+                    self._send_json({"error": str(exc), "needs_password": True}, status=401)
                     return
                 _pause.beat(agent="claude", state=rec)
             elif _pause.clear_paused():
@@ -1464,6 +1553,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             try:
                 body = json.loads(self.rfile.read(length)) if length else {}
                 from prismor.runtime.extensions import approve
+                if self._person_refused(body, "prismor extensions approve " + str(body.get("id") or "<id>")):
+                    return
                 ws_str = body.get("workspace")
                 workspace = Path(ws_str) if ws_str else (_SERVER_WORKSPACE or Path.cwd())
                 self._send_json({"ok": True, **approve(workspace, str(body.get("id") or ""))})
@@ -1496,6 +1587,10 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             try:
                 body = self._read_json_body()
                 if body.get("remove"):
+                    # Taking back a deny loosens nothing; any other removal does.
+                    gone = next((d for d in decisions.list_all() if d.get("id") == str(body["remove"])), {})
+                    if gone.get("action") != "deny" and self._person_refused(body):
+                        return
                     self._send_json({"ok": decisions.remove(str(body["remove"]))})
                     return
                 sid = str(body.get("scopeId") or "")
@@ -1509,6 +1604,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                             "This workspace is managed by your organization, so only Deny applies "
                             "here. Allow or Ask from the Prismor console instead.")}, status=403)
                         return
+                if body.get("action") != "deny" and self._person_refused(body):
+                    return
                 rec = decisions.add({**body, "scopeId": sid,
                                      "workspace": body.get("workspace") or str(_SERVER_WORKSPACE or "")})
                 self._send_json({"ok": True, "decision": rec})
@@ -1530,6 +1627,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 workspace = Path(ws_str) if ws_str else (_SERVER_WORKSPACE or Path.cwd())
                 scope = body.get("scope") or "agent"
                 action = body.get("action") or "deny"
+                if action != "deny" and self._person_refused(body):
+                    return
                 tool = body.get("tool") or ""
                 agent = body.get("agent") or None
                 lists = set_tool_policy(workspace, scope, tool, action, agent=agent)
@@ -1551,6 +1650,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 return
             try:
                 from prismor.runtime import mirror
+                if self._person_refused(body):
+                    return
                 ws_str = body.get("workspace")
                 workspace = Path(ws_str) if ws_str else (_SERVER_WORKSPACE or Path.cwd())
                 cfg = mirror.set_mirror_config(
@@ -1574,6 +1675,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 from prismor.runtime.suggestions import switches
                 from prismor.runtime.policy_engine import PolicyEngine
                 body = self._read_json_body()
+                if body.get("remove") and self._person_refused(body):
+                    return
                 workspace = _SERVER_WORKSPACE or Path.cwd()
                 rows = switches(workspace, PolicyEngine(workspace=workspace))
                 security_skills.apply(str(body.get("id") or ""), rows, remove=bool(body.get("remove")), workspace=workspace)
@@ -1611,6 +1714,9 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 if fields.get("mode") not in (None, "observe", "enforce"):
                     self._send_json({"error": "mode must be observe or enforce"}, status=400)
                     return
+                if ((fields.get("enabled") is False or fields.get("mode") == "observe" or "iam_profile" in fields)
+                        and self._person_refused(body)):
+                    return
                 # "device": every project on this computer. Without it only the
                 # folder the dashboard was started in.
                 save = set_agent_everywhere if body.get("scope") == "device" else upsert_agent
@@ -1636,6 +1742,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/policy/global":
             try:
                 body = self._read_json_body()
+                if self._person_refused(body):
+                    return
                 content = body.get("yaml", "")
                 result = write_policy_layer("global", content)
                 self._send_json(result, status=_policy_write_status(result))
@@ -1646,12 +1754,14 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/policy/project":
             try:
                 body = self._read_json_body()
+                if self._person_refused(body):
+                    return
                 content = body.get("yaml", "")
                 if project_policy_disables_floor(content):
                     from prismor.runtime import unlock
                     ok, msg = unlock.verify(str(body.get("password") or ""))
                     if not ok:
-                        self._send_json({"error": msg}, status=401)
+                        self._send_json({"error": msg, "needs_password": True}, status=401)
                         return
                 ws_str = body.get("workspace")
                 workspace = Path(ws_str) if ws_str else _SERVER_WORKSPACE
@@ -1676,6 +1786,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": False, "error": "workspace required"}, status=400)
                     return
                 action = str(body.get("action") or "")
+                if not (action == "add" and body.get("list") == "deny") and self._person_refused(body):
+                    return
                 if action == "set":
                     result = set_egress_option(workspace, str(body.get("field") or ""), body.get("value"))
                 elif action == "add":
@@ -1700,6 +1812,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/policy/rules":
             try:
                 body = self._read_json_body()
+                if self._person_refused(body):
+                    return
                 disabled = body.get("disabled", [])
                 ws_str = body.get("workspace")
                 workspace = Path(ws_str) if ws_str else _SERVER_WORKSPACE
@@ -1729,6 +1843,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             try:
                 body = self._read_json_body()
                 action = body.get("action", "")
+                if action != "resume" and self._person_refused(body):
+                    return
                 ws_str = body.get("workspace")
                 workspace = Path(ws_str) if ws_str else _SERVER_WORKSPACE
                 if not workspace:

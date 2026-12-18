@@ -194,6 +194,8 @@ def _run_skills(args) -> None:
         from prismor.runtime.skills_audit import resolve_skill
         try:
             target = resolve_skill(workspace, args.file)
+            # After the lookup, so a typo is an error, not a password prompt.
+            _confirm_person(f"prismor skills approve {args.file}", f"approve skill {args.file}")
             entry = approve_skill(workspace, target)
         except OSError as exc:
             print(mark("err", f"prismor skills approve: {exc}", sys.stderr), file=sys.stderr)
@@ -217,6 +219,7 @@ def _run_extensions(args) -> None:
     sub = getattr(args, "extensions_subcommand", None) or "list"
     as_json = getattr(args, "json", False)
     if sub == "approve":
+        _confirm_person(f"prismor extensions approve {args.ref}", f"approve extension {args.ref}")
         for eid in ext.approve(workspace, args.ref)["approved"]:
             print(mark("ok", f"approved: {eid}"))
     elif sub == "why":
@@ -270,6 +273,10 @@ def _run_memory(args) -> None:
     if sub == "status":
         print(format_trust_status(workspace))
         return
+
+    if sub in ("trust", "approve", "sign", "unsign"):
+        # Re-baselining is how a poisoned instruction file would be made to look clean.
+        _confirm_person(f"prismor memory {sub} {args.file}", f"{sub} {args.file}")
 
     if sub in ("trust", "approve"):
         file_path = Path(args.file)
@@ -4952,7 +4959,10 @@ def build_parser() -> argparse.ArgumentParser:
                           help="With --set-password: verify against your operating system "
                                "account password instead of storing a Prismor one")
     unlock_p.add_argument("--forget", action="store_true",
-                          help="Remove the unlock password entirely (self-edit stays blocked)")
+                          help="Remove the unlock password entirely (self-edit stays blocked); "
+                               "asks for it, or this computer's password")
+    unlock_p.add_argument("--reset-password", action="store_true", dest="reset_password",
+                          help="Forgot the unlock password? Replace it using this computer's password")
     unlock_p.add_argument("--harden", action="store_true",
                           help="Anchor the unlock key in a root- or admin-owned file (one sudo or UAC prompt) so nothing "
                                "running as you, an agent included, can replace the password")
@@ -7105,28 +7115,39 @@ def _pause_refusal(command: str, workspace: Path, floor: bool = False,
     return None
 
 
-def _confirm_public_share() -> str:
-    """A person, not an agent, must make a session public. Returns how they confirmed.
+def _confirm_person(command: str, purpose: str) -> str:
+    """A person, not an agent, must run ``command``. Returns how they confirmed.
 
-    The prismor-self-edit rule already blocks an agent running `--public` through
-    its hooks; this is the second wall. It needs a terminal (an agent's shell has
-    none) and the Prismor password when one is set. Without a password it goes
-    ahead but says plainly that it could not tell who was typing.
+    prismor-self-edit blocks an agent running it through its hooks; this is
+    the wall behind that, and the only one a wrapper can't step around. A pty
+    wrapper (`script -c`, `unbuffer`, `expect`) gives the agent a terminal,
+    and a script can clear its environment, but neither tells it the Prismor
+    password. Without a password, a terminal outside an agent is the best
+    available sign of a person, and it says so.
     """
     import getpass
     from prismor.runtime import unlock as _unlock
+    from prismor.runtime.agent_env import running_under_agent
 
     if not sys.stdin.isatty():
-        raise SystemExit("Public links need a person at the keyboard. Run it yourself in a terminal:\n"
-                         "  prismor session share --public")
+        raise SystemExit(f"This needs a person at the keyboard. Run it yourself in a terminal:\n  {command}")
     if _unlock.is_configured():
-        ok, msg = _unlock.verify(getpass.getpass("Prismor password (to make this session public): "))
+        ok, msg = _unlock.verify(getpass.getpass(f"Prismor password (to {purpose}): "))
         if not ok:
             raise SystemExit(msg)
         return "password"
+    if running_under_agent():
+        raise SystemExit("No Prismor password is set, so this can't tell you from the agent it runs under.\n"
+                         f"Run it in your own terminal:  {command}\n"
+                         "or set a password so you can confirm from here:  prismor unlock --set-password")
     print("! No Prismor password is set, so this can't confirm it's you and not an agent.")
-    print("  Set one so public links always ask:  prismor unlock --set-password")
+    print("  Set one so this always asks:  prismor unlock --set-password")
     return "no-password"
+
+
+def _confirm_public_share() -> str:
+    """A person, not an agent, must make a session public."""
+    return _confirm_person("prismor session share --public", "make this session public")
 
 
 def _session_share_cmd(args, workspace: Path) -> int:
@@ -7252,12 +7273,9 @@ def _approvals_cmd(args: Any) -> int:
         print(mark("ask", f"Usage: prismor approvals {args.action} <id>   (ids: prismor approvals)", sys.stderr),
               file=sys.stderr)
         return 2
-    if args.action == "approve" and not sys.stdin.isatty():
-        # An agent's shell tool has no terminal. This is the check that still
-        # holds inside an unlock window, where the self-edit rule is lifted.
-        print(mark("err", "prismor approvals approve must be run by you, in a terminal.", sys.stderr),
-              file=sys.stderr)
-        return 1
+    if args.action == "approve":
+        # Still holds inside an unlock window, where the self-edit rule is lifted.
+        _confirm_person(f"prismor approvals approve {args.id}", "approve a blocked call")
     for_s = 0
     if getattr(args, "for_", None):
         if args.action != "approve":
@@ -7342,18 +7360,45 @@ def _unlock_cmd(args, workspace: Path) -> int:
         print(_unlock_hardening_line())
         return 0
 
-    if getattr(args, "forget", False):
-        if _unlock.clear_password():
-            print("Unlock password removed. Prismor's own policy can now only be edited by hand.")
-            return 0
-        print("No unlock password was set.")
-        return 0
-
     # Every path below needs a person at the keyboard. Refuse rather than fall
     # back to an env var: an env var an agent can set is not a password.
     if not sys.stdin.isatty():
         print("prismor unlock needs a terminal — run it yourself, not through an agent.")
         return 1
+
+    if getattr(args, "forget", False):
+        # Removing it lets anyone set a new one, so it takes the current
+        # password, or this computer's when the current one is forgotten.
+        if not _unlock.is_configured():
+            print("No unlock password was set.")
+            return 0
+        pw = getpass.getpass("Prismor password (or this computer's password if you forgot it): ")
+        if not (_unlock.verify(pw)[0] or _unlock.verify_account_password(pw)[0]):
+            print("Neither password matched. Nothing changed.")
+            return 1
+        _unlock.clear_password()
+        print("Unlock password removed. Prismor's own policy can now only be edited by hand.")
+        return 0
+
+    if getattr(args, "reset_password", False):
+        if not _unlock.account_check_available():
+            print("This computer's password can't be checked here. Use: prismor unlock --forget, then --set-password")
+            return 1
+        account = getpass.getpass("This computer's password (the one sudo asks for): ")
+        first = getpass.getpass("New Prismor unlock password: ")
+        if first != getpass.getpass("Repeat it: "):
+            print("Those did not match. Nothing changed.")
+            return 1
+        try:
+            _unlock.reset_password(first, account)
+        except (PermissionError, ValueError) as exc:
+            print(f"{exc} Nothing changed.")
+            return 1
+        print("Reset.")
+        if _unlock.anchored_public_key() is not None:
+            print("Your unlock key is anchored; updating the anchor (sudo or UAC will ask)...")
+            return 0 if _do_harden(first) else 1
+        return 0
 
     if getattr(args, "set_password", False):
         system = bool(getattr(args, "system_password", False))
@@ -7371,7 +7416,15 @@ def _unlock_cmd(args, workspace: Path) -> int:
             current = getpass.getpass("Current Prismor unlock password: ")
             ok_cur, msg_cur = _unlock.verify(current)
             if not ok_cur:
-                print(f"{msg_cur} Nothing changed.")
+                print(f"{msg_cur} Nothing changed.  Forgot it? prismor unlock --reset-password")
+                return 1
+        elif _unlock.account_check_available() and not system:
+            # A first password proves nothing on its own: an agent that sets
+            # one first could approve its own blocks with it.
+            ok_acc, msg_acc = _unlock.verify_account_password(
+                getpass.getpass("This computer's password (the one sudo asks for): "))
+            if not ok_acc:
+                print(f"{msg_acc} Nothing changed.")
                 return 1
         try:
             if system:

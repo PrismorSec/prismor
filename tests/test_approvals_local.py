@@ -352,13 +352,13 @@ class TestHookApprovals(unittest.TestCase):
         approvals_local.decide(req["id"], approve=True)
 
         err = StringIO()
-        with patch.object(sys.stdin, "isatty", return_value=True), redirect_stderr(err):
+        with patch.object(runtime_cli, "_confirm_person"), redirect_stderr(err):
             rc = runtime_cli._approvals_cmd(argparse.Namespace(action="approve", id=req["id"]))
         self.assertEqual(rc, 1)
         self.assertIn(f"{req['id']} is already approved.", err.getvalue())
 
         err2 = StringIO()
-        with patch.object(sys.stdin, "isatty", return_value=True), redirect_stderr(err2):
+        with patch.object(runtime_cli, "_confirm_person"), redirect_stderr(err2):
             rc2 = runtime_cli._approvals_cmd(argparse.Namespace(action="approve", id="deadbeef"))
         self.assertEqual(rc2, 1)
         self.assertIn(str(approvals_local.path()), err2.getvalue())
@@ -457,7 +457,8 @@ class TestApproveForFlag(unittest.TestCase):
         from types import SimpleNamespace
         from prismor.runtime import cli
         args = SimpleNamespace(action=action, id=rid, for_=for_, all=False, json=False, since="all")
-        with patch("sys.stdin.isatty", return_value=True):
+        # The person check has its own tests (test_self_edit_memory.py).
+        with patch.object(cli, "_confirm_person"):
             return cli._approvals_cmd(args)
 
     def test_for_needs_approve_and_a_sane_duration(self):
