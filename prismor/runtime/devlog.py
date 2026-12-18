@@ -42,6 +42,11 @@ def _is_write(c: Dict[str, Any]) -> bool:
     return c["tool"] in _WRITE_TOOLS or c.get("type") == "file_write"
 
 
+def _is_shell(c: Dict[str, Any]) -> bool:
+    """Claude's Bash, or any agent's call the hook typed `shell`."""
+    return c["tool"] == "Bash" or c.get("type") == "shell"
+
+
 _PATCH_HEAD = re.compile(r"^\*\*\* (Add|Update|Delete) File: (.+?)\s*$")
 _DELETED = "@@ deleted"  # a diff that removed the file; its old text was never recorded
 
@@ -248,12 +253,47 @@ def _call_id(meta: Dict[str, Any]) -> str:
     return str(meta.get("callId") or raw.get("callId") or raw.get("tool_use_id") or "")
 
 
+_AG_CHILD = re.compile(r'"conversationId":\s*"([0-9a-f-]{8,64})"')
+
+
+def antigravity_input(hook: Any) -> Optional[Dict[str, Any]]:
+    """An Antigravity hook payload's arguments under Claude's names, which is
+    what the diffs and command lists here read. None for any other payload."""
+    call = hook.get("toolCall") if isinstance(hook, dict) else None
+    args = call.get("args") if isinstance(call, dict) else None
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return None
+    if not isinstance(args, dict):
+        return None
+    out = dict(args)
+    if args.get("CommandLine"):
+        out["command"] = args["CommandLine"]
+    chunks = args.get("Edits") or args.get("ReplacementChunks")
+    if not isinstance(chunks, list):
+        chunks = [args] if "Replacement" in args or "ReplacementContent" in args else []
+    content = args.get("Content", args.get("CodeContent"))
+    if chunks:
+        out["edits"] = [{"old_string": c.get("Target") or c.get("TargetContent") or "",
+                         "new_string": c.get("Replacement") or c.get("ReplacementContent") or ""}
+                        for c in chunks if isinstance(c, dict)]
+    elif content is not None:
+        out["content"] = content
+    return out
+
+
 def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     calls, prompts, results = [], [], {}
+    links: Dict[str, Any] = {}
+    ag_calls: List[Tuple[Any, Any]] = []  # (epoch, step) per call; Antigravity has no call id
+    ag_results: List[Dict[str, Any]] = []
     # A session with no transcript (an SDK or a replayed hook) still has its
     # blocks: the findings a call raised, keyed by its position in the whole
     # session. Reading only the events said "0 denied" for a blocked session.
-    from prismor.runtime.store import _enforced
+    from prismor.runtime.replies import antigravity_outcome, pair_antigravity
+    from prismor.runtime.store import _enforced, _epoch_of
     blocked: Dict[int, str] = {}
     for idx, title, enr in conn.execute(
             "SELECT event_index, title, enrichment_json FROM findings WHERE session_id = ?", (session_id,)):
@@ -270,10 +310,15 @@ def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[s
         if agent_event not in ("PreToolUse", "PostToolUse", "UserPromptSubmit"):
             continue
         try:
-            meta = (json.loads(raw or "{}").get("metadata") or {})
+            event = json.loads(raw or "{}")
         except ValueError:
-            meta = {}
+            event = {}
+        meta = event.get("metadata") or {}
         if agent_event == "PostToolUse":
+            outcome = antigravity_outcome(event)
+            if outcome:
+                ag_results.append(outcome)
+                continue
             # Agents whose post hook carries the output (OpenCode's plugin)
             # report outcomes too; pair it with its call by id.
             _raw = meta.get("raw") if isinstance(meta.get("raw"), dict) else {}
@@ -284,8 +329,13 @@ def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[s
         if typ == "prompt":
             prompts.append({"ts": ts, "text": str((meta.get("raw") or {}).get("prompt") or "")[:2000]})
             continue
-        inp = (meta.get("raw") or {}).get("tool_input") or {}
+        hook = meta.get("raw") if isinstance(meta.get("raw"), dict) else {}
+        inp = hook.get("tool_input") or antigravity_input(hook) or {}
         tool = str(meta.get("tool_name") or typ)
+        ag_calls.append((_epoch_of(ts), hook.get("stepIdx")))
+        root = str(hook.get("rootConversationId") or "")  # the conversation that started this one
+        if root and root != session_id:
+            links["spawned_from"] = {"session": root, "title": ""}
         calls.append({"id": _call_id(meta), "ts": ts, "tool": tool, "type": typ, "input": inp if isinstance(inp, dict) else {},
                       "detail": " ".join(str(cmd or path or url or "").split())[:400],
                       "error": blocked.get(rn, ""), "denied": rn in blocked})
@@ -299,7 +349,23 @@ def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[s
         hit = _OUTPUT_FAIL.search(body) if ran else None
         if hit:
             call["error"] = body[hit.start():]
-    return calls, {"branch": "", "prompts": prompts, "outcomes": bool(results)}
+    pairs = pair_antigravity(ag_calls, [(o["at"], o["step"]) for o in ag_results])
+    for i, n in pairs.items():  # oldest first: a background command's finish replaces its start
+        call, o = calls[n], ag_results[i]
+        if call["denied"]:
+            continue
+        shell = call["type"] == "shell"
+        hit = _OUTPUT_FAIL.search(o["output"]) if shell and not _only_reads(call["detail"]) else None
+        call["result"] = o["output"]
+        kid = _AG_CHILD.search(o["output"]) if call["type"] == "subagent_spawn" else None
+        if kid:
+            links.setdefault("spawned", []).append(
+                {"session": kid.group(1), "title": str(call["input"].get("Role") or "")[:200]})
+        call["error"] = (o["output"] or "error" if o["failed"]
+                         else f"Exit code {o['exit_code']}\n{o['output']}" if shell and o["exit_code"]
+                         else o["output"][hit.start():] if hit else "")
+    return calls, {"branch": "", "prompts": prompts, "outcomes": bool(results or pairs),
+                   **({"lineage": links} if links else {})}
 
 
 def session_calls(session_id: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -404,7 +470,7 @@ def _call_diff(call: Dict[str, Any], result: Any = None) -> List[str]:
     if isinstance(result, dict) and result.get("type") == "create":
         return ["@@ new file"] + ["+" + l for l in str(result.get("content") or "").splitlines()]
     lines = _diff(_edit_pairs(call))
-    if call["tool"] in ("Write", "NotebookEdit") and lines:
+    if call["tool"] in ("Write", "NotebookEdit", "write_file", "write_to_file") and lines:
         # an overwrite: what it replaced was never recorded
         lines = [_OLD_UNKNOWN] + (lines[1:] if lines[0] == "@@" else lines)
     return lines
@@ -506,14 +572,14 @@ def changes(session_id: str) -> Dict[str, Any]:
                 f = path[len(root):] if root != "/" and path.startswith(root) else path
                 files[f] += 1
                 diffs[f] += diff
-        elif c["tool"] == "Bash" and not c["error"]:
+        elif _is_shell(c) and not c["error"]:
             for path, diff in _shell_write_diffs(str(c["input"].get("command") or ""), meta.get("cwd")):
                 f = path[len(root):] if root != "/" and path.startswith(root) else path
                 files[f] += 1
                 diffs[f] += diff
     commands: List[str] = []
     for c in calls:
-        if c["tool"] == "Bash" and not c["error"] and c["detail"] not in commands:
+        if _is_shell(c) and not c["error"] and c["detail"] not in commands:
             commands.append(c["detail"])
     asks = [p["text"].strip().splitlines()[0][:200] for p in meta.get("prompts", []) if p["text"].strip()]
     md = ["## Summary", *([f"- {a}" for a in asks[:8]] or ["- (no prompts recorded)"]),
@@ -521,7 +587,7 @@ def changes(session_id: str) -> Dict[str, Any]:
           *([f"- `{f}` (+{_diff_stats(diffs[f])['added']} −{_removed(_diff_stats(diffs[f]))})"
              for f, _ in files.most_common()] or ["- none"])]
     tests = list(dict.fromkeys(filter(None, (_runs_tests(str(c["input"].get("command") or c["detail"]))
-                                             for c in calls if c["tool"] == "Bash" and not c["error"]))))
+                                             for c in calls if _is_shell(c) and not c["error"]))))
     if tests:
         md += ["", "## Tested with", *[f"- `{t[:160]}`" for t in tests[-5:]]]
     return _redact({"sessionId": session_id, "branch": meta.get("branch", ""),

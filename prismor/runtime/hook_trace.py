@@ -96,6 +96,11 @@ def parent_session(agent: str, payload: Dict[str, Any]) -> Optional[str]:
         link = ag_swarm_link(payload)  # a /swarm worker: its coordinator
         if link:
             return link[0]
+        # An invoke_subagent child names the conversation at the top of the
+        # tree, so a nested child points there, not at the one between.
+        root = str(payload.get("rootConversationId") or "")
+        if root and root != str(payload.get("conversationId") or root):
+            return root
     if agent == "codex":
         try:
             with open(str(payload.get("transcript_path") or ""), encoding="utf-8") as fh:

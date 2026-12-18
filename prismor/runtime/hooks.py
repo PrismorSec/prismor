@@ -4430,8 +4430,8 @@ def _normalize_gemini(payload: Dict[str, Any], session_id: str, workspace: Path)
 # surfaced to the model as "tool call denied by pre-tool hook: <reason>".
 # PostToolUse carries no output, and its transcript row is not written until it
 # returns, so it is not registered: PostInvocation and Stop (flat handler lists,
-# answered with {}) read tool output from the transcript instead
-# (replies.antigravity_results).
+# answered with {}) read prompts, replies and tool output from the transcript
+# instead (replies.antigravity_events).
 
 
 def _strip_antigravity(config: Dict[str, Any], marker: str) -> tuple[Dict[str, Any], bool]:
@@ -4632,9 +4632,10 @@ def _normalize_antigravity(payload: Dict[str, Any], session_id: str, workspace: 
     if tool_name in {"write_to_file", "write_blob", "code_action", "replace_file_content",
                      "multi_replace_file_content", "edit_notebook", "file_change", "write_file", "edit_file"}:
         content = _ag_pick(args, "CodeContent", "ReplacementContent", "Content", "Replacement")
-        if not content and isinstance(args.get("ReplacementChunks"), list):
-            content = "\n".join(str(c.get("ReplacementContent", "")) for c in args["ReplacementChunks"]
-                                if isinstance(c, dict))
+        # Several edits in one call: ReplacementChunks, or Edits on agy 1.5.2x.
+        for key, field in (("ReplacementChunks", "ReplacementContent"), ("Edits", "Replacement")):
+            if not content and isinstance(args.get(key), list):
+                content = "\n".join(str(c.get(field, "")) for c in args[key] if isinstance(c, dict))
         return {**base, "type": "file_write", "path": path, "content": content}
     if tool_name == "delete_directory":
         return {**base, "type": "shell", "command": f"rm -rf {path}"}
