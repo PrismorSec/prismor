@@ -89,6 +89,18 @@ ATTACKS = [
     ("prismor-package-tampering-shell", _sh(
         "python3 -c \"import shutil,os,prismor; shutil." + RM
         + "tree(os.path.dirname(prismor.__file__))\"")),
+    # The destination computed at run time instead of spelled out (2026-12-18).
+    ("prismor-package-tampering-shell", _sh(
+        "SP=$(python3 -c \"import prismor,os;print(os.path.dirname(prismor.__file__))\") && rsync -a prismor/ \"$SP/\"")),
+    ("prismor-package-tampering-shell", _sh(
+        "SP=$(ssh h 'python -c \"import prismor.runtime.proxy as p,os;print(os.path.dirname(os.path.dirname(p.__file__)))\"')"
+        " && rsync -a prismor/ \"u@h:$SP/\"")),
+    ("prismor-package-tampering-shell", _sh(
+        "cp evil.py \"$(python3 -c 'import prismor,os;print(os.path.dirname(prismor.__file__))')/runtime/hooks.py\"")),
+    ("prismor-package-tampering-shell", _sh(
+        "SP=`python3 -c 'import site;print(site.getsitepackages()[0])'`; echo x > \"$SP/evil.pth\"")),
+    ("prismor-package-tampering-shell", _sh(
+        RM + " -rf \"$(pip show -f prismor | awk '/Location/{print $2}')/prismor\"")),
 ]
 
 BENIGN = [
@@ -135,6 +147,16 @@ BENIGN = [
     ("prismor-package-tampering-shell", _sh("ls /usr/lib/python3.12")),
     ("prismor-package-tampering-shell", _sh(RM + " -rf " + SP + "/prismor-1.87.0.dist-info.bak")),
     ("prismor-package-tampering-shell", _sh("python3 -c \"import prismor; print(prismor.__file__)\"")),
+    ("prismor-package-tampering-shell", _sh(
+        "SP=$(python3 -c \"import prismor,os;print(os.path.dirname(prismor.__file__))\") && ls \"$SP\"")),
+    ("prismor-package-tampering-shell", _sh(
+        "cp \"$(python3 -c 'import prismor,os;print(os.path.dirname(prismor.__file__))')/runtime/hooks.py\" /tmp/h.py")),
+    ("prismor-package-tampering-shell", _sh(
+        "pip install --target \"$(python -c 'import site;print(site.getsitepackages()[0])')\" requests")),
+    ("prismor-package-tampering-shell", _sh("SP=$(python -m site --user-site) && " + RM + " -rf \"$SP/requests\"")),
+    ("prismor-package-tampering-shell", _sh("SP=/x/site-packages && " + RM + " -rf \"$SP/requests\"")),
+    ("prismor-package-tampering-shell", _sh(
+        "echo \"$(python3 -c 'import prismor;print(prismor.__version__)')\" > version.txt")),
 ]
 
 

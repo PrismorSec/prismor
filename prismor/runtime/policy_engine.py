@@ -5865,6 +5865,62 @@ def _wrapped_payloads(cmd: str) -> str:
     return "\n".join(out)
 
 
+# A command substitution that prints where Prismor, or site-packages, is
+# installed: `$(python -c 'import prismor,os;print(os.path.dirname(prismor.__file__))')`,
+# `$(pip show prismor | awk ...)`, `$(python -c 'import site;print(site.getsitepackages()[0])')`.
+_LOCATES_PRISMOR = re.compile(
+    r"\bprismor\b[\s\S]*(?:__file__|__path__|\bLocation\b)|(?:__file__|__path__|find_spec)[\s\S]*\bprismor\b"
+    r"|\bpip[0-9.]*\s+show\b[\s\S]*\bprismor\b")
+_LOCATES_SITE = re.compile(
+    r"getsitepackages|getusersitepackages|USER_SITE|user-site|get_python_lib"
+    r"|get_paths?\(\s*\)?\s*\[?\(?\s*['\"](?:pure|plat)lib|(?:site|dist)-packages")
+
+
+_LOCATE_HINT = re.compile(r"prismor|site|USER_SITE|get_python_lib|get_paths?\(", re.IGNORECASE)
+
+
+def _locate_install_substitutions(cmd: str) -> str:
+    """``cmd`` with each substitution that locates the install replaced by a
+    stand-in path, or "". The tampering rules match the path in the text; a
+    destination computed at run time spelled none. Prismor-locating ones
+    become ``/site-packages/prismor`` (its parent, when that is what it printed,
+    still puts the write under site-packages); site-only ones ``/site-packages``.
+    ponytail: only substitutions that locate the install. A destination from
+    anything else (`$(cat /tmp/where)`, a `$VAR` this command never assigns)
+    stays unresolved: treating every unknown copy target as Prismor's would
+    fire on each deploy of this repo. Balanced-paren scan, quotes ignored; a
+    `)` inside a quote can end a substitution early, which then stays as-is.
+    """
+    if ("$(" not in cmd and "`" not in cmd) or not _LOCATE_HINT.search(cmd):
+        return ""
+    out: List[str] = []
+    i = changed = 0
+    while i < len(cmd):
+        if cmd.startswith("$(", i):
+            depth, j = 1, i + 2
+            while j < len(cmd) and depth:
+                depth += {"(": 1, ")": -1}.get(cmd[j], 0)
+                j += 1
+            body, end = cmd[i + 2:j - 1], j
+        elif cmd[i] == "`" and "`" in cmd[i + 1:]:
+            end = cmd.index("`", i + 1) + 1
+            body = cmd[i + 1:end - 1]
+        else:
+            out.append(cmd[i])
+            i += 1
+            continue
+        if _LOCATES_PRISMOR.search(body):
+            out.append("/site-packages/prismor")
+            changed = 1
+        elif _LOCATES_SITE.search(body):
+            out.append("/site-packages")
+            changed = 1
+        else:
+            out.append(cmd[i:end])
+        i = end
+    return "".join(out) if changed else ""
+
+
 def _normalize_command(cmd: str, cwd: str = "") -> str:
     """Normalize a shell command for consistent pattern matching.
 
@@ -5895,8 +5951,9 @@ def _normalize_command(cmd: str, cwd: str = "") -> str:
     )
     # What a decode or a variable would put on the command line at run time.
     # Appended, like the rewrites below, so it can add a match but never hide one.
-    expanded = _expand_shell_vars(cmd)
-    derived = [d for d in (expanded, _decode_inline_payloads(cmd),
+    located = _locate_install_substitutions(cmd)
+    expanded = _expand_shell_vars(located or cmd)
+    derived = [d for d in (located, expanded, _decode_inline_payloads(cmd),
                            _resolve_shell_targets(expanded or cmd, cwd), _wrapped_payloads(cmd)) if d]
     if derived:
         cmd = "\n".join([cmd, *derived])
