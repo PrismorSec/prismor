@@ -4959,7 +4959,10 @@ def build_parser() -> argparse.ArgumentParser:
                           help="With --set-password: verify against your operating system "
                                "account password instead of storing a Prismor one")
     unlock_p.add_argument("--forget", action="store_true",
-                          help="Remove the unlock password entirely (self-edit stays blocked)")
+                          help="Remove the unlock password entirely (self-edit stays blocked); "
+                               "asks for it, or this computer's password")
+    unlock_p.add_argument("--reset-password", action="store_true", dest="reset_password",
+                          help="Forgot the unlock password? Replace it using this computer's password")
     unlock_p.add_argument("--harden", action="store_true",
                           help="Anchor the unlock key in a root- or admin-owned file (one sudo or UAC prompt) so nothing "
                                "running as you, an agent included, can replace the password")
@@ -7357,18 +7360,45 @@ def _unlock_cmd(args, workspace: Path) -> int:
         print(_unlock_hardening_line())
         return 0
 
-    if getattr(args, "forget", False):
-        if _unlock.clear_password():
-            print("Unlock password removed. Prismor's own policy can now only be edited by hand.")
-            return 0
-        print("No unlock password was set.")
-        return 0
-
     # Every path below needs a person at the keyboard. Refuse rather than fall
     # back to an env var: an env var an agent can set is not a password.
     if not sys.stdin.isatty():
         print("prismor unlock needs a terminal — run it yourself, not through an agent.")
         return 1
+
+    if getattr(args, "forget", False):
+        # Removing it lets anyone set a new one, so it takes the current
+        # password, or this computer's when the current one is forgotten.
+        if not _unlock.is_configured():
+            print("No unlock password was set.")
+            return 0
+        pw = getpass.getpass("Prismor password (or this computer's password if you forgot it): ")
+        if not (_unlock.verify(pw)[0] or _unlock.verify_account_password(pw)[0]):
+            print("Neither password matched. Nothing changed.")
+            return 1
+        _unlock.clear_password()
+        print("Unlock password removed. Prismor's own policy can now only be edited by hand.")
+        return 0
+
+    if getattr(args, "reset_password", False):
+        if not _unlock.account_check_available():
+            print("This computer's password can't be checked here. Use: prismor unlock --forget, then --set-password")
+            return 1
+        account = getpass.getpass("This computer's password (the one sudo asks for): ")
+        first = getpass.getpass("New Prismor unlock password: ")
+        if first != getpass.getpass("Repeat it: "):
+            print("Those did not match. Nothing changed.")
+            return 1
+        try:
+            _unlock.reset_password(first, account)
+        except (PermissionError, ValueError) as exc:
+            print(f"{exc} Nothing changed.")
+            return 1
+        print("Reset.")
+        if _unlock.anchored_public_key() is not None:
+            print("Your unlock key is anchored; updating the anchor (sudo or UAC will ask)...")
+            return 0 if _do_harden(first) else 1
+        return 0
 
     if getattr(args, "set_password", False):
         system = bool(getattr(args, "system_password", False))
@@ -7386,7 +7416,15 @@ def _unlock_cmd(args, workspace: Path) -> int:
             current = getpass.getpass("Current Prismor unlock password: ")
             ok_cur, msg_cur = _unlock.verify(current)
             if not ok_cur:
-                print(f"{msg_cur} Nothing changed.")
+                print(f"{msg_cur} Nothing changed.  Forgot it? prismor unlock --reset-password")
+                return 1
+        elif _unlock.account_check_available() and not system:
+            # A first password proves nothing on its own: an agent that sets
+            # one first could approve its own blocks with it.
+            ok_acc, msg_acc = _unlock.verify_account_password(
+                getpass.getpass("This computer's password (the one sudo asks for): "))
+            if not ok_acc:
+                print(f"{msg_acc} Nothing changed.")
                 return 1
         try:
             if system:

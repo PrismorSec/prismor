@@ -2418,6 +2418,12 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .rt-dot.off { background: #d97706; }
   .upgrade-btn.rt-appr { color: var(--tone-warn-fg); background: var(--tone-warn-bg); border-color: transparent; font-weight: 600; }
   .confirm-modal { max-width: 440px; }
+  /* Asked from inside other dialogs (the password prompt over Approvals): keep it on top. */
+  #confirmOverlay { z-index: 310; }
+  .confirm-inner #confirmPw:not([hidden]), .confirm-inner #confirmPw2:not([hidden]) { display: block; width: 100%; box-sizing: border-box; }
+  .confirm-inner #confirmPw2 { margin-top: 8px; }
+  .confirm-inner #confirmForgot:not([hidden]) { display: block; }
+  .confirm-inner #confirmForgot { margin-top: 8px; padding: 0; border: 0; background: none; font-size: 12px; text-decoration: underline; }
   .confirm-inner { padding: 22px 24px 18px; }
   .confirm-inner h3 { font-size: 16px; font-weight: 600; color: var(--ink); }
   .confirm-inner p { margin-top: 8px; font-size: 13px; line-height: 1.55; color: var(--ink-2); white-space: pre-line; }
@@ -5135,6 +5141,8 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
       <h3 id="confirmTitle"></h3>
       <p id="confirmBody"></p>
       <input id="confirmPw" type="password" class="finput" autocomplete="current-password" placeholder="Unlock password" hidden />
+      <input id="confirmPw2" type="password" class="finput" autocomplete="current-password" hidden />
+      <button class="btn-ghost" id="confirmForgot" hidden>Forgot your Prismor password?</button>
       <div class="confirm-actions">
         <button class="btn-ghost" id="confirmCancel">Cancel</button>
         <button class="btn-primary" id="confirmOk">Continue</button>
@@ -6434,9 +6442,9 @@ function allowAddForm() {
 }
 async function allowPost(body) {
   try {
-    const res = await fetch('/api/allow-rules', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-    const out = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(out.error || res.statusText);
+    const r = await approvePost('/api/allow-rules', body);
+    if (!r) return false;
+    if (!r.res.ok) throw new Error(r.d.error || r.res.statusText);
     return true;
   } catch (e) { alert('Not changed: ' + e.message); return false; }
   finally { loadAllowRules(); }
@@ -6462,10 +6470,8 @@ async function allowAct(action, i, project) {
     : 'Limit this rule to ' + project + '? Other projects will ask again. This cannot be widened again here.';
   if (!(await askConfirm(ask.replace('? ', '?\n') + '\n' + r.agent + ': ' + r.rule + '\n\nRestart the agent to apply it.', {ask: 'Always ask', off: 'Turn off', on: 'Turn on'}[action] || 'Limit'))) return;
   try {
-    const res = await fetch('/api/allow-rules', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({action, ids: r.ids || [r.id], project: project || ''})});
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || res.statusText);
+    const out = await approvePost('/api/allow-rules', {action, ids: r.ids || [r.id], project: project || ''});
+    if (out && !out.res.ok) throw new Error(out.d.error || out.res.statusText);
   } catch (e) { alert('Not changed: ' + e.message); }
   loadAllowRules();
 }
@@ -6652,8 +6658,7 @@ function renderExtEvents(d) {
 }
 async function extApprove(id) {
   try {
-    const r = await approvePost('/api/extensions/approve', {id: id, workspace: _serverWorkspace || undefined},
-      'Mark this extension reviewed?', 'Mark reviewed');
+    const r = await approvePost('/api/extensions/approve', {id: id, workspace: _serverWorkspace || undefined});
     if (!r) return;
     if (!r.res.ok) throw new Error(r.d.error || 'HTTP ' + r.res.status);
     toast('Marked reviewed');
@@ -7910,6 +7915,8 @@ async function apiFetch(url, opts) {
   } finally {
     if (timer) clearTimeout(timer);
   }
+  res = await personRetry(res, url, fetchOpts);
+  if (!res) throw new Error('Cancelled');
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error || `HTTP ${res.status}`);
@@ -10569,11 +10576,18 @@ document.querySelectorAll('.tab-btn').forEach(t => t.addEventListener('click', (
 
 // ── askConfirm: a styled, non-blocking replacement for window.confirm ─────
 // First line is the question, the rest the explanation. Resolves true/false,
-// or with {password: true} the typed password (false on cancel).
+// or with {password: true} the typed password (false on cancel). With
+// {password2: 'placeholder'} a second field too, resolving [first, second];
+// with {forgot: true} a "Forgot" link that resolves ASK_FORGOT.
+const ASK_FORGOT = Symbol('forgot');
 function askConfirm(message, okLabel, opts) {
-  const pw = document.getElementById('confirmPw');
-  const wantPw = !!(opts && opts.password);
-  pw.hidden = !wantPw; pw.value = '';
+  const pw = document.getElementById('confirmPw'), pw2 = document.getElementById('confirmPw2');
+  const forgot = document.getElementById('confirmForgot');
+  const wantPw = !!(opts && opts.password), wantPw2 = !!(opts && opts.password2);
+  pw.hidden = !wantPw; pw.value = ''; pw.placeholder = (opts && opts.placeholder) || 'Unlock password';
+  pw.autocomplete = wantPw2 ? 'new-password' : 'current-password';
+  pw2.hidden = !wantPw2; pw2.value = ''; pw2.placeholder = wantPw2 ? opts.password2 : '';
+  forgot.hidden = !(opts && opts.forgot);
   const [title, ...rest] = String(message).split('\n');
   const ov = document.getElementById('confirmOverlay');
   document.getElementById('confirmTitle').textContent = title;
@@ -10584,10 +10598,11 @@ function askConfirm(message, okLabel, opts) {
   const prev = document.activeElement;
   ov.classList.add('open'); (wantPw ? pw : cancel).focus();
   return new Promise(resolve => {
-    const done = v => { ov.classList.remove('open'); document.removeEventListener('keydown', key, true); ok.onclick = cancel.onclick = ov.onclick = null; prev?.focus?.(); resolve(v); };
+    const done = v => { ov.classList.remove('open'); document.removeEventListener('keydown', key, true); ok.onclick = cancel.onclick = ov.onclick = forgot.onclick = null; prev?.focus?.(); resolve(v); };
     const key = e => { if (e.key === 'Escape') { e.stopPropagation(); done(false); }
-                       else if (wantPw && e.key === 'Enter' && e.target === pw) ok.click(); };
-    ok.onclick = () => done(wantPw ? pw.value : true); cancel.onclick = () => done(false);
+                       else if (wantPw && e.key === 'Enter' && (e.target === pw || e.target === pw2)) ok.click(); };
+    ok.onclick = () => done(wantPw2 ? [pw.value, pw2.value] : wantPw ? pw.value : true); cancel.onclick = () => done(false);
+    forgot.onclick = () => done(ASK_FORGOT);
     ov.onclick = e => { if (e.target === ov) done(false); };
     document.addEventListener('keydown', key, true);
   });
@@ -10674,26 +10689,54 @@ async function apprDenyAll() {
   toast(done === ids.length ? 'Denied ' + done : 'Denied ' + done + ' of ' + ids.length + (bad && bad.err ? ': ' + bad.err : ''), done !== ids.length);
   loadApprovals();
 }
-// Approving takes the unlock password: a local script can reach this server,
-// and the password is what tells a person from an agent. The server answers a
-// right one with a 30-minute cookie, so it is asked for only when the server
-// says so. Resolves {res, d}, or null when the person cancels.
-async function approvePost(url, body, question, okLabel) {
-  const post = b => fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(b)})
-    .then(async res => ({res, d: await res.json().catch(() => ({}))}));
-  let r = await post(body);
-  while (r.res.status === 401 && r.d.needs_password) {
-    const password = await askConfirm(question + '\n' + (body.password ? r.d.error + ' ' : '')
-      + 'Enter your Prismor unlock password to confirm it is you, not an agent. It is not asked again for 30 minutes.',
-      okLabel, {password: true});
-    if (password === false) return null;
-    r = await post(body = {...body, password});
+// Approvals and every change that can loosen policy take the Prismor
+// password: any local script can reach this server, and the password is what
+// tells a person from an agent. The server answers 401 needs_password (ask
+// for it) or needs_password_set (none yet: create one, which takes this
+// computer's password). A right password is good for 30 minutes, held in an
+// HttpOnly cookie. Resolves the final response, or null on cancel.
+async function personRetry(res, url, opts) {
+  let d = await res.clone().json().catch(() => ({}));
+  while (res.status === 401 && (d.needs_password || d.needs_password_set) && typeof opts.body === 'string') {
+    const password = await askPersonPassword(d);
+    if (password === null) return null;
+    opts = {...opts, signal: undefined, body: JSON.stringify({...JSON.parse(opts.body), password})};
+    res = await fetch(url, opts);
+    d = await res.clone().json().catch(() => ({}));
   }
-  return r;
+  return res;
+}
+async function askPersonPassword(d) {
+  let create = !!d.needs_password_set, note = create ? '' : d.error || '';
+  for (;;) {
+    if (!create) {
+      const pw = await askConfirm('Enter your Prismor password\n' + (/^Enter/.test(note) ? '' : note + '\n')
+        + 'This change can let an agent do more, so Prismor checks it is you. It is not asked again for 30 minutes.',
+        'Continue', {password: true, forgot: true});
+      if (pw === ASK_FORGOT) { create = true; note = ''; continue; }
+      return pw === false ? null : pw;
+    }
+    const ans = await askConfirm((d.needs_password_set ? 'Create a Prismor password' : 'Reset your Prismor password') + '\n'
+      + (note ? note + '\n' : '') + 'Prismor asks for it before approving a block or loosening a policy, so an agent '
+      + "can't do either alone. Confirm with this computer's password (the one sudo asks for).",
+      d.needs_password_set ? 'Create' : 'Reset',
+      {password: true, placeholder: 'New Prismor password (8+ characters)', password2: "This computer's password"});
+    if (ans === false) return null;
+    const res = await fetch('/api/unlock/password', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({password: ans[0], account_password: ans[1]})});
+    const out = await res.json().catch(() => ({}));
+    if (res.ok) { toast(out.note || 'Prismor password set', !!out.note); return ans[0]; }
+    note = out.error || ('HTTP ' + res.status);
+  }
+}
+async function approvePost(url, body) {
+  const opts = {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
+  const res = await personRetry(await fetch(url, opts), url, opts);
+  return res && {res, d: await res.json().catch(() => ({}))};
 }
 async function decideApproval(id, approve, forSeconds) {
   try {
-    const r = await approvePost('/api/approvals', {id, approve, for_seconds: forSeconds || 0}, 'Approve this call?', 'Approve');
+    const r = await approvePost('/api/approvals', {id, approve, for_seconds: forSeconds || 0});
     if (!r) return;
     const {res, d} = r;
     if (!res.ok) { toast(d.error || ('HTTP ' + res.status), true); return; }
