@@ -121,7 +121,7 @@ def _connect():
         conn.execute("CREATE TABLE token_usage (session_id TEXT, ts TEXT, model TEXT, input_tokens INTEGER,"
                      " output_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER,"
                      " cache_1h_tokens INTEGER, reported_cost_usd REAL, agent TEXT, subject TEXT,"
-                     " latency_ms INTEGER)")
+                     " latency_ms INTEGER, tier TEXT, reasoning_tokens INTEGER)")
     if conn is not None:
         conn.row_factory = sqlite3.Row
     return conn
@@ -145,7 +145,7 @@ def spend(conn: Any, scope: str, value: str, since: Optional[str]) -> float:
     sql = ("SELECT model, COALESCE(input_tokens,0) AS input, COALESCE(output_tokens,0) AS output,"
            " COALESCE(cache_read_tokens,0) AS cache_read,"
            " COALESCE(cache_creation_tokens,0) - COALESCE(cache_1h_tokens,0) AS cache_5m,"
-           " COALESCE(cache_1h_tokens,0) AS cache_1h, reported_cost_usd AS reported"
+           " COALESCE(cache_1h_tokens,0) AS cache_1h, reported_cost_usd AS reported, tier"
            " FROM token_usage WHERE " + " AND ".join(where))  # nosec B608 - fixed column names only
     rates: Dict[str, Dict[str, Any]] = {}
     total = 0.0
@@ -279,7 +279,7 @@ def summary(budgets: Optional[List[Dict[str, Any]]], days: int = 30) -> Dict[str
                 "SELECT ts, model, COALESCE(input_tokens,0) AS input, COALESCE(output_tokens,0) AS output,"
                 " COALESCE(cache_read_tokens,0) AS cache_read,"
                 " COALESCE(cache_creation_tokens,0) - COALESCE(cache_1h_tokens,0) AS cache_5m,"
-                " COALESCE(cache_1h_tokens,0) AS cache_1h, reported_cost_usd AS reported, latency_ms"
+                " COALESCE(cache_1h_tokens,0) AS cache_1h, reported_cost_usd AS reported, tier, latency_ms"
                 " FROM token_usage WHERE ts >= ?", (since.isoformat(),)):
             model = r["model"] or "unknown"
             if r["reported"] is not None:

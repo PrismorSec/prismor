@@ -819,7 +819,8 @@ def read_session_events_since(workspace: Path, session_id: str) -> SessionEvents
 # the constraint via CREATE TABLE.
 _EXPECTED_COLUMNS: Dict[str, List[tuple]] = {
     "token_usage": [("cache_1h_tokens", "INTEGER DEFAULT 0"), ("reported_cost_usd", "REAL"),
-                    ("agent", "TEXT"), ("subject", "TEXT"), ("latency_ms", "INTEGER")],
+                    ("agent", "TEXT"), ("subject", "TEXT"), ("latency_ms", "INTEGER"),
+                    ("tier", "TEXT"), ("reasoning_tokens", "INTEGER DEFAULT 0")],
     "sessions": [
         ("session_id", "TEXT"), ("agent", "TEXT"), ("agent_name", "TEXT"),
         ("source", "TEXT"), ("workspace_path", "TEXT"), ("repo_url", "TEXT"),
@@ -1050,7 +1051,9 @@ def initialize_database(workspace: Path) -> Path:
                 reported_cost_usd REAL,
                 agent TEXT,
                 subject TEXT,
-                latency_ms INTEGER
+                latency_ms INTEGER,
+                tier TEXT,
+                reasoning_tokens INTEGER DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS tool_output_size (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3808,10 +3811,12 @@ _TOKEN_UPSERT = """
     INSERT INTO token_usage (
         message_id, session_id, workspace_path, ts, model,
         input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_1h_tokens,
-        reported_cost_usd, agent, subject, latency_ms
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        reported_cost_usd, agent, subject, latency_ms, tier, reasoning_tokens
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(message_id) DO UPDATE SET
         reported_cost_usd = COALESCE(excluded.reported_cost_usd, reported_cost_usd),
+        tier = COALESCE(excluded.tier, tier),
+        reasoning_tokens = MAX(COALESCE(reasoning_tokens, 0), excluded.reasoning_tokens),
         agent = COALESCE(agent, excluded.agent),
         subject = COALESCE(subject, excluded.subject),
         latency_ms = COALESCE(latency_ms, excluded.latency_ms),
@@ -3858,7 +3863,7 @@ def record_token_usages(
                 r.get("input_tokens") or 0, r.get("output_tokens") or 0, r.get("cache_read_tokens") or 0,
                 r.get("cache_creation_tokens") or 0, r.get("cache_1h_tokens") or 0,
                 r.get("reported_cost_usd"), r.get("agent") or None, r.get("subject") or None,
-                r.get("latency_ms"),
+                r.get("latency_ms"), r.get("tier") or None, r.get("reasoning_tokens") or 0,
             )).rowcount > 0 for r in rows]
             connection.commit()
             return changed
@@ -3928,7 +3933,7 @@ def get_sessions_token_usage(session_ids: List[str]) -> Dict[str, Dict[str, Any]
             "SELECT session_id, model, COALESCE(input_tokens,0) as input,"  # nosec B608 - only placeholders are interpolated
             "       COALESCE(output_tokens,0) as output, COALESCE(cache_read_tokens,0) as cache_read,"
             "       COALESCE(cache_creation_tokens,0) - COALESCE(cache_1h_tokens,0) as cache_5m,"
-            "       COALESCE(cache_1h_tokens,0) as cache_1h, reported_cost_usd as reported"
+            "       COALESCE(cache_1h_tokens,0) as cache_1h, reported_cost_usd as reported, tier"
             f"  FROM token_usage WHERE session_id IN ({marks})"
             "   AND COALESCE(input_tokens,0) + COALESCE(output_tokens,0) + COALESCE(cache_read_tokens,0)"
             "       + COALESCE(cache_creation_tokens,0) > 0",  # older rows from zero-usage placeholder turns
@@ -3938,8 +3943,8 @@ def get_sessions_token_usage(session_ids: List[str]) -> Dict[str, Dict[str, Any]
             model = r["model"] or "unknown"
             req = {k: r[k] for k in ("input", "output", "cache_read", "cache_5m", "cache_1h")}
             entry["turns"] += 1
-            # provider-reported USD, when the response carried one
-            entry["requests"].setdefault(model, []).append({**req, "reported": r["reported"]})
+            # provider-reported USD, when the response carried one; tier = fast/priority/flex
+            entry["requests"].setdefault(model, []).append({**req, "reported": r["reported"], "tier": r["tier"]})
             totals = entry["by_model"].setdefault(model, dict.fromkeys(req, 0))
             for k, v in req.items():
                 totals[k] += v
@@ -3957,7 +3962,7 @@ def get_window_token_requests(hours: int, workspace: Optional[Path] = None) -> D
     sql = ("SELECT model, COALESCE(input_tokens,0) as input, COALESCE(output_tokens,0) as output,"
            "       COALESCE(cache_read_tokens,0) as cache_read,"
            "       COALESCE(cache_creation_tokens,0) - COALESCE(cache_1h_tokens,0) as cache_5m,"
-           "       COALESCE(cache_1h_tokens,0) as cache_1h, reported_cost_usd as reported"
+           "       COALESCE(cache_1h_tokens,0) as cache_1h, reported_cost_usd as reported, tier"
            "  FROM token_usage WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)")
     args: List[Any] = [f"-{hours} hours"]
     if workspace:
@@ -3968,7 +3973,7 @@ def get_window_token_requests(hours: int, workspace: Optional[Path] = None) -> D
         for r in conn.execute(sql, args):
             req = {k: r[k] for k in ("input", "output", "cache_read", "cache_5m", "cache_1h")}
             if any(req.values()):
-                out.setdefault(r["model"] or "unknown", []).append({**req, "reported": r["reported"]})
+                out.setdefault(r["model"] or "unknown", []).append({**req, "reported": r["reported"], "tier": r["tier"]})
     except sqlite3.Error:
         return {}
     finally:
@@ -3988,7 +3993,7 @@ def get_token_rows(since: str, until: str, workspace: Optional[Path] = None) -> 
            "       COALESCE(input_tokens,0) as input, COALESCE(output_tokens,0) as output,"
            "       COALESCE(cache_read_tokens,0) as cache_read,"
            "       COALESCE(cache_creation_tokens,0) - COALESCE(cache_1h_tokens,0) as cache_5m,"
-           "       COALESCE(cache_1h_tokens,0) as cache_1h, reported_cost_usd as reported"
+           "       COALESCE(cache_1h_tokens,0) as cache_1h, reported_cost_usd as reported, tier"
            "  FROM token_usage WHERE ts >= ? AND ts < ?")
     args: List[Any] = [since, until]
     if workspace:
@@ -3998,7 +4003,7 @@ def get_token_rows(since: str, until: str, workspace: Optional[Path] = None) -> 
         return [{"ts": r["ts"], "model": r["model"], "workspace": r["workspace_path"], "agent": r["agent"],
                  "session": r["session_id"], "input": r["input"], "output": r["output"],
                  "cache_read": r["cache_read"], "cache_5m": r["cache_5m"], "cache_1h": r["cache_1h"],
-                 "reported": r["reported"]} for r in conn.execute(sql, args)]
+                 "reported": r["reported"], "tier": r["tier"]} for r in conn.execute(sql, args)]
     except sqlite3.Error:
         return []
     finally:

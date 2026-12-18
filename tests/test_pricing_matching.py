@@ -26,7 +26,9 @@ def offline(tmp_path, monkeypatch):
 ])
 def test_cloud_ids_normalize_to_first_party(model):
     assert pricing.normalize_model(model) == "claude-sonnet-4-5"
-    assert pricing.price_for(model) == {**pricing.PRICES["claude-sonnet-4-5"], "source": "snapshot"}
+    rate = pricing.price_for(model)
+    assert rate["source"] == "snapshot"
+    assert {k: rate[k] for k in pricing.PRICES["claude-sonnet-4-5"]} == pricing.PRICES["claude-sonnet-4-5"]
 
 
 def test_bedrock_version_suffix_only_after_a_date():

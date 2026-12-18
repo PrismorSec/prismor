@@ -252,6 +252,13 @@ def record_call(
             slot["count"] = int(slot.get("count", 0)) + 1
             if session_id:
                 slot["session_id"] = session_id
+                # Per-session counts: one instance can run two sessions in the
+                # same minute, and crediting both to the last one put volume on
+                # the wrong session. ponytail: 50 sessions per slot, the rest
+                # land on the last session as before.
+                per = slot.setdefault("sessions", {})
+                if session_id in per or len(per) < 50:
+                    per[session_id] = int(per.get(session_id, 0)) + 1
             data.setdefault("last_flush", time.time())
             data["v"] = 2
             path.write_text(json.dumps(data), encoding="utf-8")
@@ -261,6 +268,19 @@ def record_call(
                 pass
     except OSError:
         pass
+
+
+def _session_counts(slot: Dict[str, Any]) -> list:
+    """[(session_id, count)] for one counter slot. Calls not in the per-session
+    map (older counter files, sessions past the cap, calls with no session)
+    go to the slot's last session, as before."""
+    total = int(slot.get("count", 0) or 0)
+    per = {k: int(v) for k, v in (slot.get("sessions") or {}).items() if int(v) > 0}
+    rest = total - sum(per.values())
+    if rest > 0:
+        last = slot.get("session_id")
+        per[last] = per.get(last, 0) + rest
+    return [(sid, n) for sid, n in per.items() if n > 0]
 
 
 def maybe_flush(now: Optional[float] = None, force: bool = False, timeout: float = 6.0,
@@ -304,25 +324,23 @@ def maybe_flush(now: Optional[float] = None, force: bool = False, timeout: float
             send_status = (t - last_status) >= STATUS_INTERVAL
             import uuid
             for key, slot in counters.items():
-                count = int(slot.get("count", 0))
-                if count <= 0:
-                    continue
                 agent, _, agent_name = key.partition("|")
-                rec = {
-                    "schema": "prismor.runtime.telemetry.v1",
-                    "event_id": "evt_" + uuid.uuid4().hex,
-                    "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                    "type": "agent_activity",
-                    "verdict": "observed",
-                    "title": "Agent activity heartbeat",
-                    "agent": agent or None,
-                    "session_id": slot.get("session_id"),
-                    "count": count,
-                    "redacted": True,
-                }
-                if agent_name:
-                    rec["agent_name"] = agent_name
-                records.append(rec)
+                for session_id, count in _session_counts(slot):
+                    rec = {
+                        "schema": "prismor.runtime.telemetry.v1",
+                        "event_id": "evt_" + uuid.uuid4().hex,
+                        "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                        "type": "agent_activity",
+                        "verdict": "observed",
+                        "title": "Agent activity heartbeat",
+                        "agent": agent or None,
+                        "session_id": session_id,
+                        "count": count,
+                        "redacted": True,
+                    }
+                    if agent_name:
+                        rec["agent_name"] = agent_name
+                    records.append(rec)
             # Reset all counters, keep the flush (and status) timestamps.
             path.write_text(
                 json.dumps({"v": 2, "last_flush": t, "counters": {},

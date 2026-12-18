@@ -2273,6 +2273,7 @@ class StreamScreen:
         self._finish_override: Optional[str] = None
         self._usage: Dict[str, Any] = {}
         self._usage_id: str = ""
+        self._served: Dict[str, str] = {}  # model / service_tier the response names
         self.on_cost: Optional[Callable[[float], None]] = None   # charges a task key's budget
         self.strip_usage = False  # the proxy asked for usage, the client did not
         self._denied: Dict[str, str] = {}    # Responses API: "item:<id>" (or name) -> refusal
@@ -2384,6 +2385,8 @@ class StreamScreen:
         for block in (event.get("usage"), event.get("usageMetadata")):
             if isinstance(block, dict):
                 self._usage.update(block)
+        for source in (event, event.get("message"), event.get("response")):
+            self._served.update(_served_fields(source))
         message = event.get("message")
         if isinstance(message, dict):
             if isinstance(message.get("usage"), dict):
@@ -2407,13 +2410,15 @@ class StreamScreen:
         try:
             import uuid
             from prismor.runtime.token_usage import record_llm_usage
+            served = getattr(self, "_served", {})
             cost = record_llm_usage(
                 workspace=self.screen.workspace,
                 session_id=self.session_id,
                 agent=PROXY_AGENT,
                 agent_name=self.screen.agent_name,
-                model=self.model,
+                model=_billed_model(self.model, served.get("model")),
                 usage=self._usage,
+                service_tier=served.get("service_tier", ""),
                 message_id=self._usage_id or str(uuid.uuid4()),
                 subject=_subject_id(self.subject),
                 latency_ms=(int(1000 * (time.monotonic() - self.t0))
@@ -3589,7 +3594,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             # swap in _upstream_headers with nothing to override.
             query = "&".join(p for p in query.split("&") if not p.startswith("key="))
         self._usage_injected = False
-        if streaming and provider == "openai" and base.hostname == "api.openai.com":
+        if streaming and provider == "openai" and base.hostname in _STREAM_USAGE_HOSTS:
             raw_body, self._usage_injected = _request_stream_usage(path, raw_body)
         headers = self._upstream_headers(spec, raw_body, host=base.netloc or base.hostname or "",
                                          path=path, query=query)
@@ -3832,13 +3837,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
+# OpenAI-compatible hosts documented to accept stream_options.include_usage.
+# Others (vLLM, older Azure api-versions) may 400 on the unknown option, so
+# they stay unmetered unless the client asks for usage itself.
+_STREAM_USAGE_HOSTS = frozenset({"api.openai.com", "openrouter.ai", "api.groq.com", "api.together.xyz",
+                                 "api.deepseek.com", "api.fireworks.ai"})
+
+
 def _request_stream_usage(path: str, raw_body: bytes) -> Tuple[bytes, bool]:
     """Ask OpenAI to put token usage on a streamed chat completion.
 
     Without ``stream_options.include_usage`` the stream carries no usage at all
     and the turn goes unmetered. Returns the body to send and whether it was
     changed, so the extra usage-only chunk can be kept from the client.
-    Only for api.openai.com: other OpenAI-compatible servers may reject it."""
+    Only for _STREAM_USAGE_HOSTS: other OpenAI-compatible servers may reject it."""
     if not path.endswith("/chat/completions"):
         return raw_body, False
     body = _loads_object(raw_body)
@@ -4367,8 +4379,9 @@ def _meter(screen: Screen, body: Dict[str, Any], model: str, session_id: str = "
             session_id=session_id or screen.session_id,
             agent=PROXY_AGENT,
             agent_name=screen.agent_name,
-            model=model,
+            model=_billed_model(model, _served_fields(body).get("model")),
             usage=usage,
+            service_tier=_served_fields(body).get("service_tier", ""),
             message_id=str(body.get("id") or body.get("responseId") or uuid.uuid4()),
             subject=_subject_id(subject),
             latency_ms=int(1000 * (time.monotonic() - t0)) if t0 is not None else None,
@@ -4377,6 +4390,36 @@ def _meter(screen: Screen, body: Dict[str, Any], model: str, session_id: str = "
             on_cost(cost)
     except Exception:
         pass
+
+
+def _served_fields(obj: Any) -> Dict[str, str]:
+    """The model and service tier a response says it ran on: OpenAI chat and
+    Anthropic ``model``, Gemini ``modelVersion``, OpenAI ``service_tier``."""
+    if not isinstance(obj, dict):
+        return {}
+    out = {}
+    model = obj.get("model") or obj.get("modelVersion")
+    if isinstance(model, str) and model:
+        out["model"] = model
+    tier = obj.get("service_tier")
+    if isinstance(tier, str) and tier:
+        out["service_tier"] = tier
+    return out
+
+
+def _billed_model(requested: str, served: Optional[str]) -> str:
+    """Price what answered, not what was asked for: an alias, ``openrouter/auto``
+    or an Azure deployment name resolves to a real model only in the response.
+    Keeps the requested id when the served one has no price and it does."""
+    if not served or served == requested:
+        return requested
+    try:
+        from prismor.runtime.pricing import price_for
+        if price_for(served, fetch=False) is None and price_for(requested, fetch=False) is not None:
+            return requested
+    except Exception:
+        pass
+    return served
 
 
 def _subject_id(subject: Optional[str]) -> str:
