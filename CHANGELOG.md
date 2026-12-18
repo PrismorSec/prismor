@@ -3,6 +3,8 @@
 ### Fixed
 
 - **An agent can no longer approve its own instruction-file change.** `prismor-self-edit` now blocks `prismor memory approve`/`trust`/`sign`/`unsign`, `skills approve` and `extensions approve` from an agent, including through `--workspace`, `python -m`, `sh -c`, pty wrappers and a direct `memory_guard` import, and blocks agent writes to `memory-trust.json` and `agent-writes.json`.
+- **Approving takes a person, not a terminal.** `prismor approvals approve`, `memory approve`/`trust`/`sign`/`unsign`, `skills approve` and `extensions approve` now ask for the Prismor password when one is set. Before, `approvals approve` only checked for a terminal, which `script -c` fakes, so an agent could approve its own blocked call. With no password set they refuse to run under an agent; run them in your own terminal or set one with `prismor unlock --set-password`.
+- **Wrapped commands are checked as commands.** The policy engine now also matches the command inside `script -qc '…'`, `su -c '…'`, `echo '…' | sh`, `bash <<< '…'`, `xargs`/`watch`, `$(which prismor)`, and exec calls such as `subprocess.run([...])` and `execSync('…')`, so every rule sees them, not only the ones that listed each wrapper.
 
 ## [1.91.0] — 2026-12-15
 

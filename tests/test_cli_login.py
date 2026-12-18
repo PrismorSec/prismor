@@ -246,5 +246,6 @@ def test_only_a_person_at_a_terminal_can_make_a_session_public(monkeypatch, caps
     assert cli._confirm_public_share() == "password"
 
     monkeypatch.setattr(unlock, "is_configured", lambda: False)
+    monkeypatch.setattr("prismor.runtime.agent_env.running_under_agent", lambda: False)
     assert cli._confirm_public_share() == "no-password"
     assert "No Prismor password is set" in capsys.readouterr().out

@@ -5808,6 +5808,55 @@ def _resolve_shell_targets(cmd: str, cwd: str = "") -> str:
     return "\n".join(out)
 
 
+# `$(echo X)`, `$(which X)` and `$(command -v X)` all put X on the command line.
+_NAMES_ITSELF = r'(?:(?:echo|printf)\s+(?:%s\s+)?|(?:which|command\s+-v|type\s+-p)\s+)'
+
+# A quoted string something will run as a command: `sh -c '…'`, `script -qc '…'`,
+# `script --command='…'`, `su me -c '…'`, `echo '…' | sh`, `bash <<< '…'`, and the
+# exec calls of scripting languages (`os.system("…")`, `execSync('…')`).
+_RUNS_STRING = re.compile(
+    r"""\b(?:(?:ba|z|da|k|fi)?sh|script|su|runuser)\b[^\n;&|'"]*?\s(?:-[A-Za-z]*c|--command)(?:=|\s+)(['"])(.*?)(?<!\\)\1"""
+    r"""|\b(?:echo|printf)\s+(['"])(.*?)(?<!\\)\3\s*\|\s*(?:\S*/)?(?:ba|z|da|k)?sh\b"""
+    r"""|\b(?:ba|z|da|k)?sh\s*<<<\s*(['"])(.*?)(?<!\\)\5"""
+    r"""|\b(?:system|popen|getoutput|getstatusoutput|check_output|check_call|call|run|Popen|exec|execSync|spawnSync)\s*\(\s*(['"])(.*?)(?<!\\)\7"""
+)
+# An argv list handed to an exec call: `subprocess.run(["prismor", "approvals", ...])`.
+_ARGV_LIST = re.compile(r"""\[\s*((?:"[^"\n]*"|'[^'\n]*')(?:\s*,\s*(?:"[^"\n]*"|'[^'\n]*'))+)\s*,?\s*\]""")
+# Runners that take the rest of the line as the command: `watch -n1 X`, `… | xargs X`.
+_PREFIX_RUNNER = re.compile(
+    r"(^|[\n;&|(])[ \t]*(?:xargs|watch|unbuffer|stdbuf|setsid|timeout[ \t]+\S+)(?:[ \t]+-\S+(?:[ \t]+\d+\b)?)*[ \t]+"
+)
+
+
+def _wrapped_payloads(cmd: str) -> str:
+    """The commands a wrapper runs, one per line, so the anchored rules see them as statements.
+
+    A rule anchored at a statement boundary misses `script -q -c 'prismor …'`:
+    the quote, not a separator, comes before the word. Unwrapping here covers
+    every rule at once instead of each rule listing its own wrappers.
+    ponytail: literal payloads, three levels deep. A payload built at run time
+    is beyond a pattern; the CLI's password check (`_confirm_person`) holds there.
+    """
+    out: List[str] = []
+    todo = [cmd]
+    for _ in range(3):
+        found: List[str] = []
+        for text in todo:
+            for m in _RUNS_STRING.finditer(text):
+                found.append(next((g for g in m.groups()[1::2] if g), ""))
+            for m in _ARGV_LIST.finditer(text):
+                found.append(" ".join(re.findall(r"""["']([^"'\n]*)["']""", m.group(1))))
+            stripped = _PREFIX_RUNNER.sub(r"\1 ", text)
+            if stripped != text:
+                found.append(stripped)
+        found = [t for t in found if t.strip() and t not in out and t != cmd]
+        if not found:
+            break
+        out += found
+        todo = found
+    return "\n".join(out)
+
+
 def _normalize_command(cmd: str, cwd: str = "") -> str:
     """Normalize a shell command for consistent pattern matching.
 
@@ -5824,15 +5873,15 @@ def _normalize_command(cmd: str, cwd: str = "") -> str:
     ``$(rm) -rf /`` both expose ``rm`` as a plain word that existing
     patterns can match — the two forms are shell-equivalent.
     """
-    # $(echo prismor) is prismor. Collapse that before the generic unwrap,
-    # which would turn it into the words "echo prismor" and miss the anchor.
+    # $(echo prismor) and $(which prismor) are prismor. Collapse that before the
+    # generic unwrap, which would turn it into "echo prismor" and miss the anchor.
     cmd = re.sub(
-        r'\$\(\s*(?:echo|printf)\s+(?:%s\s+)?["\']?(prismor|immunity)["\']?\s*\)',
+        r'\$\(\s*' + _NAMES_ITSELF + r'["\']?(prismor|immunity)["\']?\s*\)',
         r'\1',
         cmd,
     )
     cmd = re.sub(
-        r'`\s*(?:echo|printf)\s+(?:%s\s+)?["\']?(prismor|immunity)["\']?\s*`',
+        r'`\s*' + _NAMES_ITSELF + r'["\']?(prismor|immunity)["\']?\s*`',
         r'\1',
         cmd,
     )
@@ -5840,7 +5889,7 @@ def _normalize_command(cmd: str, cwd: str = "") -> str:
     # Appended, like the rewrites below, so it can add a match but never hide one.
     expanded = _expand_shell_vars(cmd)
     derived = [d for d in (expanded, _decode_inline_payloads(cmd),
-                           _resolve_shell_targets(expanded or cmd, cwd)) if d]
+                           _resolve_shell_targets(expanded or cmd, cwd), _wrapped_payloads(cmd)) if d]
     if derived:
         cmd = "\n".join([cmd, *derived])
     # Rewritten shell forms are matched next to the original, so a rewrite
