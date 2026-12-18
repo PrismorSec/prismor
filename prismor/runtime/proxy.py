@@ -771,7 +771,7 @@ SCRUBBED_MESSAGE = "[removed by Prismor: this message was blocked by security po
 
 #: Conversations whose screening state is remembered (oldest dropped first).
 MAX_TRACKED_CONVERSATIONS = 2000
-#: Upstream request ids remembered for threading delta calls (oldest dropped).
+#: Upstream request ids, and tool call ids, remembered for delta calls (oldest dropped).
 MAX_TRACKED_REQUESTS = 4096
 
 
@@ -832,11 +832,14 @@ def _text_slots(node: Any, any_key: bool = False) -> Iterator[Tuple[Any, Any]]:
             yield from _text_slots(value, any_key or key == "json")
 
 
-def untrusted_parts(body: Dict[str, Any]) -> List[Tuple[str, List[Tuple[Any, Any]]]]:
+def untrusted_parts(body: Dict[str, Any], known: Callable[[str], str] = lambda ref: "",
+                    ) -> List[Tuple[str, List[Tuple[Any, Any]]]]:
     """``(tool name, text slots)`` for each tool result and document in a request.
 
     This is the content nobody on this side of the connection wrote: what a tool
-    returned, or a file attached as text. A PDF's bytes are not read.
+    returned, or a file attached as text. A PDF's bytes are not read. ``known``
+    names a call id whose call is not in the body: a delta request holds only
+    the result (see :func:`cc_prev_request`).
     """
     names: Dict[str, str] = {}
     found: List[Tuple[str, List[Tuple[Any, Any]]]] = []
@@ -888,7 +891,7 @@ def untrusted_parts(body: Dict[str, Any]) -> List[Tuple[str, List[Tuple[Any, Any
             call = _response_item_call(item)
             if call is not None:
                 names[str(item.get("call_id") or item.get("id"))] = call[0]
-    return [(names.get(ref) or ref or "tool", slots) for ref, slots in found]
+    return [(names.get(ref) or known(ref) or ref or "tool", slots) for ref, slots in found]
 
 
 def _tool_entries(body: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
@@ -1416,6 +1419,10 @@ class Screen:
         # Upstream request-id -> the thread that request was in, so a Claude
         # Code delta call (cc_prev_request) stays in its conversation's thread.
         self._thread_of_request: "OrderedDict[str, str]" = OrderedDict()
+        # (session id, tool call id) -> the tool's name as the client received it, so
+        # a delta's tool_result is judged and logged under its tool. Per session:
+        # local model servers reuse ids like "call_0".
+        self._tool_names: "OrderedDict[Tuple[str, str], str]" = OrderedDict()
         self._threads_lock = threading.Lock()    # not _lock: that one is held through evaluations
         # Serialized for the same reason the MCP gateway serializes: the
         # trifecta TagLedger is order-dependent, and concurrent evaluations
@@ -1468,11 +1475,24 @@ class Screen:
         """Remember which thread an upstream ``request-id`` answered."""
         if not (request_id and thread):
             return
+        self._keep(self._thread_of_request, request_id, thread)
+
+    def _keep(self, table: "OrderedDict[Any, str]", key: Any, value: str) -> None:
         with self._threads_lock:
-            self._thread_of_request[request_id] = thread
-            self._thread_of_request.move_to_end(request_id)
-            while len(self._thread_of_request) > MAX_TRACKED_REQUESTS:
-                self._thread_of_request.popitem(last=False)
+            table[key] = value
+            table.move_to_end(key)
+            while len(table) > MAX_TRACKED_REQUESTS:
+                table.popitem(last=False)
+
+    def note_tool_call(self, session_id: str, call_id: Any, name: str) -> None:
+        """Remember the name of a tool call released to the client."""
+        if call_id and name:
+            self._keep(self._tool_names, (session_id, str(call_id)), name)
+
+    def tool_name_of(self, session_id: str, call_id: str) -> str:
+        """The tool a remembered call id belongs to, or ''."""
+        with self._threads_lock:
+            return self._tool_names.get((session_id, call_id), "")
 
     # -- events ----------------------------------------------------------
 
@@ -1911,7 +1931,7 @@ class Screen:
             return kind + hashlib.sha256(seed.encode("utf-8", "replace")).hexdigest()
 
         # 1. Tool results and documents.
-        parts = untrusted_parts(body)
+        parts = untrusted_parts(body, lambda ref: self.tool_name_of(session_id, ref))
         texts = ["\n".join(str(node[key]) for node, key in slots) for _, slots in parts]
         items = [(digest("result", name, text), name, text)
                  for (name, _), text in zip(parts, texts)]
@@ -2801,6 +2821,8 @@ class StreamScreen:
                 held, self._pending = b"".join(self._pending), []
                 self._holding = False
                 if reason is None:
+                    self.screen.note_tool_call(
+                        self.session_id, item.get("call_id") or item.get("id"), self._tool_name)
                     return held
                 self.blocked.append(reason)
                 for item_id in (item.get("id"), item.get("call_id")):
@@ -2913,9 +2935,13 @@ class StreamScreen:
         self._holding = False
         if reason is None:
             self._released = True
+            self.screen.note_tool_call(self.session_id, self._tool_id, self._tool_name)
             return held
         if self.cc_class == "main" and self.provider == "anthropic":
             # Not appended to self.blocked: the turn keeps stop_reason tool_use.
+            self.screen.note_tool_call(
+                self.session_id, self._tool_id,
+                _blocked_tool_block(self._tool_id, self._tool_name, reason)["name"])
             return _blocked_tool_frames(self._tool_id, self._tool_name, reason,
                                         self._tool_index)
         self.blocked.append(reason)
@@ -3923,6 +3949,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if blocked:
             body = _strip_blocked_calls(provider, body, blocked,
                                         rename=getattr(self, "_cc_class", "") == "main")
+        for call_obj, name, _ in _response_calls(provider, body):
+            call_obj = call_obj if isinstance(call_obj, dict) else {}
+            self.screen.note_tool_call(
+                sid, call_obj.get("call_id") or call_obj.get("toolUseId") or call_obj.get("id"), name)
         _mask_in_place(body, self.screen.redact)
         for node, key in _reply_text_slots(provider, body):
             node[key] = self.screen.strip_images(node[key], subject, sid, thread)
