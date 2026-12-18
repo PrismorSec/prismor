@@ -1621,11 +1621,22 @@ def overview(workspace: Path, events: int = 40) -> Dict[str, Any]:
     plugin_off |= {f"plugin:{pid}" for pid, conf in _codex_plugin_table().items()
                    if isinstance(conf, dict) and conf.get("enabled") is False}
     plugin_off |= _native_off()
+    # A folder's own settings outrank the user's, so a plugin can be on for the
+    # machine and still not load in this workspace (the Startup context card
+    # writes exactly that). Say so instead of showing a plain "On".
+    here: Set[str] = set()
+    for f in _claude_settings_files(workspace)[1:]:
+        ep = (_read_json(f) or {}).get("enabledPlugins")
+        if isinstance(ep, dict):
+            here = (here | {f"plugin:{pid}" for pid, on in ep.items() if on is False}) \
+                - {f"plugin:{pid}" for pid, on in ep.items() if on is True}
+    here -= plugin_off
     for r in rows:
         # Off here, or off because the plugin it ships in is off (however
         # that happened: this page, `claude plugin disable`, /plugin).
         r["enabled"] = r["id"] not in off and r["id"] not in plugin_off
         r["offVia"] = r.get("parent") if r.get("parent") in plugin_off else None
+        r["offHere"] = str(workspace) if r["id"] in here or r.get("parent") in here else None
         r["invocations"] = (data["items"].get(r["id"]) or {}).get("invocations", [])
         r["remote_refs"] = docs.get(r["id"], [])
         r["approved"] = r["status"] == "approved"

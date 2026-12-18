@@ -105,6 +105,10 @@ token instead of getting a random one per start.
 | `GET /api/extensions` | The extension ledger: skills, plugins, MCP servers and hooks that put instructions or code into an agent |
 | `GET /api/extensions/detail` | One extension (`?id=…`, `&history=1` for its change history) |
 | `GET /api/extensions/session` | Extensions active in one session (`?id=<session>`) |
+| `GET /api/startup-context` | What Claude Code or Codex loads before the first message in this workspace (`?agent=claude-code\|codex`, `&refresh=1` re-asks the agent) |
+| `POST /api/startup-context/apply` | Switch rows off for new Claude Code sessions in this workspace (`{agent, off}`); writes `.claude/settings.local.json` |
+| `POST /api/startup-context/measure` | Start one short headless session and report its first-turn input tokens (`{agent, off}`); spends a small model call |
+| `POST /api/startup-context/profiles`, `/profiles/delete` | Save or delete a named set of switches (`{agent, name, off}`) |
 | `GET /api/files` | Files agents wrote (`?q=…` path filter) |
 | `GET /api/blame` | Agent sessions that wrote `?path=…` (`&line=N` for one line), with diffs |
 | `GET /api/friction` | Failures that recur across sessions (`?workspace=…&days=14`) |
