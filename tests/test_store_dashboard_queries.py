@@ -305,6 +305,106 @@ class TestDashboardQueries(unittest.TestCase):
         self.assertTrue(precedence["chain"][0]["winning"])
         self.assertEqual(next(item for item in precedence["chain"] if item["scope"] == "enterprise")["mode"], "enforce")
 
+    def test_events_page_keeps_older_agent_and_consistent_totals_across_pages(self):
+        # Regression for #1290: get_events_page() used to slice the global events
+        # table by a page-dependent fetch_limit before filtering by agent, so a
+        # busy agent hid older agents and page 1 vs page 8 reported different totals.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            with patch.dict(os.environ, {"PRISMOR_HOME": str(ws / ".prismor-home")}), \
+                 patch("prismor.runtime.store.list_registered_workspaces", return_value=[ws]):
+                save_session_snapshot(
+                    workspace=ws,
+                    session_id="codex-1",
+                    agent="codex",
+                    source="ingest",
+                    repo_url=None,
+                    events=[{"type": "shell", "command": "echo codex", "ts": "2026-01-01T00:00:00Z"}],
+                    analysis={"summary": {"riskScore": 0, "totalFindings": 0}, "findings": []},
+                )
+                claude_events = [
+                    {
+                        "type": "shell",
+                        "command": f"echo claude-{i}",
+                        "ts": f"2026-01-01T00:{1 + i // 60:02d}:{i % 60:02d}Z",
+                    }
+                    for i in range(301)
+                ]
+                save_session_snapshot(
+                    workspace=ws,
+                    session_id="claude-1",
+                    agent="claude",
+                    source="ingest",
+                    repo_url=None,
+                    events=claude_events,
+                    analysis={"summary": {"riskScore": 0, "totalFindings": 0}, "findings": []},
+                )
+
+                codex_page = get_events_page(agent="codex")
+                self.assertEqual(codex_page["total"], 1)
+                self.assertEqual(codex_page["pages"], 1)
+                self.assertEqual(codex_page["agents"], ["codex"])
+                self.assertEqual(len(codex_page["items"]), 1)
+                self.assertEqual(codex_page["items"][0]["action"], "shell: echo codex")
+
+                page1 = get_events_page(page=1, limit=30)
+                page8 = get_events_page(page=8, limit=30)
+                self.assertEqual(page1["total"], 302)
+                self.assertEqual(page1["pages"], 11)
+                self.assertEqual(page1["agents"], ["claude", "codex"])
+                self.assertEqual(page8["total"], 302)
+                self.assertEqual(page8["pages"], 11)
+                self.assertEqual(page8["agents"], ["claude", "codex"])
+
+    def test_events_page_since_hours_preserves_session_event_index_for_findings(self):
+        old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        recent = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        events = [
+            {"type": "shell", "command": "echo old-0", "ts": old},
+            {"type": "shell", "command": "echo old-1", "ts": old},
+            {"type": "shell", "command": "rm -rf /", "ts": recent},
+        ]
+        analysis = analyze_events(events, repo_root=self.workspace, workspace=self.workspace)
+        save_session_snapshot(
+            workspace=self.workspace,
+            session_id="spanning-window",
+            agent="codex",
+            source="ingest",
+            repo_url=None,
+            events=events,
+            analysis=analysis,
+        )
+
+        recent_page = get_events_page(agent="codex", since_hours=24)
+        self.assertEqual(recent_page["total"], 1)
+        item = recent_page["items"][0]
+        self.assertEqual(item["eventIndex"], 2)
+        self.assertEqual(item["verdict"], "blocked")
+
+    def test_events_page_orders_equal_timestamps_deterministically(self):
+        same_ts = "2026-01-02T00:00:00Z"
+        save_session_snapshot(
+            workspace=self.workspace,
+            session_id="tied-ts-session",
+            agent="cursor",
+            source="ingest",
+            repo_url=None,
+            events=[
+                {"type": "shell", "command": "echo first", "ts": same_ts},
+                {"type": "shell", "command": "echo second", "ts": same_ts},
+                {"type": "shell", "command": "echo third", "ts": same_ts},
+            ],
+            analysis={"summary": {"riskScore": 0, "totalFindings": 0}, "findings": []},
+        )
+        page = get_events_page(agent="cursor")
+        self.assertEqual(
+            [item["action"] for item in page["items"]],
+            ["shell: echo third", "shell: echo second", "shell: echo first"],
+        )
+        for item in page["items"]:
+            self.assertNotIn("_eventId", item)
+            self.assertNotIn("_tsRaw", item)
+
 
 class TestSupplyChainEventIndex(unittest.TestCase):
     """write_supply_chain_event() inserted findings without event_index, so

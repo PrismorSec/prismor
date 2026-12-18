@@ -3208,6 +3208,8 @@ def get_events_page(
     verdict-filtered events, for the dashboard's rule dropdown."""
     workspaces = _state_query_workspaces()
     rows: List[Dict[str, Any]] = []
+    limit = max(1, min(limit, 200))
+    page = max(1, page)
 
     for ws in workspaces:
         db_path = get_db_path(ws)
@@ -3216,59 +3218,55 @@ def get_events_page(
             continue
         try:
             timings = _hook_timings(conn)
-            where_clauses: List[str] = []
-            params: List[Any] = []
-            limit = max(1, min(limit, 200))
-            page = max(1, page)
-            if verdict == "blocked":
-                fetch_limit = max(300, page * limit * 12)
-            elif verdict == "allowed" or agent:
-                fetch_limit = max(300, page * limit * 5)
-            else:
-                fetch_limit = max(200, page * limit * 3)
-            fetch_limit = min(fetch_limit, 1200)
+            session_where_clauses: List[str] = []
+            session_params: List[Any] = []
+            event_where_clauses: List[str] = []
+            event_params: List[Any] = []
             if agent:
-                where_clauses.append("s.agent = ?")
-                params.append(agent)
-            where = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+                session_where_clauses.append("s.agent = ?")
+                session_params.append(agent)
+            if since_hours and since_hours > 0:
+                # Pad by 24 h in SQL so non-UTC ISO-8601 offsets are never
+                # dropped early; _since_filter() below enforces the exact cutoff.
+                event_where_clauses.append("e.ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)")
+                event_params.append(f"-{int(since_hours) + 24} hours")
+            session_where = ("WHERE " + " AND ".join(session_where_clauses)) if session_where_clauses else ""
+            event_where = ("WHERE " + " AND ".join(event_where_clauses)) if event_where_clauses else ""
             # verdict/severity must reflect THIS event, not the session as a
             # whole — the previous `s.findings_count > 0` check plus an
             # unscoped `LEFT JOIN findings ON session_id` marked every event
             # in a flagged session as "blocked", including ones that were
-            # actually allowed. Number events per session and join findings
-            # on the matching event_index instead — see PrismorSec/prismor#130.
+            # actually allowed. Number events across each full session before
+            # time-window filtering so findings.event_index still lines up, and
+            # avoid page-dependent pre-slicing so agent filters and totals stay
+            # accurate across pages — see PrismorSec/prismor#130 and #1290.
             for row in conn.execute(
                 f"""
-                WITH recent_events AS (
-                    SELECT *
-                    FROM events
-                    ORDER BY ts DESC
-                    LIMIT ?
-                ),
-                numbered_events AS (
-                    SELECT re.*,
-                           (
-                               SELECT COUNT(*)
-                               FROM events e2
-                               WHERE e2.session_id = re.session_id
-                                 AND e2.id < re.id
-                           ) AS rn
-                    FROM recent_events re
+                WITH numbered_events AS (
+                    SELECT e.id, e.ts, e.session_id, s.agent, s.workspace_path,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY e.session_id ORDER BY e.id
+                           ) - 1 AS rn,
+                           e.type as action_type,
+                           e.command_text, e.path_text, e.url_text, e.raw_json
+                    FROM events e
+                    JOIN sessions s ON s.session_id = e.session_id
+                    {session_where}
                 )
-                SELECT e.ts, e.session_id, s.agent, s.workspace_path,
+                SELECT e.id as event_id, e.ts, e.session_id, e.agent, e.workspace_path,
                        e.rn as event_index,
-                       e.type as action_type,
+                       e.action_type,
                        e.command_text, e.path_text, e.url_text, e.raw_json,
                        f.finding_id, f.severity, f.category, f.title,
                        f.evidence, f.enrichment_json,
                        CASE WHEN f.finding_id IS NOT NULL THEN 'blocked' ELSE 'allowed' END as verdict
                 FROM numbered_events e
-                JOIN sessions s ON s.session_id = e.session_id
                 LEFT JOIN findings f ON f.session_id = e.session_id AND f.event_index = e.rn
-                {where}
-                ORDER BY e.ts DESC LIMIT 5000
+                {event_where}
+                ORDER BY e.ts DESC, e.id DESC
+                LIMIT 20000
                 """,  # nosec B608
-                [fetch_limit] + params,
+                session_params + event_params,
             ):
                 action_parts = []
                 if row["action_type"]:
@@ -3329,6 +3327,7 @@ def get_events_page(
                     "ts": _relative_time_store(ts_raw) if ts_raw else "",
                     "tsAbs": _absolute_time_store(ts_raw),
                     "_tsRaw": ts_raw,
+                    "_eventId": row["event_id"],
                     "agent": row["agent"] or "unknown",
                     "action": ": ".join(action_parts) if action_parts else "event",
                     "toolTag": tool_tag,
@@ -3366,7 +3365,7 @@ def get_events_page(
             deduped.append(ev)
     keep = _since_filter(since_hours)
     deduped = [e for e in deduped if keep(e["_tsRaw"])]
-    deduped.sort(key=lambda x: x["_tsRaw"] or "", reverse=True)
+    deduped.sort(key=lambda x: (x["_tsRaw"] or "", x.get("_eventId", 0)), reverse=True)
     if verdict == "blocked":
         deduped = [ev for ev in deduped if ev.get("verdict") == "blocked"]
     elif verdict == "warned":
@@ -3390,6 +3389,7 @@ def get_events_page(
     items = deduped[offset: offset + limit]
     for r in items:
         r.pop("_tsRaw", None)
+        r.pop("_eventId", None)
 
     return {
         "items": items, "total": total, "page": page, "pages": pages, "limit": limit,
