@@ -44,7 +44,12 @@ PRICES: Dict[str, Dict[str, float]] = {
     "claude-opus-4-8": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25, "cache_1h": 10.0},
     "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25, "cache_1h": 10.0},
     "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 5.0, "cache_1h": 8.0},
+    "claude-fable-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.2, "cache_write": 10.0, "cache_1h": 16.0},
+    "claude-mythos-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.2, "cache_write": 10.0, "cache_1h": 16.0},
     "claude-fable-5-1": {"input": 10.0, "output": 50.0, "cache_read": 0.25, "cache_write": 12.5, "cache_1h": 20.0},
+    "claude-mythos-5-1": {"input": 10.0, "output": 50.0, "cache_read": 0.25, "cache_write": 12.5, "cache_1h": 20.0},
+    "claude-fable-5": {"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5, "cache_1h": 20.0},
+    "claude-mythos-5": {"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5, "cache_1h": 20.0},
     "claude-sonnet-4": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75, "cache_1h": 6.0},
     "claude-sonnet-4-5": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75, "cache_1h": 6.0},
     "claude-sonnet-4-6": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75, "cache_1h": 6.0},
@@ -78,11 +83,12 @@ PRICES: Dict[str, Dict[str, float]] = {
 }
 
 CACHE_1H_INPUT_MULTIPLIER = 2.0
-# Anthropic fast mode (usage.speed == "fast") multiplies every bucket. 2x for the
-# Claude 5 family (LiteLLM azure_ai/claude-opus-5-5-fast, Langfuse "Fast mode"
-# tiers); Opus 4.6 fast mode launched at 6x. A rate's own "fast_multiplier" wins.
+# Anthropic fast mode (usage.speed == "fast") bills every bucket at 2x on every
+# model that has it (platform.claude.com pricing, 2026-12: Opus 5.5 $8/$40,
+# Opus 5 $10/$50, Fable/Mythos 5.2 $16/$80). Opus 4.6 has no fast mode: the API
+# runs it at standard speed and reports usage.speed "standard".
+# A rate's own "fast_multiplier" wins.
 FAST_MULTIPLIER = 2.0
-_FAST_MULTIPLIER_FILL = {"claude-opus-4-6": 6.0}
 # Service tiers that have their own per-bucket rates (OpenAI service_tier).
 SERVICE_TIERS = ("priority", "flex")
 
@@ -250,9 +256,6 @@ def _load_table(fetch: bool, _window: int) -> Dict[str, Dict[str, Any]]:
         threshold = _LONG_CONTEXT_FILL.get(normalize_model(key))
         if threshold and isinstance(rate, dict) and "input" in rate:
             table[key] = rate = _with_long_context(rate, threshold)
-        fast = _FAST_MULTIPLIER_FILL.get(normalize_model(key))
-        if fast and isinstance(rate, dict) and "fast_multiplier" not in rate:
-            table[key] = {**rate, "fast_multiplier": fast}
     if not fetch:
         _refresh_in_background(home)
     try:

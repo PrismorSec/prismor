@@ -108,10 +108,15 @@ def test_redacted_context_rejects_paths():
         assert_redacted(bad)
 
 
-def test_opus_46_fast_is_6x():
-    t = {"input": 1000, "output": 100}
-    std = pricing.cost_usd(t, "claude-opus-4-6", fetch=False)
-    assert std and pricing.cost_usd({**t, "tier": "fast"}, "claude-opus-4-6", fetch=False) == pytest.approx(6 * std)
+@pytest.mark.parametrize("model,std_in,std_out", [
+    ("claude-opus-5-5", 4.0, 20.0), ("claude-opus-5", 5.0, 25.0),
+    ("claude-fable-5-2", 8.0, 40.0), ("claude-mythos-5-2", 8.0, 40.0),
+])
+def test_fast_mode_matches_published_prices(model, std_in, std_out):
+    # platform.claude.com fast mode table: every listed model is 2x standard
+    t = {"input": 1_000_000, "output": 1_000_000}
+    assert pricing.cost_usd(t, model, fetch=False) == pytest.approx(std_in + std_out)
+    assert pricing.cost_usd({**t, "tier": "fast"}, model, fetch=False) == pytest.approx(2 * (std_in + std_out))
 
 
 def test_priced_request_id_wins_over_served():
