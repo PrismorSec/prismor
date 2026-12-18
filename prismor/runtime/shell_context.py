@@ -1201,14 +1201,44 @@ def blank_keep_lines(text: str, spans) -> str:
     return "".join(chars)
 
 
+def _unquoted_separators(text: str) -> List[int]:
+    """Indexes of ``;``, ``|`` and ``&`` in ``text`` outside quotes and not
+    backslash-escaped. A quote still open at the end (``--body "$(cat ``)
+    hides everything after it."""
+    out: List[int] = []
+    quote = None
+    k = 0
+    while k < len(text):
+        ch = text[k]
+        if ch == "\\" and quote != "'":
+            k += 2
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in _QUOTES:
+            quote = ch
+        elif ch in _SEPARATORS:
+            out.append(k)
+        k += 1
+    return out
+
+
 def _opener_tokens(command: str, h: Heredoc) -> List[str]:
     """Words of the simple command that owns heredoc ``h``: its segment of the
     opener line before ``<<``, plus the rest of that line up to the next
-    separator (``cat <<'EOF' > notes.md``). Leading ``VAR=value`` dropped."""
+    separator (``cat <<'EOF' > notes.md``). Leading ``VAR=value`` dropped.
+    A separator inside quotes is a word, not a separator: a PR title such as
+    ``--title "a; b"`` must not cut ``gh pr create`` off, and
+    ``bash -c "sh; gh pr create --body-file -"`` is owned by bash, not gh."""
     before = command[:h.start].rsplit("\n", 1)[-1]
-    for sep in _SEPARATORS:
-        before = before.split(sep)[-1]
-    after = re.split(r"[;|&]", command[h.op_end:h.body_start], maxsplit=1)[0]
+    seps = _unquoted_separators(before)
+    if seps:
+        before = before[seps[-1] + 1:]
+    after = command[h.op_end:h.body_start]
+    seps = _unquoted_separators(after)
+    if seps:
+        after = after[:seps[0]]
     tokens = before.split() + after.split()
     while tokens and "=" in tokens[0] and not tokens[0].startswith("="):
         tokens = tokens[1:]
