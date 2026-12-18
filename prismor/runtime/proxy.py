@@ -3840,7 +3840,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 # OpenAI-compatible hosts documented to accept stream_options.include_usage.
 # Others (vLLM, older Azure api-versions) may 400 on the unknown option, so
 # they stay unmetered unless the client asks for usage itself.
-_STREAM_USAGE_HOSTS = frozenset({"api.openai.com", "openrouter.ai", "api.groq.com", "api.together.xyz",
+_STREAM_USAGE_HOSTS = frozenset({"api.openai.com", "openrouter.ai", "api.groq.com", "api.together.xyz", "api.together.ai",
                                  "api.deepseek.com", "api.fireworks.ai"})
 
 
@@ -4408,14 +4408,15 @@ def _served_fields(obj: Any) -> Dict[str, str]:
 
 
 def _billed_model(requested: str, served: Optional[str]) -> str:
-    """Price what answered, not what was asked for: an alias, ``openrouter/auto``
-    or an Azure deployment name resolves to a real model only in the response.
-    Keeps the requested id when the served one has no price and it does."""
+    """The requested id, unless it has no price: an alias, ``openrouter/auto`` or
+    an Azure deployment name resolves to a real model only in the response.
+    A priced request id wins (Bedrock regional ids carry their own rate, and
+    dated snapshot ids would split per-model rows)."""
     if not served or served == requested:
         return requested
     try:
         from prismor.runtime.pricing import price_for
-        if price_for(served, fetch=False) is None and price_for(requested, fetch=False) is not None:
+        if price_for(requested, fetch=False) is not None:
             return requested
     except Exception:
         pass

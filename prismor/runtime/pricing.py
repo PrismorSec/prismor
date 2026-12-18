@@ -78,9 +78,11 @@ PRICES: Dict[str, Dict[str, float]] = {
 }
 
 CACHE_1H_INPUT_MULTIPLIER = 2.0
-# Anthropic fast mode (usage.speed == "fast") bills every bucket at 2x; LiteLLM
-# and Langfuse list the same (azure_ai/claude-opus-5-5-fast = 2x claude-opus-5-5).
+# Anthropic fast mode (usage.speed == "fast") multiplies every bucket. 2x for the
+# Claude 5 family (LiteLLM azure_ai/claude-opus-5-5-fast, Langfuse "Fast mode"
+# tiers); Opus 4.6 fast mode launched at 6x. A rate's own "fast_multiplier" wins.
 FAST_MULTIPLIER = 2.0
+_FAST_MULTIPLIER_FILL = {"claude-opus-4-6": 6.0}
 # Service tiers that have their own per-bucket rates (OpenAI service_tier).
 SERVICE_TIERS = ("priority", "flex")
 
@@ -247,7 +249,10 @@ def _load_table(fetch: bool, _window: int) -> Dict[str, Dict[str, Any]]:
     for key, rate in list(table.items()):
         threshold = _LONG_CONTEXT_FILL.get(normalize_model(key))
         if threshold and isinstance(rate, dict) and "input" in rate:
-            table[key] = _with_long_context(rate, threshold)
+            table[key] = rate = _with_long_context(rate, threshold)
+        fast = _FAST_MULTIPLIER_FILL.get(normalize_model(key))
+        if fast and isinstance(rate, dict) and "fast_multiplier" not in rate:
+            table[key] = {**rate, "fast_multiplier": fast}
     if not fetch:
         _refresh_in_background(home)
     try:
@@ -275,12 +280,24 @@ def _refresh_in_background(home: Path) -> None:
         stamp = home / "pricing-refresh.stamp"
         if not stale or (stamp.is_file() and now - stamp.stat().st_mtime < 600):
             return
-        stamp.touch()
+        try:  # one refresher per window even with parallel hooks
+            stamp.unlink()
+        except OSError:
+            pass
+        try:
+            os.close(os.open(stamp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except OSError:
+            return
         import subprocess
         import sys
-        subprocess.Popen([sys.executable, "-m", "prismor.runtime.pricing"],  # nosec B603 - fixed argv
+        # -I and cwd=home: the hook's cwd is the agent's workspace, and a
+        # prismor/ package there must never be imported. The parent's sys.path
+        # keeps pipx/shim installs importable (same as hookd._spawn).
+        code = f"import sys; sys.path[:] = {sys.path!r}; from prismor.runtime.pricing import _table; _table(fetch=True)"
+        subprocess.Popen([sys.executable, "-I", "-c", code],  # nosec B603 - fixed argv
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True, close_fds=True)
+                         start_new_session=True, close_fds=True, cwd=str(home),
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:
         pass
 
@@ -345,7 +362,7 @@ def request_cost(tokens: Dict[str, Any], rate: Dict[str, float]) -> float:
     tier = tokens.get("tier")
     if tier in SERVICE_TIERS:
         rate = {**rate, **{b: rate[f"{b}_{tier}"] for b in _BUCKETS if f"{b}_{tier}" in rate}}
-    multiplier = FAST_MULTIPLIER if tier == "fast" else 1.0
+    multiplier = rate.get("fast_multiplier", FAST_MULTIPLIER) if tier == "fast" else 1.0
     return multiplier * (
         t["input"] * rate["input"]
         + t["output"] * rate["output"]

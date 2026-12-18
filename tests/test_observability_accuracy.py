@@ -85,7 +85,6 @@ def test_reasoning_tokens_stored_locally(tmp_path):
 
 def test_proxy_prices_served_model():
     from prismor.runtime.proxy import _billed_model, _served_fields
-    assert _billed_model("gpt-4o", "gpt-4o-2024-08-06") == "gpt-4o-2024-08-06"
     assert _billed_model("claude-opus-5-5", "made-up-model-xyz") == "claude-opus-5-5"
     assert _billed_model("x", None) == "x"
     assert _served_fields({"model": "gpt-5", "service_tier": "priority"}) == {"model": "gpt-5", "service_tier": "priority"}
@@ -107,3 +106,65 @@ def test_redacted_context_rejects_paths():
            "context": {"parts": [{"items": [{"name": "~/work/acme/CLAUDE.md"}]}]}}
     with pytest.raises(AssertionError):
         assert_redacted(bad)
+
+
+def test_opus_46_fast_is_6x():
+    t = {"input": 1000, "output": 100}
+    std = pricing.cost_usd(t, "claude-opus-4-6", fetch=False)
+    assert std and pricing.cost_usd({**t, "tier": "fast"}, "claude-opus-4-6", fetch=False) == pytest.approx(6 * std)
+
+
+def test_priced_request_id_wins_over_served():
+    from prismor.runtime.proxy import _billed_model
+    bedrock = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    assert _billed_model(bedrock, "claude-sonnet-4-5-20250929") == bedrock
+    assert _billed_model("gpt-4o", "gpt-4o-2024-08-06") == "gpt-4o"
+    assert _billed_model("my-azure-deployment", "gpt-4o-2024-08-06") == "gpt-4o-2024-08-06"
+
+
+def test_refresh_child_is_isolated(tmp_path, monkeypatch):
+    import subprocess
+    calls = []
+    monkeypatch.delenv("PRISMOR_PRICING_OFFLINE")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kw: calls.append((argv, kw)))
+    pricing._refresh_in_background(tmp_path)
+    pricing._refresh_in_background(tmp_path)  # second call inside the window: no second child
+    assert len(calls) == 1
+    argv, kw = calls[0]
+    assert argv[1] == "-I" and "-m" not in argv and kw["cwd"] == str(tmp_path)
+
+
+def test_tier_backfills_onto_existing_row(tmp_path):
+    from prismor.runtime import store, token_usage
+    for speed in ("standard", "fast"):  # same message, tier learned later
+        token_usage.record_llm_usage(workspace=tmp_path, session_id="s3", agent="claude", model="claude-opus-5-5",
+                                     usage={"input_tokens": 1000, "output_tokens": 100, "speed": speed},
+                                     message_id="same", ts="2026-12-17T00:00:00Z")
+    reqs = store.get_sessions_token_usage(["s3"])["s3"]["requests"]["claude-opus-5-5"]
+    assert [r["tier"] for r in reqs] == ["fast"]
+
+
+def test_failed_migration_is_retried(tmp_path, monkeypatch):
+    from prismor.runtime import store
+    db = tmp_path / "x.db"
+    import sqlite3
+    sqlite3.connect(db).close()
+    monkeypatch.setattr(store, "_migrate_schema", lambda c: False)
+    store._connect_ro(db).close()
+    assert str(db) not in store._MIGRATED_PATHS
+    monkeypatch.setattr(store, "_migrate_schema", lambda c: True)
+    store._connect_ro(db).close()
+    assert str(db) in store._MIGRATED_PATHS
+
+
+def test_context_names_never_paths():
+    from prismor.runtime import token_usage
+    import inspect
+    src = inspect.getsource(token_usage._wire_context)
+    assert 'rsplit("/", 1)[-1]' in src
+
+
+def test_heartbeat_corrupt_counts_do_not_raise():
+    from prismor.runtime.enterprise.heartbeat import _session_counts
+    assert _session_counts({"count": 3, "session_id": "a", "sessions": {"a": "x"}}) == [("a", 3)]

@@ -849,8 +849,10 @@ _EXPECTED_COLUMNS: Dict[str, List[tuple]] = {
 }
 
 
-def _migrate_schema(connection) -> None:
-    """Add any missing columns to managed tables. Idempotent."""
+def _migrate_schema(connection) -> bool:
+    """Add any missing columns to managed tables. Idempotent. False when an
+    ALTER failed (e.g. database locked), so a caller can try again later."""
+    ok = True
     for table, cols in _EXPECTED_COLUMNS.items():
         try:
             existing = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
@@ -863,8 +865,9 @@ def _migrate_schema(connection) -> None:
                 continue
             try:
                 connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sqltype}")
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                ok = ok and "duplicate column" in str(exc)  # another process added it
+    return ok
 
 
 def _dedupe_runtime_events_once(connection: sqlite3.Connection, db_path: Path) -> None:
@@ -1852,13 +1855,14 @@ def _connect_ro(db_path: Path):
         try:
             wc = sqlite3.connect(db_path)
             try:
-                _migrate_schema(wc)
+                ok = _migrate_schema(wc)
                 wc.commit()
             finally:
                 wc.close()
+            if ok:
+                _MIGRATED_PATHS.add(p)  # else retried on the next read (e.g. locked)
         except Exception:
             pass
-        _MIGRATED_PATHS.add(p)
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
@@ -3830,6 +3834,8 @@ _TOKEN_UPSERT = """
        OR excluded.cache_creation_tokens > COALESCE(cache_creation_tokens, 0)
        OR excluded.cache_1h_tokens > COALESCE(cache_1h_tokens, 0)
        OR (excluded.reported_cost_usd IS NOT NULL AND reported_cost_usd IS NOT excluded.reported_cost_usd)
+       OR (excluded.tier IS NOT NULL AND tier IS NULL)
+       OR excluded.reasoning_tokens > COALESCE(reasoning_tokens, 0)
 """
 
 

@@ -256,7 +256,7 @@ def _wire_context(session_id: str) -> Optional[Dict[str, Any]]:
         def name(key: str, n: str, i: int) -> str:
             if key == "system_prompt":
                 return f"Section {i + 1}"
-            return n.replace("\\", "/").rsplit("/", 1)[-1] if key == "memory" else n
+            return n.replace("\\", "/").rsplit("/", 1)[-1]  # memory file, scoped skill (apps/web:deploy)
         return {**{k: ctx.get(k) for k in ("used", "limit", "limit_source", "compact_at", "first", "turns",
                                            "estimated", "model", "models", "compactions")},
                 # Subagents by id, type and size: their task description is model-written content, so it stays local.

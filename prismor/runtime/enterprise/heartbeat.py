@@ -254,10 +254,11 @@ def record_call(
                 slot["session_id"] = session_id
                 # Per-session counts: one instance can run two sessions in the
                 # same minute, and crediting both to the last one put volume on
-                # the wrong session. ponytail: 50 sessions per slot, the rest
-                # land on the last session as before.
+                # the wrong session. ponytail: 10 sessions per slot (64 slots x
+                # 10 stays under the 1000-record spool), the rest land on the
+                # last session as before.
                 per = slot.setdefault("sessions", {})
-                if session_id in per or len(per) < 50:
+                if session_id in per or len(per) < 10:
                     per[session_id] = int(per.get(session_id, 0)) + 1
             data.setdefault("last_flush", time.time())
             data["v"] = 2
@@ -274,8 +275,11 @@ def _session_counts(slot: Dict[str, Any]) -> list:
     """[(session_id, count)] for one counter slot. Calls not in the per-session
     map (older counter files, sessions past the cap, calls with no session)
     go to the slot's last session, as before."""
-    total = int(slot.get("count", 0) or 0)
-    per = {k: int(v) for k, v in (slot.get("sessions") or {}).items() if int(v) > 0}
+    try:
+        total = int(slot.get("count", 0) or 0)
+        per = {k: int(v) for k, v in (slot.get("sessions") or {}).items() if int(v) > 0}
+    except (TypeError, ValueError, AttributeError):  # corrupt counter file
+        return [(slot.get("session_id"), total)] if isinstance(total := slot.get("count"), int) and total > 0 else []
     rest = total - sum(per.values())
     if rest > 0:
         last = slot.get("session_id")
