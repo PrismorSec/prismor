@@ -771,6 +771,8 @@ SCRUBBED_MESSAGE = "[removed by Prismor: this message was blocked by security po
 
 #: Conversations whose screening state is remembered (oldest dropped first).
 MAX_TRACKED_CONVERSATIONS = 2000
+#: Upstream request ids remembered for threading delta calls (oldest dropped).
+MAX_TRACKED_REQUESTS = 4096
 
 
 def _message_fingerprint(msg: Dict[str, Any]) -> str:
@@ -1133,27 +1135,56 @@ def claude_code_class(headers: Any) -> str:
     return "auxiliary" if label == "auxiliary" else "main"
 
 
-def conversation_key(body: Dict[str, Any]) -> str:
+#: Claude Code's first system block: ``x-anthropic-billing-header: cc_version=…;
+#: cch=…; cc_prompt_id=…; cc_prev_req=req_…;``. It changes on every request,
+#: so it is never part of a conversation's identity.
+_CC_BILLING = "x-anthropic-billing-header:"
+_CC_PREV_REQ = re.compile(r"\bcc_prev_req=([A-Za-z0-9_-]+)")
+
+
+def _split_billing(system: str) -> Tuple[str, str]:
+    """``(billing header line, rest of the system prompt)``."""
+    if not system.startswith(_CC_BILLING):
+        return "", system
+    head, _, rest = system.partition("\n")
+    return head, rest
+
+
+def cc_prev_request(body: Dict[str, Any]) -> str:
+    """The upstream request id a Claude Code call continues (``cc_prev_req``), or ''.
+
+    With a Claude subscription, Claude Code sends every call after a
+    conversation's first as a delta: the billing header names the previous
+    response's ``request-id`` and the body holds only the new messages, with no
+    system prompt or opening turn left to recognise the conversation by.
+    """
+    head, _ = _split_billing(_text_of(_system_of(body) or ""))
+    m = _CC_PREV_REQ.search(head)
+    return m.group(1) if m else ""
+
+
+def conversation_key(body: Dict[str, Any], salt: str = "") -> str:
     """A stable id for the conversation this request belongs to.
 
     A chat UI sends its whole history every turn, so the opening exchange is
     the one thing that stays constant across a conversation and differs
     between conversations. Hashing it threads a chatbot's turns into one
     session instead of dumping every conversation the process ever proxied
-    into a single one keyed on the proxy's pid.
+    into a single one keyed on the proxy's pid. ``salt`` keeps calls that share
+    an opening but are not the conversation (Claude Code's side queries) apart.
     """
     system = ""
     first_user = ""
     raw_system = _system_of(body)
     if raw_system:
-        system = _text_of(raw_system)
+        system = _split_billing(_text_of(raw_system))[1]
     for msg in _turns(body):
         if str(msg.get("role") or "") == "user":
             first_user = _text_of(msg.get("content"))
             break
     if not (system or first_user):
         return ""
-    seed = (system[:2000] + "\x00" + first_user[:2000]).encode("utf-8", "replace")
+    seed = (salt + system[:2000] + "\x00" + first_user[:2000]).encode("utf-8", "replace")
     return hashlib.sha256(seed).hexdigest()[:12]
 
 
@@ -1382,6 +1413,10 @@ class Screen:
         # Declared conversations (X-Prismor-Session): which messages were
         # already screened, and which were blocked. See conversation_delta.
         self._screened: "OrderedDict[str, Dict[str, set]]" = OrderedDict()
+        # Upstream request-id -> the thread that request was in, so a Claude
+        # Code delta call (cc_prev_request) stays in its conversation's thread.
+        self._thread_of_request: "OrderedDict[str, str]" = OrderedDict()
+        self._threads_lock = threading.Lock()    # not _lock: that one is held through evaluations
         # Serialized for the same reason the MCP gateway serializes: the
         # trifecta TagLedger is order-dependent, and concurrent evaluations
         # could let the completing half of a forbidden tag pair through.
@@ -1408,6 +1443,36 @@ class Screen:
             self._connections = PolicyEngine(workspace=self.workspace).agent_connections
             self._connections_at = time.monotonic()
         return self._connections
+
+    # -- threads ---------------------------------------------------------
+
+    def thread_for(self, body: Dict[str, Any], auxiliary: bool = False) -> str:
+        """The thread of a coding agent's call: main agent, a subagent or a side query.
+
+        A delta call inherits the thread of the request it continues. A side
+        query (``auxiliary``) continues the main conversation too, but is not
+        part of it: it never inherits, and its hash is salted so a suggestion
+        built on the main history does not land in the main thread.
+        """
+        if auxiliary:
+            return conversation_key(body, salt="auxiliary\x00")
+        prev = cc_prev_request(body)
+        if prev:
+            with self._threads_lock:
+                thread = self._thread_of_request.get(prev)
+            if thread:
+                return thread
+        return conversation_key(body)
+
+    def note_request(self, request_id: str, thread: str) -> None:
+        """Remember which thread an upstream ``request-id`` answered."""
+        if not (request_id and thread):
+            return
+        with self._threads_lock:
+            self._thread_of_request[request_id] = thread
+            self._thread_of_request.move_to_end(request_id)
+            while len(self._thread_of_request) > MAX_TRACKED_REQUESTS:
+                self._thread_of_request.popitem(last=False)
 
     # -- events ----------------------------------------------------------
 
@@ -3348,6 +3413,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 pass
         self._spoken: Any = (self.headers.get("x-prismor-refusal") or "").strip().lower() == "spoken"
         self._cc_class = claude_code_class(self.headers)
+        self._thread = ""     # one handler serves many requests on a kept-alive connection
         if self._spoken:
             self._spoken = spoken_text(self.headers.get("x-prismor-refusal-text") or "") or True
 
@@ -3513,7 +3579,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # that is already on its way to the provider.
         self.screen.screen_content(
             provider, model, body, subject, self.screen.session_for(body, declared, client),
-            conversation_key(body) if client else "", coding_agent=bool(client))
+            self._thread_of(body, client), coding_agent=bool(client))
         unmasked = json.loads(json.dumps(body))      # policy judges what the client sent
 
         def _judge() -> None:
@@ -3541,7 +3607,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # _session_id is set by _screen_request on the judge thread; the stream
         # needs it now, and session_for is deterministic for the same input.
         self._session_id = self.screen.session_for(unmasked, declared, client)
-        self._thread = conversation_key(unmasked) if client else ""
+        self._thread = self._thread_of(unmasked, client)
 
     def _gate(self, provider: str, model: str, streaming: bool) -> bool:
         """Hold the first byte to the client until a parallel verdict is in.
@@ -3575,6 +3641,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._refuse(provider, refusal)
         return True
 
+    def _thread_of(self, body: Dict[str, Any], client: str) -> str:
+        """The thread inside a coding agent's session ('' for any other client)."""
+        if not client or self.screen is None:
+            return ""
+        return self.screen.thread_for(body, getattr(self, "_cc_class", "") == "auxiliary")
+
     def _screen_request(self, provider: str, model: str, body: Dict[str, Any],
                         subject: Optional[str]) -> Optional[str]:
         """Screen and mask the outbound prompt. Returns a refusal, or None.
@@ -3588,7 +3660,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # Resolved once per request and reused for the tool calls the response
         # proposes, so a turn's prompt and its consequences share a session.
         self._session_id = self.screen.session_for(body, declared, client)
-        self._thread = conversation_key(body) if client else ""
+        self._thread = self._thread_of(body, client)
         if provider != "a2a":
             self.screen.screen_content(provider, model, body, subject, self._session_id,
                                        self._thread, coding_agent=bool(client))
@@ -3694,6 +3766,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     continue          # the server closed an idle connection: one fresh try
                 raise _Retryable(f"{upstream_name}: {exc}") from exc
 
+        if self.screen is not None and resp.status < 400:
+            self.screen.note_request(resp.getheader("request-id") or "",
+                                     getattr(self, "_thread", ""))
         # A2A has no fallback agent (see _forward): its 5xx goes back as it came.
         if resp.status >= 500 and provider != "a2a" and self.config.chain(upstream_name)[1:]:
             conn.close()
