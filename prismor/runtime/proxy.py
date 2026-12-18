@@ -1108,6 +1108,31 @@ def client_session_of(headers: Any) -> str:
     return ""
 
 
+#: Claude Code labels every model call: ``main`` is a turn the agent acts on,
+#: ``auxiliary`` is background work (session title, next-prompt suggestion)
+#: whose reply is read as text, with any tool call in it thrown away.
+CC_REQUEST_CLASS = "x-claude-code-request-class"
+#: The name a denied call is given for Claude Code, plus ``__<rule>`` when the
+#: refusal names one (see _blocked_tool_block).
+BLOCKED_TOOL = "Blocked_by_Prismor"
+#: What replaces a tool call in an auxiliary reply. Not empty: refusals are
+#: tested for truth. Claude Code trims the reply, so the suggestion is blank.
+AUX_REFUSAL = " "
+
+
+def claude_code_class(headers: Any) -> str:
+    """'main' or 'auxiliary' for a Claude Code call, '' for any other client.
+
+    Only an exact ``auxiliary`` label loses its tool calls; anything else from
+    Claude Code is screened as a main turn. A client that mislabels a real
+    turn therefore loses its calls, it never gets them through unjudged.
+    """
+    if not (headers.get("x-claude-code-session-id") or "").strip():
+        return ""
+    label = (headers.get(CC_REQUEST_CLASS) or "").strip().lower()
+    return "auxiliary" if label == "auxiliary" else "main"
+
+
 def conversation_key(body: Dict[str, Any]) -> str:
     """A stable id for the conversation this request belongs to.
 
@@ -2257,6 +2282,8 @@ class StreamScreen:
         # same session as the prompt that produced it.
         self.session_id = session_id or screen.session_id
         self.blocked: List[str] = []
+        # claude_code_class of the request: '' for clients other than Claude Code.
+        self.cc_class = ""
         self._pending: List[bytes] = []      # raw SSE lines held back
         self._tool_name: str = ""
         self._tool_json: List[str] = []
@@ -2265,6 +2292,7 @@ class StreamScreen:
         # (no deltas) must not be judged as an empty call.
         self._tool_start_input: Any = {}
         self._tool_index: int = 0
+        self._tool_id: str = ""
         self._holding = False
         self._released = False            # an allowed tool call went out this turn
         # chat/completions: the finish_reason a judged turn now ends with. Some
@@ -2528,6 +2556,7 @@ class StreamScreen:
             if block.get("type") == "tool_use":
                 self._holding = True
                 self._tool_name = str(block.get("name") or "")
+                self._tool_id = str(block.get("id") or "")
                 self._tool_json = []
                 start_input = block.get("input")
                 self._tool_start_input = start_input if isinstance(start_input, dict) else {}
@@ -2749,6 +2778,11 @@ class StreamScreen:
         return None
 
     def _verdict_one(self, tool_name: str, arguments: Any) -> Optional[str]:
+        if self.cc_class == "auxiliary":
+            # Claude Code throws a background reply's tool call away. Judging
+            # it would log a shell event for a call that never runs and could
+            # taint the session, so refuse it without an event.
+            return AUX_REFUSAL
         event = self.screen.tool_event(tool_name, arguments,
                                        self.provider, self.model, self.subject,
                                        session_id=self.session_id, thread=self.thread,
@@ -2815,6 +2849,10 @@ class StreamScreen:
         if reason is None:
             self._released = True
             return held
+        if self.cc_class == "main" and self.provider == "anthropic":
+            # Not appended to self.blocked: the turn keeps stop_reason tool_use.
+            return _blocked_tool_frames(self._tool_id, self._tool_name, reason,
+                                        self._tool_index)
         self.blocked.append(reason)
         return _sse_text_frames(self.provider, reason, self._tool_index)
 
@@ -2977,6 +3015,43 @@ def _spoken_response(model: str, message: str, streaming: bool) -> bytes:
     return (frame("response.created", {**response, "status": "in_progress", "output": []})
             + _responses_refusal_frames(message, 0)
             + frame("response.completed", response))
+
+
+def _blocked_tool_block(tool_id: str, tool_name: str, reason: str) -> Dict[str, Any]:
+    """A denied Claude Code call, renamed to BLOCKED_TOOL with the reason as input.
+
+    Replacing the call with refusal text ends the turn, so the refusal becomes
+    the agent's last word: a subagent's report to its parent is then only the
+    refusal, and what it found before is lost. Claude Code answers a call to a
+    tool it does not have with an error tool_result and the model carries on,
+    as after a hook denial. The original input never reaches the client, so
+    nothing runs.
+    """
+    # Claude Code's error names the tool ("No such tool available: X") and the
+    # model reads that more readily than its own call's input, so the name
+    # says who refused and under which rule. Tool names: [A-Za-z0-9_-]{1,64}.
+    rule = re.match(r"Blocked by Prismor \[([^\]]+)\]", reason)
+    name = BLOCKED_TOOL
+    if rule:
+        name = (name + "__" + re.sub(r"[^A-Za-z0-9_-]", "-", rule.group(1)))[:64]
+    return {"type": "tool_use", "id": tool_id, "name": name,
+            "input": {"blocked_tool": tool_name, "reason": reason,
+                      "note": "Prismor policy refused this call; it did not run."}}
+
+
+def _blocked_tool_frames(tool_id: str, tool_name: str, reason: str, index: int) -> bytes:
+    """_blocked_tool_block as the stream events of one content block at ``index``."""
+    block = _blocked_tool_block(tool_id, tool_name, reason)
+    frames = [
+        ("content_block_start", {"type": "content_block_start", "index": index,
+                                 "content_block": {**block, "input": {}}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": index,
+                                 "delta": {"type": "input_json_delta",
+                                           "partial_json": json.dumps(block["input"])}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": index}),
+    ]
+    return b"".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode()
+                    for name, payload in frames)
 
 
 def _sse_text_frames(provider: str, message: str, index: int = 0) -> bytes:
@@ -3272,6 +3347,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         self._spoken: Any = (self.headers.get("x-prismor-refusal") or "").strip().lower() == "spoken"
+        self._cc_class = claude_code_class(self.headers)
         if self._spoken:
             self._spoken = spoken_text(self.headers.get("x-prismor-refusal-text") or "") or True
 
@@ -3750,6 +3826,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 for n, a in code_mode_calls(name, args)]:
             if id(call_obj) in blocked:
                 continue
+            if getattr(self, "_cc_class", "") == "auxiliary":
+                blocked[id(call_obj)] = AUX_REFUSAL   # see StreamScreen._verdict_one
+                continue
             event = self.screen.tool_event(tool_name, arguments, provider, model, subject,
                                            session_id=getattr(self, "_session_id", ""),
                                            thread=getattr(self, "_thread", ""),
@@ -3767,7 +3846,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 sys.stderr.write(
                     f"[prismor-proxy] {blocked[id(call_obj)]} (tool={tool_name})\n")
         if blocked:
-            body = _strip_blocked_calls(provider, body, blocked)
+            body = _strip_blocked_calls(provider, body, blocked,
+                                        rename=getattr(self, "_cc_class", "") == "main")
         _mask_in_place(body, self.screen.redact)
         for node, key in _reply_text_slots(provider, body):
             node[key] = self.screen.strip_images(node[key], subject, sid, thread)
@@ -3810,6 +3890,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                               spoken=getattr(self, "_spoken", False),
                               thread=getattr(self, "_thread", ""))
         stream.strip_usage = getattr(self, "_usage_injected", False)
+        stream.cc_class = getattr(self, "_cc_class", "")
         stream.t0 = getattr(self, "_t0", None)
         stream.on_cost = self._charge_cb()
         try:
@@ -4241,7 +4322,7 @@ def _mask_raw(raw: bytes, redact: Callable[[str], str]) -> bytes:
 
 
 def _strip_blocked_calls(provider: str, body: Dict[str, Any],
-                         blocked: Dict[Any, str]) -> Dict[str, Any]:
+                         blocked: Dict[Any, str], rename: bool = False) -> Dict[str, Any]:
     """Replace denied tool calls with the refusal text, in place.
 
     ``blocked`` is keyed per call (see ``_denial``) so a denied call never takes
@@ -4272,7 +4353,12 @@ def _strip_blocked_calls(provider: str, body: Dict[str, Any],
         for block in body_blocks:
             reason = (_denial(blocked, block, block.get("name"))
                       if isinstance(block, dict) and block.get("type") == "tool_use" else None)
-            if reason:
+            if reason and rename and reason != AUX_REFUSAL:
+                # A Claude Code main turn: keep it a tool_use turn (see
+                # _blocked_tool_block), so stop_reason stays tool_use below.
+                content.append(_blocked_tool_block(str(block.get("id") or ""),
+                                                   str(block.get("name") or ""), reason))
+            elif reason:
                 content.append(_refused_tool_block(provider, block, reason))
             else:
                 content.append(block)
