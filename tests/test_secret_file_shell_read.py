@@ -34,6 +34,7 @@ def _hits(cmd):
     "tail -n 20 /srv/app/prod.env",
     "grep API_KEY secrets.env",
     "cat prod.env.local",
+    "cat *.env",
 ])
 def test_flags(cmd):
     hits = _hits(cmd)
@@ -62,13 +63,20 @@ def test_flags(cmd):
     "cat prod.env.sample",
     "cat app.env.template",
     "cat config/prod.env.example",
+    "cat app.example.env",
     "cat example.env",
     "cat sample.env",
     "cat template.env",
     "cat foo.environment",
     "cat .envrc",
+    "cp prod.env prod.env.bak",
     "grep -q '^KEY=' secrets.env",
+    "docker run --env-file prod.env app",
     "prismor cloak add --env-file secrets.env",
+    'grep -rn "process.env" src',
+    "rg import.meta.env src",
+    "grep -n Deno.env main.ts",
+    "grep -rn os.environ .",
 ])
 def test_quiet(cmd):
     # Inert matches (a heredoc fed to cat) may still be reported, never blocked.
