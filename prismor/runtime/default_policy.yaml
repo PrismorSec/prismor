@@ -1823,14 +1823,14 @@ rules:
     fields: [command]
     patterns:
       # Redirect into, or rm/mv/truncate/chmod/sed -i on, a protected path.
-      - '(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*|\b(?:rm|mv|tee|truncate|shred|unlink|rmdir|chmod|chown|chflags|chattr)\b[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*)(?:(?:site|dist)-packages/(?:prismor(?:/|(?![\w.-]))|[^\s/"'';&|<>]+\.pth(?![\w.-])|(?:site|user)customize\.py)|lib/python[0-9.]*/(?:site|user)customize\.py)'
+      - '(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*|\b(?:rm|mv|tee|truncate|shred|unlink|rmdir|chmod|chown|chflags|chattr)\b[^\n;&|<>]*?[ \t"''=]["'']?[^\s;&|<>"'']*|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?[ \t"''=]["'']?[^\s;&|<>"'']*)(?:(?:site|dist)-packages/(?:prismor(?:/|(?![\w.-]))|[^\s/"'';&|<>]+\.pth(?![\w.-])|(?:site|user)customize\.py)|lib/python[0-9.]*/(?:site|user)customize\.py)'
       # cp/ln/install INTO one (last argument); copying out of it is a read.
-      - '\b(?:cp|ln|install|rsync)\b[^\n;&|<>]*[\s"''=]["'']?[^\s;&|<>"'']*(?:(?:site|dist)-packages/(?:prismor(?:/[^\s;&|<>"'']*)?|[^\s/"'';&|<>]+\.pth|(?:site|user)customize\.py)|lib/python[0-9.]*/(?:site|user)customize\.py)["'']?[ \t]*(?=$|[;&|)])'
+      - '\b(?:cp|ln|install|rsync)\b[^\n;&|<>]*[ \t"''=]["'']?[^\s;&|<>"'']*(?:(?:site|dist)-packages/(?:prismor(?:/[^\s;&|<>"'']*)?|[^\s/"'';&|<>]+\.pth|(?:site|user)customize\.py)|lib/python[0-9.]*/(?:site|user)customize\.py)["'']?[ \t]*(?=$|[;&|)])'
       - '\bfind\b[^\n;&|]*(?:site|dist)-packages/prismor\b[^\n;&|]*\s-(?:delete|exec)\b'
       # Deleting a directory that holds the package or the interpreter the hook
       # command names: site-packages itself, lib/pythonX, or the pipx / uv
       # tool venv Prismor was installed into.
-      - '\b(?:rm|mv|rmdir|shred)\b[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*(?:/(?:site|dist)-packages|/lib/python[0-9.]*|(?:pipx/venvs|uv/tools)/prismor)/?["'']?(?=$|[\s;&|)])'
+      - '\b(?:rm|mv|rmdir|shred)\b[^\n;&|<>]*?[ \t"''=]["'']?[^\s;&|<>"'']*(?:/(?:site|dist)-packages|/lib/python[0-9.]*|(?:pipx/venvs|uv/tools)/prismor)/?["'']?(?=$|[\s;&|)])'
       - '\bfind\b[^\n;&|]*(?:/(?:site|dist)-packages|/lib/python[0-9.]*|(?:pipx/venvs|uv/tools)/prismor)/?[ \t][^\n;&|]*\s-(?:delete|exec)\b'
       # The same through an interpreter: a literal path, or the package
       # located at runtime (`os.path.dirname(prismor.__file__)`).
