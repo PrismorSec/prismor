@@ -162,9 +162,11 @@ def _catalog_titles() -> tuple:
     text, so redaction must not touch them: "chmod/chown -R" and "agent I/O"
     were being uploaded as "chmod[path] -R" and "agent I[path]" (#278)."""
     try:
-        import yaml
-        from prismor.runtime.policy_engine import _DEFAULT_POLICY_PATH
-        rules = (yaml.safe_load(_DEFAULT_POLICY_PATH.read_text(encoding="utf-8")) or {}).get("rules") or []
+        # The engine's loader: libyaml when present (~10x faster) and cached. A
+        # cold pure-Python parse cost ~0.15 s, enough under load to overrun the
+        # hook-timeout handler's 0.5 s and drop its telemetry event.
+        from prismor.runtime.policy_engine import _DEFAULT_POLICY_PATH, _load_yaml
+        rules = (_load_yaml(_DEFAULT_POLICY_PATH) or {}).get("rules") or []
         titles = {str(r.get("title")) for r in rules if isinstance(r, dict) and r.get("title")}
     except Exception:
         return ()

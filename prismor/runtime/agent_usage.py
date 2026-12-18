@@ -262,9 +262,12 @@ def import_all() -> Dict[str, int]:
                 stamp = [st.st_mtime_ns, st.st_size] + ([wal.stat().st_mtime_ns] if wal.exists() else [])
                 if stamps.get(str(f)) == stamp:
                     continue
+                file_rows = 0
                 for sid, ws, rows in read(f):
-                    _record_many(ws, sid, agent, rows)
-                    counts[agent] = counts.get(agent, 0) + len(rows)
+                    _record_many(ws, sid, agent, rows, raise_on_error=True)
+                    file_rows += len(rows)
+                if file_rows:
+                    counts[agent] = counts.get(agent, 0) + file_rows
                 stamps[str(f)] = stamp
                 changed = True
             except (OSError, sqlite3.Error, ValueError):

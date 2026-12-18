@@ -168,6 +168,7 @@ packages = [
 "SKILL.md" = "prismor/runtime/data/SKILL.md"
 "docs/acp.md" = "prismor/runtime/data/docs/acp.md"
 "docs/agent-coverage.md" = "prismor/runtime/data/docs/agent-coverage.md"
+"docs/agentcore.md" = "prismor/runtime/data/docs/agentcore.md"
 "docs/agentic-architecture-review.md" = "prismor/runtime/data/docs/agentic-architecture-review.md"
 "docs/architecture.md" = "prismor/runtime/data/docs/architecture.md"
 "docs/attestation-bundle.md" = "prismor/runtime/data/docs/attestation-bundle.md"

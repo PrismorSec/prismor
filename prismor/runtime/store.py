@@ -3828,8 +3828,14 @@ _TOKEN_UPSERT = """
 """
 
 
-def record_token_usages(workspace: Path, session_id: str, rows: List[Dict[str, Any]]) -> List[bool]:
-    """Record assistant turns' token usage in one connection. Fail-open.
+def record_token_usages(
+    workspace: Path,
+    session_id: str,
+    rows: List[Dict[str, Any]],
+    *,
+    raise_on_error: bool = False,
+) -> List[bool]:
+    """Record assistant turns' token usage in one connection. Fail-open by default.
 
     Deduped on ``message_id`` -- a single assistant turn can trigger several
     PostToolUse hooks (parallel tool calls), which would otherwise count the
@@ -3837,6 +3843,8 @@ def record_token_usages(workspace: Path, session_id: str, rows: List[Dict[str, A
     bucket: subagent transcripts write one line per content block with
     output_tokens still growing, so the first line seen undercounts.
     Returns, per row, True for a new row or one whose counts grew.
+    Pass ``raise_on_error=True`` when the caller needs to distinguish a
+    transient write failure from an all-duplicate no-op (e.g. backfill stamps).
     """
     rows = [r for r in rows if r.get("message_id")]
     if not rows:
@@ -3856,7 +3864,15 @@ def record_token_usages(workspace: Path, session_id: str, rows: List[Dict[str, A
             return changed
         finally:
             connection.close()
+    except (sqlite3.Error, OSError):
+        # A lock or a full disk passes; a caller that stamps what it read
+        # must not stamp this.
+        if raise_on_error:
+            raise
+        return [False] * len(rows)
     except Exception:
+        # Bad data (a count past SQLite's INTEGER) fails the same way on every
+        # retry: stay fail-open, or one transcript breaks a whole report.
         return [False] * len(rows)
 
 

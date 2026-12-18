@@ -106,3 +106,40 @@ def test_import_all_stores_once_and_skips_unchanged(tmp_path, monkeypatch):
     assert au.import_all() == {}  # unchanged file: not read again
     usage = store.get_sessions_token_usage(["s9"])["s9"]
     assert usage["turns"] == 1 and usage["by_model"]["gpt-5-mini"]["input"] == 10
+
+
+def test_import_all_does_not_stamp_on_transient_sqlite_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path / "copilot"))
+    monkeypatch.setenv("GEMINI_DATA_DIR", str(tmp_path / "none"))
+    monkeypatch.setenv("OPENCODE_DATA_DIR", str(tmp_path / "none"))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    f = tmp_path / "copilot" / "session-state" / "s10" / "events.jsonl"
+    f.parent.mkdir(parents=True)
+    f.write_text(
+        json.dumps({"type": "session.start", "data": {"sessionId": "s10", "context": {"cwd": str(ws)}}}) + "\n"
+        + json.dumps({"type": "session.usage_record", "timestamp": "2026-11-03T19:39:27Z", "data": {
+            "usage": {"model": "gpt-5-mini", "apiCallId": "lock-1", "inputTokens": 40, "outputTokens": 8}}}) + "\n",
+        encoding="utf-8",
+    )
+    db_path = store.initialize_database(ws)
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        store.sqlite3,
+        "connect",
+        lambda *a, **kw: real_connect(*a, **{**kw, "timeout": 0.05}),
+    )
+
+    locker = real_connect(db_path, isolation_level=None)
+    try:
+        locker.execute("BEGIN IMMEDIATE")
+        assert au.import_all() == {}
+        assert store.get_sessions_token_usage(["s10"]) == {}
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+    assert au.import_all() == {"copilot": 1}
+    usage = store.get_sessions_token_usage(["s10"])["s10"]
+    assert usage["turns"] == 1 and usage["by_model"]["gpt-5-mini"]["input"] == 40

@@ -15,6 +15,8 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import tempfile
+from pathlib import Path
 from typing import List, NamedTuple, Optional, Pattern, Tuple
 
 # Commands whose quoted argument is executed, not printed. A match inside one of
@@ -1281,12 +1283,18 @@ _FOR_HEADER_RE = re.compile(r"(?:^|[;&|\n])[ \t]*for[ \t]+([A-Za-z_][A-Za-z0-9_]
 # and no expansion: what the closed grammar below accepts as a file name.
 _PLAIN_NAME = r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*"
 _PLAIN_PATH = r"(?:/tmp/)?" + _PLAIN_NAME + r"(?:/" + _PLAIN_NAME + r")*"
-_FILE_HEREDOC_RE = re.compile(
-    r"\s*(?:cat(?:[ \t]*>{1,2}[ \t]*(?P<a>" + _PLAIN_PATH + r"))?"
-    r"|tee(?:[ \t]+-a)?[ \t]+(?P<b>" + _PLAIN_PATH + r"))"
-    r"""[ \t]*<<-?[ \t]*(?:'\w+'|"\w+"|\\\w+)"""
-    r"(?:[ \t]*>{1,2}[ \t]*(?P<c>/dev/null|" + _PLAIN_PATH + r"))?[ \t]*"
-)
+
+
+def _file_heredoc_pattern(path: str) -> str:
+    return (
+        r"(?:cat(?:[ \t]*>{1,2}[ \t]*(?P<a>" + path + r"))?"
+        r"|tee(?:[ \t]+-a)?[ \t]+(?P<b>" + path + r"))"
+        r"""[ \t]*<<-?[ \t]*(?:'\w+'|"\w+"|\\\w+)"""
+        r"(?:[ \t]*>{1,2}[ \t]*(?P<c>/dev/null|" + path + r"))?[ \t]*"
+    )
+
+
+_FILE_HEREDOC_RE = re.compile(r"\s*" + _file_heredoc_pattern(_PLAIN_PATH))
 # The only commands allowed beside such a write: a test run, one named shell
 # script, or a plain echo.
 _BESIDE_HEREDOC_RE = re.compile(
@@ -1295,6 +1303,46 @@ _BESIDE_HEREDOC_RE = re.compile(
     r"|echo(?:[ \t]+[A-Za-z0-9_.,:=/-]+)*)(?:[ \t]+2>&1)?"
 )
 _WRITTEN_EXTS = _TEXT_FILE_EXTS | {"", ".sh", ".bash", ".py", ".json", ".yaml", ".yml"}
+
+
+# A single write can also create an ordinary Python module. Keep this
+# narrower than the general heredoc grammar in what may run beside it.
+_WRITE_PATH = r"(?:\./|/)?" + _PLAIN_NAME + r"(?:/" + _PLAIN_NAME + r")*"
+_SINGLE_WRITE = re.compile(
+    r"[ \t]*(?:cd[ \t]+(?P<directory>" + _WRITE_PATH + r")[ \t]*&&[ \t]*)?"
+    + _file_heredoc_pattern(_WRITE_PATH)
+)
+
+
+def mode_file_heredoc_spans(command: str, workspace: Optional[Path], cwd: str) -> List[Tuple[int, int]]:
+    """Only discount data for mode command rules, never for path or content rules."""
+    docs = heredocs(command)
+    if len(docs) != 1 or docs[0].expands or command[docs[0].end:].strip():
+        return []
+    h = docs[0]
+    match = _SINGLE_WRITE.fullmatch(command[:h.body_start - 1])
+    if not match:
+        return []
+    targets = [t for t in match.group("a", "b", "c") if t and t != "/dev/null"]
+    if len(targets) != 1 or (match["a"] and match["c"]):
+        return []
+    target = Path(targets[0])
+    if target.suffix.lower() not in _WRITTEN_EXTS or target.name.lower() in {
+        "setup.py", "conftest.py", "sitecustomize.py", "usercustomize.py",
+    }:
+        return []
+    base = Path(cwd or workspace or Path.cwd())
+    if not base.is_absolute():
+        base = (workspace or Path.cwd()) / base
+    destination = base / (match["directory"] or "") / target
+    # A plain-looking filename may alias a startup file or a device.
+    if destination.is_symlink() or (destination.exists() and not destination.is_file()):
+        return []
+    destination = destination.resolve()
+    roots = [Path("/tmp"), Path(tempfile.gettempdir()), workspace or Path.cwd()]  # nosec B108 - compared against, never written
+    if any(root.resolve() in destination.parents for root in roots):
+        return [(h.body_start, h.body_end)]
+    return []
 
 
 def _is_unexecuted_file_heredoc(command: str, hdocs: List[Heredoc]) -> bool:

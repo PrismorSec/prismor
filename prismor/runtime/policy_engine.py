@@ -2436,8 +2436,9 @@ class PolicyEngine:
             self.semantic_guard_config = sg
 
         # settings.agent_notices: HIGH/CRITICAL findings that do not block are
-        # also put in the model's context, not only printed to stderr.
-        self.agent_notices = settings.get("agent_notices") is True
+        # also put in the model's context, not only printed to stderr. On
+        # unless a policy sets it false: stderr on exit 0 reaches no model.
+        self.agent_notices = settings.get("agent_notices") is not False
 
         self.pii = PiiSettings.from_mapping(settings.get("pii"))
         for _pii_err in self.pii.errors:
@@ -2920,9 +2921,10 @@ class PolicyEngine:
                     # every rewrite: nothing left means only data matched.
                     # Self-protection rules stay out: their paths are files a
                     # Python script really opens.
-                    # For these Git rules, a data-only match is not a finding.
+                    # A mode controls commands, not the contents of a file write.
+                    mode_command = rule.category == "mode_command_control"
                     suppress_data_heredoc = (
-                        rule.id in ("git-remote-hijack", "nudge-git-force-push")
+                        (mode_command or rule.id in ("git-remote-hijack", "nudge-git-force-push"))
                         and len(check_fields) == 1 and check_fields[0] == "command"
                         and not rule.match_all
                     )
@@ -2935,12 +2937,18 @@ class PolicyEngine:
                         from prismor.runtime.shell_context import (
                             blank_keep_lines,
                             data_heredoc_spans,
+                            mode_file_heredoc_spans,
                         )
                         _raw = str(event.get("command") or "")
-                        _data = data_heredoc_spans(_raw)
+                        _cwd = str((event.get("metadata") or {}).get("cwd") or "")
+                        # Keep the existing inert verdict for other data sinks.
+                        # Only a confirmed single write drops a mode finding.
+                        _data = mode_file_heredoc_spans(_raw, self.workspace, _cwd) if mode_command else []
+                        if not _data:
+                            suppress_data_heredoc = suppress_data_heredoc and not mode_command
+                            _data = data_heredoc_spans(_raw)
                         if _data:
                             _rest = blank_keep_lines(_raw, _data)
-                            _cwd = str((event.get("metadata") or {}).get("cwd") or "")
                             _views = [_rest, _normalize_command(_rest, _cwd)]
                             _views += [w for w in map(_respell_windows, list(_views)) if w]
                             _views += [d for d in map(_dequote_shell, list(_views)) if d]

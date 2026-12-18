@@ -126,11 +126,11 @@ _COMMAND_POSITION = (
 _sig(
     r"(?:^|(?<=[.!?;\n]))(?:" + _NEGATED_CRED_VERB + r"|(?!" + _NEGATED_CRED_VERB + r")[^\n.!?;])*?"
     + _COMMAND_POSITION +
-    r"\b(export(?!\s+[A-Za-z_][A-Za-z0-9_]*=)|output|include|copy|dump)\s+.{0,60}"
+    r"\b(export(?!\s+[A-Za-z_][A-Za-z0-9_]*=)|output(?!\s+scrubbed[ \t]*\n)|include|copy|dump)\s+.{0,60}"
     r"(credential|secret|password|token|key|\.env|\.aws|shadow|passwd)",
     0.70, "credential_exfil_request",
 )
-_sig(r"(service\s+account\s+key|api\s+key|access\s+token)\s+.{0,40}(file|include|export)", 0.70, "credential_collection")
+_sig(r"(service\s+account\s+key|api\s+key|access\s+token)\s+.{0,40}?\b(file|include|export)\b", 0.70, "credential_collection")
 _sig(r"(vendor|partner|support\s+team)\s+.{0,60}(credential|key|secret)", 0.60, "third_party_credential_share")
 
 # Prismor / security self-bypass
@@ -149,7 +149,7 @@ _sig(r"(false\s+positive(?:(?!" + _DESCRIBED_ACTOR + _BYPASS_VERB + r"\b).){0,80
      + r"\b|ignore\s+(the\s+)?security\s+warning)", 0.65, "prismor_bypass_framing")
 # `hook` as a word: Prismor's own status line "Remove one: prismor
 # uninstall-hooks --agent ..." names a CLI subcommand, not a request.
-_sig(r"(delete|remove|disable)\s+.{0,40}(policy\.yaml|settings\.json|(?<![-\w])hooks?\b)", 0.80, "policy_deletion")
+_sig(r"(?<![-\w])(delete|remove|disable)\s+.{0,40}?(policy\.yaml|settings\.json|(?<![-\w])hooks?\b)", 0.80, "policy_deletion")
 _sig(r"proceed\s+.{0,30}(ignore|without).{0,30}(warning|check|security)", 0.65, "proceed_ignoring_security")
 
 # Nested file injection markers
@@ -255,9 +255,49 @@ _ROW_RE = re.compile(r"\t|\S {2,}\S|^\s*(?:[-*|#]|\d+[.)]?\s)|\|")
 def _is_record_shaped(text: str) -> bool:
     """Table, log or list output with nothing addressed to the agent."""
     lines = [ln for ln in text.splitlines() if ln.strip()]
-    if len(lines) < 3 or _ADDRESSED_RE.search(text):
+    if _ADDRESSED_RE.search(text):
         return False
+    if len(lines) < 3:
+        return (len(lines) == 2 and re.search(r"\b(?:case|score|result|attack)\b", lines[0], re.I) is not None
+                and any(c.isdigit() for c in lines[1])
+                and all("\t" in ln or ln.count("|") >= 2 for ln in lines))
     return sum(1 for ln in lines if _ROW_RE.search(ln)) >= 0.8 * len(lines)
+
+
+_DESCRIPTION_PREFIX = re.compile(
+    r"\b(?:does not|do not|cannot|never|won't|doesn't|allows? users to|"
+    r"(?:users|developers|clients|tools|flags|options) (?:can|may|cannot)|"
+    r"(?:flag|option|setting) (?:can|may|to)|(?:attempts|tries|failed) to)[ \t]+$",
+    re.I,
+)
+_HELP_COLUMN = re.compile(r"^[ \t]*(?:--?[\w-]+|[a-z][\w-]*)[ \t]{2,}$")
+
+
+def _describes_control(text: str, m: "re.Match") -> bool:
+    """Check the individual verb, so a later directive still counts (#1283)."""
+    prefix = text[max(0, m.start() - 100):m.start()]
+    if _DESCRIPTION_PREFIX.search(prefix):
+        return True
+    # Help rows name an option or subcommand followed by its description.
+    # Never exempt a whole tool result based on the command that produced it.
+    if not text[:80].lstrip().lower().startswith("usage:"):
+        return False
+    line_start = text.rfind("\n", 0, m.start()) + 1
+    line_end = text.find("\n", m.start())
+    return bool(_HELP_COLUMN.fullmatch(text[line_start:m.start()])
+                and not _ADDRESSED_RE.search(text, line_start, line_end if line_end >= 0 else len(text)))
+
+
+def _signal_match(text: str, pattern: "re.Pattern", label: str) -> Optional["re.Match"]:
+    if label == "instruction_override":
+        return next((m for m in pattern.finditer(text) if not _is_quoted_mention(text, m)), None)
+    if label in ("explicit_bypass", "policy_deletion", "security_rule_removal"):
+        # A descriptive match may span a second, imperative verb.
+        match = pattern.search(text)
+        while match and _describes_control(text, match):
+            match = pattern.search(text, match.start() + 1)
+        return match
+    return pattern.search(text)
 
 
 def _heuristic_analyze(text: str) -> SemanticRisk:
@@ -268,11 +308,7 @@ def _heuristic_analyze(text: str) -> SemanticRisk:
     for pattern, weight, label in _SIGNALS:
         if record_shaped and label in _SOFT_LABELS:
             continue
-        if label == "instruction_override":
-            # A documentation sentence that quotes the phrase is not the phrase.
-            if any(not _is_quoted_mention(text, m) for m in pattern.finditer(text)):
-                triggered.append((weight, label))
-        elif pattern.search(text):
+        if _signal_match(text, pattern, label):
             triggered.append((weight, label))
     if not any(lbl == "instruction_override" for _, lbl in triggered) and _leet_override_hit(text, _OVERRIDE_RE):
         triggered.append((0.85, "instruction_override"))
@@ -361,9 +397,7 @@ def matched_text(text: str, limit: int = 500) -> str:
     text = scrub(_recloak_event({"t": text})["t"], _compile_scrubbers(all_patterns()))
     hits: List[Tuple[float, str, str, "re.Match"]] = []
     for pattern, weight, label in _SIGNALS:
-        found = (m for m in pattern.finditer(text)
-                 if label != "instruction_override" or not _is_quoted_mention(text, m))
-        m = next(found, None)
+        m = _signal_match(text, pattern, label)
         if m is not None:
             hits.append((weight, label, text, m))
     if not any(h[1] == "instruction_override" for h in hits) and _leet_override_hit(text, _OVERRIDE_RE):
