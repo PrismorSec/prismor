@@ -52,6 +52,7 @@ assets/*
 !assets/prismor-modes.png
 !assets/session-flow.png
 experiments/*
+!experiments/web_taint/
 .agents/*node_modules/
 node_modules/
 
