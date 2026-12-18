@@ -52,6 +52,7 @@ assets/*
 !assets/prismor-modes.png
 !assets/session-flow.png
 experiments/*
+!experiments/bash_complexity/
 .agents/*node_modules/
 node_modules/
 
