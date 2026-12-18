@@ -6652,8 +6652,10 @@ function renderExtEvents(d) {
 }
 async function extApprove(id) {
   try {
-    await apiFetch('/api/extensions/approve', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({id: id, workspace: _serverWorkspace || undefined})});
+    const r = await approvePost('/api/extensions/approve', {id: id, workspace: _serverWorkspace || undefined},
+      'Mark this extension reviewed?', 'Mark reviewed');
+    if (!r) return;
+    if (!r.res.ok) throw new Error(r.d.error || 'HTTP ' + r.res.status);
     toast('Marked reviewed');
     _extCache = null;
     if (_sessionViewState && _sessExt && document.getElementById('page-session')?.classList.contains('active')) loadSessionExtensions(_sessionViewState.sessionId, _sessionViewState.workspace);
@@ -10672,11 +10674,28 @@ async function apprDenyAll() {
   toast(done === ids.length ? 'Denied ' + done : 'Denied ' + done + ' of ' + ids.length + (bad && bad.err ? ': ' + bad.err : ''), done !== ids.length);
   loadApprovals();
 }
+// Approving takes the unlock password: a local script can reach this server,
+// and the password is what tells a person from an agent. The server answers a
+// right one with a 30-minute cookie, so it is asked for only when the server
+// says so. Resolves {res, d}, or null when the person cancels.
+async function approvePost(url, body, question, okLabel) {
+  const post = b => fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(b)})
+    .then(async res => ({res, d: await res.json().catch(() => ({}))}));
+  let r = await post(body);
+  while (r.res.status === 401 && r.d.needs_password) {
+    const password = await askConfirm(question + '\n' + (body.password ? r.d.error + ' ' : '')
+      + 'Enter your Prismor unlock password to confirm it is you, not an agent. It is not asked again for 30 minutes.',
+      okLabel, {password: true});
+    if (password === false) return null;
+    r = await post(body = {...body, password});
+  }
+  return r;
+}
 async function decideApproval(id, approve, forSeconds) {
   try {
-    const res = await fetch('/api/approvals', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({id, approve, for_seconds: forSeconds || 0})});
-    const d = await res.json().catch(() => ({}));
+    const r = await approvePost('/api/approvals', {id, approve, for_seconds: forSeconds || 0}, 'Approve this call?', 'Approve');
+    if (!r) return;
+    const {res, d} = r;
     if (!res.ok) { toast(d.error || ('HTTP ' + res.status), true); return; }
     const span = forSeconds ? ' for ' + Math.round(forSeconds / 3600) + 'h' : '';
     toast(!approve ? 'Denied' : d.was_waiting ? 'Approved' + span + ': the agent continues now' : 'Approved' + span + ': ask the agent to retry');

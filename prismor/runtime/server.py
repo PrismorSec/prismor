@@ -503,6 +503,14 @@ _SERVER_WORKSPACE: Optional[Path] = None
 # Required on every request when bound off loopback (set by run_server).
 _SERVER_TOKEN: Optional[str] = None
 _TOKEN_COOKIE = "prismor_dashboard_token"
+# After the unlock password is typed once, this browser may approve for
+# PERSON_TTL without typing it again. Tokens live only in this process's
+# memory (never on disk, where an agent could read them) and go in an
+# HttpOnly, SameSite=Strict cookie, so neither page scripts nor other sites
+# get them. ponytail: a server restart forgets them; type the password again.
+_PERSON_COOKIE = "prismor_person"
+PERSON_TTL = 30 * 60
+_PERSON_TOKENS: Dict[str, float] = {}
 
 
 def _revocation_state() -> Optional[dict]:
@@ -683,11 +691,14 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         if auth.startswith("Bearer "):
             return auth[7:]
+        return self._cookie(_TOKEN_COOKIE) or parse_qs(urlparse(self.path).query).get("token", [""])[0]
+
+    def _cookie(self, wanted: str) -> str:
         for part in self.headers.get("Cookie", "").split(";"):
             name, _, value = part.strip().partition("=")
-            if name == _TOKEN_COOKIE:
+            if name == wanted:
                 return value
-        return parse_qs(urlparse(self.path).query).get("token", [""])[0]
+        return ""
 
     def _send_token_cookie(self) -> None:
         if _SERVER_TOKEN:
@@ -705,6 +716,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
         body = json.dumps(data, default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        for cookie in self.__dict__.pop("_set_cookies", ()):
+            self.send_header("Set-Cookie", cookie)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -742,6 +755,40 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
         if not length:
             return {}
         return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def _person_refused(self, body: Any, command: str) -> bool:
+        """Send a refusal and return True unless the request proves a person.
+
+        The browser gate stops web pages, not a local script: curl with no
+        Origin passes it. So approving here takes the unlock password, as
+        the CLI does (cli._confirm_person). With no password set there is no
+        way to tell the user from an agent's script, so it is refused. A right
+        password leaves a PERSON_TTL cookie so the next approvals don't ask.
+        """
+        import time
+        from prismor.runtime import unlock
+        if not unlock.is_configured():
+            self._send_json({"error": "No Prismor password is set, so the dashboard can't tell you from an agent. "
+                                      "Approve in your terminal:  " + command + "  or set a password:  "
+                                      "prismor unlock --set-password", "needs_password_set": True}, status=403)
+            return True
+        now = time.time()
+        if _PERSON_TOKENS.get(self._cookie(_PERSON_COOKIE), 0) > now:
+            return False
+        password = str((body or {}).get("password") or "")
+        if not password:  # no attempt made, so nothing toward the lockout
+            self._send_json({"error": "Enter your Prismor unlock password.", "needs_password": True}, status=401)
+            return True
+        ok, msg = unlock.verify(password)  # counts toward the lockout
+        if not ok:
+            self._send_json({"error": msg, "needs_password": True}, status=401)
+            return True
+        for tok in [t for t, until in _PERSON_TOKENS.items() if until <= now]:
+            _PERSON_TOKENS.pop(tok, None)
+        tok = secrets.token_urlsafe(32)
+        _PERSON_TOKENS[tok] = now + PERSON_TTL
+        self._set_cookies = [f"{_PERSON_COOKIE}={tok}; HttpOnly; SameSite=Strict; Path=/api; Max-Age={PERSON_TTL}"]
+        return False
 
     def _resolve_workspace(self, qs: Dict[str, list]) -> Optional[Path]:
         """Resolve workspace from query param or fall back to server default."""
@@ -1299,6 +1346,9 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "An unlock window is open, so approve from your terminal: "
                                           "prismor approvals approve " + str(body.get("id") or "<id>")}, status=403)
                 return
+            if body.get("approve") and self._person_refused(
+                    body, "prismor approvals approve " + str(body.get("id") or "<id>")):
+                return
             try:
                 for_s = min(max(int(body.get("for_seconds") or 0), 0), approvals_local.MAX_GRANT)
             except (TypeError, ValueError):
@@ -1464,6 +1514,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             try:
                 body = json.loads(self.rfile.read(length)) if length else {}
                 from prismor.runtime.extensions import approve
+                if self._person_refused(body, "prismor extensions approve " + str(body.get("id") or "<id>")):
+                    return
                 ws_str = body.get("workspace")
                 workspace = Path(ws_str) if ws_str else (_SERVER_WORKSPACE or Path.cwd())
                 self._send_json({"ok": True, **approve(workspace, str(body.get("id") or ""))})
