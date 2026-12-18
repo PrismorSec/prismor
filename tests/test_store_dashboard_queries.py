@@ -405,6 +405,31 @@ class TestDashboardQueries(unittest.TestCase):
             self.assertNotIn("_eventId", item)
             self.assertNotIn("_tsRaw", item)
 
+    def test_events_page_numbers_ids_without_reading_event_rows(self):
+        # Event rows carry the raw hook payload. Numbering whole rows instead of
+        # ids from the covering index took this query from 0.1 s to 18 s on a
+        # 5.5 GB store, past the dashboard's request timeout.
+        from prismor.runtime import store
+        statements = []
+        connect = store._connect_ro
+
+        def traced(path):
+            conn = connect(path)
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        for agent in ("", "claude"):
+            statements.clear()
+            with patch("prismor.runtime.store._connect_ro", side_effect=traced):
+                get_events_page(agent=agent)
+            query = next(q for q in statements if "ROW_NUMBER" in q)
+            conn = connect(store.get_db_path(self.workspace))
+            try:
+                plan = [r["detail"] for r in conn.execute("EXPLAIN QUERY PLAN " + query)]
+            finally:
+                conn.close()
+            self.assertTrue(any("COVERING INDEX idx_events_session_id" in step for step in plan), plan)
+
 
 class TestSupplyChainEventIndex(unittest.TestCase):
     """write_supply_chain_event() inserted findings without event_index, so

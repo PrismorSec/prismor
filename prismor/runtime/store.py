@@ -3218,19 +3218,20 @@ def get_events_page(
             continue
         try:
             timings = _hook_timings(conn)
-            session_where_clauses: List[str] = []
-            session_params: List[Any] = []
+            scoped_rules: Dict[Tuple[str, str], Any] = {}  # one file read per session, not per event
+            agent_where = ""
             event_where_clauses: List[str] = []
-            event_params: List[Any] = []
+            params: List[Any] = []
             if agent:
-                session_where_clauses.append("s.agent = ?")
-                session_params.append(agent)
+                by_agent = "session_id IN (SELECT session_id FROM sessions WHERE agent = ?)"
+                agent_where = f"WHERE {by_agent}"
+                event_where_clauses.append(by_agent)
+                params += [agent, agent]
             if since_hours and since_hours > 0:
                 # Pad by 24 h in SQL so non-UTC ISO-8601 offsets are never
                 # dropped early; _since_filter() below enforces the exact cutoff.
-                event_where_clauses.append("e.ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)")
-                event_params.append(f"-{int(since_hours) + 24} hours")
-            session_where = ("WHERE " + " AND ".join(session_where_clauses)) if session_where_clauses else ""
+                event_where_clauses.append("ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)")
+                params.append(f"-{int(since_hours) + 24} hours")
             event_where = ("WHERE " + " AND ".join(event_where_clauses)) if event_where_clauses else ""
             # verdict/severity must reflect THIS event, not the session as a
             # whole — the previous `s.findings_count > 0` check plus an
@@ -3240,33 +3241,40 @@ def get_events_page(
             # time-window filtering so findings.event_index still lines up, and
             # avoid page-dependent pre-slicing so agent filters and totals stay
             # accurate across pages — see PrismorSec/prismor#130 and #1290.
+            # Only ids are numbered (a covering index answers it), and event rows
+            # are read for the newest 20000 alone: they carry the raw hook payload,
+            # and numbering whole rows took ~14 s on a 5.5 GB store.
             for row in conn.execute(
                 f"""
-                WITH numbered_events AS (
-                    SELECT e.id, e.ts, e.session_id, s.agent, s.workspace_path,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY e.session_id ORDER BY e.id
-                           ) - 1 AS rn,
-                           e.type as action_type,
-                           e.command_text, e.path_text, e.url_text, e.raw_json
-                    FROM events e
-                    JOIN sessions s ON s.session_id = e.session_id
-                    {session_where}
+                WITH numbered AS (
+                    SELECT id, ROW_NUMBER() OVER (
+                        PARTITION BY session_id ORDER BY id
+                    ) - 1 AS rn
+                    FROM events
+                    {agent_where}
+                ),
+                recent AS (
+                    SELECT id
+                    FROM events
+                    {event_where}
+                    ORDER BY ts DESC, id DESC
+                    LIMIT 20000
                 )
-                SELECT e.id as event_id, e.ts, e.session_id, e.agent, e.workspace_path,
-                       e.rn as event_index,
-                       e.action_type,
+                SELECT e.id as event_id, e.ts, e.session_id, s.agent, s.workspace_path,
+                       n.rn as event_index,
+                       e.type as action_type,
                        e.command_text, e.path_text, e.url_text, e.raw_json,
                        f.finding_id, f.severity, f.category, f.title,
                        f.evidence, f.enrichment_json,
                        CASE WHEN f.finding_id IS NOT NULL THEN 'blocked' ELSE 'allowed' END as verdict
-                FROM numbered_events e
-                LEFT JOIN findings f ON f.session_id = e.session_id AND f.event_index = e.rn
-                {event_where}
+                FROM recent r
+                CROSS JOIN events e ON e.id = r.id
+                JOIN numbered n ON n.id = e.id
+                JOIN sessions s ON s.session_id = e.session_id
+                LEFT JOIN findings f ON f.session_id = e.session_id AND f.event_index = n.rn
                 ORDER BY e.ts DESC, e.id DESC
-                LIMIT 20000
                 """,  # nosec B608
-                session_params + event_params,
+                params,
             ):
                 action_parts = []
                 if row["action_type"]:
@@ -3299,7 +3307,10 @@ def get_events_page(
                 if not finding_id and isinstance(raw, dict):
                     try:
                         from prismor.runtime.scoped_agent import load_scoped_rules, check_scoped_rules
-                        scoped = load_scoped_rules(Path(row["workspace_path"] or str(ws)), row["session_id"] or "")
+                        key = (row["workspace_path"] or str(ws), row["session_id"] or "")
+                        if key not in scoped_rules:
+                            scoped_rules[key] = load_scoped_rules(Path(key[0]), key[1])
+                        scoped = scoped_rules[key]
                         if scoped:
                             inferred = check_scoped_rules(scoped, raw, session_id=row["session_id"] or "")
                             if inferred:
