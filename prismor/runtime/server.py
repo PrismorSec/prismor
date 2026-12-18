@@ -26,6 +26,8 @@ Read endpoints:
     GET /api/get-started   → agent switches + suggestions from past sessions (?fresh=1 reads them again)
     POST /api/agents/skills → add or remove a bundled security skill for every agent found ({id, remove})
     POST /api/extensions/toggle → turn an extension off or on ({id, enabled})
+    GET /api/startup-context?agent=claude-code|codex → what the agent loads at start in this workspace
+    POST /api/startup-context/apply|measure|profiles|profiles/delete → {agent, off[, name]}
     GET /api/docs          → bundled docs (?name=<file.md> one doc, ?q=… search)
     GET /api/query-prompt  → copy-paste prompt teaching an agent to query the store
     GET /metrics           → Prometheus text exposition (see docs/observability.md)
@@ -916,6 +918,15 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             self._send_json(_runtime_state())
             return
 
+        if path == "/api/startup-context":
+            from prismor.runtime import startup_context
+            try:
+                self._send_json(startup_context.state(qstr("agent"), _SERVER_WORKSPACE or Path.cwd(),
+                                                      refresh=qstr("refresh") == "1"))
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
+            return
+
         if path == "/api/agent-tools":
             from prismor.runtime.store import get_agent_tools
             self._send_json({"tools": get_agent_tools(qstr("name"), qint("days", 7))})
@@ -1562,6 +1573,32 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, status=404)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=400)
+            return
+
+        # POST /api/startup-context/{apply,measure,profiles,profiles/delete}:
+        # what an agent loads at session start in the dashboard's workspace.
+        if path.startswith("/api/startup-context/"):
+            from prismor.runtime import startup_context
+            ws = _SERVER_WORKSPACE or Path.cwd()
+            try:
+                body = self._read_json_body()
+                agent = str(body.get("agent") or "")
+                off = [str(x) for x in body.get("off") or []]
+                action = path[len("/api/startup-context/"):]
+                if action == "apply":
+                    self._send_json(startup_context.apply(agent, ws, off))
+                elif action == "measure":
+                    self._send_json(startup_context.measure(agent, ws, off))
+                elif action == "profiles":
+                    self._send_json({"profiles": startup_context.save_profile(agent, str(body.get("name") or ""), off)})
+                elif action == "profiles/delete":
+                    self._send_json({"profiles": startup_context.delete_profile(agent, str(body.get("name") or ""))})
+                else:
+                    self._send_json({"error": "not found"}, status=404)
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
             return
 
         # POST /api/extensions/toggle — turn one extension off or back on

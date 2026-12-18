@@ -1154,6 +1154,36 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .agent-ctrl:last-child { border-bottom:none; }
   .agent-ctrl > label:first-child { width:150px; font-size:12px; font-weight:600; color:var(--gray-700); flex-shrink:0; }
   .agent-ctrl-hint { font-size: 12px; color:var(--gray-400); }
+  /* Startup context card on the agent page */
+  .sc-top { display:flex; flex-wrap:wrap; gap:16px; justify-content:space-between; align-items:flex-end; margin-bottom:14px; }
+  .sc-nums { display:flex; gap:28px; flex-wrap:wrap; }
+  .sc-num .l { font-size:12px; color:var(--gray-500); }
+  .sc-num .v { font-size:22px; font-weight:600; color:var(--ink); font-variant-numeric:tabular-nums; }
+  .sc-actions { display:flex; gap:8px; flex-wrap:wrap; }
+  .sc-actions .btn-line, .sc-actions .btn-ok { height:34px; padding:0 12px; font-size:13px; }
+  .sc-actions button:disabled { opacity:.4; cursor:default; }
+  .sc-panel { border:1px solid var(--hairline-strong); border-radius:10px; padding:12px 14px; margin-bottom:14px; display:flex; flex-direction:column; gap:10px; }
+  .sc-panel[hidden], .sc-msg[hidden] { display:none; }
+  .sc-profiles { display:flex; flex-wrap:wrap; gap:8px; }
+  .sc-prof { font:inherit; font-size:13px; text-align:left; background:var(--surface); color:var(--ink); border:1px solid var(--hairline-strong); border-radius:8px; padding:8px 12px; cursor:pointer; min-height:40px; }
+  .sc-profwrap { display:inline-flex; align-items:stretch; }
+  .sc-del { font:inherit; font-size:16px; background:none; border:0; color:var(--gray-500); cursor:pointer; padding:0 8px; min-width:32px; }
+  .sc-del:hover { color:var(--rose-600); }
+  .sc-prof small { display:block; color:var(--gray-500); font-size:11px; }
+  .sc-msg { font-size:13px; margin-bottom:12px; display:flex; align-items:center; gap:8px; color:var(--ink); }
+  .sc-msg .dot { width:8px; height:8px; border-radius:50%; background:var(--accent); flex:none; }
+  .sc-msg.err .dot { background:var(--rose-600); }
+  .sc-groups { display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:14px; }
+  .sc-group { border:1px solid var(--hairline-strong); border-radius:10px; padding:10px 14px; }
+  .sc-group h4 { margin:0 0 4px; font-size:13px; font-weight:600; color:var(--ink); display:flex; justify-content:space-between; }
+  .sc-group h4 span { font-weight:400; color:var(--gray-500); font-size:12px; }
+  .sc-row { display:flex; align-items:center; gap:10px; min-height:40px; font-size:13px; color:var(--ink); border-top:1px solid var(--hairline-strong); }
+  .sc-row:first-of-type { border-top:0; }
+  .sc-row input { width:16px; height:16px; margin:0; accent-color:var(--accent); flex:none; }
+  .sc-row .n { flex:1 1 auto; min-width:0; }
+  .sc-row .n small { display:block; color:var(--gray-500); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .sc-row.off .n > span { color:var(--gray-400); text-decoration:line-through; }
+  .sc-row .c { color:var(--gray-500); font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }
   /* ── Per-tool three-state grid (Allow / Ask / Deny) ── */
   .tp-block { align-items:flex-start; flex-direction:column; gap:8px; }
   .tp-grid { width:100%; border:1px solid var(--gray-100); border-radius:8px; overflow:hidden; }
@@ -4752,6 +4782,12 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     <div id="agentExtBody"></div>
   </div>
 
+  <div class="card" id="agentStartupCard" style="margin-bottom:16px" hidden>
+    <div class="card-title" style="margin-bottom:4px">Startup context</div>
+    <div class="agent-ctrl-hint" id="scIntro" style="display:block;margin-bottom:12px"></div>
+    <div id="scBody"></div>
+  </div>
+
   <div class="card agent-ctrl-card" id="agentControlsCard">
     <div class="card-title" style="margin-bottom:6px">Controls</div>
     <div id="agentControls"></div>
@@ -5782,7 +5818,7 @@ function renderExtensionHead(r) {
     '<div class="ext-agent-head"><span class="ext-badge ' + (reviewed ? 'approved' : 'new') + '">' + (reviewed ? 'reviewed' : 'unreviewed') + '</span>' +
       '<span class="ext-kind">' + safe(r.kind || '') + '</span><b>' + safe(r.name || r.id) + '</b>' +
       (r.capabilities || []).map(c => '<span class="ext-cap ' + safeAttr(c) + '">' + safe(c.replace(/_/g, ' ')) + '</span>').join('') +
-      (EXT_TOGGLE_KINDS.includes(r.kind) ? (lr => '<span class="extd-toggle"><span class="ext-quiet">' + (extIsOff(lr) ? 'Off' : 'On') + '</span>' + extToggleHtml(lr) + '</span>')(
+      (EXT_TOGGLE_KINDS.includes(r.kind) ? (lr => '<span class="extd-toggle"><span class="ext-quiet">' + (extIsOff(lr) ? 'Off' : extOffHere(lr) ? 'On, but off in ' + safe(extOffHere(lr)) : 'On') + '</span>' + extToggleHtml(lr) + '</span>')(
         ((_extCache || {}).rows || []).filter(x => x.id === r.id).concat(((_extCache || {}).rows || []).some(x => x.id === r.id) ? [] : [r])) : '') + '</div>' +
     '<dl class="ext-kv">' + kv + '</dl>' +
     (r.status && r.status !== 'approved' ? '<button class="ext-approve" onclick="extApprove(\'' + safeJsArg(r.id) + '\')">Mark reviewed</button><span class="ext-review-note">Flagged again if its files change.</span>' : '');
@@ -6834,11 +6870,15 @@ function extToggleHtml(ledger) {
   const rows = (ledger || []).filter(r => EXT_TOGGLE_KINDS.includes(r.kind));
   if (!rows.length) return '<span></span>';
   const on = rows.every(r => r.enabled !== false), via = rows.find(r => r.offVia);
-  const tip = via ? 'Off because the plugin it ships in is off. Turn the plugin on to use it.' : EXT_TOGGLE_TIP[rows[0].kind];
+  const here = rows.find(r => r.offHere);
+  const tip = via ? 'Off because the plugin it ships in is off. Turn the plugin on to use it.'
+    : here && on ? 'On for this computer, but switched off for sessions in ' + here.offHere + '. Change that under Startup context on the Claude Code agent page.'
+    : EXT_TOGGLE_TIP[rows[0].kind];
   return '<label class="rule-toggle ext-toggle' + (via ? ' locked' : '') + '" title="' + safeAttr(tip) + '" onclick="event.stopPropagation()">' +
     '<input type="checkbox" data-ids="' + safeAttr(JSON.stringify(rows.map(r => r.id))) + '"' + (on && !via ? ' checked' : '') + (via ? ' disabled' : '') +
     ' onchange="extToggle(this)"><span class="rule-track"></span></label>';
 }
+function extOffHere(ledger) { const r = (ledger || []).find(r => r.offHere && r.enabled !== false && !r.offVia); return r ? r.offHere : ''; }
 function extIsOff(ledger) { return (ledger || []).some(r => r.enabled === false || r.offVia); }
 async function extToggle(input) {
   const ids = JSON.parse(input.dataset.ids || '[]'), on = input.checked;
@@ -6867,7 +6907,7 @@ function renderExtKindList() {
   document.getElementById('extList').innerHTML = items.length ? hdr + pg.rows.map(it =>
     '<div class="ext-row ext-item' + (it.review || it.warn ? ' review' : '') + (extIsOff(it.ledger) ? ' ext-off' : '') + '" onclick="openExtension(\'' + safeJsArg(it.id) + '\')">' +
       '<span class="ext-name">' + (it.review ? '<span class="ext-badge new">unreviewed</span> ' : '') + (it.warn ? '<span class="ext-cap remote_instructions">not in vault</span> ' : '') +
-        safe(it.name) + (kind === 'package' && it.deps[0] ? ' <span class="ext-quiet">' + safe(it.deps[0].target) + '</span>' : '') + '</span>' +
+        (extOffHere(it.ledger) ? '<span class="ext-quiet">off in this folder</span> ' : '') + safe(it.name) + (kind === 'package' && it.deps[0] ? ' <span class="ext-quiet">' + safe(it.deps[0].target) + '</span>' : '') + '</span>' +
       (it.deps.length ? extBars(extActivity(it.deps, 15)) : '<span class="ext-quiet">-</span>') +
       '<span class="num">' + (it.sessions || '<span class="ext-never">never</span>') + '</span><span class="num">' + (it.calls || '-') + '</span>' +
       '<span class="ext-item-agents">' + it.agents.slice(0, 4).map(a => agentLink(a, agentIcon(a, '', true) || safe(a))).join('') + '</span>' +
@@ -8083,6 +8123,163 @@ async function ensureAllSessions(force){
   return _allSessionsCache;
 }
 
+// ── Startup context (agent page) ───────────────────────────────────────
+// What Claude Code / Codex load before the first message in this workspace.
+let _sc = {agent:null, data:null, off:new Set(), loaded:null, busy:false};
+async function loadStartupContext(agentName, refresh){
+  const card = document.getElementById('agentStartupCard');
+  if (!card) return;
+  if (_sc.agent !== agentName) {
+    _sc = {agent:agentName, data:null, off:new Set(), loaded:null, busy:false};
+    card.hidden = !agentKindKnown(agentName);
+    document.getElementById('scIntro').textContent = 'Asking the agent what it loads. This can take up to a minute the first time.';
+    document.getElementById('scBody').innerHTML = '';
+  }
+  try {
+    const d = await apiFetch('/api/startup-context?agent=' + encodeURIComponent(agentName) + (refresh ? '&refresh=1' : ''),
+                             {timeoutMs: 90000});
+    if (_agentViewName !== agentName) return;
+    if (!d.supported) { card.hidden = true; return; }
+    const applied = new Set(d.items.filter(i=>i.off).map(i=>i.id));
+    // A refresh must not throw away switches the user has flipped but not applied.
+    const pending = _sc.data && _sc.agent === agentName && !_scSame(_sc.off, _scApplied());
+    const keep = pending ? new Set([..._sc.off].filter(id=>d.items.some(i=>i.id===id && !i.locked)).concat(d.items.filter(i=>i.locked && i.off).map(i=>i.id))) : applied;
+    _sc = {agent:agentName, data:d, off:keep, loaded:pending ? _sc.loaded : null, busy:_sc.agent === agentName && _sc.busy};
+    card.hidden = false;
+    renderStartupContext();
+  } catch(e){ card.hidden = true; }
+}
+function agentKindKnown(a){ return /^(claude|claude-code|claude-desktop|claude-agent-sdk|codex|codex-cli)$/i.test(a || ''); }
+function _scApplied(){ return new Set(_sc.data.items.filter(i=>i.off).map(i=>i.id)); }
+function _scSame(a, b){ return a.size === b.size && [...a].every(x=>b.has(x)); }
+function _scK(n){ return (n/1000).toFixed(1) + 'k'; }
+function scMsg(text, err){
+  const el = document.getElementById('scMsg'); if (!el) return;
+  el.hidden = !text; el.className = 'sc-msg' + (err ? ' err' : '');
+  el.innerHTML = text ? '<span class="dot"></span>' + safe(text) : '';
+}
+function renderStartupContext(){
+  const d = _sc.data, edit = d.editable, items = d.items;
+  const ws = d.workspace || '';
+  document.getElementById('scIntro').textContent = edit
+    ? 'What a new Claude Code session in ' + ws + ' loads before your first message. Everything here is sent to the model on every turn, used or not. Switching a row off applies to new sessions in this folder only; other folders and sessions already open keep it.'
+    : 'What a new Codex session loads before your first message. Codex reads project settings only in trusted folders, and turning plugins off there did not lower its startup tokens in testing, so this list is read-only.';
+  const applied = _scApplied(), dirty = !_scSame(_sc.off, applied);
+  const m = d.measured;
+  const byServer = (m && m.tools_by_server) || {};
+  const groups = [];
+  items.forEach(i=>{ let g = groups.find(x=>x.name===i.group); if(!g){ g={name:i.group, items:[]}; groups.push(g);} g.items.push(i); });
+  const row = i => {
+    const isOff = _sc.off.has(i.id);
+    const key = i.id.startsWith('mcp:') ? i.id.slice(4) : '';
+    const tools = key && byServer[key] != null ? byServer[key] + ' tools' : '';
+    const lockNote = edit ? [i.why, i.blocked && !isOff ? 'Prismor blocks its calls, but it still loads. Switch it off to stop paying for it.' : ''].filter(Boolean).join(' ') : '';
+    return '<label class="sc-row' + (isOff ? ' off' : '') + '">' +
+      '<input type="checkbox"' + (isOff ? '' : ' checked') + (edit && !i.locked ? '' : ' disabled') +
+      ' onchange="scToggle(\'' + safeJsArg(i.id) + '\', this.checked)">' +
+      '<span class="n"><span>' + safe(i.name) + '</span><small title="' + safeAttr([i.note, lockNote].filter(Boolean).join(' · ')) + '">' + safe([i.note, lockNote].filter(Boolean).join(' · ')) + '</small></span>' +
+      '<span class="c">' + safe(tools) + '</span></label>';
+  };
+  const nOff = _sc.off.size;
+  const measuredTxt = m && m.tokens ? _scK(m.tokens) : '–';
+  const mSame = m && _scSame(new Set(m.off || []), edit ? _sc.off : new Set());
+  const measuredSub = m && m.tokens ? (m.at || '').replace('T', ' ').slice(0, 16) + (m.tools != null ? ' · ' + m.tools + ' tools' : '') +
+    (edit ? (mSame ? ' · with these switches' : ' · with different switches, measure again') : '') : 'not measured yet';
+  const profiles = [{name:'Everything on', off:[], sub:'built in'}].concat((d.profiles||[]).map(p=>({...p, sub:p.off.length + ' off'})));
+  document.getElementById('scBody').innerHTML =
+    '<div class="sc-top"><div class="sc-nums">' +
+      '<div class="sc-num"><div class="l">Switched off</div><div class="v">' + nOff + ' of ' + items.length + '</div></div>' +
+      '<div class="sc-num"><div class="l">Last measured</div><div class="v">' + measuredTxt + '</div><div class="l">' + safe(measuredSub) + '</div></div>' +
+    '</div><div class="sc-actions">' +
+      '<button class="btn-line" onclick="loadStartupContext(_sc.agent, true)" title="Ask the agent which servers it has (no tokens)">Refresh list</button>' +
+      (edit ? '<button class="btn-line" onclick="scPanel(\'scLoad\')">Load profile</button>' +
+              '<button class="btn-line" onclick="scPanel(\'scSave\')">Save as profile</button>' +
+              '<button class="btn-line"' + (dirty ? '' : ' disabled') + ' onclick="scReset()">Reset</button>' +
+              '<button class="btn-ok"' + (dirty ? '' : ' disabled') + ' onclick="scApply()">Apply to new sessions</button>' : '') +
+      '<button class="btn-line" id="scMeasureBtn"' + (_sc.busy ? ' disabled' : '') + ' onclick="scMeasure()">' + (_sc.busy ? 'Measuring…' : 'Measure') + '</button>' +
+    '</div></div>' +
+    '<div class="agent-ctrl-hint" style="display:block;margin-bottom:12px">Measure starts one short ' + (edit ? 'Claude Code' : 'Codex') + ' session with the switches as shown' + (edit ? ', applied or not, and costs about $0.20 on your account' : '') + '. It takes up to a minute.' +
+      (edit ? ' Switching a server off removes its tools; a connector\'s short description can still load.' : '') + '</div>' +
+    (d.warning ? '<div class="sc-msg err"><span class="dot"></span>' + safe(d.warning) + '</div>' : '') +
+    '<div class="sc-msg" id="scMsg" hidden></div>' +
+    (edit ? '<div class="sc-panel" id="scLoad" hidden><div class="sc-profiles">' +
+      profiles.map((p, ix)=>'<span class="sc-profwrap"><button class="sc-prof" onclick="scLoadProfile(' + ix + ')">' + safe(p.name) + '<small>' + safe(p.sub) + '</small></button>' +
+        (ix ? '<button class="sc-del" aria-label="Delete profile ' + safeAttr(p.name) + '" title="Delete profile" onclick="scDeleteProfile(' + ix + ')">×</button>' : '') + '</span>').join('') +
+      '</div><span class="agent-ctrl-hint">Loading sets the switches below. Nothing changes until you apply.</span></div>' +
+      '<form class="sc-panel" id="scSave" hidden onsubmit="event.preventDefault();scSaveProfile()" style="flex-direction:row;align-items:center;flex-wrap:wrap">' +
+      '<label for="scName" style="font-size:13px">Profile name</label>' +
+      '<input id="scName" class="fsel" maxlength="60" required placeholder="e.g. Deep work" style="min-width:200px">' +
+      '<button class="btn-ok" type="submit" style="height:34px;padding:0 12px">Save</button>' +
+      '<span class="agent-ctrl-hint">Saves the ' + nOff + ' switched-off rows below</span></form>' : '') +
+    '<div class="sc-groups">' + groups.map(g=>{
+      const off = g.items.filter(i=>_sc.off.has(i.id)).length;
+      return '<div class="sc-group"><h4>' + safe(g.name) + '<span>' + (g.items.length - off) + ' of ' + g.items.length + ' on</span></h4>' + g.items.map(row).join('') + '</div>';
+    }).join('') + '</div>';
+  window._scProfiles = profiles;
+  if (_sc.loaded) scMsg(_scSame(_sc.off, new Set(_sc.loaded.off)) ? 'Loaded “' + _sc.loaded.name + '”' : 'Loaded “' + _sc.loaded.name + '”, then changed');
+  else if (dirty) scMsg('Changed, not applied yet. New sessions still start with the applied switches.');
+}
+function scPanel(id){
+  ['scLoad','scSave'].forEach(x=>{ const el=document.getElementById(x); if (el) el.hidden = x===id ? !el.hidden : true; });
+  if (id === 'scSave' && !document.getElementById('scSave').hidden) document.getElementById('scName').focus();
+}
+function scToggle(id, on){ on ? _sc.off.delete(id) : _sc.off.add(id); renderStartupContext(); }
+function scReset(){ _sc.off = _scApplied(); _sc.loaded = null; renderStartupContext(); }
+function scLoadProfile(ix){
+  const p = window._scProfiles[ix];
+  const known = new Set(_sc.data.items.map(i=>i.id));
+  // Rows the user switched off in their own settings stay off whatever the profile says.
+  _sc.off = new Set(p.off.filter(id=>known.has(id)).concat(_sc.data.items.filter(i=>i.locked && i.off).map(i=>i.id)));
+  _sc.loaded = {name:p.name, off:[..._sc.off]};
+  renderStartupContext();
+}
+async function scDeleteProfile(ix){
+  const p = window._scProfiles[ix], agent = _sc.agent;
+  if (!await askConfirm('Delete the profile “' + p.name + '”? Folders it was applied to keep their switches.', 'Delete')) return;
+  try {
+    const r = await apiFetch('/api/startup-context/profiles/delete', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({agent, name:p.name})});
+    if (_sc.agent !== agent) return;
+    _sc.data.profiles = r.profiles; if (_sc.loaded && _sc.loaded.name === p.name) _sc.loaded = null;
+    renderStartupContext(); scPanel('scLoad');
+  } catch(e){ scMsg('Could not delete: ' + e.message, true); }
+}
+async function scSaveProfile(){
+  const name = document.getElementById('scName').value.trim(), agent = _sc.agent;
+  if (!name) return;
+  try {
+    const r = await apiFetch('/api/startup-context/profiles', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({agent, name, off:[..._sc.off]})});
+    if (_sc.agent !== agent) return;
+    _sc.data.profiles = r.profiles; _sc.loaded = {name, off:[..._sc.off]};
+    renderStartupContext(); toast('✓ Saved profile “' + name + '”');
+  } catch(e){ scMsg('Could not save: ' + e.message, true); }
+}
+async function scApply(){
+  const editable = _sc.data.items.filter(i=>!i.locked).map(i=>i.id), agent = _sc.agent;
+  try {
+    const r = await apiFetch('/api/startup-context/apply', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({agent, off:[..._sc.off].filter(id=>editable.includes(id))})});
+    if (_sc.agent !== agent) return;
+    _sc.data.items = r.items; _sc.off = _scApplied(); _sc.loaded = null;
+    renderStartupContext();
+    const mine = r.items.filter(i=>i.off && !i.locked).length;
+    scMsg(mine ? 'Applied. New sessions in this folder start without the ' + mine + (mine === 1 ? ' row' : ' rows') + ' you switched off. Sessions already open keep what they loaded.' : 'Applied. New sessions in this folder load everything again.');
+  } catch(e){ scMsg('Could not apply: ' + e.message, true); }
+}
+async function scMeasure(){
+  if (!_sc.data || _sc.busy) return;
+  const agent = _sc.agent;
+  _sc.busy = true; renderStartupContext();
+  try {
+    const r = await apiFetch('/api/startup-context/measure', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({agent, off:_sc.data.editable ? [..._sc.off] : []}), timeoutMs: 260000});
+    if (_sc.agent !== agent) return;
+    _sc.busy = false; _sc.data.measured = r; renderStartupContext();
+    scMsg('Measured ' + _scK(r.tokens) + ' tokens before the first message' + (r.cost_usd != null ? ' (that run cost $' + Number(r.cost_usd).toFixed(2) + ')' : '') + '. Headless sessions skip the desktop app\'s own guidance, so desktop sessions start higher.');
+  } catch(e){ if (_sc.agent !== agent) return; _sc.busy = false; renderStartupContext(); scMsg('Could not measure: ' + e.message, true); }
+}
+
 // ── Agent view ─────────────────────────────────────────────────────────
 async function openAgentView(agentName, isBack){
   if (!isBack) recordView({view:'agent', name:agentName});
@@ -8102,6 +8299,7 @@ async function openAgentView(agentName, isBack){
   loadAgentTools(agentName);
   renderAgentSessions(agentName);
   renderAgentExtensions(agentName);
+  loadStartupContext(agentName);
 }
 function renderAgentSwitch(current){
   const sel = document.getElementById('agentViewSelect');
