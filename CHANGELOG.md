@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### Added
+- **Antigravity sessions have turns.** Prompts, replies and thinking are recorded from the transcript, so the session view groups calls under what was asked. Token counts come from the same file.
+- **Antigravity results sit on their call.** Output and exit code show on the row of the command that produced them, including a background command's. Problems, Changes and edit diffs now work for these sessions, and for ones already recorded. A session links to the subagents it started.
+
+### Fixed
+- **Antigravity edits with several changes in one call are screened.** `edit_file` with an `Edits` list was recorded and checked with empty content.
+- **Changes lists shell commands for every agent.** Only calls named `Bash` were counted.
+
 ## [1.91.5] — 2026-12-17
 
 ### Added

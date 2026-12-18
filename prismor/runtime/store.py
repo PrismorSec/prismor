@@ -4962,13 +4962,16 @@ def _drop_duplicate_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     repeat (the agent running `ls` twice) is either slower than the window or
     genuinely worth showing twice.
     """
-    seen: Dict[Tuple[str, str, str], float] = {}
+    seen: Dict[Tuple[Any, ...], float] = {}
     out: List[Dict[str, Any]] = []
     for ev in events:
         # The phase is part of the key: a fast command's Pre and Post rows land
         # inside the window too, and collapsing them dropped the Pre row -- the
         # one carrying the verdict -- before _merge_tool_phases could fold them.
-        key = (str(ev.get("type") or ""), str(ev.get("agentEvent") or ""), str(ev.get("action") or "")[:400])
+        key = (str(ev.get("type") or ""), str(ev.get("agentEvent") or ""), str(ev.get("action") or "")[:400],
+               # Antigravity numbers its calls: two quick edits to one file are
+               # two calls, and both copies of one call carry the same number.
+               ev.pop("_agStep", None))
         stamp = _epoch_of(ev.get("_tsRaw"))
         previous = seen.get(key)
         if previous is not None and stamp is not None and abs(previous - stamp) <= _DUPLICATE_WINDOW_S:
@@ -4987,6 +4990,39 @@ def _epoch_of(value: Any) -> Optional[float]:
         return _dt.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
     except Exception:
         return None
+
+
+def _fold_antigravity_results(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Put an Antigravity result on the row of the call it belongs to.
+
+    The result is read from the transcript later, as a ``tool_result`` with no
+    tool name, so ``_merge_tool_phases`` cannot match it. A result a rule
+    flagged keeps its own row: the finding is about the output, not the call."""
+    from prismor.runtime.replies import pair_antigravity
+    calls = [e for e in events if e.get("_agStep") is not None]
+    results = [e for e in events if e.get("_agOutcome")]
+    results.sort(key=lambda e: e.get("_tsRaw") or "")  # a background finish goes last
+    pairs = pair_antigravity([(_epoch_of(e.get("_tsRaw")), e["_agStep"]) for e in calls],
+                             [(e["_agOutcome"]["at"], e["_agOutcome"]["step"]) for e in results])
+    folded = set()
+    for i, n in pairs.items():
+        post, call = results[i], calls[n]
+        outcome = post["_agOutcome"]
+        arts = call.setdefault("artifacts", {})
+        shell = call.get("type") == "shell"
+        arts["stdout" if shell else "response"] = _clip(outcome["output"])
+        if shell and outcome["exit_code"] is not None:
+            arts["exit_code"] = outcome["exit_code"]
+        if outcome["failed"]:
+            arts["failed"] = True
+        call["phases"] = ["PreToolUse", "PostToolUse"]
+        if post.get("verdict") == "allowed":
+            folded.add(id(post))
+        else:
+            post["toolTag"] = post.get("toolTag") or call.get("toolTag") or ""
+    for ev in events:
+        ev.pop("_agOutcome", None)
+    return [e for e in events if id(e) not in folded]
 
 
 def _merge_tool_phases(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -5532,6 +5568,8 @@ def get_hook_calls(session_ids: List[str], matcher: str, limit: int = 200) -> Li
 
 def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any]:
     """Return scoped rules + recent blocked findings for a session."""
+    from prismor.runtime.devlog import antigravity_input
+    from prismor.runtime.replies import antigravity_outcome
     from prismor.runtime.scoped_agent import load_scoped_rules, check_scoped_rules
     scoped = load_scoped_rules(workspace, session_id)
 
@@ -5663,7 +5701,11 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
                     "hookInput": _strip_images(json.dumps(hook_payload, indent=1, default=str), keep=False)[0][:6000]
                     if isinstance(hook_payload, dict) else "",
                     # Full tool_input for _attach_edit_diffs; dropped before the response.
-                    "_toolInput": hook_payload.get("tool_input") if isinstance(hook_payload, dict) else None,
+                    "_toolInput": (hook_payload.get("tool_input") or antigravity_input(hook_payload)
+                                   if isinstance(hook_payload, dict) else None),
+                    "_agStep": (hook_payload.get("stepIdx") if isinstance(hook_payload, dict)
+                                and row["agent_event"] == "PreToolUse" else None),
+                    "_agOutcome": antigravity_outcome(raw) if isinstance(raw, dict) else None,
                     "action": (f"{row['type']}: {' '.join(str(detail).split())[:4000]}"
                                if detail else (row["type"] or "event")),
                     "verdict": verdict,
@@ -5681,7 +5723,8 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
                         "when": enrichment.get("when") or "",
                     },
                 })
-            recent_events = _merge_tool_phases(_drop_duplicate_events(recent_events))
+            recent_events = _merge_tool_phases(_drop_duplicate_events(
+                _fold_antigravity_results(recent_events)))
             _attach_task_durations(recent_events, tool_calls)
             _attach_hook_runs(recent_events, transcript)
             _attach_refusals(recent_events, transcript)

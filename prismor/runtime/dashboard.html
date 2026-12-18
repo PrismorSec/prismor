@@ -6089,7 +6089,7 @@ function devLocateRow(idx) {
 function devRca(r) {
   _devFails = [];
   const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
-  if (r.source === 'events') return {dot: '', line: 'This agent\'s hooks do not report whether a call succeeded, so failures cannot be shown.', body: ''};
+  if (r.source === 'events' && !r.outcomes) return {dot: '', line: 'This agent\'s hooks do not report whether a call succeeded, so failures cannot be shown.', body: ''};
   const bits = [];
   if (r.failures) bits.push('<b>' + plural(r.failures, 'call') + ' failed</b>');
   if (r.denied) bits.push('<b>' + r.denied + ' blocked</b>');
@@ -9069,7 +9069,7 @@ const ARTIFACT_FIELDS = [
   // around it, and the flattened blob policy actually read, come after.
   ['user_message','User message'], ['reply','Reply'], ['reasoning','Reasoning'],
   ['description','Description'], ['command','Command'], ['path','Path'], ['url','URL'],
-  ['response','Tool output'], ['stdout','stdout'], ['stderr','stderr'],
+  ['exit_code','Exit code'], ['response','Tool output'], ['stdout','stdout'], ['stderr','stderr'],
   ['content','Content'], ['mcp_server','MCP server'], ['mcp_tool','MCP tool'],
   ['system','System prompt'], ['prompt','Full prompt evaluated'],
   ['model','Model'], ['provider','Provider'], ['surface','Surface'],

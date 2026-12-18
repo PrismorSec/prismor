@@ -566,15 +566,15 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
     else:
         _perf.degraded("hook_drift:budget")
 
-    # Antigravity's hooks carry no tool output: record what the transcript
-    # gained since the last hook, before this call is judged. It already
-    # ran, so observe; PostInvocation and Stop exist only for this.
+    # Antigravity's hooks carry no prompt, reply or tool output: record what
+    # the transcript gained since the last hook, before this call is judged.
+    # It already happened, so observe; PostInvocation and Stop exist only for this.
     if args.agent == "antigravity":
         try:
             from prismor.runtime import replies as _replies
             from prismor.runtime.hooks import payload_session_id
             _sid = payload_session_id(args.agent, payload, workspace)
-            for _result in _replies.antigravity_results(payload, _sid):
+            for _result in _replies.antigravity_events(payload, _sid):
                 _row = _result["metadata"].pop("row")
                 # Global + project installs fire together: one records.
                 if _claim_hook_call({"tool_use_id": _row, "session_id": _sid}, args.agent):
