@@ -5766,6 +5766,9 @@ _PROTECTED_DIRS = (
 )
 _PROTECTED_DIR_RE = re.compile(r"(?:^|/)" + _PROTECTED_DIRS + r"(?:/|$)")
 _PROTECTED_DIR_END_RE = re.compile(r"(?:^|/)" + _PROTECTED_DIRS + r"/?$")
+# A bare file name the tampering rules guard. Written by a script that runs in
+# a protected directory, it names the protected file.
+_PROTECTED_NAME_RE = re.compile(r"[\w-]\.(?:json|jsonl|toml|ya?ml|md|key)\b|\bhooks?\b", re.I)
 _COPY_VERBS = frozenset({"cp", "mv", "ln", "install"})
 _REDIRECT_PREFIX_RE = re.compile(r"(\d?>{1,2}\|?)?(.*)", re.S)
 
@@ -5921,6 +5924,33 @@ def _locate_install_substitutions(cmd: str) -> str:
     return "".join(out) if changed else ""
 
 
+class _NormalizedCommand(str):
+    """A normalized command that remembers itself without the basename copy."""
+
+    as_written: str
+
+
+def _without_plain_data(cmd: str) -> str:
+    """``cmd`` with the heredoc lines no shell rewrite applies to left out.
+
+    The rewrites below add copies of the command, and _resolve_shell_targets
+    put the working directory in front of every word of a script's source: a
+    15 KB Python heredoc run from ``.claude/`` became 688 KB, 20 s of matching,
+    past the hook's time limit. A body counts as data only when its delimiter
+    is quoted and no shell can read it, now or in a later call. The full body
+    is still matched once, as written. Lines a rewrite would change stay.
+    """
+    if "<<" not in cmd:
+        return cmd
+    from prismor.runtime.shell_context import data_heredoc_spans
+    for start, end in reversed(data_heredoc_spans(cmd, written_files=False)):
+        kept = [line for line in cmd[start:end].splitlines(keepends=True)
+                if _basename_command_words(_equate_shell(line)) != line
+                or _PROTECTED_NAME_RE.search(line)]
+        cmd = cmd[:start] + "".join(kept) + cmd[end:]
+    return cmd
+
+
 def _normalize_command(cmd: str, cwd: str = "") -> str:
     """Normalize a shell command for consistent pattern matching.
 
@@ -5951,17 +5981,31 @@ def _normalize_command(cmd: str, cwd: str = "") -> str:
     )
     # What a decode or a variable would put on the command line at run time.
     # Appended, like the rewrites below, so it can add a match but never hide one.
-    located = _locate_install_substitutions(cmd)
-    expanded = _expand_shell_vars(located or cmd)
+    lean = _without_plain_data(cmd)
+    located = _locate_install_substitutions(lean)
+    expanded = _expand_shell_vars(located or lean)
     derived = [d for d in (located, expanded, _decode_inline_payloads(cmd),
-                           _resolve_shell_targets(expanded or cmd, cwd), _wrapped_payloads(cmd)) if d]
-    if derived:
-        cmd = "\n".join([cmd, *derived])
+                           _resolve_shell_targets(expanded or lean, cwd), _wrapped_payloads(cmd)) if d]
     # Rewritten shell forms are matched next to the original, so a rewrite
     # can add a match but never hide one.
-    equated = _equate_shell(cmd)
-    if equated != cmd:
-        cmd = cmd + "\n" + equated
+    source = "\n".join([lean, *derived])
+    equated = _equate_shell(source)
+    if equated != source:
+        derived.append(equated)
+    joined = _join_shell_lines("\n".join([cmd, *derived]))
+    # Match both spellings. Rewriting in place hid a redirect target from the
+    # reverse-shell rule and the `/tmp/b` fetch-then-execute ties to its download.
+    plain = joined if lean == cmd else _join_shell_lines("\n".join([lean, *derived]))
+    based = _basename_command_words(plain)
+    if based == plain:
+        return joined
+    out = _NormalizedCommand(joined + "\n" + based)
+    out.as_written = joined
+    return out
+
+
+def _join_shell_lines(cmd: str) -> str:
+    """The line joining of _normalize_command, with substitutions unwrapped."""
     # $(...) → space-separated inner content
     cmd = re.sub(r'\$\(([^)]*)\)', r' \1 ', cmd)
     # `...` → space-separated inner content
@@ -5997,11 +6041,7 @@ def _normalize_command(cmd: str, cwd: str = "") -> str:
         i += 1
     if buf:
         out.append(" ".join(" ".join(buf).split()))
-    joined = "\n".join(line for line in out if line)
-    # Match both spellings. Rewriting in place hid a redirect target from the
-    # reverse-shell rule and the `/tmp/b` fetch-then-execute ties to its download.
-    based = _basename_command_words(joined)
-    return joined if based == joined else joined + "\n" + based
+    return "\n".join(line for line in out if line)
 
 
 # A path-qualified executable (`/bin/rm`, `"/usr/bin/curl"`) is the same command
@@ -6022,6 +6062,8 @@ _ABS_COMMAND = re.compile(
 
 def _strip_basename_copy(cmd: str) -> str:
     """``cmd`` without the basename spelling _normalize_command appends."""
+    if isinstance(cmd, _NormalizedCommand):
+        return cmd.as_written
     lines = cmd.split("\n")
     half = len(lines) // 2
     if len(lines) % 2 == 0 and half:
