@@ -382,6 +382,11 @@ def serve() -> None:
             os.unlink(marker)
         except OSError:
             pass
+    try:  # daily advisory feed refresh: a detached process, never part of a hook call
+        from prismor.runtime import feed_update
+        feed_update.refresh_in_background()
+    except Exception:  # nosec B110 - a missed refresh is retried by the next server or `prismor status`
+        pass
     listener.settimeout(1.0)
     last = time.monotonic()
     try:
