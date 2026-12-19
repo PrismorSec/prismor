@@ -163,9 +163,25 @@ def test_hook_fails_closed_when_the_check_errors(engine):
 
 
 def test_hook_refuses_packages_past_the_cap(engine):
-    pkgs = " ".join(f"p{i}@1.0.0" for i in range(10))
+    pkgs = " ".join(f"p{i}@1.0.0" for i in range(34))
     meta, osv, safe = _offline([])
     with meta, osv, safe:
         found = _dep(engine.check_command(f"npm install {pkgs}"))
-    assert [f["evidence"].split(" ")[0] for f in found] == ["p8@1.0.0", "p9@1.0.0"]
+    assert [f["evidence"].split(" ")[0] for f in found] == ["p32@1.0.0", "p33@1.0.0"]
     assert all(f["action"] == "block" for f in found)
+    # The title says the package was not checked, not that it is vulnerable (#1315).
+    assert found[0]["title"].startswith("Unverified npm install: p32@1.0.0 (score 0/100): not checked: more than 32")
+
+
+def test_sixteen_clean_pins_raise_nothing(engine):
+    pkgs = " ".join(f"p{i}==1.0.0" for i in range(16))
+    meta, osv, safe = _offline([])
+    with meta, osv, safe:
+        assert _dep(engine.check_command(f"pip install {pkgs}")) == []
+
+
+def test_title_cites_the_advisory_that_blocked(engine):
+    meta, osv, safe = _offline([LOW])
+    with meta, osv, safe:
+        (f,) = _dep(engine.check_command("npm install pkg@1.0.0"))
+    assert f["title"] == "Risky npm install: pkg@1.0.0 (score 5/100): GHSA-low: minor"
