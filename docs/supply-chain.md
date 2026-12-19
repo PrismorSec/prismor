@@ -120,7 +120,7 @@ blocks when:
 | OSV could not be reached, so the version is unverified | network down |
 | The exact version is unknown | `express@^4`, `requests>=2`, `serde@1`, or a bare name while the registry is unreachable |
 | The source is a git repo or tarball URL | `npm install github:user/repo` (a local path such as `pip install .` installs) |
-| The agent's command names more packages than the hook checks (8) | split the install |
+| The agent's command names more packages than the hook checks (32) | split the install |
 
 A bare package name is checked at the version the registry calls latest, which
 is what the package manager installs. A blocked install suggests the newest
