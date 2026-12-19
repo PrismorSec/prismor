@@ -1,8 +1,24 @@
-# Static images used by the README, served from assets.prismor.dev.
+# assets.prismor.dev: static images used by the README, and the signed
+# advisory feed under /feed/, rebuilt once a day by src/worker.js.
+#
 # Deploy: cd deploy/assets && wrangler deploy
+# One-time setup for the feed:
+#   wrangler kv namespace create FEED        (put the id it prints below)
+#   wrangler secret put PRISMOR_SIGNING_PRIVATE_KEY   (PEM, the feed signing key)
+#   wrangler secret put NVD_API_KEY                   (optional, faster runs)
+# The cron run parses large NVD responses, so it needs the Workers Paid plan.
 name = "prismor-assets"
+main = "src/worker.js"
 compatibility_date = "2026-12-01"
 routes = [{ pattern = "assets.prismor.dev", custom_domain = true }]
 
 [assets]
 directory = "./public"
+binding = "ASSETS"
+
+[triggers]
+crons = ["17 5 * * *"]
+
+[[kv_namespaces]]
+binding = "FEED"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
