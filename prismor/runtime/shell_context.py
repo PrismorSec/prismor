@@ -1168,7 +1168,7 @@ def _argv_only_subprocess(body: str, code: str) -> bool:
                if isinstance(n, ast.Name) and n.id == "subprocess")
 
 
-def data_heredoc_spans(command: str) -> List[Tuple[int, int]]:
+def data_heredoc_spans(command: str, *, written_files: bool = True) -> List[Tuple[int, int]]:
     """``(body_start, body_end)`` of every heredoc whose WHOLE body is data:
     the delimiter is quoted, so the shell substitutes and dequotes nothing in
     it, and it goes somewhere that never hands it to a shell -- a text file or
@@ -1179,9 +1179,12 @@ def data_heredoc_spans(command: str) -> List[Tuple[int, int]]:
     unwrapped, quotes stripped, homoglyphs folded): those rewrites model what
     a shell would do, and no shell reads these bodies. A rule that no longer
     matches once they are blanked matched only data. Callers apply this to
-    shell-syntax rules only, as for :func:`is_inert_script_literal`."""
+    shell-syntax rules only, as for :func:`is_inert_script_literal`.
+
+    ``written_files=False`` leaves out files that are only written here: one
+    may be a shell script that a later call runs."""
     hdocs = heredocs(command)
-    written = bool(hdocs) and _is_unexecuted_file_heredoc(command, hdocs)  # whole-command: ask once
+    written = written_files and bool(hdocs) and _is_unexecuted_file_heredoc(command, hdocs)  # whole-command: ask once
     return [
         (h.body_start, h.body_end) for h in hdocs
         if not h.expands and (

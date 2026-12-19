@@ -7,6 +7,9 @@
 ### Fixed
 - **Antigravity edits with several changes in one call are screened.** `edit_file` with an `Edits` list was recorded and checked with empty content.
 - **Changes lists shell commands for every agent.** Only calls named `Bash` were counted.
+- **A long script typed into a command no longer times out the hook.** A 15 KB Python heredoc run from a `.claude` folder grew to 688 KB of text to match, took 20 s and was refused at the 8 s limit. Lines of a script that cannot reach a shell are now matched once instead of in every rewritten spelling.
+- **A command that still grows too large is refused at once, with the reason.** Over 150 KB of expanded text (`PRISMOR_MAX_EXPANDED_BYTES`) the message says to put the script in a file and run that, instead of a timeout.
+- **One slow command no longer slows the rest of its session.** Session analysis saves its progress before the time limit, and skips a logged command that already got a hook killed instead of retrying it on every call.
 
 ## [1.91.5] — 2026-12-17
 

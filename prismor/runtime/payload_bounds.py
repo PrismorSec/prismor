@@ -10,6 +10,8 @@ reads it, and the oversize itself is a finding:
 * a shell command over the command cap cannot be fully read in the time budget,
   and the unread middle is exactly where a padded attack hides: in enforce it
   is blocked (``payload-too-large``) with a message saying how to proceed;
+* so is a command that grows past the expanded cap once the engine adds its
+  rewritten spellings: matching time follows that size, not the typed one;
 * any other field (file content, a tool's output, a prompt) is scanned through
   its head and tail windows and allowed when they are clean, with a warn
   finding.  ponytail: a secret or injection only in the middle of a >256 KB
@@ -29,6 +31,7 @@ _LONG_RUN = re.compile(r"\S{513,}")
 # except a base64 blob; the sum of squares caps how much of that is analysed.
 _RUN_BUDGET = 2048 * 2048
 _COMMAND_WINDOW = 8192
+_GROWN_WINDOW = 2048
 
 
 def _pathological(text: str) -> bool:
@@ -44,6 +47,22 @@ def _cap(name: str, default: int) -> int:
 
 def command_cap() -> int:
     return _cap("PRISMOR_MAX_COMMAND_BYTES", 128 * 1024)
+
+
+def expanded_cap() -> int:
+    # ponytail: size is a rough proxy (150 KB takes 1.5 s as prose, over 8 s as dense
+    # code); the hook deadline still refuses what this lets through.
+    return _cap("PRISMOR_MAX_EXPANDED_BYTES", 150 * 1024)
+
+
+def _expanded_size(event: Dict[str, Any]) -> int:
+    """Characters the rules will read for this command."""
+    command = event.get("command")
+    if not isinstance(command, str) or not 1024 < len(command) <= command_cap() or _pathological(command):
+        return 0
+    from prismor.runtime.policy_engine import _normalize_command
+    meta = event.get("metadata")
+    return len(_normalize_command(command, str((meta if isinstance(meta, dict) else {}).get("cwd") or "")))
 
 
 def field_cap() -> int:
@@ -63,6 +82,9 @@ def bound_event(event: Dict[str, Any]) -> List[Dict[str, Any]]:
     cuts: List[Dict[str, Any]] = []
     shell = event.get("type") == "shell"
     ccap, fcap = command_cap(), field_cap()
+    grown = _expanded_size(event) if shell else 0
+    if grown <= expanded_cap():
+        grown = 0
 
     def walk(node: Any, path: str, depth: int) -> None:
         if depth > 8:
@@ -73,7 +95,11 @@ def bound_event(event: Dict[str, Any]) -> List[Dict[str, Any]]:
             if isinstance(val, str):
                 is_cmd = shell and str(key) in _CMD_KEYS
                 cap = ccap if is_cmd else fcap
-                if len(val) > cap or (is_cmd and _pathological(val)):
+                if is_cmd and grown:
+                    if len(val) > _GROWN_WINDOW:
+                        node[key] = _window(val, _GROWN_WINDOW)
+                    cuts.append({"path": here, "size": len(val), "command": True, "expanded": grown})
+                elif len(val) > cap or (is_cmd and _pathological(val)):
                     node[key] = _window(val, _COMMAND_WINDOW if is_cmd else cap)
                     cuts.append({"path": here, "size": len(val), "command": is_cmd})
             elif isinstance(val, (dict, list)):
@@ -90,10 +116,15 @@ def findings_for(cuts: List[Dict[str, Any]], session_id: str, seq: int) -> List[
     rest = [c for c in cuts if not c["command"]]
     if cmd:
         size = max(c["size"] for c in cmd)
+        grown = max(c.get("expanded", 0) for c in cmd)
         out.append({
             "id": f"{session_id}:payload-too-large:{seq}", "ruleId": "payload-too-large",
             "action": "block", "mode": "enforce", "severity": "high", "category": "payload-too-large",
-            "title": (f"Shell command is {size:,} characters with an oversized unbroken word or "
+            "title": (f"Shell command is {size:,} characters and expands to {grown:,} for screening "
+                      f"(limit {expanded_cap():,}), too large to check in time. Put the script in a "
+                      "file (Write tool) and run that file, or raise PRISMOR_MAX_EXPANDED_BYTES."
+                      if grown else
+                      f"Shell command is {size:,} characters with an oversized unbroken word or "
                       f"more than {command_cap():,} characters, so it cannot be screened in full. "
                       "Put the bulk in a file (Write tool) and run a short command, or raise "
                       "PRISMOR_MAX_COMMAND_BYTES."),
