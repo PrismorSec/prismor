@@ -3208,6 +3208,8 @@ def get_events_page(
     verdict-filtered events, for the dashboard's rule dropdown."""
     workspaces = _state_query_workspaces()
     rows: List[Dict[str, Any]] = []
+    limit = max(1, min(limit, 200))
+    page = max(1, page)
 
     for ws in workspaces:
         db_path = get_db_path(ws)
@@ -3216,59 +3218,63 @@ def get_events_page(
             continue
         try:
             timings = _hook_timings(conn)
-            where_clauses: List[str] = []
+            scoped_rules: Dict[Tuple[str, str], Any] = {}  # one file read per session, not per event
+            agent_where = ""
+            event_where_clauses: List[str] = []
             params: List[Any] = []
-            limit = max(1, min(limit, 200))
-            page = max(1, page)
-            if verdict == "blocked":
-                fetch_limit = max(300, page * limit * 12)
-            elif verdict == "allowed" or agent:
-                fetch_limit = max(300, page * limit * 5)
-            else:
-                fetch_limit = max(200, page * limit * 3)
-            fetch_limit = min(fetch_limit, 1200)
             if agent:
-                where_clauses.append("s.agent = ?")
-                params.append(agent)
-            where = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+                by_agent = "session_id IN (SELECT session_id FROM sessions WHERE agent = ?)"
+                agent_where = f"WHERE {by_agent}"
+                event_where_clauses.append(by_agent)
+                params += [agent, agent]
+            if since_hours and since_hours > 0:
+                # Pad by 24 h in SQL so non-UTC ISO-8601 offsets are never
+                # dropped early; _since_filter() below enforces the exact cutoff.
+                event_where_clauses.append("ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)")
+                params.append(f"-{int(since_hours) + 24} hours")
+            event_where = ("WHERE " + " AND ".join(event_where_clauses)) if event_where_clauses else ""
             # verdict/severity must reflect THIS event, not the session as a
             # whole — the previous `s.findings_count > 0` check plus an
             # unscoped `LEFT JOIN findings ON session_id` marked every event
             # in a flagged session as "blocked", including ones that were
-            # actually allowed. Number events per session and join findings
-            # on the matching event_index instead — see PrismorSec/prismor#130.
+            # actually allowed. Number events across each full session before
+            # time-window filtering so findings.event_index still lines up, and
+            # avoid page-dependent pre-slicing so agent filters and totals stay
+            # accurate across pages — see PrismorSec/prismor#130 and #1290.
+            # Only ids are numbered (a covering index answers it), and event rows
+            # are read for the newest 20000 alone: they carry the raw hook payload,
+            # and numbering whole rows took ~14 s on a 5.5 GB store.
             for row in conn.execute(
                 f"""
-                WITH recent_events AS (
-                    SELECT *
+                WITH numbered AS (
+                    SELECT id, ROW_NUMBER() OVER (
+                        PARTITION BY session_id ORDER BY id
+                    ) - 1 AS rn
                     FROM events
-                    ORDER BY ts DESC
-                    LIMIT ?
+                    {agent_where}
                 ),
-                numbered_events AS (
-                    SELECT re.*,
-                           (
-                               SELECT COUNT(*)
-                               FROM events e2
-                               WHERE e2.session_id = re.session_id
-                                 AND e2.id < re.id
-                           ) AS rn
-                    FROM recent_events re
+                recent AS (
+                    SELECT id
+                    FROM events
+                    {event_where}
+                    ORDER BY ts DESC, id DESC
+                    LIMIT 20000
                 )
-                SELECT e.ts, e.session_id, s.agent, s.workspace_path,
-                       e.rn as event_index,
+                SELECT e.id as event_id, e.ts, e.session_id, s.agent, s.workspace_path,
+                       n.rn as event_index,
                        e.type as action_type,
                        e.command_text, e.path_text, e.url_text, e.raw_json,
                        f.finding_id, f.severity, f.category, f.title,
                        f.evidence, f.enrichment_json,
                        CASE WHEN f.finding_id IS NOT NULL THEN 'blocked' ELSE 'allowed' END as verdict
-                FROM numbered_events e
+                FROM recent r
+                CROSS JOIN events e ON e.id = r.id
+                JOIN numbered n ON n.id = e.id
                 JOIN sessions s ON s.session_id = e.session_id
-                LEFT JOIN findings f ON f.session_id = e.session_id AND f.event_index = e.rn
-                {where}
-                ORDER BY e.ts DESC LIMIT 5000
+                LEFT JOIN findings f ON f.session_id = e.session_id AND f.event_index = n.rn
+                ORDER BY e.ts DESC, e.id DESC
                 """,  # nosec B608
-                [fetch_limit] + params,
+                params,
             ):
                 action_parts = []
                 if row["action_type"]:
@@ -3301,7 +3307,10 @@ def get_events_page(
                 if not finding_id and isinstance(raw, dict):
                     try:
                         from prismor.runtime.scoped_agent import load_scoped_rules, check_scoped_rules
-                        scoped = load_scoped_rules(Path(row["workspace_path"] or str(ws)), row["session_id"] or "")
+                        key = (row["workspace_path"] or str(ws), row["session_id"] or "")
+                        if key not in scoped_rules:
+                            scoped_rules[key] = load_scoped_rules(Path(key[0]), key[1])
+                        scoped = scoped_rules[key]
                         if scoped:
                             inferred = check_scoped_rules(scoped, raw, session_id=row["session_id"] or "")
                             if inferred:
@@ -3329,6 +3338,7 @@ def get_events_page(
                     "ts": _relative_time_store(ts_raw) if ts_raw else "",
                     "tsAbs": _absolute_time_store(ts_raw),
                     "_tsRaw": ts_raw,
+                    "_eventId": row["event_id"],
                     "agent": row["agent"] or "unknown",
                     "action": ": ".join(action_parts) if action_parts else "event",
                     "toolTag": tool_tag,
@@ -3366,7 +3376,7 @@ def get_events_page(
             deduped.append(ev)
     keep = _since_filter(since_hours)
     deduped = [e for e in deduped if keep(e["_tsRaw"])]
-    deduped.sort(key=lambda x: x["_tsRaw"] or "", reverse=True)
+    deduped.sort(key=lambda x: (x["_tsRaw"] or "", x.get("_eventId", 0)), reverse=True)
     if verdict == "blocked":
         deduped = [ev for ev in deduped if ev.get("verdict") == "blocked"]
     elif verdict == "warned":
@@ -3390,6 +3400,7 @@ def get_events_page(
     items = deduped[offset: offset + limit]
     for r in items:
         r.pop("_tsRaw", None)
+        r.pop("_eventId", None)
 
     return {
         "items": items, "total": total, "page": page, "pages": pages, "limit": limit,
