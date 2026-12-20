@@ -4279,6 +4279,14 @@ class PolicyEngine:
             else "HIGH" if verdict.verdict == "block"
             else "MEDIUM"
         )
+        # The signal that decided the verdict, not merely the first one scored:
+        # malware, then a known CVE, then whatever could not be verified.
+        lead = next((s for prefix in ("ioc_", "osv_", "unverified_", "git_source", "tarball_source")
+                     for s in verdict.signals if s.id.startswith(prefix)),
+                    max(verdict.signals, key=lambda s: s.points, default=None))
+        word = ("Known malicious" if has_ioc
+                else "Unverified" if lead and lead.id.startswith("unverified_")
+                else "Risky")
         top_signals = "; ".join(
             f"{s.description} (+{s.points})" for s in verdict.signals[:3]
         )
@@ -4322,9 +4330,11 @@ class PolicyEngine:
             # The scorer's own verdict word is left out: whether this blocks is
             # decided by `mode` below, and "(score 80/100, block)" printed next
             # to a WARN badge read as a contradiction.
+            # The reason follows the score (#1315): a title that stopped at
+            # "(score 0/100)" could not be told apart from a real detection.
             "title": (
-                f"{'Known malicious' if has_ioc else 'Risky'} {ecosystem} install: {spec.raw} "
-                f"(score {verdict.score}/100)"
+                f"{word} {ecosystem} install: {spec.raw} (score {verdict.score}/100)"
+                + (f": {lead.description}" if lead else "")
             ),
             "evidence": _truncate(evidence),
             "eventIndex": index,
@@ -4480,16 +4490,22 @@ class PolicyEngine:
         if self.backlog:
             return []
         cap = _SUPPLY_CHAIN_MAX_PACKAGES_PER_COMMAND
-        findings: List[Dict[str, Any]] = []
-        for spec in specs:
-            checked += 1
-            refuse = (f"more than {cap} packages in one command, install them in smaller batches"
-                      if checked > cap else "")
-            finding = self._score_package(spec, ecosystem, install_event, scorer, index,
-                                          session_id, refuse=refuse)
-            if finding is not None:
-                findings.append(finding)
-        return findings
+        over = f"more than {cap} packages in one command, install them in smaller batches"
+
+        def one(numbered: Tuple[int, Any]) -> Optional[Dict[str, Any]]:
+            n, spec = numbered
+            return self._score_package(spec, ecosystem, install_event, scorer, index,
+                                       session_id, refuse=over if n > cap else "")
+
+        numbered = list(enumerate(specs, checked + 1))
+        if len(numbered) < 2:
+            results: Iterable[Optional[Dict[str, Any]]] = map(one, numbered)
+        else:
+            # Lookups are network waits, so a batch costs about what one does.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=_SUPPLY_CHAIN_LOOKUP_WORKERS) as pool:
+                results = list(pool.map(one, numbered))
+        return [f for f in results if f is not None]
 
     def _extract_manifest_pins(self, content: str, ecosystem: str) -> List[Tuple[str, str]]:
         """Return [(name, version), ...] of exact-pinned dependencies for
@@ -6726,9 +6742,12 @@ _ENV_ASSIGNMENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 
 # Bounds worst-case latency of the supply-chain check below: each package
 # can cost up to one registry fetch (3s timeout) + one OSV query (4s
-# timeout), so an unbounded package list could stall the hook for a long
-# time on a slow/unreachable network.
-_SUPPLY_CHAIN_MAX_PACKAGES_PER_COMMAND = 8
+# timeout). Lookups run _SUPPLY_CHAIN_LOOKUP_WORKERS at a time, so a full
+# command is two rounds on an unreachable network. The cap was 8 while lookups
+# ran one after another, which refused half of an ordinary 16-pin install
+# (#1315).
+_SUPPLY_CHAIN_MAX_PACKAGES_PER_COMMAND = 32
+_SUPPLY_CHAIN_LOOKUP_WORKERS = 16
 
 # Matches an exact-pinned npm/pnpm/yarn manifest dependency entry, e.g.
 # `"lodash": "4.17.4"`. Deliberately excludes range specifiers (^, ~, >=,
