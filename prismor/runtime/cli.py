@@ -5,6 +5,8 @@ Commands:
   check         Quick pre-check a command or file path against policy rules
   scan          Scan all MCP servers and skills for security risks
   deps          Check workspace dependencies against threat feed
+  feed          Show the advisory feed's date and source
+  feed update   Download the latest signed advisory feed now
   audit         Full security posture check across all Prismor subsystems
   audit --fix   Auto-remediate fixable issues
   audit judge   LLM judge reviews a sample of ALLOWED tool calls after the fact
@@ -1552,6 +1554,56 @@ def _cmd_scan(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
 
     if has_blocking:
         raise SystemExit(2)
+    return
+
+
+# ── feed: advisory feed date, source and refresh ─────────────────
+def _feed_line(info: Dict[str, Any]) -> str:
+    """`2026-10-22 (bundled), 58 days old`: shared by status, audit and feed."""
+    if not info.get("updated"):
+        return "no usable advisory feed"
+    line = f"{str(info['updated'])[:10]} ({info['source']})"
+    age = info.get("age_days")
+    if age:
+        line += f", {age} day{'s' if age != 1 else ''} old"
+    return line
+
+
+def _cmd_feed(args: argparse.Namespace, repo_root: Path, **_: Any) -> Any:
+    from prismor.runtime import feed_update
+    from prismor.runtime.feed import STALE_AFTER_DAYS, feed_info
+    as_json = getattr(args, "json", False)
+    if getattr(args, "feed_command", None) == "update":
+        result = feed_update.update()
+        result["feed"] = feed_info(repo_root)
+        code = 0 if result["status"] in ("updated", "current", "skipped") else 1
+        if as_json:
+            print(json.dumps(result, indent=2))
+            raise SystemExit(code)
+        status = result["status"]
+        if status == "updated":
+            print(f"Advisory feed updated: {_feed_line(result['feed'])}, {result['advisories']} advisories.")
+        elif status == "current":
+            print(f"Advisory feed is already the latest: {_feed_line(result['feed'])}.")
+        elif status == "skipped":
+            print(f"Not downloaded: {result['detail']}. In use: {_feed_line(result['feed'])}.")
+        else:
+            print(f"Advisory feed not updated ({status}): {result['detail']}", file=sys.stderr)
+            print(f"Still in use: {_feed_line(result['feed'])}.", file=sys.stderr)
+        raise SystemExit(code)
+    info = feed_info(repo_root)
+    info["url"] = feed_update.feed_url()
+    info["refresh"] = feed_update.disabled_reason() or "daily"
+    last = feed_update.last_attempt()
+    info["last_check"] = datetime.fromtimestamp(last).isoformat(timespec="seconds") if last else None
+    if as_json:
+        print(json.dumps(info, indent=2))
+        return
+    print(f"Advisory feed: {_feed_line(info)}, {info['advisories']} advisories")
+    print(f"Refresh:       {'off (' + info['refresh'] + ')' if info['refresh'] != 'daily' else 'daily, from ' + info['url']}")
+    print(f"Last check:    {info['last_check'] or 'never'}")
+    if info["stale"]:
+        print(f"The feed is more than {STALE_AFTER_DAYS} days old. Run: prismor feed update")
     return
 
 
@@ -3769,6 +3821,7 @@ _COMMANDS: Dict[str, Any] = {
     "semantic-check": _cmd_semantic_check,
     "scan": _cmd_scan,
     "deps": _cmd_deps,
+    "feed": _cmd_feed,
     "audit": _cmd_audit,
     "surfaces": _cmd_surfaces,
     "spend": _cmd_spend,
@@ -4145,6 +4198,13 @@ def build_parser() -> argparse.ArgumentParser:
     deps_parser.add_argument("--offline", action="store_true",
                              help="Skip the OSV.dev lookup (feed + IOC list only)")
     deps_parser.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    # ── feed ──────────────────────────────────────────────────────────
+    feed_parser = subparsers.add_parser(
+        "feed", help="Advisory feed date and source; `feed update` downloads the latest signed feed")
+    feed_parser.add_argument("feed_command", nargs="?", choices=["update"],
+                             help="update: download and verify the latest feed now")
+    feed_parser.add_argument("--json", action="store_true", help="Output raw JSON")
 
     # ── audit ──────────────────────────────────────────────────────────
     audit_parser = subparsers.add_parser(
@@ -6883,6 +6943,20 @@ def _print_status_overview(workspace: Path) -> None:
         engine = None
     if mode == "enforce" and blocking == 0:
         print(f"  {_color('Note:', _YELLOW)}        {_color('enforce, but no rules are opted in to block: nothing is stopped yet', _YELLOW)}")
+
+    # Advisory feed: date and source, and start the daily refresh if it is due.
+    # The refresh is a detached process; this line never waits on the network.
+    try:
+        from prismor.runtime import feed_update
+        from prismor.runtime.feed import feed_info
+        _feed = feed_info()
+        _feed_text = _feed_line(_feed)
+        if _feed["stale"]:
+            _feed_text = _color(_feed_text + " — refresh: prismor feed update", _YELLOW)
+        print(f"  {_color('Advisories:', _YELLOW if _feed['stale'] else _GREEN)}  {_feed_text}")
+        feed_update.refresh_in_background()
+    except Exception:
+        pass
 
     _print_status_quota(engine)
 

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -54,6 +56,11 @@ def load_feed(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     * ``unavailable`` -- no backend could check (no ``cryptography``, no
       OpenSSL 3, no key): the feed is used, marked unverified, with a warning.
       Advisories only enrich reports; refusing them would not make a hook safer.
+
+    A feed downloaded by ``prismor feed update`` (:mod:`prismor.runtime.feed_update`)
+    is used instead when its signature verifies and its ``updated`` is newer
+    than the bundled feed's. ``"_source"`` says which one was returned:
+    ``downloaded`` or ``bundled``.
     """
     resolved = None
     if repo_root is not None:
@@ -64,6 +71,10 @@ def load_feed(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     if resolved is None:
         from prismor.runtime.paths import feed_path
         resolved = feed_path()
+
+    cached = _cached_if_newer(resolved)
+    if cached is not None:
+        return cached
 
     data = resolved.read_bytes()
     result = _verify(resolved, data)
@@ -78,7 +89,7 @@ def load_feed(repo_root: Optional[Path] = None) -> Dict[str, Any]:
                    "does not match" if result.status == MISMATCH else "is missing or unreadable",
                    result.detail, resolved)
         sig["trusted"] = False
-        return {"version": None, "advisories": [], "_signature": sig}
+        return {"version": None, "advisories": [], "_signature": sig, "_source": "bundled"}
 
     if not result.ok:
         _warn_once(resolved, result,
@@ -88,7 +99,84 @@ def load_feed(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     feed = json.loads(data.decode("utf-8"))
     if isinstance(feed, dict):
         feed["_signature"] = sig
+        feed["_source"] = "bundled"
     return feed
+
+
+STALE_AFTER_DAYS = 7
+
+
+def updated_ts(value: Any) -> float:
+    """A feed's ``updated`` (ISO 8601) as epoch seconds; 0.0 when absent or unreadable."""
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+_UPDATED_RE = re.compile(rb'"updated"\s*:\s*"([^"]+)"')
+
+
+def _bundled_updated(bundled: Path) -> float:
+    """The bundled feed's ``updated`` without parsing 1.4 MB on every hook
+    call: the pipeline writes it in the first few keys. Its signature is not
+    checked here; a forged older date only lets a *verified* download win, and
+    a forged newer one sends load_feed down the verified bundled path."""
+    try:
+        with open(bundled, "rb") as handle:
+            head = handle.read(4096)
+        found = _UPDATED_RE.search(head)
+        if found:
+            return updated_ts(found.group(1).decode("ascii", "replace"))
+        feed = json.loads(bundled.read_bytes().decode("utf-8"))
+        return updated_ts(feed.get("updated")) if isinstance(feed, dict) else 0.0
+    except (OSError, ValueError):
+        return 0.0
+
+
+def _cached_if_newer(bundled: Path) -> Optional[Dict[str, Any]]:
+    """The downloaded feed, only when it is newer than the bundled one and its
+    signature verifies. Anything else returns None and the bundled feed is used."""
+    from prismor.runtime.paths import feed_cache_path
+    path = feed_cache_path()
+    try:
+        data = path.read_bytes()
+        feed = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    # Date first, signature second: the signature cache on disk holds one
+    # entry, so verifying a feed that then loses would evict the winner's.
+    if not isinstance(feed, dict) or updated_ts(feed.get("updated")) <= _bundled_updated(bundled):
+        return None
+    result = _verify(path, data)
+    if not result.ok:  # strictly verified: this file came over the network
+        _warn_once(path, result,
+                   "downloaded advisory feed %s did not verify (%s); using the bundled feed",
+                   path, result.detail or result.status)
+        return None
+    feed["_signature"] = dict(result.as_dict(), trusted=True)
+    feed["_source"] = "downloaded"
+    return feed
+
+
+def feed_info(repo_root: Optional[Path] = None) -> Dict[str, Any]:
+    """What `prismor status`, `prismor audit` and `prismor feed` report about
+    the feed in use: its date, where it came from and whether it is stale."""
+    import time
+    feed = load_feed(repo_root)
+    ts = updated_ts(feed.get("updated"))
+    age = int((time.time() - ts) // 86400) if ts else None
+    return {
+        "updated": feed.get("updated"),
+        "source": feed.get("_source", "bundled"),
+        "age_days": age,
+        "stale": age is None or age > STALE_AFTER_DAYS,
+        "advisories": len(feed.get("advisories") or []),
+        "signature": (feed.get("_signature") or {}).get("status"),
+    }
 
 
 _WARNED: Set[Tuple[str, str]] = set()

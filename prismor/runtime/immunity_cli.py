@@ -290,7 +290,7 @@ _HELP_GROUPS = [
     ("Day to day",           ["check", "allow", "approvals", "pause", "resume", "unlock", "lock", "mode"]),
     ("Policy & scoping",     ["policy", "tags", "scope", "iam", "egress", "agents", "learn", "rate", "spend"]),
     ("Secrets",              ["cloak", "sweep", "canary"]),
-    ("Scanning & audit",     ["audit", "aibom", "scan", "deps", "skills", "extensions", "memory", "semantic-check", "supplychain"]),
+    ("Scanning & audit",     ["audit", "aibom", "scan", "deps", "feed", "skills", "extensions", "memory", "semantic-check", "supplychain"]),
     ("Enforcement surfaces", ["surfaces", "install-hooks", "uninstall-hooks", "mirror", "mcp-gateway", "proxy", "elevenlabs",
                               "sandbox", "inference-hook", "eval-server", "acp", "hosted-proxy", "copilot-studio",
                               "chatgpt-logs"]),
