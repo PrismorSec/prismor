@@ -10,6 +10,10 @@
 import rules from "./rules.json" with { type: "json" };
 
 const NVD = "https://services.nvd.nist.gov/rest/json/cves/2.0";
+const OSV = "https://api.osv.dev/";
+const OSV_PATH = /^\/osv\/(v1\/query|v1\/querybatch|v1\/vulns\/[\w.:-]+)$/;
+const MAX_BODY = 256 * 1024;
+const MAX_STATS = 200; // Analytics Engine takes 250 data points per request
 const SEED = "https://raw.githubusercontent.com/PrismorSec/prismor/main/advisories/immunity-feed.json";
 const FEED_PATH = /^\/feed\/immunity-feed\.json(\.sig)?$/;
 const REQUIRED = ["id", "severity", "type", "title", "description", "affected", "action", "published", "references"];
@@ -153,11 +157,55 @@ export async function publish(env) {
   console.log(`feed published: ${threats.length} advisories fetched, ${answered} keywords answered`);
 }
 
+// Caching proxy for OSV.dev, so clients ask one place and Prismor sees which
+// packages are checked. A data point holds ecosystem, name, version and the
+// result, and nothing about who asked: no IP, device or org is read here.
+function recordChecks(env, body, response, path) {
+  if (!env.CHECKS) return;
+  const queries = path === "v1/query" ? [body] : body.queries || [];
+  const results = path === "v1/query" ? [response] : response.results || [];
+  queries.slice(0, MAX_STATS).forEach((q, i) => {
+    const pkg = (q && q.package) || {};
+    const vulns = ((results[i] || {}).vulns) || [];
+    const result = vulns.some((v) => String(v.id).startsWith("MAL-")) ? "malicious" : vulns.length ? "vulnerable" : "clean";
+    env.CHECKS.writeDataPoint({
+      indexes: [String(pkg.name || "").slice(0, 96)],
+      blobs: [String(pkg.ecosystem || ""), String(pkg.name || ""), String(q.version || ""), result],
+      doubles: [1],
+    });
+  });
+}
+
+async function osvProxy(request, env, ctx, path) {
+  const post = path.startsWith("v1/query");
+  if (request.method !== (post ? "POST" : "GET")) return new Response("method not allowed\n", { status: 405 });
+  const text = post ? await request.text() : "";
+  if (text.length > MAX_BODY) return new Response("too large\n", { status: 413 });
+  let body = {};
+  if (post) {
+    try { body = JSON.parse(text); } catch { return new Response("bad json\n", { status: 400 }); }
+  }
+  const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))]
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+  const key = new Request(`https://osv-cache.invalid/${path}?k=${digest}`);
+  const cache = caches.default;
+  let response = await cache.match(key);
+  if (!response) {
+    const upstream = await fetch(OSV + path, post ? { method: "POST", body: text, headers: { "Content-Type": "application/json" } } : {});
+    response = new Response(upstream.body, { status: upstream.status, headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=300" } });
+    if (upstream.ok) ctx.waitUntil(cache.put(key, response.clone()));
+  }
+  if (response.ok && post) recordChecks(env, body, await response.clone().json(), path);
+  return response;
+}
+
 export default {
   async scheduled(_event, env, ctx) {
     ctx.waitUntil(publish(env));
   },
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
+    const osv = new URL(request.url).pathname.match(OSV_PATH);
+    if (osv) return osvProxy(request, env, ctx, osv[1]);
     const match = new URL(request.url).pathname.match(FEED_PATH);
     if (!match) return env.ASSETS.fetch(request);
     const { value, metadata } = await env.FEED.getWithMetadata("feed", "stream");

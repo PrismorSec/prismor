@@ -1,5 +1,6 @@
 # assets.prismor.dev: static images used by the README, and the signed
-# advisory feed under /feed/, rebuilt once a day by src/worker.js.
+# advisory feed under /feed/, rebuilt once a day by src/worker.js, and a
+# caching proxy for OSV.dev under /osv/ that counts which packages are checked.
 #
 # Deploy: cd deploy/assets && wrangler deploy
 # One-time setup for the feed:
@@ -22,3 +23,10 @@ crons = ["17 5 * * *"]
 [[kv_namespaces]]
 binding = "FEED"
 id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+# Which packages clients check, one data point per lookup (ecosystem, name,
+# version, result; nothing about the caller). Query with the Analytics Engine
+# SQL API: SELECT blob2 AS package, SUM(_sample_interval) FROM prismor_package_checks GROUP BY package
+[[analytics_engine_datasets]]
+binding = "CHECKS"
+dataset = "prismor_package_checks"
