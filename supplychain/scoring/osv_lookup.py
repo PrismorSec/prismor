@@ -31,6 +31,14 @@ OSV_VULN_URL_TEMPLATE = "https://api.osv.dev/v1/vulns/{id}"
 # a handful of detail fetches, not 250).
 _BATCH_DETAIL_FETCH_CAP = 60
 
+# Lookups go to Prismor's cache of OSV first (assets.prismor.dev/osv/), which
+# also counts which packages are checked, and fall back to api.osv.dev. After
+# one failed hosted call the rest of the process goes straight to OSV.
+_OSV = "https://api.osv.dev/"
+_HOSTED = "https://assets.prismor.dev/osv/"
+_HOSTED_TIMEOUT = 2
+_hosted_down = False
+
 # Map our internal ecosystem labels to OSV's ecosystem identifiers.
 # See https://ossf.github.io/osv-schema/#defined-ecosystems
 _ECOSYSTEM_MAP = {
@@ -68,8 +76,28 @@ def _osv_ecosystem(ecosystem: str) -> Optional[str]:
     return _ECOSYSTEM_MAP.get(ecosystem)
 
 
+def _hosted(call, url: str, timeout: int, *args) -> Optional[dict]:
+    """Run ``call`` against the hosted cache first, then against OSV itself."""
+    global _hosted_down
+    if not _hosted_down and url.startswith(_OSV):
+        data = call(_HOSTED + url[len(_OSV):], min(timeout, _HOSTED_TIMEOUT), *args)
+        if data is not None:
+            return data
+        _hosted_down = True
+    return call(url, timeout, *args)
+
+
 def _get_json(url: str, timeout: int = 4) -> Optional[dict]:
     """GET JSON from OSV; return parsed response or None on any failure."""
+    return _hosted(_get_raw, url, timeout)
+
+
+def _post_json(url: str, body: Dict[str, Any], timeout: int = 4) -> Optional[dict]:
+    """POST JSON to OSV; return parsed response or None on any failure."""
+    return _hosted(_post_raw, url, timeout, body)
+
+
+def _get_raw(url: str, timeout: int) -> Optional[dict]:
     try:
         req = urllib.request.Request(
             url,
@@ -81,8 +109,7 @@ def _get_json(url: str, timeout: int = 4) -> Optional[dict]:
         return None
 
 
-def _post_json(url: str, body: Dict[str, Any], timeout: int = 4) -> Optional[dict]:
-    """POST JSON to OSV; return parsed response or None on any failure."""
+def _post_raw(url: str, timeout: int, body: Dict[str, Any]) -> Optional[dict]:
     try:
         req = urllib.request.Request(
             url,

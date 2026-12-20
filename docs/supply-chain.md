@@ -94,6 +94,15 @@ Without a pinned version, the registry's latest version is used
 can be resolved (Maven), only malicious-package advisories count, since every
 historical advisory would otherwise score a current, patched package 100/100.
 
+**Where the lookup goes, and what Prismor counts.** OSV questions go to
+Prismor's cache of OSV (`assets.prismor.dev/osv/`) first and to `api.osv.dev`
+when that does not answer. Prismor counts each lookup as ecosystem, package
+name, version and result (clean, vulnerable or malicious) to see which packages
+are checked and which are blocked. It stores nothing about who asked: no IP
+address, device, user or organization. This is on for everyone and has no
+setting of its own; `prismor deps --offline` and an offline machine make no
+lookup at all.
+
 **Malicious packages block in every mode.** An install that matches the IOC
 list or an OSV/GitHub malware advisory (`MAL-*`, CWE-506 "is malware") is the
 safety floor, like `curl | bash`: the hook blocks it whatever `default_mode`
