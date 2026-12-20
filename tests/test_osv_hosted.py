@@ -11,7 +11,7 @@ def test_hosted_answers_first_and_osv_is_not_called(monkeypatch):
     seen = []
     monkeypatch.setattr(osv_lookup, "_post_raw", lambda url, timeout, body: seen.append((url, timeout)) or {})
     assert osv_lookup._post_json(osv_lookup.OSV_QUERY_URL, {"package": {}}) == {}  # {} is a clean answer
-    assert seen == [("https://assets.prismor.dev/osv/v1/query", 2)]
+    assert seen == [("https://assets.prismor.dev/osv/v1/query", 3)]
 
 
 def test_failed_hosted_falls_back_once_then_stays_on_osv(monkeypatch):

@@ -36,7 +36,7 @@ _BATCH_DETAIL_FETCH_CAP = 60
 # one failed hosted call the rest of the process goes straight to OSV.
 _OSV = "https://api.osv.dev/"
 _HOSTED = "https://assets.prismor.dev/osv/"
-_HOSTED_TIMEOUT = 2
+_HOSTED_TIMEOUT = 3  # a cold lookup waits for OSV behind the cache: django 3.0 took ~2 s
 _hosted_down = False
 
 # Map our internal ecosystem labels to OSV's ecosystem identifiers.
