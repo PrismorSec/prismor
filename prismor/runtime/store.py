@@ -283,11 +283,15 @@ def mask_secret_patterns(text: str) -> str:
     return "".join(out)
 
 
-def _recloak_event(event: Dict[str, Any]) -> Dict[str, Any]:
+def _recloak_event(event: Dict[str, Any], secret_map: Optional[List[tuple[str, str]]] = None) -> Dict[str, Any]:
     """Replace any raw secret value with its placeholder across all string
     fields of an event (recursively), then mask anything else shaped like a
-    credential. Returns a scrubbed copy; the input is not mutated."""
-    secret_map = _load_secret_map()
+    credential. Returns a scrubbed copy; the input is not mutated.
+
+    Pass ``secret_map`` when scrubbing many events: loading it reads every
+    vault file."""
+    if secret_map is None:
+        secret_map = _load_secret_map()
 
     def scrub(obj: Any) -> Any:
         if isinstance(obj, str):
@@ -1113,6 +1117,11 @@ def initialize_database(workspace: Path) -> Path:
     return db_path
 
 
+# Hook time kept back for the writes after masking, and the least one call stores.
+_SNAPSHOT_RESERVE_S = 2.0
+_SNAPSHOT_MIN_EVENTS = 25
+
+
 def save_session_snapshot(
     *,
     workspace: Path,
@@ -1150,6 +1159,21 @@ def save_session_snapshot(
             ).fetchone()
             timestamps += [ts for ts in (row or ()) if ts]
         timestamps.sort()
+        # Defense in depth: ensure no raw secret value reaches the SQLite store,
+        # even if a caller passes events that did not pass through append_session_event.
+        # Done before the first write, so the database lock is not held for it.
+        # A hook killed mid-save rolls the whole transaction back, so near the
+        # deadline an append-only log stores what it has: the next call resumes
+        # from the row count.
+        from prismor.runtime.hook_failclosed import time_left
+        secret_map = _load_secret_map()
+        new_events: List[Dict[str, Any]] = []
+        for event in events[stored:]:
+            if append_only and len(new_events) >= _SNAPSHOT_MIN_EVENTS:
+                left = time_left()
+                if left is not None and left < _SNAPSHOT_RESERVE_S:
+                    break
+            new_events.append(_recloak_event(event, secret_map))
         started_at = timestamps[0] if timestamps else None
         updated_at = timestamps[-1] if timestamps else None
         cursor.execute(
@@ -1175,9 +1199,6 @@ def save_session_snapshot(
         )
         if not stored:
             cursor.execute("DELETE FROM events WHERE session_id = ?", (session_id,))
-        # Defense in depth: ensure no raw secret value reaches the SQLite store,
-        # even if a caller passes events that did not pass through append_session_event.
-        new_events = [_recloak_event(e) for e in events[stored:]]
         # Re-derive analysis findings, but KEEP runtime findings (scoped-agent,
         # IAM, kill-switch, org denies — persisted by persist_runtime_findings
         # with source=runtime). They are per-event enforcement decisions, not

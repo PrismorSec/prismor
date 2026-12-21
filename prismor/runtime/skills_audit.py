@@ -277,6 +277,9 @@ def _is_bundled(path: Path, digest: str) -> bool:
         return False
 
 
+_SCAN_RESERVE_S = 2.0  # hook time kept back for saving the cache and answering
+
+
 def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) -> List[Dict[str, Any]]:
     """Audit every installed skill. Returns one report row per SKILL.md.
 
@@ -287,6 +290,7 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
     if engine is None:
         from prismor.runtime.policy_engine import PolicyEngine
         engine = PolicyEngine(workspace=workspace)
+    from prismor.runtime.hook_failclosed import time_left
     from prismor.runtime.memory_guard import _ledger_path, human_edited_since, start_ledger
     if not _ledger_path().is_file():
         start_ledger()
@@ -341,7 +345,11 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
         else:
             cache_key = f"{digest}:{tree}:{rules_fp}"
             findings = cache.get(cache_key)
-            if not isinstance(findings, list):
+            left = time_left()
+            # A hook killed mid-scan saved no cache and started over every
+            # session, so near the deadline the rest waits for a later one.
+            # ponytail: one file slower than the reserve would still be cut.
+            if not isinstance(findings, list) and (left is None or left > _SCAN_RESERVE_S):
                 try:
                     findings = engine.evaluate(
                         {"type": "skill_manifest", "content": text, "prompt": text, "path": key,
@@ -355,7 +363,10 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
                      "action": f.get("action")}
                     for f in findings
                 ]
-            fresh_cache[cache_key] = findings
+            if isinstance(findings, list):
+                fresh_cache[cache_key] = findings
+            else:
+                findings = []  # not scanned, so not cached
         rows.append({
             "path": key,
             "name": fm.get("name") or path.parent.name,
