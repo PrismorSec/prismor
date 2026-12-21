@@ -129,6 +129,21 @@ if [[ "$have_secrets" -eq 0 && -z "$placeholders" ]]; then
   exit 0
 fi
 
+# With `prismor cloak install --exec-wrap`, shell-prefix.sh scrubs Bash output
+# as the command runs, so the call goes through unchanged: auto mode refuses the
+# later calls of a response once one was rewritten. Only once the wrapper has
+# proved itself in this Claude Code process (the prefix is ours and it left its
+# ack after scrubbing a Bash call). Placeholders, the sandbox and Monitor still
+# need the rewrite.
+if [[ "$tool_name" == Bash && -z "$placeholders" && "$sandboxed" -eq 0 ]]; then
+  _ph="${PRISMOR_HOME:-$HOME/.prismor}"
+  _sid="${CLAUDE_CODE_SESSION_ID:-}"
+  _sid="${_sid//[^A-Za-z0-9._-]/}"
+  _pid="${CLAUDE_PID:-}"
+  [[ "${CLAUDE_CODE_SHELL_PREFIX:-}" == "$_ph/shell-prefix.sh" && -n "$_sid" && -n "$_pid" \
+     && -f "$_ph/cloak-wrap/${_pid//[^0-9]/}-$_sid" ]] && exit 0
+fi
+
 # Quote one word for the wrapper. Only ever call it as $(q ...): the locale
 # change stays in that subshell. Under a UTF-8 locale, macOS bash 3.2's
 # printf %q writes a multibyte character's lead byte raw and the rest as

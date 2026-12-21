@@ -119,6 +119,32 @@ ingestion path), append-only writes (`echo KEY=@@SECRET:KEY@@ >> .env`), and
 presence checks (`grep -q '^KEY=' .env`). Example/sample/template env files
 are exempt — reading those is how an agent learns which keys a project needs.
 
+### Auto mode: scrub without rewriting (`--exec-wrap`)
+
+`decloak.sh` scrubs output by rewriting the Bash command. Claude Code's auto
+mode reviews a call as the model wrote it, so after one rewritten call it
+refuses the later calls in the same response (`a hook changed this call's
+input after auto mode reviewed it`).
+
+```bash
+prismor cloak install --exec-wrap            # Claude Code, macOS/Linux
+```
+
+This also sets `CLAUDE_CODE_SHELL_PREFIX` (in `settings.local.json` for project
+scope) to a shim in the Prismor home, so `shell-prefix.sh` scrubs Bash output
+as the command runs. `decloak.sh` then leaves a call unchanged once the wrapper
+has scrubbed one Bash call in that Claude Code process. Restart Claude Code
+after installing.
+
+Still rewritten, so auto mode can still refuse them: the first Bash call of a
+session, calls with `@@SECRET:` placeholders, sandbox calls and Monitor.
+
+The prefix fronts every hook and stdio MCP server start as well; those pass
+through untouched (a few ms each). It depends on how Claude Code assembles a
+Bash call, seen on 2.1.352 and 2.1.353. If that changes, the hook goes back to
+rewriting.
+An existing `CLAUDE_CODE_SHELL_PREFIX` is never replaced.
+
 Uninstall leaves unrelated Claude Code settings untouched:
 
 ```bash
@@ -323,6 +349,7 @@ prismor/runtime/cloaking/
 │   ├── _patterns.sh        # shared bash loader (sourced by the guards)
 │   ├── decloak.sh          # PreToolUse:Bash — placeholder substitution + output scrub
 │   ├── scrub-stream.sh     # stdin filter — masks registered secrets in command output
+│   ├── shell-prefix.sh     # CLAUDE_CODE_SHELL_PREFIX wrapper (--exec-wrap): same scrub, no rewrite
 │   ├── read-guard.sh       # PreToolUse:Read|Grep|Edit|MultiEdit — deny content of secret-bearing files
 │   ├── env-guard.sh        # PreToolUse:Read|Bash|Grep — deny access to unimported .env files
 │   ├── secret-guard.sh     # PreToolUse — detect raw secrets, vault + deny
