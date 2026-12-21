@@ -2813,6 +2813,7 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
                 enable_read_guard=not args.no_read_guard,
                 enable_env_guard=not args.no_env_guard,
                 enable_sweep_on_stop=args.sweep_on_stop,
+                enable_exec_wrap=args.exec_wrap,
             )
             print(f"Installed Claude Code cloaking hooks at {result['configPath']}")
             for label in result["hooksInstalled"]:
@@ -5087,6 +5088,9 @@ def build_parser() -> argparse.ArgumentParser:
                                 "are not yet imported into the vault (prismor cloak add --env-file)")
     t_install.add_argument("--sweep-on-stop", action="store_true",
                            help="Also wire a Stop-hook dry-run sweep for residue detection")
+    t_install.add_argument("--exec-wrap", action="store_true",
+                           help="Claude Code, macOS/Linux: scrub Bash output through CLAUDE_CODE_SHELL_PREFIX "
+                                "so calls are not rewritten (auto mode refuses some rewritten calls)")
 
     t_uninstall = cloak_sub.add_parser("uninstall", help="Remove secret-cloaking hooks")
     t_uninstall.add_argument("--agent", choices=["claude", "hermes", "all"], default="claude",

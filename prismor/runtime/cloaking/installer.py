@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, List
 
+from prismor.runtime import safe_git
 from prismor.runtime.cloaking.secrets_store import pinned_secrets_dir, secrets_dir
 from prismor.runtime.instruction_text import _CLAUDE_MD_BLOCK
 
@@ -45,6 +48,10 @@ _LEGACY_MARKERS = (
     "/site-packages/warden/cloaking/hooks/",
     "/.prismor/warden/cloaking/hooks/",
 )
+
+# Not a hook: Claude Code runs every shell command through CLAUDE_CODE_SHELL_PREFIX.
+_SHELL_PREFIX = _HOOKS_SUBDIR / "shell-prefix.sh"
+_PREFIX_ENV = "CLAUDE_CODE_SHELL_PREFIX"
 
 # Tools the detect-and-block guard scans for raw secrets. Bash is covered so
 # raw secrets in shell commands are caught; the guard is order-independent vs
@@ -167,6 +174,92 @@ def _inject_claude_md(workspace: Path) -> None:
         f.write(_CLAUDE_MD_BLOCK)
 
 
+def _shim_path() -> Path:
+    return Path(os.environ.get("PRISMOR_HOME") or Path.home() / ".prismor") / "shell-prefix.sh"
+
+
+def _env_settings_path(workspace: Path, scope: str) -> Path:
+    """Where the prefix is set. It is an absolute path on this machine, so never
+    the committed project settings.json: a teammate who pulled it would have no
+    such file and every shell command would fail."""
+    path = _claude_settings_path(workspace, scope)
+    return path.with_name("settings.local.json") if scope == "project" else path
+
+
+def _keep_out_of_git(path: Path) -> None:
+    """Claude Code ignores settings.local.json when it creates it; when we do,
+    nothing may. Ignore it in this clone, and refuse a committed one."""
+    def git(*args: str) -> subprocess.CompletedProcess:
+        # safe_git: the agent can write this repository's config
+        return safe_git.run(args, path.parents[1], timeout=10)
+    try:
+        if git("rev-parse", "--is-inside-work-tree").returncode != 0:
+            return
+        if git("ls-files", "--error-unmatch", str(path)).returncode == 0:
+            raise ValueError(f"{path} is committed to git, and the prefix is a path on this machine only")
+        if git("check-ignore", "-q", str(path)).returncode == 0:
+            return
+        exclude = Path(os.fsdecode(git("rev-parse", "--git-path", "info/exclude").stdout).strip())
+        if not exclude.is_absolute():
+            exclude = path.parents[1] / exclude
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        old = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+        sep = "" if not old or old.endswith("\n") else "\n"
+        exclude.write_text(f"{old}{sep}**/.claude/settings.local.json\n", encoding="utf-8")
+    except (OSError, subprocess.SubprocessError):
+        return  # no git binary, or it hung
+
+
+def _install_shell_prefix(workspace: Path, scope: str) -> str:
+    """Point CLAUDE_CODE_SHELL_PREFIX at a shim under the Prismor home."""
+    shim = _shim_path()
+    if os.name == "nt":
+        raise ValueError("--exec-wrap is not supported on Windows")
+    if " " in str(shim):
+        raise ValueError(f"--exec-wrap needs a path without spaces, got {shim}")
+    path = _env_settings_path(workspace, scope)
+    config = _read_json(path)
+    user = _read_json(Path.home() / ".claude" / "settings.json")
+    for current in (config.get("env", {}).get(_PREFIX_ENV), user.get("env", {}).get(_PREFIX_ENV),
+                    os.environ.get(_PREFIX_ENV)):
+        if current and current != str(shim):
+            raise ValueError(f"{_PREFIX_ENV} is already set to {current}; not replacing it")
+    if scope == "project":
+        _keep_out_of_git(path)
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    # The shim outlives the package: an upgrade can move it, and with the prefix
+    # pointing at a missing file every command and hook would fail.
+    shim.write_text(
+        "#!/usr/bin/env bash\n"
+        "# Written by `prismor cloak install --exec-wrap`; CLAUDE_CODE_SHELL_PREFIX points here.\n"
+        f"w={shlex.quote(_SHELL_PREFIX.as_posix())}\n"
+        '[ -f "$w" ] && exec /bin/bash "$w" "$1"\n'
+        'exec /bin/bash -c "$1"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    _write_json(path, {**config, "env": {**config.get("env", {}), _PREFIX_ENV: str(shim)}})
+    return str(path)
+
+
+def _uninstall_shell_prefix(workspace: Path, scope: str) -> bool:
+    """Drop our prefix from the env block. The shim stays: other projects may
+    point at it, and it passes commands through once the package is gone."""
+    path = _env_settings_path(workspace, scope)
+    if not path.exists():
+        return False
+    config = _read_json(path)
+    env = dict(config.get("env", {}))
+    if env.get(_PREFIX_ENV) != str(_shim_path()):
+        return False
+    del env[_PREFIX_ENV]
+    config = {**config, "env": env}
+    if not env:
+        del config["env"]
+    _write_json(path, config)
+    return True
+
+
 def install(
     *,
     workspace: Path,
@@ -176,6 +269,7 @@ def install(
     enable_read_guard: bool = True,
     enable_env_guard: bool = True,
     enable_sweep_on_stop: bool = False,
+    enable_exec_wrap: bool = False,
 ) -> Dict[str, Any]:
     """Install the cloaking hooks into ``settings.json``.
 
@@ -200,6 +294,10 @@ def install(
         enable_sweep_on_stop: Wire the Stop-hook dry-run sweep. Off by
             default because it runs ``prismor sweep`` against ``~/.claude``
             on every session end, which is noisy for quick sessions.
+        enable_exec_wrap: Also set ``CLAUDE_CODE_SHELL_PREFIX`` so Bash output
+            is scrubbed at execution time and calls without placeholders are
+            not rewritten (auto mode refuses some rewritten calls). Off by
+            default: the prefix fronts every hook and MCP server start too.
 
     Returns:
         Dict with ``configPath``, ``hooksInstalled`` (list of event names),
@@ -302,6 +400,13 @@ def install(
         new_config.pop("env", None)
     _write_json(path, new_config)
 
+    if enable_exec_wrap:
+        try:
+            where = _install_shell_prefix(workspace, scope)
+            installed.append(f"env:{_PREFIX_ENV} in {where} (output scrub without rewriting Bash calls)")
+        except ValueError as exc:
+            installed.append(f"NOT set: {exc}. Bash calls keep being rewritten.")
+
     if scope == "project":
         _inject_claude_md(workspace)
 
@@ -325,8 +430,9 @@ def uninstall(*, workspace: Path, scope: str = "project") -> Dict[str, Any]:
     other Prismor or user hooks in the file are left untouched.
     """
     path = _claude_settings_path(workspace, scope)
+    prefix_removed = _uninstall_shell_prefix(workspace, scope)
     if not path.exists():
-        return {"configPath": str(path), "removed": False}
+        return {"configPath": str(path), "removed": prefix_removed}
 
     config = _read_json(path)
     hooks = dict(config.get("hooks", {}))
@@ -369,7 +475,7 @@ def uninstall(*, workspace: Path, scope: str = "project") -> Dict[str, Any]:
             hook_drift.record("cloak", "cloak", scope, workspace, False)
         except Exception:
             pass
-    return {"configPath": str(path), "removed": removed_any}
+    return {"configPath": str(path), "removed": removed_any or prefix_removed}
 
 
 # The installed cloak hooks that only allow or deny. decloak is left out: it
