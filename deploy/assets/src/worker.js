@@ -1,7 +1,7 @@
 // Daily publisher for the signed advisory feed, and the two URLs that serve it:
 //   https://assets.prismor.dev/feed/immunity-feed.json
 //   https://assets.prismor.dev/feed/immunity-feed.json.sig
-// Clients pull these once a day (prismor/runtime/feed_update.py).
+// Clients pull these with `prismor feed update` (prismor/runtime/feed_update.py).
 //
 // This is pipeline/fetch_nvd_intel.py | pipeline/merge_intel.py | pipeline/sign_feed.sh
 // as one cron run. The keyword list and classification tables are not copied by

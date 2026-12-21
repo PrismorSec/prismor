@@ -1557,7 +1557,7 @@ def _cmd_scan(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     return
 
 
-# ── feed: advisory feed date, source and refresh ─────────────────
+# ── feed: advisory feed date, source and update ─────────────────
 def _feed_line(info: Dict[str, Any]) -> str:
     """`2026-10-22 (bundled), 58 days old`: shared by status, audit and feed."""
     if not info.get("updated"):
@@ -1593,15 +1593,11 @@ def _cmd_feed(args: argparse.Namespace, repo_root: Path, **_: Any) -> Any:
         raise SystemExit(code)
     info = feed_info(repo_root)
     info["url"] = feed_update.feed_url()
-    info["refresh"] = feed_update.disabled_reason() or "daily"
-    last = feed_update.last_attempt()
-    info["last_check"] = datetime.fromtimestamp(last).isoformat(timespec="seconds") if last else None
     if as_json:
         print(json.dumps(info, indent=2))
         return
     print(f"Advisory feed: {_feed_line(info)}, {info['advisories']} advisories")
-    print(f"Refresh:       {'off (' + info['refresh'] + ')' if info['refresh'] != 'daily' else 'daily, from ' + info['url']}")
-    print(f"Last check:    {info['last_check'] or 'never'}")
+    print(f"Update with:   prismor feed update (from {info['url']})")
     if info["stale"]:
         print(f"The feed is more than {STALE_AFTER_DAYS} days old. Run: prismor feed update")
     return
@@ -6944,17 +6940,14 @@ def _print_status_overview(workspace: Path) -> None:
     if mode == "enforce" and blocking == 0:
         print(f"  {_color('Note:', _YELLOW)}        {_color('enforce, but no rules are opted in to block: nothing is stopped yet', _YELLOW)}")
 
-    # Advisory feed: date and source, and start the daily refresh if it is due.
-    # The refresh is a detached process; this line never waits on the network.
+    # Advisory feed: date and source. Nothing is downloaded here.
     try:
-        from prismor.runtime import feed_update
         from prismor.runtime.feed import feed_info
         _feed = feed_info()
         _feed_text = _feed_line(_feed)
         if _feed["stale"]:
             _feed_text = _color(_feed_text + " — refresh: prismor feed update", _YELLOW)
         print(f"  {_color('Advisories:', _YELLOW if _feed['stale'] else _GREEN)}  {_feed_text}")
-        feed_update.refresh_in_background()
     except Exception:
         pass
 
