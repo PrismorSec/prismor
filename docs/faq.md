@@ -171,8 +171,11 @@ A few things do make network requests:
   hosted judge), the text being judged is sent to that model. Choose
   "heuristics only" in `prismor setup` to keep it local. See
   [Semantic Guard](semantic-guard.md).
-- **Dependency checks.** `prismor deps` looks up package versions on OSV.dev.
-  `prismor deps --offline` skips that.
+- **Dependency checks.** The install check and `prismor deps` look up package
+  versions in Prismor's cache of OSV (`assets.prismor.dev`), and ask OSV.dev
+  directly if it does not answer. Prismor counts each package's name, version
+  and result there. See [Supply chain](supply-chain.md). `prismor deps
+  --offline` skips the lookup.
 - **Sinks you configure.** If you add a telemetry sink (a SIEM, a log
   collector), findings are sent there. See [Telemetry sinks](telemetry-sinks.md).
 

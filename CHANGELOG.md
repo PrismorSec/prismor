@@ -1,10 +1,16 @@
 ## [Unreleased]
 
+## [1.92.0] — 2026-12-21
+
 ### Added
+- **`prismor feed update`.** Downloads a newer signed advisory feed, so a new advisory needs no release. Nothing downloads by itself.
+- **Package lookups go through Prismor's OSV cache** (`assets.prismor.dev`), which counts which packages are checked: name, version and ecosystem. If it does not answer, Prismor asks OSV.dev directly.
 - **Antigravity sessions have turns.** Prompts, replies and thinking are recorded from the transcript, so the session view groups calls under what was asked. Token counts come from the same file.
 - **Antigravity results sit on their call.** Output and exit code show on the row of the command that produced them, including a background command's. Problems, Changes and edit diffs now work for these sessions, and for ones already recorded. A session links to the subagents it started.
 
 ### Fixed
+- **The install check says why a package was flagged, and checks up to 32 packages in one command** instead of 8 (#1315).
+- **Filtered event lists page correctly.** Events are filtered before the limit is applied.
 - **Antigravity edits with several changes in one call are screened.** `edit_file` with an `Edits` list was recorded and checked with empty content.
 - **Changes lists shell commands for every agent.** Only calls named `Bash` were counted.
 - **A long script typed into a command no longer times out the hook.** A 15 KB Python heredoc run from a `.claude` folder grew to 688 KB of text to match, took 20 s and was refused at the 8 s limit. Lines of a script that cannot reach a shell are now matched once instead of in every rewritten spelling.
