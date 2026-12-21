@@ -1,4 +1,7 @@
-"""Claude Code PostToolUse: mask what a REPL or Grep call returned.
+"""Claude Code PostToolUse: mask credentials and secret-file lines in tool output.
+
+Every tool but the file tools (``_FILE_TOOLS``) gets vendor-shaped credentials
+masked, registered or not. The two below also get secret-file lines withheld.
 
 The pre-call check sees a call's input, never its output. Two tools return
 file contents the pre-call check let through:
@@ -17,6 +20,7 @@ output as it was.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -65,6 +69,97 @@ def _withhold_secret_lines(content: str, base: str, engine: Any) -> str:
     return "\n".join(out)
 
 
+#: Tools whose output is a file the agent is about to edit, or its own edit
+#: echoed back. Masking those would put the marker into the next Edit/Write
+#: and onto disk, so they get a notice instead (``read_notice``).
+_FILE_TOOLS = frozenset({"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookRead"})
+
+
+def _mask_strings(x: Any, depth: int = 0) -> Any:
+    from prismor.runtime.cloaking.patterns import mask_credentials
+    if isinstance(x, str):
+        return mask_credentials(x)[0]
+    if depth > 8:
+        return x
+    if isinstance(x, dict):
+        return {k: _mask_strings(v, depth + 1) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_mask_strings(v, depth + 1) for v in x]
+    return x
+
+
+def read_notice(payload: Dict[str, Any]) -> Optional[str]:
+    """Context line for a Read whose content holds a vendor-shaped credential."""
+    if payload.get("tool_name") not in ("Read", "NotebookRead"):
+        return None
+    try:
+        from prismor.runtime.cloaking.patterns import mask_credentials
+        from prismor.runtime.data_boundary import classify
+        text = json.dumps(payload.get("tool_response") or "")
+        kinds = sorted({m.vendor or "secret" for m in classify(text, context="body")
+                        if m.kind == "secret" and not m.synthetic})
+        if not kinds and mask_credentials(text)[1]:
+            kinds = ["api key"]
+    except Exception:
+        return None
+    if not kinds:
+        return None
+    return ("SECURITY NOTICE (Prismor): the file just read contains what looks like a "
+            f"live credential ({', '.join(kinds)}). Do not repeat, print, log or send the "
+            "value anywhere; refer to it by its variable name. Suggest the user register "
+            "it with `prismor cloak add` so future reads show a placeholder.")
+
+
+_MARKER = "[REDACTED:secret]"
+
+
+def marker_write(payload: Dict[str, Any]) -> Optional[str]:
+    """Why this Write/Edit must be refused: it would save our mask over a key.
+
+    A file read with `cat` comes back masked, and writing that text back would
+    replace the real value on disk. Refused only when the call adds the marker
+    AND a line holding a credential would be gone afterwards, so a test that
+    asserts on the marker next to its fixture key still writes.
+    ponytail: file tools only; a shell heredoc that rewrites the file is not
+    covered.
+    """
+    tool = payload.get("tool_name")
+    if tool not in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        return None
+    ti = payload.get("tool_input") or {}
+    path = ti.get("file_path") or ti.get("notebook_path")
+    if not path or _MARKER not in json.dumps(ti):
+        return None
+    try:
+        from prismor.runtime.cloaking.patterns import mask_credentials
+        from prismor.runtime.redaction import _URL_PASSWORD, _mask_url_password
+        target = Path(path)
+        if not target.is_absolute():
+            target = Path(payload.get("cwd") or ".") / target
+        old = target.read_text(encoding="utf-8", errors="replace")
+        if tool == "Write":
+            after = str(ti.get("content") or "")
+        elif tool == "NotebookEdit":
+            cell = next(c for c in json.loads(old)["cells"] if c.get("id") == ti.get("cell_id"))
+            old, after = "".join(cell["source"]), str(ti.get("new_source") or "")
+        else:
+            after = old
+            for e in ti.get("edits") or [ti]:
+                after = after.replace(e["old_string"], e["new_string"],
+                                      -1 if e.get("replace_all") else 1)
+        if after.count(_MARKER) <= old.count(_MARKER):
+            return None
+        masked = _URL_PASSWORD.sub(_mask_url_password, mask_credentials(old)[0])
+        secret_lines = set(old.splitlines()) - set(masked.splitlines())
+        if not secret_lines - set(after.splitlines()):
+            return None
+    except Exception:
+        return None
+    return (f"Prismor: {target.name} holds a credential that you only saw masked, and this "
+            f"call would write {_MARKER} over it. Edit the other lines with Edit, leaving "
+            "the line with the credential out of old_string and new_string.")
+
+
 def rewrite(payload: Dict[str, Any], workspace: Path, engine: Any,
             enforce: bool) -> Optional[Any]:
     """The masked ``tool_response`` for a Claude PostToolUse, or None to keep it."""
@@ -72,7 +167,7 @@ def rewrite(payload: Dict[str, Any], workspace: Path, engine: Any,
         return None
     tool = payload.get("tool_name")
     response = payload.get("tool_response")
-    if tool not in ("REPL", "Grep") or response is None:
+    if tool in _FILE_TOOLS or response is None:
         return None
     try:
         new = response
@@ -88,6 +183,7 @@ def rewrite(payload: Dict[str, Any], workspace: Path, engine: Any,
         from prismor.runtime.redaction import redact_payload_values
         new, _ = redact_payload_values(new, workspace=workspace, data_boundary=enforce,
                                        engine=engine)
+        new = _mask_strings(new)
         return new if new != response else None
     except Exception:
         return None

@@ -1178,6 +1178,11 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             _carried = _take_carried_notice(normalized["sessionId"], payload)
             if _carried:
                 _post_ctx.append(_carried)
+    if _post_ctx_ok and args.agent == "claude":
+        from prismor.runtime.claude_output import read_notice
+        _rn = read_notice(payload)
+        if _rn:
+            _post_ctx.append(_rn)
     if _post_ctx_ok:
         from prismor.runtime.sandbox import explain_denial
         _post_ctx.extend(explain_denial(f) for f in current_findings
@@ -1791,6 +1796,14 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
     # model as PreToolUse context. Here, after the block path, so it only
     # reaches a call that is actually going ahead. Agents whose PreToolUse
     # cannot carry context get a log line; the call is allowed either way.
+    # Refuses on every install, paused or not: the masking it backstops
+    # (claude_output.rewrite) runs on every install too.
+    if _hook_event == "PreToolUse" and args.agent == "claude":
+        from prismor.runtime.claude_output import marker_write
+        _marker_reason = marker_write(payload)
+        if _marker_reason:
+            _hook_deny(args.agent, _marker_reason)
+
     _pre_out = None
     if _hook_event == "PreToolUse" and not _paused and _hook_claimed:
         _steer = list(dict.fromkeys(

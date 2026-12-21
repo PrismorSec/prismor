@@ -65,6 +65,25 @@ def policy_engine(workspace: Optional[Path] = None) -> Any:
     return engine
 
 
+def _mask_url_password(m: "re.Match[str]") -> str:
+    """Mask a URL password unless the host or the value's shape rules it out.
+
+    Weak words do not: "hunter2", or a user called "user", on a real host is
+    still that database's password.
+    """
+    try:
+        from prismor.runtime.data_boundary import (
+            _FORMAT_SLOT_RE, _PLACEHOLDER_RE, _is_unreachable_host)
+        rest = re.match(r"[^\s/?#'\"]*", m.string[m.end():])
+        value = m.group(2)
+        if (_is_unreachable_host(rest.group(0)) or _FORMAT_SLOT_RE.match(value)
+                or _PLACEHOLDER_RE.match(value)):
+            return m.group(0)
+    except Exception:
+        pass
+    return f"{m.group(1)}[REDACTED:secret]{m.group(3)}"
+
+
 def redact_text(
     text: str,
     *,
@@ -101,7 +120,10 @@ def redact_text(
     # secret wherever it appears; the cloak vault only knows registered values
     # and the data-boundary classifier did not treat it as one (#542). Runs
     # with cloak masking, i.e. also while policy is paused.
-    text = _URL_PASSWORD.sub(r"\1[REDACTED:secret]\3", text)
+    # Placeholder and loopback credentials (user:password@localhost) are left
+    # as they are, by the same test the data-boundary classifier uses: they
+    # sit in .env.example files and READMEs the agent must read back verbatim.
+    text = _URL_PASSWORD.sub(_mask_url_password, text)
 
     if data_boundary:
         try:

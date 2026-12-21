@@ -107,6 +107,59 @@ def find_credentials(text: str) -> List[str]:
     return hits
 
 
+_MASK = "[REDACTED:secret]"
+_mask_cache: tuple = ((), [])
+
+
+def _mask_res() -> List["re.Pattern[str]"]:
+    """The effective patterns compiled once per change of the pattern set.
+
+    Each is held to a token start, so ``vcp_…`` inside ``foo_vcp_…`` or a key
+    prefix glued to a longer identifier does not fire. DB URLs are left to
+    ``redaction._URL_PASSWORD``, which knows placeholder passwords.
+    """
+    global _mask_cache
+    pats = tuple(p for p in all_patterns() if "://" not in p)
+    if pats != _mask_cache[0]:
+        out = []
+        for p in pats:
+            try:
+                out.append(re.compile(r"(?<![A-Za-z0-9_.+/-])(?:" + p + ")"))
+            except re.error:
+                continue
+        _mask_cache = (pats, out)
+    return _mask_cache[1]
+
+
+def mask_credentials(text: str) -> tuple:
+    """``(text, n)`` with every cloak-pattern credential replaced by a marker.
+
+    For text the agent did not write (tool output): a value nobody registered
+    is still a credential when it has a vendor's shape.
+    """
+    if not text:
+        return text, 0
+    n = 0
+    for r in _mask_res():
+        text, k = r.subn(_MASK, text)
+        n += k
+    text, k = _BEARER.subn(_bearer, text)
+    return text, n + k
+
+
+# `Authorization: Bearer <token>` holds a credential whatever its format. Only
+# a value that looks random (upper, lower and a digit) is masked, so docs'
+# `Bearer YOUR_API_KEY` and `Bearer $TOKEN` stay readable.
+_BEARER = re.compile(r"(?i)(\bbearer[ \t]+)([A-Za-z0-9._~+/-]{20,}=*)")
+
+
+def _bearer(m: "re.Match[str]") -> str:
+    v = m.group(2)
+    if re.search(r"[a-z]", v) and re.search(r"[A-Z]", v) and re.search(r"[0-9]", v):
+        return m.group(1) + _MASK
+    return m.group(0)
+
+
 def write_org_patterns(patterns: List[str]) -> int:
     """Materialize the org's ``settings.cloak_patterns`` for the bash hooks.
 
