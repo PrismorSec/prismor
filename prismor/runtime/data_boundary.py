@@ -399,14 +399,22 @@ _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.inte
 _FORMAT_SLOT_RE = re.compile(r'^\{[A-Za-z_][A-Za-z0-9_]*\}$')
 
 
+def _is_unreachable_host(host: str) -> bool:
+    """Loopback, or an RFC 2606 / 6761 documentation name: docs, type stubs
+    and tests use them (`http://abc:xyz@example.com`), nothing real answers."""
+    bare = host.split("@")[-1].lower()
+    bare = bare[1:].split("]")[0] if bare.startswith("[") else bare.split(":")[0]
+    return (bare in _LOOPBACK_HOSTS or bare == "::1" or bool(re.search(
+        r"(^|\.)example\.(com|org|net)$|\.(example|test|invalid|localhost)$", bare)))
+
+
 def _is_synthetic_creds(user: str, secret: str, host: str = "") -> bool:
     low = secret.lower()
-    if low in _PLACEHOLDER_CREDS or user.lower() in ("user", "username", "youruser"):
+    if low in _PLACEHOLDER_CREDS or user.lower() in ("user", "username", "youruser", "anonymous"):
         return True
     if _FORMAT_SLOT_RE.match(secret):
         return True
-    bare = host.split("@")[-1].split(":")[0].strip("[]").lower()
-    if bare in _LOOPBACK_HOSTS:
+    if _is_unreachable_host(host):
         return True
     # ${DB_PASS}, {{password}}, <password>, $PASSWORD, ALL_CAPS_TOKEN
     return bool(_PLACEHOLDER_RE.match(secret))
