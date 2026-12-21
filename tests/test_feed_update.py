@@ -2,13 +2,14 @@
 
 A downloaded feed is used only when its signature verifies against the bundled
 key and it is newer than the bundled feed. Nothing is fetched when offline or
-opted out, and the background refresh starts at most once in 24 hours.
+opted out, and nothing downloads by itself.
 """
 from __future__ import annotations
 
 import base64
 import json
 import os
+from pathlib import Path
 import time
 
 import pytest
@@ -128,16 +129,13 @@ def test_feed_without_updated_is_refused(env):
     assert not env.cache.exists()
 
 
-def test_download_failure_keeps_the_feed_and_retries_in_an_hour(env):
+def test_download_failure_keeps_the_feed(env):
     def down(url):
         raise OSError("no route to host")
 
     result = fu.update(URL, fetch=down)
     assert result["status"] == "error" and "no route" in result["detail"]
     assert feed_mod.load_feed()["_source"] == "bundled"
-    now = time.time()
-    assert not fu.refresh_due(now)
-    assert fu.refresh_due(now + fu.RETRY_AFTER_FAILURE_SECONDS + 5)
 
 
 def test_plain_http_url_is_refused():
@@ -147,49 +145,23 @@ def test_plain_http_url_is_refused():
 
 # ── offline and opt-out ─────────────────────────────────────────────────
 
-@pytest.mark.parametrize("var", ["PRISMOR_NO_FEED_UPDATE", "PRISMOR_PRICING_OFFLINE"])
+@pytest.mark.parametrize("var", ["PRISMOR_PRICING_OFFLINE"])
 def test_offline_or_opted_out_does_nothing(env, monkeypatch, var):
     monkeypatch.setenv(var, "1")
     result = fu.update(URL, fetch=env.serve(NEWER))
     assert result == {"status": "skipped", "detail": f"{var} is set"}
-    spawned = []
-    assert fu.refresh_in_background(spawn=lambda: spawned.append(1)) is False
-    assert env.calls == [] and spawned == []
+    assert env.calls == []
     assert not env.cache.parent.exists()
 
 
-# ── 24 hour throttle ────────────────────────────────────────────────────
+# ── on demand only ──────────────────────────────────────────────────────
 
-def test_background_refresh_starts_once_in_24_hours(env):
-    spawned = []
-    spawn = lambda: spawned.append(1)  # noqa: E731
-    assert fu.refresh_in_background(spawn=spawn) is True
-    assert fu.refresh_in_background(spawn=spawn) is False
-    assert fu.refresh_in_background(spawn=spawn) is False
-    assert spawned == [1]
+def test_nothing_downloads_by_itself():
+    """Only `prismor feed update` may fetch: no background starter, no caller."""
+    root = Path(fu.__file__).parent
+    assert not hasattr(fu, "refresh_in_background")
+    assert "feed_update" not in (root / "hookd.py").read_text(encoding="utf-8")
 
-    almost = time.time() - (fu.REFRESH_INTERVAL_SECONDS - 60)
-    os.utime(fu._stamp(), (almost, almost))
-    assert fu.refresh_in_background(spawn=spawn) is False
-
-    day_ago = time.time() - fu.REFRESH_INTERVAL_SECONDS - 1
-    os.utime(fu._stamp(), (day_ago, day_ago))
-    assert fu.refresh_in_background(spawn=spawn) is True
-    assert spawned == [1, 1]
-
-
-def test_explicit_update_counts_as_the_daily_attempt(env):
-    assert fu.update(URL, fetch=env.serve(NEWER))["status"] == "updated"
-    assert fu.refresh_in_background(spawn=lambda: pytest.fail("spawned")) is False
-
-
-def test_spawn_failure_never_raises(env):
-    def boom():
-        raise OSError("fork failed")
-    assert fu.refresh_in_background(spawn=boom) is False
-
-
-# ── load_feed fallback ──────────────────────────────────────────────────
 
 def test_tampered_download_falls_back_to_bundled(env):
     fu.update(URL, fetch=env.serve(NEWER))
@@ -270,14 +242,12 @@ def test_audit_reports_date_source_and_stale_feed(env):
     assert bad[1].severity == "LOW" and "(bundled)" in bad[1].message
 
 
-def test_status_shows_the_feed_and_starts_the_refresh(env, monkeypatch, capsys):
+def test_status_shows_the_feed_and_downloads_nothing(env, monkeypatch, capsys):
     from prismor.runtime import cli
-    started = []
-    monkeypatch.setattr(fu, "refresh_in_background", lambda: started.append(1))
+    monkeypatch.setattr(fu, "update", lambda *a, **k: pytest.fail("status downloaded the feed"))
     cli._print_status_overview(env.home)
     out = capsys.readouterr().out
     assert "Advisories:" in out and "2026-10-22 (bundled)" in out and "prismor feed update" in out
-    assert started == [1]
 
 
 def test_feed_update_command(env, monkeypatch, capsys):

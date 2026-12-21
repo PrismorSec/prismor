@@ -1,4 +1,4 @@
-"""Daily refresh of the advisory feed, so a new advisory needs no release.
+"""On-demand refresh of the advisory feed, so a new advisory needs no release.
 
 The control plane publishes ``immunity-feed.json`` and ``immunity-feed.json.sig``
 at :data:`DEFAULT_URL`, signed with the same key as the bundled feed.
@@ -6,29 +6,23 @@ at :data:`DEFAULT_URL`, signed with the same key as the bundled feed.
 ``keys/public.pub``, refuses anything older than what is already held, and
 stores it under ``~/.prismor/cache/feed/``. ``feed.load_feed`` then prefers it.
 
-Nothing here runs inside a hook call. ``prismor status`` and the hook daemon
-call :func:`refresh_in_background`, which starts a detached process at most
-once every 24 hours; ``prismor feed update`` runs :func:`update` directly.
+Nothing downloads by itself: only ``prismor feed update`` runs this.
 
-``PRISMOR_FEED_URL`` overrides the URL. ``PRISMOR_NO_FEED_UPDATE=1`` turns the
-refresh off, and so does ``PRISMOR_PRICING_OFFLINE=1`` (the existing "never
-fetch" switch).
+``PRISMOR_FEED_URL`` overrides the URL, and ``PRISMOR_PRICING_OFFLINE=1`` (the
+existing "never fetch" switch) turns the download off.
 """
 from __future__ import annotations
 
 import json
 import os
-import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 DEFAULT_URL = "https://assets.prismor.dev/feed/immunity-feed.json"
-REFRESH_INTERVAL_SECONDS = 24 * 3600
-RETRY_AFTER_FAILURE_SECONDS = 3600
 MAX_FEED_BYTES = 32 * 1024 * 1024
 TIMEOUT_SECONDS = 20
 
-_OFF_VARS = ("PRISMOR_NO_FEED_UPDATE", "PRISMOR_PRICING_OFFLINE")
+_OFF_VARS = ("PRISMOR_PRICING_OFFLINE",)
 
 
 def feed_url() -> str:
@@ -41,37 +35,6 @@ def disabled_reason() -> Optional[str]:
         if os.environ.get(var, "").strip().lower() not in ("", "0", "false", "no"):
             return f"{var} is set"
     return None
-
-
-def _stamp() -> Path:
-    from prismor.runtime.paths import feed_cache_path
-    return feed_cache_path().with_name("last-check")
-
-
-def _mark_attempt(age: float = 0.0) -> None:
-    """Record an attempt ``age`` seconds in the past (0 = now)."""
-    stamp = _stamp()
-    try:
-        stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp.touch()
-        when = time.time() - age
-        os.utime(stamp, (when, when))
-    except OSError:
-        pass  # a read-only home: no throttle state, and update() will fail to store too
-
-
-def last_attempt() -> Optional[float]:
-    try:
-        return _stamp().stat().st_mtime
-    except OSError:
-        return None
-
-
-def refresh_due(now: Optional[float] = None) -> bool:
-    if disabled_reason():
-        return False
-    last = last_attempt()
-    return last is None or (now if now is not None else time.time()) - last >= REFRESH_INTERVAL_SECONDS
 
 
 def _http_get(url: str) -> bytes:
@@ -98,12 +61,10 @@ def update(url: Optional[str] = None, fetch: Callable[[str], bytes] = _http_get)
     if reason:
         return {"status": "skipped", "detail": reason}
     url = url or feed_url()
-    _mark_attempt()
     try:
         data = fetch(url)
         sig = fetch(url + ".sig")
     except Exception as exc:  # network, TLS, HTTP status, size
-        _mark_attempt(REFRESH_INTERVAL_SECONDS - RETRY_AFTER_FAILURE_SECONDS)
         return {"status": "error", "detail": f"download failed: {exc}", "url": url}
 
     import shutil
@@ -151,29 +112,3 @@ def update(url: Optional[str] = None, fetch: Callable[[str], bytes] = _http_get)
         return {"status": "error", "detail": f"cannot store the feed: {exc}", "url": url}
     finally:
         shutil.rmtree(incoming, ignore_errors=True)
-
-
-def _spawn() -> None:
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        return
-    import subprocess
-    import sys
-    subprocess.Popen([sys.executable, "-m", "prismor.runtime.feed_update"],  # nosec B603 - fixed argv
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True, close_fds=True)
-
-
-def refresh_in_background(spawn: Callable[[], None] = _spawn) -> bool:
-    """Start a detached refresh if one is due. Returns at once; never raises."""
-    try:
-        if not refresh_due():
-            return False
-        _mark_attempt()  # claim the slot first: a burst of callers starts one process
-        spawn()
-        return True
-    except Exception:
-        return False
-
-
-if __name__ == "__main__":
-    update()

@@ -161,12 +161,11 @@ A few things do make network requests:
   fonts from Google Fonts. Your data is not sent with them.
 - **Cost prices.** To estimate token cost, Prismor downloads a public price
   list at most every 12 hours. Set `PRISMOR_PRICING_OFFLINE=1` to never fetch.
-- **Advisory feed.** Prismor downloads the signed advisory feed at most once
-  a day, checks its signature, and keeps it in `~/.prismor/cache/feed/`.
-  Nothing about you is sent. Set `PRISMOR_NO_FEED_UPDATE=1` to stop it
-  (`PRISMOR_PRICING_OFFLINE=1` stops it too); the feed that shipped with your
-  version is used instead. `prismor feed` shows the date and source, and
-  `prismor feed update` fetches it now.
+- **Advisory feed, only when you ask.** The feed that shipped with your
+  version is used. `prismor feed update` downloads a newer signed one, checks
+  its signature, and keeps it in `~/.prismor/cache/feed/`. Nothing downloads
+  by itself and nothing about you is sent. `prismor feed` shows the date and
+  source.
 - **The AI judge, if you set one up.** If you choose a model to double-check
   uncertain cases (your Claude or Codex login, an API key, or the Prismor
   hosted judge), the text being judged is sent to that model. Choose
