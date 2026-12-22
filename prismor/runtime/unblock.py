@@ -51,7 +51,12 @@ def _evidence_pattern(rule_id: str, finding: Dict[str, Any]) -> Optional[str]:
     # against the raw text, so a pattern built from it could never match.
     if rule_id == "pii-ner":
         return None
-    return literal_pattern(finding.get("evidence") or "")
+    evidence = str(finding.get("evidence") or "")
+    # "[x.sh:2] " says where the match is; the rule only sees what follows it.
+    for where in (f"[{finding.get('viaScript')}:{finding.get('viaScriptLine')}] ",
+                  f"{finding.get('execTarget')}: "):
+        evidence = evidence[len(where):] if evidence.startswith(where) else evidence
+    return literal_pattern(evidence)
 
 
 def _shell_single_quoted(value: str) -> str:
