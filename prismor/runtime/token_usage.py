@@ -21,10 +21,13 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess  # fixed argv only  # nosec B404
+import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from prismor.runtime import store
 from prismor.runtime.contract import _is_pre_action
@@ -379,8 +382,7 @@ def backfill_session(workspace: Path, session_id: str, transcript_path: Optional
                 list(rows),
                 raise_on_error=True,
             )
-            scanned[str(f)] = stamp
-            _scan_state["dirty"] = True
+            scanned[str(f)] = _scan_state["new"][str(f)] = stamp
     except (OSError, sqlite3.Error):
         return False
     return True
@@ -390,30 +392,37 @@ def backfill_session(workspace: Path, session_id: str, transcript_path: Optional
 # $PRISMOR_HOME/transcript-stamps.json so a report re-reads only transcripts
 # that changed. Without it every `prismor tokens --by` re-read every
 # transcript in its range: 28 s for 3,349 sessions.
-_scan_state: Dict[str, Any] = {"home": None, "stamps": {}, "dirty": False}
+_scan_state: Dict[str, Any] = {"home": None, "stamps": {}, "new": {}}
+
+
+def _read_stamps(home: Path) -> Dict[str, list]:
+    try:
+        stamps = json.loads((home / "transcript-stamps.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return stamps if isinstance(stamps, dict) else {}
 
 
 def _scan_stamps() -> Dict[str, list]:
     home = store.prismor_home()
     if _scan_state["home"] != home:
-        try:
-            stamps = json.loads((home / "transcript-stamps.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            stamps = {}
-        _scan_state.update(home=home, stamps=stamps if isinstance(stamps, dict) else {}, dirty=False)
+        _scan_state.update(home=home, stamps=_read_stamps(home), new={})
     return _scan_state["stamps"]
 
 
 def save_scan_stamps() -> None:
     """Persist what backfill_session read. Called once at the end of a report."""
-    if not _scan_state["dirty"]:
+    if not _scan_state["new"]:
         return
     try:
+        # Over what is on disk now: the dashboard's background scan is another
+        # process, and writing this one's older copy would undo its work.
+        _scan_state["stamps"] = {**_read_stamps(_scan_state["home"]), **_scan_state["new"]}
         path = _scan_state["home"] / "transcript-stamps.json"
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(_scan_state["stamps"]), encoding="utf-8")
         os.replace(tmp, path)
-        _scan_state["dirty"] = False
+        _scan_state["new"] = {}
     except (OSError, TypeError):
         pass
 
@@ -437,14 +446,84 @@ def _price_requests(model: str, requests: List[Dict[str, Any]]) -> tuple:
     return usd, sources.pop() if len(sources) == 1 else "mixed"
 
 
-def token_stats(workspace: Optional[Path] = None, hours: int = 24) -> Dict[str, Any]:
-    """``store.get_token_stats`` after backfilling every session active in the
-    window. Hooks record only the turn before each tool call, so without this
-    the totals run 10-20% behind the transcripts and miss subagents entirely."""
+def _backfill_window(hours: int, workspace: Optional[Path] = None) -> None:
+    """Read the usage of every session active in the last ``hours`` into the store."""
     for sid, ws in store.get_active_sessions(hours):
         backfill_session(Path(ws) if ws else (workspace or Path.cwd()), sid)
     _import_other_agents()
     save_scan_stamps()
+
+
+# Under the page's 30 s poll, so each poll reads new turns; long enough that the
+# page asking again for the result does not start another scan.
+_REFRESH_EVERY_S = 25.0
+_refresh_lock = threading.Lock()
+_refresh: Dict[str, Any] = {"job": None, "home": None, "hours": 0, "at": 0.0, "sessions": {}}
+
+
+def refresh_in_background(hours: int = 0, sessions: Iterable[Tuple[str, str]] = ()) -> bool:
+    """Backfill for the dashboard without making a request wait: every session
+    active in the last ``hours``, plus ``sessions`` as (workspace, id). True
+    while a scan runs, so the page knows to ask again.
+
+    ``sessions`` need no scan of their own when ``hours`` covers them, so the
+    page's token and session requests share one.
+
+    A process, not a thread: parsing is all Python, and a thread would take
+    the interpreter from the requests being answered."""
+    with _refresh_lock:
+        if _refresh["job"] is not None and _refresh["job"].poll() is None:
+            return True  # anything it does not cover starts when the page asks again
+        home, now = store.prismor_home(), time.monotonic()
+        if _refresh["home"] != home:
+            _refresh.update(home=home, hours=0, sessions={})
+        recent = {sid: t for sid, t in _refresh["sessions"].items() if now - t < _REFRESH_EVERY_S}
+        if hours and hours <= _refresh["hours"] and now - _refresh["at"] < _REFRESH_EVERY_S:
+            return False
+        todo = [[ws, sid] for ws, sid in sessions if sid not in recent]
+        if not hours and not todo:
+            return False
+        try:
+            _refresh["job"] = _spawn_backfill(hours, todo)
+        except OSError:
+            return False  # the stored totals still stand; the next poll tries again
+        if hours:
+            _refresh.update(hours=hours, at=now)
+        _refresh["sessions"] = {**recent, **{sid: now for _, sid in todo}}
+        return True
+
+
+def _spawn_backfill(hours: int, sessions: List[List[str]]) -> "subprocess.Popen[bytes]":
+    code = (f"import sys; sys.path[:] = {sys.path!r}; "
+            "from prismor.runtime.token_usage import _backfill_main; _backfill_main(sys.argv[1])")
+    return subprocess.Popen(  # fixed argv, no shell  # nosec B603
+        [sys.executable, "-I", "-c", code, json.dumps([hours, sessions])],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True, close_fds=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _backfill_main(arg: str) -> None:
+    hours, sessions = json.loads(arg)
+    if hasattr(os, "nice"):
+        os.nice(10)
+    # The rows on screen first.
+    for ws, sid in sessions:
+        backfill_session(Path(ws) if ws else Path.cwd(), sid)
+    if sessions:
+        save_scan_stamps()
+    if hours:
+        _backfill_window(hours)
+    else:
+        _import_other_agents()
+
+
+def token_stats(workspace: Optional[Path] = None, hours: int = 24, backfill: bool = True) -> Dict[str, Any]:
+    """``store.get_token_stats`` after backfilling every session active in the
+    window. Hooks record only the turn before each tool call, so without this
+    the totals run 10-20% behind the transcripts and miss subagents entirely.
+    ``backfill=False`` answers from the store as it is."""
+    if backfill:
+        _backfill_window(hours, workspace)
     stats = store.get_token_stats(workspace, hours=hours)
     by_model, total, unpriced = [], 0.0, []
     for model, requests in store.get_window_token_requests(hours, workspace).items():
@@ -503,7 +582,7 @@ def _group_key(by: str, row: Dict[str, Any]) -> Optional[str]:
 
 
 def token_breakdown(by: str = "day", since: Optional[str] = None, until: Optional[str] = None,
-                    workspace: Optional[Path] = None) -> Dict[str, Any]:
+                    workspace: Optional[Path] = None, backfill: bool = True) -> Dict[str, Any]:
     """Usage and estimated cost grouped by ``by`` (one of ``GROUPS``).
 
     ``since`` / ``until`` are local dates (YYYY-MM-DD), both inclusive;
@@ -520,11 +599,8 @@ def token_breakdown(by: str = "day", since: Optional[str] = None, until: Optiona
     tz = datetime.now().astimezone().tzinfo
     lo = datetime.combine(start, datetime.min.time(), tz).astimezone(timezone.utc)
     hi = datetime.combine(end + timedelta(days=1), datetime.min.time(), tz).astimezone(timezone.utc)
-    hours = max(1, int((datetime.now(timezone.utc) - lo).total_seconds() // 3600) + 1)
-    for sid, ws in store.get_active_sessions(hours):
-        backfill_session(Path(ws) if ws else (workspace or Path.cwd()), sid)
-    _import_other_agents()
-    save_scan_stamps()
+    if backfill:
+        _backfill_window(max(1, int((datetime.now(timezone.utc) - lo).total_seconds() // 3600) + 1), workspace)
 
     groups: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for row in store.get_token_rows(lo.strftime("%Y-%m-%dT%H:%M:%S"), hi.strftime("%Y-%m-%dT%H:%M:%S"), workspace):

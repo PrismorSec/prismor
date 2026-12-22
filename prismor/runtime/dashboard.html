@@ -4241,7 +4241,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
   <div class="ref-grid">
     <div class="ref-metrics">
       <div class="ref-card">
-        <div class="ref-card-h"><i class="ref-dot blue"></i><span title="Tool calls that went through a Prismor hook and got a decision.">Calls screened</span><button class="ref-more" title="Open logs" aria-label="Open logs" onclick="document.querySelector('.tab-btn[data-tab=&quot;logs&quot;]')?.click()">&middot;&middot;&middot;</button></div>
+        <div class="ref-card-h" id="kpiCallsLabel"><i class="ref-dot blue"></i><span title="Tool calls that went through a Prismor hook and got a decision.">Calls screened</span><span class="kpi-live-dot" title="An agent made a call in the last 5 minutes"></span><button class="ref-more" title="Open logs" aria-label="Open logs" onclick="document.querySelector('.tab-btn[data-tab=&quot;logs&quot;]')?.click()">&middot;&middot;&middot;</button></div>
         <div id="kpiToolCalls" class="ref-big">-</div>
         <div id="kpiToolsDelta" class="ref-delta kpi-delta neutral"></div>
       </div>
@@ -9375,6 +9375,7 @@ async function loadSessions() {
   try {
     const data = await apiFetch(`/api/sessions?page=${page}&limit=${limit}&sort=${sort}&dir=${dir}` + sessFilterQuery() + sessWindowQuery() + sessMcpQuery());
     if (seq !== _sessSeq) return;  // a newer search superseded this one
+    sessAgain(data);
     const hiddenMcp = data.hiddenMcpHandshakes || 0;
     sessState.page=data.page; sessState.pages=data.pages; sessState.total=data.total;
     fillSessFacets(data.facets);
@@ -9840,15 +9841,11 @@ document.getElementById('evtLimit').addEventListener('change',e=>{evtState.limit
 // ── Stats ─────────────────────────────────────────────────────────────────
 // What needs a person, first. Numbers describe; this list says what to do.
 let _attn = {ext: null};
-// Live = the newest screened call is under 5 minutes old. One small request, separate
-// from the feed so its filters cannot hide the newest call.
-async function markLiveCalls(){
-  try{
-    const d = await apiFetch('/api/events?page=1&limit=1&days=1', {timeoutMs:10000});
-    const ts = d.items && d.items[0] && d.items[0].tsAbs;
-    const t = ts ? Date.parse(ts.replace(' UTC', 'Z').replace(' ', 'T')) : NaN;
-    document.getElementById('kpiCallsLabel').classList.toggle('is-live', Date.now() - t < 5 * 60 * 1000);
-  }catch(e){ /* the dot just stays off */ }
+// Live = the newest screened call is under 5 minutes old. The time comes with the
+// stats, not the feed, so the feed's filters cannot hide the newest call.
+function markLiveCalls(ts){
+  const t = ts ? Date.parse(ts.replace(' UTC', 'Z').replace(' ', 'T')) : NaN;
+  document.getElementById('kpiCallsLabel')?.classList.toggle('is-live', Date.now() - t < 5 * 60 * 1000);
 }
 function renderAttention(k){
   const items = [];
@@ -9886,7 +9883,7 @@ async function loadStats(){
     const k=data.kpis||{};
     auiTicker(document.getElementById('kpiSessions'), fmtNum(k.activeSessions||0));
     auiTicker(document.getElementById('kpiToolCalls'), fmtNum(k.toolCallsInspected24h||0));
-    markLiveCalls();
+    markLiveCalls(data.lastEventAbs);
     auiTicker(document.getElementById('kpiDangerous'), fmtNum(k.dangerousCommandsPrevented24h||0));
     const d=k.deltas||{};
     if(d.tools!==undefined){const cls=d.tools>0?'up':'down';document.getElementById('kpiToolsDelta').innerHTML='<span class="'+cls+'">'+(d.tools>0?'+':'')+d.tools+'%</span> vs yesterday';}
@@ -10000,15 +9997,37 @@ let _tokAll = false;
 const TOK_SOURCE = {reported: 'charged, as reported by the provider', openrouter: 'OpenRouter price',
   litellm: 'provider list price', override: 'your pricing.json', snapshot: 'built-in price snapshot (prices not fetched yet)',
   mixed: 'reported and list prices'};
+// The server answers from stored usage and reads new transcripts in the
+// background; `updating` means ask again shortly for the rest.
+let _tokTimer = null, _tokAsks = 0, _sessTimer = null;
+function tokAgain(d){
+  if (!d.updating) return;
+  clearTimeout(_tokTimer);
+  _tokTimer = setTimeout(() => { if (!document.hidden) loadTokens(); }, 3000);
+}
+// Same for the cost column of the sessions tables.
+function sessAgain(d){
+  if (!d.updating) return;
+  clearTimeout(_sessTimer);
+  _sessTimer = setTimeout(() => {
+    if (document.hidden) return;
+    const pg = document.querySelector('.page.active')?.id;
+    if (pg === 'page-sessions') loadSessionControl(); else if (pg === 'page-overview') loadSessions();
+  }, 3000);
+}
 async function loadTokens(){
+  clearTimeout(_tokTimer);
   loadTokenBreakdown();
   const set = (id, html) => { document.getElementById(id).innerHTML = html; };
   try{
     const days = document.getElementById('globalDays').value;
     const d = await apiFetch('/api/tokens?days=' + days, {timeoutMs: 60000});
+    // A routine refresh is done by the second ask; only a longer read is worth a note.
+    _tokAsks = d.updating ? _tokAsks + 1 : 0;
     const all = d.byModel || [], models = _tokAll ? all : all.slice(0, OVERVIEW_ROWS);
     set('tokSub', 'Real usage from Claude Code, Codex, Copilot CLI, Gemini CLI and OpenCode logs, and calls through <code>prismor proxy</code>. ' +
-      'Other agents show only the tool-output estimate below.');
+      'Other agents show only the tool-output estimate below.' + (_tokAsks > 1 ? ' <b>Reading new usage, totals may still rise.</b>' : ''));
+    tokAgain(d);
     set('tokUsd', fmtUsd(d.usd));
     const unp = d.unpriced || [];
     set('tokUnpriced', unp.length
@@ -10050,6 +10069,7 @@ async function loadTokenBreakdown(){
   try{
     const days = document.getElementById('globalDays').value;
     const d = await apiFetch('/api/tokens?by=' + by + '&days=' + days, {timeoutMs: 60000});
+    tokAgain(d);
     const rows = d.rows || [];
     // Newest period first; projects and agents arrive costliest first.
     if (['day','week','month'].includes(by)) rows.reverse();
@@ -10567,6 +10587,7 @@ async function loadSessionControl() {
   try {
     const data = await apiFetch(`/api/sessions?page=${page}&limit=${limit}&sort=updatedAt&dir=desc` + sessFilterQuery() + sessWindowQuery() + sessMcpQuery());
     if (seq !== _sessCtrlSeq) return;
+    sessAgain(data);
     const hiddenMcp = data.hiddenMcpHandshakes || 0;
     fillSessFacets(data.facets);
     _sessCtrlData.items = data.items || [];

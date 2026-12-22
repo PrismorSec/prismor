@@ -638,17 +638,8 @@ def _add_session_costs(items: list) -> None:
     """Estimated cost per row of a sessions page: ``costUsd`` (None when the
     model has no known price), ``costKnown`` (False when no usage was found
     for the session, which is not $0), ``costTokens`` and ``costTurns``.
-    Each session's transcript is read once per server process and again
-    only when it changes, so a page of 20 stays cheap after the first load."""
-    from prismor.runtime.token_usage import _import_other_agents, backfill_session, sessions_cost
-    _import_other_agents()
-    for it in items:
-        try:
-            backfill_session(Path(it.get("workspace") or Path.cwd()), it["sessionId"])
-        except Exception:
-            pass
-    from prismor.runtime.token_usage import save_scan_stamps
-    save_scan_stamps()
+    From stored usage: the route has the transcripts read in the background."""
+    from prismor.runtime.token_usage import sessions_cost
     costs = sessions_cost(Path.cwd(), [it["sessionId"] for it in items], backfill=False)
     for it in items:
         c = costs.get(it["sessionId"]) or {}
@@ -1043,7 +1034,11 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                     since_hours=qint("since_hours", 0),
                     include_mcp_handshakes=qstr("include_mcp_handshakes").lower() in ("1", "true", "yes"),
                 )
-                _add_session_costs(data.get("items") or [])
+                from prismor.runtime.token_usage import refresh_in_background
+                rows = data.get("items") or []
+                data["updating"] = refresh_in_background(
+                    qint("since_hours", 0), sessions=[(it.get("workspace") or "", it["sessionId"]) for it in rows])
+                _add_session_costs(rows)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
                 return
@@ -1180,19 +1175,22 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                     return
                 days = max(1, qint("days", 1))
                 by = (qs.get("by") or [""])[0]
+                # Answer from the store now; the page asks again while "updating".
+                from prismor.runtime.token_usage import refresh_in_background
+                updating = refresh_in_background(days * 24)
                 if by:
                     from datetime import date, timedelta
                     from prismor.runtime.token_usage import token_breakdown
                     since = (date.today() - timedelta(days=days - 1)).isoformat()
                     try:
-                        data = token_breakdown(by, since=since)
+                        data = token_breakdown(by, since=since, backfill=False)
                     except ValueError as exc:
                         self._send_json({"error": str(exc)}, status=400)
                         return
-                    self._send_json(data)
+                    self._send_json({**data, "updating": updating})
                     return
                 from prismor.runtime.token_usage import token_stats
-                data = token_stats(hours=days * 24)
+                data = {**token_stats(hours=days * 24, backfill=False), "updating": updating}
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
                 return
