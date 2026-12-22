@@ -402,6 +402,86 @@ class PiiPresidioDoubleTests(unittest.TestCase):
         self.assertNotIn("ada.lovelace@nhs.net", written)
 
 
+class PiiPresidioGapTests(unittest.TestCase):
+    """What Presidio gets wrong on agent traffic, with a scripted analyzer."""
+
+    def setUp(self):
+        reset_for_tests()
+        self.addCleanup(reset_for_tests)
+
+    def _detect(self, text, *spans, **overrides):
+        class Fake:
+            def analyze(self, text, language, entities, score_threshold):
+                return [_Span(e, text.index(v), text.index(v) + len(v), s)
+                        for e, v, s in spans if s >= score_threshold]
+
+        install_analyzer_for_tests(lambda settings: Fake())
+        settings = PiiSettings.from_mapping({"enabled": True, **overrides})
+        return [(h.entity, h.value) for h in detect(text, settings).hits]
+
+    def test_missing_model_falls_back_without_a_download(self):
+        import types
+        from prismor.runtime import pii
+        settings = PiiSettings.from_mapping(
+            {"enabled": True, "model": "xx_prismor_no_such_model"})
+
+        class Provider:
+            def __init__(self, **kwargs):
+                raise AssertionError("Presidio would download the model here")
+
+        analyzer = types.ModuleType("presidio_analyzer")
+        analyzer.AnalyzerEngine = analyzer.RecognizerRegistry = object
+        nlp = types.ModuleType("presidio_analyzer.nlp_engine")
+        nlp.NlpEngineProvider = Provider
+        with patch.dict(sys.modules, {
+            "presidio_analyzer": analyzer, "presidio_analyzer.nlp_engine": nlp,
+        }), patch("sys.stderr"):
+            result = detect("write ada.lovelace@nhs.net", settings)
+        self.assertEqual(result.backend, "regex")
+        self.assertIn("spacy download xx_prismor_no_such_model", result.fallback_reason)
+        self.assertEqual([h.entity for h in result.hits], ["EMAIL_ADDRESS"])
+        with patch.object(pii, "packages_available", return_value=(True, "")):
+            self.assertIn("regex fallback, spaCy model", pii.status_line(settings))
+
+    def test_system_exit_while_loading_falls_back(self):
+        from prismor.runtime import pii
+        settings = PiiSettings.from_mapping({"enabled": True})
+        with patch.object(pii, "_build_analyzer", side_effect=SystemExit(1)), patch("sys.stderr"):
+            self.assertEqual(detect("write ada.lovelace@nhs.net", settings).backend, "regex")
+
+    def test_phone_without_a_context_word(self):
+        phone = "202-418-1000"
+        self.assertEqual(
+            self._detect(f"ref {phone}", ("PHONE_NUMBER", phone, 0.4)),
+            [("PHONE_NUMBER", phone)])
+        self.assertEqual(self._detect(f"ref {phone}", entities=["PERSON"]), [])
+        # Presidio's longer span wins, so no part of the number is left behind.
+        full = "202-418-1000 ext 22"
+        self.assertEqual(
+            self._detect(f"phone {full}", ("PHONE_NUMBER", full, 0.75)),
+            [("PHONE_NUMBER", full)])
+        self.assertEqual(
+            self._detect("id 943 476 5919", ("UK_NHS", "943 476 5919", 1.0)),
+            [("UK_NHS", "943 476 5919")])
+
+    def test_local_addresses_are_not_personal_data(self):
+        for ip in ("127.0.0.1", "0.0.0.0", "255.255.255.255", "::1", "::", "127.0.0.0/8"):
+            self.assertEqual(self._detect(f"to {ip} ok", ("IP_ADDRESS", ip, 0.6)), [], ip)
+        for ip in ("203.0.113.10", "10.0.0.5", "2001:db8::1"):
+            self.assertEqual(
+                self._detect(f"to {ip} ok", ("IP_ADDRESS", ip, 0.6)), [("IP_ADDRESS", ip)])
+
+    def test_shell_commands_are_not_people(self):
+        for value in ("git commit", "npm", "pnpm dev", "grep -rn", "-s", "docker compose",
+                      "-s http://127.0.0.1:3000", "-s http://localhost:3000"):
+            self.assertEqual(self._detect(f"{value} x", ("PERSON", value, 0.85)), [], value)
+        for value in ("echo Ada Lovelace", "john smith", "Mark Make", "grep sarah",
+                      "-s http://localhost:3000/ada",
+                      'Raghunathan" https://api.internal/x'):
+            self.assertEqual(
+                self._detect(f"{value} x", ("PERSON", value, 0.85)), [("PERSON", value)])
+
+
 class PiiTransformTests(unittest.TestCase):
     def test_transform_rewrites_tool_input(self):
         tmp = tempfile.TemporaryDirectory()
@@ -487,6 +567,20 @@ class PiiRealPresidioTests(unittest.TestCase):
         rendered = anonymize(text, first.hits, "replace", prefer_presidio=True)
         self.assertNotIn("ada.lovelace@nhs.net", rendered)
         self.assertIn("<EMAIL_ADDRESS>", rendered)
+
+    def test_agent_traffic(self):
+        settings = PiiSettings.from_mapping({"enabled": True})
+
+        def found(text):
+            result = detect(text, settings)
+            self.assertEqual(result.backend, "presidio")
+            return {(h.entity, h.value) for h in result.hits}
+
+        self.assertEqual(found("curl -s http://127.0.0.1:3000/health"), set())
+        self.assertEqual(found("npm run build"), set())
+        self.assertIn(("PHONE_NUMBER", "202-418-1000"), found("ref 202-418-1000 ok"))
+        self.assertEqual(
+            found('git commit -m "add John Smith to the list"'), {("PERSON", "John Smith")})
 
 
 if __name__ == "__main__":

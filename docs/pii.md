@@ -23,7 +23,7 @@ python -m spacy download en_core_web_sm
 `en_core_web_sm` is the small English model (about 12 MB). The detector does
 not load `en_core_web_lg`. If the extra or the model is missing and `backend`
 is `presidio`, detection falls back to the regex classifier and prints one
-line on stderr. Names, locations and medical-license numbers are listed on the
+line on stderr. Prismor never downloads the model itself. Names, locations and medical-license numbers are listed on the
 finding as `piiUnsupported` in that case. The call is not failed.
 
 ## Enable
@@ -63,7 +63,8 @@ prismor check --type text "email Ada Lovelace at ada.lovelace@nhs.net"
 ```
 
 `example.com`, `555` phone numbers and the published test card numbers are
-treated as fixtures and do not produce a `pii-ner` finding. The regex
+treated as fixtures and do not produce a `pii-ner` finding. Neither do loopback
+and unspecified addresses (`127.0.0.1`, `0.0.0.0`, `::1`). The regex
 `pii-exposure` rule is unchanged and can still match a formatted SSN on its own.
 
 ## What it detects
@@ -74,6 +75,10 @@ Default entity list:
 |---|---|
 | `PERSON`, `LOCATION`, `MEDICAL_LICENSE` | yes |
 | `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `IBAN_CODE`, `US_SSN`, `UK_NHS`, `IP_ADDRESS` | no (regex recognisers; the fallback covers these) |
+
+Presidio scores a phone number 0.4 unless a word such as "phone" is near it,
+which is under the default threshold. The regex phone check therefore runs
+beside Presidio, and a bare `202-418-1000` is found with either backend.
 
 `IP_ADDRESS` from the regex fallback scores 0.6, so a `score_threshold` of
 0.7 drops it. Dotted version numbers can look like addresses; remove
@@ -106,7 +111,9 @@ settings:
 
 The spaCy models tag ordinary developer words as people or places. On coding
 text, `en_core_web_sm` flagged "Django", "Claude", "Jira", "git commit" and
-"lorem". Every spaCy hit scores 0.85, so `score_threshold` cannot separate
+"lorem". A hit made up only of common command words and flags (`git commit`,
+`npm`, `grep -rn`) is dropped; product names are not, because some are also
+people's names. Every spaCy hit scores 0.85, so `score_threshold` cannot separate
 them; `en_core_web_lg` was not meaningfully better (3 of 8 developer
 sentences flagged instead of 4). List the names your team uses in
 `allow_list`, or keep `PERSON` and `LOCATION` for business-text surfaces such

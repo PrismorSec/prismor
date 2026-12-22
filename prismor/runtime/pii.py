@@ -18,11 +18,14 @@ never written to a finding, a warning, or a log line.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import re
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from importlib import metadata
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 # Presidio entity types the regex fallback can approximate. PERSON, LOCATION
@@ -84,10 +87,43 @@ _IP_RE = re.compile(
 
 def _skip_ip(value: str) -> bool:
     """Loopback, unspecified and the broadcast address are not personal data."""
-    if value.startswith("127.") or value == "255.255.255.255":
+    host = value.split("/")[0].split("%")[0]
+    if host.startswith(("127.", "0.")) or host == "255.255.255.255":
         return True
-    octets = value.split(".")
-    return bool(octets) and octets[0] == "0"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_unspecified
+
+
+# spaCy tags shell commands as people ("git commit", "grep -rn", "-s"), at the
+# same score as a real name. A span is dropped only when every word in it is
+# listed here, a flag or a loopback URL, so "echo Ada Lovelace" and "john smith" stay.
+# Lowercase and case-sensitive on purpose. Do not add words that are also names
+# (grant, mark, chase, ruby).
+_COMMAND_WORDS = frozenset("""
+    apt awk aws bash brew bun cargo cat cd chmod chown cp curl deno docker echo
+    find gcloud gh git grep head helm jq kubectl ls make mkdir mv node npm npx
+    pip pnpm psql pytest python python3 rg rm rsync scp sed sh ssh sudo tail tar
+    terraform tsc uv wget xargs yarn zsh
+    add apply branch build checkout clone commit compose deploy dev diff exec
+    fetch get init install lint log logs merge migrate ps pull push rebase
+    reset restart run start stash status stop sync test tests uninstall update
+    upgrade
+""".split())
+# A flag, or a loopback URL with no path (a path could hold a name).
+_FLAG_RE = re.compile(
+    r"-[A-Za-z]{1,3}|--[a-z][a-z-]*"
+    r"|https?://(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1?\])(?::\d+)?/?"
+)
+
+
+def _is_command_text(value: str) -> bool:
+    words = value.split()
+    return bool(words) and all(
+        w in _COMMAND_WORDS or _FLAG_RE.fullmatch(w) for w in words
+    )
 
 
 _SSN_RE = re.compile(
@@ -308,6 +344,15 @@ def packages_available() -> Tuple[bool, str]:
     return True, ""
 
 
+def _model_installed(model: str) -> bool:
+    """The check Presidio makes before it downloads a model. Does not import spaCy."""
+    try:
+        metadata.distribution(model)
+        return True
+    except (metadata.PackageNotFoundError, ValueError):
+        return Path(model).exists()
+
+
 def status_line(settings: PiiSettings) -> str:
     """One clause for ``prismor doctor``. Imports Presidio only when enabled."""
     if not settings.enabled:
@@ -317,6 +362,11 @@ def status_line(settings: PiiSettings) -> str:
     ok, detail = packages_available()
     if not ok:
         return f"pii: {settings.action} (regex fallback, {detail})"
+    if not _model_installed(settings.model):
+        return (
+            f"pii: {settings.action} (regex fallback, spaCy model "
+            f"{settings.model} is not installed)"
+        )
     return f"pii: {settings.action} (presidio, {settings.model})"
 
 
@@ -386,9 +436,12 @@ def _build_analyzer(settings: PiiSettings) -> Any:
     from presidio_analyzer import AnalyzerEngine, RecognizerRegistry
     from presidio_analyzer.nlp_engine import NlpEngineProvider
 
-    # Fail before Presidio's loader prints a traceback, and name the model the
-    # operator asked for. The small English model is the default on purpose:
+    # Presidio downloads a missing model with pip, in the middle of a tool call:
+    # slow, prints on stdout, and exits the process when pip is absent. Fail
+    # first, and name the model the operator asked for. The small English model is the default on purpose:
     # en_core_web_lg is hundreds of megabytes and is not what a hook should load.
+    if not _model_installed(settings.model):
+        raise OSError(f"Can't find model {settings.model}")
     provider = NlpEngineProvider(nlp_configuration={
         "nlp_engine_name": "spacy",
         "models": [{"lang_code": settings.language, "model_name": settings.model}],
@@ -423,7 +476,7 @@ def _analyzer(settings: PiiSettings) -> Tuple[Any, str]:
         return engine, ""
     try:
         engine = _build_analyzer(settings)
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:  # spaCy's CLI helpers call sys.exit
         reason = _load_error(exc, settings.model)
         with _LOCK:
             _UNAVAILABLE[key] = reason
@@ -456,6 +509,8 @@ def is_synthetic(entity: str, value: str) -> bool:
     if entity == "IBAN_CODE":
         compact = re.sub(r"\s+", "", value).upper()
         return compact in _SYNTHETIC_IBAN
+    if entity == "IP_ADDRESS":
+        return _skip_ip(value)
     return False
 
 
@@ -544,7 +599,7 @@ def _detect_regex(text: str, settings: PiiSettings) -> List[PiiHit]:
     if "IP_ADDRESS" in wanted:
         for match in _IP_RE.finditer(text):
             value = match.group(0)
-            if _skip_ip(value):
+            if is_synthetic("IP_ADDRESS", value):
                 continue
             _append_unique(hits, PiiHit(
                 "IP_ADDRESS", 0.6, match.start(), match.end(), value,
@@ -573,7 +628,17 @@ def _hits_from_analyzer(text: str, results: Iterable[Any], settings: PiiSettings
         value = text[start:end]
         if is_synthetic(entity, value):
             continue
+        if entity in ("PERSON", "LOCATION") and _is_command_text(value):
+            continue
         hits.append(PiiHit(entity, score, start, end, value))
+    if "PHONE_NUMBER" in wanted:
+        # Presidio scores a phone number 0.4 unless a word like "phone" is near
+        # it, under the default threshold. A lower threshold would also let in
+        # order IDs and timestamps, so the regex backend's phone pass runs too.
+        phones = [h for h in hits if h.entity == "PHONE_NUMBER"]
+        for hit in _detect_regex(text, replace(settings, entities=("PHONE_NUMBER",))):
+            if not any(p.start <= hit.start and hit.end <= p.end for p in phones):
+                hits.append(hit)
     return resolve_overlaps(hits)
 
 
