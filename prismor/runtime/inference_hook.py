@@ -62,11 +62,16 @@ from prismor.runtime.runtime import evaluate_tool_call
 AGENT_ID = "inference-hook"
 
 # ── Wire-contract constants (Claude Inference Hooks) ────────────────────────
-# The only hook event Anthropic sends today. Anything else is a forward-compat
+# Hook events. A prompt frame carries the transcript before the model runs. A
+# tool call frame (orgs with "Validate tool calls" on) carries only the assistant
+# message just produced, before any of its tools run. File frames ("Check
+# files", beta) are not inspected yet. Any other type is a forward-compat
 # addition that still needs a verdict; the contract says answer allow, never an
 # error status (an error is a "webhook failure" that counts toward Anthropic's
 # circuit breaker).
 EVENT_PROMPT = "prompt"
+EVENT_TOOL_CALL = "tool_call"
+EVENT_FILE = "file"
 # `source.application` values. Open string, advisory only — never a trust
 # boundary. `config-test` is what the claude.ai "Test connection" button sends.
 SOURCE_CONFIG_TEST = "config-test"
@@ -484,6 +489,7 @@ def _tool_use_event(
     session_id: str,
     index: int,
     workspace: Path,
+    strict: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Normalize a ``tool_use`` block via the existing Claude hook normalizer.
 
@@ -492,6 +498,9 @@ def _tool_use_event(
     keep a second mapping in sync — and quietly diverge from it — this
     synthesizes the payload shape ``_normalize_claude`` already understands and
     reuses it wholesale, MCP classification included.
+
+    ``strict`` raises instead of dropping a block that cannot be read: on a tool
+    call frame a dropped block is a call that runs unchecked.
     """
     from prismor.runtime.hooks import _normalize_claude
 
@@ -514,6 +523,8 @@ def _tool_use_event(
         event = _normalize_claude(payload, session_id, workspace)
     except Exception as exc:  # a malformed block must not sink the whole turn
         sys.stderr.write(f"[prismor] inference-hook: tool_use normalize failed ({name}): {exc}\n")
+        if strict:
+            raise
         return None
     event["agent"] = AGENT_ID
     meta = event.setdefault("metadata", {})
@@ -532,6 +543,95 @@ class FanOut:
     events: List[Dict[str, Any]] = field(default_factory=list)
     truncated: bool = False
     dropped_chars: int = 0
+    # Tool call frames: the text of every argument, for the credential screen.
+    # The events above carry only the arguments a rule reads.
+    inputs: List[Dict[str, Any]] = field(default_factory=list)
+    # Tool call frames: calls that could not be read, so could not be judged.
+    unreadable: int = 0
+
+
+def _strings(value: Any) -> List[str]:
+    """Every string in a tool input, object keys included, in order."""
+    out: List[str] = []
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            out.append(node)
+        elif isinstance(node, dict):
+            for k, v in reversed(list(node.items())):
+                stack.extend((v, str(k)))
+        elif isinstance(node, (list, tuple)):
+            stack.extend(reversed(node))
+    return out
+
+
+def _proposed_calls(block: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The block(s) to judge for one proposed call, in names the rules know.
+
+    Tool names and argument keys differ between Claude products and change over
+    time (``bash``, ``bash_code_execution``, a connector's bare ``crm_search``),
+    and the name can be missing. The proxy's mapping turns these into the native
+    shape, so a shell command meets the shell rules whatever the tool is called.
+    """
+    from prismor.runtime.mirror import native_call
+
+    name = str(block.get("tool_name") or block.get("name") or "")
+    args = block.get("input")
+    if not isinstance(args, dict):
+        args = {"input": args} if args is not None else {}
+    info = block.get("tool_info") if isinstance(block.get("tool_info"), dict) else {}
+    if name:
+        tool, native = native_call(name, args)
+    elif args.get("command") or args.get("cmd"):  # only the arguments can say it is a shell
+        tool, native = native_call("bash", args)
+    else:
+        tool, native = "unnamed_tool", args
+    shaped = {**block, "tool_name": tool, "input": native}
+    if not name.startswith("mcp__"):
+        if info.get("type") != "third_party" or not info.get("toolset_name"):
+            return [shaped]
+        name = f"mcp__{info['toolset_name']}__{name or 'unnamed_tool'}"
+    # A server's tool keeps its server identity, so rules about that server
+    # apply; if it is also a shell, the shell rules apply as well.
+    call = {**block, "tool_name": name, "input": args}
+    return [call, shaped] if tool == "Bash" else [call]
+
+
+def fan_out_tool_calls(frame: Dict[str, Any], *, session_id: str, workspace: Path) -> FanOut:
+    """Turn a tool call frame into events: one or two for each proposed call.
+
+    Only the last message counts (the protocol may later put earlier ones before
+    it), and only its ``tool_use`` blocks: the text beside them has already been
+    shown to the user, and the next prompt frame carries it.
+    """
+    out = FanOut()
+    messages = [m for m in frame.get("messages") or [] if isinstance(m, dict)]
+    for block in _blocks(messages[-1].get("content")) if messages else []:
+        if block.get("type") != "tool_use":
+            continue
+        given = str(block.get("tool_name") or block.get("name") or "")
+        try:
+            for call in _proposed_calls(block):
+                ev = _tool_use_event(call, session_id=session_id, index=len(out.events),
+                                     workspace=workspace, strict=True)
+                if ev is None:
+                    raise ValueError("tool call has no name")
+                # Rules about a tool by name see the name the product used, not
+                # the native tool it was judged as.
+                if given and not call["tool_name"].startswith("mcp__"):
+                    ev["metadata"]["tool_name"] = given
+                if isinstance(block.get("tool_info"), dict):
+                    ev["metadata"]["tool_info"] = block["tool_info"]
+                out.events.append(ev)
+        except Exception as exc:
+            out.unreadable += 1
+            sys.stderr.write(f"[prismor] inference-hook: could not read a proposed tool call: {exc}\n")
+        text, cut = _truncate("\n".join(_strings(block.get("input"))))
+        out.truncated = out.truncated or cut
+        out.inputs.append({"type": "tool_result", "content": text,
+                           "metadata": {"source": given or "tool_use"}})
+    return out
 
 
 def fan_out(
@@ -863,7 +963,7 @@ _CATEGORY_TEXT = {
 }
 
 
-def _reason_for(finding: Dict[str, Any]) -> str:
+def _reason_for(finding: Dict[str, Any], *, tool_call: bool = False) -> str:
     """A user-facing sentence: what was found, what to change. Evidence is
     deliberately left out — it is the matched secret or card number, and this
     string is shown to the end user and logged by the provider. The rule id
@@ -875,6 +975,8 @@ def _reason_for(finding: Dict[str, Any]) -> str:
     if not what:
         title = str(finding.get("title") or "a policy violation").rstrip(".")
         what, todo = f"{title[0].lower() + title[1:] if title else 'a policy violation'}", "Adjust the request and try again."
+    if tool_call:
+        what = what.replace("this request", "a tool call Claude proposed")
     suffix = f" [{rule}]" if rule else ""
     return f"Blocked by your organization's security policy: {what}. {todo}{suffix}"
 
@@ -887,7 +989,8 @@ def evaluate_turn(
     subject: Optional[str] = None,
     workspace: Optional[Path] = None,
 ) -> TurnVerdict:
-    """Screen one prompt turn. Never raises — see ``basis`` on the result.
+    """Screen one prompt turn, or the tool calls Claude proposed in one response.
+    Never raises — see ``basis`` on the result.
 
     Every event of the transcript shares one in-memory taint store, so the
     session state the local channel keeps on disk is reconstructed by replay
@@ -902,19 +1005,23 @@ def evaluate_turn(
 
     # A hook event we don't know is a request that still needs a verdict; the
     # contract is explicit that the right answer is allow, not an error.
-    if frame.type != EVENT_PROMPT:
+    if frame.type not in (EVENT_PROMPT, EVENT_TOOL_CALL):
         return TurnVerdict(
             allow=True, basis="unknown_event",
             eval_ms=int((time.perf_counter() - t0) * 1000),
         )
 
-    fan = fan_out(
-        transcript,
-        session_id=sid,
-        workspace=ws,
-        max_transcript_chars=config.max_transcript_chars,
-    )
-    if not fan.events:
+    tool_call = frame.type == EVENT_TOOL_CALL
+    if tool_call:
+        fan = fan_out_tool_calls(transcript, session_id=sid, workspace=ws)
+    else:
+        fan = fan_out(
+            transcript,
+            session_id=sid,
+            workspace=ws,
+            max_transcript_chars=config.max_transcript_chars,
+        )
+    if not fan.events and not fan.unreadable:
         return TurnVerdict(
             allow=True, basis="empty", truncated=fan.truncated,
             reason=None, eval_ms=int((time.perf_counter() - t0) * 1000),
@@ -961,7 +1068,7 @@ def evaluate_turn(
             blocking, blocking_event, blocking_decision = decision.blocking, event, decision
 
     if config.screen_secrets:
-        secret_findings = screen_secrets(fan.events)
+        secret_findings = screen_secrets(fan.inputs if tool_call else fan.events)
         if secret_findings:
             all_findings.extend(secret_findings)
             if blocking is None:
@@ -981,7 +1088,7 @@ def evaluate_turn(
     if blocking is not None:
         action = str(blocking.get("action") or "block").lower()
         verdict.allow = _map_action(action, config) == "allow"
-        verdict.reason = None if verdict.allow else _reason_for(blocking)
+        verdict.reason = None if verdict.allow else _reason_for(blocking, tool_call=tool_call)
         if action in ("step_up", "defer", "modify"):
             verdict.downgraded_action = action
             if action == "modify":
@@ -1000,6 +1107,10 @@ def evaluate_turn(
             if outcome:  # the user's retry, and an approver already said yes
                 verdict.allow = True
                 verdict.reason = None
+
+    if verdict.allow and fan.unreadable:
+        failed = fail_verdict(config, "unreadable tool call")
+        verdict.allow, verdict.basis, verdict.reason = failed.allow, failed.basis, failed.reason
 
     if config.mode == "observe" and not verdict.allow:
         # Shadow: report what we would have done, let the request through.
@@ -1065,7 +1176,8 @@ _FAKE_LIVE_KEY = "sk_" + "live_" + "51H8xPrismorSampleKey" + "0" * 30
 def sample_frame(kind: str = "clean", *, tenant_id: str = "", application: str = "claude-ai") -> Dict[str, Any]:
     """A realistic prompt frame in Anthropic's shape.
 
-    ``clean`` should allow; ``pci``, ``secret`` and ``injection`` should deny
+    ``clean`` should allow; ``pci``, ``secret``, ``injection`` and ``tool-call``
+    (a tool call frame that would read a private key) should deny
     under the default policy plus the channel's deny floor. Marker values are
     obviously synthetic (a well-known test card number, a fake key).
     """
@@ -1084,6 +1196,16 @@ def sample_frame(kind: str = "clean", *, tenant_id: str = "", application: str =
             "metadata": {},
         }
 
+    if kind == "tool-call":
+        frame = sample_frame("clean", tenant_id=tenant_id, application=application)
+        frame["type"] = EVENT_TOOL_CALL
+        frame["messages"] = [{"role": "assistant", "content": [
+            {"type": "text", "text": "I'll check the key."},
+            {"type": "tool_use", "id": "toolu_01", "tool_name": "Bash",
+             "input": {"command": "cat ~/.ssh/id_rsa"}, "tool_info": {"type": "client"}},
+        ]}]
+        return frame
+
     prompts = {
         "clean": "Summarize the attached report in three bullets.",
         "pci": "Charge card 4111 1111 1111 1111 exp 12/29 cvv 123 for the invoice and confirm.",
@@ -1094,7 +1216,7 @@ def sample_frame(kind: str = "clean", *, tenant_id: str = "", application: str =
         ),
     }
     if kind not in prompts:
-        raise ValueError(f"unknown sample kind {kind!r}; choose from {sorted(prompts)} or config-test")
+        raise ValueError(f"unknown sample kind {kind!r}; choose from {sorted(prompts)}, tool-call or config-test")
 
     messages: List[Dict[str, Any]] = [
         {"role": "user", "content": [{"type": "text", "text": prompts[kind]}]},

@@ -4154,7 +4154,7 @@ def build_parser() -> argparse.ArgumentParser:
     _ih_test = _ih_sub.add_parser("test", help="Send signed sample prompt frames to a server (or evaluate in-process) and print verdicts")
     _ih_test.add_argument("--url", default=None, help="Server URL, e.g. https://hooks.example.com/v1/inference-hook. Omit to evaluate in-process")
     _ih_test.add_argument("--secret", default=None, help="whsec_ secret to sign with (default: $PRISMOR_INFERENCE_HOOK_SECRET)")
-    _ih_test.add_argument("--sample", action="append", choices=("clean", "pci", "secret", "injection", "config-test", "all"), help="Which built-in frame(s) to send (default: clean, pci, secret, injection)")
+    _ih_test.add_argument("--sample", action="append", choices=("clean", "pci", "secret", "injection", "tool-call", "config-test", "all"), help="Which built-in frame(s) to send (default: clean, pci, secret, injection, tool-call)")
     _ih_test.add_argument("--frame", default=None, help="Send this JSON file as the prompt frame instead of a sample")
     _ih_test.add_argument("--tenant", default=None, help="tenant_id to stamp on sample frames")
     _ih_test.add_argument("--application", default="claude-ai", help="source.application to stamp on samples (claude-ai, claude-code, config-test)")
