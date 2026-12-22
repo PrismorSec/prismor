@@ -1142,6 +1142,19 @@ def _prompt_unlock_password() -> bool:
     print(_w("  This is what you type to let the agent edit policy for a few", DIM))
     print(_w("  minutes. Use something other than your login password.", DIM))
     print()
+    if _unlock.account_check_available():
+        # Same proof as `prismor unlock --set-password`: an agent that sets the
+        # first password could approve its own blocks with it.
+        try:
+            ok, msg = _unlock.verify_account_password(
+                getpass.getpass("  This computer's password (the one sudo asks for): "))
+        except (EOFError, KeyboardInterrupt):
+            ok, msg = False, ""
+        if not ok:
+            if msg:
+                print(_w(f"  {msg}", YEL))
+            print(_w("  Skipped — set one later with: prismor unlock --set-password", DIM))
+            return False
     for _ in range(3):
         try:
             first = getpass.getpass("  New unlock password: ")

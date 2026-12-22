@@ -7193,27 +7193,22 @@ def _confirm_person(command: str, purpose: str) -> str:
     the wall behind that, and the only one a wrapper can't step around. A pty
     wrapper (`script -c`, `unbuffer`, `expect`) gives the agent a terminal,
     and a script can clear its environment, but neither tells it the Prismor
-    password. Without a password, a terminal outside an agent is the best
-    available sign of a person, and it says so.
+    password. Without a password nothing here can tell a person from an agent,
+    so it refuses, as the dashboard does (server._person_refused).
     """
     import getpass
     from prismor.runtime import unlock as _unlock
-    from prismor.runtime.agent_env import running_under_agent
 
     if not sys.stdin.isatty():
         raise SystemExit(f"This needs a person at the keyboard. Run it yourself in a terminal:\n  {command}")
-    if _unlock.is_configured():
-        ok, msg = _unlock.verify(getpass.getpass(f"Prismor password (to {purpose}): "))
-        if not ok:
-            raise SystemExit(msg)
-        return "password"
-    if running_under_agent():
-        raise SystemExit("No Prismor password is set, so this can't tell you from the agent it runs under.\n"
-                         f"Run it in your own terminal:  {command}\n"
-                         "or set a password so you can confirm from here:  prismor unlock --set-password")
-    print("! No Prismor password is set, so this can't confirm it's you and not an agent.")
-    print("  Set one so this always asks:  prismor unlock --set-password")
-    return "no-password"
+    if not _unlock.is_configured():
+        raise SystemExit("No Prismor password is set, so this can't tell you from an agent.\n"
+                         "Set one in your own terminal:  prismor unlock --set-password\n"
+                         f"then run:  {command}")
+    ok, msg = _unlock.verify(getpass.getpass(f"Prismor password (to {purpose}): "))
+    if not ok:
+        raise SystemExit(msg)
+    return "password"
 
 
 def _confirm_public_share() -> str:

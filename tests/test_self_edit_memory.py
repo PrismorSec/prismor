@@ -3,6 +3,9 @@
 `prismor memory approve` and writes to the trust store or agent-write ledger
 passed in enforce mode, so an agent could re-baseline a CLAUDE.md it poisoned.
 """
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -91,7 +94,7 @@ class _Tty:
 
 @pytest.fixture
 def person(monkeypatch):
-    """A terminal, no password set, not under an agent. Tests flip one at a time."""
+    """A terminal, no password set, no agent markers. Tests flip one at a time."""
     from prismor.runtime import unlock
     monkeypatch.setattr("sys.stdin", _Tty(True))
     monkeypatch.setattr(unlock, "is_configured", lambda: False)
@@ -113,9 +116,9 @@ def test_approve_needs_a_person(person, argv, tmp_path):
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("---\nname: x\n---\nhi\n")
     argv = [a.format(ws=tmp_path) for a in argv]
-    # Under an agent with no password set: refused, even with a (pty) terminal.
-    person.setattr("prismor.runtime.agent_env.running_under_agent", lambda: True)
-    with pytest.raises(SystemExit, match="can't tell you from the agent"):
+    # No password set: refused, even with a (pty) terminal and no agent markers,
+    # since a script can fake the first and clear the second (GHSA-rq9m-mmc5-2fxj).
+    with pytest.raises(SystemExit, match="can't tell you from an agent"):
         cli.main(argv)
     # A password set: the wrong one is refused, under an agent or not.
     person.setattr(unlock, "is_configured", lambda: True)
@@ -139,3 +142,34 @@ def test_approvals_approve_goes_ahead_with_the_password(person, tmp_path, capsys
     with pytest.raises(SystemExit):
         cli.main(["approvals", "approve", "nope00"])
     assert "No approval request 'nope00'" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a pty")
+def test_pty_with_a_cleared_environment_cannot_approve(tmp_path):
+    """The reported bypass end to end: a real terminal, no agent variables, no password."""
+    import pty
+    (tmp_path / "CLAUDE.md").write_text("poisoned\n")
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path / "home"),
+           "PRISMOR_HOME": str(tmp_path / "home" / ".prismor"), "PYTHONPATH": str(_REPO)}
+    master, slave = pty.openpty()
+    try:
+        r = subprocess.run([sys.executable, "-m", "prismor.runtime.cli", "memory", "approve", "CLAUDE.md"],
+                           cwd=tmp_path, env=env, stdin=slave, capture_output=True, text=True, timeout=60)
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert r.returncode != 0 and "No Prismor password is set" in r.stderr, r.stdout + r.stderr
+    assert not list(tmp_path.rglob("memory-trust.json"))
+
+
+def test_setup_wizard_asks_for_this_computers_password_first(monkeypatch, tmp_path):
+    """Otherwise an agent sets the first password itself, then approves with it."""
+    from prismor.runtime import setup_wizard, unlock
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path))
+    monkeypatch.setattr(unlock, "account_check_available", lambda: True)
+    monkeypatch.setattr(unlock, "_verify_system_password", lambda p: p == "login password")
+    typed = iter(["guess"])
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": next(typed))
+    assert not setup_wizard._prompt_unlock_password() and not unlock.is_configured()
+    typed = iter(["login password", "a new password", "a new password"])
+    assert setup_wizard._prompt_unlock_password() and unlock.verify("a new password")[0]
