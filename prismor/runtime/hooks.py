@@ -2341,14 +2341,21 @@ def _opencode_plugin_load_warning(scope: str, workspace: Path) -> Optional[str]:
     `failed to load plugin path=… error="…"` for one that breaks (1.19.2).
     2.x: `debug agents --standalone --print-logs` initialises them and logs
     `loading plugin id=…`, then `failed to load plugin target=…
-    cause="…"` for a broken one (2.4.2). --standalone leaves no server behind."""
+    cause="…"` for a broken one (2.4.2). --standalone leaves no server behind.
+
+    1.x runs an npm install in every config directory and, once there is a
+    plugin, waits for it: over 1.6 GB in 25 s and still going (1.18.16). Our
+    plugin needs no packages, so npm gets no network and an empty cache (it
+    would install from a filled one); OpenCode logs the failed install and
+    loads the plugin. Its next real start installs."""
     from urllib.parse import unquote, urlparse
     ours = _config_path("opencode", scope, workspace).resolve()
 
-    def _run(argv: List[str]) -> Optional[subprocess.CompletedProcess]:
+    def _run(argv: List[str], timeout: int = 90, **env: str) -> Optional[subprocess.CompletedProcess]:
         try:
             return subprocess.run(argv, cwd=str(workspace), capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=90)
+                                  encoding="utf-8", errors="replace", timeout=timeout,
+                                  env={**os.environ, **env})
         except (OSError, subprocess.SubprocessError):
             return None
 
@@ -2381,7 +2388,14 @@ def _opencode_plugin_load_warning(scope: str, workspace: Path) -> Optional[str]:
                 return None
         return f"OpenCode does not load the Prismor plugin {ours} (opencode debug agents)."
 
-    proc = _run(["opencode", "debug", "config"])
+    def _run_v1(*args: str) -> Optional[subprocess.CompletedProcess]:
+        cache = tempfile.mkdtemp(prefix="prismor-npm-")
+        try:
+            return _run(["opencode", "debug", *args], 30, npm_config_offline="true", npm_config_cache=cache)
+        finally:
+            shutil.rmtree(cache, ignore_errors=True)
+
+    proc = _run_v1("config")
     if proc is None or "{" not in proc.stdout:
         return None
     try:
@@ -2390,7 +2404,7 @@ def _opencode_plugin_load_warning(scope: str, workspace: Path) -> Optional[str]:
         return None
     if not any(_is_ours(str(s)) for s in specs):
         return f"OpenCode does not list the Prismor plugin {ours} (opencode debug config)."
-    proc = _run(["opencode", "debug", "agent", "build", "--print-logs", "--log-level", "ERROR"])
+    proc = _run_v1("agent", "build", "--print-logs", "--log-level", "ERROR")
     for line in (proc.stderr if proc else "").splitlines():
         if "failed to load plugin" not in line:
             continue

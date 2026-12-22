@@ -9,6 +9,7 @@
 - **The time limit message names the stage that was running** (`during stage: policy_eval`). It named the last one that finished. `hook_timings` rows have it as `running_stage`.
 - **A browser screenshot no longer slows the hook or hides the text around it.** The image was read as text, so 0.8 MB of screenshots took about 5 s and could pass the 8 s limit. It also filled the window that is screened, so page text next to it could go unread. Images are now skipped and the text is screened. The session log keeps the image, so Logs still draws it.
 - **A tool result the warm hook server did not answer for is logged once.** The second run still screens, audits and reports it.
+- **Installing hooks for OpenCode 1.x no longer eats memory.** The check that OpenCode loads the plugin made it run an npm install and wait for it, which could take gigabytes. The check now stops that install and takes a few seconds.
 
 ## [1.93.0] — 2026-12-21
 
