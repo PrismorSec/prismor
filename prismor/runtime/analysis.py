@@ -22,6 +22,10 @@ SEVERITY_WEIGHT = {
 
 # Time one more backlog event may need, kept free before the hook's deadline.
 _BACKLOG_RESERVE_S = 2.0
+# Kept free for saving the sidecar and the session when an event is cut short.
+_SAVE_RESERVE_S = 1.0
+# An event cut short after this long, or twice, is given up on.
+_EVENT_TRY_S = 2.0
 
 _SECRET_PATTERNS = re.compile(
     r"((?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{10,})"    # GitHub tokens
@@ -48,8 +52,11 @@ def analyze_events(
     and no package registry lookup (the heuristic and the rules still run): see
     analyze_session_incremental. ``gate(index)`` is asked before each event and
     may answer "stop" or "skip"; ``analyzed`` in the result is how many events
-    are behind us."""
+    are behind us. An event still running at the hook's soft deadline ends the
+    loop; ``cutAfter`` is then the seconds it had."""
+    import time
     from contextlib import nullcontext
+    from prismor.runtime.hook_failclosed import run_until
     no_judge: Any = nullcontext
     if start < judge_from:  # only then: the import costs ~10ms on a hook with no judge
         from prismor.runtime.semantic_guard_v2 import judge_deadline
@@ -57,16 +64,25 @@ def analyze_events(
     engine = PolicyEngine(workspace=workspace)
     findings: List[Dict[str, Any]] = list(prior_findings or [])
     analyzed = start
+    cut_after: Optional[float] = None
     for index in range(start, len(events)):
         step = gate(index) if gate is not None else ""
         if step == "stop":
             break
-        analyzed = index + 1
         if step == "skip":
+            analyzed = index + 1
             continue
         engine.backlog = index < judge_from
-        with no_judge() if engine.backlog else nullcontext():
-            found = engine.evaluate(events[index], index, session_id=session_id)
+        found: List[Dict[str, Any]] = []
+
+        def evaluate() -> None:
+            with no_judge() if engine.backlog else nullcontext():
+                found.extend(engine.evaluate(events[index], index, session_id=session_id))
+        began = time.monotonic()
+        if not run_until(_SAVE_RESERVE_S, evaluate):
+            cut_after = time.monotonic() - began
+            break
+        analyzed = index + 1
         findings.extend(drop_post_twin_findings(found, events, index, findings))
 
     feed_matches = match_advisories(findings, load_feed(repo_root))
@@ -82,6 +98,7 @@ def analyze_events(
         "feedMatches": feed_matches,
         "blockCategories": sorted(engine.block_categories),
         "analyzed": analyzed,
+        "cutAfter": cut_after,
     }
 
 
@@ -160,8 +177,16 @@ def analyze_session_incremental(
         analysis = analyze_events(events, repo_root=repo_root, workspace=workspace,
                                   session_id=session_id, start=done, prior_findings=prior,
                                   judge_from=newest, gate=gate)
-        if done < newest:
-            attempt.unlink(missing_ok=True)
+        before = state.pop("cut", None)
+        if analysis["cutAfter"] is not None:
+            perf.degraded("session_analysis:cut")
+            index = analysis["analyzed"]
+            if index < newest and (analysis["cutAfter"] >= _EVENT_TRY_S or before == index):
+                # It had a fair try and did not finish: later calls go on without it.
+                state["skipped"] = [*(state.get("skipped") or []), index]
+                analysis["analyzed"] += 1
+            else:
+                state["cut"] = index
         state["events"] = analysis["analyzed"]
         state["findings"] = analysis["findings"]
         # Bytes of the log that hold exactly these events, one per line: the
@@ -170,6 +195,8 @@ def analyze_session_incremental(
             state["offset"] = events.clean_end  # type: ignore[attr-defined]
         else:
             state.pop("offset", None)
+    if done < newest:  # only once the sidecar holds what the file said
+        attempt.unlink(missing_ok=True)
     return analysis
 
 

@@ -125,16 +125,17 @@ def test_backlog_progress_is_saved_when_time_runs_out(tmp_path, monkeypatch):
     def slow(self, event, index, **kw):
         seen.append(index)
         if len(seen) == 3:  # the third one leaves too little time for another
-            monkeypatch.setattr(hook_failclosed, "_DEADLINE", time.monotonic() + 1.0)
+            left[0] = 1.0
         return real(self, event, index, **kw)
 
+    left = [60.0]
     monkeypatch.setattr(PolicyEngine, "evaluate", slow)
-    monkeypatch.setattr(hook_failclosed, "_DEADLINE", time.monotonic() + 60)
+    monkeypatch.setattr(hook_failclosed, "time_left", lambda: left[0])
     state = _analyze(tmp_path, events)
     assert state["events"] == 3 and "offset" not in state
     assert "session_analysis:backlog" in perf.DEGRADED
 
-    monkeypatch.setattr(hook_failclosed, "_DEADLINE", None)
+    left[0] = 60.0
     assert _analyze(tmp_path, events)["events"] == 6
     assert seen == [0, 1, 2, 3, 4, 5]
 

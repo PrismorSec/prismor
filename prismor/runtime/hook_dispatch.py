@@ -491,7 +491,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
     from prismor.runtime import perf as _perf
     # Interpreter start + imports, from the shim's stamp to here.
     _perf.STAGES["startup"] = (time.time() - hook_t0) * 1000
-    _perf.lap()
+    _perf.lap(then="normalize")
     from prismor.runtime.winutil import read_stdin_text
     payload = json.loads(read_stdin_text() or "{}")
     # A hook with nothing on stdin cannot say what it is screening. Enforce
@@ -776,7 +776,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
         agent=args.agent,
         hook_t0=hook_t0,
     )
-    _perf.lap("normalize")
+    _perf.lap("normalize", then="remote_policy")
 
     # Locally paused? Enforcement is suspended but observe-mode screening/
     # telemetry below still runs as normal — pause only silences blocking.
@@ -835,7 +835,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
                     sys.stderr.write("[prismor] enforcement resumed by your organization.\n")
     except Exception:
         pass
-    _perf.lap("remote_policy")
+    _perf.lap("remote_policy", then="scope_synthesis")
 
     # (payload / normalized / event were read at the top of hook-dispatch,
     # before the pause check, so the paused path can gate on the event type.)
@@ -885,7 +885,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
                     _scoped_notice.write(_format_scoped_box(_scoped_rules) + "\n")
         except Exception as _scoped_exc:
             sys.stderr.write(f"[prismor] scoped agent error: {_scoped_exc}\n")
-    _perf.lap("scope_synthesis")
+    _perf.lap("scope_synthesis", then="extension_ledger")
 
     # ── Extension ledger hot path (best-effort, never blocks) ───────────
     # A loaded skill may widen the scope to reading the hosts it names, so
@@ -915,7 +915,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             _ext.tag_event(workspace, normalized["sessionId"], event)
     except Exception as _ext_exc:
         sys.stderr.write(f"[prismor] extension ledger error: {_ext_exc}\n")
-    _perf.lap("extension_ledger")
+    _perf.lap("extension_ledger", then="token_usage")
 
     # ── Token usage accounting (best-effort, never blocks) ──────────────
     _left = _hook_failclosed.time_left()
@@ -927,7 +927,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             pass
     else:
         _perf.degraded("token_usage:budget")
-    _perf.lap("token_usage")
+    _perf.lap("token_usage", then="decision")
 
     # Run the shared evaluation pipeline: persists the event, analyzes the
     # session, evaluates policy + scoped rules + IAM + cross-call learning,
@@ -979,7 +979,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             ratelimit.hook_call_id(payload, args.agent, normalized["sessionId"])),
         outcome_hint=_outcome_hint,
     )
-    _perf.lap("decision")
+    _perf.lap("decision", then="hook_trace")
     _current_engine = decision.engine
     current_findings = decision.findings
     blocking = decision.blocking
@@ -993,7 +993,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
     _hook_trace.after_decision(
         decision, agent=args.agent, payload=payload, event=event, hook_event=str(_hook_event or ""),
         workspace=workspace, session_id=normalized["sessionId"], claimed=_record_call)
-    _perf.lap("hook_trace")
+    _perf.lap("hook_trace", then="output")
 
     def _note_outcome(_decided: str, _by: Optional[str], _basis: str, _rule: Any) -> None:
         """Telemetry for a held call resolved below, after its record was sent."""

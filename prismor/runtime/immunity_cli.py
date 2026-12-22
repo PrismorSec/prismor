@@ -182,6 +182,11 @@ def _hook_dispatch_fail_closed(rest: List[str]) -> None:
         raise
     except Exception as exc:
         crash = exc
+    except BaseException as exc:
+        # hook_failclosed.SoftDeadline, by name: a half-upgraded install may not have it.
+        if type(exc).__name__ != "SoftDeadline":
+            raise
+        crash = exc
     from prismor.runtime.hook_failclosed import handle_crash
     handle_crash(rest, crash, data)
 

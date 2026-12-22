@@ -1001,10 +1001,19 @@ def _recloak_learning_rows_once(connection: sqlite3.Connection, db_path: Path) -
         pass
 
 
+def _connect(db_path: Path) -> sqlite3.Connection:
+    """``sqlite3.connect`` that waits for a busy database for at most half of
+    what the hook has left. The 5 s default sits in C, where the watchdog's
+    signal is not seen until the wait is over."""
+    from prismor.runtime.hook_failclosed import time_left
+    left = time_left()
+    return sqlite3.connect(db_path, timeout=5.0 if left is None else min(5.0, max(left / 2, 0.05)))
+
+
 def initialize_database(workspace: Path) -> Path:
     ensure_data_dirs(workspace)
     db_path = get_db_path(workspace)
-    connection = sqlite3.connect(db_path)
+    connection = _connect(db_path)
     try:
         # WAL, so a reader (dashboard, `prismor sessions`) no longer blocks hook
         # writes. With the default rollback journal one read held for over 5 s
@@ -1163,7 +1172,7 @@ def save_session_snapshot(
 ) -> Path:
     db_path = initialize_database(workspace)
 
-    connection = sqlite3.connect(db_path)
+    connection = _connect(db_path)
     try:
         cursor = connection.cursor()
         # append_only: ``events`` is an append-only session log (hook, proxy), so
@@ -1392,7 +1401,7 @@ def persist_runtime_findings(
     if not findings:
         return
     db_path = initialize_database(workspace)
-    connection = sqlite3.connect(db_path)
+    connection = _connect(db_path)
     try:
         cursor = connection.cursor()
         rows = []
