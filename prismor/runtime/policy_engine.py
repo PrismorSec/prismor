@@ -18,7 +18,7 @@ from typing import Iterable, Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 from prismor.runtime import perf as _perf
-from prismor.runtime.egress import EgressPolicy, _expand_shell_vars
+from prismor.runtime.egress import EgressPolicy, _expand_shell_vars, _substitute_vars
 from prismor.runtime.data_boundary import DataBoundaryPolicy
 from prismor.runtime.pii import PiiSettings, screen_event as _screen_pii
 
@@ -252,12 +252,14 @@ def _throwaway_config_match(command: str, match_text: str, workspace: Optional[P
 
 
 def _expand_assigned(path: str, assignments: Dict[str, str]) -> str:
-    """Substitute `$X`/`${X}` the same command assigned; others stay as-is."""
-    def expand(m: "re.Match[str]") -> str:
-        return assignments.get(m.group(1) or m.group(2), m.group(0))
+    """Substitute `$X`/`${X}` the same command assigned; others stay as-is.
+    A path that grows too large comes back as written: its `$` keeps it guarded."""
+    out = path
     for _ in range(3):  # `S=/tmp/x; W=$S/ws` -- one level of indirection each pass
-        path = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", expand, path)
-    return path
+        out, too_large = _substitute_vars(out, assignments)
+        if too_large:
+            return path
+    return out
 
 
 def _shell_assignments(command: str) -> Dict[str, str]:
@@ -4096,6 +4098,12 @@ class PolicyEngine:
                                     tool=_ct_tool or event_type, event=event)
             except Exception:
                 pass
+
+        # Variable uses too large to substitute were matched only as written.
+        if event_type == "shell":
+            from prismor.runtime import payload_bounds
+            findings.extend(payload_bounds.findings_for(
+                payload_bounds.unread_expansion(str(event.get("command") or "")), session_id, index))
 
         # Normalize enforcement for code-authored (synthetic) findings: canary /
         # vault / cloaked-secret-exfil / taint / html-injection carry
