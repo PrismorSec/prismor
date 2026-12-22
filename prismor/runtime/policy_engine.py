@@ -2219,6 +2219,7 @@ class PolicyEngine:
         # unaffected (it lives in the default policy, always on).
         self.remote_policy_meta: Dict[str, Any] = {}
         self.workspace_managed: bool = False
+        self.remote_policy_loaded: bool = False
         try:
             from prismor.runtime.enterprise import workspace_scope as _scope
             self.workspace_managed = _scope.is_managed(workspace)
@@ -2232,6 +2233,7 @@ class PolicyEngine:
                 if remote_raw is not None:
                     self.remote_policy_meta = remote_raw.pop("_remote_meta", {}) or {}
                     self._apply_override(remote_raw, rules_by_id, allowlist_raw, settings, "remote")
+                    self.remote_policy_loaded = True
             except Exception as _remote_exc:  # never let policy distribution break enforcement
                 sys.stderr.write(f"[prismor] remote policy load error: {_remote_exc}\n")
 

@@ -203,7 +203,13 @@ class EvalHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/health":
-            self._send_json({"status": "ok", "ts": datetime.now(timezone.utc).isoformat()})
+            # Still 200 with no org policy: this is a liveness probe, and a
+            # restart would not bring the policy back. Never calls the console.
+            from prismor.runtime.policy_engine import PolicyEngine
+            from prismor.runtime.runtime import org_policy_missing
+            missing = org_policy_missing(PolicyEngine(workspace=self.workspace), self.workspace)
+            self._send_json({"status": "ok", "ts": datetime.now(timezone.utc).isoformat(),
+                             **({"refusing": missing} if missing else {})})
         elif self.path == "/.well-known/authzen-configuration":
             from prismor.runtime.authzen import metadata
             host = self.headers.get("Host") or f"{self.server.server_address[0]}:{self.server.server_address[1]}"
@@ -518,6 +524,17 @@ def run_eval_server(
             raise SystemExit("[prismor] eval-server identity: " + "; ".join(problems))
         set_server_config(identity)
 
+    # An agent key means a deployed server, as on Lambda. Its folder has no git
+    # remote, so an org that claims repos would make it a personal workspace and
+    # the policy would load without applying. An enrolled laptop keeps its scope.
+    if (os.environ.get("PRISMOR_AGENT_KEY") or "").strip():
+        os.environ.setdefault("PRISMOR_WORKSPACE_SCOPE", "managed")
+
+    # Before the port opens, so the first call already has the org policy.
+    from prismor.runtime.policy_engine import PolicyEngine
+    from prismor.runtime.runtime import require_org_policy
+    _, missing = require_org_policy(PolicyEngine(workspace=ws), ws)
+
     server = _ThreadingHTTPServer((host, port), EvalHandler)
     if host not in ("127.0.0.1", "localhost", "::1") and not EvalHandler.api_key:
         print("[prismor] WARNING: binding beyond localhost with NO API key — "
@@ -526,6 +543,8 @@ def run_eval_server(
     print(f"[prismor] eval-server listening on http://{host}:{port}"
           + (" (bearer auth ON)" if EvalHandler.api_key else ""))
     print(f"[prismor] workspace: {ws}")
+    if missing:
+        print(f"[prismor] WARNING: refusing every call: {missing}. Retrying until it loads.")
     if identity:
         print(f"[prismor] identity: {identity['mode']} — tokens from {identity['issuer']} "
               f"via X-Prismor-Identity (keys: {identity['jwks_uri']})")

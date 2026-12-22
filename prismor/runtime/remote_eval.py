@@ -49,8 +49,13 @@ def serving_this_thread() -> Iterator[None]:
         _thread.serving = previous
 
 
+def is_serving() -> bool:
+    """Is this call being judged by an evaluator server (eval-server, Lambda)?"""
+    return SERVING or getattr(_thread, "serving", False)
+
+
 def remote_url() -> Optional[str]:
-    if SERVING or getattr(_thread, "serving", False):
+    if is_serving():
         return None
     url = (os.environ.get("PRISMOR_EVAL_URL") or "").strip().rstrip("/")
     return url or None

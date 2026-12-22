@@ -213,7 +213,7 @@ _STATEFUL_RULES = (
     "staged-execution", "staged-exec", "evasion-detection", "evasion",
     "tag-rule", "tool-contract", "tool-category-crossover", "cross-agent-flow",
     "taint-escalation", "memory-self-reinforcement", "scoped-agent",
-    "agent-tool-deny", "agent-disabled", "identity-unverified", "iam",
+    "agent-tool-deny", "agent-disabled", "identity-unverified", "org-policy-missing", "iam",
 )
 
 def _is_stateful_rule(rule_id: str) -> bool:

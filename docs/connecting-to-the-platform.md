@@ -120,6 +120,11 @@ On the hot path, `remote_policy.check_and_refresh()` (debounced, clamped to
    even a *valid* signed policy can never disable the destructive-command /
    secret-exfil protections or turn Prismor off.
 6. **Offline-safe:** unreachable control plane ⇒ cached policy persists.
+7. **Evaluator servers refuse without it:** `prismor eval-server` and the hosted
+   evaluator answer `allow: false` (`org-policy-missing`) while they hold a key
+   but no usable org policy: never fetched, or the key was revoked. Hooks, the
+   MCP gateway, the LLM proxy and in-process adapters keep running on the
+   built-in and project rules.
 
 ## 3. Redacted telemetry (what leaves the box)
 

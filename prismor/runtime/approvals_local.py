@@ -80,7 +80,7 @@ _NON_SEMANTIC_INPUT_KEYS = frozenset({
 # block (Codex cloak cannot rewrite Bash commands or scrub output; kill
 # switches and org-enforced tool denies are not locally overridable).
 _NO_APPROVAL_RULE_PREFIXES = ("codex-cloak-", "antigravity-cloak-")
-_NO_APPROVAL_RULE_IDS = frozenset({"agent-disabled", "org-tool-deny"})
+_NO_APPROVAL_RULE_IDS = frozenset({"agent-disabled", "org-tool-deny", "org-policy-missing"})
 
 
 def supports_rule(rule_id: str) -> bool:

@@ -160,7 +160,7 @@ def _rejected_message(code: int, confirmed: bool) -> str:
             "(a proxy or firewall?) — the last org policy keeps applying\n")
 
 
-def check_and_refresh(interval: Optional[float] = None) -> bool:
+def check_and_refresh(interval: Optional[float] = None, need_policy: bool = False) -> bool:
     """Hot-path policy freshness check, debounced and synchronous.
 
     At most once per ``interval`` seconds, makes a *cheap* GET to
@@ -173,6 +173,10 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
     Unlike a fire-and-forget background thread, this runs inline and actually
     completes, so a freshly-applied policy is in effect on the *same* tool call
     that detects the change.
+
+    ``need_policy``: pull even when the console reports nothing new, if the
+    cached policy is unusable (deleted, expired, bad signature). The version in
+    the meta file can still match the server's.
     """
     ident = _identity.load_identity()
     if not ident:
@@ -414,7 +418,7 @@ def check_and_refresh(interval: Optional[float] = None) -> bool:
         latest_conn_sig is not None
         and str(latest_conn_sig) != str(_settings_block_sig("agent_connections", _pol))
     )
-    if (version_changed or profile_changed or capture_changed or extended_changed or guardrails_changed or ext_reviews_changed
+    if ((need_policy and _pol is None) or version_changed or profile_changed or capture_changed or extended_changed or guardrails_changed or ext_reviews_changed
             or repos_changed or controls_changed or rule_ex_changed
             or egress_changed or tool_denies_changed or subject_controls_changed
             or device_mode_changed or tool_tags_changed or pause_changed
