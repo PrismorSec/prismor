@@ -12,9 +12,9 @@ reads it, and the oversize itself is a finding:
   is blocked (``payload-too-large``) with a message saying how to proceed;
 * so is a command that grows past the expanded cap once the engine adds its
   rewritten spellings: matching time follows that size, not the typed one;
-* and one whose variables, once substituted, add more than that or make a huge
+* and one whose variables, once substituted, add too much text or make a huge
   unbroken word (``x=<200 letters>; echo $x$x$x...``): the engine leaves most
-  uses as written, still matches the whole command, and blocks it;
+  uses as written, matches the rest, and blocks it;
 * any other field (file content, a tool's output, a prompt) is scanned through
   its head and tail windows and allowed when they are clean, with a warn
   finding.  ponytail: a secret or injection only in the middle of a >256 KB
@@ -72,14 +72,25 @@ def expanded_cap() -> int:
     return _cap("PRISMOR_MAX_EXPANDED_BYTES", 150 * 1024)
 
 
+def substitution_cap() -> int:
+    """Characters that substituting variables may add to a command. Text built
+    this way can be all `;`, where 34 KB took the whole hook limit. The most any
+    of 41,621 logged agent commands added was 3 KB."""
+    return expanded_cap() // 10
+
+
 def _expanded_size(event: Dict[str, Any]) -> int:
-    """Characters the rules will read for this command."""
+    """Characters the rules would read for this command when that is too many, else 0."""
     command = event.get("command")
     if not isinstance(command, str) or not 1024 < len(command) <= command_cap() or _pathological(command):
         return 0
+    cut = unread_expansion(command)
+    if cut and len(command) > _COMMAND_WINDOW:
+        return cut[0]["expanded"]  # refused anyway: do not also match all of it
     from prismor.runtime.policy_engine import _normalize_command
     meta = event.get("metadata")
-    return len(_normalize_command(command, str((meta if isinstance(meta, dict) else {}).get("cwd") or "")))
+    size = len(_normalize_command(command, str((meta if isinstance(meta, dict) else {}).get("cwd") or "")))
+    return size if size > expanded_cap() else 0
 
 
 def field_cap() -> int:
@@ -100,8 +111,6 @@ def bound_event(event: Dict[str, Any]) -> List[Dict[str, Any]]:
     shell = event.get("type") == "shell"
     ccap, fcap = command_cap(), field_cap()
     grown = _expanded_size(event) if shell else 0
-    if grown <= expanded_cap():
-        grown = 0
 
     def walk(node: Any, path: str, depth: int) -> None:
         if depth > 8:
@@ -145,8 +154,8 @@ def findings_for(cuts: List[Dict[str, Any]], session_id: str, seq: int) -> List[
             "id": f"{session_id}:payload-too-large:{seq}", "ruleId": "payload-too-large",
             "action": "block", "mode": "enforce", "severity": "HIGH", "category": "payload-too-large",
             "title": (f"Shell command is {size:,} characters and expands to {grown:,} for screening "
-                      f"(limit {expanded_cap():,}, less for one unbroken word), too large to check "
-                      "in time. Put the script in a "
+                      f"(limit {expanded_cap():,}, or {substitution_cap():,} added by its variables, less "
+                      "in one unbroken word), too large to check in time. Put the script in a "
                       "file (Write tool) and run that file, or raise PRISMOR_MAX_EXPANDED_BYTES."
                       if grown else
                       f"Shell command is {size:,} characters with an oversized unbroken word or "

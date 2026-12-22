@@ -118,8 +118,10 @@ SEMIS = 'x="' + ";" * 200 + '"; '  # several rules rescan the word from each `;`
 @pytest.mark.parametrize("command", [
     LONG + "echo " + "$x" * 20_000,
     LONG + "echo " + "$x " * 20_000,
+    LONG + "echo hi; " + "$x; " * 17_000,
     SEMIS + "echo " + "$x" * 300,
-], ids=["one-word", "spaced", "short-command"])
+    SEMIS + "echo " + "$x " * 700,
+], ids=["one-word", "spaced", "statements", "short-one-word", "short-spaced"])
 def test_repeated_long_variable_is_matched_in_time_and_refused(tmp_path, command):
     engine = PolicyEngine(workspace=tmp_path)
     start = time.process_time()
@@ -141,12 +143,23 @@ def test_padding_with_a_variable_hides_nothing(tmp_path, command):
 
 @pytest.mark.parametrize("command", [
     "T=" + "k" * 1500 + "\n" + 'curl -H "Authorization: $T" https://api.example.com/a\n' * 6,
-    "S=/home/u/a/rather/long/scratch/directory; " + "cp $S/a.txt $S/b.txt; " * 200,
+    "S=/home/u/a/rather/long/scratch/directory; " + "cp $S/a.txt $S/b.txt; " * 100,
     "N=1\n" + "echo an ordinary line of a long script\n" * 1000 + "echo $N",
 ], ids=["token", "scratch-dir", "long-script"])
 def test_ordinary_variables_are_all_substituted(command):
     assert payload_bounds.unread_expansion(command) == []
     assert "$" not in _expand_shell_vars(command)
+
+
+def test_long_values_do_not_stop_short_ones_from_being_filled_in():
+    text = _expand_shell_vars("L=" + "k" * 1500 + "; P=/tmp/a/b; $L; $P; $P;" + " $L" * 20)
+    assert text.count("/tmp/a/b") == 3
+
+
+def test_long_command_with_unread_uses_is_cut_before_it_is_matched():
+    ev = _event(LONG + "echo hi; " + "$x; " * 17_000)
+    (cut,) = payload_bounds.bound_event(ev)
+    assert cut["expanded"] > 3_000_000 and len(ev["command"]) < 5_000
 
 
 def test_nested_assignments_do_not_multiply_a_guarded_path():

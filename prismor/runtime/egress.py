@@ -429,16 +429,16 @@ def _substitute_vars(text: str, values: Dict[str, str]) -> Tuple[str, int]:
         return _SHELL_REF.sub(
             lambda m: values[m.group(1) or m.group(2)] if m.start() in starts else m.group(0), text)
 
-    if added <= payload_bounds.expanded_cap():
+    if added <= payload_bounds.substitution_cap():
         out = fill({r[3] for r in refs})
         if not payload_bounds.expanded_runs_too_long(text, out):
             return out, 0
     room, keep = payload_bounds.EXPANSION_FALLBACK, set()
     for grows, _, growth, start in sorted(refs):
         if grows:
+            if growth > room:
+                continue
             room -= growth
-            if room < 0:
-                break
         keep.add(start)
     return fill(keep), len(text) + added
 
