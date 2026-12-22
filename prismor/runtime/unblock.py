@@ -56,7 +56,11 @@ def _evidence_pattern(rule_id: str, finding: Dict[str, Any]) -> Optional[str]:
     for where in (f"[{finding.get('viaScript')}:{finding.get('viaScriptLine')}] ",
                   f"{finding.get('execTarget')}: "):
         evidence = evidence[len(where):] if evidence.startswith(where) else evidence
-    return literal_pattern(evidence)
+    pattern = literal_pattern(evidence)
+    # A person pastes this. Control and direction characters could make the
+    # terminal show another command, so offer none.
+    from prismor.runtime.tui_format import safe_text
+    return pattern if pattern is None or safe_text(pattern) == pattern else None
 
 
 def _shell_single_quoted(value: str) -> str:

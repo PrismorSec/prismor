@@ -140,6 +140,14 @@ def test_the_allow_step_for_a_script_match_leaves_out_the_location(where):
     assert "--pattern 'do\\ it'" in steps
 
 
+def test_refusal_cannot_drive_the_terminal(pilot, capfd):
+    script(pilot, f"{HIJACK} \x1b[2K\x1b[8m\u202e\n", "x.sh")
+    assert run_decloaked_command(["bash", "x.sh"]) == 2
+    err = capfd.readouterr().err
+    assert "To unblock" in err and "\x1b" not in err and "\u202e" not in err
+    assert "--pattern '<literal>'" in err  # nothing misleading to paste
+
+
 def test_refusal_never_prints_a_resolved_secret(pilot, capfd):
     value = "Zq7" + "vK2m" * 6
     secrets_store.add_secret("shim", value)

@@ -904,7 +904,9 @@ def _refusal_help(rule_id: str, argv: List[str], secrets: Dict[str, str]) -> str
             enrolled=identity.is_enrolled(),
         )
         lines = [str(hit.get("title") or ""), f"Matched: {matched}" if matched else "", steps]
-        return scrub_text("".join(f"{line}\n" for line in lines if line), secrets=secrets)
+        from prismor.runtime.tui_format import safe_text
+        text = scrub_text("\n".join(line for line in lines if line), secrets=secrets)
+        return "".join(f"{safe_text(line)}\n" for line in text.split("\n"))
     except Exception:
         return ""  # the refusal never depends on its help text
 
