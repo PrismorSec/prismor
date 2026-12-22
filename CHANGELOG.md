@@ -6,6 +6,7 @@
 - **`prismor scan` reads Claude Code settings.** It reports permission prompts turned off, every repository MCP server approved in advance, and an allow entry for any shell command. Commands in hooks, and commands a skill tells the agent to run, go through the shell rules.
 
 ### Changed
+- **The local dashboard has a new look.** Neutral greys, thin borders, smaller controls and one blue accent, in light and dark. The time window is a row of buttons on wide screens, and Overview starts with what needs a look. It no longer says every extension was reviewed before that check finishes, or after it fails.
 - **Commands that touch credential files are parsed, not only pattern-matched.** `secret-file-shell-read` and `secret-exfiltration` used a list of programs and a list of file names, so `base64` on a private key, or `scp -r` of the whole `.ssh` folder, was missed. A private key or token store given to any program that would print or send it now counts, whatever the program, including inline Python, Node, Ruby, Perl and PHP. Variables the command sets itself are filled in first. Rule names, modes and allowlists work as before.
 - **`obfuscated-execution` covers inline programs** (`python -c`, `node -e`, a heredoc) that decode text and run it.
 - **`dependency-confusion` compares the registry's host name**, in any flag position or environment variable. `registry.npmjs.org.example.com` no longer passes as the npm registry.
