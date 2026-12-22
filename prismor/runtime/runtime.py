@@ -538,7 +538,7 @@ def judged_ahead(engine: PolicyEngine, event: Dict[str, Any], *, agent_name: str
     """Ask the judge about ``event`` now; ``evaluate_tool_call`` inside the block
     uses the answer.
 
-    For a surface that evaluates under a lock (the proxy): ``with
+    For a surface that evaluates under a lock (the proxy, the MCP gateway): ``with
     judged_ahead(...), lock:`` keeps the judge's network call out of it, so one
     slow answer does not hold up every other request. If the evaluation reads
     other text or another policy than was judged here, it asks for itself.

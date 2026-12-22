@@ -4206,6 +4206,10 @@ class PolicyEngine:
         ahead = JUDGED_AHEAD.get()
         if ahead:
             answer = ahead.get(self._judge_key(event, text))
+            if answer is None and self.stored and not self.backlog:
+                # The call just judged, read back from the session log: masked,
+                # so its text can differ. Same call, same verdict.
+                answer = next(iter(ahead.values()))
             if answer is not None:
                 return text, answer
 
@@ -4317,6 +4321,8 @@ class PolicyEngine:
     # backlog of installs otherwise outran the hook budget on every later call
     # in the session, which never saved its progress and refused them all.
     backlog = False
+    # The events come from the session log (analysis.analyze_events), not a live call.
+    stored = False
 
     def _score_package(
         self,
