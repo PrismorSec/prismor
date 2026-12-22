@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **A session with two slow events in a row recovers.** Only the last event that ran a hook out of time was skipped, so two of them took turns and every later call in that session timed out. Each one is now skipped after its first timeout.
 - **Approving needs a Prismor password.** `prismor approvals approve`, `memory approve`/`trust`/`sign`/`unsign`, `skills approve`, `extensions approve` and `session share --public` now refuse until one is set (`prismor unlock --set-password`), as the dashboard does. Before, with none set, they looked for an agent's environment variables, which a script can clear, so an agent could approve its own change. The setup wizard also asks for this computer's password before it sets the first Prismor password. Reported by Niraj Bhattarai and Mike Weiksner (chalkbadger).
 
 ## [1.93.0] — 2026-12-21

@@ -164,3 +164,25 @@ def test_event_that_killed_the_hook_is_skipped_next_time(tmp_path, monkeypatch):
 
     events.append(_event("echo 3"))
     assert _analyze(tmp_path, events)["events"] == 4
+
+
+def test_two_slow_events_in_a_row_are_both_skipped(tmp_path, monkeypatch):
+    # Only the last killer was remembered, so the two took turns and every later
+    # call of the session timed out.
+    events = [_event(f"echo {i}") for i in range(5)]
+    real = PolicyEngine.evaluate
+
+    class Killed(BaseException):
+        pass
+
+    def deadly(self, event, index, **kw):
+        if index in (1, 2):
+            raise Killed
+        return real(self, event, index, **kw)
+
+    monkeypatch.setattr(PolicyEngine, "evaluate", deadly)
+    for _ in range(2):
+        with pytest.raises(Killed):
+            _analyze(tmp_path, events)
+    state = _analyze(tmp_path, events)
+    assert state["events"] == 5 and state["skipped"] == [1, 2]

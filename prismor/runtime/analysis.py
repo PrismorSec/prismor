@@ -116,7 +116,7 @@ def analyze_session_incremental(
 
     The sidecar also advances when the backlog is not finished: the loop stops
     before the hook's deadline and the next call carries on from there. A
-    backlog event that got the hook killed (its index is still in the attempt
+    backlog event that got a hook killed (its index is still in the attempt
     file) is skipped, not tried again by every later call."""
     from prismor.runtime import perf
     from prismor.runtime.hook_failclosed import time_left
@@ -134,10 +134,12 @@ def analyze_session_incremental(
         if not (isinstance(done, int) and 0 < done <= len(events) and isinstance(prior, list)):
             done, prior = 0, []
         newest = len(events) - 1
+        # Every event that got a hook killed since the last save, not only the
+        # last one: two slow neighbours took turns and no call got past them.
         try:
-            killed_on = attempt.read_text(encoding="utf-8") if done < newest else ""
+            killed_on = set(attempt.read_text(encoding="utf-8").split()) if done < newest else set()
         except (OSError, ValueError):
-            killed_on = ""
+            killed_on = set()
 
         def gate(index: int) -> str:
             left = time_left()
@@ -145,12 +147,12 @@ def analyze_session_incremental(
                 perf.degraded("session_analysis:backlog")
                 return "stop"
             if index < newest:
-                if killed_on == str(index):
+                if str(index) in killed_on:
                     perf.degraded("session_analysis:skipped_event")
                     state["skipped"] = [*(state.get("skipped") or []), index]
                     return "skip"
                 try:
-                    attempt.write_text(str(index), encoding="utf-8")
+                    attempt.write_text(" ".join([*killed_on, str(index)]), encoding="utf-8")
                 except OSError:
                     pass
             return ""
