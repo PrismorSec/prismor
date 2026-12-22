@@ -1,7 +1,7 @@
 ## [Unreleased]
 
 ### Added
-- **Reading another process's memory is reported** (`process-memory-read`): `/proc/<pid>/mem`, `gcore`, `procdump`. A warning by default; with the rule enforced it asks for approval.
+- **Reading another process's memory asks first** (`process-memory-read`): `/proc/<pid>/mem`, `gcore`, `procdump`.
 - **Hidden text-direction characters in a command or file name are reported** (`bidi-control-character`). They make a name display as a different one. A warning by default; with the rule enforced it blocks. Right-to-left scripts and emoji are not affected.
 - **`prismor scan` reads Claude Code settings.** It reports permission prompts turned off, every repository MCP server approved in advance, and an allow entry for any shell command. Commands in hooks, and commands a skill tells the agent to run, go through the shell rules.
 
