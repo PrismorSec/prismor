@@ -1907,7 +1907,10 @@ def ensure_read_indexes() -> None:
     events(ts, type) lets the tool-call breakdown count from the index
     instead of reading every event row (7 s -> 30 ms on a 500 MB store).
     The partial prompt index does the same for the Sessions search, which
-    otherwise reads every event to find the prompts (8 s -> 50 ms, 2.9 GB)."""
+    otherwise reads every event to find the prompts (8 s -> 50 ms, 2.9 GB).
+    The partial findings index holds only findings that stopped a call, so the
+    blocked counts stop parsing every finding's JSON. SQLite keeps it right
+    whichever path writes a finding, which a stored counter would not be."""
     for ws in _state_query_workspaces():
         db_path = get_db_path(ws)
         if not db_path.exists():
@@ -1918,6 +1921,12 @@ def ensure_read_indexes() -> None:
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ts_type ON events(ts, type)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_events_prompt ON events(session_id) "
                              "WHERE type = 'prompt'")
+                conn.commit()
+                # Its WHERE must stay the text of _ENFORCED_SQL, or SQLite ignores it;
+                # a changed predicate needs a new index name.
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_enforced "
+                             "ON findings(session_id, event_index, finding_id) "
+                             "WHERE " + _ENFORCED_SQL.replace("f.", ""))
                 conn.commit()
             finally:
                 conn.close()
@@ -2025,6 +2034,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
     live_events_raw: List[Dict[str, Any]] = []
     top_users_acc: Dict[str, Dict[str, Any]] = {}
     severity_breakdown: Counter = Counter()
+    last_event_ts = ""
 
     for ws in workspaces:
         db_path = get_db_path(ws)
@@ -2032,6 +2042,9 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
         if conn is None:
             continue
         try:
+            row = conn.execute("SELECT MAX(ts) FROM events").fetchone()
+            last_event_ts = max(last_event_ts, row[0] or "")
+
             # ── KPIs ──────────────────────────────────────────────────────
             row = conn.execute(
                 f"SELECT COUNT(*) FROM sessions s "  # nosec B608
@@ -2381,6 +2394,8 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             "to": now_utc.isoformat(),
             "hours": hours,
         },
+        # Newest screened call, for the page's live dot.
+        "lastEventAbs": _absolute_time_store(last_event_ts),
         "kpis": {
             "activeSessions": active_sessions,
             "toolCallsInspected24h": tool_calls_24h,
