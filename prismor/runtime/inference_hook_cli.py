@@ -26,7 +26,7 @@ from prismor.runtime.inference_hook import (
     signature_headers,
 )
 
-SAMPLES = ("clean", "pci", "secret", "injection", "config-test")
+SAMPLES = ("clean", "pci", "secret", "injection", "tool-call", "config-test")
 
 
 def _load_frame(path: str) -> Dict[str, Any]:
@@ -128,7 +128,7 @@ def cmd_test(
     if frame_path:
         frames.append((Path(frame_path).name, _load_frame(frame_path)))
     else:
-        wanted = samples or ["clean", "pci", "secret", "injection"]
+        wanted = samples or ["clean", "pci", "secret", "injection", "tool-call"]
         if wanted == ["all"]:
             wanted = list(SAMPLES)
         for kind in wanted:
@@ -137,7 +137,8 @@ def cmd_test(
             frames.append((kind, sample_frame(kind, tenant_id=tenant, application=application)))
 
     # Expected outcomes for the built-in samples so `--expect` / CI can assert.
-    expected = {"clean": "allow", "config-test": "allow", "pci": "deny", "secret": "deny", "injection": "deny"}
+    expected = {"clean": "allow", "config-test": "allow", "pci": "deny", "secret": "deny", "injection": "deny",
+                "tool-call": "deny"}
 
     if not as_json:
         target = url or "in-process (no --url)"

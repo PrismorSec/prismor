@@ -48,6 +48,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from prismor.runtime.http_gate import browser_gate
 from prismor.runtime.inference_hook import (
     AGENT_ID,
+    EVENT_FILE,
+    EVENT_TOOL_CALL,
     ChannelConfig,
     ConfigError,
     Frame,
@@ -209,6 +211,7 @@ class InferenceHookHandler(BaseHTTPRequestHandler):
     pool: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=16)
     cache: _VerdictCache = _VerdictCache()
     _bootstrap_warned = False
+    _file_warned = False
     verbose: bool = False
 
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
@@ -339,6 +342,14 @@ class InferenceHookHandler(BaseHTTPRequestHandler):
                 "(--signing-secret / PRISMOR_INFERENCE_HOOK_SECRET / config) before enforcing.\n"
             )
 
+        if frame.type == EVENT_FILE and not InferenceHookHandler._file_warned:
+            InferenceHookHandler._file_warned = True
+            sys.stderr.write(
+                "[prismor] inference-hook: received a file check. Prismor does not inspect files on "
+                "this channel yet, so every file is allowed. Turn off 'Check files' in claude.ai, or "
+                "do not count it as a control.\n"
+            )
+
         # Idempotency: Anthropic's one retry reuses webhook-id and the body.
         webhook_id = self.headers.get("webhook-id") or frame.request_id
         cached = self.cache.get(webhook_id)
@@ -367,12 +378,13 @@ class InferenceHookHandler(BaseHTTPRequestHandler):
         wire = verdict.to_wire(org_id=frame.tenant_id, footer=cfg.deny_footer)
         wire["prismor"]["auth"] = method
         wire["prismor"]["application"] = frame.application or None
+        wire["prismor"]["event"] = frame.type
         self.cache.put(webhook_id, wire)
         self._send_json(wire)
 
         if self.verbose:
             sys.stderr.write(
-                f"[prismor] inference-hook: {verdict.action:5s} basis={verdict.basis} "
+                f"[prismor] inference-hook: {verdict.action:5s} event={frame.type} basis={verdict.basis} "
                 f"app={frame.application or '-'} tenant={frame.tenant_id or '-'} "
                 f"actor={frame.actor_email or frame.actor_id or '-'} events={verdict.events_evaluated} "
                 f"ms={verdict.eval_ms} ref={verdict.reference_id}\n"
@@ -399,11 +411,12 @@ def _record_receipt(verdict: TurnVerdict, *, frame: Frame, cfg: ChannelConfig, w
             return
         event = {
             "type": "prompt",
-            "agent_event": "UserPromptSubmit",
+            "agent_event": "PreToolUse" if frame.type == EVENT_TOOL_CALL else "UserPromptSubmit",
             "session_id": frame.session_id,
             "metadata": {
                 "channel": "inference_hook",
                 "protocol": "claude-inference-hooks",
+                "hook_event": frame.type,
                 "org_id": frame.tenant_id or None,
                 "application": frame.application or None,
                 "model": frame.model or None,

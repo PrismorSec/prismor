@@ -101,13 +101,25 @@ prismor inference-hook test --url https://hooks.example.com/v1/inference-hook \
                -> Blocked by your organization's security policy: this request contains payment-card or personal data ... [pii-exposure]
   secret        DENY   inference-hook-credential-in-transcript · auth=signature · 63ms
   injection     DENY   prompt-injection · auth=signature · 256ms
+  tool-call     DENY   secret-file-shell-read · auth=signature · 173ms
   config-test   ALLOW  auth=signature · 66ms
 ```
 
 and that forgeries are refused: `prismor inference-hook test --url … --unsigned`
 must print `HTTP 401`.
 
-### 4. Roll out
+### 4. Turn on tool call checks
+
+In the same Claude settings page, turn on **Validate tool calls**. Anthropic then
+also sends the tool calls Claude proposes, before any of them runs, and Prismor
+judges them with the rules it uses for a hooked agent. Without it, a call is
+only seen in the next prompt, after it has run.
+
+Leave **Check files** (beta) off, or do not count it as a control: Prismor does
+not inspect uploaded files on this channel yet and allows every one. The server
+logs a warning the first time it receives one.
+
+### 5. Roll out
 
 Back in Claude's Inference hooks page: set **Failure handling** (fail closed
 recommended), the **verdict timeout** (5 s default; Prismor answers in tens of
@@ -159,7 +171,7 @@ Prismor implements Anthropic's
 verbatim. The parts that matter operationally:
 
 **Request** — `POST <your URL>`, `Content-Type: application/json`,
-`User-Agent: anthropic-dlp/1`, body up to 10 MB, one event type today:
+`User-Agent: anthropic-dlp/1`, body up to 10 MB in practice. A prompt frame:
 
 ```jsonc
 {
@@ -190,6 +202,21 @@ and ignores unknown top-level fields, `metadata` keys, `actor` kinds, `source`
 values, and block types — an unrecognised **event `type`** gets `allow` (the
 contract's requirement; an error status would count toward Anthropic's circuit
 breaker).
+
+A **tool call frame** (`"type": "tool_call"`) has the same top-level fields, but
+`messages` holds only the assistant message Claude just produced. Prismor judges
+each `tool_use` block in it:
+
+- Tool names differ between Claude products, so `bash`, `bash_code_execution` or
+  a call with no name is judged as a shell when it carries a command.
+- A connector tool (`tool_info.type` is `third_party`) is judged as
+  `mcp__<toolset>__<tool>`, so rules about that server apply.
+- The credential screen reads every argument, whatever the tool.
+- One verdict covers the frame: one denied call stops all of them.
+- A call Prismor cannot read gets the fail posture (deny by default).
+
+The frame has no earlier messages, so a rule that depends on something read
+earlier in the chat does not apply here. The prompt frame before it covers that.
 
 **Verdict** — always HTTP `200`:
 
@@ -227,7 +254,7 @@ doubles as a conformance check for any other implementation.
 same `webhook-id`. Prismor answers a repeat from a small cache rather than
 re-evaluating (and re-logging) the turn.
 
-**Source IPs** — Anthropic calls from `160.79.106.0/24`. Allowlisting it narrows
+**Source IPs** — Anthropic calls from `160.79.104.0/21` and `153.61.216.0/21`. Allowlisting them narrows
 exposure but is not a substitute for the signature check.
 
 ---
@@ -364,8 +391,9 @@ non-repudiation than the local channel, left visible rather than papered over.
 ## Limits (Anthropic's, today)
 
 Verdicts are allow/deny — no redaction or rewriting. Attachments arrive as
-extracted text (image-only content is not inspected). Only prompt-side events
-today; response-side is planned. Voice mode is not covered. Ancillary requests
+extracted text (image-only content is not inspected). Claude's own replies are
+seen in the next prompt, not before they are shown. Some tool calls are left out
+of tool call frames; see Anthropic's overview. Voice mode is not covered. Ancillary requests
 (title generation) are not sent. Platform (API) organisations are out of scope.
 
 ## See also
