@@ -44,6 +44,7 @@ SELECT e.id, e.ts, e.session_id, e.type, e.agent_event,
 FROM events e INDEXED BY idx_events_ts
 WHERE e.ts >= ? AND e.id > ? AND e.type != 'supply_chain'
 """
+_ACTIVE_SQL = "SELECT DISTINCT session_id FROM events INDEXED BY idx_events_ts WHERE ts >= ? AND type != 'supply_chain'"
 # Same columns for whole sessions. The unary + keeps SQLite off the ts index.
 _SESSION_ROWS_SQL = _ROWS_SQL.split("FROM events")[0] + """FROM events e
 WHERE e.session_id IN (SELECT value FROM json_each(?)) AND +e.ts >= ? AND e.type != 'supply_chain'
@@ -94,12 +95,14 @@ def _refresh(db, idx: Dict[str, Any]) -> bool:
         conn.execute("BEGIN")  # every read below sees the same store
         sids_held = idx["sids"]
         first_recent = sids_held is not None and not idx["last_id"]
-        new = conn.execute(_ROWS_SQL, (_cutoff(RECENT_DAYS if first_recent else MAX_DAYS), idx["last_id"])).fetchall()
+        # The first recent read needs only to know which sessions to bring in.
+        new = [] if first_recent else conn.execute(_ROWS_SQL, (_cutoff(MAX_DAYS), idx["last_id"])).fetchall()
         fresh = ""
         if sids_held is not None:
             # A result pairs with the oldest open call of its session, which can be
             # older than the recent window. So a session comes in whole or not at all.
-            joined = {r["session_id"] for r in new} - sids_held
+            joined = ({r[0] for r in conn.execute(_ACTIVE_SQL, (_cutoff(RECENT_DAYS),))} if first_recent
+                      else {r["session_id"] for r in new} - sids_held)
             if joined:
                 fresh = json.dumps(sorted(joined))
                 new = [r for r in new if r["session_id"] not in joined]
