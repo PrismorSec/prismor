@@ -19,7 +19,7 @@ from urllib.parse import unquote, urlparse
 
 from prismor.runtime import perf as _perf
 from prismor.runtime.command_facts import FACT_RULES, expanded, fill, parse_python, rule_hits
-from prismor.runtime.egress import EgressPolicy, _expand_shell_vars, _substitute_vars
+from prismor.runtime.egress import EgressPolicy, _expand_shell_vars, _fill_literal_vars, _substitute_vars
 from prismor.runtime.data_boundary import DataBoundaryPolicy
 from prismor.runtime.pii import PiiSettings, screen_event as _screen_pii
 
@@ -2924,7 +2924,6 @@ class PolicyEngine:
                     # statement alone has lost what proved that.
                     if (context_inert or respelled) and _floor_rule(rule.id, rule):
                         from prismor.runtime.egress import _only_prismor_dry_runs
-                        from prismor.runtime.shell_context import statements
                         _rest = list(_raw_command)
                         for m in () if respelled else rule.patterns.finditer(_raw_command):
                             for k in range(m.start(), m.end()):
@@ -2932,7 +2931,8 @@ class PolicyEngine:
                                     _rest[k] = " "
                         _hits = [
                             (text, m)
-                            for st in statements("".join(_rest), not _local_jurisdiction(rule.id))
+                            for st in _filled_statements(
+                                "".join(_rest), not _local_jurisdiction(rule.id), _raw_command)
                             if not _only_prismor_dry_runs(st)
                             for text in (st, _dequote_shell(st)) if text
                             for m in rule.patterns.finditer(text)
@@ -5648,12 +5648,21 @@ def _dequoted_hit(patterns: "re.Pattern[str]", dequoted: str, raw: str) -> bool:
     return respell and patterns.search(_join_py_programs(raw)) is not None
 
 
-def _statement_spellings(command: str, remote: bool) -> List[str]:
-    """The simple commands of ``command`` one per line (shell_context.statements),
-    plain and with the engine's own rewrites."""
+def _filled_statements(command: str, remote: bool, assigned_in: str = "") -> List[str]:
+    """The simple commands of ``command`` (shell_context.statements), as written
+    and with its own variables filled in: ``D=/; rm -rf $D; ls`` runs ``rm -rf /``."""
     from prismor.runtime.shell_context import statements
-    view = "\n".join(statements(command, remote))
-    return list(dict.fromkeys(v for v in (view, _equate_shell(view), _dequote_shell(view)) if v))
+    filled = _fill_literal_vars(command, assigned_in)
+    return list(dict.fromkeys(statements(command, remote) + (statements(filled, remote) if filled else [])))
+
+
+def _statement_spellings(command: str, remote: bool) -> List[str]:
+    """The simple commands of ``command`` one per line, plain and with the
+    engine's own rewrites. As written and filled in are separate texts: some
+    patterns span lines, and joined, the last command would seem to run first."""
+    from prismor.runtime.shell_context import statements
+    views = ["\n".join(statements(c, remote)) for c in (command, _fill_literal_vars(command)) if c]
+    return list(dict.fromkeys(v for view in views for v in (view, _equate_shell(view), _dequote_shell(view)) if v))
 
 
 def _floor_rule(rule_id: str, rule: Optional["CompiledRule"]) -> bool:

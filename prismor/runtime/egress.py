@@ -398,6 +398,7 @@ _SHELL_ASSIGN = re.compile(
     r"(?:^|[\s;&|(])(?:export\s+|local\s+|declare\s+(?:-\S+\s+)*)?([A-Za-z_][A-Za-z0-9_]*)="
     r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|<>()`]*)"
 )
+_SHELL_SYNTAX = re.compile(r"[;|&<>()`\n'\"\\#]")
 _SHELL_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 
 
@@ -453,6 +454,20 @@ def _expand_command_vars(cmd: str) -> Tuple[str, int]:
 def _expand_shell_vars(cmd: str) -> str:
     """``CMD=rm; DIR=/; $CMD -rf $DIR`` with the variables substituted, or ""."""
     out = _expand_command_vars(cmd)[0]
+    return out if out != cmd else ""
+
+
+def _fill_literal_vars(cmd: str, assigned_in: str = "") -> str:
+    """``cmd`` with the plain-word variables set in ``assigned_in`` (default:
+    itself) substituted, or "". A value holding shell syntax stays a reference:
+    the shell does not parse it again, so ``m='a; b'; echo $m`` is one command.
+    Nor is ``S=`` in a heredoc no shell reads (a Python script) an assignment."""
+    source = assigned_in or cmd
+    if "<<" in source:
+        from prismor.runtime.shell_context import blank_keep_lines, data_heredoc_spans
+        source = blank_keep_lines(source, data_heredoc_spans(source))
+    values = {m.group(1): m.group(2).strip("\"'") for m in _SHELL_ASSIGN.finditer(source)}
+    out = _substitute_vars(cmd, {k: v for k, v in values.items() if not _SHELL_SYNTAX.search(v)})[0]
     return out if out != cmd else ""
 
 
