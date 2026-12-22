@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+- **A slow judge no longer holds up every other request in `prismor proxy`.** The judge was asked while the proxy held its one-at-a-time evaluation lock, so with a judge that takes 1 second the proxy served 1 request a second however many clients it had. It is now asked first: about 9 a second with 10 clients and 25 with 50. Tag checks, numbering and recording still happen one at a time. A CLI judge still runs one process at a time, and only calls that need an answer from it wait.
+- **Rate-limit and spend checks no longer call the judge.** Prismor's own counters were sent to it as if they were text to screen.
+
 ## [1.93.2] — 2026-12-22
 
 ### Added

@@ -1425,7 +1425,8 @@ class Screen:
         self._threads_lock = threading.Lock()    # not _lock: that one is held through evaluations
         # Serialized for the same reason the MCP gateway serializes: the
         # trifecta TagLedger is order-dependent, and concurrent evaluations
-        # could let the completing half of a forbidden tag pair through.
+        # could let the completing half of a forbidden tag pair through. The
+        # judge is asked before it is taken (runtime.judged_ahead).
         self._lock = threading.Lock()
         self._snapshot_lock = threading.Lock()
         self._writer_stop = threading.Event()
@@ -1436,19 +1437,25 @@ class Screen:
         )
         self._writer.start()
         Screen._all.append(self)
-        self._connections: Any = None
-        self._connections_at = 0.0
+        self._engine: Tuple[Any, float] = (None, 0.0)
         # Content already judged: key -> (finding or None, when to judge again).
         self._verdicts: "OrderedDict[str, Tuple[Optional[Dict[str, Any]], float]]" = OrderedDict()
         self._verdicts_lock = threading.Lock()
 
-    def connections(self) -> Any:
-        """The workspace's agent_connections, re-read every few seconds (~20ms a build)."""
-        if self._connections is None or time.monotonic() - self._connections_at > 5:
+    def _policy(self) -> Any:
+        """The workspace's policy, re-read every few seconds (~20ms a build). For
+        what may be that old; ``evaluate_tool_call`` decides on a fresh one."""
+        engine, at = self._engine
+        if engine is None or time.monotonic() - at > 5:
             from prismor.runtime.policy_engine import PolicyEngine
-            self._connections = PolicyEngine(workspace=self.workspace).agent_connections
-            self._connections_at = time.monotonic()
-        return self._connections
+            from prismor.runtime.runtime import _load_local_decisions
+            engine = PolicyEngine(workspace=self.workspace)
+            _load_local_decisions(engine, self.workspace)
+            self._engine = (engine, time.monotonic())
+        return engine
+
+    def connections(self) -> Any:
+        return self._policy().agent_connections
 
     # -- threads ---------------------------------------------------------
 
@@ -1693,15 +1700,17 @@ class Screen:
         """
         try:
             from prismor.runtime.principal import resolve_subject
-            from prismor.runtime.runtime import evaluate_tool_call
-            with self._lock:
+            from prismor.runtime.runtime import evaluate_tool_call, judged_ahead
+            sid = str(event.get("session_id") or self.session_id)
+            with judged_ahead(self._policy(), event, agent_name=self.agent_name or PROXY_AGENT,
+                              session_id=sid), self._lock:
                 session_seq = self._persist(event)
                 return evaluate_tool_call(
                     event=event,
                     workspace=self.workspace,
                     agent=PROXY_AGENT,
                     mode=self.mode,
-                    session_id=str(event.get("session_id") or self.session_id),
+                    session_id=sid,
                     agent_name=self.agent_name,
                     subject=resolve_subject(subject),
                     persist=False,
@@ -1965,12 +1974,13 @@ class Screen:
         def definition_probe(name: str, text: str) -> Optional[Dict[str, Any]]:
             from prismor.runtime.contract import strongest
             from prismor.runtime.mcp_gateway import _DEFINITION_CATEGORIES
-            from prismor.runtime.runtime import evaluate_tool_call
+            from prismor.runtime.runtime import evaluate_tool_call, judged_ahead
             event = self._base("PreToolUse", subject, session_id, thread)
             event["metadata"].update(meta, tool_name=name)
             event.update(type="skill_manifest", content=text, prompt=text, path=f"llm-tool:{name}")
             # Unrecorded: a clean definition on every start is not an event.
-            with self._lock:
+            with judged_ahead(self._policy(), event,
+                              agent_name=self.agent_name or PROXY_AGENT), self._lock:
                 decision = evaluate_tool_call(
                     event=json.loads(json.dumps(event)), workspace=self.workspace,
                     agent=PROXY_AGENT, mode="enforce", session_id="",

@@ -13,6 +13,7 @@ import re
 import shlex
 import sys
 import unicodedata
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Iterable, Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
@@ -3545,14 +3546,8 @@ class PolicyEngine:
         # Same for bulk scans (the SessionStart skills audit evaluates every
         # installed SKILL.md): with a CLI judge that is hundreds of process
         # spawns before the first prompt.
-        if (
-            self.semantic_guard_config.get("enabled")
-            and not event.get("_script_line")
-            and not event.get("_bulk_scan")
-            # Set on the CLI subagent: it is a Claude Code session too, so
-            # its own hooks would screen the text it was asked to judge.
-            and not os.environ.get("PRISMOR_SEMANTIC_SUBAGENT")
-        ):
+        # A rate or spend report is Prismor's own counters, not text to judge.
+        if rate_context is None and self._judge_applies(event):
             try:
                 with _perf.stage("semantic_judge"):
                     sem_finding = self._run_semantic_layer(event, field_values, index, session_id)
@@ -4164,14 +4159,36 @@ class PolicyEngine:
             return None
         return self._semantic_guard
 
-    def _run_semantic_layer(
-        self,
-        event: Dict[str, Any],
-        field_values: Dict[str, str],
-        index: int,
-        session_id: str,
-    ) -> Optional[Dict[str, Any]]:
-        """Run the opt-in semantic guard on text fields. Returns one finding or None."""
+    def _judge_applies(self, event: Dict[str, Any]) -> bool:
+        return bool(
+            self.semantic_guard_config.get("enabled")
+            and not event.get("_script_line")
+            and not event.get("_bulk_scan")
+            # Set on the CLI subagent: it is a Claude Code session too, so
+            # its own hooks would screen the text it was asked to judge.
+            and not os.environ.get("PRISMOR_SEMANTIC_SUBAGENT")
+        )
+
+    def judge_ahead(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        """The judge's answer for ``event``, keyed for ``JUDGED_AHEAD``. Empty
+        when no model would be asked. See ``runtime.judged_ahead``."""
+        guard = self._get_semantic_guard() if self._judge_applies(event) else None
+        if guard is None or getattr(guard, "mode", "") in ("heuristic", "heuristic_only"):
+            return {}
+        from prismor.runtime.semantic_guard_v2 import ONE_CLI
+        token = ONE_CLI.set(True)
+        try:
+            answer = self._judge(event, _extract_fields(event))
+        finally:
+            ONE_CLI.reset(token)
+        return {self._judge_key(event, answer[0]): answer[1]} if answer else {}
+
+    def _judge_key(self, event: Dict[str, Any], text: str) -> str:
+        return json.dumps([text, _is_pre_action_event(event), self.semantic_guard_config],
+                          sort_keys=True, default=str)
+
+    def _judge(self, event: Dict[str, Any], field_values: Dict[str, str]) -> Optional[Tuple[str, Any]]:
+        """``(text, verdict)`` for the event, or None when there is nothing to judge."""
         guard = self._get_semantic_guard()
         if guard is None:
             return None
@@ -4186,6 +4203,11 @@ class PolicyEngine:
         text = _semantic_text(event, field_values)
         if len(text) < 12:  # too short to be a meaningful semantic attack
             return None
+        ahead = JUDGED_AHEAD.get()
+        if ahead:
+            answer = ahead.get(self._judge_key(event, text))
+            if answer is not None:
+                return text, answer
 
         # Policy wins; PRISMOR_SEMANTIC_BUDGET_MS is the operator's default for a
         # surface that has a deadline of its own (`prismor proxy --judge-budget-ms`
@@ -4210,6 +4232,21 @@ class PolicyEngine:
                              or os.environ.get("PRISMOR_SEMANTIC_POST_TOOL_BUDGET_MS") or 1500) / 1000
                 limits = [b for b in (budget if budget > 0 else None, post, window) if b is not None]
                 result = _analyze_within(guard, text, min(limits))
+        return text, result
+
+    def _run_semantic_layer(
+        self,
+        event: Dict[str, Any],
+        field_values: Dict[str, str],
+        index: int,
+        session_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Run the opt-in semantic guard on text fields. Returns one finding or None."""
+        answer = self._judge(event, field_values)
+        if answer is None:
+            return None
+        text, result = answer
+        cfg = self.semantic_guard_config
         # SemanticGuardV2 returns HybridRisk; v1 returns SemanticRisk directly.
         risk = getattr(result, "final", result)
         if str(getattr(risk, "reason", "")).startswith(("[LLM fallback]", "[LLM skipped]")):
@@ -6625,6 +6662,9 @@ def _instruction_file(path: str) -> bool:
 _HOOK_RESERVE_S = 1.5
 # A CLI judge spawns a process that answers in 4-20s: under this it cannot answer.
 _CLI_MIN_S = 3.0
+# Verdicts this call already has (PolicyEngine.judge_ahead), so the evaluation
+# does not ask again. A timeout is a verdict too: asking again would wait again.
+JUDGED_AHEAD: "ContextVar[Optional[Dict[str, Any]]]" = ContextVar("prismor_judged_ahead", default=None)
 
 
 def _judge_window() -> Optional[float]:
