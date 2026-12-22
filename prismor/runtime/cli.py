@@ -7769,6 +7769,10 @@ def _allow_cmd(args, workspace: Path) -> int:
     window = f" until {entry['expires']}" if entry.get("expires") else ""
     print(f"Added {entry['id']}{window} — {rule_id} will not block what matches:")
     print(f"  {pattern}")
+    from prismor.runtime.policy_engine import _floor_rule
+    if _floor_rule(rule_id, next((r for r in engine.rules if r.id == rule_id), None)):
+        print("This is a floor rule, so the pattern counts only if it is the whole command or the "
+              "whole script line. Part of one is ignored.")
     if _whole_call:
         print("\nRetry the approved call in the same session. Other policy rules still apply.")
     else:

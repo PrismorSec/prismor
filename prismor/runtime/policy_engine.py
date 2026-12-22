@@ -4803,6 +4803,8 @@ class PolicyEngine:
             seen = set()
         cd_bases = _extract_cd_targets(command)
         root = self._script_root(event)
+        # ``command`` may carry a second spelling of itself (_normalize_command).
+        as_typed = str(event.get("command") or "")
         for n, raw_path in enumerate(_extract_invoked_scripts(command)):
             real = self._resolve_script_in_workspace(raw_path, cd_bases, root)
             if real is None:
@@ -4880,6 +4882,7 @@ class PolicyEngine:
                     "viaScript": rel,
                 })
 
+            prose_free = _UNREAD
             for lineno, line in lines:
                 synthetic = {
                     "type": "shell",
@@ -4900,6 +4903,20 @@ class PolicyEngine:
                     rule_id = str(f.get("ruleId", ""))
                     if rule_id in seen_rules:
                         continue
+                    if rule_id == "prismor-self-edit" and not f.get("viaScript"):
+                        # Its patterns read a backtick as a command, and in a
+                        # Python docstring it is Markdown. Before seen_rules,
+                        # so a mention can't hide a real command further down.
+                        if prose_free is _UNREAD:
+                            blanked = (blank_prose(body, real.name) if not size_truncated
+                                       and runs_as_python(as_typed, raw_path, root) else None)
+                            prose_free = None if blanked is None else dict(_executable_lines(blanked)[0])
+                        if prose_free is not None and not any(
+                            g.get("ruleId") == rule_id for g in self.evaluate(
+                                {**synthetic, "command": prose_free.get(lineno, ""),
+                                 "_script_depth": _MAX_SCRIPT_DEPTH}, index, session_id, subject)
+                        ):
+                            continue
                     seen_rules.add(rule_id)
                     # Provenance: the match is in a script the command runs,
                     # not in the command text itself. A finding bubbling up
@@ -6107,6 +6124,7 @@ def _join_shell_lines(cmd: str) -> str:
 # as its basename. Only the word in command position is rewritten, so an
 # argument path (`rm /etc/passwd`) stays intact for the path rules.
 # Derived from exec_targets.COMMAND_WRAPPERS so wrapper lists stay in sync.
+from prismor.runtime.py_prose import blank_prose, runs_as_python
 from prismor.runtime.exec_targets import (
     build_lead_wrapper_pattern as _build_lead_wrapper_pattern,
     is_python_stdin_data as _is_python_stdin_data,
@@ -6167,6 +6185,7 @@ _MAX_SCRIPTS_PER_COMMAND = 4
 # the shared already-scanned set caps total work and makes a mutual-recursion
 # cycle (a.sh -> b.sh -> a.sh) terminate.
 _MAX_SCRIPT_DEPTH = 2
+_UNREAD: Any = object()  # a script's prose-free lines, not worked out yet
 _MAX_TOTAL_SCRIPTS = 8
 
 # (A) interpreter followed by a path operand: `bash x.sh`, `python3 -u a.py`,

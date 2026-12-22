@@ -842,8 +842,15 @@ def antigravity_cloak_finding(event: Dict[str, Any], session_id: str) -> Optiona
     return finding
 
 
-def _resolved_command_block(argv: List[str]) -> Optional[str]:
-    """Screen the command after placeholders are filled in.
+def _cloak_run_workspace() -> Path:
+    """The workspace `prismor allow` writes to when run from this folder."""
+    from prismor.runtime.store import infer_default_workspace
+    named = os.environ.get("PRISMOR_WORKSPACE")
+    return Path(named).resolve() if named else infer_default_workspace(Path.cwd())
+
+
+def _command_finding(argv: List[str]) -> Optional[Dict[str, Any]]:
+    """The finding that refuses this command, or None.
 
     The hook only sees the placeholder text. The resolved argv is what
     actually runs, so it has to meet the same policy.
@@ -852,17 +859,56 @@ def _resolved_command_block(argv: List[str]) -> Optional[str]:
     from prismor.runtime.policy_engine import PolicyEngine
 
     command = shlex.join(argv)
-    findings = PolicyEngine(workspace=Path.cwd()).evaluate(
+    engine = PolicyEngine(workspace=_cloak_run_workspace())
+    # Its policy is loaded. The command runs here, so its scripts are found here.
+    engine.workspace = Path.cwd()
+    findings = engine.evaluate(
         {"type": "shell", "command": command}, index=0
     )
     # The secrets are meant to be in the resolved argv, so a secret rule fires
     # on every `cloak run curl -H "Authorization: ..."`. The hook already ran
     # those rules on the placeholder text; here only the action matters.
     findings = [f for f in findings if f.get("category") != "secret_exfiltration"]
-    hit = should_block(findings, {"type": "shell", "agent_event": "PreToolUse"})
-    if hit is None:
-        return None
-    return str(hit.get("ruleId") or "blocked")
+    return should_block(findings, {"type": "shell", "agent_event": "PreToolUse"})
+
+
+def _resolved_command_block(argv: List[str]) -> Optional[str]:
+    """The id of the rule that refuses this resolved command, or None."""
+    hit = _command_finding(argv)
+    return None if hit is None else str(hit.get("ruleId") or "blocked")
+
+
+def _refusal_help(rule_id: str, argv: List[str], secrets: Dict[str, str]) -> str:
+    """What the rule matched and how to unblock it, for the terminal.
+
+    ``argv`` is the command with its placeholders. Evidence from the resolved
+    command is cut and requoted, so scrubbing it could leave part of a secret.
+    """
+    try:
+        from prismor.runtime.canary import agent_view
+        from prismor.runtime.enterprise import identity, workspace_scope
+        from prismor.runtime.unblock import format_unblock
+        hit = _command_finding(argv)
+        if hit is None or hit.get("ruleId") != rule_id:
+            hit = {"ruleId": rule_id}
+            matched = "only matches once the placeholders are filled in, so the text is not shown"
+        else:
+            hit = agent_view(hit)
+            matched = str(hit.get("evidence") or "")
+        workspace = _cloak_run_workspace()
+        steps = format_unblock(
+            # An exception naming a placeholder could never match the real command.
+            {**hit, "evidence": ""} if placeholder_names(str(hit.get("evidence") or "")) else hit,
+            workspace=workspace,
+            org_managed=workspace_scope.is_managed(workspace),
+            enrolled=identity.is_enrolled(),
+        )
+        lines = [str(hit.get("title") or ""), f"Matched: {matched}" if matched else "", steps]
+        from prismor.runtime.tui_format import safe_text
+        text = scrub_text("\n".join(line for line in lines if line), secrets=secrets)
+        return "".join(f"{safe_text(line)}\n" for line in text.split("\n"))
+    except Exception:
+        return ""  # the refusal never depends on its help text
 
 
 def run_decloaked_command(argv: Iterable[str]) -> int:
@@ -917,7 +963,8 @@ def run_decloaked_command(argv: Iterable[str]) -> int:
 
     blocked = _resolved_command_block(resolved)
     if blocked is not None:
-        sys.stderr.write(f"error: prismor cloak run refused: {blocked}\n")
+        sys.stderr.write(f"error: prismor cloak run refused: {blocked}\n"
+                         + _refusal_help(blocked, command_args, secrets))
         return 2
     from prismor.runtime.cloaking.sources import SourceError
     old_term = None
