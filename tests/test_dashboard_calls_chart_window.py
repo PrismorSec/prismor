@@ -51,6 +51,15 @@ const blank = (why) => { NUMS.forEach(id => assert.equal(els[id].textContent, '-
   assert.equal(els.ccTotal.textContent, '100');
   loadCallsChart('30'); const late = calls.pop(); loadCallsChart('30'); calls.pop().ok(good(60)); late.ok(good(1)); await settle();
   assert.equal(els.ccTotal.textContent, '120');
+  assert.equal(els.ccCap.textContent, ''); assert.doesNotMatch(els.ovRateSub.textContent, /last/);
+
+  // The data stops at 30 days: a 90-day window asks for 30 and says so, before and after it loads.
+  loadCallsChart('90'); blank('90 days picked'); const long = calls.pop();
+  assert.match(long.url, /days=30&/); assert.match(long.url, /bucket_hours=12&/);
+  assert.match(els.ccCap.textContent, /last 30 days/);
+  long.ok(good(70)); await settle();
+  assert.match(els.ovRateSub.textContent, /last 30 days/); assert.match(els.ccCap.textContent, /last 30 days/);
+  loadCallsChart('7'); assert.equal(els.ccCap.textContent, '');
 })().catch(e => { process.stdout.write(String(e.stack)); process.exit(1); });
 """
 

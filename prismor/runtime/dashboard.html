@@ -4192,7 +4192,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
       </div>
     </div>
     <div class="ref-card ref-chart">
-      <div class="ref-card-h"><span class="ref-title">Tool calls</span><span class="ref-sub">Agent activity &middot; <span id="hintActivity">last 7 days</span></span><button class="ref-more" title="Open logs" aria-label="Open logs" onclick="document.querySelector('.tab-btn[data-tab=&quot;logs&quot;]')?.click()">&middot;&middot;&middot;</button></div>
+      <div class="ref-card-h"><span class="ref-title">Tool calls</span><span class="ref-sub">Agent activity &middot; <span id="hintActivity">last 7 days</span><span id="ccCap"></span></span><button class="ref-more" title="Open logs" aria-label="Open logs" onclick="document.querySelector('.tab-btn[data-tab=&quot;logs&quot;]')?.click()">&middot;&middot;&middot;</button></div>
       <div id="callsChart" class="cc"><div class="empty">Loading…</div></div>
       <div class="cc-legend">
         <span class="cc-total">Total <b id="ccTotal">-</b></span>
@@ -9432,7 +9432,8 @@ function ovExportCsv() {
 }
 // Fine stacked bars (allowed, flagged, asked, blocked) with a hover tooltip.
 const CC_SERIES = [['allowed', 'Allowed', 'sw-a'], ['flagged', 'Flagged', 'sw-f'], ['asked', 'Asked', 'sw-q'], ['blocked', 'Blocked', 'sw-b']];
-let _ccReq = 0, _ccDays = 0;
+const CC_MAX_DAYS = 30;  // MAX_DAYS in logs.py
+let _ccReq = 0, _ccDays = 0, _ccCapped = false;
 // A message in place of the chart. The totals and Allow rate come from the same request, so they go too.
 function blankCallsChart(html, rateNote) {
   clearTimeout(window._ccT); window._ccPts = null; _ccDays = 0;  // or a resize redraws the old bars
@@ -9442,21 +9443,24 @@ function blankCallsChart(html, rateNote) {
   set('ovRateSub', rateNote);
 }
 async function loadCallsChart(days) {
-  const n = Math.max(1, parseInt(days, 10) || 7), req = ++_ccReq;
-  if (_ccDays !== n) blankCallsChart('Loading…', ' ');
+  const picked = Math.max(1, parseInt(days, 10) || 7), n = Math.min(picked, CC_MAX_DAYS), req = ++_ccReq;
+  // The page says 90 days but this data stops at 30: say so on the chart and under Allow rate.
+  _ccCapped = picked > n;
+  const cap = document.getElementById('ccCap'); if (cap) cap.textContent = _ccCapped ? ' · chart covers the last ' + n + ' days' : '';
+  if (_ccDays !== picked) blankCallsChart('Loading…', ' ');
   const bh = Math.max(1, Math.round(n * 24 / 60));
   try {
     // fit=1: when the calls are bunched into a few bars, the server zooms the chart to when they happened.
     const d = await apiFetch('/api/logs?days=' + n + '&limit=1&bucket_hours=' + bh + '&fit=1', { timeoutMs: 30000 });
     if (req !== _ccReq) return;  // the window changed while this one was loading
     renderCallsChart(d.histogram || [], bh, d.fitSeconds || 0);
-    _ccDays = n;
+    _ccDays = picked;
   } catch (e) {
     if (req !== _ccReq) return;
     console.error('[prismor] calls chart:', e);
     // No stand-in from /api/stats: its daily series is always 30 days and counts events, not calls.
     blankCallsChart('Could not load tool calls: ' + safe(e.name === 'AbortError' ? 'the server took too long to answer.' : e.message)
-      + ' <a class="link" onclick="loadCallsChart(' + n + ')">Try again</a>', 'unavailable');
+      + ' <a class="link" onclick="loadCallsChart(' + picked + ')">Try again</a>', 'unavailable');
   }
 }
 let _ccW = 0;
@@ -9502,7 +9506,7 @@ function renderCallsChart(pts, bh, fitSec) {
   const sum = f => pts.reduce((a, p) => a + (p[f] || 0), 0), set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = fmtNum(v); };
   set('ccPass', sum('allowed')); set('ccFlag', sum('flagged')); set('ccAsk', sum('asked')); set('ccBlock', sum('blocked')); set('ccTotal', pts.reduce((a, p) => a + tot(p), 0));
   const all = pts.reduce((a, p) => a + tot(p), 0), rate = document.getElementById('kpiRate');
-  const rs = document.getElementById('ovRateSub'); if (rs) rs.textContent = all ? fmtNum(sum('allowed')) + ' allowed of ' + fmtNum(all) : ' ';
+  const rs = document.getElementById('ovRateSub'); if (rs) rs.textContent = all ? fmtNum(sum('allowed')) + ' allowed of ' + fmtNum(all) + (_ccCapped ? ', last ' + CC_MAX_DAYS + ' days' : '') : ' ';
   if (rate) rate.textContent = all ? (Math.round((1 - sum('blocked') / all) * 1000) / 10).toFixed(1) : '-';
 }
 function updateSessHeaders(){
