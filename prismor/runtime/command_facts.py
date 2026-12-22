@@ -702,8 +702,10 @@ def _started_commands(source: str) -> Iterator[str]:
 
 def rule_hits(command: str) -> Dict[str, str]:
     """Built-in rule id -> the statement of ``command`` that performs its act."""
+    from prismor.runtime.egress import _fill_literal_vars
     hits: Dict[str, str] = {}
-    for text in dict.fromkeys(t for t in (command, expanded(command)) if t):
+    # The last spelling also fills in `bash -c '... $X'`, which expanded() keeps.
+    for text in dict.fromkeys(t for t in (command, expanded(command), _fill_literal_vars(command)) if t):
         if not _WORTH_IT.search(text):
             continue
         for stages in _pipelines(text):
