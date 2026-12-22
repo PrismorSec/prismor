@@ -106,7 +106,8 @@ def _record(status: str, now: Any, *, tool: str, agent: str, session_id: str,
             _audit.append_approval_record(
                 status=status, tool=tool, agent=agent, session_id=session_id,
                 resource=resource, rules=[rule] if rule else [],
-                reason=f"{status.replace('_', ' ')}: {reason}", approval_id=approval_id)
+                reason=f"{status.replace('_', ' ')}: {reason}", approval_id=approval_id,
+                subject=getattr(now, "subject", None))
     except Exception:
         pass
     report = getattr(decision, "on_refused", None)
