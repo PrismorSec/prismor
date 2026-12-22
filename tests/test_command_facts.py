@@ -230,6 +230,6 @@ def test_hostile_input_is_quick_and_silent():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         for cmd in big:
-            start = time.perf_counter()
+            start = time.process_time()
             rule_hits(cmd)
-            assert time.perf_counter() - start < 3, cmd[:60]
+            assert time.process_time() - start < 3, cmd[:60]
