@@ -126,12 +126,14 @@ itself (`--provider anthropic` or `gemini` for those); the defaults are
 `OPENAI_BASE_URL` and `OPENAI_API_KEY`.
 
 It needs a machine enrolled with `prismor enroll` whose owner is an org admin,
-the same role the console asks for. An agent key can't create other keys.
+the same role the console asks for. A machine enrolled with a fleet token can't do
+this, and an agent key can't create other keys.
 
 ## Limits
 
 - The proxy's idle timeout is 15 minutes, so a single streamed response can't
   run longer than that.
 - An agent key's revocation reaches the proxy within 60 seconds.
+- A request body can be up to 5 MB (32 MB on a self-run proxy).
 - Bedrock and Vertex upstreams, which need cloud credentials rather than an API
   key, are only available on a self-run proxy.

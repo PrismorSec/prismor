@@ -61,8 +61,7 @@ agent.run("Look up order 4417")
 > call is checked and logged, but nothing is refused.
 
 A denied call returns `⛔ Prismor blocked this tool call: ...` as the tool
-output; pass `raise_on_block=True` to raise `PrismorBlocked` instead. Managed
-(sub)agents are not tools: call `guard_agent` on each of them.
+output; pass `raise_on_block=True` to raise `PrismorBlocked` instead. `guard_agent` also guards the tools of the agent's `managed_agents`, recursively.
 
 ## Per-user control
 

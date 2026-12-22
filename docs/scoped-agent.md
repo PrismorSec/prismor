@@ -1,7 +1,6 @@
 # Scoped Agent (Session-Scoped Rules)
 
-The scoped agent **synthesizes a minimal, task-specific rule set at the start of
-each session** from the user's first prompt, and enforces it for that session
+The scoped agent **synthesizes a minimal, task-specific rule set for each session** from the user's prompts, and enforces it for that session
 only. If the task is "fix the failing test in `auth/`", the agent has no business
 running `curl | bash` or writing outside the repo — scoped rules encode that
 expectation automatically, without you writing a policy by hand.
@@ -70,7 +69,7 @@ broad base policy would have let through.
 ```
 Base policy:    must allow everything you ever do  →  necessarily broad
 Scoped rules:   allow only THIS task               →  tight, per-session
-Injection that pivots off-task  ──►  outside the scope  ──►  blocked
+Injection that pivots off-task  ──►  outside the scope  ──►  asks you, or refused where the agent can't ask
 ```
 
 ---
@@ -88,7 +87,7 @@ prismor scope show <id>          # `latest` or a unique id prefix also works
 # Hand-edit a session's scoped rules in $EDITOR
 prismor scope edit <id>          # after a hand edit, Prismor stops auto-widening that session
 
-# Drop a session's scoped rules
+# Stop scoping a session (every tool allowed for the rest of it)
 prismor scope clear <id>
 ```
 
@@ -100,9 +99,7 @@ even when hooks are installed with `--mode observe`. Uninstalling hooks or
 switching to observe mode will not lift a scoped denial; `prismor scope clear
 <id>` is the lever.
 
-There is no bulk-clear: each session is cleared by id. If a session was scoped
-before you ran `scope clear`, the cleanest fix is usually to start a fresh
-session rather than chase the existing one's cached state.
+There is no bulk-clear: each session is cleared by id. Clearing allows every tool for that session and turns auto-scoping off until it ends.
 
 Anywhere a session id is accepted you can pass `latest` (the most recently
 updated scoped session) or any unique prefix of the id.

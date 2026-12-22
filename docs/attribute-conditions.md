@@ -219,7 +219,7 @@ rules:
     when: "not (is_owner or is_finance)"
 ```
 
-A named condition reads the same five roots as `when:`. It cannot refer to
+A named condition reads the same roots as `when:`. It cannot refer to
 other names, so there are no cycles. Names merge per name across policy layers:
 the signed org policy can redefine `is_finance` without erasing a project's
 other names. A missing attribute inside a named condition fails toward

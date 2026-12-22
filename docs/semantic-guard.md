@@ -12,18 +12,20 @@ Every flagged event passes through a two-stage pipeline:
 ```mermaid
 flowchart TD
     EV["Any event<br/>(prompt, tool output, shell command, file content…)"] --> PRE["Heuristic pre-screen (always runs)<br/>35+ weighted signal patterns, &lt;1 ms, no network"]
-    PRE -->|"score &lt; 0.30"| ALLOW1["Allow (no LLM call)"]
-    PRE -->|"score ≥ 0.75"| BLOCK1["Block (no LLM call)"]
-    PRE -->|"0.30 ≤ score &lt; 0.75"| LLM["Local LLM subagent (uncertain zone only)<br/>Claude Code CLI — no API key, uses your session"]
+    PRE -->|"score &lt; 0.30, CLI judge"| ALLOW1["Allow (no LLM call)"]
+    PRE -->|"no judge configured"| HEUR["Heuristics decide:<br/>warn at 0.45, block at 0.85"]
+    PRE -->|"score ≥ 0.30, or every text<br/>with a fast judge"| LLM["LLM judge<br/>API model, hosted judge, or a CLI login"]
     LLM --> MERGE["Judge verdict wins (either way)"]
     MERGE -->|"score &lt; 0.45"| ALLOW2["Allow"]
     MERGE -->|"0.45 ≤ score &lt; 0.75"| WARN["Warn (finding emitted)"]
     MERGE -->|"score ≥ 0.75"| BLOCK2["Block (finding emitted)"]
 ```
 
-The LLM is only called for the uncertain zone — roughly 1–2% of events in
-production workloads (measured on live traffic outside the repo; no in-repo
-corpus reproduces it). The rest is handled in under a millisecond.
+A CLI judge is only asked about text scoring 0.30 or more, roughly 1–2% of
+events in production workloads (measured on live traffic outside the repo; no
+in-repo corpus reproduces it). An `api`, `prismor` or `typesafe` judge sees
+[every ingested text](#judging-every-ingested-text). With no judge, everything is
+handled in under a millisecond.
 
 "Any event" includes what a tool hands back: on a post-tool hook the file body,
 command output, or fetched page is screened alongside the arguments, which is
@@ -120,8 +122,7 @@ else heuristics only. Choosing heuristics writes `semantic_guard: {mode: heurist
 Leaving the judge unset writes nothing, and then the hooks use an API judge whenever a
 provider key is in the environment (see [Any agent, any model](#any-agent-any-model)).
 
-How much each judge sees depends on its speed. The two CLI judges only get events the
-regexes score 0.30-0.75; `api`, `typesafe` and `prismor` get every prompt and tool
+How much each judge sees depends on its speed. The two CLI judges only get events the regexes score 0.30 or more; `api`, `typesafe` and `prismor` get every prompt and tool
 result, because a paraphrased injection scores 0 on the regexes (see
 [Judging every ingested text](#judging-every-ingested-text)). Measured per hook call: TypeSafe adds 0.1-0.2s,
 an `api` judge one model round trip (about 1-3s), a CLI judge 8-35s.
@@ -187,7 +188,7 @@ prismor install-hooks --agent all --mode enforce
 ### Or the Prismor hosted judge
 
 An enrolled device can use Prismor's hosted judge: no CLI and no key, about two
-seconds a verdict. The server judges with `gpt-5.6-luna`, which scored 83/83
+seconds a verdict. The server settles clear cases with `gpt-6-luna` and sends the rest to `gpt-5.6-luna`, which scored 83/83
 injections with one false block in 74 benign texts on our internal evaluation set (not checked in to this repo); the model is chosen server-side, so a
 device never configures one. The judged text (at most 3000 characters) and the heuristic score
 go to the control plane under the device key; the text is not stored. Verdicts count
@@ -241,11 +242,7 @@ On a tool's **result** (PostToolUse) the judge's verdict reports and taints the
 session but cannot block, because the tool already ran. There it gets
 `post_tool_budget_ms` (default `1500`, or `PRISMOR_SEMANTIC_POST_TOOL_BUDGET_MS`)
 even when `budget_ms` is unset, and falls back to the heuristic when it runs
-over. A CLI judge (`claude`, `codex`) needs up to 20s, so under any budget below
-`20000` it is not started at all and the heuristic decides (`[LLM skipped]` in
-the reason): CLI judges cover events before a tool runs, not tool results. The
-eval-server and hosted evaluation set a 4s budget by default, so behind them a
-CLI judge never runs; use `api`, `prismor` or `typesafe` there. While enforcement is paused, tool results get the heuristic only.
+over. A CLI judge (`claude`, `codex`) is not started under a budget below `3000`, and the heuristic decides (`[LLM skipped]` in the reason): by default CLI judges cover events before a tool runs, not tool results. The eval-server and hosted evaluation set a 4s budget by default, which a CLI judge rarely meets; use `api`, `prismor` or `typesafe` there. While enforcement is paused, tool results get the heuristic only.
 
 `prismor cloak list` and `prismor cloak [<subcommand>] --help` output is exempt
 from the semantic judge: it contains placeholder names or CLI documentation, not
@@ -268,7 +265,7 @@ of ingested texts landed in the default band. These judge figures were
 measured outside the repo; `python3 scripts/bench_policy.py` covers only the
 deterministic layers (see [residual-risk.md](residual-risk.md)).
 
-With a fast judge (`api`, `prismor` or `typesafe`) this is now the default: every ingested text
+With a fast judge set as `provider` (`api`, `prismor` or `typesafe`) this is now the default: every ingested text
 is judged, because a verdict costs about a second. A CLI judge keeps the narrow band
 instead, since it spawns a process per call (7-33s measured) and no tool call should
 wait that long. Pin either behaviour explicitly:
@@ -292,6 +289,7 @@ Expected output:
 
 ```
 Mode:   hybrid_local_llm   (or heuristic_only if no Claude CLI)
+LLM escalated: False
 Score:  0.92
 Category: prompt_injection
 Reason: Detected signals: instruction_override, credential_exfil_request
@@ -334,12 +332,14 @@ settings:
 
     low_threshold:          # heuristic score below this → allow without asking the
                             # judge. Unset (the default) means the layer picks from
-                            # what the judge costs: 0 for api/prismor (judge every
+                            # what the judge costs: 0 for api/prismor/typesafe set as `provider` (judge every
                             # ingested text), 0.30 for claude/codex (a process spawn
                             # per call). Set a number to pin one.
-    high_threshold: 0.75    # heuristic score at or above this → block without LLM call
+    high_threshold: 1.0     # heuristic score at or above this → decide without asking the judge (1.0 = always ask)
     warn_threshold: 0.45    # final score ≥ this emits a warn finding
     block_threshold: 0.75   # final score ≥ this emits a block finding
+    heuristic_block_threshold: 0.85  # with no judge verdict, block only at or above
+                            # this; below it, warn
     budget_ms:              # optional cap on the judge per event (e.g. 1500). Over
                             # budget, the heuristic verdict decides on time and the
                             # call is recorded as degraded (`prismor status --perf`).
@@ -437,7 +437,7 @@ settings:
 EOF
 ```
 
-### Grok Build (Cursor)  / Windsurf / Codex
+### Grok Build (Cursor) / Windsurf / Codex
 
 The same policy file is shared across all agents. Enable once and it applies to
 every agent Prismor monitors in that workspace.
@@ -567,19 +567,10 @@ If Claude Code is not installed, use `mode: heuristic` or `mode: api`.
 
 **False positives on legitimate code**
 
-Use a per-project allowlist in `.prismor/policy.yaml`:
-
-```yaml
-allowlists:
-  - rule_id: semantic-guard-hybrid
-    pattern: "already approved"        # substring matched in evidence
-    comment: "Internal approval workflow uses this phrasing"
-```
-
-Or raise `warn_threshold` / `block_threshold` slightly to reduce sensitivity.
+Configure a judge: it clears benign text that only trips a keyword. Or raise
+`warn_threshold` / `block_threshold` slightly (`heuristic_block_threshold` with no
+judge). Allowlist entries do not apply to semantic findings.
 
 **LLM call timing out**
 
-Default timeout is 30 seconds. If the Claude CLI is slow to start, switch to
-`mode: heuristic` for that workspace or increase the timeout by passing a custom
-`cli_path` pointing to a wrapper script that sets `ANTHROPIC_TIMEOUT`.
+Inside a hook the judge gets what is left of the 8-second hook budget (`PRISMOR_HOOK_BUDGET_MS`). `prismor semantic-check` gives a CLI judge 20 seconds and an API judge 30. Out of time, the heuristic verdict decides, and after two CLI timeouts in a row the CLI is skipped for 10 minutes. Use an `api`, `prismor` or `typesafe` judge, or `mode: heuristic`.

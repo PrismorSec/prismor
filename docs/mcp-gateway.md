@@ -49,6 +49,17 @@ coding-agent hooks do not consume these slots. Mirrors use the same gate when
 their exact server/tool pair is configured. Observe mode and pause retain their
 usual behavior.
 
+The key includes the workspace, gateway session, server, tool and a hash of the
+forwarded arguments. Object-key order and JSON-RPC request IDs do not change the
+count. Argument values and array order do. The admission store keeps hashes, not
+raw arguments; ordinary event logging is unchanged. Counts survive a restart
+with the same session and stay local when security evaluation is hosted.
+
+Excess calls are blocked before forwarding, with a retry time. Wait for capacity;
+do not change inputs or sessions to evade the limit. If accounting is unavailable,
+ask the operator to restore the store or fix the configuration. This catches
+exact repetition, not loops that continually change their inputs or sessions.
+
 ## Distinct-tool limit
 
 To cap how many different tools one gateway session may call, set
@@ -69,17 +80,6 @@ rules:
 It is off unless configured and is listed by `prismor policy show`. The set lives
 in the gateway process, so a new gateway session starts empty. To restrict which
 tools a server may expose at all, use the entry's `tools.allow` list.
-
-The key includes the workspace, gateway session, server, tool and a hash of the
-forwarded arguments. Object-key order and JSON-RPC request IDs do not change the
-count. Argument values and array order do. The admission store keeps hashes, not
-raw arguments; ordinary event logging is unchanged. Counts survive a restart
-with the same session and stay local when security evaluation is hosted.
-
-Excess calls are blocked before forwarding, with a retry time. Wait for capacity;
-do not change inputs or sessions to evade the limit. If accounting is unavailable,
-ask the operator to restore the store or fix the configuration. This catches
-exact repetition, not loops that continually change their inputs or sessions.
 
 ## Quick start
 
@@ -404,8 +404,9 @@ registration; `false` turns sign-in off. On a machine without a browser, pass
 `--no-browser` to print the URL, and `--callback-port` to fix the loopback port
 so you can forward it over SSH.
 
-Sign-in is for the local gateway. Hosted endpoints run without a person at a
-browser and still use the token stored with the server in the registry.
+These commands are for the local gateway. For hosted endpoints, sign in from the
+server's card in the console's MCP Hub: an endpoint uses the team account, and a
+personal key uses that person's own sign-in when they have one.
 
 ## Modes and flags
 
@@ -674,7 +675,7 @@ only to the tool it is declared on, and ranks below the org's own contracts.
 
 Beyond blocking a whole server, an admin can turn off **individual tools** —
 for everyone, or for one person — from the console **MCP Hub** (per-server
-*Tools* panel):
+*Tools* panel). Both need a Team or Enterprise plan:
 
 - **For everyone:** an org-scoped tool deny on `mcp__<server>__<tool>`. It
   rides the signed org policy, so it applies to every gateway — local and
@@ -702,7 +703,8 @@ Authorization: Bearer <key>
 
 The console shows the key once, as a ready-to-run Claude Code command
 (`claude mcp add --transport http prismor <endpoint>/mcp --header "Authorization: Bearer <key>"`)
-or as the `.mcp.json` block any MCP client reads. The key *is* the credential:
+or as the config block for Cursor, VS Code, Windsurf, Codex, Gemini CLI or any
+other MCP client. The key *is* the credential:
 anyone with it can call the endpoint's tools, so store it like a secret. It goes
 in a header so it stays out of access logs, shell history and screenshots of
 the URL. Older URLs with the key in the path (`<endpoint>/mcp/<key>`) keep

@@ -107,7 +107,7 @@ entry records:
 
 ```json
 {
-  "id": "a1b2c3d4",
+  "id": "a1b2c3d4e5f60718",
   "path": "/Users/you/.aws/credentials.canary",
   "type": "aws",
   "marker": "PRISMOR-CANARY-…",

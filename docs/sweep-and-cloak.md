@@ -197,7 +197,7 @@ Limits:
 
 ### Custom detection patterns
 
-Built-in patterns cover Stripe, GitHub, AWS, Google, Slack, GitLab, and JWTs.
+Built-in patterns cover Stripe, GitHub, AWS, Google, Slack, GitLab, JWTs, the main AI providers, package registries, private keys, database URLs with a password, and more.
 Add your org's token formats:
 
 ```bash
@@ -283,7 +283,7 @@ prismor sweep --clean             # delete files containing secrets (vault backu
 prismor sweep --restore --all     # restore all secrets from vault
 prismor sweep --restore --file <path>  # restore one file
 prismor sweep --show-vault        # inspect vault contents (requires passphrase)
-prismor sweep --purge             # redact with no vault backup (no recovery)
+prismor sweep --redact --purge             # redact with no vault backup (no recovery)
 ```
 
 Run `prismor sweep` dry first; if something looks like a false positive, check

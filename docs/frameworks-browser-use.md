@@ -83,10 +83,12 @@ Per-user IAM example (`.prismor/iam.yaml`):
 ```yaml
 agents:
   user:contractor:
+    allowed_tools: ["*"]
     deny_network: true          # can't navigate to external URLs
     allowed_paths: ["/tmp/**"]
   team:finance:
-    deny_tools: [Bash]
+    allowed_tools: ["*"]
+    deny_tools: [evaluate]      # no page JavaScript
     allowed_paths: ["/reports/**"]
 ```
 
@@ -97,9 +99,12 @@ policy evaluation:
 
 | Action | Event type | Field | Rules that apply |
 |---|---|---|---|
-| `go_to_url`, `search_google`, `open_tab` | `network` | `url` | `suspicious-network`, `secret-in-url-params`, custom domain rules |
-| `upload_file`, `save_pdf`, `download_file` | `file_write` | `path` | path-based rules |
-| `click_element`, `input_text`, `scroll`, `drag_drop`, `hover_element`, `extract_content`, … | `shell` | `command` | `destructive-command`, custom rules |
+| `navigate` / `go_to_url`, `open_tab` | `network` | `url` | `suspicious-network`, `secret-in-url-params`, custom domain rules |
+| `search` / `search_google` | `network` | the query, not treated as a destination | content rules |
+| `read_file`, `upload_file` | `file_read` | `path` | path-based rules |
+| `write_file`, `replace_file`, `save_as_pdf` / `save_pdf`, `download_file` | `file_write` | `path` | path-based rules |
+| `evaluate` (page JavaScript) | `shell` | `command` | `destructive-command`, custom rules |
+| `click`, `input`, `scroll`, `extract`, … | `shell` | `command` | `destructive-command`, custom rules |
 
 This means the existing `secret-in-url-params` rule automatically catches a
 prompt-injected agent trying to send your API key to an attacker's server via a
@@ -137,6 +142,5 @@ instead, which halts the run immediately.
 | `use_subject(value)` | Per-request subject contextmanager |
 | `PrismorBlocked` | Raised on enforce-mode block (when `raise_on_block=True`) |
 
-`guard_controller` accepts: `subject`, `workspace`, `agent`, `mode`,
-`session_id`, `raise_on_block`. See
+`guard_controller` accepts: `subject`, `workspace`, `agent`, `name`, `mode` (default `"observe"`: logs, blocks nothing), `session_id`, `raise_on_block`, `approvals`, `goal`. See
 [`adapters/browser-use/`](../adapters/browser-use/) for full signatures.

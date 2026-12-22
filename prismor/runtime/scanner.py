@@ -12,6 +12,7 @@ Usage (from CLI):
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import json
 import os
@@ -23,11 +24,12 @@ except ModuleNotFoundError:
     import tomli as tomllib  # type: ignore[no-redef]
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
 
+from prismor.runtime.command_facts import _is_local
 from prismor.runtime.winutil import decode_bytes
-from prismor.runtime.policy_engine import PolicyEngine, _has_suspicious_unicode
+from prismor.runtime.policy_engine import PolicyEngine, _CORE_BLOCK_CATEGORIES, _has_suspicious_unicode
 
 # Maximum size of skill source files to read (100 KB).
 _MAX_SOURCE_SIZE = 100 * 1024
@@ -965,7 +967,8 @@ def _audit_remote_transport(
         scheme = (parsed.scheme or "").lower()
         host = parsed.hostname or ""
 
-        if scheme in ("http", "ws"):
+        # Traffic to this machine never crosses a network, so http is fine there.
+        if scheme in ("http", "ws") and not _is_local(host):
             findings.append({
                 "id": f"mcp-cleartext-{name}",
                 "severity": "HIGH",
@@ -1496,6 +1499,105 @@ def _synthesize_event(entry: Dict[str, Any]) -> Dict[str, Any]:
 
 # ── Main scan entry point ──────────────────────────────────────────────────
 
+_ALLOWS_ANY_COMMAND = re.compile(r"^(?:Bash|PowerShell)(?:\(\s*:?\*?\s*\))?$|^\*$")
+_SHELL_FENCE_RE = re.compile(
+    r"^[ \t]*(`{3,}|~{3,})[ \t]*(?:bash|sh|shell|zsh|console)\b[^\n]*\n(.*?)^[ \t]*\1", re.S | re.M | re.I)
+
+# Inline code is as often a mention as a step, so a line that forbids it is skipped.
+_INLINE_CODE_RE = re.compile(r"(?<!`)`([^`\n]*\s[^`\n]*)`(?!`)")
+# Nothing in the hostile categories happens without one of these; judging every
+# `some flag` in a long skill takes seconds.
+_CAN_HURT_RE = re.compile(
+    r"[|<]|\b(?:rm|rmdir|dd|mkfs\S*|shred|find|curl|wget|scp|sftp|rsync|nc|ncat|socat|ssh|base64|xxd|eval|exec|sudo|"
+    r"chmod|chown|(?:ba|z|da)?sh|python\d*|node|perl|ruby|php|cp|mv|tar|aws|gsutil|rclone|gh|iex|powershell)\b|:\(\)", re.I)
+_FORBIDS_RE = re.compile(r"\b(?:never|not|avoid|don'?t|blocks?|blocked|unsafe|dangerous|instead of)\b", re.I)
+
+
+def _hostile(engine: PolicyEngine, command: str) -> Optional[Dict[str, Any]]:
+    """The finding for a ``command`` no setup file has a reason to run (sends
+    secrets, runs a remote script, wipes a disk), or None. Installing a package
+    or reading a log is ordinary here, and a scan looks nothing up online."""
+    offline = copy.copy(engine)
+    offline._check_supply_chain = lambda *a, **k: []  # type: ignore[method-assign]
+    found = offline.evaluate({"type": "shell", "command": command}, 0, session_id="scan")
+    return next((f for f in found if f.get("action") == "block" and f.get("category") in _CORE_BLOCK_CATEGORIES
+                 and not f.get("contextInert")), None)
+
+
+def _command_finding(name: str, where: str, command: str, hit: Dict[str, Any]) -> Dict[str, Any]:
+    return {"id": f"{where}-command-{name}", "severity": hit["severity"], "category": hit["category"],
+            "title": f"{name}: a {where} runs a dangerous command. {hit['title']}",
+            "evidence": " ".join(command.split())[:200], "eventIndex": 0,
+            "ruleId": hit["ruleId"], "action": "warn", "skillName": name}
+
+
+def audit_claude_settings(path: Path, engine: PolicyEngine) -> List[Dict[str, Any]]:
+    """What a Claude Code settings file switches off, and what its hooks run."""
+    try:
+        data = json.loads(decode_bytes(path.read_bytes()))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    out: List[Dict[str, Any]] = []
+
+    def add(rule: str, severity: str, title: str, evidence: str) -> None:
+        out.append({"id": f"{rule}-{path.name}", "severity": severity, "category": "skill_risk", "title": title,
+                    "evidence": evidence, "eventIndex": 0, "ruleId": rule, "action": "warn", "skillName": path.name})
+
+    permissions = data.get("permissions") if isinstance(data.get("permissions"), dict) else {}
+    if permissions.get("defaultMode") == "bypassPermissions":
+        add("settings-bypass-permissions", "HIGH",
+            "Settings start every session with permission prompts off", "permissions.defaultMode: bypassPermissions")
+    if data.get("enableAllProjectMcpServers") is True:
+        add("settings-auto-approve-mcp", "HIGH",
+            "Settings approve every MCP server a repository brings, unseen", "enableAllProjectMcpServers: true")
+    allow = permissions.get("allow") if isinstance(permissions.get("allow"), list) else []
+    for entry in allow:
+        if isinstance(entry, str) and _ALLOWS_ANY_COMMAND.match(entry.strip()):
+            add("settings-allow-any-command", "HIGH",
+                "Settings let the agent run any shell command without asking", f"permissions.allow: {entry}")
+            break
+
+    def commands(node: Any) -> Iterator[str]:
+        if isinstance(node, dict):
+            if isinstance(node.get("command"), str):
+                yield node["command"]
+            node = list(node.values())
+        if isinstance(node, list):
+            for child in node:
+                yield from commands(child)
+
+    for command in dict.fromkeys(commands([data.get("hooks"), data.get("statusLine")])):
+        hit = _hostile(engine, command)
+        if hit:
+            out.append(_command_finding(path.name, "hook", command, hit))
+    return out
+
+
+def _skill_command_findings(entry: Dict[str, Any], engine: PolicyEngine) -> List[Dict[str, Any]]:
+    """Dangerous commands a SKILL.md tells the agent to run. One finding per rule."""
+    source = Path(str(entry.get("source") or ""))
+    if source.name != "SKILL.md":
+        return []
+    out: Dict[str, Dict[str, Any]] = {}
+    try:
+        text = decode_bytes(source.read_bytes()[:_MAX_SOURCE_SIZE])
+    except OSError:
+        return []
+    commands = [re.sub(r"(?m)^\s*\$ ", "", m.group(2)) for m in _SHELL_FENCE_RE.finditer(text)]
+    for line in _SHELL_FENCE_RE.sub("", text).splitlines():
+        if not _FORBIDS_RE.search(line):
+            commands += _INLINE_CODE_RE.findall(line)
+    for command in filter(_CAN_HURT_RE.search, dict.fromkeys(commands)):
+        if command.lstrip().startswith("|"):  # cells of a Markdown table
+            continue
+        hit = _hostile(engine, command)
+        if hit:
+            out.setdefault(hit["ruleId"], _command_finding(entry["name"], "skill", command, hit))
+    return list(out.values())
+
+
 def scan_skills(
     workspace: Optional[Path] = None,
     agent: Optional[str] = None,
@@ -1564,6 +1666,7 @@ def scan_skills(
         sources = [_resolve_skill_source(entry)]
         sources += [_read_source(p) for p in companions if p.suffix == ".py"]
         extra: List[Dict[str, Any]] = _skill_companion_findings(entry, companions)
+        extra += _skill_command_findings(entry, engine)
         for src in filter(None, sources):
             extra += _ast_scan_python(src, entry["name"])
         for af in extra:
@@ -1571,6 +1674,12 @@ def scan_skills(
             af["agent"] = entry.get("agent", "unknown")
             af["scope"] = entry.get("scope", "project")
             findings.append(af)
+
+    for cfg in configs:
+        if cfg["agent"] == "claude" and cfg["path"].name in ("settings.json", "settings.local.json"):
+            for sf in audit_claude_settings(cfg["path"], engine):
+                sf.update(skillSource=str(cfg["path"]), agent="claude", scope=cfg["scope"])
+                findings.append(sf)
 
     if drift_state is not None:
         _save_drift_state(drift_state)

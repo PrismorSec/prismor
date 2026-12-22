@@ -13,8 +13,8 @@ Implementation: [`prismor/runtime/learning.py`](../prismor/runtime/learning.py).
 
 ```mermaid
 flowchart TD
-    DB[("session history<br/>.prismor/prismor.db")]
-    DB --> MP["mine_patterns<br/>repeated blocked / near-miss commands<br/>seen ≥ min-support times"]
+    DB[("session history<br/>~/.prismor/prismor.db")]
+    DB --> MP["mine_patterns<br/>repeated sensitive commands no rule covers<br/>seen ≥ min-support times"]
     DB --> FP["track_false_positives<br/>rules dismissed ≥ fp-threshold times<br/>→ 'this rule may be too noisy'"]
     DB --> RR["propose_rule_refinements<br/>tweaks to existing rules"]
     MP --> R["prismor learn → report of candidates"]
@@ -29,7 +29,7 @@ Three signals feed the report:
 | Signal | What it surfaces |
 |---|---|
 | **Pattern mining** | Commands that recur across sessions and look risky but aren't yet covered — proposed as new candidate rules with a confidence score and support count. |
-| **False positives** | Existing rules you keep dismissing (in `observe` mode, a skip is recorded). Past a threshold, the rule is flagged as too noisy. |
+| **False positives** | Existing rules you keep dismissing. Past a threshold, the rule is flagged as too noisy; findings that observe mode only surfaced don't count. |
 | **Refinements** | Suggested adjustments to existing rules. |
 
 There is also **evasion detection**: when a shell command *passes* but is
@@ -125,7 +125,7 @@ prismor learn --console
 
 1. Run agents for a while in `observe` or `enforce` mode — sessions accumulate.
 2. `prismor learn` surfaces a recurring `psql … prod` command you keep stopping.
-3. `prismor learn --candidates` shows it as candidate `#4` (confidence 80%, support 6).
+3. `prismor learn --candidates` shows it as candidate `#4` (confidence 90%, support 6).
 4. `prismor learn --apply 4` appends the rule to your project policy.
 5. `prismor policy show` confirms it's now active; commit the policy file.
 

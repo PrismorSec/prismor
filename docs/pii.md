@@ -159,9 +159,9 @@ Surfaces that already pass their policy engine into the shared redactor mask
 tool output when `action` is `redact` and `mode` is `enforce`: the MCP
 gateway, the LLM proxy, `POST /v1/redact`, and framework adapters that pass
 `engine=`. The gateway scans once while it masks, and does not run the model
-again on the masked text. A coding-agent hook cannot rewrite tool output; it
-can refuse the call (`block`) or rewrite tool input (`redact` via
-`pii_ner_redact`). `prismor pause` suspends this pass with the rest of policy.
+again on the masked text. On Claude Code the hook masks tool output the same way, except for the
+file tools (Read, Edit, Write). Hooks that cannot rewrite tool output can still
+refuse the call (`block`) or rewrite tool input (`redact` via `pii_ner_redact`). `prismor pause` suspends this pass with the rest of policy.
 Cloak masking keeps running.
 
 ## Latency

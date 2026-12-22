@@ -16,18 +16,18 @@ Implementation: [`prismor/runtime/server.py`](../prismor/runtime/server.py), ses
 ## Where the data lives
 
 ```
-.prismor/
+~/.prismor/
 ├─ sessions/<session-id>.jsonl   append-only log, one JSON object per tool call
 └─ prismor.db                     SQLite, indexed for cross-session queries
 ```
 
-Workspaces are registered as you install hooks, so the dashboards can aggregate
-across every project you've protected.
+Every workspace writes to this one store (`$PRISMOR_HOME` moves it), so the
+dashboards can show all the projects you've protected.
 
 ```
    workspace A ─┐
-   workspace B ─┼─► registered workspaces ─► status --all / dashboard ─► you
-   workspace C ─┘        (prismor.db each)
+   workspace B ─┼─► ~/.prismor/prismor.db ─► status --all / dashboard ─► you
+   workspace C ─┘         (shared)
 ```
 
 ---
@@ -65,10 +65,10 @@ prismor dashboard --no-open         # headless: start the server, don't open a b
 
 > `prismor serve` is the deprecated alias of `prismor dashboard --no-open`.
 
-Serves a self-contained HTML dashboard plus a small JSON API over the registered
-workspace databases. The only external resources are a Chart.js CDN link and the
-Inter / JetBrains Mono webfonts (Google Fonts) loaded by the browser; the data
-never leaves your machine.
+Serves a self-contained HTML dashboard plus a small JSON API over the local
+store. Charts and scripts ship with the package. The browser loads only icons
+from elsewhere: agent logos from thesvg.org and, on a session page, the favicon
+of a site the agent read. The recorded data stays on your machine.
 
 The API answers only its own page: requests from another site's origin, or
 with a non-loopback `Host` header, get a 403. Bound to anything other than
@@ -95,7 +95,7 @@ token instead of getting a random one per start.
 | `POST /api/vault/import-env` | Add the credentials in this project's `.env` files to the vault. Returns names, never values |
 | `GET /api/policy` | Effective policy state: mode, blocking/total rule counts, how many agents are blocking (`agentsBlocking` of `agentsCovered`), `explicitSelection`, editability |
 | `GET/PUT /api/policy/egress` | Read / edit `settings.egress` (`{action: set|add|remove, …}`); hostnames are validated |
-| `PUT /api/policy/rules` | Toggle rule enable/mode from the Policy tab |
+| `GET/PUT /api/policy/rules` | Rules with their effective state / set which are off (`{disabled: [...]}`) |
 | `GET /api/discover` | What the Discovery tab shows: the `discover` report, agents running now, desktop apps and browser extensions. A scan is reused for 60 seconds; `?fresh=1` forces a new one |
 | `GET /api/docs` | The docs shipped with this install — the list, one page (`?name=<file>.md`), or a search (`?q=…`) |
 | `GET /api/workspaces` | Registered workspaces, the dashboard's primary workspace, and enrollment status |
@@ -121,8 +121,19 @@ token instead of getting a random one per start.
 | `POST /api/mcp-config` | Mirror roster and the per-agent override switch |
 | `PUT /api/policy/global` | Write `~/.prismor/policy.yaml`: `{yaml}` |
 | `PUT /api/policy/project` | Write a workspace's project policy: `{yaml, workspace}` |
+| `GET /metrics` | Prometheus metrics; see [Observability](observability.md) |
+| `GET/POST /api/approvals` | Blocked calls waiting for a decision / approve or deny one |
+| `GET/POST /api/decisions`, `/api/allow-rules` | Saved decisions and policy exceptions |
+| `GET /api/logs`, `/api/logs/event`, `/api/spend`, `/api/hooks`, `/api/agent-tools`, `/api/runtime`, `/api/changelog` | Data behind the Logs, Overview and Agents pages |
+| `GET/POST /api/vault`, `POST /api/vault/agents`, `/api/vault/remove` | Vault entries (names, never values) and which agents may use them |
+| `POST /api/pause`, `/api/update`, `/api/extensions/toggle`, `/api/policy/floor-off`, `/api/unlock/password` | Pause, update, switch an extension, lift a floor rule, set the Prismor password |
 
 Every request must come from the dashboard's own origin (no CORS); when the dashboard is bound off loopback it also needs the dashboard's token.
+
+Approving a call, and any change that can loosen policy, asks for your Prismor
+password. Set one with `prismor unlock --set-password`, or create it on the page
+with this computer's password. It is not asked again for 30 minutes. Denying or
+tightening needs none.
 
 If you run `dashboard` before installing hooks anywhere, it warns that no workspaces
 are registered yet — install hooks in a project first to collect data.
@@ -185,7 +196,7 @@ row offers **Update**.
 ### Top network calls (overview)
 
 Every destination your recorded sessions reached, busiest first, over the
-window the **Agent activity** selector sets. Destinations are pulled with
+window picked at the top of the page. Destinations are pulled with
 `extract_destinations` — the same extractor the egress rule screens with, so
 the table and that verdict cannot disagree about where a call was aimed. It
 covers the `url` of network events (WebFetch/WebSearch/remote MCP) and the
@@ -207,9 +218,9 @@ nc/telnet/socat.
 The Markdown docs that shipped with your install, browsable and searchable
 without leaving the dashboard — search matches every word of the query against
 a line and shows the matching lines. Offline-friendly: the pages are read from
-the installed package, not fetched. The **MCP Servers** tab links into it when
-nothing is going through Prismor yet, alongside the `prismor mcp-gateway
-install` / `prismor mirror on` commands that wire it up.
+the installed package, not fetched. Under **Extensions → MCP servers**,
+**Govern more servers** shows the `prismor mcp-gateway install` / `prismor mirror
+on` commands that wire them up.
 
 ### Extensions tab
 
@@ -263,12 +274,12 @@ The page re-scans every 5 minutes while it is open; **Re-scan** does it now. It
 is read-only. To fix what it finds, run `prismor discover --fix`. Cloud agents
 (`discover aws`, `discover entra`, `discover m365`) are not on this page.
 
-### Policy tab
+### Policy Control tab
 
 Shows the **effective** state, not the static file: the mode chip reflects what
 actually blocks (an explicit-selection install shows *N blocking / M total*
 with per-rule blocks/reports pills), and the YAML editor edits the project
-layer through the same writer as `prismor allow`. A **Network egress** tab
+layer through the same writer as `prismor allow`. Its **Network** tab
 edits `settings.egress` (enable, mode, default verdict, allow/deny hosts)
 without hand-writing YAML. On an **org-managed** workspace every write control
 is disabled with a banner — the signed org bundle would overwrite local edits
@@ -292,13 +303,15 @@ agents within 30 s. The topbar also shows the **effective enforcement mode**
 (observe/enforce, merged across enterprise > project > global policy) at all
 times.
 
-### Approvals tab (human-in-the-loop)
+### Approvals (human-in-the-loop)
 
 A policy rule with `action: step_up` doesn't allow or block — it holds the
 action for a human. On Claude and Copilot that's an inline "ask" in the
 terminal. For a **headless** agent (a framework worker, CI) with no one at the
-keyboard, the enterprise build routes the held action to the **Approvals** tab
-instead, so a person still decides:
+keyboard, an enrolled device sends the held action to **Approvals** in the
+Prismor console, so a person still decides. In the local dashboard, blocked calls
+waiting for you appear behind the **N waiting** button in the top bar, with
+**Deny**, **Approve for 1h** and **Approve once**. In the console:
 
 - **Pending queue** — each waiting request shows the tool, the reason the rule
   gave, the exact call (`params`: command/args/URL — *what* runs, not just the

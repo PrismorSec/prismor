@@ -18,8 +18,9 @@ By the end you will have:
 4. a switched-off tool that the agent can't see or call, with the blocked
    attempt in the activity log.
 
-Hosted endpoints need a Team or Enterprise plan. Everything else on this page
-also works with the local gateway on any plan. See
+Hosted endpoints, and switching servers or tools off from the console, need a
+Team or Enterprise plan. The rest of this page also works with the local gateway
+on any plan. See
 [MCP Gateway](mcp-gateway.md) for the CLI side.
 
 ## 1. Your registry
@@ -32,8 +33,12 @@ turns the whole server on or off for everyone.
 
 ![The MCP Hub registry: server cards with their prefix, type, tool count and hosted endpoints](mcp-hub/registry.jpg)
 
-*Recommended servers* lists well-known servers to start from, and
+The *Recommended* tab lists well-known apps to add in one click, and
 *Import .mcp.json* adds the servers from an MCP config file you already have.
+
+Some apps need a sign-in instead of a key. Sign in from the server's card or page:
+hosted endpoints use the team account, and your own endpoint key and console tests
+use your personal sign-in when you have one.
 
 ## 2. Add a server
 
@@ -123,7 +128,7 @@ A hosted endpoint is one MCP URL, run by Prismor, that serves the servers you
 pick. Nothing is installed on the machine that uses it, and server secrets stay
 on Prismor's side.
 
-In MCP Hub, scroll to *Hosted endpoints* and click **Spin up MCP instance**.
+In MCP Hub, open the *Hosted endpoints* tab and click **Spin up MCP instance**.
 
 ![The Hosted endpoints table: each endpoint, its servers, keys, activity and mode](mcp-hub/hosted-endpoints.jpg)
 
@@ -132,7 +137,8 @@ their own tool rules apply. Then click **Create**.
 
 ![Creating docs-research with the cfdocs and deepwiki servers](mcp-hub/spin-up.jpg)
 
-The key is shown once, as a Claude Code command or an `.mcp.json` block. The
+The key is shown once, ready to paste into Claude Code, Cursor, VS Code,
+Windsurf, Codex, Gemini CLI or any client that reads `.mcp.json`. The
 key is the credential, so store it like a secret. It is sent as an
 `Authorization` header, so it stays out of the URL.
 

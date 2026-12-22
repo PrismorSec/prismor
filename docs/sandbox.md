@@ -130,7 +130,7 @@ A ring sets the workspace mount and the network mode together. If you set `netwo
 
 In ring 2, the proxy follows your `settings.egress` exactly, the same way the hook does:
 
-- **Allowlist off:** HTTP(S) can reach any host. Anything that bypasses the proxy is still refused.
+- **Allowlist off:** HTTP(S) reaches a built-in list of common developer hosts. Set `settings.sandbox.network: open` to reach any host.
 - **Allowlist on in observe mode:** off-list hosts are let through and logged.
 - **Allowlist on in enforce mode:** off-list hosts are blocked.
 
@@ -165,10 +165,10 @@ The built-in lists:
 |---|---|
 | Writable | the project root (the git root above the agent's cwd), temp dirs, package caches (`~/.cache`, `~/Library/Caches`, `~/.npm`, `~/.yarn`, pnpm, bun, `~/.cargo/registry`, `~/go/pkg/mod`, Gradle, Maven) |
 | Locked (read-only, even inside the project) | `.prismor`, `.git/hooks`, `.git/config`, `.git/commondir`, `.claude`, `.codex`, `.cursor`, `.gemini`, `.vscode`, `.github/hooks`, `.mcp.json`; in home: `~/.prismor`, `~/.ssh`, `~/.gnupg`, shell startup files, `~/.gitconfig`, LaunchAgents, autostart |
-| Hidden (not readable) | `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.pypirc`, the cloak vault, Prismor's signing and pause keys |
+| Hidden (not readable) | `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.pypirc`, the cloak vault, Prismor's signing and pause keys and device identity, `.env` files outside the project (on Linux, those up to three folders deep in your home folder) |
 | Unreachable sockets | Docker, Colima and OrbStack daemon sockets |
 
-`.env` and `~/.ssh` stay readable by default, because dev servers load `.env` and `git push` reads your SSH key. Add them to `hide` for agents that don't need them. A bare `prismor status`, `prismor check` or `prismor query` runs outside the sandbox, because those commands read and write `~/.prismor`. `prismor supplychain` runs inside it, because it starts package managers.
+The project's own `.env` and, on macOS, `~/.ssh` stay readable by default, because dev servers load `.env` and `git push` reads your SSH key. Add them to `hide` for agents that don't need them. A bare `prismor status`, `prismor check` or `prismor query` runs outside the sandbox, because those commands read and write `~/.prismor`. `prismor supplychain` runs inside it, because it starts package managers.
 
 ## Set it for a team from the console
 
@@ -176,15 +176,15 @@ The built-in lists:
 
 1. In the console, open **Policies**, open the policy that covers the devices, and open **Shell sandbox**.
 2. Set the mode, ring and paths. The change is staged until you publish.
-3. Enrolled devices pull the signed policy, usually within five minutes. No action is needed on the device.
+3. Enrolled devices pull the signed policy, usually within about 30 seconds while an agent is running. No action is needed on the device.
 
 What a device does with it:
 
 | Where the agent runs | Result with `mode: enforce` |
 |---|---|
-| Claude Code, Gemini CLI or Grok on macOS or Linux | Shell commands run inside the sandbox |
+| Claude Code, Gemini CLI, Grok, or OpenCode with the plugin from a current `prismor install-hooks`, on macOS or Linux | Shell commands run inside the sandbox |
 | Codex, Qwen Code or Muse Code with `PRISMOR_REWRITE_AUTO_APPROVE=1` | Shell commands run inside the sandbox |
-| Codex, Qwen Code and Muse Code without that variable, Copilot CLI, OpenCode, Crush, Goose, Continue, Antigravity, OpenHands, Cursor, Windsurf, Kiro, Hermes, OpenClaw | **Every shell command is blocked** |
+| Codex, Qwen Code and Muse Code without that variable, Copilot CLI, OpenCode with an older plugin, Crush, Goose, Continue, Antigravity, OpenHands, Cursor, Windsurf, Kiro, Hermes, OpenClaw | **Every shell command is blocked** |
 | Linux with neither a working `bwrap` nor Landlock (Linux 6.7+) | Shell commands are blocked |
 | Windows | Commands run unconfined |
 
@@ -225,7 +225,7 @@ On Linux, bubblewrap (`apt install bubblewrap`) enforces the same file and crede
 - **Network.** Ring 2 runs the command in its own network namespace with loopback only. A bridge carries the proxy into it, and each new host is screened as a Prismor `network` event, so it shows in the session trail. `direct_ports` has no effect.
 - **More credential stores are hidden by default.** For example, `~/.ssh`, `~/.gnupg`, `~/.npmrc` and `~/.config/gh` cannot be read.
 - **Ring 3 is open.** No proxy runs and no proxy variables are set, as on macOS, so the allowlist does not apply to what a command connects to while it runs.
-- **Protected paths must exist.** bubblewrap can only make an existing path read-only.
+- **Protected paths must exist.** bubblewrap can only make an existing path read-only. If a command creates a protected path, Prismor removes it afterwards, reports it, and makes the command exit non-zero.
 - **Ubuntu 23.10 and later** block unprivileged user namespaces by default (`kernel.apparmor_restrict_unprivileged_userns=1`). bubblewrap cannot start until an admin adds an AppArmor profile for it, so Prismor falls back to Landlock (below). `prismor sandbox check` shows which engine is in use.
 - **Containers** usually mask `/proc`, and bubblewrap then fails with `Can't mount proc`. Start the container with `--security-opt systempaths=unconfined` (Docker) or `procMount: Unmasked` (Kubernetes). It must also allow user namespaces (Docker's default seccomp profile does not).
 
@@ -291,7 +291,7 @@ Limits:
 
 ## Agents
 
-The hook rewrite works on agents whose PreToolUse hook can rewrite input: Claude Code, Gemini CLI and Grok. Codex, Qwen Code and Muse Code need `PRISMOR_REWRITE_AUTO_APPROVE=1`, because their rewrite also approves the call. On other agents, including Cursor, Windsurf, Kiro, Copilot CLI, OpenCode, OpenClaw, Hermes and OpenHands, an enforced sandbox blocks their shell commands, because it cannot wrap them. Cursor is blocked at `beforeShellExecution`, Windsurf at `pre_run_command`. Use `mode: observe` there, or run commands yourself through `prismor sandbox run -- <command>`.
+The hook rewrite works on agents whose PreToolUse hook can rewrite input: Claude Code, Gemini CLI, Grok, and OpenCode with the plugin from a current `prismor install-hooks`. Codex, Qwen Code and Muse Code need `PRISMOR_REWRITE_AUTO_APPROVE=1`, because their rewrite also approves the call. On other agents, including Cursor, Windsurf, Kiro, Copilot CLI, OpenClaw, Hermes and OpenHands, an enforced sandbox blocks their shell commands, because it cannot wrap them. Cursor is blocked at `beforeShellExecution`, Windsurf at `pre_run_command`. Use `mode: observe` there, or run commands yourself through `prismor sandbox run -- <command>`.
 
 ## Known limits
 
@@ -299,7 +299,7 @@ The hook rewrite works on agents whose PreToolUse hook can rewrite input: Claude
 - **The agent shell's own functions and aliases aren't available.** Each command runs in a fresh `$SHELL -c`.
 - **macOS refuses setuid programs** (`sudo`, `ps`, `top`) inside Seatbelt.
 - **Trusted daemons act outside the sandbox.** The Docker socket is blocked, but `open`, `osascript` and `launchctl` on macOS can still ask other processes to act for the command. The policy engine screens those commands by text.
-- **DNS lookups still work in ring 2**, so data can leak through DNS queries at a few bytes per lookup.
+- **DNS lookups still work in ring 2** on macOS and with the Landlock fallback, so data can leak through DNS queries at a few bytes per lookup.
 - **Clients that ignore proxy variables can't reach the network in ring 2.** Add their port to `direct_ports`, or use ring 3.
 - **An existing corporate `HTTPS_PROXY` isn't chained yet.** Use ring 3 behind one.
 - **Background processes** that outlive the command lose the egress proxy when the command exits.
