@@ -953,7 +953,7 @@ def upload_telemetry(
         timeout = min(timeout, max(0.5, left - 1.0))
 
     # Server caps batches at 500 events.
-    batch = _spool.drain(limit=max(0, 500 - len(records))) + records
+    batch, claimed = _spool.claim(max(0, 500 - len(records)), records)
     if not batch:
         return
 
@@ -973,10 +973,12 @@ def upload_telemetry(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # fixed or operator-configured URL  # nosec B310
             resp.read(16)  # drain
+        _spool.settle(claimed)
         _identity.clear_revoked()
         _spool.clear_backoff()
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
+            _spool.settle(claimed)
             # The control plane rejected our device key: revoked (or deleted).
             # Org policy is dropped (scope resolves local); built-in and
             # project rules keep running.
@@ -988,6 +990,7 @@ def upload_telemetry(
             )
             return
         _spool.append(batch)
+        _spool.settle(claimed)
         # Over quota (402), too large (413) and rate-limited (429) fail the same
         # way on the next call: back off like a 5xx instead of re-posting the
         # spool on every tool call.
@@ -998,6 +1001,7 @@ def upload_telemetry(
         raise
     except (urllib.error.URLError, OSError):
         _spool.append(batch)
+        _spool.settle(claimed)
         _spool.note_upload_failure(now)
         raise
 
