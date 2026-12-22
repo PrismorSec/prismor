@@ -40,6 +40,26 @@ def _kind(b64: str) -> str:
     return {"i": "png", "/": "jpeg", "R": "gif", "U": "webp"}[b64[0]]
 
 
+# An oversize string reaches the scanners already cut to a head and a tail
+# (payload_bounds), so a large image never decodes whole there.
+_ONLY_IMAGE_RE = re.compile(_IMAGE_RE.pattern + r"(\n\[prismor: \d+ characters elided\]\n[A-Za-z0-9+/]*={0,2})?")
+
+
+def is_image(text: Any) -> bool:
+    """True when ``text`` is one base64 image and nothing else, so there are no
+    words in it to scan or mask. Text around or after an image, or an image that
+    does not decode whole, is not: it is scanned like any other string."""
+    m = _ONLY_IMAGE_RE.fullmatch(text) if isinstance(text, str) and len(text) >= 200 else None
+    if m is None:
+        return False
+    if m.group(2):
+        return True
+    try:
+        return bool(_sniff(base64.b64decode(m.group(1), validate=True)))
+    except (binascii.Error, ValueError):
+        return False
+
+
 def strip_images(text: str, images: List[Dict[str, Any]] | None = None, keep: bool = True) -> Tuple[str, List[Dict[str, Any]]]:
     """``text`` with each base64 image replaced by ``[image N: png, 84 KB]``.
 

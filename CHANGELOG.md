@@ -7,6 +7,8 @@
 - **A timed-out call is refused after one time limit, not two.** The warm hook server ended without answering, so the same call was run and logged a second time.
 - **A timeout that let the call through is no longer recorded as a block** in the audit trail and telemetry for Claude Code.
 - **The time limit message names the stage that was running** (`during stage: policy_eval`). It named the last one that finished. `hook_timings` rows have it as `running_stage`.
+- **A browser screenshot no longer slows the hook or hides the text around it.** The image was read as text, so 0.8 MB of screenshots took about 5 s and could pass the 8 s limit. It also filled the window that is screened, so page text next to it could go unread. Images are now skipped and the text is screened. The session log keeps the image, so Logs still draws it.
+- **A tool result the warm hook server did not answer for is logged once.** The second run still screens, audits and reports it.
 
 ## [1.93.0] — 2026-12-21
 
