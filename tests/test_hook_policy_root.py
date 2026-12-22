@@ -73,3 +73,44 @@ def test_nested_policy_inside_git_repo_does_not_relax_the_hook(tmp_path, home):
     (tmp_path / "repo" / ".git").mkdir(parents=True)
     nested = _policy(tmp_path / "repo" / "vendor", LOOSE)
     assert _hook(home, nested) == 2
+
+
+def _global_claude_hook(home):
+    (home / ".claude").mkdir()
+    (home / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": [
+        {"matcher": "*", "hooks": [{"type": "command", "command": "prismor hook-dispatch --agent claude"}]}]}}))
+
+
+def _allow(home, cwd, *extra):
+    r = _prismor(home, cwd, "allow", RULE, "--pattern", CMD, "--yes", *extra)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+def test_allow_names_the_folder_the_global_hook_reads(tmp_path, home):
+    _global_claude_hook(home)
+    proj = _policy(tmp_path / "proj", "version: '1.0'\n")
+    sub = proj / "sub"
+    sub.mkdir()
+    out = _allow(home, sub)
+    assert "will not see this change" in out
+    assert f"--workspace {sub.resolve()}" in out
+    # The command it suggests clears the block, and has nothing left to say.
+    assert "will not see" not in _allow(home, sub, "--workspace", str(sub))
+    assert _hook(home, sub) == 0
+
+
+def test_allow_notice_for_nested_policy_warns_it_covers_the_repo(tmp_path, home):
+    _global_claude_hook(home)
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    out = _allow(home, _policy(repo / "nested", "version: '1.0'\n"))
+    assert f"To cover {repo.resolve()} (the whole repo)" in out
+
+
+def test_no_allow_notice_when_the_hook_reads_the_same_folder_or_is_not_global(tmp_path, home):
+    proj = _policy(tmp_path / "proj", "version: '1.0'\n")
+    (proj / "sub").mkdir()
+    assert "will not see" not in _allow(home, proj / "sub")  # no global hook
+    _global_claude_hook(home)
+    assert "will not see" not in _allow(home, proj)
