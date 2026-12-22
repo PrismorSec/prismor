@@ -116,7 +116,6 @@ PROVIDER_ROUTES: Tuple[Tuple[str, str], ...] = (
     # /publishers/google/models/... form with one entry each.
     (":generateContent", "google"),
     (":streamGenerateContent", "google"),
-    (":batchGenerateContent", "google"),
     # Bedrock InvokeModel carries the Anthropic messages shape in its body
     # (system + messages, content blocks out), so the anthropic normalizer and
     # every anthropic rule already fit it -- only the path needed naming.
