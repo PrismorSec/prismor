@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.93.2] — 2026-12-22
+
 ### Added
 - **Reading another process's memory asks first** (`process-memory-read`): `/proc/<pid>/mem`, `gcore`, `procdump`.
 - **Hidden text-direction characters in a command or file name are reported** (`bidi-control-character`). They make a name display as a different one. A warning by default; with the rule enforced it blocks. Right-to-left scripts and emoji are not affected.
@@ -33,6 +35,8 @@
 - **A session with two slow events in a row recovers.** Only the last event that ran a hook out of time was skipped, so two of them took turns and every later call in that session timed out. Each one is now skipped after its first timeout.
 - **Approving needs a Prismor password.** `prismor approvals approve`, `memory approve`/`trust`/`sign`/`unsign`, `skills approve`, `extensions approve` and `session share --public` now refuse until one is set (`prismor unlock --set-password`), as the dashboard does. Before, with none set, they looked for an agent's environment variables, which a script can clear, so an agent could approve its own change. The setup wizard also asks for this computer's password before it sets the first Prismor password. Reported by Niraj Bhattarai and Mike Weiksner (chalkbadger).
 - **An allowed call is no longer refused because of bookkeeping** (#1328). Session analysis and the database save run after the verdict, but the hook's time limit could still hit them and refuse a call that was already allowed. They now stop on their own before the limit and a later call carries on.
+- **Gemini batch calls are refused in enforce mode**, as OpenAI and Anthropic batches are. The proxy forwarded them without screening the requests inside. Observe mode still forwards them, with secrets masked.
+- **Queued telemetry is not lost when a process stops during an upload.** A batch now stays on disk until its upload has an outcome.
 - **A timed-out call is refused after one time limit, not two.** The warm hook server ended without answering, so the same call was run and logged a second time.
 - **A timeout that let the call through is no longer recorded as a block** in the audit trail and telemetry for Claude Code.
 - **The time limit message names the stage that was running** (`during stage: policy_eval`). It named the last one that finished. `hook_timings` rows have it as `running_stage`.

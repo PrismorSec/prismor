@@ -48,7 +48,7 @@ _ACTIVE_SQL = "SELECT DISTINCT session_id FROM events INDEXED BY idx_events_ts W
 # Same columns for whole sessions. The unary + keeps SQLite off the ts index.
 _SESSION_ROWS_SQL = _ROWS_SQL.split("FROM events")[0] + """FROM events e
 WHERE e.session_id IN (SELECT value FROM json_each(?)) AND +e.ts >= ? AND e.type != 'supply_chain'
-"""
+"""  # nosec B608 - joins module constants; values are bound
 _FINDINGS_SQL = """
 SELECT rowid, session_id, event_index, severity, category, title,
        json_extract(enrichment_json, '$.action'), json_extract(enrichment_json, '$.mode'),
@@ -57,7 +57,7 @@ FROM findings WHERE rowid > ?
 """
 _SESSION_FINDINGS_SQL = _FINDINGS_SQL.split("WHERE")[0] + """WHERE session_id IN (SELECT value FROM json_each(?))
 ORDER BY rowid
-"""
+"""  # nosec B608 - joins module constants; values are bound
 
 
 def _status(findings: List[tuple]) -> str:
