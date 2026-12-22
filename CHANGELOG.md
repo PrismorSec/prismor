@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **Approving needs a Prismor password.** `prismor approvals approve`, `memory approve`/`trust`/`sign`/`unsign`, `skills approve`, `extensions approve` and `session share --public` now refuse until one is set (`prismor unlock --set-password`), as the dashboard does. Before, with none set, they looked for an agent's environment variables, which a script can clear, so an agent could approve its own change. The setup wizard also asks for this computer's password before it sets the first Prismor password. Reported by Niraj Bhattarai and Mike Weiksner (chalkbadger).
 - **A long session's events reach the database even when the hook runs short of time.** The save wrote every new event in one transaction, so a hook stopped at the 8 s limit saved none and tried them all again on the next call. It now saves what it has and resumes from there, and reads the secret vault once per save instead of once per event.
 - **The skill scan keeps what it finished.** Its cache was written only after every skill, so on a machine with many skills each new session timed out and started over. Skills not reached in time are scanned in a later session.
 

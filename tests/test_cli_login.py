@@ -230,7 +230,7 @@ class _Tty:
         return self._tty
 
 
-def test_only_a_person_at_a_terminal_can_make_a_session_public(monkeypatch, capsys):
+def test_only_a_person_at_a_terminal_can_make_a_session_public(monkeypatch):
     from prismor.runtime import cli, unlock
     monkeypatch.setattr("sys.stdin", _Tty(False))
     with pytest.raises(SystemExit, match="person at the keyboard"):
@@ -246,6 +246,5 @@ def test_only_a_person_at_a_terminal_can_make_a_session_public(monkeypatch, caps
     assert cli._confirm_public_share() == "password"
 
     monkeypatch.setattr(unlock, "is_configured", lambda: False)
-    monkeypatch.setattr("prismor.runtime.agent_env.running_under_agent", lambda: False)
-    assert cli._confirm_public_share() == "no-password"
-    assert "No Prismor password is set" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="No Prismor password is set"):
+        cli._confirm_public_share()

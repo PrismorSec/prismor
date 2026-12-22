@@ -221,8 +221,8 @@ def share_session(session_id: str, access: Optional[str] = None, emails: Optiona
                   confirmed: Optional[str] = None, timeout: float = 30.0) -> Dict[str, Any]:
     """Create (or widen) the share for one of your sessions; returns {url, command, access, people}.
 
-    ``confirmed`` says how a person approved a public link ("password" or
-    "no-password"); the server refuses ``access="public"`` without it.
+    ``confirmed`` says how a person approved a public link ("password");
+    the server refuses ``access="public"`` without it.
     """
     body: Dict[str, Any] = {}
     if access:
