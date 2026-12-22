@@ -22,6 +22,16 @@ The scanner automatically discovers configs from:
 
 Each MCP server and skill entry is evaluated against Prismor's policy rules. Findings are sorted by severity (critical first) so the most dangerous issues are always at the top.
 
+## Claude Code settings, hooks and skill commands
+
+For `.claude/settings.json` and `.claude/settings.local.json`, the scan reports:
+
+- `settings-bypass-permissions`: every session starts with permission prompts off.
+- `settings-auto-approve-mcp`: every MCP server a repository brings is approved in advance.
+- `settings-allow-any-command`: an allow entry such as `Bash` or `Bash(*)` covers any shell command.
+
+It also puts hook commands, and shell commands written in a `SKILL.md`, through the shell rules. It reports the ones that would send secrets, run a remote script or destroy data. Nothing is executed and no package is looked up.
+
 ## Remote MCP transport checks
 
 MCP servers increasingly run over the network (`http`, `sse`, `streamable-http`) instead of a local stdio process. `prismor scan` audits the transport of every remote MCP server it discovers and raises a finding for each insecure pattern:
