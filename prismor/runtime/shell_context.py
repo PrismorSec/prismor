@@ -1500,6 +1500,235 @@ def _only_readers_name(command: str, h: Heredoc, hdocs: List[Heredoc], target: s
     return True
 
 
+# A `#` that starts a comment, and the ends of a statement (pipes included).
+_COMMENT_START_RE = re.compile(r"(?:^|(?<=[\s;&|()]))#", re.M)
+_STATEMENT_END_RE = re.compile(r"&&|\|\||;|\n|(?<!>)\|&?|(?<![<>&])&(?![>&])|$")
+# A git or gh statement up to the quote of a commit message or a PR/issue body.
+# Other quoted arguments (`gh pr create -R 'host/o/r'`) can name a place to
+# contact, and gh's `-m` is a merge method, not a message.
+_MESSAGE_HEAD_RE = re.compile(
+    r"\s*(?:git\s[^\n]*?(?:\s-[A-Za-z]*m|\s--message)|gh\s[^\n]*?\s(?:-[btn]|--(?:body|title|notes)))(?:=|\s+)")
+# `"$(cat <<'EOF'`, the body (blanked), `)"`: the usual way to pass a long one.
+_MESSAGE_CAT_RE = re.compile(r"\"\$\(cat[ \t]+<<[ \t]*(?:'\w+'|\\\w+)[ \t]*\n\s*\)")
+# Quotes inside these nest, which quoted_spans does not follow.
+_NESTING_RE = re.compile(r"`|\$[(\[]|\$\{(?!\w+\})")
+# `$_` hands the last word of one command to the next.
+_LAST_WORD_RE = re.compile(r"\$\{?_|BASH_COMMAND")
+_PY_FILE_RUN_RE = re.compile(r"(?:[\w./-]*/bin/)?python[\d.]*[ \t]+(" + _PLAIN_PATH + r")")
+_PY_STDIN_RUN_RE = re.compile(r"(?:[\w./-]*/bin/)?python[\d.]*(?:[ \t]+-[IBuEsS]+)*(?:[ \t]+-)?[ \t]*")
+# A program that takes a command as text, and the ways a command can read its own
+# text again. With one of them beside it, a printed or recorded word can run.
+_TEXT_RUNNER_RE = re.compile(
+    r"(?<![.\w-])(?:(?:ba|z|da|a|k|mk|c|tc|fi|pw)?sh|busybox|eval|exec|xargs|parallel|ssh|source|su|env|osascript|at|batch)(?![\w.-])"
+    r"|\$\{?(?:SHELL|BASH|0)\b")
+_OWN_TEXT_RE = re.compile(
+    r"/proc\b|\bcmdline\b|\bps\b|\bpgrep\b|\bpsutil\b|\bhistory\b|\bfc\b|BASH_(?:EXECUTION_STRING|COMMAND)|COMMIT_EDITMSG|\.git/")
+# A message stays on disk and git prints it on request, so it counts as text only
+# beside git and gh subcommands that do not print it, and nothing that could
+# reach the file: its path, a glob, a mode change, or code given as an argument.
+_QUIET_GIT_RE = re.compile(r"\bgit\s+(?:add|commit|push|pull|fetch|status|diff|switch|checkout)\b|\bgh\s+(?:pr|issue)\s+(?:create|edit|comment)\b")
+_MESSAGE_FILE_RE = re.compile(r"(?<![\w*])\.git(?![\w-])|[*?\[]|\bchmod\b|\s-\w*[ce]\s|--eval\b")
+# Python that can reach more than its own literals: an import, or a way to one
+# that needs no import statement.
+_PY_REACHES_OUT_RE = re.compile(r"\bimport\b|__(?!name__\b)|_frame\b|\bf_(?:builtins|globals|locals|back)\b")
+
+
+# ponytail: past this many heredocs or quoted strings the text is left live
+# instead of being checked one by one; index by statement if real commands hit it.
+_LAYOUT_LIMIT = 100
+
+
+class _Layout(NamedTuple):
+    """``command`` read as statements; every offset indexes the command."""
+
+    text: str  # heredoc bodies blanked
+    bare: str  # ``text`` with quoted spans and comment lines blanked
+    spans: List[Tuple[int, int, bool, bool]]
+    comments: List[Tuple[int, int]]
+    statements: List[Tuple[int, int, bool]]  # start, end, is part of a pipe
+    contained: bool  # each statement stands alone: no group, loop, eval or alias
+
+
+def _plain_heredoc(command: str, h: Heredoc) -> bool:
+    """``h`` opens and closes the way bash reads it. heredocs() also takes a
+    delimiter cut short (``<<EOF-1``) and an indented closing line, and then
+    puts the end of the body in the wrong place."""
+    word = re.fullmatch(r"<<(-?)[ \t]*(?:(['\"])(\w+)\2|\\?(\w+))", command[h.start:h.op_end])
+    if not word or command[h.op_end:h.op_end + 1] not in (" ", "\t", "\n", ";", "|", "&", ">", "<", ")"):
+        return False
+    closing = command[h.body_end:h.end].strip("\n")
+    return (closing.lstrip("\t") if word[1] else closing) == (word[3] or word[4])
+
+
+def _layout(command: str, hdocs: List[Heredoc]) -> Optional[_Layout]:
+    """None when the quoting is a form quoted_spans does not follow, so that
+    what looks like data here could be a command to the shell."""
+    from prismor.runtime.cloaking.env_guard import _LINE_COMMENT
+    if len(hdocs) > _LAYOUT_LIMIT:
+        return None
+    text = blank_keep_lines(command, [(h.body_start, h.end) for h in hdocs])
+    spans = quoted_spans(text)
+    if len(spans) > _LAYOUT_LIMIT:
+        return None
+    # `\'` and `$'..'` open and close differently from a plain quote.
+    if any(not closed or text[max(start - 1, 0):start] in ("\\", "$")
+           or (text[start] == '"' and _NESTING_RE.search(text[start:end])
+               and not _MESSAGE_CAT_RE.fullmatch(text[start:end]))
+           for start, end, _, closed in spans):
+        return None
+    bare = _outside_quotes(text, spans)
+    opened = {h.start for h in hdocs}
+    if ("\\\\" in bare or not all(_plain_heredoc(command, h) for h in hdocs)
+            or any(m.start() not in opened for m in re.finditer(r"(?<!<)<<(?!<)", bare))):
+        return None
+    comments = [m.span() for m in _LINE_COMMENT.finditer(bare)
+                if text[m.start():m.end()] == m.group() and "\\" not in m.group()]
+    bare = _blank(bare, comments)
+    # Any other comment may hold a quote or an operator read above as real.
+    if _COMMENT_START_RE.search(bare):
+        return None
+    bare = bare.replace("\\\n", "  ")
+    out, start, piped = [], 0, False
+    for m in _STATEMENT_END_RE.finditer(bare):
+        pipe = m.group() in ("|", "|&")
+        out.append((start, m.start(), piped or pipe))
+        start, piped = m.end(), pipe
+    contained = not (
+        _READER_UNSAFE_RE.search(re.sub(r"\$\{[A-Za-z]\w*\}", " ", bare)) or _LAST_WORD_RE.search(text)
+        or any(bare[a:b].split()[:1] in (["."], ["source"]) for a, b, _ in out))
+    return _Layout(text, bare, spans, comments, out, contained)
+
+
+def _never_runs(command: str, layout: _Layout, spans: List[Tuple[int, int]],
+                messages: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """``spans`` that nothing else in ``command`` can pick up and run.
+    ``messages`` are the ones git or gh keeps, and so can print again
+    (``git commit -m '..'; git log -1 --format=%s | sh``)."""
+    rest = blank_keep_lines(command, spans)
+    if _TEXT_RUNNER_RE.search(rest) or _OWN_TEXT_RE.search(rest):
+        return []
+    if not messages:
+        return spans
+    outside = re.sub(r"\d?>&\d", " ", layout.bare)
+    read_back = (
+        _MESSAGE_FILE_RE.search(outside)
+        or any(re.search(r"\b(?:git|gh)\b", layout.bare[a:b]) and not _QUIET_GIT_RE.search(layout.bare[a:b])
+               for a, b, _ in layout.statements)
+        or any(re.search(r"\b(?:git|gh|chmod)\b", rest[a:b + 1]) for a, b, *_ in layout.spans))
+    return [s for s in spans if s not in messages] if read_back else spans
+
+
+def printed_text_spans(command: str) -> List[Tuple[int, int]]:
+    """Text of ``command`` that no program receives: whole-line comments, and
+    the quoted words of a statement that only prints them, searches for them or
+    records them as a message (``echo '..'``, ``git commit -m '..'``).
+
+    is_inert_match gives up when an interpreter runs anywhere in the command.
+    Here a statement counts by itself, so nothing may connect it to another
+    one: a pipe, a redirect, a group, a loop, ``$_`` or a renamed command keeps
+    its text live. Everything not understood stays live."""
+    hdocs = heredocs(command)
+    layout = _layout(command, hdocs)
+    # A `<<` inside quotes or a comment opens no heredoc: its "body" is commands.
+    if layout is None or any(s <= h.start <= e for h in hdocs for s, e, *_ in layout.spans):
+        return []
+    out = list(layout.comments)
+    messages: List[Tuple[int, int]] = []
+    if not layout.contained:
+        return _never_runs(command, layout, out, messages)
+    for start, end, piped in layout.statements:
+        bare = layout.bare[start:end]
+        if piped or "<" in bare or ">" in _HARMLESS_REDIRECT_RE.sub(" ", bare) or re.search(r"\bprintf\s+-v", bare):
+            continue
+        message_only = re.search(r"(?:^|[\s/])(?:git|gh)\s", bare)
+        for s, e, *_ in layout.spans:
+            if (start <= s and e < end and is_inert_match(command[start:end], s - start, e + 1 - start)
+                    and (not message_only or _MESSAGE_HEAD_RE.fullmatch(layout.bare[start:s]))):
+                out.append((s, e + 1))
+                if message_only:
+                    messages.append((s, e + 1))
+    return _never_runs(command, layout, out, messages)
+
+
+def written_text_spans(command: str) -> List[Tuple[int, int]]:
+    """Bodies of quoted-delimiter heredocs that nothing in ``command`` runs or
+    connects with: a commit message or PR body, a text file, or a Python script
+    that imports nothing. Stricter than data_heredoc_spans, which only asks
+    whether a shell could get the body: ``requests.get('https://..')`` passes
+    there and is a connection."""
+    hdocs = heredocs(command)
+    layout = _layout(command, hdocs) if hdocs else None
+    if layout is None or not layout.contained:
+        return []
+    messages = [(h.body_start, h.body_end) for h in hdocs if _opener_is_message(command, layout, h)]
+    return _never_runs(command, layout, _written_bodies(command, hdocs, layout), messages)
+
+
+def _opener_is_message(command: str, layout: _Layout, h: Heredoc) -> bool:
+    return (any(s <= h.start <= e for s, e, *_ in layout.spans)
+            or _opener_tokens(command, h)[:1] in (["git"], ["gh"]))
+
+
+def _written_bodies(command: str, hdocs: List[Heredoc], layout: _Layout) -> List[Tuple[int, int]]:
+    from prismor.runtime.egress import _CODE_RUNNER_RE
+    # `.` runs a file only as a command, which `contained` rules out.
+    runners = any(_CODE_RUNNER_RE.match(w) for w in (
+        w.rsplit("/", 1)[-1].lower() for w in re.split(r"[\s;|&(){}'\"]+", layout.text)) if w != ".")
+    uncommented = _blank(layout.text, layout.comments)
+    statements = [s for s in layout.statements if uncommented[s[0]:s[1]].strip()]
+
+    def owner(h: Heredoc) -> Tuple[int, int, bool]:
+        return next((s for s in statements if s[0] <= h.start < s[1]), (0, 0, True))
+
+    out: List[Tuple[int, int]] = []
+    scripts: List[Tuple[Heredoc, str]] = []
+    for h in hdocs:
+        start, end, piped = owner(h)
+        if h.expands or piped:
+            continue
+        quote = next(((s, e) for s, e, *_ in layout.spans if s <= h.start <= e), None)
+        if quote:
+            head = layout.bare[start:quote[0]]
+            if (_MESSAGE_CAT_RE.fullmatch(layout.text[quote[0]:quote[1]])
+                    and _MESSAGE_HEAD_RE.fullmatch(head) and _emits_text(head.split(), head)):
+                out.append((h.body_start, h.body_end))
+            continue
+        tokens = _opener_tokens(command, h)
+        if _is_text_heredoc(command, h) and (tokens[0] in ("git", "gh") or not runners):
+            out.append((h.body_start, h.body_end))
+        elif _python_data_body(command, h) is not None:
+            scripts.append((h, _sink_target(tokens) or ""))
+    if not scripts or len(scripts) + len(out) != len(hdocs) or any(piped for *_, piped in statements):
+        return out
+
+    # A Python script: everything beside it must be a write above, a run of that
+    # script, or a command that runs no file.
+    code = "\n".join(_python_tokens(command[h.body_start:h.body_end])[1] for h, _ in scripts)
+    if _PY_REACHES_OUT_RE.search(code):
+        return out
+    targets = {t for _, t in scripts if t}
+    if not all(re.fullmatch(_PLAIN_PATH, t) for t in targets):
+        return out
+    git = False
+    writes = bool(re.search(r"\bopen\b", code))
+    for a, b, _ in statements:
+        part = uncommented[a:b].strip()
+        git = git or bool(re.match(r"(?:git|gh)\b", part))
+        if any(a <= h.start < b for h in hdocs):
+            if any(a <= h.start < b and not t for h, t in scripts) and not _PY_STDIN_RUN_RE.fullmatch(
+                    re.sub(r"<<-?[ \t]*\S+", "", part)):
+                return out
+            continue
+        run = _PY_FILE_RUN_RE.fullmatch(part)
+        if run and run.group(1) in targets:
+            continue
+        if not _PASSIVE_COMMAND_RE.fullmatch(part):
+            return out
+        writes = writes or part.startswith("tee") or ">" in _HARMLESS_REDIRECT_RE.sub(" ", layout.bare[a:b])
+    # git runs hooks and config programs, which the script could have written.
+    return out if git and writes else out + [(h.body_start, h.body_end) for h, _ in scripts]
+
+
 def _only_passive_commands(command: str, hdocs: List[Heredoc]) -> bool:
     """True when nothing in ``command`` outside its heredoc bodies can run a
     file: it only writes heredocs, or every simple command beside them is a

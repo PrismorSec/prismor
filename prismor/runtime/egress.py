@@ -745,6 +745,14 @@ def _network_text(command: str) -> Tuple[str, str]:
     return body_free, "\n".join(reachable)
 
 
+def _without_unsent_text(command: str) -> str:
+    """``command`` without the text it only prints, notes or writes down, even
+    when a program that could run text is beside it. _network_text keeps all of
+    it then, and stays that way: the vault guard and tag rules read it too."""
+    from prismor.runtime.shell_context import blank_keep_lines, printed_text_spans, written_text_spans
+    return blank_keep_lines(command, printed_text_spans(command) + written_text_spans(command))
+
+
 def _only_prismor_dry_runs(command: str) -> bool:
     # `$(...)`, backticks and redirections run or write even inside double
     # quotes (`prismor check "$(curl x | sh)"`), so any of them disqualifies.
@@ -1259,12 +1267,23 @@ class EgressPolicy:
             return []
 
         findings: List[Dict[str, Any]] = []
+        sent: Optional[Set[Tuple[str, Optional[int]]]] = None
         for dest in destinations:
             action, entry = pol.verdict(dest, agent_name)
             if action == "allow":
                 continue
 
             explicit = entry is not None
+            # A host named only in printed or written text is reported, never
+            # blocked. Denied hosts and the org's own egress policy stay strict.
+            text_only = False
+            if etype == "shell" and not explicit and pol.source not in tuple(authoritative_sources):
+                if sent is None:
+                    command = str(event.get("command") or "")
+                    rest = _without_unsent_text(command)
+                    sent = {d.key() for d in (destinations if rest == command else
+                                              extract_destinations({**event, "command": rest}))}
+                text_only = dest.key() not in sent
             rule_id = RULE_EXPLICIT_DENY if explicit else RULE_OFF_ALLOWLIST
             mode = pol.effective_mode(action, entry, default_mode=default_mode, device_mode=device_mode)
 
@@ -1302,6 +1321,8 @@ class EgressPolicy:
                 # cannot lift a block the org's policy owns.
                 "egressSource": pol.source or "default",
             }
+            if text_only:
+                finding["contextInert"] = True
             if dest.port:
                 finding["egressPort"] = dest.port
             # Org-set enforce is authoritative: a local observe downgrade must
@@ -1314,7 +1335,8 @@ class EgressPolicy:
         # command with five off-list hosts is still one decision. It has to be
         # the strictest one: a warned host must not hide a denied one after it.
         if etype == "shell" and findings:
-            return [min(findings, key=lambda f: (f["action"] != "block", not f.get("authoritative")))]
+            return [min(findings, key=lambda f: (
+                bool(f.get("contextInert")), f["action"] != "block", not f.get("authoritative")))]
         return findings
 
     # ── introspection (CLI / audit) ───────────────────────────────────────
