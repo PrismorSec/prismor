@@ -3397,6 +3397,7 @@ def _extract_mcp_response_text(response: Any) -> str:
         return ""
     if isinstance(response, str):
         return response
+    from prismor.runtime.inline_images import is_image
     parts: List[str] = []
 
     def _walk(node: Any) -> None:
@@ -3415,6 +3416,13 @@ def _extract_mcp_response_text(response: Any) -> str:
                 if ((k == "text" and isinstance(text, str)) or k == "blob"
                         or (block and k in _MCP_BLOCK_FRAMING)):
                     continue
+                # Claude's image block keeps the bytes one level down, in `source`.
+                # Read as text they filled the scan window, so words after a
+                # screenshot were never screened. Only inside an image block:
+                # anywhere else the model reads the string as text.
+                if (k == "source" and node.get("type") == "image" and isinstance(v, dict)
+                        and is_image(v.get("data"))):
+                    v = {**v, "data": ""}
                 _walk(v)
         elif isinstance(node, list):
             for item in node:

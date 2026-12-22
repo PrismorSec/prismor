@@ -12,7 +12,7 @@ from pathlib import Path
 from collections.abc import Sequence
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
 
-from prismor.runtime.inline_images import strip_images as _strip_images
+from prismor.runtime.inline_images import is_image as _is_image, strip_images as _strip_images
 
 try:  # POSIX advisory locks; absent on Windows.
     import fcntl
@@ -315,7 +315,8 @@ def _recloak_event(event: Dict[str, Any], secret_map: Optional[List[tuple[str, s
             for real, placeholder in secret_map:
                 if real in s:
                     s = s.replace(real, placeholder)
-            return mask_secret_patterns(s)
+            # No credential to find in an image, and looking took 0.4 s per 0.8 MB.
+            return s if _is_image(s) else mask_secret_patterns(s)
         if isinstance(obj, (list, tuple)):
             return [scrub(x) for x in obj]
         if isinstance(obj, dict):
@@ -680,6 +681,29 @@ def session_snapshot_lock(workspace: Path, session_id: str) -> Iterator[bool]:
         yield got
 
 
+_RERUN_TAIL_BYTES = 16 << 20
+
+
+def _logged_by_first_run(log_path: Path, event: Dict[str, Any]) -> bool:
+    """True when the warm server's run of this same call, which never answered,
+    got as far as logging it. Only the log line is skipped then: the audit
+    record, findings and telemetry come later in a run and may be missing.
+
+    ponytail: needs the agent's own call id; a call without one can be logged twice."""
+    def ident(e: Dict[str, Any]) -> tuple:
+        raw = (e.get("metadata") or {}).get("raw")
+        raw = raw if isinstance(raw, dict) else {}
+        return e.get("agent_event"), raw.get("tool_use_id") or raw.get("toolUseId")
+    want = ident(event)
+    if not want[1]:
+        return False
+    needle = json.dumps(want[1]).encode("utf-8")
+    with log_path.open("rb") as fh:
+        fh.seek(max(0, os.fstat(fh.fileno()).st_size - _RERUN_TAIL_BYTES))
+        return any(needle in line and any(ident(e) == want for e in _parse_log_line(line.decode("utf-8", "replace")))
+                   for line in fh)
+
+
 def append_session_event(workspace: Path, session_id: str, event: Dict[str, Any]) -> Path:
     ensure_data_dirs(workspace)
     event = _recloak_event(event)
@@ -695,8 +719,11 @@ def append_session_event(workspace: Path, session_id: str, event: Dict[str, Any]
     # atomic, so the payload alone can also tear. Build the line first, then
     # take an advisory lock so cooperating writers serialize.
     payload = json.dumps(event) + "\n"
+    from prismor.runtime import hookd
     with log_path.open("a", encoding="utf-8") as handle:
         with _locked(handle):
+            if hookd.SENT and _logged_by_first_run(log_path, event):
+                return log_path
             handle.write(payload)
             handle.flush()
     return log_path

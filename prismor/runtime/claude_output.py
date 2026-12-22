@@ -77,8 +77,9 @@ _FILE_TOOLS = frozenset({"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "
 
 def _mask_strings(x: Any, depth: int = 0) -> Any:
     from prismor.runtime.cloaking.patterns import mask_credentials
+    from prismor.runtime.inline_images import is_image
     if isinstance(x, str):
-        return mask_credentials(x)[0]
+        return x if is_image(x) else mask_credentials(x)[0]
     if depth > 8:
         return x
     if isinstance(x, dict):
