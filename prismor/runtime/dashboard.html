@@ -9499,15 +9499,31 @@ function ovExportCsv() {
 }
 // Fine stacked bars (allowed, flagged, asked, blocked) with a hover tooltip.
 const CC_SERIES = [['allowed', 'Allowed', 'sw-a'], ['flagged', 'Flagged', 'sw-f'], ['asked', 'Asked', 'sw-q'], ['blocked', 'Blocked', 'sw-b']];
-async function loadCallsChart(days, tsFallback) {
-  const n = Math.max(1, parseInt(days, 10) || 7);
+let _ccReq = 0, _ccDays = 0;
+// A message in place of the chart. The totals and Allow rate come from the same request, so they go too.
+function blankCallsChart(html, rateNote) {
+  clearTimeout(window._ccT); window._ccPts = null; _ccDays = 0;  // or a resize redraws the old bars
+  const set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+  const host = document.getElementById('callsChart'); if (host) host.innerHTML = '<div class="empty">' + html + '</div>';
+  ['ccTotal', 'ccPass', 'ccFlag', 'ccAsk', 'ccBlock', 'kpiRate'].forEach(id => set(id, '-'));
+  set('ovRateSub', rateNote);
+}
+async function loadCallsChart(days) {
+  const n = Math.max(1, parseInt(days, 10) || 7), req = ++_ccReq;
+  if (_ccDays !== n) blankCallsChart('Loading…', ' ');
   const bh = Math.max(1, Math.round(n * 24 / 60));
   try {
     // fit=1: when the calls are bunched into a few bars, the server zooms the chart to when they happened.
     const d = await apiFetch('/api/logs?days=' + n + '&limit=1&bucket_hours=' + bh + '&fit=1', { timeoutMs: 30000 });
+    if (req !== _ccReq) return;  // the window changed while this one was loading
     renderCallsChart(d.histogram || [], bh, d.fitSeconds || 0);
+    _ccDays = n;
   } catch (e) {
-    renderCallsChart((tsFallback || []).map(p => ({ t: p.date, allowed: p.passed || 0, flagged: 0, asked: 0, blocked: p.intercepted || 0 })), 24);
+    if (req !== _ccReq) return;
+    console.error('[prismor] calls chart:', e);
+    // No stand-in from /api/stats: its daily series is always 30 days and counts events, not calls.
+    blankCallsChart('Could not load tool calls: ' + safe(e.name === 'AbortError' ? 'the server took too long to answer.' : e.message)
+      + ' <a class="link" onclick="loadCallsChart(' + n + ')">Try again</a>', 'unavailable');
   }
 }
 let _ccW = 0;
@@ -9869,6 +9885,7 @@ async function loadStats(){
   try{
     const days=document.getElementById('globalDays').value;
     const data=await apiFetch('/api/stats?days='+days,{timeoutMs:30000});
+    if(document.getElementById('globalDays').value!==days) return;  // the window changed; its own load draws the page
     const badge=document.getElementById('statusBadge');
     const hasData=data.kpis&&data.kpis.toolCallsInspected24h>0;
     badge.className='badge '+(hasData?'badge-live':'badge-demo');
@@ -9929,7 +9946,7 @@ async function loadStats(){
     lineChart.data.datasets[0].data=ts.map(t=>t.passed);
     lineChart.data.datasets[1].data=ts.map(t=>t.intercepted);
     lineChart.update();
-    loadCallsChart(days, ts);
+    loadCallsChart(days);
     window._stats = data; ssFillStats();
     const ab=data.agentBlockedCommands||[];
     agentBarChart.data.labels=ab.map(a=>a.agent); agentBarChart.data.datasets[0].data=ab.map(a=>a.blocked); agentBarChart.update();
