@@ -1,6 +1,9 @@
 ## [Unreleased]
 
+## [1.93.0] — 2026-12-21
+
 ### Added
+- **Unregistered credentials are masked in Claude Code tool output.** On for every Claude Code install, observe mode included. Every tool but the file tools has vendor-shaped keys and tokens replaced with `[REDACTED:secret]` before the model reads them. `Read` adds a notice instead, and a `Write` or `Edit` that would save the marker over a credential is refused.
 - **`prismor cloak install --exec-wrap`** (Claude Code, macOS and Linux) masks Bash output as the command runs, through `CLAUDE_CODE_SHELL_PREFIX`, so calls are no longer rewritten. In auto mode, a rewritten call made Claude Code refuse the later calls in the same response. Off by default. The first Bash call of a session, `@@SECRET:` placeholders, sandbox calls and Monitor are still rewritten.
 
 ### Fixed
