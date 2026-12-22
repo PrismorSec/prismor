@@ -6,6 +6,10 @@ a week of events takes seconds. So each workspace DB gets a small in-process
 index of light rows (no blobs), built once and topped up with only the new
 events on every request. Filters, facet counts and the chart run over it.
 
+Building it for all 30 days takes many seconds on a large store, so there are
+two: a small one that answers windows up to RECENT_DAYS, and the full one, built
+outside the lock and swapped in when it is ready.
+
 ponytail: the index grows for the life of the server (about 100 bytes a row,
 ~30 MB per 300k events); prune by ts if a long-lived server ever needs it.
 """
@@ -23,9 +27,12 @@ from prismor.runtime.store import (
 )
 
 MAX_DAYS = 30
+RECENT_DAYS = 7
 STATUSES = ("allowed", "blocked", "asked", "flagged")
 _LOCK = threading.Lock()
-_IDX: Dict[str, Dict[str, Any]] = {}
+_BUILD = threading.Lock()  # one full build at a time; never taken while holding _LOCK
+_IDX: Dict[str, Dict[str, Any]] = {}     # full, MAX_DAYS
+_RECENT: Dict[str, Dict[str, Any]] = {}  # stands in until the full one is ready
 
 # Light rows only: no blobs kept, though the tool name is read out of one.
 _ROWS_SQL = """
@@ -37,11 +44,18 @@ SELECT e.id, e.ts, e.session_id, e.type, e.agent_event,
 FROM events e INDEXED BY idx_events_ts
 WHERE e.ts >= ? AND e.id > ? AND e.type != 'supply_chain'
 """
+# Same columns for whole sessions. The unary + keeps SQLite off the ts index.
+_SESSION_ROWS_SQL = _ROWS_SQL.split("FROM events")[0] + """FROM events e
+WHERE e.session_id IN (SELECT value FROM json_each(?)) AND +e.ts >= ? AND e.type != 'supply_chain'
+"""
 _FINDINGS_SQL = """
 SELECT rowid, session_id, event_index, severity, category, title,
        json_extract(enrichment_json, '$.action'), json_extract(enrichment_json, '$.mode'),
        json_extract(enrichment_json, '$.ruleId')
 FROM findings WHERE rowid > ?
+"""
+_SESSION_FINDINGS_SQL = _FINDINGS_SQL.split("WHERE")[0] + """WHERE session_id IN (SELECT value FROM json_each(?))
+ORDER BY rowid
 """
 
 
@@ -59,18 +73,37 @@ def _status(findings: List[tuple]) -> str:
     return "flagged"
 
 
-def _refresh(db) -> Dict[str, Any]:
+def _new_index(recent: bool = False) -> Dict[str, Any]:
     # post: call event id -> (result id, result ts, result rn); merged: result
     # ids folded into their call; pending: calls still waiting for a result.
-    idx = _IDX.setdefault(str(db), {"last_id": 0, "last_f": 0, "rows": [], "findings": {},
-                                    "post": {}, "merged": set(), "pending": {}})
+    # sids: the sessions a recent index holds; None on a full one.
+    return {"last_id": 0, "last_f": 0, "rows": [], "findings": {}, "post": {}, "merged": set(), "pending": {},
+            "sids": set() if recent else None}
+
+
+def _cutoff(days: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _refresh(db, idx: Dict[str, Any]) -> bool:
+    """Add what is new in the store to `idx`. False if the store can't be opened."""
     conn = _connect_ro(db)
     if conn is None:
-        return idx
+        return False
     try:
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=MAX_DAYS)).strftime("%Y-%m-%dT%H:%M:%S")
-        last = idx["last_id"]
-        new = conn.execute(_ROWS_SQL, (cutoff, idx["last_id"])).fetchall()
+        conn.execute("BEGIN")  # every read below sees the same store
+        sids_held = idx["sids"]
+        first_recent = sids_held is not None and not idx["last_id"]
+        new = conn.execute(_ROWS_SQL, (_cutoff(RECENT_DAYS if first_recent else MAX_DAYS), idx["last_id"])).fetchall()
+        fresh = ""
+        if sids_held is not None:
+            # A result pairs with the oldest open call of its session, which can be
+            # older than the recent window. So a session comes in whole or not at all.
+            joined = {r["session_id"] for r in new} - sids_held
+            if joined:
+                fresh = json.dumps(sorted(joined))
+                new = [r for r in new if r["session_id"] not in joined]
+                new += conn.execute(_SESSION_ROWS_SQL, (fresh, _cutoff(MAX_DAYS))).fetchall()
         # findings.event_index is the event's position in its WHOLE session,
         # so number every event of the sessions these rows belong to.
         sids = list({r["session_id"] for r in new})
@@ -85,6 +118,14 @@ def _refresh(db) -> Dict[str, Any]:
                 prev = sid
                 rn[eid] = n
         agents = dict(conn.execute("SELECT session_id, agent FROM sessions").fetchall()) if new else {}
+        if sids_held is None:
+            found = conn.execute(_FINDINGS_SQL, (idx["last_f"],)).fetchall()
+        else:
+            found = [f for f in conn.execute(_FINDINGS_SQL, (idx["last_f"],)) if f[1] in sids_held] if sids_held else []
+            if fresh:
+                found += conn.execute(_SESSION_FINDINGS_SQL, (fresh,)).fetchall()
+        last_f = conn.execute("SELECT coalesce(max(rowid), 0) FROM findings").fetchone()[0]
+        # All reads are done: from here `idx` changes, and nothing can fail halfway.
         new.sort(key=lambda r: r["id"])
         for r in new:
             # One row per tool call: a PostToolUse folds into its PreToolUse,
@@ -111,31 +152,58 @@ def _refresh(db) -> Dict[str, Any]:
                                 tool, server, r["detail"] or "", rn.get(r["id"], -1), agents.get(r["session_id"]) or ""))
             idx["last_id"] = max(idx["last_id"], r["id"])
         if new:
-            idx["rows"].sort(key=lambda x: x[1], reverse=True)
-        for f in conn.execute(_FINDINGS_SQL, (idx["last_f"],)):
+            # Newest first; the id breaks ties, so both indexes give one order.
+            idx["rows"].sort(key=lambda x: (x[1], -x[0]), reverse=True)
+        for f in found:
             idx["findings"].setdefault((f[1], f[2]), []).append(tuple(f)[3:])
-            idx["last_f"] = max(idx["last_f"], f[0])
+        idx["last_f"] = last_f
+        if fresh:
+            sids_held |= joined
     finally:
         conn.close()
-    return idx
+    return True
+
+
+def _build_full() -> None:
+    """Build the MAX_DAYS index of every store that has none. Holds _LOCK only
+    to swap it in, so short windows keep answering from the recent index."""
+    with _BUILD:
+        for ws in _state_query_workspaces():
+            db = get_db_path(ws)
+            if str(db) in _IDX:
+                continue
+            idx = _new_index()
+            if _refresh(db, idx):
+                with _LOCK:
+                    _IDX[str(db)] = idx
+                    _RECENT.pop(str(db), None)
 
 
 def warm() -> None:
-    """Build the index ahead of the first request (the cold read takes seconds)."""
-    try:
-        _all_rows(1)
-    except Exception:
-        pass
+    """Build the indexes ahead of the first request, the recent one first."""
+    for step in (lambda: _all_rows(1), _build_full):
+        try:
+            step()
+        except Exception:
+            pass
 
 
 def _all_rows(days: int):
     """(workspace index, row, status, findings, result) for every call or
     event in the window, newest first. `result` is the folded-in PostToolUse."""
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+    if days > RECENT_DAYS:
+        _build_full()
+    cutoff = _cutoff(days)
     out = []
     with _LOCK:
         for wi, ws in enumerate(_state_query_workspaces()):
-            idx = _refresh(get_db_path(ws))
+            db = get_db_path(ws)
+            idx = _IDX.get(str(db))
+            if idx is None:
+                if days > RECENT_DAYS:
+                    continue  # the store could not be opened
+                idx = _RECENT.setdefault(str(db), _new_index(recent=True))
+            _refresh(db, idx)
             fmap, post, merged = idx["findings"], idx["post"], idx["merged"]
             for r in idx["rows"]:
                 if r[1] < cutoff:
