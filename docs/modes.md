@@ -5,24 +5,24 @@ into `.prismor/policy.yaml` and `.prismor/agents.yaml` — setting enforcement,
 egress, tool access, tag rules, the sandbox and the data boundary together,
 in one command.
 
-![The three Prismor governance modes](../assets/prismor-modes.png)
+![The Prismor governance modes](../assets/prismor-modes.png)
 
 A mode is **not** a new enforcement path. It writes the same primitives the
 policy engine already reads, so `PolicyEngine.evaluate` never learns that modes
 exist. That indirection is the point: six policy axes hand-assembled per project
-is how a security tool ends up configured wrong. Three named postures, each with
+is how a security tool ends up configured wrong. Four named postures, each with
 an honest residual-risk statement, is something a developer can actually choose
 between.
 
 ```bash
-prismor mode list               # the three postures, with coverage and friction
+prismor mode list               # the four postures, with coverage and friction
 prismor mode explain dev-safe   # the full trade, including what it does not stop
 prismor mode apply dev-safe     # compile it into this workspace
 prismor mode show               # what this workspace runs, and any drift
 ```
 
 `prismor setup` offers this choice directly: pick **enforce** and the wizard
-shows these three with their coverage and friction bars, falling through to the
+shows these four with their coverage and friction bars, falling through to the
 rule-by-rule picker only if you choose `custom`.
 
 ---
@@ -35,8 +35,8 @@ rule-by-rule picker only if you choose `custom`.
 | **Coverage** | 31% (39/127 rules) | 32% (41/127 rules) | 100% (127/127 rules) | 83% (106/127 rules) |
 | **Friction** | 9% | 9% | 90% | 9% |
 | **Enforcement** | observe default | observe default | enforce, all rules | enforce, all rules |
-| **Egress** | default deny, ~35 dev hosts | default deny, ~35 dev hosts | default deny, nothing allowed | default deny, ~35 dev hosts |
-| **Sandbox** | enforce, network allowlist, read-only root | observe, network bridge, writable root | enforce, no network, read-only root | off unless turned on |
+| **Egress** | default deny, ~35 dev hosts | default deny, ~35 dev hosts plus cloud provider APIs | default deny, nothing allowed | default deny, ~35 dev hosts |
+| **Sandbox** | off unless turned on (then enforce, network allowlist, read-only root) | off unless turned on (then observe, network bridge, writable root) | enforce, no network, read-only root | off unless turned on |
 | **Tools denied** | none | none | `Bash`, `WebFetch`, `WebSearch` | none |
 | **Tools gated** | none | none | `Write`, `Edit` | none |
 | **Best for** | Feature branches, PR review, OSS contribution | Trusted internal repos, local Docker work | Regulated repos, PII/PHI, review-only analysis | Attended agents doing infra and release work |
@@ -70,7 +70,7 @@ never prompts.
 
 **Costs you:** a vendor API outside the list needs an explicit entry; a private
 index URL is denied rather than prompted; adding a package prompts for approval.
-Without Docker the sandbox only observes, though rules still enforce.
+Commands run on the host until you run `prismor sandbox on`.
 
 **Does not stop:** exfiltration through the channels it allows — and that list
 is wide. An injected agent can still read `.env` and paste it into a public
@@ -186,7 +186,7 @@ prismor analyze-history --no-persist          # what the policy would have block
 
 `prismor mode show` reports when a hand edit has moved the policy away from its
 mode, and prints the `--force` re-apply that resets it. It also reports when the
-sandbox was **skipped** because Docker isn't installed — rules, egress and tag
+sandbox was **skipped** because this machine has no sandbox engine — rules, egress and tag
 rules still apply, but commands run unsandboxed, which is worth knowing before
 you rely on the posture.
 

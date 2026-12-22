@@ -59,8 +59,8 @@ an additive `audit` provenance block (`seq`, `ts`, `record_hash`, `prev_hash`,
 `identity`, plus `signing_alg`, `key_id`, `signing_pubkey`, and `signature` when
 signed) so a SIEM can verify provenance off-host — see
 [Off-host verification via SIEM](audit-trail.md#off-host-verification-via-siem).
-`file`, `splunk` and `datadog` reformat this event as
-[OCSF](https://schema.ocsf.io/) or CEF; `otel` maps it to OTLP log records.
+`file`, `splunk`, `datadog`, `elastic`, `sentinel` and `s3` can reformat this event as
+[OCSF](https://schema.ocsf.io/), and `file` also as CEF; `otel` maps it to OTLP log records.
 
 ## Sink types
 
@@ -221,9 +221,9 @@ and for testing a policy without wiring a network destination.
 
 No configuration: the device key and endpoint come from the enrolled identity
 at `~/.prismor/identity.json` (see `prismor enroll`). Unlike the generic sinks
-it batches, and it sends a **redacted** record — metadata and hashes, never raw
-commands or secrets — unless the org's resolved policy sets `full_capture:
-true`. Silent no-op when the machine is not enrolled, so it can be left in the
+it batches, and what it sends depends on the org. With `full_capture: true` in the
+resolved policy (the default for new orgs) records carry commands and paths, with
+registered secrets stripped. Otherwise they carry only metadata and hashes. Silent no-op when the machine is not enrolled, so it can be left in the
 policy. See [Live telemetry](live-telemetry.md) and
 [Signed telemetry receipts](telemetry-receipts.md).
 

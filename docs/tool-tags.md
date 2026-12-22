@@ -35,18 +35,17 @@ the same tiers, mode and provenance.
 | 4 | Inference — a network response is untrusted; a call the rules judged destructive is critical | Prismor |
 
 The first non-empty tier wins, so an admin's explicit tag always beats a
-server's self-declaration, which beats generic globs. Nothing is ever left
-completely untagged unless you disable tiers 3–4.
+server's self-declaration, which beats generic globs. A tool no tier names stays untagged, like `Bash` below.
 
 Check what resolved where:
 
 ```console
 $ prismor tags list
-TOOL                        TAGS                 TIER
-Bash                        (untagged)           -
-WebFetch                    untrusted_content    default
-mcp__crm__read_customers    private_data         _meta
-mcp__Gmail__send_email      critical_action      explicit
+TOOL                        KIND         TAGS                 TIER       CONTRACT
+Bash                        shell        (untagged)           -          -
+WebFetch                    network      untrusted_content    default    -
+mcp__crm__read_customers    tool_result  private_data         _meta      -
+mcp__Gmail__send_email      tool_result  critical_action      explicit   -
 ```
 
 Inference is deliberately thin. Being a shell call, a file write, or an MCP
@@ -80,7 +79,7 @@ Disable the tier with `meta_tags_enabled: false`.
 One rule per line. Three keywords. That's the whole grammar:
 
 ```
-rule    :=  TAG ( then|with TAG )*  [ -> block|warn ]
+rule    :=  TAG ( then|with TAG )*  [ -> block|warn|redact ]
 ```
 
 - **`with`** — unordered co-occurrence: both tags appearing anywhere in the
@@ -89,6 +88,8 @@ rule    :=  TAG ( then|with TAG )*  [ -> block|warn ]
 - **`-> block`** (default) or **`-> warn`** — warn logs the finding but never
   blocks, even in enforce mode. It reports a sequence once, and again only
   after its earlier steps recur (a new fetch, for the default rule).
+- **`-> redact`** strips classified values from the completing call instead of
+  denying it.
 - The call completing the **final step** is the one blocked/warned.
 - `not`, `or`, `within`, `count` are reserved for future use.
 
@@ -162,8 +163,7 @@ The pre-existing form keeps working forever and can be mixed with `rules:`:
 ```
 
 Both compile to the same internal representation. A policy with only
-`incompatible` behaves byte-for-byte as before; if *neither* list is set, the
-default red/blue pair applies. Old runtimes simply ignore an unknown `rules:`
+`incompatible` behaves byte-for-byte as before; if *neither* list is set, the shipped default rules apply. Old runtimes simply ignore an unknown `rules:`
 key — there is no fleet flag day.
 
 ## Influence: what separates a sequence from an attack

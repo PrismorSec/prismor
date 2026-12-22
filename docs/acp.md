@@ -90,8 +90,9 @@ data-boundary mask can't be reversed and would end up in the user's file. A
 write never resolves any other placeholder, so it can't be used to copy a secret
 into a new file.
 
-Note that the editor runs the resolved command, so it may show the real value
-in its own terminal view. The model never sees it.
+The editor is handed the placeholder form and a small resolver script that fills
+it in on the machine, so the real value isn't in the command it receives. The
+model never sees it.
 
 **Pause.** `prismor pause` lifts enforcement here as it does for hooks. Calls are
 still evaluated and logged, and cloak masking keeps running.

@@ -19,8 +19,7 @@ flowchart TD
     DEC -->|true| RUN["call original execute()"]
 ```
 
-The Python runtime stays canonical. The TypeScript adapter is ~80 lines of
-HTTP client code with no Prismor Python dependency.
+The Python runtime stays canonical. The TypeScript adapter is a thin HTTP client with no Prismor Python dependency.
 
 ## Prerequisites
 
@@ -36,6 +35,7 @@ python3 -m prismor.runtime.eval_server --port 7071 --workspace .
 The server exposes:
 - `POST /v1/evaluate` — accepts a tool-call JSON body, returns a Decision
 - `GET  /health`       — liveness probe
+- `POST /v1/redact`   — masks secrets in a tool result
 
 ## Install
 
@@ -95,7 +95,7 @@ A denied call in enforce mode throws `PrismorBlocked`:
 ```typescript
 import { PrismorBlocked, prismorTools, useSubject } from "@prismor/vercel-ai";
 
-const tools = prismorTools(myTools); // once, at module scope
+const tools = prismorTools(myTools, { mode: "enforce" }); // once, at module scope
 
 // In a Next.js API route:
 export async function POST(req: Request) {
@@ -150,11 +150,12 @@ Users without an explicit IAM profile fall through to org-wide defaults.
 | `mode` | `"enforce"\|"observe"` | `"observe"` | Enforce blocks; observe logs only |
 | `failMode` | `"open"\|"closed"` | `"closed"` in enforce, `"open"` in observe | Behavior when the eval-server is unavailable |
 | `timeoutMs` | `number` | `10000` | Max wait for the eval-server per call |
-| `workspace` | `string` | `process.cwd()` | Project path for policy + IAM lookup |
+| `workspace` | `string` | `process.cwd()` | Project path for policy + IAM lookup. Ignored unless the eval-server runs with `PRISMOR_EVAL_ALLOW_REQUEST_WORKSPACE=1`; otherwise its own `--workspace` applies |
+| `apiKey` | `string` | `PRISMOR_EVAL_KEY` env var | Bearer token for the eval-server |
 | `agent` | `string` | `"vercel-ai"` | Agent label in telemetry |
 | `agentName` | `string` | same as `agent` | Per-instance name for kill-switch / per-agent controls |
 | `handoffs` | `Record<string, string>` | `{}` | Tools that hand work to another agent, mapped to its name; their arguments are screened by `settings.data_boundary.handoffs` ([Limiting subagents](subagent-limits.md)) |
-| `eventType` | `string` | `"shell"` | `shell`, `network`, `file_write`, `file_read` |
+| `eventType` | `string` | `"shell"` | `shell`, `network`, `file_write`, `file_read`, `tool_result` |
 
 ## Event type mapping
 
@@ -171,8 +172,8 @@ Set it per-tool when wrapping individually:
 
 ```typescript
 const tools = {
-  ...prismorTool("run_shell", run_shell, { eventType: "shell" }),
-  ...prismorTool("fetch_url", fetch_url, { eventType: "network" }),
+    run_shell: prismorTool("run_shell", run_shell, { eventType: "shell" }),
+  fetch_url: prismorTool("fetch_url", fetch_url, { eventType: "network" }),
 };
 ```
 
@@ -341,7 +342,7 @@ The end user's IdP token goes in `X-Prismor-Identity: Bearer <jwt>` (the
 ```json
 {
   "allow": false,
-  "reason": "[CRITICAL] Blocks rm -rf /, mkfs, dd to disk, shutdown, reboot",
+  "reason": "[CRITICAL] Blocks rm -rf /, world-writable chmod/chown -R, mkfs, dd to disk, shutdown, reboot",
   "findings": [...],
   "blocking": { ... },
   "subject": { "user_id": "alice", "team_id": null }

@@ -369,16 +369,16 @@ refuses every other one. A server cannot get in by taking an allowed name. See
 
 The regex rules above catch injection attempts that match known patterns. The semantic guard adds a second layer for paraphrased, social-engineered, and in-content injections.
 
-It is **opt-in and off by default.** Enable it per workspace:
+It is **on by default.** To turn it off for a workspace, set `enabled: false`:
 
 ```yaml
 # .prismor/policy.yaml
 settings:
   semantic_guard:
-    enabled: true
+    enabled: false
 ```
 
-The hybrid mode (default) uses a local Claude Code CLI subagent for intent disambiguation — no API key needed. The heuristic pre-screen runs in under a millisecond; the LLM is only called for the uncertain zone.
+The default mode is `auto`: a heuristic pre-screen runs on every event, and only the uncertain zone goes to a model over the API. With no model configured, it stays heuristic-only. `hybrid` also allows the local Claude Code CLI as the judge, which needs no API key but takes about 22 seconds a call.
 
 See [docs/semantic-guard.md](semantic-guard.md) for the full setup guide, configuration reference, and agent-specific instructions.
 
@@ -415,7 +415,7 @@ All events are stored under `.prismor/` in your project:
 
 ### Tamper-evident, signed receipts (enrolled devices)
 
-When a device is enrolled against the control plane, each telemetry receipt is linked into a per-device **hash chain** (a retroactively edited or deleted record breaks the recomputed linkage) and **signed with the device's Ed25519 key**. The signature covers the chain hash plus the receipt's identity (device, agent, human principal) and timestamp — so a forged or identity-swapped receipt cannot verify without the device's private key. The public key is registered at enrollment and pinned by the control plane. Signing uses the optional `cryptography` extra (`pip install "prismor[signing]"`); without it, receipts fall back to the keyless hash chain.
+When a device is enrolled against the control plane, each telemetry receipt is linked into a per-device **hash chain** (a retroactively edited or deleted record breaks the recomputed linkage) and **signed with the device's Ed25519 key**. The signature covers the chain hash plus the receipt's identity (device, agent, human principal) and timestamp — so a forged or identity-swapped receipt cannot verify without the device's private key. The public key is registered at enrollment and pinned by the control plane. Signing uses the `cryptography` package, which installs with Prismor.
 
 ## Security Audit
 

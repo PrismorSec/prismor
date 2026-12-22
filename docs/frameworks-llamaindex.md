@@ -31,8 +31,7 @@ executes a tool with `tool.acall(**kwargs)`, and synchronous code uses
 so the adapter guards those two callables: a denied call never reaches your
 function, and the denial comes back to the model as an ordinary tool output so
 the run carries on. Other `BaseTool` subclasses (`QueryEngineTool` and
-friends) are guarded at `call` / `acall`. Allowed output is redacted before
-the model reads it.
+friends) are guarded at `call` / `acall`. A `FunctionTool`'s allowed output is redacted before the model reads it.
 
 ## Use
 

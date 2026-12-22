@@ -71,6 +71,7 @@ Each package is scored additively. IOC matches, known vulnerabilities and versio
 | Version being installed was released < 1 day ago and the package is < 30 days old | +60 |
 | Version being installed is < 7 days old and adds an install script the previous release did not have, or on PyPI ships no wheel where the previous release did (package older than 30 days) | +40 |
 | Package not found on the public registry (no custom registry) | +30 |
+| Name resembles a popular package (typosquat) | +40 |
 | Runs code at install: npm pre/postinstall script, or a PyPI release with no wheel | +20 |
 | Single maintainer | +10 |
 | Custom `--registry` flag | +10 |
@@ -155,11 +156,14 @@ manifest or lockfile.
 | pnpm | `pnpm install`, `pnpm add`, `pnpm i` |
 | yarn | `yarn add` |
 | bun | `bun add`, `bun install` |
-| pip | `pip install`, `pip3 install` |
+| pip | `pip install`, `pip3 install`, `python -m pip install`, `pipx install` |
 | uv | `uv add`, `uv pip install` |
 | poetry | `poetry add` |
 | cargo | `cargo add`, `cargo install` |
 | go | `go get`, `go install` |
+| gem | `gem install`, `gem i`, `bundle add` |
+| composer | `composer require`, `composer global require` |
+| maven | `mvn dependency:get` |
 
 ---
 

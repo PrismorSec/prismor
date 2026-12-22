@@ -12,7 +12,7 @@ See also: [docs/sdk-integration.md](sdk-integration.md)
 
 Everything here is **opt-in**. On a plain install, `prismor/runtime/enterprise/*` is the
 **client** side and a guarded no-op: `is_enrolled()` returns False and every
-control-plane path short-circuits. Local protection — the 90+ default rules in
+control-plane path short-circuits. Local protection — the 120+ default rules in
 `prismor/runtime/default_policy.yaml` — is always on, enrolled or not.
 
 ## Connection lifecycle at a glance
@@ -84,7 +84,7 @@ rebuild.
 
 A deployed agent — a container, a serverless worker — has no machine to
 enroll. Instead an org admin mints an **agent key** in the dashboard
-(Connections → “SDK & deployed agents”, or Devices → Agent keys) and
+(Agents → “SDK & deployed agents”, or Devices → Agent keys) and
 wires it into the deployment:
 
 ```
@@ -144,13 +144,15 @@ The `prismor` sink (`prismor/runtime/sinks.py`) builds
 records via `telemetry.build_record()` and runs `assert_redacted()` before upload
 — a fail-closed guard.
 
-- **Redacted mode (default):** metadata + enums + hashes only — severity,
+- **Redacted mode (full capture off):** metadata + enums + hashes only — severity,
   category, rule_id, event type, agent, verdict, a *static* rule title
   (paths/hosts/URLs/secrets stripped), a 16-char `evidence_hash`, tool_name,
   managed-repo context, policy_scope, the policy layer that decided the mode (`policy_layer`: builtin, local, project, org, device or repo_exemption), on a session-scope finding who drew the scope (`scope_origin`: llm, static or operator), the applied org policy version + profile id, device_id, session_id, subject (principal
-  ids), and the deployment labels `environment` / `release` (below). **Never sent:** commands, stdout/stderr, file paths, URLs, file contents,
-  prompts, responses, payloads, matched evidence.
-- **Full capture (admin opt-in, per-org):** additionally ships evidence/content,
+  ids), the workspace folder name, a hash of the call, the rule pattern that matched, the subagent's id and type, the extension behind the call, data-class labels, the vault name of a caught secret, and the deployment labels `environment` / `release` (below). **Never sent:** commands, stdout/stderr, file paths, URLs, file contents,
+  prompts, responses, payloads, matched evidence. The one exception is an MCP
+  server with `logPayloads: true`: its masked arguments and results are sent in
+  this mode too.
+- **Full capture (on by default for new orgs; an admin can turn it off):** additionally ships evidence/content,
   still scrubbed through the cloaking secret patterns so registered secrets never
   leave. A flip is surfaced to the developer via a stderr `NOTICE` and in
   `prismor enroll-status` (`capture: FULL`).
@@ -185,13 +187,16 @@ upload elsewhere.
 
 `heartbeat` counts inspected tool calls locally and uploads one `agent_activity`
 record per ≤60s carrying *only a count* + agent/session enums — volume, not
-detail — gated to managed workspaces. Powers the "tool calls inspected" KPI.
+detail — gated to managed workspaces. Powers the "tool calls inspected" KPI. Once an hour it also sends a device status
+record: Prismor version and install kind, platform, bash version and locale, and
+which agents are hooked.
 
 ## 5. Revocation + backoff
 
-Any control-plane **401/403** ⇒ `mark_revoked()`; for 1h, control-plane calls
-short-circuit (no hammering). Local protection is unaffected — the last good
-signed policy keeps enforcing. `prismor logout` wipes identity, cached policy,
+A **401/403** carrying the console's own error code means the key was revoked:
+the org policy stops applying and control-plane calls stop for 1h. Any other
+401/403 (a proxy, a firewall) only pauses them for 5 minutes, and the last good
+signed policy keeps enforcing. Built-in and project rules apply either way. `prismor logout` wipes identity, cached policy,
 spool, heartbeat, and scope map.
 
 ## Trust model

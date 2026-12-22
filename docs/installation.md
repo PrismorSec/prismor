@@ -96,18 +96,17 @@ stale package earlier on `sys.path`.
 
 This installs enforce-mode Prismor hooks and the Cloak prevention layer. To register a secret, run `prismor cloak add stripe_key` and enter the value when prompted. To import an entire dotenv file at once, run `prismor cloak add --env-file .env`. Claude/Hermes can auto-decloak placeholders at the tool boundary. Codex hooks are block-only, so run placeholder commands through `prismor cloak run -- <command>`.
 
-### Codex needs a one-time trust step
+### Codex hook trust
 
-Codex refuses to run a hook until you have trusted it, and it records that consent
-per hook in `~/.codex/config.toml`. Until then the hooks Prismor installed are
-written, `prismor status` can list them, and **nothing is screened**: Codex logs
-each hook event and skips the command. Verified against codex-cli 0.145.0.
+Codex refuses to run a hook it does not trust, and it records that consent per
+hook in `~/.codex/config.toml`. `prismor setup` and
+`prismor install-hooks --agent codex` record it for the hooks they install.
 
-After `prismor setup` or `prismor install-hooks --agent codex`, open `codex`
-interactively once in the workspace and accept the hook-trust prompt. For headless
-or CI runs, pass `codex exec --dangerously-bypass-hook-trust`. `prismor status` and
-`prismor doctor` say when the hooks are still untrusted, and the install prints
-the same warning.
+Trust can still be missing, for example in a cloned repo that already contains
+Prismor's Codex hooks. Then **nothing is screened**: Codex logs each hook event
+and skips the command. `prismor status` and `prismor doctor` say so. To fix it,
+open `codex` interactively once in the workspace and accept the hook-trust prompt.
+For headless or CI runs, pass `codex exec --dangerously-bypass-hook-trust`.
 
 Prefer the interactive wizard? Drop the env vars:
 
@@ -117,7 +116,7 @@ bash ~/.prismor/scripts/init.sh .
 
 ## Fleet rollout (MDM / config management)
 
-One admin install that screens every user on a Linux or Windows machine, for
+One admin install that screens every user on a Linux, macOS or Windows machine, for
 Intune, SCCM, Ansible, Chef and the like: [System install](system-install.md).
 
 ## Windows
@@ -149,7 +148,7 @@ What is different under the hood:
 - **Hooks run through a shim.** Agent configs store a hook as a *shell string*,
   and the shell on Windows is `cmd.exe`, which has no `VAR=value cmd` syntax.
   `prismor setup` writes `hook-dispatch.py` into `$PRISMOR_HOME` and registers
-  `"<python>" "<shim>" hook-dispatch ...` — the one command shape `sh` and
+  `"<python>" -I "<shim>" hook-dispatch ...` — the one command shape `sh` and
   `cmd.exe` both accept. The shim does the `sys.path` fix-up the old
   `PYTHONPATH` prefix did, so hooks survive a launcher that strips user
   site-packages. If you edit hooks by hand, keep that shape: a broken hook
@@ -160,7 +159,8 @@ What is different under the hood:
   same extra that signs the [audit trail](audit-trail.md). Without it, setup
   reports the verification as skipped rather than failed.
 
-Not yet on Windows:
+Limits on Windows:
 
-- **[Cloak](sweep-and-cloak.md)** — its hooks are bash scripts registered by
-  path, so `cmd.exe` cannot run them. Use it from WSL or Git Bash.
+- **[Cloak](sweep-and-cloak.md)** hooks are bash scripts. They run in Claude Code
+  through Git Bash, its default hook shell. Without Git Bash, use WSL.
+  `--exec-wrap` is not supported.

@@ -9,8 +9,7 @@ and [docs/policy-layers-and-exemptions.md](policy-layers-and-exemptions.md).*
 
 ## The rule
 
-**Org policy is authoritative.** An admin's decision on `prismor.dev` (Admin →
-Connections → an agent's Tool access panel) always wins over a developer's
+**Org policy is authoritative.** An admin's decision on `prismor.dev` (Admin → Agents → an agent's Tool access panel) always wins over a developer's
 local `.prismor/agents.yaml` deny list and over a session's synthesized scope
 (`prismor scope edit`, the scoped-agent allowlist, the dashboard's MCP Servers
 toggles):
@@ -111,7 +110,7 @@ Content-Type: application/json
 ```
 
 `scope` may be `org`, `agent`, `device`, or `session` — same scoping as tool
-denies. Tests: `prismor/tests/test_org_tool_denies.py`
+denies. Tests: `tests/test_org_tool_denies.py`
 (`test_org_allow_overrides_local_agent_deny`,
 `test_org_allow_overrides_session_scoped_deny`,
 `test_org_allow_does_not_lift_kill_switch`,

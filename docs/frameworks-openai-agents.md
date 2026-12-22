@@ -41,8 +41,7 @@ guard_agent(agent, mode="enforce")   # every tool now policy-checked and blocked
 > **Pass `mode="enforce"` to block.** The default is `mode="observe"`: every call is checked and logged, but nothing is refused, and the guard prints one `OBSERVE mode` warning the first time it lets through a call enforce would have blocked.
 
 To guard a single tool or a plain callable, use
-`prismor_guard(tool, subject="user:alice")`. A denied call raises `PrismorBlocked`
-(or, with `raise_on_block=False`, returns the `Decision`); `guard_agent` defaults
+`prismor_guard(tool, mode="enforce", subject="user:alice")`. A denied call raises `PrismorBlocked` (or, with `raise_on_block=False`, returns the `Decision` for a plain callable and a denial string for a FunctionTool); `guard_agent` defaults
 to returning a denial string to the model so the run recovers gracefully.
 `mode="observe"` is log-only — findings are still recorded, the call proceeds.
 
@@ -83,22 +82,19 @@ changes.
 | Per-user | `Subject` | [`prismor/runtime/principal.py`](../prismor/runtime/principal.py) |
 
 By default events are emitted as `type: shell`, so `destructive-command`,
-`secret-exfiltration`, and the rest of the policy apply to tool arguments. For
-tools whose risk is a path, URL, or output, pass `event_type="file_write"` /
-`"network"` / `"tool_result"` and a `command_builder`.
+`secret-exfiltration`, and the rest of the policy apply to tool arguments. For tools whose risk is a path, URL, or output, pass `event_type="file_write"` / `"network"` / `"tool_result"`. When guarding a plain callable with `prismor_guard`, you can also pass a `command_builder`.
 
 ## Reference
 
 | Symbol | Purpose |
 |---|---|
-| `guard_agent(agent_obj, **kwargs)` | Guard all FunctionTools on an Agent in one call |
+| `guard_agent(agent_obj, **kwargs)` | Guard an Agent's FunctionTools, MCP server tools, local shell and apply_patch tools, and the agents it hands off to, in one call. Computer-use and OpenAI-hosted tools are not guarded |
 | `prismor_guard(tool, **kwargs)` | Guard a single tool or callable |
 | `use_subject(value)` | Per-request subject contextmanager |
 | `PrismorBlocked` | Raised on enforce-mode block (when `raise_on_block=True`) |
 | `build_event(...)` | Build a canonical event dict for custom hook points |
 
-All functions accept: `subject`, `workspace`, `agent`, `mode`, `session_id`,
-`event_type`, `command_builder`, `raise_on_block`. See
+Both guards accept: `subject`, `workspace`, `agent`, `name`, `mode`, `session_id`, `event_type`, `raise_on_block`, `approvals`. `prismor_guard` also takes `command_builder` (plain callables only), and `guard_agent` takes `goal`. See
 [`adapters/openai-agents/`](../adapters/openai-agents/) for full signatures.
 
 ## Other frameworks

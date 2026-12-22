@@ -103,5 +103,6 @@ upgrade, and the enrollment is kept.
 ## Remove
 
 Uninstall the app from Intune, or run `uninstall.ps1` as SYSTEM. It removes
-the hooks, `C:\Program Files\Prismor`, `C:\ProgramData\Prismor`, the sync
-task and the `PATH` entry.
+the hooks, `C:\Program Files\Prismor`, `C:\ProgramData\Prismor`, both scheduled
+tasks and the `PATH` entry. The copy inside each WSL distro stays; see
+[WSL2 coverage](deploy-wsl.md#requirements-and-limits) to remove it.

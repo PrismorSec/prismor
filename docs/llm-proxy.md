@@ -208,7 +208,8 @@ being waved through.
 
 Denied calls are replaced, not deleted: the turn keeps a text block explaining
 the refusal. An agent handed a silent no-op simply tries again; one told why
-stops.
+stops. For Claude Code the call is instead renamed `Blocked_by_Prismor__<rule>` with
+the reason as its input, so the agent reads the refusal and carries on with the turn.
 
 This holds for every call type the client is expected to run, including the
 Responses API's `shell_call`, `apply_patch_call`, `computer_call` and
@@ -364,9 +365,9 @@ JSON-RPC error the client parses (`error.code -32001`), not an HTTP crash:
 Secrets in the outbound message are masked before it reaches the other agent:
 values in the cloak vault, and vendor-shaped keys (`sk-proj-…`, `sk-ant-…`,
 `ghp_…`, `AKIA…`, an `aws_secret_access_key = …`) whether or not anyone vaulted
-them. Text in the agent's reply is redacted on the way back. Streaming A2A
-(`message/stream`) is screened on the request and forwarded on the response;
-response-side redaction of a streamed A2A reply is not yet done.
+them. Text in the agent's reply is redacted on the way back. A streamed reply
+(`message/stream`) is redacted the same way; the proxy collects it first, so it
+arrives in one piece.
 
 ## Routes
 

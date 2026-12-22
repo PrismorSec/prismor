@@ -31,16 +31,16 @@ on your existing agent or controller object, with no changes to your tool logic.
 > The Python adapters ship inside the `prismor` package (no separate PyPI
 > packages) — each extra just pulls the framework itself.
 > `prismor[frameworks]` installs all of them. Vercel AI SDK / LangChain JS
-> ship as the `@prismor/vercel-ai` npm package; Mastra ships separately as
-> `@prismor/mastra` since it wraps tools directly rather than going through
-> an eval-server client — both are genuinely separate packages since a
-> Python wheel can't bundle TypeScript.
+> ship as the `@prismor/vercel-ai` npm package; Mastra ships as
+> `@prismor/mastra`. Both call the eval-server, and both are separate packages
+> since a Python wheel can't bundle TypeScript.
 
 The multi-tenant pattern is the same in every language: guard once at startup
 with no bound subject, then wrap each request with `use_subject` (Python) or
 `useSubject` (TypeScript). A context variable (`ContextVar` / `AsyncLocalStorage`)
 threads the subject through the evaluation pipeline — thread-safe and
 async-safe, so concurrent requests for different users cannot bleed.
+Mastra is the exception: its subject is fixed when the tool is wrapped.
 
 For raw HTTP callers: pass `subject` per call in the request body or
 `X-Prismor-Subject` header. The eval-server resolves it identically.
@@ -73,7 +73,7 @@ Regardless of framework, every adapter does the same three things:
 |---|---|---|
 | OpenAI Agents SDK | `FunctionTool.on_invoke_tool` (async) | after the LLM decides to call a tool, before the function runs |
 | LangChain / LangGraph | `tool.func` + `tool.coroutine` | before `tool.invoke()` / `tool.ainvoke()` executes |
-| CrewAI | `tool.func` → `tool._run` → `tool.run` (first found) | before the tool implementation runs |
+| CrewAI | `tool.func`, `tool._run` and `tool.run` (each one the tool has; a call is checked once) | before the tool implementation runs |
 | browser-use | `Registry.execute_action` | before Playwright executes any browser action |
 | Pydantic AI | `WrapperToolset.call_tool(name, tool_args, ctx, tool)` | before `super().call_tool(...)` — the single choke point for every tool |
 | AutoGen Core (Microsoft) | `InterventionHandler.on_send(message, ...)` | before any `FunctionCall` message reaches a `ToolAgent` |
@@ -84,7 +84,7 @@ Regardless of framework, every adapter does the same three things:
 | LlamaIndex | `FunctionTool._fn` / `_async_fn` (other tools: `call` / `acall`) | before your function runs — every agent calls `tool.acall` |
 | Hugging Face smolagents | `Tool.forward` on each tool instance | before the tool runs — including calls from a `CodeAgent`'s generated code |
 | AG2 | `BaseMiddleware.on_tool_execution` (1.x); executor `function_map` (0.x) | before `call_next` / before the registered function runs |
-| BeeAI Framework | `Tool`'s `Emitter` `"start"` event | before `self._run(...)` inside `Tool.run()` |
+| BeeAI Framework | `Tool._run` on each tool instance | before the tool body runs inside `Tool.run()` |
 | Claude Code Agent SDK | `PreToolUse` hook (`HookMatcher`) | before Claude runs the tool — same hook system as the CLI |
 | Vercel AI SDK | `tool.execute` | before the tool body runs, after the LLM emits the tool call |
 | LangChain JS / LangGraph JS | `tool.invoke` (StructuredTool) | before the tool runs — covers LangGraph's `ToolNode` / `createReactAgent` |
@@ -127,7 +127,7 @@ Validated live on an Ubuntu EC2 instance with real OpenAI function calls:
 
 | Language | Adapter size | Dependencies |
 |---|---|---|
-| TypeScript (Vercel AI SDK) | ~80 lines | `npm install @prismor/vercel-ai` |
+| TypeScript (Vercel AI SDK) | npm package | `npm install @prismor/vercel-ai` |
 | Node.js (raw) | ~25 lines | built-in `fetch` |
 | Ruby | ~20 lines | stdlib `Net::HTTP` |
 | Java 21 | ~25 lines | stdlib `java.net.http` |
@@ -135,7 +135,7 @@ Validated live on an Ubuntu EC2 instance with real OpenAI function calls:
 
 ## Naming agents
 
-Every guard entry point takes an optional `name=` — an **instance label**
+Every guard entry point except AutoGen Core's `PrismorInterventionHandler` takes an optional `name=` — an **instance label**
 distinct from the framework id. Multiple agents on the same framework
 ("checkout-bot" and "support-bot", both on the OpenAI Agents SDK) become
 individually visible and controllable:
@@ -152,7 +152,7 @@ const tools = prismorTools(myTools, { agentName: 'checkout-bot' });  // Vercel A
 
 What a name unlocks:
 
-- **Its own row** in the org dashboard's Connections view (and a per-agent
+- **Its own row** on the console's **Agents** page (and a per-agent
   activity drill-in), instead of blending into the framework's aggregate.
 - **Per-agent runtime control** via `prismor agents set <name>` — kill-switch
   (`--disabled` hard-blocks every call), a mode override, and a forced IAM
@@ -186,7 +186,7 @@ agents:
   # bob keeps every tool except shell + network
   user:bob:
     allowed_tools: ["*"]
-    deny_tools: [Bash]
+        deny_tools: [run_shell]   # the tool's name in your framework
     deny_network: true
     allowed_paths: ["**"]
 
@@ -262,7 +262,7 @@ choosing which client a request belongs to is your app's authentication job.
 - [LlamaIndex](frameworks-llamaindex.md) — `guard_tools`, FunctionTool wrapping
 - [Hugging Face smolagents](frameworks-smolagents.md) — `guard_agent`, `Tool.forward`, CodeAgent coverage
 - [AG2](frameworks-ag2.md) — `prismor_middleware`, `guard_agent` (1.x and 0.x)
-- [BeeAI Framework](frameworks-beeai.md) — `guard_tool`, `Emitter` `"start"` event
+- [BeeAI Framework](frameworks-beeai.md) — `guard_tool`, `Tool._run` wrapping
 - [Claude Code Agent SDK](frameworks-claude-agent-sdk.md) — `prismor_hook_matcher`, `PreToolUse` hooks
 - [Vercel AI SDK](frameworks-vercel-ai.md) — `prismorTools`, TypeScript, eval-server HTTP protocol
 - [Mastra](frameworks-mastra.md) — `prismorTool`, TypeScript, direct `execute` wrapping

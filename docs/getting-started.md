@@ -63,9 +63,9 @@ prismor status
 `status` shows whether the hooks are installed, which mode you are in, and the
 one thing you should do next.
 
-> **Using Codex?** Codex will not run Prismor until you trust its hooks once.
-> Open `codex` in the project and accept the hook-trust prompt. Until you do,
-> nothing is checked. `prismor status` tells you if this step is still missing.
+> **Using Codex?** Codex runs only hooks it trusts, and the install records that
+> trust for you. If `prismor status` says the hooks are untrusted, open `codex`
+> in the project and accept the hook-trust prompt. Until then, nothing is checked.
 
 > **Asked your agent to install it?** When an agent runs `prismor setup`, there
 > is no screen for the wizard. Setup prints the questions instead, the agent
@@ -99,12 +99,14 @@ would have matched, not that anything was blocked at the time.
 
 The pages are listed in the sidebar on the left.
 
+- **Get started.** What to turn on first, with one switch per agent.
 - **Overview.** The summary screen: what needs attention, how busy your agents
   have been, which rules fired, where agents connected to on the internet, and
   where they keep failing. Start here.
 - **Sessions.** Every agent run, one row each. Open one to see what the agent
   did step by step. For a live session you can pause or clear its session
   scope from here. Policy and floor rules still apply.
+- **Logs.** Model calls, with spend, budgets and usage per model.
 - **Files.** Every file an agent wrote, and the session that changed it. Use it
   to answer "which agent edited this, and why?"
 - **Agents.** Each coding agent Prismor has seen. You can switch one off
@@ -115,12 +117,12 @@ The pages are listed in the sidebar on the left.
   sessions that ran without Prismor.
 - **Policy Control.** The rules, and whether each one blocks or only reports.
   You can turn rules on and off and edit the list of websites agents may
-  contact. Some rules are pinned and cannot be turned off.
-- **MCP Servers.** The MCP servers (add-on tool servers) your agents use, where
-  each is configured, and whether Prismor is checking its calls.
+  contact. Some rules are pinned: turning one off needs your unlock password, and the
+  rules that protect Prismor itself always stay on.
 - **Extensions.** Skills, plugins, hooks, MCP servers, secrets and packages
   your agents used. New or changed items are flagged until someone reviews
-  them.
+  them. MCP servers have their own tab here.
+- **Vault.** The keys your agents can use but never see.
 - **Fleet.** A preview of the organization-wide view, which is part of Prismor
   Enterprise. On a personal install it shows no real data.
 - **Docs.** These documentation pages, searchable, without leaving the
@@ -147,8 +149,8 @@ stricter setup without blocking anything:
 prismor mode apply dev-safe --observe
 ```
 
-[Modes](modes.md) explains the three ready-made postures (`dev-safe`,
-`trusted-workspace`, `regulated-airgap`) and what each one does and does not
+[Modes](modes.md) explains the four ready-made postures (`dev-safe`, `trusted-workspace`,
+`regulated-airgap`, `guarded`) and what each one does and does not
 protect.
 
 ## Where to go next
@@ -157,6 +159,6 @@ protect.
   privacy.
 - [Glossary](glossary.md): plain-English meanings of the words Prismor uses.
 - [Installation](installation.md): every install method, including Windows.
-- [Modes](modes.md): the three ready-made security postures.
+- [Modes](modes.md): the four ready-made security postures.
 - [Dashboard](dashboard.md): the dashboard and session commands in depth.
 - [CLI reference](cli-reference.md): every `prismor` command.

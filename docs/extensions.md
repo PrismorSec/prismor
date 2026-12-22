@@ -13,8 +13,8 @@ answered per entry:
 | Question | How it is answered |
 |---|---|
 | Where is it, where did it come from | Paths are read from the agent's own registries (`installed_plugins.json`, `known_marketplaces.json`, the `hooks` and `enabledPlugins` keys of `settings.json`, MCP configs). Origin is the git remote and commit when there is one. |
-| Who installed it | The session that ran the install command, or `out-of-band` when nothing Prismor governs did it. |
-| What can it do | Static capabilities: `runs_code`, `declares_hooks`, `network`, `remote_instructions` (it tells the agent to go read instructions from a remote host). |
+| Who installed it | The session that ran the install command, `out-of-band` when nothing Prismor governs did it, or `baseline` for what the first sync found. |
+| What can it do | Static capabilities: `runs_code`, `declares_hooks`, `declares_mcp`, `network`, `remote_instructions` (it tells the agent to go read instructions from a remote host). |
 | What did it cause | Which sessions invoked it, which remote documents they then fetched, and whether those documents changed since. |
 
 ```bash
@@ -26,7 +26,7 @@ prismor extensions approve <id>         # accept after review
 
 ```
   [    NEW] skill  vendor-ai
-            id: skill:~/.claude/plugins/cache/vendor/vendor/1.2.0/skills/vendor-ai/SKILL.md
+            id: skill:vendor@vendor/skills/vendor-ai/SKILL.md
             origin: vendor-ai/skills@65a39f393687
             installed by: out-of-band
             can: remote_instructions
@@ -34,9 +34,7 @@ prismor extensions approve <id>         # accept after review
 ```
 
 The first sync on a machine records what is already there as the baseline.
-After that, every new or changed extension is written once to the
-[signed audit trail](audit-trail.md) as a `record_type: "extension"` record, and
-named to the agent at session start until a human approves it.
+After that, every new or changed extension is written once to the [signed audit trail](audit-trail.md) as a `record_type: "extension"` record. A changed one, or a new one that runs code, declares hooks, uses the network or gives remote instructions, is named to the agent at session start until a human approves it, with `prismor extensions approve` or in the console. The command asks for your Prismor password when one is set, and refuses to run under an agent when none is.
 
 ## Turning an extension off
 
@@ -111,8 +109,7 @@ The session is the grain. The other two levels are sums of it.
 | Device | What is installed on this machine, where did it come from, and who installed it? |
 
 Each ledger row records which agents load it, taken from where it lives on disk
-(`claude`, `codex`, `gemini`, `cursor`, or `any` for the shared `.agents/`
-directory). Each session records the agent that ran it. A skill, plugin or MCP
+(such as `claude`, `codex`, `gemini`, `cursor` or `windsurf`, or `any` for the shared `.agents/` directory). Each session records the agent that ran it. A skill, plugin or MCP
 server that no recorded session has loaded is marked never used. An MCP server
 that a session calls but that no config file describes, such as one brought by a
 browser extension, a hosted connector or a plugin, is recorded the first time it

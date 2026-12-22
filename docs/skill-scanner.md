@@ -3,7 +3,7 @@
 MCP servers and skills extend what your agent can do, but they also extend the attack surface. Studies have found that a significant percentage of community skills contain malicious patterns. Prismor's skill scanner checks every MCP server and skill config installed on your machine before you use them.
 
 ```bash
-prismor scan                    # scan all agents (Claude, Grok Build (Cursor), Windsurf, OpenClaw, Hermes)
+prismor scan                    # scan all agents (Claude Code, Codex, Grok Build (Cursor), VS Code, Windsurf, OpenCode, OpenClaw, Hermes)
 prismor scan --agent claude     # only Claude Code configs
 prismor scan --json             # machine-readable output
 ```
@@ -14,11 +14,14 @@ The scanner automatically discovers configs from:
 
 | Agent       | Config locations checked                                           |
 | ----------- | ------------------------------------------------------------------ |
-| Claude Code | `~/.claude/settings.json`, `.claude/settings.json`                 |
+| Claude Code | `~/.claude/settings.json`, `~/.claude.json`, `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`, and each `SKILL.md` under `~/.claude/skills/` and `.claude/skills/`                 |
 | Grok Build (Cursor) | `~/.cursor/mcp.json`, `.cursor/mcp.json`                           |
 | Windsurf    | `~/.codeium/windsurf/mcp_config.json`, `.windsurf/mcp.json`        |
-| OpenClaw    | `~/.openclaw/config.json`, `~/.openclaw/skills.json`               |
-| Hermes      | `~/.hermes/config.json`, `~/.hermes/skills.json`, `~/.hermes/plugins.json` |
+| OpenClaw    | `~/.openclaw/config.json`, `~/.openclaw/skills.json`, `.openclaw/config.json`, `.openclaw/skills.json`, `.openclaw/plugins.json` |
+| Hermes      | `~/.hermes/config.json`, `~/.hermes/skills.json`, `~/.hermes/plugins.json`, `.hermes/config.json`, `.hermes/plugins.json` |
+| Codex       | `config.toml` and `hooks.json` under `~/.codex/` and `.codex/` |
+| VS Code     | `.vscode/mcp.json` |
+| OpenCode    | `opencode.json(c)` in `~/.config/opencode/`, the project and `.opencode/`, and its skills, plus `SKILL.md` files under `.agents/skills` |
 
 Each MCP server and skill entry is evaluated against Prismor's policy rules. Findings are sorted by severity (critical first) so the most dangerous issues are always at the top.
 
@@ -34,6 +37,8 @@ MCP servers increasingly run over the network (`http`, `sse`, `streamable-http`)
 | `mcp-hardcoded-secret`       | MEDIUM   | A literal token sits in the server's `headers`/`env` instead of `${ENV}` or cloaking |
 
 `mcp-hardcoded-secret` only fires on literal values — `${VAR}` references and `@@SECRET:<name>@@` cloaking placeholders are treated as safe — and the secret value is never printed in the finding's evidence.
+
+Local (stdio) servers are checked too: shell-execution servers, unpinned `npx`/`uvx` packages, git-sourced packages, downloads piped into PowerShell's `Invoke-Expression`, and literal secrets in `env`.
 
 These checks report risky settings. To refuse every server you have not approved, see [Allowed MCP servers](mcp-allowlist.md).
 
