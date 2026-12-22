@@ -1908,7 +1908,7 @@ def _warm_dashboard_reads() -> None:
     (hooks never fetch prices, so nothing else keeps the cache current)."""
     from prismor.runtime import devlog, pricing
     from prismor.runtime.store import ensure_read_indexes
-    for step in (ensure_read_indexes, lambda: devlog.files(""), lambda: pricing.price_for("", fetch=True)):
+    for step in (ensure_read_indexes, devlog._shell_writes, lambda: pricing.price_for("", fetch=True)):
         try:
             step()
         except Exception:
