@@ -15,39 +15,45 @@ STAGES: Dict[str, float] = {}
 # rule id -> [evaluations, matches, cumulative ms, errors]
 RULES: Dict[str, List[float]] = {}
 DEGRADED: List[str] = []
-LAST = ""  # the stage that last finished: the watchdog names it on a timeout
+LAST = ""  # the stage that last finished
+RUNNING = ""  # the stage under way, when known: the watchdog names it on a timeout
 _last = time.perf_counter()
 
 
 def reset() -> None:
-    global LAST
-    LAST = ""
+    global LAST, RUNNING
+    LAST = RUNNING = ""
     STAGES.clear()
     RULES.clear()
     DEGRADED.clear()
     lap()
 
 
-def lap(name: str = "") -> None:
+def lap(name: str = "", then: str = "") -> None:
     """Charge the time since the previous lap to ``name`` (no name: restart).
+    ``then`` names the stage that starts here, for a timeout inside it.
 
     Sequential stages of one long function mark their ends with a lap instead of
     re-indenting each block under a ``with stage()``.
     """
-    global _last, LAST
+    global _last, LAST, RUNNING
     now = time.perf_counter()
     if name:
         STAGES[name] = STAGES.get(name, 0.0) + (now - _last) * 1000
         LAST = name
+    RUNNING = then
     _last = now
 
 
 @contextmanager
 def stage(name: str) -> Iterator[None]:
+    global RUNNING
+    outer, RUNNING = RUNNING, name
     t0 = time.perf_counter()
     try:
         yield
     finally:
+        RUNNING = outer
         STAGES[name] = STAGES.get(name, 0.0) + (time.perf_counter() - t0) * 1000
 
 
@@ -103,4 +109,6 @@ def timeout_snapshot(budget_ms: int | None = None) -> Dict[str, Any]:
         out["budget_ms"] = int(budget_ms)
     if LAST:
         out["last_stage"] = LAST
+    if RUNNING:
+        out["running_stage"] = RUNNING
     return out

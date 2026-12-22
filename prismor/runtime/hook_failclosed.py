@@ -8,6 +8,7 @@ Exit-code hosts read any nonzero exit other than 2 as "hook errored" and run the
 tool, and JSON-on-stdout hosts allow when nothing is printed, so an uncaught
 exception would otherwise open every call.
 """
+import functools
 import io
 import json
 import os
@@ -74,6 +75,7 @@ def handle_crash(rest: List[str], crash: BaseException, data: Optional[str] = No
     ``rest`` is the argv after ``hook-dispatch`` (``--agent X --mode Y``); ``data``
     is the hook payload when the caller already read stdin, else it is read here.
     """
+    global _DENIED
     if data is None:
         try:
             raw = getattr(sys.stdin, "buffer", None)
@@ -104,6 +106,7 @@ def handle_crash(rest: List[str], crash: BaseException, data: Optional[str] = No
             # Exit 0 hides stderr; say it where the person sees it.
             sys.stdout.write(json.dumps({"systemMessage": msg + "this call was not screened."}) + "\n")
         raise SystemExit(_pass_code(agent))
+    _DENIED = True
     fix = ("Shorten the command or payload, or raise PRISMOR_HOOK_BUDGET_MS. "
            "`prismor query` on hook_timings shows which stage was slow."
            if isinstance(crash, TimeoutError) else "Reinstall or upgrade prismor to fix it.")
@@ -174,11 +177,66 @@ def time_left() -> Optional[float]:
     return max(_DEADLINE - time.monotonic(), 0.0)
 
 
+class SoftDeadline(BaseException):
+    """Time is up for optional work. Not an ``Exception``: the many best-effort
+    ``except Exception`` blocks inside that work must not swallow it."""
+
+
+# True while the armed timer should raise SoftDeadline instead of expiring.
+_SOFT = False
+# setitimer for the armed SIGALRM watchdog, or None (none armed, or Windows).
+_SET_TIMER: Optional[Callable[[float], object]] = None
+
+
+def run_until(reserve_s: float, work: Callable[[], None]) -> bool:
+    """Run ``work``, but give it up once ``reserve_s`` of the budget is left.
+    False when it was cut short.
+
+    For work the verdict does not need (session analysis, the SQLite save). The
+    watchdog used to fire inside it and refuse a call that was already allowed
+    (#1328). ``time_left`` counts to the soft deadline inside ``work``. Calls nest.
+    A function, not a context manager: the signal can land in contextlib's own
+    ``__exit__``, where the block no longer catches it.
+    ponytail: without SIGALRM (Windows) nothing can interrupt ``work``; the
+    shorter ``time_left`` still makes it stop itself sooner.
+    """
+    global _DEADLINE, _SOFT
+    if _DEADLINE is None:
+        work()
+        return True
+    import time
+    outer, outer_soft = _DEADLINE, _SOFT
+    done = False
+
+    def arm() -> None:
+        if _SET_TIMER is not None:
+            _SET_TIMER(max(_DEADLINE - time.monotonic(), 0.001))  # type: ignore[operator]
+    try:
+        try:
+            _DEADLINE = outer - reserve_s
+            _SOFT = _SET_TIMER is not None
+            arm()
+            work()
+            done = True
+        finally:
+            _DEADLINE = outer  # from here a late soft timer re-arms itself (expire)
+    except SoftDeadline:
+        pass
+    finally:
+        _SOFT = outer_soft
+        arm()
+    return done
+
+
 def _stage_note() -> str:
-    """The hook stage that last finished, if perf is loaded: where the time went."""
+    """Where the time went, if perf is loaded: the stage under way when known,
+    else the last one that finished (which is not the slow one)."""
     perf = sys.modules.get("prismor.runtime.perf")
+    running = getattr(perf, "RUNNING", "") if perf else ""
+    if running:
+        return f" (during stage: {running})"
     last = getattr(perf, "LAST", "") if perf else ""
-    return f" (last finished stage: {last})" if last else ""
+    return f" (in the stage after: {last})" if last else ""
 
 
 def _record_timeout_timing(rest: List[str], data: str, ms: int, started: float) -> None:
@@ -287,6 +345,19 @@ def _record_timeout_evidence(rest: List[str], data: str, ms: int, denied: bool) 
     t.join(0.5)
 
 
+# Set by the warm server's fork (hookd): sends a timeout's deny to the waiting
+# client, which otherwise runs the whole call again to reach the same deny. A
+# "not screened" answer is not sent: there the second run may still screen it.
+ANSWER: Optional[Callable[[int], None]] = None
+
+# The least a second run gets. With the server's budget + 2 s that stays under
+# the 15 s some agents give a hook.
+_RERUN_MIN_MS = 4000
+
+# True once handle_crash refused the call. The exit code does not say: 0 is a
+# pass for Claude and a deny for Copilot.
+_DENIED = False
+
 _HOLD = 0
 _DEFERRED: Optional[Callable[[], None]] = None
 
@@ -325,7 +396,7 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
     Python-level loops only; a regex stuck in C on Windows is bounded by
     ``payload_bounds`` instead.
     """
-    global _DEADLINE, _TIMING_CTX
+    global _DEADLINE, _TIMING_CTX, _SET_TIMER, _SOFT
     ms = hook_budget_ms()
     if not ms:
         return lambda: None
@@ -334,17 +405,34 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
         started = float(os.environ.get("PRISMOR_HOOK_T0") or 0) or time.time()
     except ValueError:
         started = time.time()
-    _DEADLINE = time.monotonic() + ms / 1000.0
+    limit_s = ms / 1000.0
+    if getattr(sys.modules.get("prismor.runtime.hookd"), "SENT", False):
+        # The warm server had this call and gave no answer: what it used up
+        # counts, or the person waits two full budgets (#1328).
+        limit_s = min(limit_s, max(limit_s - (time.time() - started), _RERUN_MIN_MS / 1000.0))
+    hard = _DEADLINE = time.monotonic() + limit_s
+    _SOFT = False
     _TIMING_CTX = None
     state = {"live": True}
 
     def expire(*_args) -> None:
-        global _DEFERRED
+        global _DEFERRED, _SOFT
         if not state["live"]:
             return
         if _HOLD:
             _DEFERRED = expire
             return
+        left = (_DEADLINE or 0) - time.monotonic()
+        if _SET_TIMER is not None and left > 0.005:
+            _SET_TIMER(left)  # a soft timer that fired as its block ended
+            return
+        if _SOFT:
+            _SOFT = False
+            if _SET_TIMER is not None:
+                # The timer fires once: if something in the work swallows this,
+                # the real deadline must still come.
+                _SET_TIMER(max(hard - time.monotonic(), 0.001))
+            raise SoftDeadline()
         state["live"] = False
         code: object = 1
         try:
@@ -359,26 +447,33 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
                 stream.flush()
             except Exception:
                 pass
+        if ANSWER is not None and _DENIED:
+            try:
+                ANSWER(code if isinstance(code, int) else 1)
+            except Exception:
+                pass
         _record_timeout_timing(rest, data or "", ms, started)
-        _record_timeout_evidence(rest, data or "", ms, denied=code != 1)
+        _record_timeout_evidence(rest, data or "", ms, denied=_DENIED)
         os._exit(code if isinstance(code, int) else 1)
 
     try:
         import signal
         signal.signal(signal.SIGALRM, expire)
-        signal.setitimer(signal.ITIMER_REAL, ms / 1000.0)
+        signal.setitimer(signal.ITIMER_REAL, limit_s)
+        _SET_TIMER = functools.partial(signal.setitimer, signal.ITIMER_REAL)
 
         def disarm() -> None:
-            global _DEADLINE, _TIMING_CTX
+            global _DEADLINE, _TIMING_CTX, _SET_TIMER
             state["live"] = False
             _DEADLINE = None
+            _SET_TIMER = None
             _TIMING_CTX = None
             signal.setitimer(signal.ITIMER_REAL, 0)
         return disarm
     except (ImportError, AttributeError, ValueError, OSError):
         pass  # no SIGALRM (Windows) or not the main thread
     import threading
-    timer = threading.Timer(ms / 1000.0, expire)
+    timer = threading.Timer(limit_s, expire)
     timer.daemon = True
     timer.start()
 

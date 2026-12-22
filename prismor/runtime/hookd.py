@@ -445,16 +445,18 @@ def _child(conn, key: bytes) -> None:
         if v != _V or argv[:1] != ["hook-dispatch"]:
             os._exit(0)
         conn.settimeout(None)
-        code, out, err = _run(argv0, argv, env, cwd, umask, data, enc, errs)
-        reply = marshal.dumps((code, out, err))
-        conn.sendall(_frame(_mac(key, nonce + reply), reply))
+
+        def send(result: tuple) -> None:
+            reply = marshal.dumps(result)
+            conn.sendall(_frame(_mac(key, nonce + reply), reply))
+        send(_run(argv0, argv, env, cwd, umask, data, enc, errs, send))
     except BaseException:  # noqa: BLE001 - no reply: the client runs the call itself
         pass
     finally:
         os._exit(0)
 
 
-def _run(argv0, argv, env, cwd, umask, data, enc, errs) -> tuple:
+def _run(argv0, argv, env, cwd, umask, data, enc, errs, send=None) -> tuple:
     """Become the hook process the client would have been, run it, and
     return (exit code, stdout bytes, stderr bytes)."""
     import atexit
@@ -478,8 +480,16 @@ def _run(argv0, argv, env, cwd, umask, data, enc, errs) -> tuple:
     sys.stderr = sys.__stderr__ = io.TextIOWrapper(io.open(2, "wb", closefd=False), encoding=enc,
                                                    errors="backslashreplace", newline="\n", line_buffering=True)
     sys.argv = [argv0, *argv]
-    from prismor.runtime import cli, perf
+    from prismor.runtime import cli, hook_failclosed, perf
     perf.reset()
+
+    def output(code: int) -> tuple:
+        # pread: the streams stay where they are, the watchdog may be mid-write.
+        return (code, *(os.pread(fh.fileno(), os.fstat(fh.fileno()).st_size, 0) for fh in files[1:]))
+    if send is not None:
+        # The watchdog ends this process without returning here: its answer is
+        # the call's answer, sent before the timeout is recorded (#1328).
+        hook_failclosed.ANSWER = lambda code: send(output(code))
     try:
         cli._HOOK_T0 = float(env.get("PRISMOR_HOOK_T0") or 0) or cli._HOOK_T0
     except ValueError:
@@ -512,9 +522,7 @@ def _run(argv0, argv, env, cwd, umask, data, enc, errs) -> tuple:
             stream.flush()
         except Exception:  # nosec B110 - as at shutdown: a failed flush is dropped
             pass
-    files[1].seek(0)
-    files[2].seek(0)
-    return code, files[1].read(), files[2].read()
+    return output(code)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,6 @@ a JSON permission object, or a raised exception).
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import re
@@ -51,6 +50,9 @@ __all__ = ["CONTRACT_VERSION", "Decision", "evaluate_tool_call", "log_observe_fi
 # IAM/scoped/floor rules, decision output). Non-verdict session analysis and
 # network bookkeeping defer or skip once less than this remains (#1104).
 _NON_VERDICT_RESERVE_S = 3.0
+# Kept back once the verdict is in: rendering the answer, the sandbox wrap and
+# output masking still have to run.
+_OUTPUT_RESERVE_S = 1.5
 
 
 def _budget_allows(reserve_s: float = _NON_VERDICT_RESERVE_S) -> bool:
@@ -58,6 +60,41 @@ def _budget_allows(reserve_s: float = _NON_VERDICT_RESERVE_S) -> bool:
     from prismor.runtime.hook_failclosed import time_left
     left = time_left()
     return left is None or left > reserve_s
+
+
+def _analyze_session(workspace: Path, session_id: str, *, agent: str, agent_name: str,
+                     repo_root: Path, reserve_s: float) -> tuple:
+    """Analyze the session's new events and save the snapshot; ``(events, analysis)``,
+    or ``(None, None)`` when skipped. Bookkeeping: it stops with ``reserve_s`` of the
+    hook's budget left, wherever it is, and a later call carries on from there."""
+    from prismor.runtime.hook_failclosed import run_until
+    events = analysis = None
+    if not _budget_allows(reserve_s + 1.0):
+        perf.degraded("session_analysis:budget")
+        return None, None
+
+    def work() -> None:
+        nonlocal events, analysis
+        # Read under the lock: a parallel call may have appended since the
+        # verdict read, and snapshotting an older, shorter view rewrites the
+        # session's SQLite rows without the newer events.
+        with session_snapshot_lock(workspace, session_id) as locked:
+            if not (locked and _budget_allows(0.5)):
+                perf.degraded("session_analysis:budget" if locked else "session_analysis:lock")
+                return
+            from prismor.runtime.analysis import analyze_session_incremental  # lazy: avoid import cycle
+            events = read_session_events_since(workspace, session_id)
+            analysis = analyze_session_incremental(
+                events, repo_root=repo_root, workspace=workspace, session_id=session_id)
+            save_session_snapshot(
+                workspace=workspace, session_id=session_id, agent=agent, agent_name=agent_name,
+                source="hook", repo_url=None, events=events, analysis=analysis, append_only=True)
+    try:
+        if not run_until(reserve_s, work):
+            perf.degraded("session_analysis:cut")
+    except Exception as exc:  # recording must never bypass enforcement
+        sys.stderr.write(f"[prismor] session recording/analysis error: {exc}\n")
+    return events, analysis
 
 
 _call_text = call_text  # the one string an exact-call decision is matched against
@@ -586,7 +623,7 @@ def evaluate_tool_call(
     _scope = str(meta.get("delegation_scope") or tree_session(session_id, bool(meta.get("subagent_id"))))
     _delegations.stamp(event, _agent_name, _scope, reserve=record)
 
-    perf.lap()
+    perf.lap(then="session_analysis")
     if not record:
         persist = False
     events = [event]
@@ -608,33 +645,19 @@ def evaluate_tool_call(
             # A pre-action call only reads, so it takes no lock: the log is
             # append-only, and waiting on a parallel call's analysis here got
             # harmless calls refused.
-            with (contextlib.nullcontext(True) if _defer_session_analysis
-                  else session_snapshot_lock(workspace, session_id)) as _locked:
+            if not _defer_session_analysis:
+                _read, analysis = _analyze_session(
+                    workspace, session_id, agent=agent, agent_name=_agent_name,
+                    repo_root=repo_root, reserve_s=_NON_VERDICT_RESERVE_S)
+                events = _read or events
+            if analysis is None:
                 events = read_session_events_since(workspace, session_id) or [event]
-                if not _defer_session_analysis and _locked and _budget_allows():
-                    from prismor.runtime.analysis import analyze_session_incremental  # lazy: avoid import cycle
-                    analysis = analyze_session_incremental(
-                        events, repo_root=repo_root, workspace=workspace, session_id=session_id
-                    )
-                    save_session_snapshot(
-                        workspace=workspace,
-                        session_id=session_id,
-                        agent=agent,
-                        agent_name=_agent_name,
-                        source="hook",
-                        repo_url=None,
-                        events=events,
-                        analysis=analysis,
-                        append_only=True,
-                    )
-                elif not _defer_session_analysis:
-                    perf.degraded("session_analysis:budget" if _locked else "session_analysis:lock")
         except Exception as exc:  # recording must never bypass enforcement
             sys.stderr.write(f"[prismor] session recording/analysis error: {exc}\n")
     if not _defer_session_analysis:
-        perf.lap("session_analysis")
+        perf.lap("session_analysis", then="policy_load")
     else:
-        perf.lap()
+        perf.lap(then="policy_load")
 
     # Keep the org policy fresh for every caller, not just hook-dispatch: an SDK
     # adapter or eval-server authenticated by PRISMOR_AGENT_KEY never runs
@@ -653,7 +676,7 @@ def evaluate_tool_call(
     # Allow / ask / deny decisions made on this machine's dashboard ride the
     # same matchers as the org's signed rule_exemptions and tool_denies.
     _load_local_decisions(engine, workspace)
-    perf.lap("policy_load")
+    perf.lap("policy_load", then="agent_control")
 
     # An admin's "classify as" from the console, before any rule sees the call.
     try:
@@ -745,7 +768,7 @@ def evaluate_tool_call(
     # must not block an unrelated event — see hook_dispatch.py rationale).
     # Timed from here through exemptions: the guard-evaluation duration reported
     # in telemetry (excludes session persistence/analysis above).
-    perf.lap("agent_control")
+    perf.lap("agent_control", then="policy_eval")
     _guard_t0 = time.perf_counter()
     _session_seq = (
         session_seq if session_seq is not None
@@ -972,7 +995,7 @@ def evaluate_tool_call(
         findings.extend(engine.evaluate(
             {**event, "path": _extra, "content": ""}, _session_seq,
             session_id=session_id, subject=subject))
-    perf.lap("policy_eval")
+    perf.lap("policy_eval", then="scoped_iam_learning")
 
     # Integrity findings (memory guard, #154) bypass the regex rule engine
     # because verify_memory_files() produces fully-structured findings with
@@ -1341,7 +1364,7 @@ def evaluate_tool_call(
         findings.extend(payload_bounds.findings_for(_cuts, session_id, _session_seq))
 
     _eval_ms = int((time.perf_counter() - _guard_t0) * 1000)
-    perf.lap("scoped_iam_learning")
+    perf.lap("scoped_iam_learning", then="telemetry")
 
     # One id per finding, minted before it is stored or shipped: the console row
     # uses it as its primary key, the local store keeps it in enrichment, and
@@ -1397,7 +1420,7 @@ def evaluate_tool_call(
             except Exception:
                 pass
 
-    perf.lap("telemetry")
+    perf.lap("telemetry", then="audit_trail")
     blocking = should_block(findings, event)
     _rate_blocking = should_block([f for f in findings if "rateLimit" in f],
                                  {"agent_event": "PreToolUse"})
@@ -1544,7 +1567,7 @@ def evaluate_tool_call(
                 "ruleId": "audit-trail-strict",
                 "title": "Audit trail write failed — action blocked (PRISMOR_AUDIT_STRICT=1)",
             }
-    perf.lap("audit_trail")
+    perf.lap("audit_trail", then="telemetry_sinks")
 
     if record:
         _dispatch_telemetry(
@@ -1589,7 +1612,7 @@ def evaluate_tool_call(
                                    session_id=session_id, subject=subject)
         else:
             perf.degraded("cloak_ledger:budget")
-    perf.lap("telemetry_sinks")
+    perf.lap("telemetry_sinks", then="heartbeat")
 
     if _strict_block is not None:
         _delegations.release(event, _scope)
@@ -1612,38 +1635,11 @@ def evaluate_tool_call(
         else:
             perf.degraded("heartbeat:budget")
 
+    perf.lap("heartbeat", then="session_analysis" if _defer_session_analysis else "decision")
     if _defer_session_analysis:
-        perf.lap()
-        if _budget_allows():
-            try:
-                # Re-read: a parallel call may have appended since our verdict
-                # read, and snapshotting an older, shorter view rewrites the
-                # session's SQLite rows without the newer events.
-                with session_snapshot_lock(workspace, session_id) as _locked:
-                    if _locked and _budget_allows():
-                        events = read_session_events_since(workspace, session_id) or [event]
-                        from prismor.runtime.analysis import analyze_session_incremental
-                        analysis = analyze_session_incremental(
-                            events, repo_root=repo_root, workspace=workspace, session_id=session_id
-                        )
-                        save_session_snapshot(
-                            workspace=workspace,
-                            session_id=session_id,
-                            agent=agent,
-                            agent_name=_agent_name,
-                            source="hook",
-                            repo_url=None,
-                            events=events,
-                            analysis=analysis,
-                            append_only=True,
-                        )
-                    else:
-                        perf.degraded("session_analysis:budget" if _locked else "session_analysis:lock")
-            except Exception as exc:  # recording must never bypass enforcement
-                sys.stderr.write(f"[prismor] session recording/analysis error: {exc}\n")
-        else:
-            perf.degraded("session_analysis:budget")
-        perf.lap("session_analysis")
+        _analyze_session(workspace, session_id, agent=agent, agent_name=_agent_name,
+                         repo_root=repo_root, reserve_s=_OUTPUT_RESERVE_S)
+        perf.lap("session_analysis", then="decision")
 
     _explain = None
     if explain:
