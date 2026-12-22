@@ -6997,11 +6997,39 @@ def _strip_shell_redirections(tokens: List[str]) -> List[str]:
     return out
 
 
+def _strip_command_wrappers(tokens: List[str]) -> List[str]:
+    """Drop what comes before the program: ``VAR=x``, ``sudo -u me``, ``env``,
+    ``timeout 60``, ``then``, an opening ``(``."""
+    from prismor.runtime.agent_connections import _KEYWORDS, _WRAPPERS
+
+    i = 0
+    while i < len(tokens):
+        word = tokens[i].lstrip("(")
+        if not word or word in _KEYWORDS or _ENV_ASSIGNMENT_RE.match(word):
+            i += 1
+            continue
+        base = word.rsplit("/", 1)[-1]
+        if base not in _WRAPPERS:
+            out = [word, *tokens[i + 1:]]
+            if "(" not in out[-1]:  # the end of a subshell
+                out[-1] = out[-1].rstrip(")")
+            return [t for t in out if t]
+        i += 1
+        while i < len(tokens) and tokens[i].startswith("-"):
+            flag = tokens[i]
+            i += 2 if flag in _WRAPPERS[base] else 1
+            if flag == "--":
+                break
+        if base == "timeout":
+            i += 1  # its duration
+    return []
+
+
 def _iter_install_argvs(command: str) -> List[List[str]]:
     """Split a shell command into argv lists, one per sub-command.
 
-    Strips leading ``VAR=value`` env assignments and shell redirections
-    (``2>&1``, ``>/dev/null``, ``> file``, etc.) so the package-manager
+    Strips leading ``VAR=value`` env assignments, wrappers such as ``sudo``
+    and ``env``, and shell redirections (``2>&1``, ``>/dev/null``, ``> file``, etc.) so the package-manager
     binary lands at argv[0] and redirections are never parsed as package names.
     """
     argvs: List[List[str]] = []
@@ -7013,9 +7041,7 @@ def _iter_install_argvs(command: str) -> List[List[str]]:
             tokens = shlex.split(segment)
         except ValueError:
             continue
-        tokens = _strip_shell_redirections(tokens)
-        while tokens and _ENV_ASSIGNMENT_RE.match(tokens[0]):
-            tokens.pop(0)
+        tokens = _strip_command_wrappers(_strip_shell_redirections(tokens))
         if tokens:
             argvs.append(tokens)
     return argvs

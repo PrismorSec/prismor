@@ -42,6 +42,7 @@ _INSTALL_MAP: Dict[tuple, str] = {
     ("pip", "install"): "pip",
     ("pip3", "install"): "pip",
     ("uv", "add"): "uv",
+    ("uv pip", "install"): "uv",
     ("poetry", "add"): "pip",
     ("cargo", "add"): "cargo",
     ("cargo", "install"): "cargo",
@@ -54,6 +55,14 @@ _INSTALL_MAP: Dict[tuple, str] = {
     ("composer", "require"): "composer",
     ("composer", "req"): "composer",
     # mvn dependency:get is parsed by _detect_maven (goal can follow options).
+}
+
+# First words that only lead to the real subcommand: `yarn global add`.
+_SUBGROUPS: Dict[tuple, str] = {
+    ("uv", "pip"): "uv pip",
+    ("uv", "tool"): "uv pip",
+    ("yarn", "global"): "yarn",
+    ("composer", "global"): "composer",
 }
 
 # Per-ecosystem flags that consume the next token, on top of _VALUE_FLAGS.
@@ -79,18 +88,19 @@ _MAVEN_BINARIES = {"mvn", "mvnw", "mvn.cmd", "mvnw.cmd"}
 # Flags that consume the next token (so we don't mistake values for package names)
 _VALUE_FLAGS = {
     "--registry", "--workspace", "-C", "--prefix", "--userconfig",
-    "-r", "--requirement",
-    "--target", "-t",
-    "--index-url", "-i",
+    "--requirement",
+    "--target",
+    "--index-url",
     "--extra-index-url",
     "--config-file",
 }
 
 # pip / uv / poetry flags whose value is a path or version, never a package:
 # `uv pip install --python .venv/bin/python X` must not score the interpreter path.
-# Long forms only (plus uv's `-p`): short flags like `-f`/`-c` mean other things
-# under npm and friends, which share _VALUE_FLAGS.
+# Short flags belong here, not in _VALUE_FLAGS: `go get -t` and `pnpm add -r`
+# take no value, so sharing pip's `-t`/`-r` swallowed the package after them.
 _PIP_VALUE_FLAGS = frozenset({
+    "-r", "-t", "-i",
     "--python", "-p", "--python-version", "--python-platform",
     "--constraint", "--override", "--cache-dir", "--root", "--src",
     "--platform", "--abi", "--implementation", "--target", "--prefix",
@@ -177,6 +187,21 @@ def _extract_version(raw: str, ecosystem: str) -> str:
 
 _PY_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 _PIP_RE = re.compile(r"^pip(?:\d+(?:\.\d+)*)?$")
+# `-m pip`, `-mpip` or `-Im pip`: the module python runs.
+_PY_MODULE_RE = re.compile(r"^-[bBdEhiIOPqRsSuvVx]*m(.*)$")
+
+
+def _python_module_argv(args: List[str]) -> Optional[List[str]]:
+    """``["pip", "install", ...]`` for python's own ``[flags] -m pip install ...``."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        m = _PY_MODULE_RE.match(args[i])
+        if m:
+            return [m.group(1), *args[i + 1:]] if m.group(1) else args[i + 1:]
+        if args[i].startswith("-c"):
+            return None
+        i += 2 if args[i] in ("-W", "-X") else 1
+    return None
 
 
 def _canonical_argv(argv: List[str]) -> List[str]:
@@ -186,8 +211,11 @@ def _canonical_argv(argv: List[str]) -> List[str]:
     if not argv:
         return argv
     binary = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
-    if _PY_RE.match(binary) and len(argv) >= 3 and argv[1] == "-m":
-        return _canonical_argv(argv[2:])
+    binary = re.sub(r"\.(exe|cmd|bat)$", "", binary)
+    if _PY_RE.match(binary) or binary == "py":
+        module = _python_module_argv(argv[1:])
+        if module:
+            return _canonical_argv(module)
     if _PIP_RE.match(binary) or binary == "pipx":
         return ["pip", *argv[1:]]
     return [binary, *argv[1:]]
@@ -202,9 +230,40 @@ def is_known_manager(argv: List[str]) -> bool:
     if not argv:
         return False
     first = _canonical_argv(argv)[0]
-    first = re.sub(r"\.(exe|cmd|bat)$", "", first)
     managers = {b for b, _ in _INSTALL_MAP} | {re.sub(r"\.(exe|cmd|bat)$", "", b) for b in _MAVEN_BINARIES}
     return first in managers or first in _PASSTHROUGH_TOOLS or bool(_PY_RE.match(first))
+
+
+def _find_install(binary: str, args: List[str]) -> Optional[tuple]:
+    """``(ecosystem, args without the subcommand)``, or None if not an install.
+
+    Global flags may come first: `pip -q install`, `pnpm --filter web add`. Not
+    every manager's flags are known, so one plain word after a flag may be that
+    flag's value. A wrong guess checks a package too many, never one too few.
+    """
+    flags: List[str] = []
+    maybe_value = False
+    for i, arg in enumerate(args):
+        word = arg.lower()
+        if arg.startswith("+"):  # cargo's toolchain
+            maybe_value = False
+        elif arg.startswith("-"):
+            # "=" closes the flag, so it cannot swallow the first package later.
+            flags.append(arg if "=" in arg else f"{arg}=")
+            maybe_value = "=" not in arg
+        elif (binary, word) in _INSTALL_MAP:
+            return _INSTALL_MAP[(binary, word)], flags + args[i + 1:]
+        elif (binary, word) in _SUBGROUPS:
+            binary, maybe_value = _SUBGROUPS[(binary, word)], False
+        elif (binary, word) == ("yarn", "workspace"):
+            flags.append("--workspace=")
+            maybe_value = True  # its name comes next
+        elif maybe_value:
+            flags[-1] += arg
+            maybe_value = False
+        else:
+            return None
+    return None
 
 
 def detect_install(argv: List[str]) -> Optional[InstallEvent]:
@@ -222,22 +281,10 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
     if binary.replace("\\", "/").rsplit("/", 1)[-1] in _MAVEN_BINARIES:
         return _detect_maven(argv)
 
-    # Special case: "uv pip install ..."
-    if binary == "uv" and len(argv) >= 3 and argv[1] == "pip" and argv[2] == "install":
-        eco = "uv"
-        rest = argv[3:]
-    # "composer global require vendor/pkg"
-    elif binary == "composer" and len(argv) >= 3 and argv[1].lower() == "global":
-        eco = _INSTALL_MAP.get((binary, argv[2].lower()))
-        if eco is None:
-            return None
-        rest = argv[3:]
-    else:
-        sub = argv[1].lower()
-        eco = _INSTALL_MAP.get((binary, sub))
-        if eco is None:
-            return None
-        rest = argv[2:]
+    found = _find_install(binary, argv[1:])
+    if found is None:
+        return None
+    eco, rest = found
 
     # The newer ecosystems get only their own value flags: pip's `-r`/`-i`
     # mean something else to gem (`-r` is --remote and takes no value).
