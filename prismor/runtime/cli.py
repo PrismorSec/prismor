@@ -3397,6 +3397,12 @@ def _cmd_tags(args: argparse.Namespace, parser: argparse.ArgumentParser, workspa
 
 # ── allow ──────────────────────────────────────────────────────────
 def _cmd_allow(args: argparse.Namespace, workspace: Path, ws_value: Optional[str] = None, **_: Any) -> Any:
+    if getattr(args, "call", None) and not ws_value:
+        # The exception belongs where the call was blocked, not where the
+        # person happens to paste this.
+        from prismor.runtime.approvals_local import saved_command
+        ws_value = (saved_command(args.call) or {}).get("workspace")
+        workspace = Path(ws_value) if ws_value else workspace
     rc = _allow_cmd(args, workspace)
     if rc == 0 and not ws_value and not args.list_allows and not args.undo:
         _warn_global_hook_reads_elsewhere(workspace)
@@ -4748,6 +4754,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow only what matches this literal/regex. Defaults to the text "
              "of the most recent block for this rule. Tag rules require a complete "
              "literal command or JSON tool/arguments object",
+    )
+    allow_parser.add_argument(
+        "--call", metavar="REQUEST_ID",
+        help="Allow the exact command this approval request holds (the id is in the block message)",
     )
     allow_parser.add_argument(
         "--expires", metavar="DURATION",
@@ -7730,6 +7740,26 @@ def _allow_cmd(args, workspace: Path) -> int:
 
     pattern = args.pattern
     _whole_call = rule_id.startswith(("tag-rule:", "tool-contract:"))
+    call_id = getattr(args, "call", None)
+    if call_id:
+        if pattern:
+            print("Use --call or --pattern, not both.")
+            return 2
+        from prismor.runtime.approvals_local import saved_command
+        saved = saved_command(call_id)
+        if saved is None:
+            print(f"No saved command for request '{call_id}': it is unknown, too long to keep "
+                  "whole, or not a shell command. See: prismor approvals list")
+            return 1
+        command = saved["summary"]
+        from prismor.runtime.cloaking.runtime import scrub_text
+        from prismor.runtime.store import mask_secret_patterns
+        if mask_secret_patterns(scrub_text(command)) != command:
+            # policy.yaml is a file people commit.
+            print("This command contains a secret, so it is not written to the policy file. "
+                  f"Allow it once instead:  prismor approvals approve {call_id}")
+            return 1
+        pattern = command if _whole_call else re.escape(command.strip())
     if _whole_call:
         if not pattern:
             print("Tag-rule and tool-contract exceptions require --pattern with the complete command or call arguments.")
@@ -7768,9 +7798,13 @@ def _allow_cmd(args, workspace: Path) -> int:
     )
     window = f" until {entry['expires']}" if entry.get("expires") else ""
     print(f"Added {entry['id']}{window} — {rule_id} will not block what matches:")
-    print(f"  {pattern}")
+    if call_id:
+        from prismor.runtime.tui_format import safe_text
+        print("  " + safe_text(command).replace("\n", "\n  "))
+    else:
+        print(f"  {pattern}")
     from prismor.runtime.policy_engine import _floor_rule
-    if _floor_rule(rule_id, next((r for r in engine.rules if r.id == rule_id), None)):
+    if not call_id and _floor_rule(rule_id, next((r for r in engine.rules if r.id == rule_id), None)):
         print("This is a floor rule, so the pattern counts only if it is the whole command or the "
               "whole script line. Part of one is ignored.")
     if _whole_call:

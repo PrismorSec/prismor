@@ -42,6 +42,9 @@ from prismor.runtime.policy_engine import (
 # looking like a working exception.
 _MAX_LITERAL_EVIDENCE = 120
 
+# The package install check. Its exceptions are package names, not patterns.
+PACKAGE_CHECK = "pkg-install-vulnerable-version"
+
 _DURATION_RE = re.compile(r"^(\d+)\s*([smhd])$", re.IGNORECASE)
 _UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
@@ -132,6 +135,22 @@ def _default_rule(rule_id: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def find_rule(rule_id: str, workspace: Optional[Path]) -> Optional[Dict[str, Any]]:
+    """The policy rule with this id: a shipped one, or one that a mode or a
+    policy file added. None for a built-in check, which has no rule to relax.
+
+    The block message asks this before it offers `prismor allow`, so it never
+    prints a command that `check_allowed` would refuse.
+    """
+    rule = _default_rule(rule_id)
+    if rule is None:
+        from prismor.runtime.policy_engine import PolicyEngine
+        for r in PolicyEngine(workspace=workspace).rules:
+            if r.id == rule_id:
+                return {"id": r.id, "category": r.category}
+    return rule
+
+
 def is_floor_rule(rule_id: str, rule: Optional[Dict[str, Any]] = None) -> bool:
     rule = rule if rule is not None else _default_rule(rule_id)
     category = str((rule or {}).get("category") or "")
@@ -173,7 +192,10 @@ def check_allowed(
             'Ask an admin instead: prismor exempt request --reason "<why>"'
         )
 
-    rule = _default_rule(rule_id)
+    rule = find_rule(rule_id, workspace)
+    if rule is None and rule_id == PACKAGE_CHECK:
+        from prismor.runtime.unblock import package_steps
+        return "\n".join(package_steps({}, workspace))
     if rule is None and rule_id in ("egress-allowlist", "egress-deny"):
         return (
             f"{rule_id} is the network egress policy (settings.egress), not a "
@@ -301,6 +323,9 @@ def add_allowlist(
     # it means exactly the same thing to the engine and stays readable.
     # Entries carrying a reason or an expiry keep their own block, since those
     # are per-exception facts that a merge would silently widen.
+    # So do a regex and a literal: on a floor rule the engine ignores an entry
+    # that holds a regex, and a literal folded into it would be ignored too.
+    from prismor.runtime.policy_engine import _literal_text
     if not expires and not reason:
         for existing in entries:
             if (isinstance(existing, dict)
@@ -309,6 +334,8 @@ def add_allowlist(
                     and not existing.get("expires")
                     and str(existing.get("reason") or default_reason) == default_reason):
                 pats = list(existing.get("patterns") or [])
+                if any((_literal_text(str(p)) is None) != (_literal_text(pattern) is None) for p in pats):
+                    continue
                 if pattern not in pats:
                     pats.append(pattern)
                     existing["patterns"] = pats

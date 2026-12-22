@@ -60,6 +60,7 @@ SIBLING_HOOK_WINDOW = 5.0  # dual global+project hooks firing on the same call w
 # and only on agents where holding was verified end to end.
 MAX_WAIT = 45
 _HOLD_AGENTS = frozenset({"claude", "codex"})
+_SUMMARY_MAX = 4000  # a longer call is cut here, so it cannot become an exact exception
 _KEEP = 200  # newest finished records kept; pending and approved ones always are
 _CALL_ID_KEYS = ("tool_use_id", "toolUseId", "call_id", "callId", "tool_call_id", "toolCallId")
 _SESSION_ID_KEYS = (
@@ -102,11 +103,18 @@ def supports_finding(finding: Dict[str, Any]) -> bool:
 
 
 def approve_command(rid: str) -> str:
-    """Copy-pasteable CLI command to approve ``rid`` in the same store.
+    """Copy-pasteable CLI command to approve ``rid`` in the same store."""
+    return _in_this_store(f"prismor approvals approve {rid}")
 
-    Always names the store, by absolute path: the person's terminal has its own
+
+def allow_command(rule_id: str, rid: str) -> str:
+    """Copy-pasteable CLI command to always allow the call request ``rid`` holds."""
+    return _in_this_store(f"prismor allow {rule_id} --call {rid}")
+
+
+def _in_this_store(base: str) -> str:
+    """Always names the store, by absolute path: the person's terminal has its own
     $PRISMOR_HOME, $HOME and cwd, and any of them can differ from the hook's."""
-    base = f"prismor approvals approve {rid}"
     home = _home().absolute()
     # cmd and PowerShell have no VAR=value prefix: keep the default form runnable.
     if os.name == "nt" and home == Path.home() / ".prismor":
@@ -255,6 +263,15 @@ def consume(fp: str, call_id: str = "", hook_scope: str = "") -> Optional[Dict[s
     return None
 
 
+def saved_command(rid: str) -> Optional[Dict[str, Any]]:
+    """The request ``rid`` if it holds a complete shell command, else None."""
+    try:
+        rec = json.loads(path().read_text(encoding="utf-8"))["requests"][rid]
+        return rec if rec["whole_command"] and rec["summary"] else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def _spend(rec: Dict[str, Any], call_id: str, hook_scope: str, now: float) -> None:
     """Let one call through on `rec`. A one-shot approval is used up; a window
     (`approve --for`) stays approved and only counts the use."""
@@ -283,8 +300,10 @@ def peek(fp: str, call_id: str = "", hook_scope: str = "") -> bool:
 
 def request(fp: str, *, agent: str, session_id: str, finding: Dict[str, Any],
             summary: str, waiting_seconds: int = 0, workspace: str = "",
-            tool: str = "", call_id: str = "", hook_scope: str = "") -> Dict[str, Any]:
-    """Open (or reuse) the pending request for this action."""
+            tool: str = "", call_id: str = "", hook_scope: str = "",
+            whole_command: bool = False) -> Dict[str, Any]:
+    """Open (or reuse) the pending request for this action. ``whole_command``:
+    ``summary`` is the shell command itself, so `prismor allow --call` can use it."""
     now = time.time()
     with _locked() as state:
         _expire(state["requests"])
@@ -300,13 +319,14 @@ def request(fp: str, *, agent: str, session_id: str, finding: Dict[str, Any],
                 "rule": str(finding.get("ruleId") or ""),
                 "severity": str(finding.get("severity") or ""),
                 "title": str(finding.get("title") or "")[:200],
-                "summary": summary[:4000],
+                "summary": summary[:_SUMMARY_MAX],
                 # Which pattern fired and on what text (#929), so an audit can
                 # tell a tag-rule false positive from a real catch.
                 "pattern": str(finding.get("pattern") or "")[:500],
                 "evidence": str(finding.get("evidence") or "")[:500],
             }
             state["requests"][rid] = rec
+        rec["whole_command"] = bool(whole_command and len(summary) <= _SUMMARY_MAX)
         rec["attempts"] = int(rec.get("attempts", 0)) + 1
         rec["waiting_until"] = now + waiting_seconds if waiting_seconds else 0
         rec["last_blocked_at"] = now

@@ -2781,7 +2781,9 @@ class PolicyEngine:
             # Check allowlist. An explaining caller asks for the suppressed
             # ones too, tagged with the entry that swallowed them; the default
             # stays exactly as before for the enforcement path.
-            _allow = self.allowlist_match(rule.id, matched_evidence, rule, event_type == "shell")
+            _allow = self.allowlist_match(rule.id, matched_evidence, rule, event_type == "shell",
+                                          # A script's line can hold what earlier lines put in it.
+                                          command="" if event.get("_script_line") else str(event.get("command") or ""))
             if _allow is not None and trace:
                 trace[-1]["fired"] = False
                 trace[-1]["suppressed_by"] = _allow.id
@@ -5039,9 +5041,13 @@ class PolicyEngine:
     def allowlist_match(
         self, rule_id: str, evidence: str,
         rule: Optional["CompiledRule"] = None, shell: bool = False,
-        *, whole_call: bool = False,
+        *, whole_call: bool = False, command: str = "",
     ) -> Optional["AllowlistEntry"]:
         """The allowlist entry suppressing this finding, or None.
+
+        ``command`` is the shell command as it was typed. The evidence can hold
+        more (the engine adds the inner command it unpacked), so an exception
+        for the whole command has to be compared with this instead.
 
         Returning the entry rather than a bool is what lets a reader see *which*
         exception swallowed a match: a silently dropped finding is
@@ -5092,6 +5098,12 @@ class PolicyEngine:
                 if any(map(covers, lines)) and not (rest and rule is not None and _rule_hits(rule, rest)):
                     return entry
                 continue
+            # The whole command, spelled out and nothing else, so nothing can
+            # ride along. Literal text only: a regex gets no new reach here.
+            typed = command.strip()
+            if entry.match == "exact" and typed and any(
+                    _literal_text(p) == typed for p in entry.raw_patterns):
+                return entry
             # Coverage is judged on the statements as written. The
             # normalized command also carries a basename spelling of each
             # (`/tmp/v/bin/pip install` -> `pip install`, for the rules); an
@@ -5714,7 +5726,7 @@ def _literal_text(pattern: str) -> Optional[str]:
     regex syntax. A bare `.` is read as a dot: `--pattern './scratch'`."""
     if re.search(r"[\^$*+?{}\[\]|()\\]", re.sub(r"\\[^A-Za-z0-9]", "", pattern)):
         return None
-    return re.sub(r"\\(.)", r"\1", pattern)
+    return re.sub(r"\\(.)", r"\1", pattern, flags=re.DOTALL)
 
 
 def _floor_allowlist_rejected(rule_id: str, entry: "AllowlistEntry", rule: Optional["CompiledRule"]) -> bool:

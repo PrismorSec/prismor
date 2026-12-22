@@ -374,6 +374,7 @@ fixes it:
 
 ```
 prismor allow network-exfil-tool --pattern 'curl -d @report.json https://api.example.com/ingest'   # just this command
+prismor allow network-exfil-tool --call 3fa91c                  # the exact command in that block message
 prismor allow network-exfil-tool --observe                      # keep the rule, stop it blocking
 prismor allow network-exfil-tool --off --yes                    # off in this workspace
 prismor allow --list                                             # what you have added
@@ -434,7 +435,7 @@ outside all of this, the same as every other Prismor control.
 |---|---|---|
 | `prismor check "<value>"` | `--type <command\|read\|write\|text>`, `--explain`, `--from-log`, `--suggest-allowlist` | Dry-run a command or file path against the active policy. Returns ALLOW / WARN / BLOCK + reason without executing. Exit `2`=block, `1`=warn, `0`=clean. |
 | `prismor semantic-check [TEXT]` | `--mode <hybrid\|heuristic\|api>`, `--provider <claude\|codex\|api\|prismor\|typesafe>`, `--model`, `--json`, `--cli-path` | Run the semantic prompt-injection guard on text or stdin. See [Semantic Guard](semantic-guard.md). |
-| `prismor allow <rule>` | `--pattern`, `--expires`, `--observe`, `--off`, `--yes`, `--reason`, `--list`, `--undo`, `--workspace` | Make an exception to a rule that blocked you, narrowest first. With no `--pattern` it uses the text of the most recent block for that rule. `--observe` keeps the rule but stops it blocking; `--off` disables it for the workspace (needs `--yes`). Refuses self-protection rules, refuses to turn a floor rule off, and refuses everything where an org's signed policy governs. See [Making exceptions](#making-exceptions). |
+| `prismor allow <rule>` | `--call`, `--pattern`, `--expires`, `--observe`, `--off`, `--yes`, `--reason`, `--list`, `--undo`, `--workspace` | Make an exception to a rule that blocked you, narrowest first. With no `--pattern` it uses the text of the most recent block for that rule. `--observe` keeps the rule but stops it blocking; `--off` disables it for the workspace (needs `--yes`). Refuses self-protection rules, refuses to turn a floor rule off, and refuses everything where an org's signed policy governs. See [Making exceptions](#making-exceptions). |
 | `prismor approvals [list\|approve <id>\|deny <id>\|stats]` | `--all`, `--for`, `--since`, `--json` | Human approval for a blocked action: the identical call runs once, or for as long as `--for` says (max 24h). `stats` takes `--since` (e.g. `30d`). Approving needs a terminal and your Prismor password. See [Making exceptions](#making-exceptions). |
 | `prismor unlock` | `--for`, `--status`, `--set-password`, `--reset-password`, `--harden`, `--system-password`, `--forget`, `--workspace` | Open a short window (default 3 minutes) in which the agent may edit Prismor's own policy. Asks for your unlock password; needs a terminal. `--system-password` verifies against your operating-system account instead of storing a Prismor one. |
 | `prismor lock` | — | Close the self-edit window early. |

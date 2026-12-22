@@ -95,7 +95,7 @@ class Box:
 
     def normalized(self, text):
         text = text.replace(str(self.home), "<HOME>").replace(str(self.ws), "<WS>")
-        return re.sub(r"approvals approve [0-9a-f]+", "approvals approve <ID>", text)  # random per store
+        return re.sub(r"(approvals approve|--call) [0-9a-f]+", r"\1 <ID>", text)  # random per store
 
     def findings(self):
         out = []

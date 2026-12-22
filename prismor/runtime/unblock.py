@@ -13,11 +13,12 @@ an agent that tries to apply them for itself just earns a second block.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from prismor.runtime.canary import agent_view
-from prismor.runtime.allow import literal_pattern
+from prismor.runtime.allow import PACKAGE_CHECK, find_rule, literal_pattern
 from prismor.runtime.policy_engine import (
     _CORE_BLOCK_CATEGORIES,
     _NON_OVERRIDABLE_RULE_IDS,
@@ -68,7 +69,42 @@ def _shell_single_quoted(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
 
-def _rule_override_steps(rule_id: str, finding: Dict[str, Any], workspace: Optional[Path]) -> List[str]:
+def _call_command(rule_id: str, request: Optional[Dict[str, Any]]) -> Optional[str]:
+    """`prismor allow <rule> --call <id>` when the approval request for this
+    block holds the complete command. Nothing to paste, so it also works for a
+    script of many lines."""
+    if not (request and request.get("whole_command")):
+        return None
+    from prismor.runtime.approvals_local import allow_command
+    return allow_command(rule_id, request["id"])
+
+
+def package_steps(finding: Dict[str, Any], workspace: Optional[Path]) -> List[str]:
+    """The install check scores packages; its exceptions are package names."""
+    m = re.match(r"(@?[\w./-]+)\S* \[([\w.-]+)\]", str(finding.get("evidence") or ""))
+    name = f"{m.group(2)}:{m.group(1)}" if m else "<ecosystem>:<package>"
+    return [
+        "This is the package install check, not a policy rule, so `prismor allow` cannot lift it.",
+        "1. Install a version without this problem, written out exactly (name@1.2.3 or name==1.2.3).",
+        f'2. Or trust this package here:  under supply_chain.allowlist in {_policy_path(workspace)} '
+        f'add "{name}" (a package known to be malicious stays blocked)',
+    ]
+
+
+def _built_in_steps(rule_id: str, org_managed: bool) -> List[str]:
+    """A finding that no policy rule stands behind: `prismor allow` has nothing to change."""
+    steps = [
+        f"{rule_id} is a built-in check, not a policy rule, so `prismor allow` cannot lift it.",
+        "1. Run it yourself in a terminal outside the agent session — Prismor "
+        "governs agent tool calls, not you.",
+    ]
+    if org_managed:
+        steps.append('2. Or ask an admin: prismor exempt request --reason "<why>"')
+    return steps
+
+
+def _rule_override_steps(rule_id: str, finding: Dict[str, Any], workspace: Optional[Path],
+                         request: Optional[Dict[str, Any]] = None) -> List[str]:
     """The standard narrow-to-broad ladder for an ordinary policy rule.
 
     Each rung is a command rather than a paste of YAML: the paste is what makes
@@ -78,7 +114,11 @@ def _rule_override_steps(rule_id: str, finding: Dict[str, Any], workspace: Optio
     path = _policy_path(workspace)
     pattern = _evidence_pattern(rule_id, finding)
     steps: List[str] = []
-    if pattern:
+    by_call = _call_command(rule_id, request)
+    if by_call:
+        steps += [f"1. Always allow this exact command:  {by_call}",
+                  "   (add --expires 30m to make it temporary)"]
+    elif pattern:
         steps.append(
             f"1. Allow only this case:  prismor allow {rule_id} "
             f"--pattern {_shell_single_quoted(pattern)}"
@@ -162,7 +202,8 @@ def _self_protection_steps(rule_id: str, workspace: Optional[Path]) -> List[str]
     ]
 
 
-def _floor_steps(rule_id: str, finding: Dict[str, Any], enrolled: bool) -> List[str]:
+def _floor_steps(rule_id: str, finding: Dict[str, Any], enrolled: bool,
+                 request: Optional[Dict[str, Any]] = None) -> List[str]:
     """Floor rules: say so, then give the outs that actually exist."""
     # A second line is the engine's own spelling of the command (what `bash -c`
     # or a Python argument list runs). Each needs an exception of its own.
@@ -171,14 +212,18 @@ def _floor_steps(rule_id: str, finding: Dict[str, Any], enrolled: bool) -> List[
     quoted = [_shell_single_quoted(p) for p in literals if p]
     if len(quoted) != len(literals) or len(quoted) > 3:
         quoted = ["'<literal>'"]
+    by_call = _call_command(rule_id, request)
     steps = [
         f"{rule_id} is a floor rule — `enabled: false`, `mode: observe` and "
         "`disable_patterns` are ignored for it in every policy layer, so editing "
         "policy.yaml will not clear this block.",
-        f"0. Allow just this one case (allowlists do apply to floor rules):  "
-        f"prismor allow {rule_id} --pattern {quoted[0]} --yes",
-        *(f"   and  prismor allow {rule_id} --pattern {q} --yes" for q in quoted[1:]),
-        "   (the pattern must be the whole command or the whole script line; part of one is ignored)",
+        *([f"0. Always allow this exact command (allowlists do apply to floor rules):  {by_call} --yes",
+           "   (add --expires 30m to make it temporary)"] if by_call else [
+            f"0. Allow just this one case (allowlists do apply to floor rules):  "
+            f"prismor allow {rule_id} --pattern {quoted[0]} --yes",
+            *(f"   and  prismor allow {rule_id} --pattern {q} --yes" for q in quoted[1:]),
+            "   (the pattern must be the whole command or the whole script line; part of one is ignored)",
+        ]),
     ]
     # Only quote the pattern when a human could actually read it — the core
     # rules carry multi-line lookahead regexes that fill a screen and tell the
@@ -354,6 +399,15 @@ def _egress_steps(
     admin approves it in the console, and it lands in the next policy pull.
     """
     host = str(finding.get("egressHost") or "<host>")
+    if re.search(r"[$`\s;&|()]", host):
+        # Built by the shell when the command runs (`https://$(...)`). No entry
+        # can name it, and pasting it into a command would run what is inside.
+        return [
+            "Prismor cannot read one fixed host name from this command (the shell may fill "
+            "part of it in), so no allow entry can match it.",
+            "1. Write the host name out in full, with no `$` or backtick touching it.",
+            "2. Or run the call yourself in a terminal outside the agent session.",
+        ]
     request = f'prismor egress request {host} --reason "<why you need it>"'
     request_where = (
         "   It appears in your org's Prismor console under Policy → Requests. "
@@ -557,8 +611,11 @@ def unblock_steps(
     org_managed: bool = False,
     enrolled: bool = False,
     unlock_workspace: Optional[Path] = None,
+    request: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
-    """Ordered narrow-to-broad steps a human can take to clear this block."""
+    """Ordered narrow-to-broad steps a human can take to clear this block.
+
+    ``request`` is the approval request opened for this same block, if any."""
     rule_id = str(finding.get("ruleId") or "").strip()
     if not rule_id or rule_id == "unknown":
         return []
@@ -575,11 +632,19 @@ def unblock_steps(
     steps = _subsystem_steps(rule_id, finding, workspace, session_id, enrolled)
     if steps is None and policy_locked(workspace, org_managed):
         return _managed_steps(rule_id, finding, session_id, enrolled)
+    by_call = _call_command(rule_id, request)
+    if steps and by_call:  # tag rules and tool contracts take the complete call
+        typed = f"prismor allow {rule_id} --pattern '<complete literal command or call>'"
+        steps = [step.replace(typed, by_call) for step in steps]
+    if steps is None and rule_id == PACKAGE_CHECK:
+        return package_steps(finding, workspace)
+    if steps is None and rule_id != "pii-ner" and find_rule(rule_id, workspace) is None:
+        return _built_in_steps(rule_id, org_managed)
     if steps is None:
         if is_floor(finding):
-            steps = _floor_steps(rule_id, finding, enrolled and org_managed)
+            steps = _floor_steps(rule_id, finding, enrolled and org_managed, request)
         else:
-            steps = _rule_override_steps(rule_id, finding, workspace)
+            steps = _rule_override_steps(rule_id, finding, workspace, request)
             if org_managed:
                 # The remote layer merges after the project layer, so a local
                 # override only survives on rules the org bundle stays silent
@@ -603,6 +668,7 @@ def format_unblock(
     org_managed: bool = False,
     enrolled: bool = False,
     unlock_workspace: Optional[Path] = None,
+    request: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Render the steps as a block of text, or "" when there is nothing to say."""
     # A canary drops its rule id here, so no steps name it (they never worked:
@@ -628,6 +694,7 @@ def format_unblock(
         org_managed=org_managed,
         enrolled=enrolled,
         unlock_workspace=unlock_workspace,
+        request=request,
     )
     if not steps:
         return "\n".join(_review_lines(finding, session_id, enrolled)).lstrip("\n")
@@ -640,6 +707,7 @@ def format_unblock(
     rule_id = str(finding.get("ruleId") or "").strip()
     org_egress = finding.get("egressSource") == "remote"
     is_egress = rule_id in ("egress-allowlist", "egress-deny")
+    is_built_in = steps == _built_in_steps(rule_id, org_managed)
     locked = policy_locked(workspace, org_managed) and rule_id not in _SELF_PROTECTION_RULE_IDS
     header = (
         "To unblock (tell the user — only an org admin can allow this):"
@@ -647,13 +715,13 @@ def format_unblock(
         "To unblock:"
         if locked else
         "To unblock (tell the user — run one of these in your own terminal):"
-        if is_egress else
+        if is_egress or is_built_in else
         "To unblock (for the human at the keyboard — an agent running these is "
         "blocked unless `prismor unlock` is open):"
     )
     return "\n".join(
         [header] + steps
-        + ([] if is_egress or locked else _delegate_steps(rule_id, workspace))
+        + ([] if is_egress or locked or is_built_in else _delegate_steps(rule_id, workspace))
         # A managed floor block already makes the report its step 2.
         + ([] if locked and is_floor(finding) else _review_lines(finding, session_id, enrolled))
         + (["Do not work around the block while you wait."] if locked and is_floor(finding) else [])

@@ -136,7 +136,7 @@ def test_refusal_names_the_script_and_line(pilot, capfd):
 ])
 def test_the_allow_step_for_a_script_match_leaves_out_the_location(where):
     from prismor.runtime.unblock import unblock_steps
-    steps = "\n".join(unblock_steps({"ruleId": "some-rule", "category": "custom", **where}))
+    steps = "\n".join(unblock_steps({"ruleId": "risky-write", "category": "custom", **where}))
     assert "--pattern 'do\\ it'" in steps
 
 
