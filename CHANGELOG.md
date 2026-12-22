@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **A note that quotes a dangerous command can be used in the call that writes it.** Text written to a `.md` or `.txt` file with a heredoc was treated as a command if the call named the file again, so `gh pr create --body-file notes.md` or `wc -l notes.md` after it could be blocked. Reading, listing, deleting or posting the file no longer counts. Running it still does, now also through a glob such as `sh no*`, which was missed.
 - **A session with two slow events in a row recovers.** Only the last event that ran a hook out of time was skipped, so two of them took turns and every later call in that session timed out. Each one is now skipped after its first timeout.
 - **Approving needs a Prismor password.** `prismor approvals approve`, `memory approve`/`trust`/`sign`/`unsign`, `skills approve`, `extensions approve` and `session share --public` now refuse until one is set (`prismor unlock --set-password`), as the dashboard does. Before, with none set, they looked for an agent's environment variables, which a script can clear, so an agent could approve its own change. The setup wizard also asks for this computer's password before it sets the first Prismor password. Reported by Niraj Bhattarai and Mike Weiksner (chalkbadger).
 - **An allowed call is no longer refused because of bookkeeping** (#1328). Session analysis and the database save run after the verdict, but the hook's time limit could still hit them and refuse a call that was already allowed. They now stop on their own before the limit and a later call carries on.

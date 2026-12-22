@@ -13,6 +13,7 @@ the pipeline) keeps blocking.
 from __future__ import annotations
 
 import os
+import fnmatch
 import re
 import shlex
 import tempfile
@@ -1270,8 +1271,8 @@ def _sink_target(tokens: List[str]) -> Optional[str]:
 def _is_text_heredoc(command: str, h: Heredoc) -> bool:
     """True when heredoc ``h`` is prose by where it goes, whatever else the
     command runs: ``cat > notes.md`` / ``tee NOTES.txt`` (a text file the rest
-    of the command never names again, so it is not then sourced or run), or a
-    commit/PR message read from stdin (``git commit -F -``, ``gh pr create
+    of the command never names again, or only reads, so it is not then sourced
+    or run: see :func:`_only_readers_name`), or a commit/PR message read from stdin (``git commit -F -``, ``gh pr create
     --body "$(cat <<'EOF'``). Unlike the general sink rule, an interpreter
     elsewhere in the command does not make this body live: nothing hands a
     text file or a commit message to it."""
@@ -1302,11 +1303,15 @@ def _is_text_heredoc(command: str, h: Heredoc) -> bool:
     ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
     if ext not in _TEXT_FILE_EXTS:
         return False
-    outside = _blank(command, [(x.body_start, x.body_end) for x in heredocs(command)])
+    hdocs = heredocs(command)
+    outside = _blank(command, [(x.body_start, x.body_end) for x in hdocs])
     if _pytest_collects(name, outside):
         return False
-    # Named once (the redirect itself), and no glob that could pick it up.
-    return outside.count(name) == 1 and not re.search(r"\*[^\s;&|]*" + re.escape(ext) + r"\b", outside, re.I)
+    # No glob that could pick it up.
+    if re.search(r"\*[^\s;&|]*" + re.escape(ext) + r"\b", outside, re.I):
+        return False
+    # Never named after the redirect itself, or named only by its readers.
+    return _only_readers_name(command, h, hdocs, target)
 
 
 _FOR_LOOP_SINKS = frozenset({"echo", "printf", "jq", "head", "tail", "grep", "egrep", "fgrep", "wc"})
@@ -1432,6 +1437,67 @@ _PASSIVE_COMMAND_RE = re.compile(
     r"(?:[ \t]+(?:" + _PASSIVE_WORD + r"|" + _PASSIVE_REDIRECT + r")|[ \t]*" + _PASSIVE_REDIRECT + r")*)"
     r")"
 )
+
+
+# Shapes that let a plain `cat notes.md` feed a shell, or that change what `cat`
+# means: a group or loop piped as a whole, a redefined command, moved stdout.
+_READER_UNSAFE_RE = re.compile(
+    r"[(){}`]|(?<![\w./-])(?:exec|eval|alias|function|coproc|trap|hash|enable|do|then|else)(?![\w./=-])"
+    r"|(?<![\w-])(?:PATH|ENV|BASH_ENV|HOME|SHELL|(?:LD|DYLD|GIT|GH|XDG)_\w*)="
+)
+_HARMLESS_REDIRECT_RE = re.compile(r"\d*>&\d|(?:\d*|&)>{1,2}[ \t]*/dev/null(?![^\s;&|])")
+
+
+def _mentions(text: str, bare: str, target: str) -> bool:
+    """True when ``text`` names the file ``target``, or holds a glob that could
+    match it (``sh docs/no*``). ``bare`` is ``text`` without its quoted spans:
+    there a lone ``*`` counts, while a quoted one is SQL or a pattern."""
+    parent, _, name = target.lower().rpartition("/")
+    parent = parent.rsplit("/", 1)[-1]
+    for source in (text, bare):
+        for word in re.split(r"[\s;&|<>()=]+", re.sub(r"['\"\\]", "", source).lower()):
+            if name in word:
+                return True
+            if not re.search(r"[*?\[]", word):
+                continue
+            folder, _, base = word.rpartition("/")
+            folder = folder.rsplit("/", 1)[-1]
+            if parent and folder != parent and re.fullmatch(r"\w[\w.-]*", folder):
+                continue  # a different directory
+            if fnmatch.fnmatchcase(name, base) and (source is bare or re.search(r"\w", base)):
+                return True
+    return False
+
+
+def _only_readers_name(command: str, h: Heredoc, hdocs: List[Heredoc], target: str) -> bool:
+    """True when every other mention of ``target``, the text file heredoc ``h``
+    writes, is an argument of a command that reads, lists or deletes it
+    (``wc -l notes.md``, ``gh pr create --body-file notes.md``), and nothing
+    around it can run what that command prints. Other commands may run beside
+    it, as they may when the file is named once."""
+    line = command.rfind("\n", 0, h.start) + 1
+    before = _unquoted_separators(command[line:h.start])
+    after = _unquoted_separators(command[h.op_end:h.body_start])
+    cuts = [(x.body_start, x.end) for x in hdocs]
+    cuts.append((line + before[-1] + 1 if before else line, h.op_end + after[0] if after else h.body_start))
+    rest = blank_keep_lines(command, cuts).replace("\\\n", "  ")
+    bare = _outside_quotes(rest, quoted_spans(rest))
+    if not _mentions(rest, bare, target):
+        return True
+    # `$_` is the last word of the command before it, inside double quotes too.
+    if re.search(r"\$\{?_", rest) or _READER_UNSAFE_RE.search(re.sub(r"\$\{[A-Za-z]\w*\}", " ", bare)):
+        return False
+    start = 0
+    for m in re.finditer(r"&&|\|\||;|\n|(?<!>)\|&?|(?<![<>&])&(?![>&])|$", bare):
+        seg, seg_bare = rest[start:m.start()].strip(), bare[start:m.start()]
+        start = m.end()
+        if not _mentions(seg, seg_bare, target):
+            continue
+        if (m.group() in ("|", "|&") or "=" in seg.split()[0]
+                or ">" in _HARMLESS_REDIRECT_RE.sub(" ", seg_bare)
+                or not _PASSIVE_COMMAND_RE.fullmatch(seg)):
+            return False
+    return True
 
 
 def _only_passive_commands(command: str, hdocs: List[Heredoc]) -> bool:
