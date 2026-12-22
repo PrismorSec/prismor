@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Fixed
+- **A session with two slow events in a row recovers.** Only the last event that ran a hook out of time was skipped, so two of them took turns and every later call in that session timed out. Each one is now skipped after its first timeout.
+
 ## [1.93.0] — 2026-12-21
 
 ### Added

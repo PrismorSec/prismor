@@ -69,6 +69,11 @@ def test_second_run_keeps_the_claim_and_a_second_install_does_not(tmp_path, monk
 def test_a_call_the_server_did_record_is_stored_once(box):
     _start_server(box)
     event, tool, tool_input = PAYLOADS[0]
+    # Served and recorded first, then run again: with both alive at once the
+    # count would depend on which is faster.
+    del box.env["PRISMOR_HOOKD_TIMEOUT"]
+    assert box.run("d", event, tool, tool_input, session="dbl").returncode == 2
+    box.env.update(NO_ANSWER)
     assert box.run("d", event, tool, tool_input, session="dbl").returncode == 2
     time.sleep(1)
     for name in ("dbl.jsonl", "trail.jsonl"):
