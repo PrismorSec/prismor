@@ -2970,6 +2970,7 @@ class PolicyEngine:
                         from prismor.runtime.shell_context import (
                             blank_keep_lines,
                             data_heredoc_spans,
+                            edit_script_spans,
                             mode_file_heredoc_spans,
                             printed_text_spans,
                         )
@@ -2981,6 +2982,8 @@ class PolicyEngine:
                         if not _data:
                             suppress_data_heredoc = suppress_data_heredoc and not mode_command
                             _data = data_heredoc_spans(_raw)
+                            if rule.id not in self._org_rule_ids:
+                                _data = _data + edit_script_spans(_raw)
                             # The word in a comment, an echo or a commit message
                             # runs nothing. A mode the org set stays as it was.
                             if mode_command and rule.id not in self._org_rule_ids:
