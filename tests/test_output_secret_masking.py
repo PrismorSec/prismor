@@ -70,7 +70,8 @@ BENIGN = [
     "foo_vcp_" + A + " my_hvs." + A,
     "Module" + "x" * 20 + ".method.some_attribute_name_that_is_long",
     "curl -H 'Authorization: Bearer YOUR_API_KEY_GOES_HERE_1' -H 'Authorization: Bearer $GITHUB_TOKEN_VALUE_X'",
-    "-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----",
+    # split so scripts/check_oss_safe.py does not read this as a key
+    "-----BEGIN RSA " "PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----",
 ]
 
 

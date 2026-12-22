@@ -14,6 +14,7 @@ a JSON permission object, or a raised exception).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -604,9 +605,13 @@ def evaluate_tool_call(
                 _defer_session_analysis = True
             # Always read: it decodes only the tail past the sidecar offset, and
             # the event index (finding ids, session_seq) must not go stale.
-            with session_snapshot_lock(workspace, session_id):
+            # A pre-action call only reads, so it takes no lock: the log is
+            # append-only, and waiting on a parallel call's analysis here got
+            # harmless calls refused.
+            with (contextlib.nullcontext(True) if _defer_session_analysis
+                  else session_snapshot_lock(workspace, session_id)) as _locked:
                 events = read_session_events_since(workspace, session_id) or [event]
-                if not _defer_session_analysis and _budget_allows():
+                if not _defer_session_analysis and _locked and _budget_allows():
                     from prismor.runtime.analysis import analyze_session_incremental  # lazy: avoid import cycle
                     analysis = analyze_session_incremental(
                         events, repo_root=repo_root, workspace=workspace, session_id=session_id
@@ -623,7 +628,7 @@ def evaluate_tool_call(
                         append_only=True,
                     )
                 elif not _defer_session_analysis:
-                    perf.degraded("session_analysis:budget")
+                    perf.degraded("session_analysis:budget" if _locked else "session_analysis:lock")
         except Exception as exc:  # recording must never bypass enforcement
             sys.stderr.write(f"[prismor] session recording/analysis error: {exc}\n")
     if not _defer_session_analysis:
@@ -1614,23 +1619,26 @@ def evaluate_tool_call(
                 # Re-read: a parallel call may have appended since our verdict
                 # read, and snapshotting an older, shorter view rewrites the
                 # session's SQLite rows without the newer events.
-                with session_snapshot_lock(workspace, session_id):
-                    events = read_session_events_since(workspace, session_id) or [event]
-                    from prismor.runtime.analysis import analyze_session_incremental
-                    analysis = analyze_session_incremental(
-                        events, repo_root=repo_root, workspace=workspace, session_id=session_id
-                    )
-                    save_session_snapshot(
-                        workspace=workspace,
-                        session_id=session_id,
-                        agent=agent,
-                        agent_name=_agent_name,
-                        source="hook",
-                        repo_url=None,
-                        events=events,
-                        analysis=analysis,
-                        append_only=True,
-                    )
+                with session_snapshot_lock(workspace, session_id) as _locked:
+                    if _locked and _budget_allows():
+                        events = read_session_events_since(workspace, session_id) or [event]
+                        from prismor.runtime.analysis import analyze_session_incremental
+                        analysis = analyze_session_incremental(
+                            events, repo_root=repo_root, workspace=workspace, session_id=session_id
+                        )
+                        save_session_snapshot(
+                            workspace=workspace,
+                            session_id=session_id,
+                            agent=agent,
+                            agent_name=_agent_name,
+                            source="hook",
+                            repo_url=None,
+                            events=events,
+                            analysis=analysis,
+                            append_only=True,
+                        )
+                    else:
+                        perf.degraded("session_analysis:budget" if _locked else "session_analysis:lock")
             except Exception as exc:  # recording must never bypass enforcement
                 sys.stderr.write(f"[prismor] session recording/analysis error: {exc}\n")
         else:

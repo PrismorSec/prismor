@@ -33,6 +33,10 @@ IDLE_EXIT = 1800.0
 _V = 1
 _MAX_FRAME = 64 << 20
 
+#: True once this call was handed to the server. If it then runs in-process, it
+#: is the same call a second time, not a second install (_claim_hook_call).
+SENT = False
+
 
 def _sha256(data: bytes) -> bytes:
     try:
@@ -159,6 +163,7 @@ def run_client():
 
 
 def _call(data: bytes, enc: str, errs: str):
+    global SENT
     import _socket
     from _operator import _compare_digest
     key_path, sock_path, marker = _paths()
@@ -190,6 +195,7 @@ def _call(data: bytes, enc: str, errs: str):
         payload = marshal.dumps((_V, nonce, sys.argv[1:], env, os.getcwd(), umask, data,
                                  enc, errs, sys.argv[0]))
         conn.settimeout(_reply_timeout())
+        SENT = True
         conn.sendall(_frame(_mac(key, payload), payload))
         mac, reply = _read_frame(conn)
     finally:
