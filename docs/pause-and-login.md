@@ -33,8 +33,8 @@ self-edit window). It needs:
 - a real terminal: an agent cannot run it, even inside a `prismor unlock` window;
 - the unlock password, typed each time (set one with
   `prismor unlock --set-password`, or `--system-password` to verify against your
-  OS login password; reset a forgotten one with `prismor unlock --forget`
-  followed by `prismor unlock --set-password`).
+  OS login password; reset a forgotten one with
+  `prismor unlock --reset-password`).
 
 On a system-managed machine, run it as an admin (`sudo prismor pause --hard` on
 macOS/Linux, or an elevated Administrator shell on Windows).

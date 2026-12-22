@@ -81,8 +81,7 @@ settings:
 
 **Actions:** `allow` (silent), `observe` (finding, never blocks), `warn`
 (finding, never blocks), `step_up` (inline approval), `redact` (rewrite the
-call with the value masked; for a CLI flag value it falls back to `step_up`,
-since dropping a required flag breaks the command), `block`. Only `step_up`,
+call with the value masked; for a CLI flag value it falls back to `step_up`, since dropping a required flag breaks the command, and so do web tool calls and handoffs, whose arguments are not rewritten), `block`. Only `step_up`,
 `redact` and `block` act, and only when the data boundary (or the device) is in
 enforce mode.
 

@@ -26,6 +26,7 @@ Without a key the adapter still enforces your local policy but reports nothing. 
 
 ```python
 from langchain_core.tools import tool
+from langgraph.prebuilt import create_react_agent
 from prismor.langchain import guard_tools
 
 @tool
@@ -44,7 +45,7 @@ agent = create_react_agent(llm, tools)
 
 > **Pass `mode="enforce"` to block.** The default is `mode="observe"`: every call is checked and logged, but nothing is refused, and the guard prints one `OBSERVE mode` warning the first time it lets through a call enforce would have blocked.
 
-`guard_tools` wraps `tool.func` (sync) and `tool.coroutine` (async) in-place and
+`guard_tools` wraps `tool.func` (sync) and `tool.coroutine` (async), or `_run` / `_arun` on a `BaseTool` subclass, in-place and
 returns the same list. Your tool schemas are untouched — the LLM sees the same
 tool definitions.
 
@@ -97,8 +98,9 @@ Per-user IAM example (`.prismor/iam.yaml`):
 
 ```yaml
 agents:
-  user:bob:
-    deny_tools: [Bash]
+    user:bob:
+    allowed_tools: [\"*\"]
+    deny_tools: [run_shell]
     deny_network: true
     allowed_paths: ["**"]
 ```
@@ -129,7 +131,7 @@ with use_subject("user:alice"):
 | Override with `event_type="network"` | `network` | `url` | `suspicious-network`, `secret-in-url-params` |
 | Override with `event_type="file_write"` | `file_write` | `path` | path-based rules |
 
-Pass `event_type` and `command_builder` to `prismor_guard_tool` for tools whose
+Pass `event_type` to `prismor_guard_tool` for tools whose
 risk is a URL or path rather than a shell command.
 
 ## Reference
@@ -142,6 +144,5 @@ risk is a URL or path rather than a shell command.
 | `use_subject(value)` | Per-request subject contextmanager |
 | `PrismorBlocked` | Raised on enforce-mode block (when `raise_on_block=True`) |
 
-All functions accept: `subject`, `workspace`, `agent`, `mode`, `session_id`,
-`event_type`, `raise_on_block`. See [`adapters/langchain/`](../adapters/langchain/)
+The guards accept: `subject`, `workspace`, `agent`, `name`, `mode`, `session_id`, `event_type`, `raise_on_block`, `approvals`. `PrismorCallbackHandler` takes the same except `name` and `raise_on_block`: it always raises. See [`adapters/langchain/`](../adapters/langchain/)
 for full signatures.

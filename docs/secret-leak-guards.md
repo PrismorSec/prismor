@@ -12,7 +12,7 @@ with the default policy (the rules). You do not configure them.
 | [Vault flow](#vault-flow) | A vaulted `.env` sent anywhere other than the scrubbed tool output | deny |
 | [Raw values in tool input](#raw-values-in-tool-input) | A real vaulted value in a Write, Edit or MCP call | deny |
 | [MCP output scrub](#mcp-output-scrub) | A key in the result of an MCP tool | key is replaced |
-| [Grep and Code Mode output](#grep-and-code-mode-output) | A secret file's lines in a directory Grep, a key in a REPL result (Claude Code) | lines withheld, key masked |
+| [Grep and Code Mode output](#grep-and-code-mode-output) | A secret file's lines in a directory Grep, a key in the result of any tool except the file tools (Claude Code) | lines withheld, key masked |
 | [Token stores](#token-stores-and-credential-commands) | Shell reads of CLI token files and browser cookie stores | deny |
 | [Credential commands](#token-stores-and-credential-commands) | Commands that print, mint or copy a credential | ask |
 | [Production secrets](#production-secrets) | Reading env, secrets or databases on a production host | ask |
@@ -57,7 +57,7 @@ real values.
 
 ## Raw values in tool input
 
-Decloak runs only for Bash. If the agent writes a real vaulted value into a
+Decloak runs only for shell commands (Bash and Monitor). If the agent writes a real vaulted value into a
 file, an edit or an MCP call, nothing replaces it. `secret-guard` denies that
 call. Use the placeholder in Bash, or read the value from the environment in
 code:
@@ -91,6 +91,10 @@ result: vault values and vendor-shaped keys always, data-boundary values in
 `enforce`. Both use Claude Code's `updatedToolOutput`, which keeps the
 result's shape.
 
+The same key masking runs on every other Claude Code tool result except the file
+tools (Read, Edit, Write and the notebook tools), where a mask could be written
+back to disk. After a Read that shows a key, the agent gets a notice instead.
+
 ## Token stores and credential commands
 
 CLI tools keep tokens in files that Cloak does not manage. These rules cover them.
@@ -101,6 +105,7 @@ CLI tools keep tokens in files that Cloak does not manage. These rules cover the
 | `secret-access` | The Read tool on the same files | deny |
 | `credential-print` | `gh auth token`, `aws configure get aws_secret_access_key`, `gcloud auth print-access-token`, `kubectl config view --raw` | ask |
 | `credential-mint` | `aws iam create-access-key`, `kubectl create token` | ask |
+| `credential-in-mcp-args` | An API key, token or private key in an MCP tool's arguments, vaulted or not | deny |
 | `clipboard-read` | `pbpaste` into the output | ask |
 
 The usual commands still work: `kubectl --kubeconfig ~/.kube/config get pods`,
@@ -164,7 +169,7 @@ bucket copies, are not checked: they go to storage you control.
 The block message has the steps. The user runs them in their own terminal:
 
 ```bash
-prismor approvals approve <id>                                  # this call, once
+prismor approvals approve <id>                                  # this call, once; asks for your Prismor password
 prismor allow credential-print --pattern 'gh auth token' --expires 2h
 prismor allow prod-secret-read --observe                        # report, do not ask
 ```

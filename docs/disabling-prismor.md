@@ -34,6 +34,8 @@ prismor uninstall-hooks --agent all --scope project      # every supported agent
 | Goose | `<workspace>/.agents/plugins/prismor/hooks/hooks.json` | `~/.agents/plugins/prismor/hooks/hooks.json` |
 | Antigravity | `<workspace>/.agents/hooks.json` | `~/.gemini/config/hooks.json` |
 | Muse Code | `<workspace>/.muse/hooks.json` | `~/.config/muse/settings.json` (the `hooks` block) |
+| Gemini CLI | `<workspace>/.gemini/settings.json` | `~/.gemini/settings.json` |
+| OpenCode | `<workspace>/.opencode/plugins/` | `~/.config/opencode/plugins/` |
 
 If you only run one scope, the other one's hooks (if installed) keep firing. Run both if you want Prismor fully out of the picture for an agent.
 

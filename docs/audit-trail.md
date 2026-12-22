@@ -46,7 +46,7 @@ Without it, records are still hash-chained but unsigned.
 | `seq`, `prev_hash`, `hash`, `signature`, `signing_key_id` | the chain + signature |
 
 Extension lifecycle events get their own records too (`record_type: "extension"`):
-`extension_installed`, `extension_changed`, `extension_invoked`, `remote_ref_drift`,
+`extension_installed`, `extension_changed`, `extension_invoked`, `extension_enabled`, `extension_disabled`, `remote_ref_drift`,
 `remote_ref_flagged` and `hook_executed`. An install is the one part of an agent's
 supply chain no tool call passes through. See [Extension Ledger](extensions.md).
 

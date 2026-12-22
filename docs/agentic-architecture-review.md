@@ -129,11 +129,7 @@ it treat inbound agent-to-agent messages as trusted by default?
 - No documented trust model stating which agents may instruct which others,
   and for what operations.
 
-**Runtime backstop:** none today — Prismor governs the tool-call boundary
-between an agent and its host machine, not agent-to-agent message passing
-inside a custom orchestration framework. This is a pure design review item:
-treat every inbound inter-agent message the same way you'd treat untrusted
-user input.
+**Runtime backstop:** partial. `settings.agent_connections` lists which agent may hand work to which, and `settings.data_boundary.handoffs` screens what is handed over. The LLM proxy screens A2A calls. Messages passed inside a custom orchestration framework are not seen, so treat every inbound inter-agent message the same way you'd treat untrusted user input.
 
 ### 5. Data exfiltration paths (`owasp-llm-top10:LLM02`)
 
@@ -191,10 +187,7 @@ loop or adversarial input run unbounded?
 - Retry logic without a maximum attempt count or backoff.
 
 **Runtime backstop:** the `dos-resource-exhaustion` rule catches known
-resource-exhaustion command patterns at the tool-call layer. Token/cost
-budgets and recursion depth limits live in the agent framework or
-orchestrator configuration and need to be set independently of any runtime
-guard.
+resource-exhaustion command patterns at the tool-call layer. `settings.spend_budgets` caps spend per session, agent, user or device, `settings.rate_limit` caps calls per minute, and `subagent.depth` / `subagent.number` rules cap delegation. All are off until you configure them.
 
 ### 8. Agent identity and credential hygiene (`owasp-llm-top10:LLM02`, `soc2:CC6.1`)
 

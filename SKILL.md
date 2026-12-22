@@ -120,7 +120,7 @@ the flags for each answer. Put those questions to the user and run the
 a pipe) it installs observe-mode hooks for the agents it detects.
 
 The wizard is four steps in observe mode. Choosing **enforce** inserts a
-[governance mode](#3-governance-modes) step — three named postures, each shown
+[governance mode](#3-governance-modes) step — four named postures, each shown
 with its coverage and friction — and only if the user picks `custom` does it
 fall through to the rule-by-rule picker. It also offers to serve built-ins over
 the [mirror](#7-enforcement-surfaces) for agents where that's the recommended
@@ -206,7 +206,7 @@ prismor update --check    # check only, don't install
 
 This is the supported upgrade path — don't tell the user to `pip install --upgrade` directly, since `prismor update` also handles the post-install hook refresh.
 
-Optional: cloaking for secret prevention (Claude Code and Hermes today):
+Optional: cloaking for secret prevention (Claude Code and Hermes; the OpenCode plugin masks on its own):
 
 ```bash
 # Claude Code (default):
@@ -236,22 +236,23 @@ path: the policy engine never learns modes exist, so a mode can only produce
 settings the engine already reads.
 
 This matters to you for two reasons. It's the question a user can actually
-answer ("which of three postures" beats "which of 91 rules"), and **the active
+answer ("which of four postures" beats "which of 127 rules"), and **the active
 mode explains most blocks you will hit**. A denied `curl` under `dev-safe`
 isn't a broken rule; it's the mode working.
 
 | Mode | Intent | Coverage | Friction |
 |---|---|---|---|
-| `dev-safe` | Known developer destinations only. Arbitrary hosts blocked. | 29% (26/91 rules) | 9% |
-| `trusted-workspace` | Broad autonomy. Guardrails only on secrets and package installs. | 31% (28/91 rules) | 9% |
-| `regulated-airgap` | No network, no shell. File edits in the workspace, each approved. | 100% (91/91 rules) | 90% |
+| `dev-safe` | Known developer destinations only. Arbitrary hosts blocked. | 31% (39/127 rules) | 9% |
+| `trusted-workspace` | Broad autonomy. Guardrails only on secrets and package installs. | 32% (41/127 rules) | 9% |
+| `regulated-airgap` | No network, no shell. File edits in the workspace, each approved. | 100% (127/127 rules) | 90% |
+| `guarded` | Every rule on; change control asks. | 83% (106/127 rules) | 9% |
 
 The numbers move as rules are added; `prismor mode list` prints the current ones.
 
 Read-only, safe for you to run:
 
 ```bash
-prismor mode list               # the three postures, with coverage and friction
+prismor mode list               # the four postures, with coverage and friction
 prismor mode explain dev-safe   # the honest trade, including residual risk
 prismor mode show               # what this workspace runs, and any drift from it
 ```
@@ -569,7 +570,8 @@ prismor mcp-gateway                 # serve (default action)
 prismor mcp-gateway uninstall       # restore the .mcp.json backup
 ```
 
-Defaults to **observe**. Tools appear namespaced as `<server>__<tool>`. If a
+Serving defaults to **observe**; `install` writes `--mode enforce` unless you pass
+`--mode observe`. Tools appear namespaced as `<server>__<tool>`. If a
 tool name suddenly has that shape, the gateway is active. Deep dive:
 [`docs/mcp-gateway.md`](./docs/mcp-gateway.md).
 
@@ -781,7 +783,7 @@ Every page below ships with the installed package: `prismor docs` lists them
 and `prismor docs <page>` (e.g. `prismor docs llm-proxy`) prints one.
 
 **How it decides**
-- [`docs/modes.md`](./docs/modes.md): the three governance modes, what each protects, and what each does not stop
+- [`docs/modes.md`](./docs/modes.md): the four governance modes, what each protects, and what each does not stop
 - [`docs/architecture.md`](./docs/architecture.md): where Prismor screens, and the one place it decides
 - [`docs/decision-contract.md`](./docs/decision-contract.md): the verdict contract every surface speaks, and the eval-server
 - [`docs/policy-layers-and-exemptions.md`](./docs/policy-layers-and-exemptions.md): org/project/repo precedence, the non-overridable floor, time-boxed exemptions

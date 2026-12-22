@@ -24,16 +24,10 @@ Without a key the adapter still enforces your local policy but reports nothing. 
 
 ## Why this hook point
 
-BeeAI tools are built around an `Emitter`. `Tool.run()` awaits
-`context.emitter.emit("start", ToolStartEvent(input=..., options=...))`
-*before* calling `self._run(...)`. Verified against source
-(`beeai_framework.emitter.Emitter._invoke`): listener callbacks run as
-tasks inside an `asyncio.TaskGroup`, which always awaits every task before
-the surrounding `async with` block exits, and re-raises if any task
-failed. A listener that raises therefore genuinely prevents the tool body
-from ever running — this was checked directly against source rather than
-assumed, after a different framework's documented "before execution" hook
-turned out not to actually block (see the Mastra adapter's notes).
+`Tool.run()` validates the input and then awaits `self._run(...)`. The adapter
+wraps `_run` on each tool, so a denied call never reaches the tool body. The
+denial is raised as a `ToolError`, the error BeeAI agents catch and show the
+model. This adapter does not redact tool output.
 
 ## Use
 
@@ -44,10 +38,7 @@ from prismor.beeai import guard_tool
 tool = guard_tool(DuckDuckGoSearchTool(), subject="user:alice", mode="enforce")
 ```
 
-A denied call raises inside the `"start"` listener (a plain `RuntimeError`
-by default, or `PrismorBlocked` if `raise_on_block=True`); BeeAI's tool
-executor surfaces this as a tool error visible to the agent, and
-`self._run(...)` is never reached. `guard_tools([...])` wraps a list of
+A denied call raises `ToolError` with the reason (or `PrismorBlocked` if `raise_on_block=True`), which the agent hands back to the model; the tool's own `_run` is never reached. `guard_tools([...])` wraps a list of
 tools in one call.
 
 ## Per-user control

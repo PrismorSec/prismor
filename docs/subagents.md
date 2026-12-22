@@ -20,16 +20,14 @@ same rules on them.
 - **Every rule that applies to the main agent applies inside a subagent.**
   Blocks are returned to the subagent with the usual reason, and the subagent
   reports them back to the main agent.
-- **A subagent can't ask for approval.** A rule whose action is `step_up`
-  (approval needed) would raise an approval dialog in the main chat for a call
-  the person never saw, and the whole session waits. Inside a subagent, a
-  step-up is refused instead, with this reason:
-
-  > Prismor: this needs the user's OK, and a subagent cannot ask for it. Stop
-  > and report back to the main agent, which should ask the user or run it in
-  > the main conversation.
-
-  The main agent can then ask in the open, and the person decides.
+- **A subagent can't show an approval prompt.** A rule whose action is `step_up`
+  (approval needed) would raise a dialog in the main chat for a call the person
+  never saw, and the whole session waits. Inside a subagent, a step-up is
+  refused instead. The refusal tells the subagent to report back, and carries a
+  `prismor approvals approve <id>` command. You can run it to allow that exact
+  call once, then have the agent retry, or run the call in the main
+  conversation. Set `PRISMOR_SUBAGENT_APPROVAL_WAIT=30` to hold the call open
+  for that many seconds (at most 45) while you decide.
 - **Driving the logged-in browser is a step-up.** The rule
   `browser-session-control` catches `connectOverCDP` / `connect_over_cdp`,
   `puppeteer.connect`, `chrome-remote-interface`, loopback `:92xx` debugging
@@ -51,7 +49,7 @@ anything set for the subagent itself, and it can only be narrower:
   stops its subagents too. A subagent's own `observe` override does not
   relax a parent that follows the global mode.
 - **A subagent can be held tighter.** Write a rule with
-  [`when: subagent.*`](attribute-conditions.md#keep-subagents-off-the-network),
+  [`when: subagent.*`](attribute-conditions.md#recipes),
   for example `subagent.type == 'researcher' and tool.name == 'fetch_url'`.
 - **A subagent can be limited in number, time and data.** Cap how many an
   agent launches, let a delegation expire, and screen what it is handed: see
@@ -140,7 +138,7 @@ that predate `SubagentStop` ignore the entry; their other hooks keep running
 
 ## Limits
 
-- Coverage outside Claude Code and Codex comes from the SDK adapters above,
+- Coverage outside Claude Code, Codex and Antigravity comes from the SDK adapters above,
   and their values are caller-asserted, the same as `args`.
 - There is no limit on subagents' combined spend. [Limiting
   subagents](subagent-limits.md) covers launch caps, expiry and what a

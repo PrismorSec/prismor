@@ -12,7 +12,7 @@ The wire schema for the records a device reports: canonical bytes, the two integ
 
 ## [Attestation Bundle](attestation-bundle.md)
 
-Packages posture, agent inventory, host discovery, framework-control coverage (OWASP LLM/Agentic, NIST AI RMF, EU AI Act) and the trail anchor into one Ed25519-signed file an auditor re-verifies with `prismor attest verify`.
+Packages posture, agent inventory, host discovery, framework-control coverage (OWASP LLM/Agentic, NIST AI RMF, EU AI Act, ISO/IEC 42001, SOC 2) and the trail anchor into one Ed25519-signed file an auditor re-verifies with `prismor attest verify`.
 
 ## [Agentic AI Architecture Review](agentic-architecture-review.md)
 
@@ -20,7 +20,7 @@ A design-time checklist for multi-agent and tool-using systems (permission scope
 
 ## [Live Telemetry](live-telemetry.md)
 
-The optional enterprise control-plane link: device enrollment, signed remote policy, and redacted telemetry streamed to a self-hosted org dashboard.
+The optional enterprise control-plane link: device enrollment, signed remote policy, and telemetry streamed to a self-hosted org dashboard.
 
 ## [Telemetry Sinks](telemetry-sinks.md)
 

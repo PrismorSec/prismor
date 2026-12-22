@@ -15,7 +15,9 @@ prismor eval-server --port 7071 --api-key "$KEY"   # add --identity-* to verify 
 | `GET /.well-known/authzen-configuration` | PDP metadata |
 
 `X-Request-ID` is echoed back. A denial is `200` with `"decision": false`; a
-malformed request is `400`; a missing or wrong API key is `401`.
+malformed request is `400`; a missing or wrong API key is `401`. If the server is enrolled but its org policy is
+missing, or its key was revoked, every request is denied with rule
+`org-policy-missing`.
 
 ## How a request maps to a tool call
 
