@@ -36,6 +36,7 @@ Use `prismor allow` with the rule's id. Start with the narrowest option.
 
 ```bash
 prismor allow network-exfil-tool --pattern 'curl -d @report.json https://api.example.com/ingest'   # just this command
+prismor allow network-exfil-tool --call 3fa91c                  # the exact command in that block message
 prismor allow network-exfil-tool --observe                      # keep the rule, stop it blocking
 prismor allow network-exfil-tool --off --yes                    # turn the rule off in this project
 ```

@@ -1387,7 +1387,12 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
                         _afp, agent=args.agent, session_id=str(normalized.get("sessionId") or ""),
                         finding=blocking, summary=_what, waiting_seconds=_wait,
                         workspace=str(workspace or ""), tool=_tool_name,
-                        call_id=_call_id, hook_scope=_hook_appr_scope)
+                        call_id=_call_id, hook_scope=_hook_appr_scope,
+                        # A finding on a script's line is lifted by that line,
+                        # not by the command that runs the script.
+                        whole_command=bool(event.get("type") == "shell" and event.get("command")
+                                           and not blocking.get("viaScript")
+                                           and not blocking.get("execTarget")))
                     if _wait:
                         _appr_cmd = _appr.approve_command(_approval_req["id"])
                         _appr.notify(f"Prismor: {args.agent} is waiting",
@@ -1477,6 +1482,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
                 org_managed=_scope.is_managed(workspace),
                 enrolled=_identity.is_enrolled(),
                 unlock_workspace=_unlock_ws,
+                request=_approval_req,
             )
         except Exception:
             pass  # best-effort — a block must never depend on its own help text

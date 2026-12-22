@@ -171,6 +171,7 @@ prismor policy edit                             # interactive toggle UI
 prismor policy init                             # scaffold .prismor/policy.yaml
 prismor policy validate <file>                  # validate a policy file
 prismor allow <rule> --pattern '<literal>'      # narrow exception (human-run; agents are blocked)
+prismor allow <rule> --call <id>                # the exact command in that block message
 prismor allow <rule> --observe                  # keep the rule, stop it blocking
 prismor allow --list / --undo <id|pattern>      # inspect / remove exceptions
 prismor unlock                                  # open the password-gated agent self-edit window

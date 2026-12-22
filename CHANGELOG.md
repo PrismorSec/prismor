@@ -1,6 +1,13 @@
 ## [Unreleased]
 
+### Added
+- **`prismor allow <rule> --call <id>`** allows the exact command a block message is about, using the id in that message. Nothing to retype or quote, so it works for a script of many lines. The exception is saved in the workspace where the call was blocked. A command that contains a secret is refused, since `policy.yaml` is a file people commit.
+
 ### Fixed
+- **The exception printed when the hook stops a shell command now clears that block.** For a command of several lines, or one Prismor also unpacks (`bash -c`, a Python argument list), the message printed `--pattern '<literal>'` or a pattern that could not match. An exact exception is now also compared with the whole command as typed. A command with anything added is still stopped. Commands over 4,000 characters still get the older advice.
+- **`prismor allow` finds rules added by a mode or a policy file.** It answered "No rule named" for `mode-dev-safe-ask-commands` and for custom rules, although the block message named them.
+- **Blocks from built-in checks no longer suggest `prismor allow`**, which cannot lift them. The package install check now names its own setting, `supply_chain.allowlist`.
+- **A network block no longer prints an address the shell fills in.** For `https://$(cmd)/` the message offered `prismor egress allow $(cmd)`; pasting that would have run the command.
 - **A slow judge no longer holds up every other request in `prismor proxy`.** The judge was asked while the proxy held its one-at-a-time evaluation lock, so with a judge that takes 1 second the proxy served 1 request a second however many clients it had. It is now asked first: about 9 a second with 10 clients and 25 with 50. Tag checks, numbering and recording still happen one at a time. A CLI judge still runs one process at a time, and only calls that need an answer from it wait.
 - **Rate-limit and spend checks no longer call the judge.** Prismor's own counters were sent to it as if they were text to screen.
 
