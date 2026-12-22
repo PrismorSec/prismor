@@ -6,6 +6,7 @@ so a screening regression fails an assertion and runs nothing.
 """
 
 import re
+import shlex
 import subprocess
 import sys
 
@@ -67,6 +68,33 @@ def test_exception_added_from_the_subfolder_applies(pilot, capfd, argv, statemen
         assert not exc.code
     assert not (pilot / ".prismor").exists()
     assert not refused(argv, capfd, RULE)
+
+
+@pytest.mark.parametrize("body", [
+    'args = ["docker", "run",\n    "-e", "LD_PRELOAD=/opt/hook/net.so",\n    "img"]\nsubprocess.run(args)\n',
+    'subprocess.run(["docker", "run", "-e", "LD_PRELOAD=/opt/hook/net.so", "img"])\n',
+])
+def test_part_of_a_script_line_is_not_enough_but_the_printed_exception_is(pilot, capfd, body):
+    script(pilot, "import subprocess\n" + body)
+    argv = ["sh", "-c", "python3 guard.py go"]
+
+    def allow(pattern):
+        try:
+            cli.main(["allow", RULE, "--pattern", pattern, "--yes"])
+        except SystemExit as exc:
+            assert not exc.code
+
+    capfd.readouterr()
+    allow(re.escape("LD_PRELOAD=/opt/hook/net.so"))
+    assert "Part of one is ignored" in capfd.readouterr().out
+    assert run_decloaked_command(argv) == 2
+    # Follow what the refusal says: the message must name what clears it.
+    for step in re.findall(r"--pattern ('.*') --yes", capfd.readouterr().err):
+        assert run_decloaked_command(argv) == 2  # every printed exception is needed
+        allow(shlex.split(step)[0])
+    assert run_decloaked_command(argv) == 0
+    script(pilot, "import subprocess\n" + body.replace("net.so", "other.so"))
+    assert run_decloaked_command(argv) == 2  # and only this line is excepted
 
 
 def test_parent_policy_cannot_relax_the_floor(pilot, capfd):

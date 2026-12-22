@@ -160,12 +160,21 @@ def _self_protection_steps(rule_id: str, workspace: Optional[Path]) -> List[str]
 
 def _floor_steps(rule_id: str, finding: Dict[str, Any], enrolled: bool) -> List[str]:
     """Floor rules: say so, then give the outs that actually exist."""
+    # A second line is the engine's own spelling of the command (what `bash -c`
+    # or a Python argument list runs). Each needs an exception of its own.
+    literals = [_evidence_pattern(rule_id, {**finding, "evidence": line})
+                for line in dict.fromkeys(str(finding.get("evidence") or "").strip().split("\n"))]
+    quoted = [_shell_single_quoted(p) for p in literals if p]
+    if len(quoted) != len(literals) or len(quoted) > 3:
+        quoted = ["'<literal>'"]
     steps = [
         f"{rule_id} is a floor rule — `enabled: false`, `mode: observe` and "
         "`disable_patterns` are ignored for it in every policy layer, so editing "
         "policy.yaml will not clear this block.",
         f"0. Allow just this one case (allowlists do apply to floor rules):  "
-        f"prismor allow {rule_id} --pattern '<literal>' --yes",
+        f"prismor allow {rule_id} --pattern {quoted[0]} --yes",
+        *(f"   and  prismor allow {rule_id} --pattern {q} --yes" for q in quoted[1:]),
+        "   (the pattern must be the whole command or the whole script line; part of one is ignored)",
     ]
     # Only quote the pattern when a human could actually read it — the core
     # rules carry multi-line lookahead regexes that fill a screen and tell the
