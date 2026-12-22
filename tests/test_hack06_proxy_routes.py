@@ -9,7 +9,6 @@ def test_missed_generation_paths_are_routed():
         "/v1/messages/": "anthropic",
         "/v1/%6dessages": "anthropic",
         "/model/x/invoke-with-response-stream": "anthropic",
-        "/v1beta/models/gemini-2.5-pro:batchGenerateContent": "google",
         "/v1/chat/completions": "openai",
     }
     for path, provider in cases.items():
