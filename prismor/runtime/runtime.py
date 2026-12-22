@@ -476,6 +476,42 @@ def _parent_agent_of(event: Dict[str, Any], agent_name: str) -> Optional[str]:
     return str(parent) if parent and parent != agent_name else None
 
 
+# How often a server that has no org policy yet asks the console for it. Shorter
+# than the normal 30s check: every call is refused until it arrives.
+_MISSING_POLICY_RETRY_S = 5.0
+
+
+def org_policy_missing(engine: PolicyEngine, workspace: Path) -> Optional[str]:
+    """Why ``engine`` lacks the org policy it should have, or None when it has
+    it or none is expected here (no key, opted out, repo the org does not claim)."""
+    from prismor.runtime.enterprise import identity, workspace_scope
+    if engine.remote_policy_loaded or not (identity.load_identity() or identity.keyless_identity()):
+        return None
+    scope = workspace_scope.resolve_scope(workspace)
+    if scope["reason"] == "revoked":
+        return "the console rejected this evaluator's key (revoked, deleted or expired)"
+    if scope["scope"] == "managed":
+        return "the organization policy has not been loaded from the console"
+    return None
+
+
+def require_org_policy(engine: PolicyEngine, workspace: Path) -> tuple[PolicyEngine, Optional[str]]:
+    """``(engine, why)`` for an evaluator server: tries once more for a missing
+    org policy, and says why calls must be refused if it is still missing.
+
+    The app behind an evaluator has no other guard, so judging with the
+    built-in rules alone would allow what the org's own rules forbid. Hooks on
+    a laptop keep their documented behaviour and never come through here.
+    """
+    if org_policy_missing(engine, workspace) is None:
+        return engine, None
+    from prismor.runtime.enterprise import remote_policy
+    remote_policy.check_and_refresh(interval=_MISSING_POLICY_RETRY_S, need_policy=True)
+    # Rebuilt even when this thread fetched nothing: another one may have.
+    engine = PolicyEngine(workspace=workspace)
+    return engine, org_policy_missing(engine, workspace)
+
+
 def evaluate_tool_call(
     *,
     event: Dict[str, Any],
@@ -671,6 +707,9 @@ def evaluate_tool_call(
         pass
 
     engine = PolicyEngine(workspace=workspace)
+    _policy_missing = None
+    if _remote_eval.is_serving():
+        engine, _policy_missing = require_org_policy(engine, workspace)
     if taint_store is not None:
         engine.taint_override = taint_store
     # Allow / ask / deny decisions made on this machine's dashboard ride the
@@ -1122,6 +1161,14 @@ def evaluate_tool_call(
 
     if _identity_finding is not None:
         findings.insert(0, _identity_finding)
+
+    if _policy_missing:
+        findings.insert(0, {
+            "id": f"{session_id}:org-policy-missing", "ruleId": "org-policy-missing",
+            "severity": "critical", "category": "agent-control", "mode": "enforce",
+            "title": f"Call refused: {_policy_missing}",
+            "evidence": _policy_missing, "eventIndex": 0,
+        })
 
     # A caller-scoped deny (the MCP gateway's per-server tool selection) joins
     # the agent's own list, so it hides, blocks and logs exactly like one.

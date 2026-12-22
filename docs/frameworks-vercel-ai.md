@@ -366,6 +366,10 @@ input unchanged with `"redacted": false`. Uses the same bearer auth as
 { "status": "ok", "ts": "2026-06-28T23:15:11.209223+00:00" }
 ```
 
+With a `PRISMOR_AGENT_KEY`, the eval-server refuses every call until it has your
+organization's policy, and after the key is revoked. `/health` then stays 200 and
+adds `refusing` with the reason, so check that field in a readiness probe.
+
 ## See also
 
 - [Framework adapters overview](frameworks-overview.md) — comparison table, hook points, IAM quick-start
