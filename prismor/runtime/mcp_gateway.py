@@ -2725,14 +2725,15 @@ def _heuristic_semantic_warn(finding: Dict[str, Any]) -> bool:
 
 def _fetched_text_slots(method: str, result: Any) -> List[Dict[str, Any]]:
     """The dicts holding model-bound text in a resources/read or prompts/get
-    result, so their `text` can be masked in place. Blobs and embedded
-    resources inside prompt messages are left as they are."""
+    result, so their `text` can be masked in place. A prompt message may embed
+    a resource, whose text the model reads too. Blobs are left as they are."""
     if not isinstance(result, dict):
         return []
     if method == "resources/read":
         items = result.get("contents") or []
     else:
         items = [m.get("content") for m in result.get("messages") or [] if isinstance(m, dict)]
+        items += [i.get("resource") for i in items if isinstance(i, dict)]
     return [i for i in items if isinstance(i, dict) and isinstance(i.get("text"), str)]
 
 

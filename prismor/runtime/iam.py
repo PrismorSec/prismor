@@ -36,7 +36,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 def _global_iam_path() -> Path:
     """Global iam.yaml path, honoring $PRISMOR_HOME (see PrismorSec/prismor#131)."""
@@ -85,15 +85,39 @@ agents:
 
 # ── Config loading ─────────────────────────────────────────────────────────
 
-def _load_yaml(path: Path) -> Optional[Dict[str, Any]]:
-    if not path.exists():
-        return None
+#: Config key saying which iam.yaml could not be used, and why. Its profiles are
+#: unknown, so ``check_iam`` must not read their absence as "no restrictions".
+LOAD_ERROR = "__load_error__"
+
+_WARNED_LOAD_ERRORS: set = set()
+
+
+def _load_agents(path: Path) -> Tuple[Dict[str, Any], str]:
+    """The ``agents`` map in one iam.yaml, and why it could not be read ("" if
+    it could). A missing or empty file is no profiles, not an error."""
     try:
         import yaml
-        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(cfg, dict):
+            raise ValueError("the top level must be a mapping (agents:)")
+        agents = cfg.get("agents") or {}
+        if not isinstance(agents, dict):
+            raise ValueError("'agents' must be a mapping of identity to profile")
+        out: Dict[str, Any] = {}
+        for name, profile in agents.items():
+            if profile is not None and not isinstance(profile, dict):
+                raise ValueError(f"profile '{name}' must be a mapping")
+            # `deny_tools:` with nothing after it is an unset field, not None.
+            out[name] = profile and {k: v for k, v in profile.items() if v is not None}
+        return out, ""
+    except (FileNotFoundError, NotADirectoryError):
+        return {}, ""
     except Exception as exc:
-        sys.stderr.write(f"[prismor/runtime/iam] failed to load {path}: {exc}\n")
-        return None
+        error = f"{path}: {' '.join(str(exc).split())[:240]}"
+        if error not in _WARNED_LOAD_ERRORS:  # once per process
+            _WARNED_LOAD_ERRORS.add(error)
+            sys.stderr.write(f"[prismor] IAM config is invalid: {error}\n")
+        return {}, error
 
 
 def _mtime(path: Path) -> float:
@@ -114,7 +138,8 @@ def load_iam_config(workspace: Optional[Path] = None) -> Dict[str, Any]:
     """Load IAM config. Project-level agents override global agents.
 
     Memoized on the (path, mtime) of both config files; a change to either
-    file invalidates the cache automatically on the next call.
+    file invalidates the cache automatically on the next call. Never raises: a
+    file that cannot be read or parsed is named under ``LOAD_ERROR``.
     """
     global_path = _global_iam_path()
     project_path = (
@@ -129,19 +154,17 @@ def load_iam_config(workspace: Optional[Path] = None) -> Dict[str, Any]:
     if cached is not None:
         return cached
 
-    config: Dict[str, Any] = {}
-
-    global_cfg = _load_yaml(global_path)
-    if global_cfg:
-        config.update(global_cfg)
-
+    agents, error = _load_agents(global_path)
     if project_path is not None:
-        project_cfg = _load_yaml(project_path)
-        if project_cfg:
-            project_agents = project_cfg.get("agents", {})
-            if project_agents:
-                config.setdefault("agents", {}).update(project_agents)
+        project_agents, project_error = _load_agents(project_path)
+        agents.update(project_agents)
+        error = "; ".join(e for e in (error, project_error) if e)
 
+    config: Dict[str, Any] = {"agents": agents}
+    if error:
+        # Not cached: fixing the file's permissions does not change its mtime.
+        config[LOAD_ERROR] = error
+        return config
     _CONFIG_CACHE[cache_key] = config
     return config
 
@@ -281,13 +304,27 @@ def check_iam(
     # Fall back to the per-agent IAM profile assigned in agents.yaml
     if not agent_id and agent_profile:
         agent_id = agent_profile
+
+    from prismor.runtime.scoped_agent import check_scoped_rules
+    load_error = config.get(LOAD_ERROR)
+    if load_error and (agent_id or getattr(subject, "user_id", None) or getattr(subject, "team_id", None)):
+        # The unreadable file may hold a profile for this caller. Until it is
+        # fixed they get what an unknown identity gets: Read, so the file can
+        # be looked at. A call with no identity never had a profile to lose.
+        finding = check_scoped_rules(_DENY_ALL_PROFILE, event, session_id=session_id)
+        if finding:
+            reason = f"IAM config could not be read, so this call is not allowed: {load_error}"
+            finding.update(ruleId="iam", category="iam", id=f"{session_id}:iam:config",
+                           title=f"[iam] {reason}", evidence=reason, iamLoadError=load_error)
+            return finding
+
     if not agent_id:
         return None
 
     profile = resolve_agent_profile(agent_id, config)
 
     if profile is None:
-        if agent_id not in _WARNED_UNKNOWN_IDS:
+        if not load_error and agent_id not in _WARNED_UNKNOWN_IDS:
             sys.stderr.write(
                 f"[prismor/runtime/iam] unknown agent identity '{agent_id}' — applying deny-all policy.\n"
                 f"             Add '{agent_id}' to ~/.prismor/iam.yaml or .prismor/iam.yaml\n"
@@ -295,7 +332,6 @@ def check_iam(
             _WARNED_UNKNOWN_IDS.add(agent_id)
         profile = _DENY_ALL_PROFILE
 
-    from prismor.runtime.scoped_agent import check_scoped_rules
     finding = check_scoped_rules(profile, event, session_id=session_id)
     if finding:
         finding["ruleId"] = "iam"

@@ -20,6 +20,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from prismor.runtime.contract import unknown_type
+
 SEMANTICS = ("execute_all", "deny_on_first_deny", "permit_on_first_permit")
 EVALUATION_PATH = "/access/v1/evaluation"
 EVALUATIONS_PATH = "/access/v1/evaluations"
@@ -50,13 +52,17 @@ def to_call(req: Dict[str, Any]) -> Dict[str, Any]:
     context = req.get("context") or {}
     if not isinstance(context, dict):
         raise AuthZenError("'context' must be an object")
+    event_type = context.get("event_type") or "shell"
+    problem = unknown_type(event_type)
+    if problem:
+        raise AuthZenError(f"context.event_type: {problem}")
     return {
         "tool_name": action["name"],
         "arguments": action.get("properties") or {},
         "subject": f"{subject['type']}:{subject['id']}",
         "resource": {"kind": resource["type"], "id": resource["id"],
                      "attr": resource.get("properties") or {}},
-        "event_type": str(context.get("event_type") or "shell"),
+        "event_type": event_type,
         "agent_name": str(context.get("agent_name") or ""),
         "session_id": str(context.get("session_id") or ""),
         "explain": bool(context.get("explain")),

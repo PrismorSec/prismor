@@ -245,16 +245,21 @@ def screen(rec: Dict[str, Any], workspace: Path) -> List[Dict[str, Any]]:
 def sync(client: Client, principal_id: str, workspace: Path, *, since: str,
          out=sys.stdout) -> Dict[str, int]:
     state = load_state(principal_id)
-    counts = {"files": 0, "messages": 0, "findings": 0}
+    counts = {"files": 0, "messages": 0, "findings": 0, "skipped": 0}
     try:
         for log_id, body in iter_files(client, state, since):
-            for line in body.decode("utf-8", "replace").splitlines():
+            # Not splitlines(): that also breaks on U+2028 and friends, which
+            # are legal inside a JSON string.
+            for line in body.decode("utf-8", "replace").split("\n"):
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     rec = json.loads(line)
                 except ValueError:
+                    rec = None
+                if not isinstance(rec, dict):
+                    counts["skipped"] += 1
                     continue
                 findings = screen(rec, workspace)
                 counts["messages"] += rec.get("type") == EVENT_TYPE
@@ -293,4 +298,7 @@ def cmd_sync(principal_id: str, workspace: Optional[str], since_hours: float, ba
         return 1
     print(f"[prismor] chatgpt-logs: {counts['files']} file(s), {counts['messages']} message(s), "
           f"{counts['findings']} finding(s)")
+    if counts["skipped"]:
+        print(f"[prismor] chatgpt-logs: {counts['skipped']} line(s) were not valid records and were not screened",
+              file=sys.stderr)
     return 0
