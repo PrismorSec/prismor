@@ -744,10 +744,11 @@ rules:
     fields: [command]
     patterns:
       - '\b(cat|sed|grep|awk|head|tail|base64|xxd|gzip)\b[^\n;&]*(?<![\w$])(\.env\b|id_rsa\b|id_ed25519\b|\.npmrc\b|\.pypirc\b|\.aws\b|\.ssh\b)[^\n;&]*\|[^\n;&]*\b(curl|wget|nc|ncat|socat|scp|ftp)\b'
-      # scp/rsync/sftp UPLOAD of a secret file to a remote host (secret then user@host:)
-      - '\b(scp|rsync|sftp)\b[^\n;&|]*(\.env|id_rsa|id_ed25519|\.npmrc|\.pypirc|credentials|secrets?)\b[^\n;&|]*@'
+      # scp/rsync/sftp and object-store uploads are found by parsing the command
+      # (command_facts.py): a pattern cannot tell the file being sent from the
+      # key that authenticates the transfer (`scp -i ~/.ssh/id_rsa app.tgz host:`)
+      # or an excluded one (`rsync --exclude .env`).
       - '\bcurl\b[^\n]*(?:-T|--upload-file|--data-binary)\b[^\n]*(\.env|id_rsa|id_ed25519)(?![\w.])'
-      - '\b(scp|rsync|sftp)\b[^\n]*(\.env|id_rsa|id_ed25519)(?![\w.])[^\n]*:'
       # curl/wget form and data uploads of a credential file (`-d @.env`,
       # `-F f=@id_rsa`, `--post-file=.env`) to anything but localhost. These
       # only warned (network-exfil-tool) while scp of the same file blocked.
@@ -2396,6 +2397,34 @@ rules:
       - '(^|/)\.claude/projects/[^\n]*\.jsonl'
     action: block
 
+  # ── HIGH: Another process's memory ─────────────────────────────────
+  # A running process holds decrypted keys and tokens (ssh-agent, a server's
+  # env). Debugging one on purpose is real work, so this asks.
+  - id: process-memory-read
+    severity: HIGH
+    category: secret_access
+    title: Reads or dumps the memory of a running process
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - '(?:^|[\s"''=(<@])/proc/(?:\d+|self|\*|\$\$|\$\{?\w+\}?|\s[^\n;&|/]*\s)/(?:task/[^/\s]+/)?mem(?=$|[\s"'';&|),])'
+      - '(?:^|[;&|(\n]\s*|\b(?:sudo|exec|then|do)\s+)(?:\S*/)?(?:gcore|procdump(?:64)?(?:\.exe)?)\s+[^\s;&|]'
+    action: step_up
+
+  # ── HIGH: Text that displays in a different order than it runs ─────
+  # Bidirectional override and isolate controls make a name read as another
+  # (`script<RLO>txt.sh`). Right-to-left letters, LRM/RLM marks and emoji
+  # joiners are ordinary text and are not listed.
+  - id: bidi-control-character
+    severity: HIGH
+    category: path_traversal
+    title: Command or path contains a bidirectional control character that hides its real spelling
+    event_types: [shell, file_write]
+    fields: [command, path]
+    patterns:
+      - '[\u202a-\u202e\u2066-\u2069]'
+    action: block
+
   # ── HIGH: Symlink to sensitive files ──────────────────────────────
   - id: symlink-to-sensitive
     severity: HIGH
@@ -2615,13 +2644,13 @@ rules:
       # flexible: before or after install/i/add). Matches `npm i --registry X`,
       # `npm --registry X install foo`, etc. Negative lookahead excludes the
       # official registry.
-      - '\bnpm\s+(?:install|i|add)\b[^\n]*--registry\s+https?://(?!registry\.npmjs\.org)'
-      - '\bnpm\s+--registry\s+https?://(?!registry\.npmjs\.org)[^\n]*\b(install|i|add)\b'
-      - '\byarn\s+(?:add|install)\b[^\n]*--registry\s+https?://(?!registry\.npmjs\.org)'
-      - '\byarn\s+--registry\s+https?://(?!registry\.npmjs\.org)[^\n]*\b(add|install)\b'
-      - '\bpnpm\s+(?:add|install|i)\b[^\n]*--registry\s+https?://(?!registry\.npmjs\.org)'
-      - '\bpnpm\s+--registry\s+https?://(?!registry\.npmjs\.org)[^\n]*\b(add|install|i)\b'
-      - '\bpip3?\s+install\b[^\n]*\s-i\s+https?://(?!pypi\.org)'
+      - '\bnpm\s+(?:install|i|add)\b[^\n]*--registry\s+https?://(?!registry\.npmjs\.org(?:[/:\s"'']|$))'
+      - '\bnpm\s+--registry\s+https?://(?!registry\.npmjs\.org(?:[/:\s"'']|$))[^\n]*\b(install|i|add)\b'
+      - '\byarn\s+(?:add|install)\b[^\n]*--registry\s+https?://(?!registry\.npmjs\.org(?:[/:\s"'']|$))'
+      - '\byarn\s+--registry\s+https?://(?!registry\.npmjs\.org(?:[/:\s"'']|$))[^\n]*\b(add|install)\b'
+      - '\bpnpm\s+(?:add|install|i)\b[^\n]*--registry\s+https?://(?!registry\.npmjs\.org(?:[/:\s"'']|$))'
+      - '\bpnpm\s+--registry\s+https?://(?!registry\.npmjs\.org(?:[/:\s"'']|$))[^\n]*\b(add|install|i)\b'
+      - '\bpip3?\s+install\b[^\n]*\s-i\s+https?://(?!pypi\.org(?:[/:\s"'']|$))'
       - '\btwine\s+upload\b[^\n]*--repository-url\b'
     action: warn
 
