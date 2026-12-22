@@ -1008,7 +1008,7 @@ def _cmd_logout(args: argparse.Namespace, **_: Any) -> Any:
     _identity.clear_revoked()
     try:
         from prismor.runtime.enterprise import telemetry_spool as _spool
-        _spool.spool_path().unlink(missing_ok=True)
+        _spool.clear()
     except OSError:
         pass
     # Clear all enrolled-state residue (audit #18): cached policy/sig/meta,

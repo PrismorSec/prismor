@@ -11,6 +11,9 @@ Properties:
 
 * **Bounded.** The spool keeps at most ``SPOOL_MAX_RECORDS`` records (oldest
   dropped first); a runaway outage can't grow an unbounded file.
+* **Crash-safe.** A batch being uploaded stays on disk in its own
+  ``telemetry-inflight`` file until the upload has an outcome (``claim`` /
+  ``settle``), so a hook killed mid-upload loses nothing.
 * **Accounted.** Every record dropped (cap eviction or age expiry) is counted
   in a sidecar (``telemetry-spool-drops.json``) with its first/last ``ts``, so
   the next successful upload can report the gap instead of leaving a silent
@@ -31,13 +34,18 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from prismor.runtime.enterprise import identity as _identity
 
 SPOOL_MAX_RECORDS = 1000
+# An in-flight batch older than this belongs to a process that died: uploads
+# time out in seconds. Too low only costs a resend, which the server skips.
+INFLIGHT_STALE_SECONDS = 120.0
 # Age cap (audit #20 / privacy F-7): spooled telemetry must not linger on a
 # developer's laptop beyond the org's retention window. Records older than this
 # are dropped on the next append/drain. Override via env; 0 disables.
@@ -193,29 +201,87 @@ def append(records: List[Dict[str, Any]]) -> None:
         pass
 
 
-def drain(limit: int) -> List[Dict[str, Any]]:
-    """Remove and return up to ``limit`` of the oldest spooled records.
+def _inflight_files() -> List[Path]:
+    # The "." after the scope keeps one identity's glob off another's files.
+    return sorted(_identity.prismor_home().glob(f"telemetry-inflight{_identity.identity_scope()}.*.jsonl"))
 
-    Callers must re-``append`` them if the upload fails. Never raises.
+
+def _stale_inflight() -> List[Path]:
+    """Batches whose process died before ``settle``."""
+    cutoff = time.time() - INFLIGHT_STALE_SECONDS
+    out: List[Path] = []
+    for path in _inflight_files():
+        try:
+            if path.stat().st_mtime < cutoff:
+                out.append(path)
+        except OSError:
+            continue
+    return out
+
+
+def claim(limit: int, records: Optional[List[Dict[str, Any]]] = None) -> Tuple[List[Dict[str, Any]], Optional[Path]]:
+    """Take up to ``limit`` of the oldest spooled records plus ``records`` for
+    one upload. Returns ``(batch, token)``; pass ``token`` to :func:`settle`
+    once the upload has an outcome.
+
+    The batch stays on disk in its own file until then, so a hook killed
+    mid-upload loses nothing: a later claim puts the file back in the spool.
+    If the server had already stored it, the resend is skipped there by
+    ``event_id``. Never raises; ``token`` is None when nothing could be kept.
     """
+    fresh = list(records or [])
+    path = spool_path()
+    token: Optional[Path] = None
+    try:
+        if not fresh and not path.exists() and not _inflight_files():
+            return [], None
+        with _locked(path):
+            stale = _stale_inflight()
+            everything = [r for p in stale for r in _read_records(p)] + _read_records(path)
+            kept = _fresh(everything)
+            split = max(0, limit)
+            taken, rest = kept[:split], kept[split:][-SPOOL_MAX_RECORDS:]
+            batch = taken + fresh
+            # Every step that can fail comes before the spool is rewritten, and
+            # that is the last one: on error the spool still holds the records.
+            _count_dropped(everything, taken + rest)
+            if batch:
+                token = _identity.prismor_home() / f"telemetry-inflight{_identity.identity_scope()}.{uuid.uuid4().hex}.jsonl"
+                _write_records(token, batch)
+            _write_records(path, rest)
+            for p in stale:
+                settle(p)
+            return batch, token
+    except OSError:
+        # Spool unchanged (or unreadable): send only what the caller holds.
+        settle(token)
+        return fresh, None
+
+
+def settle(token: Optional[Path]) -> None:
+    """The upload behind ``token`` has an outcome: forget its on-disk copy.
+    After a failure, ``append`` the batch first. Never raises."""
+    if token is not None:
+        try:
+            token.unlink()
+        except OSError:
+            pass
+
+
+def clear() -> None:
+    """Delete everything waiting to upload (logout). Never raises."""
+    for path in [spool_path(), *_inflight_files()]:
+        settle(path)
+
+
+def drain(limit: int) -> List[Dict[str, Any]]:
+    """Remove and return up to ``limit`` of the oldest spooled records, with no
+    copy left on disk. An upload uses :func:`claim`. Never raises."""
     if limit <= 0:
         return []
-    path = spool_path()
-    if not path.exists():
-        return []
-    try:
-        with _locked(path):
-            everything = _read_records(path)
-            records = _fresh(everything)
-            _count_dropped(everything, records)
-            if not records:
-                _write_records(path, [])
-                return []
-            taken, rest = records[:limit], records[limit:]
-            _write_records(path, rest)
-            return taken
-    except OSError:
-        return []
+    batch, token = claim(limit)
+    settle(token)
+    return batch
 
 
 def pending_count() -> int:
