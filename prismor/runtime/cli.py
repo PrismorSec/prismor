@@ -110,7 +110,7 @@ from prismor.runtime.policy_engine import PolicyEngine, drop_post_twin_findings,
 from prismor.runtime import hook_dispatch as _hook_dispatch
 from prismor.runtime.hook_dispatch import (  # noqa: F401  (re-exported: callers import these from cli)
     _CURSOR_ASK_EVENTS, _HOOK_CLAIM_WINDOW_S, _MEMORY_POISONING_NOTICE, _SIBLING_EVENT_WAIT_S,
-    _block_header, _claim_hook_call, _cursor_decision, _cursor_deny_text, _git_root_or_self,
+    _block_header, _claim_hook_call, _cursor_decision, _cursor_deny_text, _git_root_or_self, _global_hook_yields,
     _hook_claim_path, _hook_deny, _memory_notices, _pending_memory_notice_path,
     _prompt_secret_notice, _share_console_events, _shown_evidence,
 )
@@ -3396,8 +3396,42 @@ def _cmd_tags(args: argparse.Namespace, parser: argparse.ArgumentParser, workspa
 
 
 # ── allow ──────────────────────────────────────────────────────────
-def _cmd_allow(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
-    raise SystemExit(_allow_cmd(args, workspace))
+def _cmd_allow(args: argparse.Namespace, workspace: Path, ws_value: Optional[str] = None, **_: Any) -> Any:
+    rc = _allow_cmd(args, workspace)
+    if rc == 0 and not ws_value and not args.list_allows and not args.undo:
+        _warn_global_hook_reads_elsewhere(workspace)
+    raise SystemExit(rc)
+
+
+def _warn_global_hook_reads_elsewhere(workspace: Path) -> None:
+    """Say so when a global hook will not see the exception just saved.
+
+    ``allow`` saves to the nearest folder with a policy or .git; a global hook
+    reads the git root, or the current folder outside git. The hook does not
+    use this lookup because a policy file planted in a shared parent folder, or
+    nested in a repo, could then relax rules it cannot reach today."""
+    try:
+        import shlex
+        from prismor.runtime.hooks import hook_installed
+        cwd = Path.cwd().resolve()
+        hook_root = _git_root_or_self(cwd)
+        if hook_root == workspace.resolve():
+            return
+        # A project hook installed in this folder replaces the global one here,
+        # and it reads this folder's policy.
+        if not any(hook_installed(a, "global", workspace) and not (
+                       cwd == workspace.resolve() and hook_installed(a, "project", cwd)
+                       and _global_hook_yields(a, {"cwd": str(cwd)}, None))
+                   for a in _SUPPORTED_AGENTS):
+            return
+    except Exception:  # the exception is already saved; a notice must not fail it
+        return
+    whole_repo = " (the whole repo)" if (hook_root / ".git").exists() else ""
+    print(f"\nNote: this was saved in {workspace / '.prismor' / 'policy.yaml'}.")
+    print(f"For an agent working in {cwd}, your global hook reads the policy in {hook_root}, "
+          "so it will not see this change.")
+    print(f"To cover {hook_root}{whole_repo}, run the same command again with: "
+          f"--workspace {shlex.quote(str(hook_root))}")
 
 
 # ── policy subcommands ─────────────────────────────────────────────
