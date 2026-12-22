@@ -18,6 +18,7 @@ from typing import Iterable, Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 from prismor.runtime import perf as _perf
+from prismor.runtime.command_facts import FACT_RULES, expanded, fill, parse_python, rule_hits
 from prismor.runtime.egress import EgressPolicy, _expand_shell_vars
 from prismor.runtime.data_boundary import DataBoundaryPolicy
 from prismor.runtime.pii import PiiSettings, screen_event as _screen_pii
@@ -2552,6 +2553,11 @@ class PolicyEngine:
             if "command" not in dequoted_cache:
                 texts = [str(t or "") for t in (field_values.get("command"), event.get("command"))]
                 spellings = [_dequote_shell(t) for t in texts]
+                # `c=cur; u=rl; $c$u ... | bash`: the command with its own
+                # literal variables filled in.
+                filled = expanded(texts[1])
+                if filled:
+                    spellings += [filled, _dequote_shell(filled)]
                 for t in texts:
                     win = _respell_windows(t)
                     if win:
@@ -2586,6 +2592,17 @@ class PolicyEngine:
             if remote not in statement_cache:
                 statement_cache[remote] = _statement_spellings(str(event.get("command") or ""), remote)
             return statement_cache[remote]
+
+        # What the parsed command does with credential files, inline programs and
+        # registries, by built-in rule id. Computed once, on the first rule that asks.
+        facts_cache: List[Dict[str, str]] = []
+
+        def _fact(rule_id: str) -> Optional[str]:
+            if event_type != "shell" or rule_id not in FACT_RULES:
+                return None
+            if not facts_cache:
+                facts_cache.append(rule_hits(str(event.get("command") or "")))
+            return facts_cache[0].get(rule_id)
 
         _dry_run = False
         if event_type == "shell":
@@ -2630,6 +2647,7 @@ class PolicyEngine:
             folded_evidence = None
             evasion = None
             respelled = False  # matched only as a statement on its own
+            fact = None  # the statement that performs this rule's act, from the parser
 
             if rule.match_all:
                 # when-only rule: the attributes are the whole match; quote the
@@ -2716,6 +2734,12 @@ class PolicyEngine:
                             respelled = True
                             break
 
+            if rule.condition is None and not rule.match_all and "command" in check_fields:
+                fact = _fact(rule.id)
+                if matched_evidence is None and fact:
+                    matched_evidence = field_values.get("command", "")
+                    folded_evidence = fact
+
             if (matched_evidence is None and event_type in ("file_read", "file_write")
                     and rule.condition is None and "path" in check_fields):
                 for view in _path_views():
@@ -2778,8 +2802,10 @@ class PolicyEngine:
             # finding is still reported, but never blocks. See
             # shell_context.is_inert_match for the conditions, all of which
             # must hold; anything ambiguous keeps its blocking verdict.
+            # The parser only reports a statement the command runs, so a fact is
+            # never inert, whatever else in the text the patterns also matched.
             context_inert = False
-            if event_type == "shell" and matched_evidence:
+            if event_type == "shell" and matched_evidence and not fact:
                 try:
                     from prismor.runtime.shell_context import (
                         command_substitution_spans,
@@ -2991,7 +3017,7 @@ class PolicyEngine:
                 "severity": severity,
                 "category": rule.category,
                 "title": rule.title,
-                "evidence": _truncate(matched_evidence),
+                "evidence": _truncate(fact if fact and fact in matched_evidence else matched_evidence),
                 # Which of the rule's patterns fired — static policy text (never
                 # event content), so telemetry may carry it even when redacted.
                 # Attributed against the folded copy when that is what matched,
@@ -5019,11 +5045,15 @@ class PolicyEngine:
             if not any(covers(s) for s in segments):
                 continue
             residual = "\n".join(s for s in segments if not covers(s))
+            # Variables the allowed part assigned are still set in the rest.
+            residual = fill(residual, _shell_assignments(raw)) or residual
             # The rule judges what is left in both spellings, as it did the call.
             if residual and _rule_hits(rule, "\n".join([
                 residual, _basename_command_words(residual),
                 *(_statement_spellings(residual, not _local_jurisdiction(rule_id)) if _floor_rule(rule_id, rule) else ()),
             ])):
+                continue
+            if residual and rule_id in FACT_RULES and rule_id in rule_hits(residual):
                 continue
             return entry
         return None
@@ -5144,7 +5174,7 @@ def _has_suspicious_unicode(text: str) -> bool:
         return False
     has_ascii_letter = False
     has_confusable = False
-    for ch in text:
+    for i, ch in enumerate(text):
         cp = ord(ch)
         if cp < 0x80:
             if ch.isalpha():
@@ -5154,6 +5184,9 @@ def _has_suspicious_unicode(text: str) -> bool:
         if 0xFF21 <= cp <= 0xFF5A:
             has_confusable = True
             continue
+        if cp in (0x200C, 0x200D) and 0 < i < len(text) - 1 \
+                and ord(text[i - 1]) > 0x7F and ord(text[i + 1]) > 0x7F:
+            continue  # joins an emoji or Indic/Persian letters, as in _has_invisible_chars
         if cp in _CONFUSABLE_CODEPOINTS:
             has_confusable = True
             continue
@@ -6319,9 +6352,8 @@ def _obfuscated_exec_sites(body: str) -> List[Tuple[int, str]]:
     chain, `getattr(os, 'sys'+'tem')`, or `__import__`-built sinks slip past;
     those need a dataflow pass, which this deliberately is not.
     """
-    try:
-        tree = ast.parse(body)
-    except (SyntaxError, ValueError):
+    tree = parse_python(body)
+    if tree is None:
         return []
     # Names assigned a transform expression (one hop): `cmd = open(x).read()[::-1]`.
     tainted: set[str] = set()

@@ -1,9 +1,19 @@
 ## [Unreleased]
 
+### Added
+- **Reading another process's memory asks first** (`process-memory-read`): `/proc/<pid>/mem`, `gcore`, `procdump`.
+- **Hidden text-direction characters in a command or file name are reported** (`bidi-control-character`). They make a name display as a different one. A warning by default; with the rule enforced it blocks. Right-to-left scripts and emoji are not affected.
+- **`prismor scan` reads Claude Code settings.** It reports permission prompts turned off, every repository MCP server approved in advance, and an allow entry for any shell command. Commands in hooks, and commands a skill tells the agent to run, go through the shell rules.
+
 ### Changed
+- **Commands that touch credential files are parsed, not only pattern-matched.** `secret-file-shell-read` and `secret-exfiltration` used a list of programs and a list of file names, so `base64` on a private key, or `scp -r` of the whole `.ssh` folder, was missed. A private key or token store given to any program that would print or send it now counts, whatever the program, including inline Python, Node, Ruby, Perl and PHP. Variables the command sets itself are filled in first. Rule names, modes and allowlists work as before.
+- **`obfuscated-execution` covers inline programs** (`python -c`, `node -e`, a heredoc) that decode text and run it.
+- **`dependency-confusion` compares the registry's host name**, in any flag position or environment variable. `registry.npmjs.org.example.com` no longer passes as the npm registry.
 - **An evaluator server refuses calls until it has your organization's policy.** `prismor eval-server` and the hosted evaluator answered `allow: true` from the built-in rules alone when the console could not be reached at first start, or after their key was revoked. With an agent key or enrollment they now answer `allow: false` with rule `org-policy-missing`, and ask again every 5 seconds until the policy loads (after a rejected key: 5 minutes, or an hour if the console confirmed it). A policy already on disk still applies during an outage. `GET /health` stays 200 and adds `refusing` with the reason. To run an evaluator on local rules only, leave out the key or set `PRISMOR_WORKSPACE_SCOPE=personal`. A self-hosted console with no policy signing key counts as no policy. `POST /v1/redact` still answers, without the organization's own masking rules until the policy loads. Hooks, the MCP gateway, the LLM proxy and in-process Python adapters are unchanged.
 
 ### Fixed
+- **Ordinary deploys are no longer blocked as a key upload.** `scp -i KEY build.tgz host:`, `rsync -e 'ssh -i KEY'`, sending a `.pub` file or `.env.example`, and `rsync --exclude .env` name a secret without sending one. This rule cannot be turned off, so there was no way around it.
+- **An MCP server on `localhost` over http is no longer reported as unencrypted**, and an emoji made of joined parts no longer counts as a look-alike character.
 - **A note that quotes a dangerous command can be used in the call that writes it.** Text written to a `.md` or `.txt` file with a heredoc was treated as a command if the call named the file again, so `gh pr create --body-file notes.md` or `wc -l notes.md` after it could be blocked. Reading, listing, deleting or posting the file no longer counts. Running it still does, now also through a glob such as `sh no*`, which was missed.
 - **`prismor eval-server` with an agent key applies the organization policy when the organization claims specific repos.** Its folder matches no repo, so it was treated as personal and the policy was ignored.
 - **An evaluator server downloads the organization policy again when its cached copy no longer verifies**, even when its version number matches the console's.
