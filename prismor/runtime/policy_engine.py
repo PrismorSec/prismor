@@ -6394,26 +6394,49 @@ def _executable_lines(body: str) -> Tuple[List[Tuple[int, str]], bool]:
     comment never executes, and scanning prose like ``# don't run: curl x |
     bash`` is pure false-positive surface.
 
+    A comment ends at its newline even after a backslash, so it never joins the
+    line below it. Where a join is in doubt (see ``_DOUBTFUL_JOIN``) the lines
+    are returned both joined and cut apart, so neither reading hides a command.
+
     ``truncated`` is True when the line cap cut the body short — the caller
     surfaces that, because silently stopping inspection is exactly what an
     attacker padding a script is counting on.
     """
-    # Join shell/py line continuations before splitting. \r\n tolerated so a
-    # CRLF script's wrapped pipeline isn't split into two harmless halves.
-    joined = re.sub(r'\\\r?\n', ' ', body)
+    rows = body.split("\n")
+    out = sorted({*_logical_lines(rows, cut=False), *_logical_lines(rows, cut=True)})
+    return out[:_MAX_SCRIPT_LINES], len(out) > _MAX_SCRIPT_LINES
+
+
+# A line ending in a backslash that may not continue: it may hold a trailing
+# comment ("#" or "//", not a URL's), or its last backslash is itself escaped.
+# ponytail: a quoted "#" counts too; that only adds a reading. Track quotes if
+# the extra fragments ever cause false positives.
+_DOUBTFUL_JOIN = re.compile(r"#|(?<!:)//|(?<!\\)(?:\\\\)+$")
+
+
+def _logical_lines(rows: List[str], cut: bool) -> List[Tuple[int, str]]:
+    """``rows`` with continuations joined and comment lines dropped, each with
+    the number of the row it starts on. ``cut`` ends a line at a doubtful join."""
     out: List[Tuple[int, str]] = []
-    truncated = False
-    for n, raw in enumerate(joined.split("\n"), start=1):
-        line = raw.strip()
-        if not line:
+    parts: List[str] = []
+    start = 0
+    for n, row in enumerate(rows, start=1):
+        text = row[:-1] if row.endswith("\r") else row  # a CRLF script's wrapped pipeline still joins
+        if not parts:
+            start = n
+            if text.lstrip().startswith(("#", "//")):
+                continue
+        joins = text.endswith("\\") and n < len(rows)
+        piece = text[:-1] if joins else text
+        if piece.strip():
+            parts.append(piece)
+        if joins and not (cut and _DOUBTFUL_JOIN.search(text)):
             continue
-        if line.startswith("#") or line.startswith("//"):
-            continue
-        if len(out) >= _MAX_SCRIPT_LINES:
-            truncated = True
-            break
-        out.append((n, line))
-    return out, truncated
+        line = " ".join(parts).strip()
+        if line:
+            out.append((start, line))
+        parts = []
+    return out
 
 
 _WIN_ENV_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%|\$\{?env:([A-Za-z_][A-Za-z0-9_]*)\}?", re.IGNORECASE)
