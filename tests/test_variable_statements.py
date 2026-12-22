@@ -78,8 +78,8 @@ def test_ordinary_use_of_variables_stays_allowed(live, command):
 
 def test_a_value_with_shell_syntax_is_not_split_into_commands():
     # The shell does not parse a value again: this echoes one line.
-    assert _fill_literal_vars("M='a; b'; echo $M") == ""
-    assert _fill_literal_vars("M=a; echo $M") == "M=a; echo a"
+    assert _fill_literal_vars("M='a; b'; echo $M") == []
+    assert _fill_literal_vars("M=a; echo $M") == ["M=a; echo a"]
 
 
 def test_many_assignments_and_statements_stay_fast(live):

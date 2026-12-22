@@ -18,8 +18,8 @@ from typing import Iterable, Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 from prismor.runtime import perf as _perf
-from prismor.runtime.command_facts import FACT_RULES, expanded, fill, parse_python, rule_hits
-from prismor.runtime.egress import EgressPolicy, _expand_shell_vars, _fill_literal_vars, _substitute_vars
+from prismor.runtime.command_facts import FACT_RULES, expanded, parse_python, rule_hits
+from prismor.runtime.egress import EgressPolicy, _assigned_values, _expand_shell_vars, _fill_literal_vars, _substitute_vars
 from prismor.runtime.data_boundary import DataBoundaryPolicy
 from prismor.runtime.pii import PiiSettings, screen_event as _screen_pii
 
@@ -5071,14 +5071,15 @@ class PolicyEngine:
                 continue
             residual = "\n".join(s for s in segments if not covers(s))
             # Variables the allowed part assigned are still set in the rest.
-            residual = fill(residual, _shell_assignments(raw)) or residual
+            held = _assigned_values(raw)
+            rests = [residual, *_fill_literal_vars(residual, before=held)] if residual else []
             # The rule judges what is left in both spellings, as it did the call.
-            if residual and _rule_hits(rule, "\n".join([
-                residual, _basename_command_words(residual),
-                *(_statement_spellings(residual, not _local_jurisdiction(rule_id)) if _floor_rule(rule_id, rule) else ()),
-            ])):
+            if any(_rule_hits(rule, v) for r in rests for v in (r, _basename_command_words(r))):
                 continue
-            if residual and rule_id in FACT_RULES and rule_id in rule_hits(residual):
+            if residual and _floor_rule(rule_id, rule) and any(_rule_hits(rule, v) for v in _statement_spellings(
+                    residual, not _local_jurisdiction(rule_id), held)):
+                continue
+            if rule_id in FACT_RULES and any(rule_id in rule_hits(r) for r in rests):
                 continue
             return entry
         return None
@@ -5652,16 +5653,16 @@ def _filled_statements(command: str, remote: bool, assigned_in: str = "") -> Lis
     """The simple commands of ``command`` (shell_context.statements), as written
     and with its own variables filled in: ``D=/; rm -rf $D; ls`` runs ``rm -rf /``."""
     from prismor.runtime.shell_context import statements
-    filled = _fill_literal_vars(command, assigned_in)
-    return list(dict.fromkeys(statements(command, remote) + (statements(filled, remote) if filled else [])))
+    texts = [command, *_fill_literal_vars(command, assigned_in)]
+    return list(dict.fromkeys(st for text in texts for st in statements(text, remote)))
 
 
-def _statement_spellings(command: str, remote: bool) -> List[str]:
+def _statement_spellings(command: str, remote: bool, before: Optional[Dict[str, List[str]]] = None) -> List[str]:
     """The simple commands of ``command`` one per line, plain and with the
-    engine's own rewrites. As written and filled in are separate texts: some
-    patterns span lines, and joined, the last command would seem to run first."""
+    engine's own rewrites. As written and each filled-in text stay separate:
+    some patterns span lines, and joined, the last command would seem to run first."""
     from prismor.runtime.shell_context import statements
-    views = ["\n".join(statements(c, remote)) for c in (command, _fill_literal_vars(command)) if c]
+    views = ["\n".join(statements(c, remote)) for c in (command, *_fill_literal_vars(command, before=before))]
     return list(dict.fromkeys(v for view in views for v in (view, _equate_shell(view), _dequote_shell(view)) if v))
 
 

@@ -705,7 +705,7 @@ def rule_hits(command: str) -> Dict[str, str]:
     from prismor.runtime.egress import _fill_literal_vars
     hits: Dict[str, str] = {}
     # The last spelling also fills in `bash -c '... $X'`, which expanded() keeps.
-    for text in dict.fromkeys(t for t in (command, expanded(command), _fill_literal_vars(command)) if t):
+    for text in dict.fromkeys(t for t in (command, expanded(command), *_fill_literal_vars(command)) if t):
         if not _WORTH_IT.search(text):
             continue
         for stages in _pipelines(text):

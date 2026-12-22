@@ -394,8 +394,9 @@ _FILE_EXT_RE = re.compile(
 _TLD_RE = re.compile(r'\.[A-Za-z]{2,63}$')
 
 
+# An opening quote counts only when a shell runs what it quotes.
 _SHELL_ASSIGN = re.compile(
-    r"(?:^|[\s;&|(])(?:export\s+|local\s+|declare\s+(?:-\S+\s+)*)?([A-Za-z_][A-Za-z0-9_]*)="
+    r"(?:^|[\s;&|(`]|(?:\s-[A-Za-z]*c|\beval|\bssh\s[^\n;|&<>`'\"]{0,300})\s['\"])(?:export\s+|local\s+|declare\s+(?:-\S+\s+)*)?([A-Za-z_][A-Za-z0-9_]*)="
     r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|<>()`]*)"
 )
 _SHELL_SYNTAX = re.compile(r"[;|&<>()`\n'\"\\#]")
@@ -413,13 +414,20 @@ def _substitute_vars(text: str, values: Dict[str, str]) -> Tuple[str, int]:
     use up the room that ``$C -rf $D`` needs. A caller must treat a non-zero
     size as "not fully read".
     """
+    return _substitute_uses(text, {
+        m.start(): values[m.group(1) or m.group(2)]
+        for m in _SHELL_REF.finditer(text) if (m.group(1) or m.group(2)) in values})
+
+
+def _substitute_uses(text: str, values: Dict[int, str]) -> Tuple[str, int]:
+    """_substitute_vars with a value per use, by its offset in ``text``."""
     from prismor.runtime import payload_bounds
     refs = []
     seen: Set[str] = set()
     for m in _SHELL_REF.finditer(text):
         name = m.group(1) or m.group(2)
-        if name in values:
-            growth = len(values[name]) - len(m.group(0))
+        if m.start() in values:
+            growth = len(values[m.start()]) - len(m.group(0))
             refs.append((growth > 0, name in seen, growth, m.start()))
             seen.add(name)
     if not refs:
@@ -428,7 +436,7 @@ def _substitute_vars(text: str, values: Dict[str, str]) -> Tuple[str, int]:
 
     def fill(starts: Set[int]) -> str:
         return _SHELL_REF.sub(
-            lambda m: values[m.group(1) or m.group(2)] if m.start() in starts else m.group(0), text)
+            lambda m: values[m.start()] if m.start() in starts else m.group(0), text)
 
     if added <= payload_bounds.substitution_cap():
         out = fill({r[3] for r in refs})
@@ -444,31 +452,90 @@ def _substitute_vars(text: str, values: Dict[str, str]) -> Tuple[str, int]:
     return fill(keep), len(text) + added
 
 
+def _filled_texts(cmd: str, literal: bool = False, assigned_in: str = "",
+                  before: Optional[Dict[str, List[str]]] = None) -> Tuple[List[str], int]:
+    """``cmd`` with the variables it assigns itself substituted, one text per
+    combination of the values they can hold (see shell_vars), and the size of
+    the whole when some of it was left out (else 0). The environment the shell
+    inherits is unknown here and left as written.
+
+    ``assigned_in`` is ``cmd`` before parts of it were blanked, ``before`` the
+    values names may already hold. ``literal`` leaves a value holding shell
+    syntax as a reference: the shell does not parse it again, so
+    ``m='a; b'; echo $m`` is one command."""
+    source = assigned_in or cmd
+
+    def assignments(text: str) -> List[Tuple[int, int, str, str]]:
+        return [(m.start(1), m.end(), m.group(1), m.group(2).strip("\"'")) for m in _SHELL_ASSIGN.finditer(text)]
+
+    def fillable(value: str) -> bool:
+        return not (literal and _SHELL_SYNTAX.search(value))
+
+    found = assignments(source)
+    values = {name: value for _, _, name, value in found}
+    run = source
+    if "<<" in source and (literal or before or re.search(r"`\w+=", source) or len({(a[2], a[3]) for a in found}) > len(values)):
+        # ``S=`` in a heredoc no shell reads (a Python script) assigns nothing.
+        from prismor.runtime.shell_context import blank_keep_lines, data_heredoc_spans
+        run = blank_keep_lines(source, data_heredoc_spans(source))
+        outside = assignments(run)
+        names = {a[2] for a in outside}
+        found = outside if literal else outside + [a for a in found if a[2] not in names]
+        values = {name: value for _, _, name, value in found}
+
+    if not before and len({(a[2], a[3]) for a in found}) == len(values):
+        out, size = _substitute_vars(cmd, {k: v for k, v in values.items() if fillable(v)})
+        return [out] if out != cmd else [], size
+
+    from prismor.runtime import shell_vars
+    uses = [(m.start(), m.group(1) or m.group(2)) for m in _SHELL_REF.finditer(source)
+            if cmd.startswith(m.group(0), m.start())]
+    # Nor does the shell fill one in there: the last value will do.
+    fixed = {pos: values[name] for pos, name in uses if run[pos] != "$" and name in values}
+    plans, cut = shell_vars.readings(source, found, [u for u in uses if run[u[0]] == "$"], before or {})
+    texts: Dict[str, None] = {}
+    size = added = 0
+    for k, reading in enumerate(plans):
+        chosen = {pos: v for pos, v in {**fixed, **reading.values}.items() if fillable(v)}
+        for parts in (reading.statements, reading.lines):
+            filled = [_substitute_uses(cmd[start:end], {
+                pos - start: v for pos, v in chosen.items() if start <= pos < end}) for start, end in parts]
+            text = "\n".join(out for out, _ in filled)
+            if not k or added + len(text) <= shell_vars.MAX_ADDED:
+                break
+        size = max(size, *(unread for _, unread in filled))
+        if text == cmd or text in texts:
+            continue
+        added += len(text) if k else 0
+        if added > shell_vars.MAX_ADDED:
+            cut = True
+            break
+        texts[text] = None
+    return list(texts), size or (len(cmd) + added if cut else 0)
+
+
+def _assigned_values(cmd: str) -> Dict[str, List[str]]:
+    """Every value ``cmd`` gives each name."""
+    values: Dict[str, List[str]] = {}
+    for m in _SHELL_ASSIGN.finditer(cmd):
+        values.setdefault(m.group(1), []).append(m.group(2).strip("\"'"))
+    return values
+
+
 def _expand_command_vars(cmd: str) -> Tuple[str, int]:
-    """_substitute_vars with the assignments made on the same command line; the
-    environment the shell inherits is unknown here and left as written."""
-    values = {m.group(1): m.group(2).strip("\"'") for m in _SHELL_ASSIGN.finditer(cmd)}
-    return _substitute_vars(cmd, values)
+    """Every text of _filled_texts, one after the other."""
+    texts, size = _filled_texts(cmd)
+    return "\n".join(texts) or cmd, size
 
 
 def _expand_shell_vars(cmd: str) -> str:
     """``CMD=rm; DIR=/; $CMD -rf $DIR`` with the variables substituted, or ""."""
-    out = _expand_command_vars(cmd)[0]
-    return out if out != cmd else ""
+    return "\n".join(_filled_texts(cmd)[0])
 
 
-def _fill_literal_vars(cmd: str, assigned_in: str = "") -> str:
-    """``cmd`` with the plain-word variables set in ``assigned_in`` (default:
-    itself) substituted, or "". A value holding shell syntax stays a reference:
-    the shell does not parse it again, so ``m='a; b'; echo $m`` is one command.
-    Nor is ``S=`` in a heredoc no shell reads (a Python script) an assignment."""
-    source = assigned_in or cmd
-    if "<<" in source:
-        from prismor.runtime.shell_context import blank_keep_lines, data_heredoc_spans
-        source = blank_keep_lines(source, data_heredoc_spans(source))
-    values = {m.group(1): m.group(2).strip("\"'") for m in _SHELL_ASSIGN.finditer(source)}
-    out = _substitute_vars(cmd, {k: v for k, v in values.items() if not _SHELL_SYNTAX.search(v)})[0]
-    return out if out != cmd else ""
+def _fill_literal_vars(cmd: str, assigned_in: str = "", before: Optional[Dict[str, List[str]]] = None) -> List[str]:
+    """``cmd`` with its plain-word variables substituted, per value they can hold."""
+    return _filled_texts(cmd, True, assigned_in, before)[0]
 
 
 def _looks_like_host(token: str) -> bool:
