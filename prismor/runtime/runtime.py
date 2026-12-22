@@ -1408,6 +1408,8 @@ def evaluate_tool_call(
     except Exception as exc:
         sys.stderr.write(f"[prismor] sandbox denial report failed: {exc}\n")
     if _cuts:
+        # The engine reports the same thing for the window that is left.
+        findings = [f for f in findings if f.get("ruleId") != "payload-too-large"]
         findings.extend(payload_bounds.findings_for(_cuts, session_id, _session_seq))
 
     _eval_ms = int((time.perf_counter() - _guard_t0) * 1000)

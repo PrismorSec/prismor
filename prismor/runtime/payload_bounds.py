@@ -12,6 +12,9 @@ reads it, and the oversize itself is a finding:
   is blocked (``payload-too-large``) with a message saying how to proceed;
 * so is a command that grows past the expanded cap once the engine adds its
   rewritten spellings: matching time follows that size, not the typed one;
+* and one whose variables, once substituted, add too much text or make a huge
+  unbroken word (``x=<200 letters>; echo $x$x$x...``): the engine leaves most
+  uses as written, matches the rest, and blocks it;
 * any other field (file content, a tool's output, a prompt) is scanned through
   its head and tail windows and allowed when they are clean, with a warn
   finding.  ponytail: a secret or injection only in the middle of a >256 KB
@@ -32,10 +35,24 @@ _LONG_RUN = re.compile(r"\S{513,}")
 _RUN_BUDGET = 2048 * 2048
 _COMMAND_WINDOW = 8192
 _GROWN_WINDOW = 2048
+# Substituting variables may add this much run cost on top of the text's own: a
+# 1.5 KB token used in several calls fits, a 200-letter value glued 100 times not.
+_EXPANSION_RUN_BUDGET = 4096 * 4096
+# Characters substitution may add to a command that is over a limit, and so is
+# refused: enough for the names and paths of a command, not for padding.
+EXPANSION_FALLBACK = 1024
+
+
+def _run_cost(text: str) -> int:
+    return sum(len(m.group()) ** 2 for m in _LONG_RUN.finditer(text))
 
 
 def _pathological(text: str) -> bool:
-    return sum(len(m.group()) ** 2 for m in _LONG_RUN.finditer(text)) > _RUN_BUDGET
+    return _run_cost(text) > _RUN_BUDGET
+
+
+def expanded_runs_too_long(text: str, expanded: str) -> bool:
+    return _run_cost(expanded) - _run_cost(text) > _EXPANSION_RUN_BUDGET
 
 
 def _cap(name: str, default: int) -> int:
@@ -55,14 +72,25 @@ def expanded_cap() -> int:
     return _cap("PRISMOR_MAX_EXPANDED_BYTES", 150 * 1024)
 
 
+def substitution_cap() -> int:
+    """Characters that substituting variables may add to a command. Text built
+    this way can be all `;`, where 34 KB took the whole hook limit. The most any
+    of 41,621 logged agent commands added was 3 KB."""
+    return expanded_cap() // 10
+
+
 def _expanded_size(event: Dict[str, Any]) -> int:
-    """Characters the rules will read for this command."""
+    """Characters the rules would read for this command when that is too many, else 0."""
     command = event.get("command")
     if not isinstance(command, str) or not 1024 < len(command) <= command_cap() or _pathological(command):
         return 0
+    cut = unread_expansion(command)
+    if cut and len(command) > _COMMAND_WINDOW:
+        return cut[0]["expanded"]  # refused anyway: do not also match all of it
     from prismor.runtime.policy_engine import _normalize_command
     meta = event.get("metadata")
-    return len(_normalize_command(command, str((meta if isinstance(meta, dict) else {}).get("cwd") or "")))
+    size = len(_normalize_command(command, str((meta if isinstance(meta, dict) else {}).get("cwd") or "")))
+    return size if size > expanded_cap() else 0
 
 
 def field_cap() -> int:
@@ -83,8 +111,6 @@ def bound_event(event: Dict[str, Any]) -> List[Dict[str, Any]]:
     shell = event.get("type") == "shell"
     ccap, fcap = command_cap(), field_cap()
     grown = _expanded_size(event) if shell else 0
-    if grown <= expanded_cap():
-        grown = 0
 
     def walk(node: Any, path: str, depth: int) -> None:
         if depth > 8:
@@ -109,6 +135,13 @@ def bound_event(event: Dict[str, Any]) -> List[Dict[str, Any]]:
     return cuts
 
 
+def unread_expansion(command: str) -> List[Dict[str, Any]]:
+    """The cut record for variable uses the engine left as written, if any."""
+    from prismor.runtime.egress import _expand_command_vars
+    full = _expand_command_vars(command)[1]
+    return [{"path": "command", "size": len(command), "command": True, "expanded": full}] if full else []
+
+
 def findings_for(cuts: List[Dict[str, Any]], session_id: str, seq: int) -> List[Dict[str, Any]]:
     """The finding for the cuts: block for a command, warn for anything else."""
     out: List[Dict[str, Any]] = []
@@ -119,9 +152,10 @@ def findings_for(cuts: List[Dict[str, Any]], session_id: str, seq: int) -> List[
         grown = max(c.get("expanded", 0) for c in cmd)
         out.append({
             "id": f"{session_id}:payload-too-large:{seq}", "ruleId": "payload-too-large",
-            "action": "block", "mode": "enforce", "severity": "high", "category": "payload-too-large",
+            "action": "block", "mode": "enforce", "severity": "HIGH", "category": "payload-too-large",
             "title": (f"Shell command is {size:,} characters and expands to {grown:,} for screening "
-                      f"(limit {expanded_cap():,}), too large to check in time. Put the script in a "
+                      f"(limit {expanded_cap():,}, or {substitution_cap():,} added by its variables, less "
+                      "in one unbroken word), too large to check in time. Put the script in a "
                       "file (Write tool) and run that file, or raise PRISMOR_MAX_EXPANDED_BYTES."
                       if grown else
                       f"Shell command is {size:,} characters with an oversized unbroken word or "
@@ -133,7 +167,7 @@ def findings_for(cuts: List[Dict[str, Any]], session_id: str, seq: int) -> List[
     if rest:
         out.append({
             "id": f"{session_id}:payload-truncated:{seq}", "ruleId": "payload-truncated",
-            "action": "warn", "mode": "observe", "severity": "low", "category": "payload-too-large",
+            "action": "warn", "mode": "observe", "severity": "LOW", "category": "payload-too-large",
             "title": "Large field screened through its first and last windows only",
             "evidence": "; ".join(f"{c['path']}: {c['size']} characters" for c in rest[:5]),
             "eventIndex": seq,

@@ -83,6 +83,15 @@ def test_dangerous_command_padded_is_still_blocked(ws, pad):
         assert p.returncode == 2, p.stderr[-300:]
 
 
+def test_long_variable_used_many_times_is_refused_before_the_deadline(ws):
+    x = 'x="' + ";" * 200 + '"; echo '
+    for cmd in (x + "$x" * 300, x + "$x" * 700 + f"; {RM}"):
+        p, _ = _run(ws, _pre(ws, cmd))
+        assert p.returncode == 2 and "time budget" not in p.stderr, p.stderr[-300:]
+    p, _ = _run(ws, _pre(ws, cmd), mode="observe")
+    assert p.returncode == 0 and "not screened" not in p.stderr, p.stderr[-300:]
+
+
 def test_observe_mode_does_not_block_a_large_command(ws):
     p, secs = _run(ws, _pre(ws, "echo " + "a" * MB5), mode="observe")
     assert secs < BOUND_S and p.returncode == 0

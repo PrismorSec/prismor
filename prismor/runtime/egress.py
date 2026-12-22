@@ -401,16 +401,58 @@ _SHELL_ASSIGN = re.compile(
 _SHELL_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 
 
-def _expand_shell_vars(cmd: str) -> str:
-    """``CMD=rm; DIR=/; $CMD -rf $DIR`` with the variables substituted, or "".
+def _substitute_vars(text: str, values: Dict[str, str]) -> Tuple[str, int]:
+    """``text`` with ``$X``/``${X}`` replaced from ``values``, and the size the
+    full result would have when some references had to stay as written (else 0).
 
-    One pass over assignments made on the same command line; the environment
-    the shell inherits is unknown here and left as written.
+    ``x=<200 letters>; echo $x$x$x...`` turns 40 KB into 4 MB, which no rule can
+    read inside the hook's time limit. Past the limits in payload_bounds only a
+    little is substituted: every value no longer than its reference, then each
+    variable's first use, then the rest, shortest value first, so padding cannot
+    use up the room that ``$C -rf $D`` needs. A caller must treat a non-zero
+    size as "not fully read".
     """
+    from prismor.runtime import payload_bounds
+    refs = []
+    seen: Set[str] = set()
+    for m in _SHELL_REF.finditer(text):
+        name = m.group(1) or m.group(2)
+        if name in values:
+            growth = len(values[name]) - len(m.group(0))
+            refs.append((growth > 0, name in seen, growth, m.start()))
+            seen.add(name)
+    if not refs:
+        return text, 0
+    added = sum(r[2] for r in refs)
+
+    def fill(starts: Set[int]) -> str:
+        return _SHELL_REF.sub(
+            lambda m: values[m.group(1) or m.group(2)] if m.start() in starts else m.group(0), text)
+
+    if added <= payload_bounds.substitution_cap():
+        out = fill({r[3] for r in refs})
+        if not payload_bounds.expanded_runs_too_long(text, out):
+            return out, 0
+    room, keep = payload_bounds.EXPANSION_FALLBACK, set()
+    for grows, _, growth, start in sorted(refs):
+        if grows:
+            if growth > room:
+                continue
+            room -= growth
+        keep.add(start)
+    return fill(keep), len(text) + added
+
+
+def _expand_command_vars(cmd: str) -> Tuple[str, int]:
+    """_substitute_vars with the assignments made on the same command line; the
+    environment the shell inherits is unknown here and left as written."""
     values = {m.group(1): m.group(2).strip("\"'") for m in _SHELL_ASSIGN.finditer(cmd)}
-    if not values:
-        return ""
-    out = _SHELL_REF.sub(lambda m: values.get(m.group(1) or m.group(2), m.group(0)), cmd)
+    return _substitute_vars(cmd, values)
+
+
+def _expand_shell_vars(cmd: str) -> str:
+    """``CMD=rm; DIR=/; $CMD -rf $DIR`` with the variables substituted, or ""."""
+    out = _expand_command_vars(cmd)[0]
     return out if out != cmd else ""
 
 

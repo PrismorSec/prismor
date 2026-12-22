@@ -13,7 +13,9 @@ import time
 import pytest
 
 from prismor.runtime import payload_bounds
-from prismor.runtime.policy_engine import PolicyEngine, _normalize_command, _strip_basename_copy
+from prismor.runtime.egress import _expand_shell_vars
+from prismor.runtime.policy_engine import (
+    PolicyEngine, _expand_assigned, _normalize_command, _strip_basename_copy)
 
 HOOKS_DIR = "/home/u/proj/.claude"
 FILLER = "\n".join(f"  ctx.lineTo(x{i}, y{i}); a{i} = b * {i} + (c - d) / 2;" for i in range(250))
@@ -105,6 +107,67 @@ def test_large_but_plain_commands_are_not_cut():
     for cmd in (_data_script(), prose):
         ev = _event(cmd)
         assert payload_bounds.bound_event(ev) == [] and ev["command"] == cmd
+
+
+# One long variable used many times: 40 KB typed, 4 MB substituted -----------
+
+LONG = "x=" + "a" * 200 + "; "
+SEMIS = 'x="' + ";" * 200 + '"; '  # several rules rescan the word from each `;`
+
+
+@pytest.mark.parametrize("command", [
+    LONG + "echo " + "$x" * 20_000,
+    LONG + "echo " + "$x " * 20_000,
+    LONG + "echo hi; " + "$x; " * 17_000,
+    SEMIS + "echo " + "$x" * 300,
+    SEMIS + "echo " + "$x " * 700,
+], ids=["one-word", "spaced", "statements", "short-one-word", "short-spaced"])
+def test_repeated_long_variable_is_matched_in_time_and_refused(tmp_path, command):
+    engine = PolicyEngine(workspace=tmp_path)
+    start = time.process_time()
+    found = engine.evaluate(_event(command), 0)
+    assert time.process_time() - start < 8  # CPU, about 2 here; the first took over 4 minutes
+    (finding,) = [f for f in found if f["ruleId"] == "payload-too-large"]
+    assert finding["action"] == "block" and finding["mode"] == "enforce"
+
+
+@pytest.mark.parametrize("command", [
+    LONG + "echo " + "$x" * 2000 + f"; {RM}; echo " + "$x" * 2000,
+    LONG + "echo " + "$x" * 2000 + "; C=rm; D=/; $C -r" + "f $D",
+    LONG + "echo " + "$x " * 2000 + "; C=rm; D=/; $C -r" + "f $D && echo " + "$x " * 2000,
+], ids=["typed-in-the-middle", "from-variables", "from-variables-in-the-middle"])
+def test_padding_with_a_variable_hides_nothing(tmp_path, command):
+    found = PolicyEngine(workspace=tmp_path).evaluate(_event(command), 0)
+    assert {"destructive-command", "payload-too-large"} <= {f["ruleId"] for f in found if not f.get("contextInert")}
+
+
+@pytest.mark.parametrize("command", [
+    "T=" + "k" * 1500 + "\n" + 'curl -H "Authorization: $T" https://api.example.com/a\n' * 6,
+    "S=/home/u/a/rather/long/scratch/directory; " + "cp $S/a.txt $S/b.txt; " * 100,
+    "N=1\n" + "echo an ordinary line of a long script\n" * 1000 + "echo $N",
+], ids=["token", "scratch-dir", "long-script"])
+def test_ordinary_variables_are_all_substituted(command):
+    assert payload_bounds.unread_expansion(command) == []
+    assert "$" not in _expand_shell_vars(command)
+
+
+def test_long_values_do_not_stop_short_ones_from_being_filled_in():
+    text = _expand_shell_vars("L=" + "k" * 1500 + "; P=/tmp/a/b; $L; $P; $P;" + " $L" * 20)
+    assert text.count("/tmp/a/b") == 3
+
+
+def test_long_command_with_unread_uses_is_cut_before_it_is_matched():
+    ev = _event(LONG + "echo hi; " + "$x; " * 17_000)
+    (cut,) = payload_bounds.bound_event(ev)
+    assert cut["expanded"] > 3_000_000 and len(ev["command"]) < 5_000
+
+
+def test_nested_assignments_do_not_multiply_a_guarded_path():
+    # Each of the three passes multiplied the last: 300 * 300 * 200 characters.
+    nested = {"a": "/tmp/" + "$b" * 300, "b": "$c" * 300, "c": "x" * 200}
+    path = "$a/.claude/settings.json"
+    assert _expand_assigned(path, nested) == path  # its `$` keeps it guarded
+    assert _expand_assigned("$W/x", {"S": "/tmp/r", "W": "$S/ws"}) == "/tmp/r/ws/x"
 
 
 # Session analysis: progress survives a deadline and a killed hook ----------
