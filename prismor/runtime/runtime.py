@@ -14,22 +14,25 @@ a JSON permission object, or a raised exception).
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
 import sys
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from prismor.runtime import perf
 from prismor.runtime.canary import agent_view
 from prismor.runtime import ratelimit
 from prismor.runtime.contract import CONTRACT_VERSION, Decision, _is_pre_action, call_hash, call_text
 from prismor.runtime.hooks import legacy_should_block, should_block
-from prismor.runtime.policy_engine import PolicyEngine
+from prismor.runtime.policy_engine import JUDGED_AHEAD, PolicyEngine
 from prismor.runtime.principal import (
     Subject, current_token, is_verified, resolve_subject, trusted_device_surface,
 )
@@ -512,6 +515,57 @@ def require_org_policy(engine: PolicyEngine, workspace: Path) -> tuple[PolicyEng
     return engine, org_policy_missing(engine, workspace)
 
 
+def _prepare_event(event: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Put ``event`` in the form policy reads, in place. Returns what was cut."""
+    _retype_adapter_file_call(event)
+    # Cut oversize fields to head+tail windows before anything reads them
+    # (see payload_bounds): the hook must answer inside its time budget.
+    from prismor.runtime import payload_bounds
+    cuts = payload_bounds.bound_event(event)
+    if event.get("type") == "shell" and event.get("command"):
+        from prismor.runtime.cloaking.runtime import unwrap_decloak
+        from prismor.runtime.sandbox import unwrap_command as _unwrap_sandbox
+        event["command"] = _unwrap_sandbox(unwrap_decloak(str(event["command"])))
+    return cuts
+
+
+_AHEAD_S: "ContextVar[float]" = ContextVar("prismor_judged_ahead_s", default=0.0)
+
+
+@contextmanager
+def judged_ahead(engine: PolicyEngine, event: Dict[str, Any], *, agent_name: str = "",
+                 session_id: str = "") -> Iterator[None]:
+    """Ask the judge about ``event`` now; ``evaluate_tool_call`` inside the block
+    uses the answer.
+
+    For a surface that evaluates under a lock (the proxy): ``with
+    judged_ahead(...), lock:`` keeps the judge's network call out of it, so one
+    slow answer does not hold up every other request. If the evaluation reads
+    other text or another policy than was judged here, it asks for itself.
+    """
+    from prismor.runtime import remote_eval
+    verdicts: Dict[str, Any] = {}
+    t0 = time.perf_counter()
+    if remote_eval.remote_url() is None:  # else the remote evaluator has the judge
+        try:
+            event = copy.deepcopy(event)
+            _prepare_event(event)
+            _apply_tool_type_override(
+                event, [d for d in (engine.tool_denies or [])
+                        if isinstance(d, dict) and d.get("action") == "classify"],
+                agent_name, _parent_agent_of(event, agent_name), session_id)
+            verdicts = engine.judge_ahead(event)
+        except Exception as exc:  # the evaluation asks again and handles it
+            sys.stderr.write(f"[prismor] judging ahead failed: {exc}\n")
+    token = JUDGED_AHEAD.set(verdicts)
+    spent = _AHEAD_S.set(time.perf_counter() - t0 if verdicts else 0.0)
+    try:
+        yield
+    finally:
+        _AHEAD_S.reset(spent)
+        JUDGED_AHEAD.reset(token)
+
+
 def evaluate_tool_call(
     *,
     event: Dict[str, Any],
@@ -611,15 +665,8 @@ def evaluate_tool_call(
     # Normalise agent_name: default to the framework id for backward compat.
     _agent_name = agent_name or agent
 
-    _retype_adapter_file_call(event)
-    # Cut oversize fields to head+tail windows before anything reads them
-    # (see payload_bounds): the hook must answer inside its time budget.
     from prismor.runtime import payload_bounds
-    _cuts = payload_bounds.bound_event(event)
-    if event.get("type") == "shell" and event.get("command"):
-        from prismor.runtime.cloaking.runtime import unwrap_decloak
-        from prismor.runtime.sandbox import unwrap_command as _unwrap_sandbox
-        event["command"] = _unwrap_sandbox(unwrap_decloak(str(event["command"])))
+    _cuts = _prepare_event(event)
 
     # A subagent runs on its parent's authority: the parent's per-agent
     # controls are applied on top of its own (see agents.inherit_control).
@@ -1412,7 +1459,7 @@ def evaluate_tool_call(
         findings = [f for f in findings if f.get("ruleId") != "payload-too-large"]
         findings.extend(payload_bounds.findings_for(_cuts, session_id, _session_seq))
 
-    _eval_ms = int((time.perf_counter() - _guard_t0) * 1000)
+    _eval_ms = int((time.perf_counter() - _guard_t0 + _AHEAD_S.get()) * 1000)
     perf.lap("scoped_iam_learning", then="telemetry")
 
     # One id per finding, minted before it is stored or shipped: the console row
