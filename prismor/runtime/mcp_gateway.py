@@ -1102,6 +1102,7 @@ class Gateway:
         self._routes_lock = threading.Lock()
         self._stdout_lock = threading.Lock()
         self._eval_lock = threading.Lock()
+        self._engine: Tuple[Any, float] = (None, 0.0)  # see _policy
         self._session_tools: set = set()  # (server, tool) pairs this session has called
         self._executor = ThreadPoolExecutor(max_workers=8,
                                             thread_name_prefix="mcp-gw")
@@ -1345,15 +1346,16 @@ class Gateway:
         # rebuilt per call), so a 50-tool server adds ~1 s to tools/list. Share
         # one PolicyEngine across the probes if servers that large show up.
         try:
-            from prismor.runtime.runtime import evaluate_tool_call
-            with self._eval_lock:
+            from prismor.runtime.runtime import evaluate_tool_call, judged_ahead
+            event = self._build_call_event(route, {})
+            with judged_ahead(self._policy(), event, agent_name=self.agent_name), self._eval_lock:
                 # A probe is not a call: record=False keeps it out of telemetry
                 # and the heartbeat (every listed tool showed up in the console
                 # session as a call that never happened), and no session id
                 # keeps its tags out of the trifecta/influence ledgers. Neither
                 # is needed for the argument-independent decisions used below.
                 decision = evaluate_tool_call(
-                    event=self._build_call_event(route, {}), workspace=self.workspace,
+                    event=event, workspace=self.workspace,
                     mcp_spec=route.upstream.spec,
                     deny_tools=self._selection_denies(route),
                     agent=GATEWAY_AGENT, mode=self.mode, session_id="",
@@ -2298,13 +2300,13 @@ class Gateway:
         if digest in self._definition_scans:
             return self._definition_scans[digest]
         from prismor.runtime.mcp_tool_pins import definition_text
-        from prismor.runtime.runtime import evaluate_tool_call
+        from prismor.runtime.runtime import evaluate_tool_call, judged_ahead
         text = definition_text(tool)
         event = {**self._event_base(route, "PreToolUse"), "type": "skill_manifest",
                  "content": text, "prompt": text, "path": f"mcp:{route.server}/{route.tool}"}
         finding = None
         try:
-            with self._eval_lock:
+            with judged_ahead(self._policy(), event, agent_name=self.agent_name), self._eval_lock:
                 # A probe first (no telemetry): every clean definition of every
                 # server would otherwise show up as an event on each start.
                 decision = evaluate_tool_call(
@@ -2411,6 +2413,18 @@ class Gateway:
         except Exception:
             pass
 
+    def _policy(self) -> Any:
+        """The workspace's policy, re-read every few seconds (~20ms a build), to
+        ask the judge with; ``evaluate_tool_call`` decides on a fresh one."""
+        engine, at = self._engine
+        if engine is None or time.monotonic() - at > 5:
+            from prismor.runtime.policy_engine import PolicyEngine
+            from prismor.runtime.runtime import _load_local_decisions
+            engine = PolicyEngine(workspace=self.workspace)
+            _load_local_decisions(engine, self.workspace)
+            self._engine = (engine, time.monotonic())
+        return engine
+
     def _evaluate(self, event: Dict[str, Any], deny_tools: Optional[List[str]] = None,
                   mcp_repeat_call: Optional[tuple[str, str, str]] = None,
                   mcp_session_tools: Optional[tuple[str, str, set]] = None,
@@ -2421,10 +2435,11 @@ class Gateway:
 
         Serialized: the trifecta TagLedger depends on session ordering, and
         interleaved evaluations of concurrent calls could let the completing
-        call of a forbidden tag pair slip past the ledger check.
+        call of a forbidden tag pair slip past the ledger check. The judge is
+        asked before the lock is taken: one slow answer holds only its own call.
         """
         try:
-            from prismor.runtime.runtime import evaluate_tool_call
+            from prismor.runtime.runtime import evaluate_tool_call, judged_ahead
             extra_kw: Dict[str, Any] = {}
             if mcp_repeat_call is not None:
                 # persist=False: the accounting pass is not a session event;
@@ -2440,7 +2455,8 @@ class Gateway:
                             "register_agent": False, "persist": False}
             elif not persist:
                 extra_kw = {"persist": False, "register_agent": False}
-            with self._eval_lock:
+            with judged_ahead(self._policy(), event, agent_name=self.agent_name,
+                              session_id=self.session_id), self._eval_lock:
                 return evaluate_tool_call(
                     event=event,
                     workspace=self.workspace,

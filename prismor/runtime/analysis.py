@@ -62,6 +62,7 @@ def analyze_events(
         from prismor.runtime.semantic_guard_v2 import judge_deadline
         no_judge = lambda: judge_deadline(0)  # noqa: E731
     engine = PolicyEngine(workspace=workspace)
+    engine.stored = True
     findings: List[Dict[str, Any]] = list(prior_findings or [])
     analyzed = start
     cut_after: Optional[float] = None
