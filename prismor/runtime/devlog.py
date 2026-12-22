@@ -24,7 +24,9 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -744,9 +746,15 @@ def _removes(gone: str, path: str) -> bool:
 
 SHELL_SCAN = 3000    # recent shell commands checked for file writes
 _SHELL_CACHE: Dict[str, Any] = {}
+_SHELL_LOCK = threading.Lock()  # one parse at a time; a second caller waits and reuses it
 
 
 def _shell_writes() -> List[Dict[str, Any]]:
+    with _SHELL_LOCK:
+        return _scan_shell_writes()
+
+
+def _scan_shell_writes() -> List[Dict[str, Any]]:
     """Files written from the shell (`cat > f <<EOF`, `>>`, `tee`) or removed
     (`rm`, `git rm`, `mv`): agents do this often and it never becomes a
     file_write event. Parsed with the same
@@ -788,26 +796,46 @@ def _shell_writes() -> List[Dict[str, Any]]:
     return out
 
 
+def _written_under(gone: set) -> set:
+    """Recorded writes inside deleted folders, whenever they happened: a file written
+    before the window still lists as deleted when its folder goes inside it.
+    ponytail: absolute paths only; a relative one needs its cwd from the raw event."""
+    heads = {(os.path.dirname(g) if _GLOB.search(g) else g.rstrip("/")) + "/" for g in gone}
+    conn = _db()
+    if conn is None:
+        return set()
+    try:
+        return {r[0] for h in heads for r in conn.execute(
+            "SELECT DISTINCT e.path_text FROM events e LEFT JOIN sessions s USING(session_id) "  # nosec B608 - _RECORDED is a module constant; values are bound
+            "WHERE " + _RECORDED + " AND e.path_text >= ? AND e.path_text < ? LIMIT 10000", (h, h[:-1] + "0"))}
+    finally:
+        conn.close()
+
+
 def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
     """Every file an agent is on record writing or deleting, most recently touched first.
-    ``days`` keeps files last written in that window (0 = all time)."""
+    ``days`` counts only what happened in that window (0 = all time)."""
     _ensure_path_index()
+    from prismor.runtime.store import _since_filter
+    keep = _since_filter(days * 24)
+    where, since = _RECORDED, ()
+    if days > 0:
+        # Pick the rows from the (ts, type) index first: walking every write on record takes 15 s on
+        # a big store. A day of slack for timestamps with a UTC offset; ``keep`` makes the exact cut.
+        where = "e.id IN (SELECT id FROM events WHERE +type = 'file_write' AND ts >= ?) AND " + _RECORDED  # nosec B608 - _RECORDED is a module constant; values are bound
+        since = ((datetime.now(timezone.utc) - timedelta(days=days + 1)).strftime("%Y-%m-%d"),)
     conn = _db()
     if conn is None:
         return {"files": []}
     try:
-        # One row per (path, cwd, session): a relative path is only known once joined to its cwd,
-        # and the query matches the joined path, so it filters in Python.
+        # One pass: the raw events are most of the store, so read each once. A relative path is only
+        # known once joined to its cwd. A multi-file patch stores only its first path in path_text;
+        # the rest are in the raw event.
         rows = conn.execute(
-            "SELECT e.path_text, CASE WHEN substr(e.path_text, 1, 1) IN ('/', '~') THEN NULL "  # nosec B608 - _RECORDED is a module constant; values are bound
-            "ELSE json_extract(e.raw_json, '$.metadata.cwd') END, e.session_id, MAX(e.ts), MIN(s.agent) FROM events e "
-            "LEFT JOIN sessions s USING(session_id) WHERE " + _RECORDED + " AND e.path_text != '' "
-            "GROUP BY 1, 2, 3",
-        ).fetchall()
-        # A multi-file patch stores only its first path in path_text; the rest are in the raw event.
-        extra = conn.execute(
-            "SELECT e.session_id, e.ts, e.raw_json, s.agent FROM events e LEFT JOIN sessions s USING(session_id) "  # nosec B608 - _RECORDED is a module constant; values are bound
-            "WHERE " + _RECORDED + " AND (e.raw_json LIKE '%patch_paths%' OR e.raw_json LIKE '%*** Delete File:%')"
+            "SELECT e.path_text, CASE WHEN substr(e.path_text, 1, 1) IN ('/', '~') THEN NULL "  # nosec B608 - where is built from module constants; values are bound
+            "ELSE json_extract(e.raw_json, '$.metadata.cwd') END, e.session_id, e.ts, s.agent, "
+            "CASE WHEN e.raw_json LIKE '%patch_paths%' OR e.raw_json LIKE '%*** Delete File:%' THEN e.raw_json END "
+            "FROM events e LEFT JOIN sessions s USING(session_id) WHERE " + where, since,
         ).fetchall()
     finally:
         conn.close()
@@ -816,7 +844,7 @@ def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
     # "wrote" and "gone" are the newest write and deletion: a file deleted
     # after its last write lists as deleted instead of dropping out of view.
     def add(p: str, sid: Any, ts: Any, agent: Any, deleted: bool = False) -> None:
-        if query.lower() not in p.lower():
+        if query.lower() not in p.lower() or not keep(ts):
             return
         f = merged.setdefault(p, {"path": p, "sids": set(), "n": 0, "last": "", "agents": set(),
                                   "wrote": "", "gone": ""})
@@ -829,10 +857,11 @@ def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
             f["agents"].add(agent)
 
     deletes: List[Tuple[str, Any, Any, Any]] = []
-    for p, cwd, sid, ts, agent in rows:
+    for p, cwd, sid, ts, agent, raw in rows:
         if p:
             add(_abs_path(p, cwd), sid, ts, agent)
-    for sid, ts, raw, agent in extra:
+        if not raw:
+            continue
         try:
             meta = json.loads(raw or "{}").get("metadata") or {}
         except ValueError:
@@ -859,7 +888,8 @@ def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
             add(w["path"], w["sessionId"], w["ts"], who.get(w["sessionId"]))
     # A deleted folder or glob marks the known files it took with it; a plain
     # path is listed as itself, even if no agent wrote it first.
-    known = sorted(merged)
+    deletes = [d for d in deletes if keep(d[2])]
+    known = sorted(set(merged) | (_written_under({d[0] for d in deletes}) if days > 0 else set()))
     by_dir: Dict[str, List[str]] = defaultdict(list)
     for p in known:
         by_dir[os.path.dirname(p)].append(p)
@@ -873,10 +903,6 @@ def files(query: str = "", limit: int = 200, days: int = 0) -> Dict[str, Any]:
         for p in hit or [gone]:
             if hit or not _GLOB.search(gone):
                 add(p, sid, ts, agent, deleted=True)
-    if days > 0:
-        from prismor.runtime.store import _since_filter
-        keep = _since_filter(days * 24)
-        merged = {k: f for k, f in merged.items() if keep(f["last"])}
     out = sorted(merged.values(), key=lambda f: f["last"], reverse=True)[:limit]
     return _redact({"files": [{"path": f["path"], "sessions": f["n"], "last": f["last"],
                                "deleted": bool(f["gone"]) and f["gone"] >= f["wrote"],

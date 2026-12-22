@@ -283,3 +283,26 @@ def test_deleted_files_stay_listed_and_blame_shows_the_deletion(tmp_path):
     assert devlog.blame(f"{r}/build/out.js")["writes"][0]["deleted"]
     assert devlog.blame(f"{r}/old.py")["writes"][0]["deleted"]
     assert "deleted" in devlog.format_blame(devlog.blame(f"{r}/a.log"))
+
+
+def test_files_window_keeps_an_old_file_whose_folder_was_deleted_inside_it(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    db = prismor_home() / "prismor.db"
+    initialize_database(db)
+    now = datetime.now(timezone.utc)
+    old, recent = (now - timedelta(days=40)).isoformat(), (now - timedelta(days=1)).isoformat()
+    w = str(tmp_path)
+
+    def event(sid, ts, kind, path="", cmd=""):
+        conn.execute("INSERT INTO events (session_id, ts, type, agent_event, path_text, command_text, raw_json) "
+                     "VALUES (?,?,?,'PostToolUse',?,?,?)", (sid, ts, kind, path, cmd, json.dumps({"metadata": {"cwd": w}})))
+
+    with sqlite3.connect(db) as conn:
+        for f in ("win/pkg/a.py", "win/stale.py", "win/both.py"):
+            event("win-old", old, "file_write", f"{w}/{f}")
+        event("win-new", recent, "file_write", f"{w}/win/both.py")
+        event("win-new", recent, "file_write", "win/rel.py")
+        event("win-new", recent, "shell", cmd=f"rm -rf {w}/win/pkg")
+    got = {f["path"][len(w) + 1:]: (f["deleted"], f["sessions"]) for f in devlog.files(f"{w}/win", days=7)["files"]}
+    assert got == {"win/pkg/a.py": (True, 1), "win/both.py": (False, 1), "win/rel.py": (False, 1)}
+    assert len(devlog.files(f"{w}/win")["files"]) == 4

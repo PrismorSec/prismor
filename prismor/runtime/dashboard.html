@@ -6343,7 +6343,7 @@ async function vaultRemove(name) {
 async function loadFiles() {
   const el = document.getElementById('filesList'), q = document.getElementById('filesSearch').value.trim();
   try {
-    _filesData = (await apiFetch('/api/files?days=' + windowDays() + (q ? '&q=' + encodeURIComponent(q) : ''), {timeoutMs: 20000})).files || [];
+    _filesData = (await apiFetch('/api/files?days=' + windowDays() + (q ? '&q=' + encodeURIComponent(q) : ''), {timeoutMs: 60000})).files || [];
     if (!_filesData.length) { el.innerHTML = '<div class="empty">' + (q ? 'No agent-written file matches.' : 'No agent has written a file yet.') + '</div>'; return; }
     renderFiles();
   } catch (e) { el.innerHTML = '<div class="empty" style="color:#b91c1c">' + safe(e.message) + '</div>'; }
@@ -7952,6 +7952,9 @@ async function apiFetch(url, opts) {
   let res;
   try {
     res = await fetch(url, fetchOpts);
+  } catch (e) {
+    if (e.name === 'AbortError' && timer) throw Object.assign(new Error('The dashboard server took too long to answer. Refresh to try again.'), {name: 'AbortError'});
+    throw e;
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -10186,7 +10189,8 @@ document.getElementById('globalDays').addEventListener('change',function(){
   loadStats(); loadSupplyChain(); loadNetworkCalls(); loadTokens();
   // Every list follows the same window, so the numbers agree with each other.
   sessState.page = 1; findState.page = 1; evtState.page = 1;
-  loadSessions(); loadSessionControl(); loadFindings(); loadEvents(); loadFiles(); loadFriction();
+  loadSessions(); loadSessionControl(); loadFindings(); loadEvents(); loadFriction();
+  if (document.getElementById('page-files')?.classList.contains('active')) loadFiles();
   loadAgents(); ensureAllSessions(true);
   if (document.getElementById('page-logs')?.classList.contains('active')) { _logs.page = 1; loadLogs(); }
   // Extensions is driven by the same window; refresh it if it has data.
