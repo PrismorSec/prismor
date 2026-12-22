@@ -273,6 +273,11 @@ The same rule covers every provider dialect: Anthropic content blocks, OpenAI
 `tool_calls` deltas, and Gemini `functionCall` parts are folded into one
 holdback path.
 
+A provider may ignore `stream: true` and answer with one JSON object. That reply
+is judged like any other whole reply. Inside a stream, enforce drops a frame that
+holds JSON the proxy cannot read as one object, or a tool call in a shape it does
+not know. Comments, empty frames, `[DONE]` and error frames pass.
+
 ## Google Gen AI
 
 The Gemini API, Vertex, and the Gemini Enterprise Agent Platform all speak one
@@ -288,7 +293,9 @@ approximate:
 | the model and the streaming *method* live in the path, not the body | `model_of()` / `is_streaming()` read the path for `google` |
 | a proposed call is a `functionCall` part in `candidates[].content.parts[]` | `response_tool_calls("google", ...)` |
 | a tool result is a `functionResponse` part | flattened into the screened prompt -- that is where an injected instruction rides in |
-| streamed `functionCall` parts arrive **whole**, sometimes several in one chunk | the holdback collapses to judge-then-forward; only a denied part is replaced, allowed calls beside it still run |
+| streamed `functionCall` parts arrive **whole** by default, sometimes several in one chunk | judged, then forwarded; only a denied part is replaced, allowed calls beside it still run |
+| with `streamFunctionCallArguments`, arguments arrive in `partialArgs` pieces | held until the call ends, put together and judged; enforce refuses a call that cannot be put together |
+| remote MCP servers are declared in `tools[].mcpServers[]` | checked against `settings.egress` like any declared MCP server; a denied one is removed from the request |
 | requests may spell it `functionResponse` or `function_response` (LiteLLM does) | both are read |
 | refusals must parse as `google.genai.errors.APIError` | `error_body` emits `code` / `message` / `status` |
 | a denied turn must not still claim it stopped to call a tool | `finishReason: STOP` once no call survives |
@@ -330,7 +337,9 @@ The proxy also governs A2A traffic — the JSON-RPC protocol one agent uses to
 hand a task to another. There is nothing new to run and no separate lane to
 configure: A2A names its method (`message/send`, `message/stream`,
 `tasks/send`, ...) in the JSON-RPC body, so the same endpoint serves both model
-calls and agent-to-agent calls, and the proxy picks the lane per request.
+calls and agent-to-agent calls, and the proxy picks the lane per request. A model
+API path such as `/v1/chat/completions` is always screened as model traffic, even
+when the body carries A2A fields.
 
 Point the calling agent's A2A client base URL at the proxy:
 
@@ -437,9 +446,10 @@ authenticates with `auth`:
 - **Azure** needs no new mode — it is the ordinary static swap under a
   different header name (`api-key`).
 
-These are *screened*, not merely signed: Bedrock's `InvokeModel` carries the
-Anthropic messages shape, so the same rules that govern a Claude call govern a
-Bedrock one, and Azure's `/openai/deployments/<d>/chat/completions` is screened
+These are *screened*, not merely signed. Bedrock's `InvokeModel` carries the
+model's own body: Anthropic messages for Claude, chat completions for models such
+as gpt-oss, Converse events for a Nova stream. The proxy reads whichever of these
+shapes the reply has. Azure's `/openai/deployments/<d>/chat/completions` is screened
 as OpenAI.
 
 A refused Bedrock call reaches an AWS SDK as `AccessDeniedException` with the
@@ -461,8 +471,8 @@ const client = new BedrockRuntimeClient({
 ```
 
 Bedrock's `invoke-with-response-stream` answers in AWS event-stream framing
-rather than SSE. The proxy decodes each message, runs the Anthropic event inside
-it through the same stream screen (tool calls held and judged, text masked) and
+rather than SSE. The proxy decodes each message, runs the Anthropic event or chat
+completions chunk inside it through the same stream screen (tool calls held and judged, text masked) and
 re-encodes what it releases with fresh CRCs. A message with a broken CRC or an
 undecodable payload ends the stream in enforce mode instead of being forwarded.
 

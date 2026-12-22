@@ -116,9 +116,9 @@ PROVIDER_ROUTES: Tuple[Tuple[str, str], ...] = (
     # /publishers/google/models/... form with one entry each.
     (":generateContent", "google"),
     (":streamGenerateContent", "google"),
-    # Bedrock InvokeModel carries the Anthropic messages shape in its body
-    # (system + messages, content blocks out), so the anthropic normalizer and
-    # every anthropic rule already fit it -- only the path needed naming.
+    # Bedrock InvokeModel carries the model's own body: Anthropic messages for
+    # Claude, chat/completions for gpt-oss, Mistral or Qwen. The path does not
+    # say which, so a reply is read in whichever shape it has.
     # The response is AWS event-stream framing, not SSE. The request is still
     # screened; a tool call in it must not be forwarded unscreened.
     ("/invoke-with-response-stream", "anthropic"),
@@ -268,6 +268,14 @@ def is_ollama(path: str, headers: Any) -> bool:
     if norm == "/api/embeddings" and headers.get("authorization"):
         return False    # also an OpenAI-compatible route (Open WebUI), which sends a key
     return norm.endswith(_OLLAMA_PATHS) or norm in _OLLAMA_LOOKUPS + _OLLAMA_ADMIN
+
+
+def is_model_path(path: str) -> bool:
+    """True for a path that is judged as model traffic, or refused as such in
+    enforce. Not lookups like ``/models``: nothing judges those, so an A2A
+    message sent to one keeps the A2A check."""
+    return (generation_route(path) is not None or is_unscreened_model_path(path)
+            or normalized_path(path) in _OLLAMA_ADMIN)
 
 
 #: Substring → provider, for paths that are *routed* but not screened: token
@@ -649,7 +657,8 @@ def agent_cwd(body: Dict[str, Any]) -> str:
 
 #: A2A (Agent-to-Agent) JSON-RPC methods. A2A names its method in the *body*,
 #: not the path, so the same proxy endpoint serves both LLM and A2A traffic and
-#: the lane is chosen per request. Only the methods that carry a fresh message
+#: the lane is chosen per request. A model path (``is_model_path``) is always
+#: the LLM lane: these fields in a chat body must not turn its screening off. Only the methods that carry a fresh message
 #: are screened; tasks/get and friends carry no new content, so they forward
 #: unscreened (but still forward).
 A2A_SCREENED_METHODS = frozenset({
@@ -713,9 +722,8 @@ def extract_prompt(body: Dict[str, Any]) -> str:
     here (secret material, data-boundary values, injected instructions riding
     in a tool result) are category rules over combined text.
     """
-    if is_a2a(body):
-        return extract_a2a_prompt(body)
-    parts: List[str] = []
+    # The A2A text as well as the rest: a chat body can carry A2A's fields.
+    parts: List[str] = [extract_a2a_prompt(body)] if is_a2a(body) else []
     for msg in _turns(body):
         if msg.get("role") in _SYSTEM_ROLES:
             continue
@@ -736,14 +744,13 @@ def prompt_parts(body: Dict[str, Any]) -> Dict[str, str]:
     wants the sentence they typed, not their sentence welded to the workflow's
     system prompt.
     """
+    out: Dict[str, str] = {}
     if is_a2a(body):
         text = extract_a2a_prompt(body)
-        parts = {"a2a_method": a2a_method(body)}
+        out["a2a_method"] = a2a_method(body)
         if text:
-            parts["user_message"] = text
-        return parts
+            out["user_message"] = text
     system = _system_of(body)
-    out: Dict[str, str] = {}
     if system:
         out["system"] = _text_of(system)
     last_user = ""
@@ -951,6 +958,8 @@ _HOSTED_TOOLS = (("web_search", "WebSearch"), ("web_fetch", "WebFetch"),
                  ("url_context", "WebFetch"), ("urlContext", "WebFetch"),
                  ("code_execution", "code_execution"), ("codeExecution", "code_execution"),
                  ("code_interpreter", "code_execution"), ("file_search", "file_search"),
+                 ("fileSearch", "file_search"),
+                 ("google_maps", "google_maps"), ("googleMaps", "google_maps"),
                  ("image_generation", "image_generation"))
 
 
@@ -974,7 +983,19 @@ def declared_servers(body: Dict[str, Any]) -> List[Tuple[str, str, Dict[str, Any
     out += [(str(t.get("connector_id") or t.get("server_label") or ""),
              str(t.get("server_url") or ""), t)
             for t in _tool_entries(body) if t.get("type") == "mcp"]
+    for tool in _tool_entries(body):        # Gemini
+        for server in _gemini_servers(tool):
+            transport = (server.get("streamableHttpTransport")
+                         or server.get("streamable_http_transport") or {})
+            out.append((str(server.get("name") or ""), str(transport.get("url") or ""), server))
     return out
+
+
+_GEMINI_SERVER_KEYS = ("mcpServers", "mcp_servers")
+
+
+def _gemini_servers(tool: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [s for key in _GEMINI_SERVER_KEYS for s in tool.get(key) or [] if isinstance(s, dict)]
 
 
 def _drop_tools(body: Dict[str, Any], dropped: List[Dict[str, Any]], servers: List[str]) -> None:
@@ -988,6 +1009,15 @@ def _drop_tools(body: Dict[str, Any], dropped: List[Dict[str, Any]], servers: Li
     tools = holder.get("tools")
     if not isinstance(tools, list):
         return
+    for tool in tools:
+        if isinstance(tool, dict) and any(id(s) in gone for s in _gemini_servers(tool)):
+            # The entry's other tools stay; an entry with nothing left goes.
+            for key in _GEMINI_SERVER_KEYS:
+                tool[key] = [s for s in tool.get(key) or [] if id(s) not in gone]
+                if not tool[key]:
+                    del tool[key]
+            if not tool:
+                gone.add(id(tool))
     kept = [t for t in tools if id(t) not in gone
             and not (isinstance(t, dict) and t.get("type") == "mcp_toolset"
                      and t.get("mcp_server_name") in servers)]
@@ -1006,17 +1036,16 @@ def _drop_tools(body: Dict[str, Any], dropped: List[Dict[str, Any]], servers: Li
 def _provider_run_calls(provider: str, body: Dict[str, Any]) -> List[Tuple[str, Any]]:
     """``(tool, arguments)`` of calls the provider already ran for this response."""
     out: List[Tuple[str, Any]] = []
-    if provider == "anthropic":
-        for block in body.get("content") or []:
-            if isinstance(block, dict) and block.get("type") in ("server_tool_use", "mcp_tool_use"):
-                out.append((_server_tool_name(block), block.get("input") or {}))
-    elif provider == "google":
+    if provider == "google":
         for candidate in (_cloudcode_response(body) or body).get("candidates") or []:
             for part in ((candidate or {}).get("content") or {}).get("parts") or []:
                 code = part.get("executableCode") if isinstance(part, dict) else None
                 if isinstance(code, dict):
                     out.append(("code_execution", {"code": str(code.get("code") or "")}))
     else:
+        for block in body.get("content") or []:
+            if isinstance(block, dict) and block.get("type") in ("server_tool_use", "mcp_tool_use"):
+                out.append((_server_tool_name(block), block.get("input") or {}))
         for item in body.get("output") or []:
             if isinstance(item, dict) and _provider_run(item):
                 out.append(_provider_item_call(item))
@@ -1066,6 +1095,13 @@ def _converse_message(body: Dict[str, Any]) -> Dict[str, Any]:
     return message if isinstance(message, dict) else {}
 
 
+def _cohere_bodies(body: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Where Cohere (Command R on Bedrock) lists its calls: the reply itself, and
+    the whole reply its last stream event repeats under ``response``."""
+    return [b for b in (body, body.get("response"))
+            if isinstance(b, dict) and isinstance(b.get("tool_calls"), list)]
+
+
 def _chat_choices(body: Dict[str, Any]) -> List[Any]:
     """chat/completions ``choices``, or Ollama's single top-level ``message`` as one."""
     if isinstance(body.get("choices"), list):
@@ -1076,9 +1112,9 @@ def _chat_choices(body: Dict[str, Any]) -> List[Any]:
 def _reply_text_slots(provider: str, body: Dict[str, Any]) -> Iterator[Tuple[Any, Any]]:
     """``(container, key)`` of each string a client shows as the reply."""
     blocks: List[Any] = []
-    if provider == "anthropic":
+    if provider != "google":
         blocks = list(body.get("content") or []) + list(_converse_message(body).get("content") or [])
-    if provider == "google":
+    else:
         for candidate in (_cloudcode_response(body) or body).get("candidates") or []:
             blocks += ((candidate or {}).get("content") or {}).get("parts") or []
     if isinstance(body.get("response"), str):       # Ollama generate
@@ -1201,6 +1237,8 @@ def _response_calls(provider: str, body: Dict[str, Any]) -> List[Tuple[Any, str,
     The object is the dict ``_strip_blocked_calls`` later walks, so a verdict
     keyed by ``id(obj)`` lands on exactly that call. Keying by tool name would
     strip every parallel call that shares a name (``bash`` x2) with a denied one.
+    Apart from Gemini every shape is read whatever the route: Bedrock's /invoke
+    answers in the shape of the model behind it.
     """
     calls: List[Tuple[Any, str, Any]] = []
     if provider == "google":
@@ -1210,17 +1248,18 @@ def _response_calls(provider: str, body: Dict[str, Any]) -> List[Tuple[Any, str,
             for part in content.get("parts") or []:
                 call = part.get("functionCall") if isinstance(part, dict) else None
                 if isinstance(call, dict):
-                    calls.append((call, str(call.get("name") or ""), call.get("args") or {}))
+                    args = call.get("args") or {}
+                    if call.get("partialArgs"):
+                        args = _GeminiCall(call).arguments()
+                    calls.append((call, str(call.get("name") or ""), args))
         return calls
-    if provider == "anthropic":
-        for block in body.get("content") or []:
-            if isinstance(block, dict) and block.get("type") == "tool_use":
-                calls.append((block, str(block.get("name") or ""), block.get("input")))
-        for block in _converse_message(body).get("content") or []:
-            use = block.get("toolUse") if isinstance(block, dict) else None
-            if isinstance(use, dict):
-                calls.append((use, str(use.get("name") or ""), use.get("input")))
-        return calls
+    for block in body.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            calls.append((block, str(block.get("name") or ""), block.get("input")))
+    for block in _converse_message(body).get("content") or []:
+        use = block.get("toolUse") if isinstance(block, dict) else None
+        if isinstance(use, dict):
+            calls.append((use, str(use.get("name") or ""), use.get("input")))
     for choice in _chat_choices(body):
         message = (choice or {}).get("message") or {}
         for call in message.get("tool_calls") or []:
@@ -1228,12 +1267,102 @@ def _response_calls(provider: str, body: Dict[str, Any]) -> List[Tuple[Any, str,
         legacy = message.get("function_call")
         if isinstance(legacy, dict) and legacy.get("name"):
             calls.append((legacy, str(legacy.get("name") or ""), _loads(legacy.get("arguments"))))
+    for holder in _cohere_bodies(body):
+        for call in holder["tool_calls"]:
+            if isinstance(call, dict):
+                calls.append((call, *(_chat_call(call) if "function" in call else
+                                      (str(call.get("name") or ""), call.get("parameters") or {}))))
     # Responses API
     for item in body.get("output") or []:
         call = _response_item_call(item)
         if call is not None:
             calls.append((item, *call))
     return calls
+
+
+_JSON_PATH_STEP = re.compile(r"""\.([^.\[\]*'"\s]+)|\[(\d+)\]|\['((?:[^'\\]|\\['"\\/])*)'\]"""
+                             r"""|\["((?:[^"\\]|\\['"\\/])*)"\]""")
+_PARTIAL_VALUES = ("stringValue", "numberValue", "boolValue", "nullValue")
+
+
+class _GeminiCall:
+    """A Gemini ``functionCall`` put together from its streamed fragments.
+
+    With ``streamFunctionCallArguments`` the first fragment names the function,
+    each ``partialArgs`` entry adds one value at a ``jsonPath``, and the call
+    ends at a fragment without ``willContinue`` (usually an empty one). A
+    fragment that does not fit sets ``broken``: the client might read it
+    differently, so what was put together is not what it would run.
+    """
+
+    def __init__(self, first: Dict[str, Any]) -> None:
+        self.name, self.id = str(first.get("name") or ""), first.get("id")
+        self.args: Dict[str, Any] = {}
+        self.broken = False
+        self.raw: List[Any] = []
+        self.spots: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []   # (content, part)
+        self._open: set = set()     # paths of strings still being added to
+        self.add(first)
+
+    def continues(self, call: Dict[str, Any]) -> bool:
+        """False for a fragment that names another call."""
+        return (str(call.get("name") or self.name) == self.name
+                and (not call.get("id") or not self.id or call["id"] == self.id))
+
+    def arguments(self) -> Dict[str, Any]:
+        return {"_raw": json.dumps(self.raw, default=str)} if self.broken else self.args
+
+    def add(self, call: Dict[str, Any]) -> None:
+        self.raw.append({k: call[k] for k in ("args", "partialArgs") if k in call})
+        try:
+            for key, value in (call.get("args") or {}).items():
+                self._put((key,), json.loads(json.dumps(value)), False)
+            for part in call.get("partialArgs") or []:
+                self._add_part(part)
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError):
+            self.broken = True
+
+    def _add_part(self, part: Dict[str, Any]) -> None:
+        path, steps, at = str(part.get("jsonPath") or ""), [], 1
+        while at < len(path):
+            m = _JSON_PATH_STEP.match(path, at)
+            if m is None:
+                raise ValueError("unsupported jsonPath")
+            name, index, single, double = m.groups()
+            quoted = single if single is not None else double
+            steps.append(int(index) if index is not None else name if name is not None
+                         else re.sub(r"\\(.)", r"\1", quoted))
+            at = m.end()
+        kinds = [k for k in _PARTIAL_VALUES if k in part]
+        if not path.startswith("$") or not steps or len(kinds) > 1:
+            raise ValueError("unsupported partial argument")
+        where = tuple(steps)
+        if kinds:
+            value = None if kinds[0] == "nullValue" else part[kinds[0]]
+            if kinds[0] == "stringValue" and not isinstance(value, str):
+                raise ValueError("stringValue is not a string")
+            self._put(where, value, where in self._open)
+        # An entry with a path and no value ends a string sent in pieces.
+        (self._open.add if part.get("willContinue") else self._open.discard)(where)
+
+    def _put(self, steps: Tuple[Any, ...], value: Any, append: bool) -> None:
+        node: Any = self.args
+        for step, following in zip(steps, steps[1:] + (None,)):
+            if isinstance(step, int) != isinstance(node, list):
+                raise ValueError("jsonPath does not fit the arguments so far")
+            missing = step not in node if isinstance(node, dict) else step == len(node)
+            if following is None:
+                if append and not missing:
+                    value = "".join((node[step], value))    # TypeError unless both are strings
+                elif not missing:
+                    raise ValueError("value sent twice")
+            elif missing:
+                child: Any = [] if isinstance(following, int) else {}
+            if missing and isinstance(node, list):
+                node.append(value if following is None else child)
+            elif missing or following is None:
+                node[step] = value if following is None else child
+            node = node[step]
 
 
 def _denial(blocked: Dict[Any, str], obj: Any, name: Any) -> Optional[str]:
@@ -2415,6 +2544,13 @@ class StreamScreen:
         # fragments, every choice's call at tool index 0. One screen per extra
         # choice keeps each call whole and judges it at its own finish.
         self._choices: Optional[Dict[int, "StreamScreen"]] = {}
+        self._next_call = 0              # first free tool index after a judged batch
+        self._shaped = False             # a frame has shown which dialect this reply is in
+        # Gemini calls whose arguments arrive in fragments: open ones by
+        # candidate, finished ones, and the frames held meanwhile.
+        self._partial: Dict[Any, _GeminiCall] = {}
+        self._whole: List[_GeminiCall] = []
+        self._held: List[Tuple[bytes, Dict[str, Any]]] = []
 
     def _clean(self, text: str) -> str:
         """Reply text as the client may have it: secrets masked, denied images out."""
@@ -2454,10 +2590,7 @@ class StreamScreen:
 
     def feed(self, chunk: bytes) -> bytes:
         """One SSE frame in, zero-or-more frames out."""
-        frames = _sse_data_frames(chunk)
-        if len(frames) > 1:
-            return b"".join(self._feed_one(part) for part in frames)
-        return self._feed_one(chunk)
+        return b"".join(self._feed_one(part) for part in _sse_data_frames(chunk))
 
     def _feed_one(self, chunk: bytes) -> bytes:
         try:
@@ -2481,6 +2614,7 @@ class StreamScreen:
         text = self._flush_text()
         out, self._pending = b"".join(self._pending), []
         holding, self._holding, self._calls = self._holding, False, {}
+        self._partial, self._whole, self._held = {}, [], []
         if holding and out and self.screen.mode == "enforce":
             reason = "Blocked by Prismor: tool call cut off before it could be screened"
             self.blocked.append(reason)
@@ -2572,7 +2706,8 @@ class StreamScreen:
         frames = []
         for frame in out.split(b"\n\n"):
             payload = _sse_payload(frame) if frame.strip() else None
-            if payload is not None and _cloudcode_response(payload) is None and "error" not in payload:
+            if (payload is not None and _cloudcode_response(payload) is None
+                    and not payload.get("error")):
                 frame = _sse_reframe(frame, {"response": payload, **self._envelope}).rstrip(b"\n")
             if frame.strip():
                 frames.append(frame)
@@ -2581,7 +2716,15 @@ class StreamScreen:
     def _feed_frame(self, chunk: bytes) -> bytes:
         event = _sse_payload(chunk)
         if event is None:
-            return b"" if self._holding else chunk
+            event = _loads_object(chunk)        # a JSON body with no ``data:`` in front
+        if event is None:
+            if self._holding:
+                return b""
+            # Comments, blank data and [DONE] go on. Anything with an object in
+            # it could be a call written in a way only the client can read.
+            if any(b"{" in line for line in chunk.splitlines() if not line.startswith(b":")):
+                raise ValueError("a frame that is not one JSON object")
+            return chunk
         inner = _cloudcode_response(event) if self.provider == "google" else None
         if inner is not None:
             # agy / Gemini CLI on a Google login: judge the Gemini response inside.
@@ -2592,11 +2735,32 @@ class StreamScreen:
         if self.strip_usage and event.get("usage") and not event.get("choices"):
             return b""  # usage-only chunk the client never asked for
 
-        if "error" in event:
+        if event.get("error"):
             # Anthropic's `event: error`, and OpenAI/Gemini in-stream errors.
-            # Provider error text can echo request content, so mask it.
-            _mask_in_place(event, self.screen.redact)
-            return _sse_reframe(chunk, event)
+            # Provider error text can echo request content, so mask it. Some
+            # providers send ``"error": null``, or an error beside the choices:
+            # a frame that also holds a piece of the reply is still judged.
+            reply = any(event.get(k) and isinstance(event[k], (dict, list)) for k in _REPLY_KEYS)
+            shown = {"error": event["error"]} if reply else event
+            _mask_in_place(shown, self.screen.redact)
+            event.update(shown)
+            chunk = _sse_reframe(chunk, event)
+            if not reply:
+                return chunk
+
+        shape = _frame_shape(event)
+        foreign = shape not in (None, self.provider)
+        gemini = "google" in (shape, self.provider)
+        if shape is None or (foreign and gemini) or event.get("type") == "message_start":
+            if _names_call(event) and not _response_calls(self.provider, event):
+                raise ValueError("a tool call in a shape this proxy does not read")
+        if foreign and not gemini:
+            # Bedrock's /invoke streams in the shape of the model behind it. A
+            # reply that changes shape midway would release one held as the other.
+            if self._shaped:
+                raise ValueError("the reply changed shape midway")
+            self.provider = shape
+        self._shaped = self._shaped or shape is not None
 
         if self.provider == "anthropic":
             return self._feed_anthropic(chunk, event)
@@ -2604,18 +2768,46 @@ class StreamScreen:
             return self._feed_google(chunk, event)
         return self._feed_openai(chunk, event)
 
-    def _feed_google(self, chunk: bytes, event: Dict[str, Any]) -> bytes:
-        """Gemini emits a whole ``functionCall`` part in one SSE frame.
+    def _judge_whole(self, chunk: bytes, event: Dict[str, Any],
+                     skip: Tuple[int, ...] = ()) -> bytes:
+        """Judge the calls a frame carries complete, and clean the text beside them.
 
-        There is nothing to accumulate — args never arrive in fragments the way
-        Anthropic's ``input_json_delta`` or OpenAI's ``arguments`` do — so the
-        holdback collapses to: judge the frame before forwarding it, and swap
-        each denied call in it for a refusal. Same guarantee, no buffer.
+        One frame can carry several calls and text: only the denied ones are
+        replaced, as the buffered path does, and the rest and the usage stay.
+        ``skip`` holds the ids of call objects that are fragments.
+        """
+        calls = [c for c in _response_calls(self.provider, event) if id(c[0]) not in skip]
+        blocked: Dict[Any, str] = {}
+        for call, tool_name, arguments in calls:
+            reason = self._verdict(tool_name, arguments)
+            if reason is not None:
+                blocked[id(call)] = reason
+                self.blocked.append(reason)
+        if blocked:
+            _strip_blocked_calls(self.provider, event, blocked)
+            chunk = _sse_reframe(chunk, event)
+        if self.provider == "google":
+            return _rewrite_text_delta(chunk, event, self._clean)
+        if calls:
+            for node, key in _reply_text_slots(self.provider, event):
+                cleaned = self._clean(node[key])
+                if cleaned != node[key]:
+                    node[key] = cleaned
+                    chunk = _sse_reframe(chunk, event)
+        return chunk
+
+    def _feed_google(self, chunk: bytes, event: Dict[str, Any]) -> bytes:
+        """Gemini emits a whole ``functionCall`` part in one SSE frame, unless the
+        request set ``streamFunctionCallArguments``.
+
+        A whole call needs no buffer: judge the frame before forwarding it, and
+        swap each denied call in it for a refusal. Fragments are held until the
+        call they belong to ends (:class:`_GeminiCall`).
         """
         for name, arguments in _provider_run_calls("google", event):
             self._note_provider_run(name, arguments)
-        calls = _response_calls("google", event)
-        if not calls:
+        fragments = self._gather_fragments(event)
+        if not fragments and not self._holding and not _response_calls("google", event):
             # Thought summaries are parts flagged ``thought``: release a held
             # thought tail as a thought part before answer text, or it lands
             # in the answer and the client shows thinking as the reply.
@@ -2630,21 +2822,68 @@ class StreamScreen:
                 return lead + _rewrite_text_delta(
                     chunk, event, lambda t: self._carry.feed(t) + self._carry.flush(), always=True)
             return lead + self._text(chunk, event)
-        blocked: Dict[Any, str] = {}
-        for call, tool_name, arguments in calls:
-            reason = self._verdict(tool_name, arguments)
-            if reason is not None:
-                blocked[id(call)] = reason
-                self.blocked.append(reason)
-        # One frame can carry several calls and text: replace only the denied
-        # ones, as the buffered path does, and keep the rest and the usage.
-        if blocked:
-            _strip_blocked_calls("google", event, blocked)
-            chunk = _sse_reframe(chunk, event)
-        return _rewrite_text_delta(chunk, event, self._clean)   # text beside a call
+        chunk = self._judge_whole(chunk, event, fragments)
+        if not fragments and not self._holding:
+            return chunk
+        self._pending.append(chunk)
+        self._held.append((chunk, event))
+        self._holding = bool(self._partial)
+        return b"" if self._holding else self._judge_fragments()
+
+    def _gather_fragments(self, event: Dict[str, Any]) -> Tuple[int, ...]:
+        """Add this frame's call fragments to their calls; the ids of those parts."""
+        found: List[int] = []
+        for n, candidate in enumerate(event.get("candidates") or []):
+            candidate = candidate or {}
+            key, content = candidate.get("index", n), candidate.get("content") or {}
+            for part in content.get("parts") or []:
+                call = part.get("functionCall") if isinstance(part, dict) else None
+                if not isinstance(call, dict):
+                    continue
+                current = self._partial.get(key)
+                if current is not None and not current.continues(call):
+                    current.broken = True       # another call began before this one ended
+                    self._whole.append(self._partial.pop(key))
+                    current = None
+                if current is not None:
+                    current.add(call)
+                elif call.get("willContinue") or call.get("partialArgs"):
+                    current = self._partial[key] = _GeminiCall(call)
+                else:
+                    continue                    # a whole call
+                found.append(id(call))
+                current.spots.append((content, part))
+                if not call.get("willContinue"):
+                    self._whole.append(self._partial.pop(key))
+            if candidate.get("finishReason") and key in self._partial:
+                self._whole.append(self._partial.pop(key))
+        return tuple(found)
+
+    def _judge_fragments(self) -> bytes:
+        """Every held call has ended: release the frames, less the denied calls."""
+        whole, self._whole = self._whole, []
+        held, self._held = self._held, []
+        out, self._pending = b"".join(self._pending), []
+        refused = False
+        for call in whole:
+            reason = self._verdict(call.name, call.arguments())
+            if reason is None and call.broken and self.screen.mode == "enforce":
+                reason = ("Blocked by Prismor: streamed function arguments could not be "
+                          "put together to be screened (fail-closed)")
+                sys.stderr.write(f"[prismor-proxy] {reason} (tool={call.name})\n")
+            if reason is None:
+                continue
+            refused = True
+            self.blocked.append(reason)
+            for n, (content, part) in enumerate(call.spots):
+                at = next(i for i, p in enumerate(content["parts"]) if p is part)
+                content["parts"][at:at + 1] = [] if n else [{"text": reason}]
+        return b"".join(_sse_reframe(c, e) for c, e in held) if refused else out
 
     def _feed_anthropic(self, chunk: bytes, event: Dict[str, Any]) -> bytes:
         etype = event.get("type")
+        if not str(etype or "").startswith(_ANTHROPIC_EVENTS):
+            chunk = self._judge_whole(chunk, event)     # a whole reply in one frame
         if etype == "content_block_start":
             block = event.get("content_block") or {}
             if block.get("type") == "tool_use":
@@ -2727,10 +2966,18 @@ class StreamScreen:
             out = _with_choice_index(child._feed(chunk), index)
             self.blocked.extend(child.blocked[seen:])
             return out
+        # Some servers stream ``message`` where others send ``delta``.
+        seen = len(self.blocked)
+        chunk = self._judge_whole(chunk, event)
+        if _response_calls(self.provider, event):
+            self._released = True
+        elif len(self.blocked) > seen and not self._released:
+            self._finish_override = "stop"      # no call is left for a later finish_reason
         delta = (choices[0] if choices else {}).get("delta") or {}
         finish = (choices[0] if choices else {}).get("finish_reason")
         if (finish and not self._holding and self._finish_override
-                and finish != self._finish_override):
+                and finish != self._finish_override
+                and not (delta.get("tool_calls") or delta.get("function_call"))):
             choice = {**choices[0], "finish_reason": self._finish_override}
             if "native_finish_reason" in choice:
                 choice["native_finish_reason"] = self._finish_override
@@ -2738,19 +2985,18 @@ class StreamScreen:
             chunk, finish = _sse_reframe(chunk, event), self._finish_override
 
         legacy = delta.get("function_call")
-        if isinstance(legacy, dict) and (legacy.get("name") or legacy.get("arguments")):
-            self._holding = True
-            self._pending.append(chunk)
-            slot = self._calls.setdefault(0, {"id": "", "name": "", "args": []})
+        is_legacy = isinstance(legacy, dict) and (legacy.get("name") or legacy.get("arguments"))
+        if is_legacy:
+            # -1: never the index of a call in ``tool_calls`` beside it.
+            slot = self._calls.setdefault(-1, {"id": "", "name": "", "args": []})
             if legacy.get("name"):
                 slot["name"] = str(legacy["name"])
             if legacy.get("arguments"):
                 slot["args"].append(str(legacy["arguments"]))
-            return b""
-        if delta.get("tool_calls"):
+        if is_legacy or delta.get("tool_calls"):
             self._holding = True
             self._pending.append(chunk)
-            for call in delta["tool_calls"]:
+            for call in delta.get("tool_calls") or []:
                 call = call or {}
                 slot = self._calls.setdefault(int(call.get("index") or 0),
                                               {"id": "", "name": "", "args": []})
@@ -2766,7 +3012,8 @@ class StreamScreen:
                     slot["name"] = str(fn["name"])
                 if fn.get("arguments"):
                     slot["args"].append(str(fn["arguments"]))
-            return b""
+            # Some servers send a call and its finish_reason in one chunk.
+            return self._judge_openai() if finish else b""
         if self._holding and finish:
             self._pending.append(chunk)
             return self._judge_openai()
@@ -2914,13 +3161,18 @@ class StreamScreen:
                 continue
             refusals.append(reason)
             self.blocked.append(reason)
+        first, sent = self._next_call, self._released
+        self._released = sent or bool(kept)
         if not refusals:
             self._finish_override = None
+            self._next_call = max(calls, default=-1) + 1
             return held
-        self._finish_override = "tool_calls" if kept else "stop"
+        self._next_call = first + len(kept)
+        # A call released from an earlier chunk of this turn still has to run.
+        finish = self._finish_override = "tool_calls" if self._released else "stop"
         delta: Dict[str, Any] = {"role": "assistant", "content": "\n".join(refusals)}
         if kept:
-            # Re-emit the allowed calls whole, renumbered from 0 so a client
+            # Re-emit the allowed calls whole, renumbered so a client
             # assembling by index doesn't leave a gap where the denied one was.
             delta["tool_calls"] = [
                 {"index": i, "id": c["id"], "type": "custom",
@@ -2928,12 +3180,11 @@ class StreamScreen:
                 if c.get("custom") else
                 {"index": i, "id": c["id"], "type": "function",
                  "function": {"name": c["name"], "arguments": "".join(c["args"])}}
-                for i, c in enumerate(kept)]
+                for i, c in enumerate(kept, first)]
         frames = [{**self._chunk_meta,
                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
                   {**self._chunk_meta,
-                   "choices": [{"index": 0, "delta": {},
-                                "finish_reason": "tool_calls" if kept else "stop"}]}]
+                   "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}]
         return b"".join(f"data: {json.dumps(f)}\n\n".encode() for f in frames)
 
     def _judge(self) -> bytes:
@@ -2957,6 +3208,34 @@ class StreamScreen:
         return _sse_text_frames(self.provider, reason, self._tool_index)
 
 
+#: Stream-event types only Anthropic's dialect has.
+_ANTHROPIC_EVENTS = ("content_block_", "message_")
+#: Where the reply, or a piece of it, sits in a stream frame.
+_REPLY_KEYS = ("choices", "candidates", "content", "content_block", "delta", "item", "output",
+               "message", "response")
+
+
+def _frame_shape(event: Dict[str, Any]) -> Optional[str]:
+    """The dialect a stream frame is written in, or None when it does not say."""
+    kind = str(event.get("type") or "")
+    if "candidates" in event:
+        return "google"
+    if isinstance(event.get("choices"), list) or kind.startswith("response."):
+        return "openai"
+    return "anthropic" if kind.startswith(_ANTHROPIC_EVENTS) else None
+
+
+def _names_call(node: Any) -> bool:
+    """True when something under ``node`` is named like a tool call. Not in
+    Cohere's ``chat_history``, which repeats calls of earlier turns."""
+    if isinstance(node, list):
+        return any(_names_call(v) for v in node)
+    return isinstance(node, dict) and (node.get("type") == "tool_use" or any(
+        (v and isinstance(v, (dict, list))
+         and k in ("tool_calls", "function_call", "functionCall", "toolUse", "tool_use"))
+        or _names_call(v) for k, v in node.items() if k != "chat_history"))
+
+
 def _sse_data_frames(chunk: bytes) -> List[bytes]:
     """One frame per ``data:`` line when a chunk carries more than one.
 
@@ -2967,6 +3246,9 @@ def _sse_data_frames(chunk: bytes) -> List[bytes]:
     indexes = [i for i, line in enumerate(lines) if line.startswith(b"data:")]
     if len(indexes) <= 1:
         return [chunk]
+    whole = _loads_object(b"\n".join(lines[i][5:] for i in indexes))
+    if whole is not None:       # one object written over several lines, as SSE allows
+        return [_sse_reframe(chunk, whole)]
     frames: List[bytes] = []
     for n, idx in enumerate(indexes):
         end = indexes[n + 1] if n + 1 < len(indexes) else len(lines)
@@ -3419,10 +3701,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 # Sent on decoded, without the header: what was judged is what goes.
                 raw_body, self._decoded = decoded, True
         body = _loads_object(raw_body)
-        a2a = is_a2a(body)
+        a2a = is_a2a(body) and not is_model_path(path)
         if a2a:
             # A2A rides the same endpoint as the LLM lanes; the JSON-RPC method
             # in the body is what marks it, so the lane is chosen per request.
+            # Not on a model path, which is screened as model traffic.
             provider = "a2a"
             self._a2a_id = body.get("id")
         self._key_meta: Dict[str, Any] = {}
@@ -3881,8 +4164,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def _relay_buffered(self, resp: Any, provider: str, model: str,
                         screened: bool, subject: Optional[str],
-                        upstream_name: str) -> None:
-        payload = resp.read()
+                        upstream_name: str, head: bytes = b"") -> None:
+        payload = head + resp.read()
         if self._gate(provider, model, False):
             self._discard_upstream = True
             return
@@ -3926,7 +4209,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
         body = _loads_object(payload)
         if body is None:
             return payload
-        sid, thread = getattr(self, "_session_id", ""), getattr(self, "_thread", "")
+        # Read as what it is, not as what the route usually answers.
+        if "candidates" in body:
+            provider = "google"
+        elif provider == "google" and _cloudcode_response(body) is None:
+            provider = "openai"
+        sid, thread =getattr(self, "_session_id", ""), getattr(self, "_thread", "")
         for name, args in _provider_run_calls(provider, body):
             self.screen.note_provider_run(name, args, provider, model, subject, sid, thread)
         blocked: Dict[Any, str] = {}
@@ -3989,6 +4277,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
             # StreamScreen would pass it through unredacted. Buffer it instead.
             self._relay_buffered(resp, provider, model, True, subject, upstream_name)
             return
+        head = b""
+        if not is_eventstream(urlsplit(self.path).path) and not any(
+                k.lower() == "content-type" and "event-stream" in v.lower()
+                for k, v in resp.getheaders()):
+            # Not every server honours ``stream``. A reply that is one JSON
+            # object is judged as one, whatever the request asked for.
+            while not head.strip():
+                more = resp.read(1024)
+                if not more:
+                    break
+                head += more
+            if head.lstrip().startswith(b"{"):
+                self._relay_buffered(resp, provider, model, True, subject, upstream_name, head)
+                return
         self.send_response(resp.status)
         for key, value in resp.getheaders():
             if key.lower() not in _STRIP_RESPONSE_HEADERS:
@@ -4013,7 +4315,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 for out in (_converse_relay if converse else _eventstream_relay)(stream, resp):
                     self._write_chunk(out)
             else:
-                for frame in _sse_frames(resp):
+                for frame in _sse_frames(resp, head):
                     out = stream.feed(frame)
                     if out:
                         self._write_chunk(out)
@@ -4141,14 +4443,21 @@ class _Retryable(RuntimeError):
     """Upstream failure worth trying the next upstream for."""
 
 
-def _sse_frames(resp: Any) -> Iterator[bytes]:
-    """Split an SSE body into whole ``\\n\\n``-terminated frames."""
-    buffer = b""
+def _sse_frames(resp: Any, head: bytes = b"") -> Iterator[bytes]:
+    """Split an SSE body into whole ``\\n\\n``-terminated frames.
+
+    SSE also allows CRLF and a lone CR as line ends; both become LF here, so a
+    frame is never hidden from the screen by how its lines end. ``head`` is
+    what was already read of the body."""
+    buffer = cr = b""
     while True:
-        chunk = resp.read(1024)
+        chunk = head or resp.read(1024)
+        head = b""
         if not chunk:
             break
-        buffer += chunk
+        chunk = cr + chunk
+        cr = b"\r" if chunk.endswith(b"\r") else b""       # its LF may be in the next read
+        buffer += chunk[:len(chunk) - len(cr)].replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         while b"\n\n" in buffer:
             frame, buffer = buffer.split(b"\n\n", 1)
             yield frame + b"\n\n"
@@ -4261,7 +4570,11 @@ def _converse_to_anthropic(kind: str, body: Dict[str, Any]) -> Optional[Dict[str
     return None
 
 
-def _anthropic_to_converse(event: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+_CONVERSE_EVENTS = ("messageStart", "contentBlockStart", "contentBlockDelta", "contentBlockStop",
+                    "messageStop", "metadata")
+
+
+def _anthropic_to_converse(event:Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
     """The way back, for events :func:`_converse_to_anthropic` or a refusal made."""
     at = {"contentBlockIndex": event.get("index") or 0}
     kind = event.get("type")
@@ -4336,13 +4649,17 @@ def _converse_relay(stream: "StreamScreen", resp: Any) -> Iterator[bytes]:
 
 
 def _eventstream_relay(stream: "StreamScreen", resp: Any) -> Iterator[bytes]:
-    """Bedrock's stream through the Anthropic StreamScreen, re-framed."""
+    """Bedrock's InvokeModel stream through the StreamScreen, re-framed."""
     enforce = stream.screen.mode == "enforce"
+    nova = False        # Nova streams Converse events, each under its own name
 
     def wrap(sse: bytes) -> bytes:
         out = b""
         for frame in sse.split(b"\n\n"):
             event = _sse_payload(frame + b"\n\n")
+            if event is not None and nova:
+                made = _anthropic_to_converse(event)
+                event = {made[0]: made[1]} if made is not None else None
             if event is not None:
                 data = base64.b64encode(json.dumps(event).encode()).decode()
                 out += _es_encode(_ES_CHUNK_HEADERS, json.dumps({"bytes": data}).encode())
@@ -4371,9 +4688,24 @@ def _eventstream_relay(stream: "StreamScreen", resp: Any) -> Iterator[bytes]:
                 continue
             yield _es_encode(raw_headers, payload)
             continue
-        out = stream.feed(b"data: " + inner + b"\n\n")
+        body = _loads_object(inner) or {}
+        kinds = [k for k in _CONVERSE_EVENTS if isinstance(body.get(k), dict)]
+        if len(kinds) == 1 and stream.provider == "anthropic":
+            nova = True
+            event = _converse_to_anthropic(kinds[0], body[kinds[0]])
+            if event is None and not _names_call(body):     # nothing in it to judge
+                if isinstance(body[kinds[0]].get("usage"), dict):
+                    stream._usage.update(_converse_usage(body[kinds[0]]["usage"]))
+                _mask_in_place(body, stream.screen.redact)
+                data = base64.b64encode(json.dumps(body).encode()).decode()
+                yield wrap(stream._flush_text()) + _es_encode(
+                    raw_headers, json.dumps({"bytes": data}).encode())
+                continue
+            if event is not None:
+                inner = json.dumps(event).encode()
+        out = wrap(stream.feed(b"data: " + inner + b"\n\n"))
         if out:
-            yield wrap(out)
+            yield out
     tail = stream.flush()
     if tail:
         yield wrap(tail)
@@ -4461,9 +4793,9 @@ def _strip_blocked_calls(provider: str, body: Dict[str, Any],
                 # is never coming.
                 candidate["finishReason"] = "STOP"
         return body
-    if provider == "anthropic":
+    if isinstance(body.get("content"), list):
         content = []
-        body_blocks = list(body.get("content") or [])
+        body_blocks = list(body["content"])
         for block in body_blocks:
             reason = (_denial(blocked, block, block.get("name"))
                       if isinstance(block, dict) and block.get("type") == "tool_use" else None)
@@ -4476,15 +4808,6 @@ def _strip_blocked_calls(provider: str, body: Dict[str, Any],
                 content.append(_refused_tool_block(provider, block, reason))
             else:
                 content.append(block)
-        message = _converse_message(body)
-        if message:
-            blocks = [b for b in message.get("content") or [] if isinstance(b, dict)]
-            reasons = [_denial(blocked, b["toolUse"], b["toolUse"].get("name"))
-                       if isinstance(b.get("toolUse"), dict) else None for b in blocks]
-            message["content"] = [{"text": r} if r else b for b, r in zip(blocks, reasons)]
-            if any(reasons) and not any("toolUse" in b for b in message["content"]):
-                body["stopReason"] = "end_turn"
-            return body
         body["content"] = content
         refused = any(
             _denial(blocked, b, b.get("name")) for b in body_blocks
@@ -4494,7 +4817,14 @@ def _strip_blocked_calls(provider: str, body: Dict[str, Any],
         # needs stop_reason tool_use or the client never executes it.
         if refused and not kept_tool:
             body["stop_reason"] = "end_turn"
-        return body
+    converse = _converse_message(body)
+    if converse:
+        blocks = [b for b in converse.get("content") or [] if isinstance(b, dict)]
+        reasons = [_denial(blocked, b["toolUse"], b["toolUse"].get("name"))
+                   if isinstance(b.get("toolUse"), dict) else None for b in blocks]
+        converse["content"] = [{"text": r} if r else b for b, r in zip(blocks, reasons)]
+        if any(reasons) and not any("toolUse" in b for b in converse["content"]):
+            body["stopReason"] = "end_turn"
     for choice in _chat_choices(body):
         message = (choice or {}).get("message") or {}
         kept, refusals = [], []
@@ -4520,7 +4850,18 @@ def _strip_blocked_calls(provider: str, body: Dict[str, Any],
             if not kept:
                 message.pop("tool_calls", None)
                 if "function_call" not in message:
-                    choice["finish_reason"] = "stop"
+                    # Mistral on Bedrock calls it stop_reason.
+                    choice["stop_reason" if "stop_reason" in choice
+                           and "finish_reason" not in choice else "finish_reason"] = "stop"
+    for holder in _cohere_bodies(body):
+        top = [c for c in holder["tool_calls"] if isinstance(c, dict)]
+        reasons = [_denial(blocked, c, c.get("name")) for c in top]
+        if any(reasons):
+            holder["tool_calls"] = [c for c, r in zip(top, reasons) if not r]
+            holder["text"] = "\n".join(filter(None, [holder.get("text"), *reasons]))
+            for turn in holder.get("chat_history") or []:     # repeats the calls
+                if isinstance(turn, dict):
+                    turn.pop("tool_calls", None)
     # Responses API: tool calls are top-level output items, not inside a
     # message. Without this branch a denied call is recorded as blocked but
     # still handed back to the agent -- and gpt-6-luna forces this endpoint for
