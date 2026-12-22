@@ -82,7 +82,7 @@ is not there.
 | Auggie CLI (Augment Code) | yes | yes | **hooks** | machine |  |
 | Claude Code | yes | yes (verified) | **hooks** | project |  |
 | Codex (OpenAI) | yes | yes (verified) | **hooks** | machine | user-level config only; mirrored calls need a sandbox mode that permits them |
-| Continue CLI | yes | unknown | **hooks** |  |  |
+| Continue CLI | no | unknown | — |  | Prismor can install its hooks, but `cn` 1.5.47 never runs them (checked live, 2026-11): not protected |
 | Crush (Charmbracelet) | yes | yes | **hooks** | project |  |
 | Devin CLI (Cognition AI) | yes | yes | **hooks** | machine | not runtime-verified |
 | Factory Droid | yes | yes | **hooks** | machine | not persistent, so it cannot be enforced from config |

@@ -70,6 +70,7 @@ SAMPLES = {
          "mcp_server_name": "github", "tool_input": "{}", "url": "https://mcp.example.com/mcp"},
         {"hook_event_name": "afterMCPExecution", "tool_name": "create_issue",
          "mcp_server_name": "github", "tool_input": "{}", "result_json": "{}"},
+        {"hook_event_name": "preToolUse", "tool_name": "Task", "tool_input": {"prompt": "review"}},
     ],
     "windsurf": [
         {"agent_action_name": "pre_user_prompt", "tool_info": {"prompt": "hi"}},
@@ -117,6 +118,7 @@ SAMPLES = {
         _claude_shape("PreToolUse", "Write", path="a.py", file_text="x"),
         {"toolName": "view", "toolArgs": {"path": "a.py"}},
         {"toolName": "web_fetch", "toolArgs": {"url": "https://example.com"}},
+        _claude_shape("PreToolUse", "Task", prompt="review"),
         _claude_shape("PreToolUse", MCP, title="x"),
     ],
     "grok": [

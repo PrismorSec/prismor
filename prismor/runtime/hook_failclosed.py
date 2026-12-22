@@ -23,6 +23,9 @@ READ_ONLY_TOOLS = {"Read", "Grep", "Glob", "LS", "view", "read", "read_file", "g
 # Hosts that read a JSON deny on stdout (exit 0) instead of exit code 2.
 _JSON_DENY_EXIT0 = ("copilot", "qwen", "antigravity")
 
+# hooks.CURSOR_PERMISSION_EVENTS in lower case; this file cannot import it.
+_CURSOR_PERMISSION_EVENTS = ("pretooluse", "beforeshellexecution", "beforemcpexecution", "beforereadfile")
+
 
 def _pass_code(agent: str) -> int:
     """Exit code that lets an unscreened call through. Most hosts run the tool
@@ -30,8 +33,9 @@ def _pass_code(agent: str) -> int:
     while the agy CLI runs it), and both run on exit 0 with nothing printed.
     Claude Code counts exit 1 as a failed hook, which an enforce install's
     ``onFailure: "block"`` turns into a refusal, so a crash on a read would no
-    longer let the person look at what broke."""
-    return 0 if agent in ("antigravity", "claude") else 1
+    longer let the person look at what broke. Cursor's ``failClosed`` does the
+    same, and Copilot denies on any nonzero exit before a tool runs."""
+    return 0 if agent in ("antigravity", "claude", "copilot", "cursor") else 1
 
 
 def copilot_decision(decision: str, reason: str, event: str = "PreToolUse") -> str:
@@ -105,6 +109,8 @@ def handle_crash(rest: List[str], crash: BaseException, data: Optional[str] = No
         if agent == "claude":
             # Exit 0 hides stderr; say it where the person sees it.
             sys.stdout.write(json.dumps({"systemMessage": msg + "this call was not screened."}) + "\n")
+        elif agent == "cursor" and event in _CURSOR_PERMISSION_EVENTS:
+            sys.stdout.write("{}\n")  # no opinion; failClosed counts empty output as a failure
         raise SystemExit(_pass_code(agent))
     _DENIED = True
     fix = ("Shorten the command or payload, or raise PRISMOR_HOOK_BUDGET_MS. "
@@ -389,7 +395,7 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
     A hook that outlives the agent's own timeout is killed, and most agents then
     run the tool, so a payload that makes the guard slow would switch it off.
     On expiry the hook gives the same answer as a crash: deny when it enforces a
-    pre-tool call, not-screened (exit 1) otherwise.
+    pre-tool call, not-screened (see ``_pass_code``) otherwise.
 
     POSIX uses SIGALRM (it also interrupts a long regex, which a thread cannot:
     ``re`` holds the GIL). Elsewhere a daemon timer thread fires, which covers
