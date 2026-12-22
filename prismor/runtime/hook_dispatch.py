@@ -292,6 +292,13 @@ def _claim_hook_call(payload: Dict[str, Any], agent: str) -> bool:
         return True
     if not (payload.get("tool_use_id") or payload.get("toolUseId")) and _event_name not in ("SessionStart", "sessionStart"):
         return True
+    # The warm server took this call and never answered (the watchdog killed its
+    # fork), so this process is running it again. The dead run holds the claim;
+    # without it this one would skip the sandbox. Whether it also records is
+    # _first_run_recorded's question.
+    from prismor.runtime import hookd
+    if hookd.SENT:
+        return True
     try:
         path = _hook_claim_path(payload, agent)
         d = path.parent
@@ -318,6 +325,20 @@ def _claim_hook_call(payload: Dict[str, Any], agent: str) -> bool:
         return True
     except Exception:
         return True
+
+
+def _first_run_recorded(payload: Dict[str, Any], agent: str) -> bool:
+    """True when the server run whose answer never came did record the call.
+
+    The claiming run fills its claim file once it has recorded
+    (_share_console_events); an empty one means it died before that."""
+    from prismor.runtime import hookd
+    if not hookd.SENT:
+        return False
+    try:
+        return bool(_hook_claim_path(payload, agent).read_text(encoding="utf-8"))
+    except OSError:
+        return False
 
 
 def _global_hook_yields(agent: str, payload: Dict[str, Any], ws_value: Optional[str]) -> bool:
@@ -916,6 +937,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
     # resolved inside (PRISMOR_SUBJECT / device identity) — single-user installs
     # are unchanged.
     _hook_claimed = _claim_hook_call(payload, args.agent)
+    _record_call = _hook_claimed and not _first_run_recorded(payload, args.agent)
 
     def _can_ask() -> bool:
         """Whether this hook can put a step-up to the person in the agent's own dialog."""
@@ -951,7 +973,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
         # Both still DECIDE (the stricter verdict wins), but only the first
         # records it - otherwise every finding, event and telemetry row
         # appeared twice.
-        record=_hook_claimed,
+        record=_record_call,
         rate_scope=ratelimit.Scope(
             workspace, args.agent,
             ratelimit.hook_call_id(payload, args.agent, normalized["sessionId"])),
@@ -961,8 +983,8 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
     _current_engine = decision.engine
     current_findings = decision.findings
     blocking = decision.blocking
-    _share_console_events(payload, args.agent, _hook_claimed, current_findings, blocking)
-    if _hook_claimed:
+    _share_console_events(payload, args.agent, _record_call, current_findings, blocking)
+    if _record_call:
         try:
             from prismor.runtime import subagents as _subagents
             _subagents.record_call(payload, current_findings, blocking)
@@ -970,7 +992,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
             pass
     _hook_trace.after_decision(
         decision, agent=args.agent, payload=payload, event=event, hook_event=str(_hook_event or ""),
-        workspace=workspace, session_id=normalized["sessionId"], claimed=_hook_claimed)
+        workspace=workspace, session_id=normalized["sessionId"], claimed=_record_call)
     _perf.lap("hook_trace")
 
     def _note_outcome(_decided: str, _by: Optional[str], _basis: str, _rule: Any) -> None:

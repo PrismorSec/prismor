@@ -25,8 +25,11 @@ except ImportError:  # pragma: no cover - platform dependent
 
 
 @contextmanager
-def _locked(handle) -> Iterator[None]:
+def _locked(handle, wait_s: Optional[float] = None) -> Iterator[bool]:
     """Hold an exclusive advisory lock on an open file for the block.
+
+    ``wait_s`` bounds the wait: the block then runs with ``False`` and no lock
+    when another process still holds it. Without it the wait is unbounded.
 
     Best effort: on a platform without fcntl, or a filesystem that refuses the
     lock (some network mounts), the write still proceeds unserialized rather
@@ -36,7 +39,7 @@ def _locked(handle) -> Iterator[None]:
     if fcntl is None and msvcrt is not None:
         import time
         handle.seek(0)
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + (30 if wait_s is None else wait_s)
         got = False
         while True:
             try:
@@ -48,7 +51,7 @@ def _locked(handle) -> Iterator[None]:
                     break  # best effort: proceed unserialized
                 time.sleep(0.005)
         try:
-            yield
+            yield got or wait_s is None
         finally:
             if got:
                 try:
@@ -58,15 +61,28 @@ def _locked(handle) -> Iterator[None]:
                     pass
         return
     if fcntl is None:
-        yield
+        yield True
         return
+    busy = False
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        if wait_s is None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        else:
+            import time
+            deadline = time.monotonic() + wait_s
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        busy = True
+                        break
+                    time.sleep(0.01)
     except OSError:
-        yield
-        return
+        pass  # best effort: proceed unserialized
     try:
-        yield
+        yield not busy
     finally:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
@@ -75,7 +91,7 @@ def _locked(handle) -> Iterator[None]:
 
 
 @contextmanager
-def file_lock(path: Path) -> Iterator[None]:
+def file_lock(path: Path, wait_s: Optional[float] = None) -> Iterator[bool]:
     """Exclusive advisory lock for ``path``, keyed on a sibling ``.lock`` file.
 
     Same best-effort contract as :func:`_locked`: where the lock cannot be
@@ -92,8 +108,8 @@ def file_lock(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_suffix(path.suffix + ".lock")
     with open(lock, "a+", encoding="utf-8") as handle:
-        with _locked(handle):
-            yield
+        with _locked(handle, wait_s) as got:
+            yield got
 
 
 @contextmanager
@@ -645,12 +661,23 @@ def session_log_path(workspace: Path, session_id: str) -> Path:
     return get_sessions_dir(workspace) / f"{safe}.jsonl"
 
 
+# How long a hook waits for a parallel call's session analysis.
+_SNAPSHOT_LOCK_WAIT_S = 1.0
+
+
 @contextmanager
-def session_snapshot_lock(workspace: Path, session_id: str) -> Iterator[None]:
-    """Serialize live read -> analyze -> save_session_snapshot pipelines per session."""
+def session_snapshot_lock(workspace: Path, session_id: str) -> Iterator[bool]:
+    """Serialize live read -> analyze -> save_session_snapshot pipelines per session.
+
+    In a hook the wait is short, and the block gets ``False`` when a parallel
+    call still holds the lock: skip the analysis then, a later call catches up.
+    Waiting it out got harmless calls refused at the hook's time limit."""
+    from prismor.runtime.hook_failclosed import time_left
+    left = time_left()
+    wait_s = None if left is None else min(_SNAPSHOT_LOCK_WAIT_S, left)
     snap_lock_path = session_log_path(workspace, session_id).with_suffix(".snapshot.lock")
-    with file_lock(snap_lock_path):
-        yield
+    with file_lock(snap_lock_path, wait_s) as got:
+        yield got
 
 
 def append_session_event(workspace: Path, session_id: str, event: Dict[str, Any]) -> Path:

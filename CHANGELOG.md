@@ -7,6 +7,8 @@
 - **`prismor cloak install --exec-wrap`** (Claude Code, macOS and Linux) masks Bash output as the command runs, through `CLAUDE_CODE_SHELL_PREFIX`, so calls are no longer rewritten. In auto mode, a rewritten call made Claude Code refuse the later calls in the same response. Off by default. The first Bash call of a session, `@@SECRET:` placeholders, sandbox calls and Monitor are still rewritten.
 
 ### Fixed
+- **A call the warm hook server did not answer is fully protected when it is screened again.** The second run was treated as a duplicate, so in sandbox enforce mode the command was not wrapped, and a block could be missing from `prismor status`.
+- **Parallel calls no longer wait on each other's session analysis.** A call could spend its whole time limit waiting and be refused. It now waits at most 1 s, and a later call catches up.
 - **A long session's events reach the database even when the hook runs short of time.** The save wrote every new event in one transaction, so a hook stopped at the 8 s limit saved none and tried them all again on the next call. It now saves what it has and resumes from there, and reads the secret vault once per save instead of once per event.
 - **The skill scan keeps what it finished.** Its cache was written only after every skill, so on a machine with many skills each new session timed out and started over. Skills not reached in time are scanned in a later session.
 
