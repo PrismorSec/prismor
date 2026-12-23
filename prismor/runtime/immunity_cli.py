@@ -16,6 +16,9 @@ import sys
 from functools import lru_cache
 from typing import List, Optional, Set
 
+if __package__ in {None, ""}:   # started by path, as sandbox.runner does
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
 from prismor.runtime import __version__
 
 # ANSI helpers (mirrors prismor/runtime/cli.py palette so output is visually consistent)

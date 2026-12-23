@@ -557,9 +557,8 @@ def run(command: str, *, workspace: Path, cfg: Dict[str, Any], agent: str = "",
             elif use_proxy:
                 proxy = EgressProxy(decide)
                 env.update(_proxy_env(proxy.address[1]))
-            pkg_root = str(Path(__file__).resolve().parents[2])
-            env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-            inner = [sys.executable, "-m", "prismor.runtime.sandbox_landlock",
+            # By path with -I: it starts in the workspace, before it is confined.
+            inner = [sys.executable, "-I", str(Path(__file__).resolve().with_name("sandbox_landlock.py")),
                      json.dumps(spec), "--"] + shell
         elif restrict and use_proxy:
             # Own network namespace: only loopback exists, so a bridge inside

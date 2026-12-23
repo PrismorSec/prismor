@@ -1784,7 +1784,7 @@ def maybe_report_background(workspace: Path, force: bool = False) -> bool:
 
         import subprocess
         subprocess.Popen(
-            [sys.executable, "-m", "prismor.runtime.cli", "discover",
+            [sys.executable, "-I", str(Path(__file__).resolve().with_name("cli.py")), "discover",
              "--report", "--quiet", "--workspace", str(workspace)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

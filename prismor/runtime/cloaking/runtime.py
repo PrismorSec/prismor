@@ -1378,7 +1378,7 @@ def schedule_transcript_scrub(
         import json as _json
 
         code = (
-            "import json, sys, time; "
+            f"import json, sys, time; sys.path.insert(0, {str(Path(__file__).resolve().parents[3])!r}); "
             "from prismor.runtime.cloaking.runtime import resolve_transcript_path, scrub_transcript_file; "
             "ag, sid, tp, names = sys.argv[1], sys.argv[2], (sys.argv[3] or None), json.loads(sys.argv[4]); "
             "\nfor d in (1.5, 2.5):\n"
@@ -1389,7 +1389,7 @@ def schedule_transcript_scrub(
         )
         try:
             subprocess.Popen(
-                [sys.executable, "-c", code, agent, session_id, str(path) if path else "", _json.dumps(names)],
+                [sys.executable, "-I", "-c", code, agent, session_id, str(path) if path else "", _json.dumps(names)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

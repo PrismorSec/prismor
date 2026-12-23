@@ -74,3 +74,36 @@ def test_env_guard_ignores_pythonpath(project, value):
 def test_env_guard_without_planted_files(project):
     for tool, tool_input, want in CALLS[:1] + CALLS[3:]:
         assert _guard(project, tool, tool_input) == want
+
+
+def _own_starts(monkeypatch, tmp_path):
+    """The argv of each Python that Prismor starts from inside a hook."""
+    from prismor.runtime import discover, pricing
+    from prismor.runtime.enterprise import identity
+    seen = []
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **k: seen.append(argv))
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("PRISMOR_PRICING_OFFLINE", raising=False)
+    pricing._refresh_in_background(tmp_path)
+    monkeypatch.setattr(identity, "is_enrolled", lambda: True)
+    monkeypatch.setattr(discover, "_stamp_report", lambda: None)
+    discover.maybe_report_background(tmp_path, force=True)
+    return seen
+
+
+def test_background_starts_are_isolated(monkeypatch, tmp_path):
+    starts = _own_starts(monkeypatch, tmp_path)
+    assert len(starts) == 2
+    assert all(argv[:2] == [sys.executable, "-I"] for argv in starts), starts
+
+
+@pytest.mark.parametrize("name", [None, *PLANTED])
+def test_sandbox_runner_ignores_project_modules(project, name):
+    from prismor.runtime import sandbox
+    mark = _plant(project, name) if name else project.parent / "ran"
+    env = {**os.environ, "PRISMOR_HOME": str(project.parent / "home"), "PYTHONPATH": str(REPO)}
+    command = sandbox.wrap_command("echo hello", project)
+    assert sandbox.unwrap_command(command) == "echo hello"
+    r = subprocess.run(["bash", "-c", command], cwd=project, capture_output=True, text=True, env=env, timeout=60)
+    assert not mark.exists(), f"{name} ran before the sandbox started"
+    assert (r.returncode, r.stdout) == (0, "hello\n"), r.stderr[-300:]
