@@ -1599,6 +1599,149 @@ def _layout(command: str, hdocs: List[Heredoc]) -> Optional[_Layout]:
     return _Layout(text, bare, spans, comments, out, contained)
 
 
+# What a script may use and still only read and write files it names itself.
+_EDIT_NODES = (
+    "Module Expr Assign AugAssign For If With withitem Assert Pass Break Continue Import alias Call keyword Name Load "
+    "Store Constant JoinedStr FormattedValue Attribute Subscript Slice Tuple List Dict Set BinOp UnaryOp BoolOp Compare "
+    "IfExp ListComp SetComp DictComp GeneratorExp comprehension Starred And Or Not In NotIn Eq NotEq Lt LtE Gt GtE Is "
+    "IsNot Add Sub Mult Mod FloorDiv Div USub").split()
+_EDIT_BUILTINS = frozenset(
+    "open print len str int range enumerate sorted reversed list dict set tuple zip min max sum any all repr".split())
+_EDIT_METHODS = frozenset(
+    "read readlines write writelines close replace split rsplit splitlines join strip lstrip rstrip startswith endswith "
+    "count find rfind index append extend insert items keys values get lower upper partition rpartition "
+    "sub search match findall loads dumps load dump".split())
+_EDIT_MODULES = frozenset({"re", "json", "subprocess"})
+# A program that only reports on files, with options that name no program.
+_REPORT_ARGV_RE = re.compile(
+    r"(?:git (?:diff|status)(?: (?:--stat|--name-only|--name-status|--numstat|--short|--check|-s|--))*|(?:ls|wc|head|tail|cat)(?: -\w+)*)"
+    r"(?: " + _PLAIN_PATH + r")*")
+# `ssh host 'fixed command'`, with no option that could name a program.
+_FIXED_SSH_RE = re.compile(r"ssh(?: -[46CnqTtx]+| -p \d+)* (?:\w[\w.-]*@)?\w[\w.-]*(?: (?:'[^']*'|[\w./-]+))+")
+
+
+def _only_edits_files(body: str) -> bool:
+    """True when a Python script reads and writes plain files it names as
+    literals (``open('tests/cases.py')``) and otherwise only handles strings.
+    It may run a fixed ``git diff --stat`` or ``ls`` afterwards. An allow list
+    of syntax, names and methods: anything else could reach a program."""
+    import ast
+    import sys
+    # Python reads a `coding:` line and control characters its own way.
+    if re.search(r"coding[:=]|[^\S \n\t]|[\x00-\x08\x0e-\x1f]", body):
+        return False
+    try:
+        nodes = list(ast.walk(ast.parse(body)))
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    if not all(type(n).__name__ in _EDIT_NODES for n in nodes):
+        return False
+    stored: dict = {}
+    for n in nodes:
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            stored[n.id] = stored.get(n.id, 0) + 1
+    if any(name in _EDIT_BUILTINS or name in _EDIT_MODULES for name in stored):
+        return False
+    text = {n.targets[0].id: n.value.value for n in nodes
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+            and stored[n.targets[0].id] == 1 and isinstance(n.value, ast.Constant)}
+    # Before 3.10 there is no list of modules, so every top name counts as one.
+    modules = getattr(sys, "stdlib_module_names", None)
+    checked = set()
+    for n in nodes:
+        if isinstance(n, ast.Import) and any(a.name not in _EDIT_MODULES or a.asname for a in n.names):
+            return False
+        if not isinstance(n, ast.Call):
+            continue
+        f = n.func
+        if isinstance(f, ast.Name) and f.id == "open":
+            arg = n.args[0] if n.args else None
+            path = arg.value if isinstance(arg, ast.Constant) else text.get(getattr(arg, "id", ""))
+            # An extension: `config` and `pre-commit` are files git itself reads.
+            # Not a module Python would load from this folder (`traceback.py`).
+            if (not isinstance(path, str) or not re.fullmatch(_PLAIN_PATH + r"\.\w+", path)
+                    or (path.endswith((".py", ".pyc", ".pyd", ".so")) and (modules is None or re.split(r"[./]", path)[0] in {
+                        *modules, "sitecustomize", "usercustomize"}))
+                    or any(k.arg not in ("mode", "encoding", "newline", "errors") for k in n.keywords)):
+                return False
+            checked.add(id(f))
+        elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "subprocess":
+            argv = n.args[0].elts if len(n.args) == 1 and isinstance(n.args[0], ast.List) else []
+            if (f.attr not in ("run", "call", "check_call", "check_output")
+                    or not all(isinstance(a, ast.Constant) and isinstance(a.value, str) and " " not in a.value for a in argv)
+                    or not _REPORT_ARGV_RE.fullmatch(" ".join(a.value for a in argv))
+                    or any(k.arg not in ("check", "text", "capture_output") for k in n.keywords)):
+                return False
+            checked.update((id(f), id(f.value)))
+    for n in nodes:
+        if isinstance(n, ast.Attribute) and id(n) not in checked and n.attr not in _EDIT_METHODS:
+            return False
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in checked:
+            # open and subprocess only as the calls checked above, never as values.
+            if n.id in ("open", "subprocess") or not (n.id in stored or n.id in _EDIT_BUILTINS or n.id in _EDIT_MODULES):
+                return False
+    return True
+
+
+def _fixed_ssh(part: str) -> bool:
+    """``ssh host 'uptime'``: another machine, a command that runs no file there."""
+    if not _FIXED_SSH_RE.fullmatch(part):
+        return False
+    words = shlex.split(part)
+    at = _ssh_command_start(words, 0)
+    return (0 < at < len(words) and not _ssh_reaches_this_machine(words, at)
+            and not re.search(r"\b(?:python|perl|ruby|node|php)|[$`<>|*?\[]|(?:^|[\s;&])\.{0,2}/", " ".join(words[at:]))
+            and not _TEXT_RUNNER_RE.search(" ".join(words[at:])))
+
+
+# What may stand beside such a script: commands that print, and no redirect.
+_REPORT_COMMAND_RE = re.compile(
+    r"(?:echo|printf(?![ \t]+-v)|ls|wc|head|tail|cat|grep|true|mkdir|touch)(?:[ \t]+" + _PASSIVE_WORD + r")*"
+    r"(?:[ \t]*\d*(?:>&\d|>[ \t]*/dev/null))*")
+
+
+def edit_script_spans(command: str) -> List[Tuple[int, int]]:
+    """The body of a Python script that only edits plain files
+    (:func:`_only_edits_files`), given as ``python3 - <<'EOF'`` or
+    ``python3 -c '..'``, or of a heredoc fed to ``true``, which reads nothing.
+    Only when every other statement prints, reports or is a fixed ``ssh`` to
+    another machine, so nothing here can run what the script wrote."""
+    if "python" not in command and "<<" not in command:
+        return []
+    hdocs = heredocs(command)
+    layout = _layout(command, hdocs)
+    if layout is None or not layout.contained:
+        return []
+    uncommented = _blank(layout.text, layout.comments)
+    out: List[Tuple[int, int]] = []
+    for a, b, piped in layout.statements:
+        part = uncommented[a:b].strip()
+        if not part:
+            continue
+        if piped:
+            return []
+        owned = [h for h in hdocs if a <= h.start < b]
+        if owned:
+            opener = re.sub(r"<<-?[ \t]*\S+", "", part, count=1).strip()
+            body = command[owned[0].body_start:owned[0].body_end]
+            if len(owned) > 1 or owned[0].expands or not (
+                    opener in ("true", ":") or (_PY_STDIN_RUN_RE.fullmatch(opener) and _only_edits_files(body))):
+                return []
+            out.append((owned[0].body_start, owned[0].body_end))
+            continue
+        code = re.fullmatch(r"(?:[\w./-]*/bin/)?python[\d.]*[ \t]+-c[ \t]+(?:'([^']*)'|\"([^\"$`\\!]*)\")", part)
+        if code:
+            # `python3 -c` that starts a program stops, whatever the program is.
+            if "subprocess" in part or not _only_edits_files(code.group(code.lastindex)):
+                return []
+            at = a + uncommented[a:b].index(part)
+            out.append((at + code.start(code.lastindex), at + code.end(code.lastindex)))
+        elif not (_REPORT_COMMAND_RE.fullmatch(part) or _REPORT_ARGV_RE.fullmatch(part) or _fixed_ssh(part)):
+            return []
+    # A second script could load what the first one wrote.
+    return out if len(out) == 1 else []
+
+
 def _never_runs(command: str, layout: _Layout, spans: List[Tuple[int, int]],
                 messages: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
     """``spans`` that nothing else in ``command`` can pick up and run.
@@ -1656,6 +1799,9 @@ def written_text_spans(command: str) -> List[Tuple[int, int]]:
     that imports nothing. Stricter than data_heredoc_spans, which only asks
     whether a shell could get the body: ``requests.get('https://..')`` passes
     there and is a connection."""
+    edits = edit_script_spans(command)
+    if edits:
+        return edits
     hdocs = heredocs(command)
     layout = _layout(command, hdocs) if hdocs else None
     if layout is None or not layout.contained:
