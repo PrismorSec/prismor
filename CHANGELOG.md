@@ -1,6 +1,12 @@
 ## [Unreleased]
 
+### Changed
+- **A secret handed to a subagent, or to an agent used as a tool, is blocked by default when the data boundary is in enforce.** Set `settings.data_boundary.handoffs.secret` to `allow` or `warn` to change it. In observe it is recorded. See [Data Boundary](docs/data-boundary.md#handing-data-to-a-subagent).
+- **The message for a pasted secret is shorter** and says that attached images were dropped.
+
 ### Fixed
+- **`data_boundary` with only `mode: enforce` turned the data boundary off.** So did adding only `trusted_domains`, which block messages suggest. A block without `enabled` now changes the keys it names and keeps the rest. A policy like that starts screening after this update, and starts blocking if it says `enforce`.
+- **An `@`-mentioned file holding a key that is not in the vault is caught** in Claude Code. The prompt is stopped before the file is attached.
 - **A separate `PRISMOR_HOME` no longer fills up with the history in `~/.prismor`.** Any command run from your home directory, such as `prismor dashboard`, took the default store for old project data and copied all of it, which could be many gigabytes. Older data inside a project is still imported. If you moved `PRISMOR_HOME` and want your earlier history there, copy the folder yourself.
 - **Codex is routed through the org proxy when its config has no `[features]` table.** On Python older than 3.14 without `zstandard`, a missing, empty or plain `config.toml` was reported as `compressed` and Codex kept connecting directly.
 - **Codex hooks can be turned on in a `config.toml` that uses dotted feature keys.** With a line such as `features.goals = true`, `prismor install-hooks --agent codex` could not add the `hooks` flag and printed a warning, and Codex ran no Prismor hook. A file that already said `features.hooks = true` got the same warning.

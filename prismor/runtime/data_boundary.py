@@ -1014,6 +1014,10 @@ class DataBoundaryPolicy:
             pol.errors.append("bulk_threshold must be an integer")
         pol.self_identity = [str(s).strip().lower() for s in (raw.get("self_identity") or []) if str(s).strip()]
         pol.unknown_cli = _norm_action(raw.get("unknown_cli"), "observe")
+        # A key handed to a subagent is blocked unless the policy says otherwise.
+        # Set here, not only in the shipped yaml: a block that sets `enabled`
+        # replaces that one, and the console always writes `enabled`.
+        pol.handoffs = {"secret": "block"}
         ho = raw.get("handoffs")
         if isinstance(ho, dict):
             for key, val in ho.items():
