@@ -167,6 +167,14 @@ def test_bash_path_invoked_ingest_allowed():
         check(f"path-invoked `{cmd}` is allowed", res is None, str(res))
 
 
+def test_bash_comment_does_not_hide_the_next_line():
+    for first in ("echo hi # x \\\n", "echo hi #x\\\n", "# x \\\n"):
+        cmd = first + "cat .env"
+        check(f"{cmd!r} is denied", denied(bash_call(cmd)))
+        res = bash_call(first + "echo done")
+        check(f"{first!r} before a harmless line is allowed", res is None, str(res))
+
+
 def test_bash_unrelated_command_allowed():
     res = bash_call("cat notes.txt")
     check("`cat notes.txt` is allowed", res is None, str(res))
@@ -431,6 +439,7 @@ def main() -> int:
         test_bash_append_allowed,
         test_bash_ingest_command_allowed,
         test_bash_path_invoked_ingest_allowed,
+        test_bash_comment_does_not_hide_the_next_line,
         test_bash_unrelated_command_allowed,
         test_bash_absolute_path_denied,
         test_bash_prismer_mention_negative_denied,

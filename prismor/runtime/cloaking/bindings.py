@@ -316,7 +316,10 @@ def check_command(command: str, bound: Dict[str, List[str]],
     if not names:
         return None
     label = ", ".join(sorted(names))
-    text = command.replace("\\\n", " ")
+    # A comment ends at its newline, backslash or not, so such a command stays
+    # multi-line and is refused. (No import: this file also runs on its own.)
+    comment = re.search(r"(?:^|[\s;&|()])#[^\n]*\\\n", command)
+    text = command if comment else command.replace("\\\n", " ")
     for bad, what in (("`", "a backtick"), ("$(", "command substitution"),
                       ("<(", "process substitution"), (">(", "process substitution"),
                       ("<<", "a heredoc"), ("\n", "a multi-line command")):

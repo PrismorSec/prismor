@@ -1599,7 +1599,7 @@ def _only_readers_name(command: str, h: Heredoc, hdocs: List[Heredoc], target: s
     after = _unquoted_separators(command[h.op_end:h.body_start])
     cuts = [(x.body_start, x.end) for x in hdocs]
     cuts.append((line + before[-1] + 1 if before else line, h.op_end + after[0] if after else h.body_start))
-    rest = blank_keep_lines(command, cuts).replace("\\\n", "  ")
+    rest = join_lines(blank_keep_lines(command, cuts))
     bare = _outside_quotes(rest, quoted_spans(rest))
     if not _mentions(rest, bare, target):
         return True
@@ -1999,7 +1999,7 @@ def _only_passive_commands(command: str, hdocs: List[Heredoc]) -> bool:
     file: it only writes heredocs, or every simple command beside them is a
     reader or lister that cannot reach what was written."""
     cuts = [(h.start, h.op_end) for h in hdocs] + [(h.body_start, h.end) for h in hdocs]
-    outside = blank_keep_lines(command, cuts).replace("\\\n", "  ")
+    outside = join_lines(blank_keep_lines(command, cuts))
     bare = _outside_quotes(outside, quoted_spans(outside))
     edges = [0, *(i for m in re.finditer(r"&&|\|\||;|\n|(?<!>)\|", bare) for i in m.span()), len(outside)]
     spans = [(a, b) for a, b in zip(edges[0::2], edges[1::2]) if outside[a:b].strip()]
@@ -2165,6 +2165,53 @@ def _substitution_end(text: str, start: int) -> int:
     return min(i, n)
 
 
+def join_lines(text: str, gap: str = "  ", _depth: int = 0) -> str:
+    """``text`` with the lines the shell continues joined by ``gap``.
+
+    A comment ends at its newline even after a backslash, so its line never
+    joins the next; the backslash is blanked. The default ``gap`` is as long as
+    what it replaces, so offsets hold. Single-quoted text joins by the same
+    rules, for the shell that may read it.
+    """
+    if "\\\n" not in text:
+        return text
+    if _depth > _VIEW_DEPTH:
+        return text.replace("\\\n", gap)
+    out: List[str] = []
+    last = "\n"  # the character before this one, once joined
+    double = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        end = i + 1
+        if ch == "\\":
+            end = i + 2
+            piece = gap if text[i + 1:end] == "\n" else text[i:end]
+        elif ch == "'" and not double:
+            while end < n and text[end] != "'":
+                end += 2 if last == "$" and text[end] == "\\" else 1
+            piece = "'" + join_lines(text[i + 1:end], gap, _depth + 1)
+            if end < n:
+                piece += "'"
+            end += 1
+        elif double and (ch == "`" or text.startswith("$(", i)):
+            end = _substitution_end(text, i)
+            piece = join_lines(text[i:end], gap, _depth + 1)
+        elif ch == "#" and not double and (last.isspace() or last in ";&|()"):
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            piece = text[i:end]
+            if piece.endswith("\\") and end < n:
+                piece = piece[:-1] + " "
+        else:
+            double ^= ch == '"'
+            piece = ch
+        out.append(piece)
+        last = piece[-1:] or last
+        i = end
+    return "".join(out)
+
+
 def _substitution_body(text: str) -> str:
     """Inside of one `$(...)`, `<(...)` or backtick substitution."""
     return text[1:-1].replace("\\`", "`") if text[0] == "`" else text[2:-1]
@@ -2205,7 +2252,7 @@ def _statements(command: str, remote: bool, depth: int, out: List[str]) -> None:
         elif h.expands:
             for s, e in command_substitution_spans(body):
                 _statements(_substitution_body(body[s:e]), remote, depth + 1, out)
-    text = blank_keep_lines(command, [(h.body_start, h.end) for h in hdocs]).replace("\\\n", "  ")
+    text = join_lines(blank_keep_lines(command, [(h.body_start, h.end) for h in hdocs]))
 
     stages: List[str] = []
     cur: List[str] = []
