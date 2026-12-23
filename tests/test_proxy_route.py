@@ -19,8 +19,10 @@ URL = "http://127.0.0.1:7081/_prismor/"
 REPO = Path(__file__).resolve().parent.parent
 
 
-@pytest.fixture
-def home(tmp_path, monkeypatch):
+@pytest.fixture(params=[True, False], ids=["zstd", "no-zstd"])
+def home(tmp_path, monkeypatch, request):
+    # Both answers everywhere: which one is real depends on the Python running this.
+    monkeypatch.setattr(pr, "_can_read_zstd", lambda: request.param)
     for k in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "T3CODE_HOME", "ANTHROPIC_BASE_URL", "PRISMOR_AGENT_KEY", *pr._HOST):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -65,8 +67,9 @@ def test_off_keeps_what_changed_meanwhile(home):
     c["model"] = "new"
     p.write_text(json.dumps(c))
     q = home / ".codex/config.toml"
-    # Codex rewrites the file itself; a lost comment must not strand our line.
-    q.write_text(q.read_text().replace(pr._MARK, "").replace('"x"', '"y"'))
+    # Codex rewrites the file itself; a lost comment must not strand our address.
+    # (Only the first mark: an unmarked `= false` could be the user's, so it stays.)
+    q.write_text(q.read_text().replace(pr._MARK, "", 1).replace('"x"', '"y"'))
     pr.set_routes(None)
     assert json.loads(p.read_text()) == {"model": "new"}
     assert q.read_text() == CODEX.replace('"x"', '"y"')
@@ -105,16 +108,65 @@ def test_every_account_folder_and_a_symlinked_file(home, monkeypatch):
     assert URL in (work / "settings.json").read_text()
 
 
-def test_python_that_cannot_read_zstd_turns_codex_compression_off(home, monkeypatch):
-    monkeypatch.setattr(pr, "_can_read_zstd", lambda: False)
+_FALSE = "enable_request_compression = false"
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("home", [False], indirect=True)
+@pytest.mark.parametrize("before, routed", [
+    ("", True),
+    ('model = "x"\n', True),
+    ('model = "x"', True),                                      # no newline at the end
+    ('# mine\n[tui]\ntheme = "a"\n', True),
+    (CODEX, True),
+    ('[ features ]  # mine\n\n[tui]\n', True),
+    ('model = "x"\n[features]', True),
+    ("features.hooks = true\n[tui]\n", True),
+    ("[features.multi_agent_v2]\nenabled = true\n", True),
+    (f"[features]\n{_FALSE}\n", True),                         # already off: theirs to keep
+    (f"features.{_FALSE}\n", True),
+    (f"features = {{ {_FALSE} }}\n", True),
+    ("[features]\nenable_request_compression = true\n", False),
+    ("features.enable_request_compression = true\n", False),
+    ("features = { enable_request_compression = true }\n", False),
+    ("features = { hooks = true }\n", False),                   # no line of ours can extend it
+])
+def test_python_that_cannot_read_zstd_turns_codex_compression_off(home, before, routed, eol):
     from prismor.runtime.hooks import _toml_loads
-    out, why = pr._edit_codex(CODEX, "http://127.0.0.1:1/_prismor/codex")
-    assert why == "" and _toml_loads(out)["features"] == {"hooks": True, "enable_request_compression": False}
-    assert pr._edit_codex(out, None)[0] == CODEX
-    pinned = CODEX.replace("hooks = true", "enable_request_compression = true")
-    assert pr._edit_codex(pinned, "http://127.0.0.1:1/_prismor/codex") == (pinned, "compressed")
-    crlf = CODEX.replace("\n", "\r\n")
-    assert pr._edit_codex(pr._edit_codex(crlf, "http://127.0.0.1:1/_prismor/codex")[0], None)[0] == crlf
+    q = home / ".codex/config.toml"
+    original = before.replace("\n", eol).encode()
+    q.write_bytes(original)
+    assert pr.set_routes(7081)["codex"] == ["" if routed else "compressed"]
+    on = q.read_bytes()
+    if routed:
+        want = _toml_loads(before)
+        want["openai_base_url"] = URL + "codex/v1"
+        want.setdefault("features", {})["enable_request_compression"] = False
+        assert _toml_loads(on.decode()) == want
+        assert eol.encode() not in original or eol == "\n" or on.count(b"\n") == on.count(b"\r\n") == on.count(b"\r")
+    else:
+        assert on == original
+    pr.set_routes(7081)
+    assert q.read_bytes() == on     # the proxy repeats this every 30 s
+    pr.set_routes(None)
+    assert q.read_bytes() == original
+
+
+@pytest.mark.parametrize("home", [False], indirect=True)
+def test_a_codex_feature_turned_on_while_routed_survives_off(home):
+    from prismor.runtime.hooks import _ensure_codex_hooks_feature_enabled, _toml_loads
+    q = home / ".codex/config.toml"
+    q.write_text('model = "x"\n')
+    pr.set_routes(7081)
+    # Where `codex features enable goals` puts it.
+    q.write_text(q.read_text().replace('model =', 'features.goals = true\nmodel ='))
+    _ensure_codex_hooks_feature_enabled(q)      # our own writer, next to our own line
+    once = q.read_text()
+    _ensure_codex_hooks_feature_enabled(q)
+    assert q.read_text() == once
+    assert pr.set_routes(7081)["codex"] == [""]
+    pr.set_routes(None)
+    assert _toml_loads(q.read_text()) == {"model": "x", "features": {"goals": True, "hooks": True}}
 
 
 def test_unknown_policy_changes_nothing_and_off_restores(home, monkeypatch):
@@ -307,6 +359,7 @@ def _until(check, seconds=20):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="stops the background proxy with a POSIX signal")
+@pytest.mark.parametrize("home", [True], indirect=True)     # its processes find out for themselves
 def test_the_console_switch_routes_and_restores_with_no_manual_step(home):
     ed = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ed25519")
     from cryptography.hazmat.primitives import serialization as ser

@@ -943,6 +943,9 @@ def _ensure_codex_hooks_feature_enabled(config_toml_path: Path) -> None:
     text = config_toml_path.read_text(encoding="utf-8")
     if re.search(r"^\s*hooks\s*=\s*true\s*$", text, re.MULTILINE):
         return  # Already using the modern key.
+    features = _codex_features(config_toml_path)
+    if features.get("hooks") is True:
+        return  # The same, written as `features.hooks = true` or inline.
 
     if re.search(r"^\s*codex_hooks\s*=\s*true\s*$", text, re.MULTILINE):
         # Migrate the deprecated key name in place.
@@ -955,6 +958,10 @@ def _ensure_codex_hooks_feature_enabled(config_toml_path: Path) -> None:
         text = re.sub(r"^(\[features\]\s*?\n(?:(?!\s*\[).*\n)*?)[ \t]*(?:codex_)?hooks\s*=\s*false[^\n]*(?:\n|\Z)",
                       r"\1", text, count=1, flags=re.MULTILINE)
         text = re.sub(r"^\[features\]\s*$", "[features]\nhooks = true", text, count=1, flags=re.MULTILINE)
+    elif features:
+        # Dotted keys (`features.x = ...`, the user's or proxy_route's): a
+        # [features] header next to them is a TOML error.
+        text = "features.hooks = true\n" + text
     else:
         if not text.endswith("\n"):
             text += "\n"

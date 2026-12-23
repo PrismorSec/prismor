@@ -179,7 +179,14 @@ def _edit_codex(text: str, url: Optional[str]) -> Tuple[str, str]:
     def ours(line: str) -> bool:
         return line.rstrip().endswith(_MARK.strip()) or bool(
             re.match(r"\s*openai_base_url\s*=\s*[\"']" + _OURS.pattern, line))
-    clean = "".join(ln for ln in text.splitlines(keepends=True) if not ours(ln))
+    kept: List[str] = []
+    for ln in text.splitlines(keepends=True):
+        if not ours(ln):
+            kept.append(ln)
+        elif kept and not ln.endswith("\n"):
+            # Ours went in after a last line that had no newline (see below).
+            kept[-1] = kept[-1].rstrip("\r\n")
+    clean = "".join(kept)
     config = _toml_loads(clean)
     why = ""
     if url is not None:
@@ -190,18 +197,27 @@ def _edit_codex(text: str, url: Optional[str]) -> Tuple[str, str]:
     if url is None or why:
         return clean, why
     # Above everything: a key after the first [table] would belong to it.
-    out = f'openai_base_url = "{url}/v1"{_MARK}{eol}' + clean
-    features = config.get("features")
-    if not _can_read_zstd() and (features or {}).get("enable_request_compression") is not False:
+    top = f'openai_base_url = "{url}/v1"{_MARK}{eol}'
+    out = top + clean
+    pinned = (config.get("features") or {}).get("enable_request_compression")
+    if not _can_read_zstd() and pinned is not False:
         # A ChatGPT login compresses its requests; this Python could not read them.
+        if pinned is not None:
+            return clean, "compressed"
         line = f"enable_request_compression = false{_MARK}"
-        out, n = re.subn(r"(?m)^(\[features\][^\n]*)$", lambda m: m.group(1).rstrip("\r") + eol + line
-                         + ("\r" if eol == "\r\n" else ""), out, count=1)
+        header = re.search(r"(?m)^[ \t]*\[[ \t]*features[ \t]*\][^\n]*(\n?)", clean)
+        if header:
+            at = header.end()
+            out = top + clean[:at] + (line + eol if header[1] else eol + line) + clean[at:]
+        else:
+            # Dotted, not a [features] header of our own: whatever Codex or the user
+            # put under that header would lose it when ours comes out.
+            out = f"{top}features.{line}{eol}{clean}"
         try:
-            _toml_loads(out)
-        except ValueError:      # the user pinned the key to true
-            n = 0
-        if not n:
+            off = _toml_loads(out)["features"].get("enable_request_compression") is False
+        except ValueError:      # features = {...}: nothing can be added on a line of its own
+            off = False
+        if not off:
             return clean, "compressed"
     _toml_loads(out)            # never leave Codex a config it cannot parse
     return out, ""
