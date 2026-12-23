@@ -426,8 +426,8 @@ def _iter_secrets(text: str) -> Iterable[Tuple[re.Match, str]]:
             yield m, kind
     # Org custom cloak patterns (best-effort; never fail classification).
     try:
-        from prismor.runtime.cloaking.patterns import list_custom_patterns
-        for raw in list_custom_patterns():
+        from prismor.runtime.cloaking.patterns import list_custom_patterns, list_org_patterns
+        for raw in list_custom_patterns() + list_org_patterns():
             try:
                 for m in re.compile(raw).finditer(text):
                     yield m, "custom"

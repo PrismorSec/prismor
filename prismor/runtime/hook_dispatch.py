@@ -1280,7 +1280,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
         from prismor.runtime import claude_output as _claude_output
         _claude_tool_out = _claude_output.rewrite(
             payload, workspace, _current_engine,
-            enforce=args.mode == "enforce" and _pstate is None)
+            enforce=args.mode == "enforce" and _pstate is None, paused=_pstate is not None)
     if (((_post_ctx or _post_user) and _hook_claimed) or _scrubbed_out is not None
             or _scrubbed_meta is not None or _claude_tool_out is not None):
         _post_out = None
@@ -1883,8 +1883,10 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
     # Refuses on every install, paused or not: the masking it backstops
     # (claude_output.rewrite) runs on every install too.
     if _hook_event == "PreToolUse" and args.agent == "claude":
-        from prismor.runtime.claude_output import marker_write
+        from prismor.runtime.claude_output import marker_write, pii_mask_write
         _marker_reason = marker_write(payload)
+        if not _marker_reason and _current_engine is not None:
+            _marker_reason = pii_mask_write(payload, _current_engine.pii, args.mode == "enforce")
         if _marker_reason:
             _hook_deny(args.agent, _marker_reason)
 

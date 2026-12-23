@@ -7,6 +7,7 @@ evaluates events.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import os
 import re
@@ -1581,6 +1582,7 @@ class PolicyEngine:
         # Which policy layer last set the egress config. "remote" means the org
         # signed it, which is what makes an enforce verdict authoritative.
         self._egress_source: str = "default"
+        self._pii_source: str = "default"
         # Which policy layer set settings.default_mode (see decision_layer).
         self._default_mode_source: str = "default"
         # Set when the workspace's .prismor/policy.yaml could not be parsed. The
@@ -2019,10 +2021,13 @@ class PolicyEngine:
         # Same shape as semantic_guard: a project that sets `enabled: true`
         # keeps the default entity list, threshold and model.
         if isinstance(override_settings.get("pii"), dict):
-            override_settings["pii"] = {
-                **(settings.get("pii") or {}),
-                **override_settings["pii"],
-            }
+            # The org's stanza lands on the shipped defaults, not on the local
+            # one: a laptop's `allow_list` or `entities: []` would otherwise
+            # survive wherever the org left that key out.
+            base = PiiSettings().as_dict() if source == "remote" else (settings.get("pii") or {})
+            override_settings["pii"] = {**base, **override_settings["pii"]}
+            # An exemption is the org's own signed relaxation, still its stanza.
+            self._pii_source = "remote" if source == "exemption" else source
         # Named conditions merge per name: an org layer redefining `is_finance`
         # wins over the project's, but does not erase the project's other names
         # (which its own rules still reference).
@@ -2446,7 +2451,10 @@ class PolicyEngine:
         # unless a policy sets it false: stderr on exit 0 reaches no model.
         self.agent_notices = settings.get("agent_notices") is not False
 
-        self.pii = PiiSettings.from_mapping(settings.get("pii"))
+        self.pii = PiiSettings.from_mapping(settings.get("pii"), source=self._pii_source)
+        if self.device_mode == "observe" and self.pii.mode == "enforce":
+            # The org's own switch for one machine outranks every rule's mode.
+            self.pii = dataclasses.replace(self.pii, mode="observe")
         for _pii_err in self.pii.errors:
             sys.stderr.write(f"[prismor] pii policy: {_pii_err}\n")
 
@@ -4211,6 +4219,9 @@ class PolicyEngine:
         # fields are kept in the YAML for future granularity, but the
         # extractor exposes them merged today.
         text = _semantic_text(event, field_values)
+        if self.pii.masks_model_input(True):    # the judge is a model too
+            from prismor.runtime.pii import mask_tree
+            text = mask_tree(text, self.pii)
         if len(text) < 12:  # too short to be a meaningful semantic attack
             return None
         ahead = JUDGED_AHEAD.get()

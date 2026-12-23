@@ -65,6 +65,20 @@ def policy_engine(workspace: Optional[Path] = None) -> Any:
     return engine
 
 
+def mask_pii(value: Any, workspace: Optional[Path] = None) -> Any:
+    """``value`` as it may be sent to a model or to Prismor under ``settings.pii``.
+
+    Raises when the policy cannot be read, so a caller sends nothing instead.
+    """
+    engine = policy_engine(workspace)
+    if engine is None:
+        raise RuntimeError("policy unavailable; personal data could not be masked")
+    if not engine.pii.masks_model_input(True):
+        return value
+    from prismor.runtime.pii import mask_tree
+    return mask_tree(value, engine.pii, content=True)
+
+
 def _mask_url_password(m: "re.Match[str]") -> str:
     """Mask a URL password unless the host or the value's shape rules it out.
 

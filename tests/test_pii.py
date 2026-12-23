@@ -1,5 +1,6 @@
 """Optional Presidio PII detection. The default policy must not import it."""
 
+import dataclasses
 import os
 import sys
 import tempfile
@@ -341,8 +342,7 @@ class PiiPresidioDoubleTests(unittest.TestCase):
         self.assertEqual(first.backend, "presidio")
 
     def test_allow_list_drops_matching_values(self):
-        settings = self._settings()
-        settings.allow_list = ("ada lovelace",)
+        settings = dataclasses.replace(self._settings(), allow_list=("ada lovelace",))
         self.assertEqual(detect("Patient Ada Lovelace", settings).hits, ())
         self.assertEqual(PiiSettings.from_mapping({"allow_list": [3]}).errors[0],
                          "settings.pii.allow_list must be a list of strings")

@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Added
+- **Your own PII patterns, set for every laptop from the console.** `settings.pii.custom_patterns` takes a name and a regular expression for identifiers only your organization knows about. See [PII detection](docs/pii.md).
+
+### Fixed
+- **An org's PII setting now decides on its own.** `prismor proxy` started in observe sent personal data on to the provider even when the signed org policy said redact or block, and a project's own `allow_list` could exempt values from it. On a proxy with no repo, an org that claims repos by pattern had no PII policy at all. A setting in enforce now masks on every path that reaches a provider, including embeddings and token counting.
+- **Claude Code file reads are masked** when PII redaction is in enforce, and a `Write` or `Edit` that would save the mask over the real value is refused.
+- **PII `redact` no longer changes the agent's own shell commands and files.** `curl http://10.1.2.3/health` ran with `<IP_ADDRESS>` in the address, and a new file was saved with the mask in it. They now run as written and the hit is recorded. Tool output is still masked before the model reads it, and so are calls to MCP tools. To stop such a command, use `block`.
+- **Personal data in a `CLAUDE.md` no longer stops the first prompt of a session.** It is recorded instead.
+- **Personal data under a redact or block setting stays out of uploads and the judge.** Full capture, `logPayloads` and approval requests sent it to the console with only secrets removed, and an LLM judge was asked about the unmasked text.
+- **Secret patterns pushed by an org are used by the data boundary**, so the proxy and the MCP gateway mask them too.
+
 ## [1.94.0] — 2026-12-22
 
 ### Security

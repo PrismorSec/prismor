@@ -173,7 +173,7 @@ def _catalog_titles() -> tuple:
     return tuple(sorted(titles, key=len, reverse=True))
 
 
-def _safe_title(title: Any, scrubbers: List[re.Pattern[str]]) -> Any:
+def _safe_title(title: Any, scrubbers: List[re.Pattern[str]], mask: Any = None) -> Any:
     """Strip secrets / URLs / file paths / hostnames from a title so a redacted
     record carries only the static, non-sensitive description.
 
@@ -192,7 +192,7 @@ def _safe_title(title: Any, scrubbers: List[re.Pattern[str]]) -> Any:
     for static in _catalog_titles():
         if static in t:
             t = re.sub(re.escape(static), _hold, t)
-    t = scrub(t, scrubbers)
+    t = scrub(mask(t) if mask is not None else t, scrubbers)
     t = _URL_RE.sub("[url]", t)
     t = _WINPATH_RE.sub("[path]", t)
     t = _UNIXPATH_RE.sub("[path]", t)
@@ -238,6 +238,7 @@ def build_record(
     *,
     full_capture: bool = False,
     scrub_patterns: Optional[List[str]] = None,
+    mask: Any = None,
 ) -> Dict[str, Any]:
     """Build a single cloud telemetry record from a finding + its event.
 
@@ -260,7 +261,11 @@ def build_record(
     # in full mode the raw title is kept (full capture already ships raw data),
     # but secret-shaped substrings are still scrubbed as defense-in-depth.
     raw_title = finding.get("title")
-    title = _safe_title(raw_title, scrubbers) if not full_capture else scrub(raw_title, scrubbers) if isinstance(raw_title, str) else raw_title
+    # ``mask`` first, and before any cut below: half a value matches nothing.
+    def clean(text: str) -> str:
+        return scrub(mask(text) if mask is not None else text, scrubbers)
+
+    title = _safe_title(raw_title, scrubbers, mask) if not full_capture else clean(raw_title) if isinstance(raw_title, str) else raw_title
 
     record: Dict[str, Any] = {
         "schema": SCHEMA,
@@ -422,28 +427,28 @@ def build_record(
         # What the rule matched is the user's text: full capture only. Its own
         # field, so an oversized detail cannot take it down with it.
         if full_capture and finding.get("matchedText"):
-            record["matched_text"] = scrub(str(finding["matchedText"]), scrubbers)[:_capture.MATCHED_TEXT_MAX]
+            record["matched_text"] = clean(str(finding["matchedText"]))[:_capture.MATCHED_TEXT_MAX]
 
     if full_capture:
         if finding.get("destHost"):
-            record["dest_host"] = scrub(str(finding.get("destHost")), scrubbers)
+            record["dest_host"] = clean(str(finding.get("destHost")))
         if isinstance(_prov, dict) and _prov.get("ref"):
-            record["provenance_ref"] = scrub(str(_prov.get("ref")), scrubbers)
+            record["provenance_ref"] = clean(str(_prov.get("ref")))
         detail: Dict[str, Any] = {}
         ev = finding.get("evidence")
         if isinstance(ev, str) and ev:
-            detail["evidence"] = scrub(ev, scrubbers)
+            detail["evidence"] = clean(ev)
         elif isinstance(ev, dict) and isinstance(ev.get("path"), str) and ev["path"]:
             # Structured evidence (memory-integrity findings) has no command;
             # the file path is what the console shows instead.
-            detail["path"] = scrub(ev["path"], scrubbers)
+            detail["path"] = clean(ev["path"])
         # Image bytes never leave the device: the console reads "[image: png,
         # 84 KB]", and a screenshot no longer pushes the whole detail past the
         # server's 16 KB cap (it drops oversized detail outright).
         for fld in _SENSITIVE_EVENT_FIELDS:
             val = event.get(fld)
             if isinstance(val, str) and val:
-                detail[fld] = scrub(strip_images(val, keep=False)[0], scrubbers)
+                detail[fld] = clean(strip_images(val, keep=False)[0])
         if detail:
             record["detail"] = detail
 
@@ -456,7 +461,7 @@ def build_record(
         for key in ("arguments", "result"):
             val = _payload.get(key)
             if isinstance(val, str) and val:
-                detail[key] = scrub(strip_images(val, keep=False)[0][:LOG_PAYLOAD_MAX], scrubbers)
+                detail[key] = clean(strip_images(val, keep=False)[0])[:LOG_PAYLOAD_MAX]
         record["redacted"] = False
 
     return record

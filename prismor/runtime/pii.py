@@ -17,6 +17,7 @@ never written to a finding, a warning, or a log line.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import ipaddress
 import re
@@ -139,6 +140,35 @@ _SYNTHETIC_IBAN = frozenset({
 })
 
 RULE_ID = "pii-ner"
+
+# settings.pii.custom_patterns: identifiers only the organization knows about
+# (badge, patient or account numbers). Both limits bound what one signed policy
+# can cost on every call.
+MAX_CUSTOM_PATTERNS = 100
+MAX_CUSTOM_REGEX = 500
+_CUSTOM_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]{0,39}")
+# A repeated group that itself holds a repeat, `(a+)+`: Python's `re` has no
+# timeout, and one such pattern can hang every call on every device.
+# ponytail: a textual check, one group deep; swap in an RE2 engine if orgs need more.
+_NESTED_REPEAT_RE = re.compile(
+    r"\((?:[^()\\]|\\.)*(?:[+*]|,\})(?:[^()\\]|\\.)*\)(?:[+*]|\{\d*,)")
+
+
+def custom_pattern_error(name: str, regex: str) -> str:
+    """Why this custom pattern is refused, or an empty string."""
+    if not _CUSTOM_NAME_RE.fullmatch(name):
+        return "name must be letters, digits and underscores, 40 at most"
+    if not regex or len(regex) > MAX_CUSTOM_REGEX:
+        return f"regex must be 1 to {MAX_CUSTOM_REGEX} characters"
+    if _NESTED_REPEAT_RE.search(regex):
+        return "regex repeats a group that already repeats, which can hang"
+    try:
+        compiled = re.compile(regex)
+    except (re.error, OverflowError, RecursionError) as exc:
+        return f"regex does not compile: {exc}"
+    if compiled.search(""):
+        return "regex matches empty text"
+    return ""
 _MAX_EVIDENCE_ENTITIES = 8
 # Longer than any name or identifier, so one cut at a window edge is whole in the next.
 _CHUNK_OVERLAP = 200
@@ -180,7 +210,7 @@ class PiiResult:
     latency_ms: float = 0.0
 
 
-@dataclass
+@dataclass(frozen=True)
 class PiiSettings:
     """Resolved ``settings.pii``. Defaults match ``default_policy.yaml``."""
 
@@ -198,6 +228,10 @@ class PiiSettings:
     # Values never reported or masked (case-insensitive), e.g. product names
     # spaCy tags as PERSON or LOCATION: "Django", "Jira", "Claude".
     allow_list: Tuple[str, ...] = ()
+    # (NAME, regex) pairs. They run beside either backend.
+    custom_patterns: Tuple[Tuple[str, str], ...] = ()
+    # Which policy layer set the stanza. "remote" is the signed org policy.
+    source: str = "default"
     errors: Tuple[str, ...] = field(default_factory=tuple)
 
     def as_dict(self) -> Dict[str, Any]:
@@ -214,14 +248,26 @@ class PiiSettings:
             "max_chars": self.max_chars,
             "fields": list(self.fields),
             "allow_list": list(self.allow_list),
+            "custom_patterns": [{"name": n, "regex": r} for n, r in self.custom_patterns],
         }
 
+    def masks_model_input(self, local_enforce: bool) -> bool:
+        """Whether text on its way to a model provider must be masked.
+
+        ``block`` masks too: a proxy or a post-tool hook cannot refuse without
+        refusing every later turn, since the client resends the whole history.
+        The signed org policy decides on its own; a local policy also needs the
+        surface itself to be in enforce.
+        """
+        return (self.enabled and self.mode == "enforce" and self.action in ("redact", "block")
+                and (local_enforce or self.source == "remote"))
+
     @classmethod
-    def from_mapping(cls, raw: Any) -> "PiiSettings":
+    def from_mapping(cls, raw: Any, source: str = "default") -> "PiiSettings":
         if raw is None:
-            return cls()
+            return cls(source=source)
         if not isinstance(raw, dict):
-            return cls(errors=("settings.pii must be a map",))
+            return cls(source=source, errors=("settings.pii must be a map",))
         errors: List[str] = []
         enabled = raw.get("enabled", False)
         if not isinstance(enabled, bool):
@@ -307,6 +353,24 @@ class PiiSettings:
             errors.append("settings.pii.allow_list must be a list of strings")
             allow = []
 
+        custom_raw = raw.get("custom_patterns") or []
+        custom: List[Tuple[str, str]] = []
+        if not isinstance(custom_raw, (list, tuple)):
+            errors.append("settings.pii.custom_patterns must be a list of {name, regex}")
+            custom_raw = []
+        if len(custom_raw) > MAX_CUSTOM_PATTERNS:
+            errors.append(f"settings.pii.custom_patterns: only the first {MAX_CUSTOM_PATTERNS} are used")
+        # One bad entry is skipped and named. It must not switch off the rest.
+        for i, entry in enumerate(custom_raw[:MAX_CUSTOM_PATTERNS]):
+            entry = entry if isinstance(entry, dict) else {}
+            name = str(entry.get("name") or "").strip().upper()
+            regex = str(entry.get("regex") or "")
+            problem = custom_pattern_error(name, regex)
+            if problem:
+                errors.append(f"settings.pii.custom_patterns[{i}]: {problem}")
+            elif (name, regex) not in custom:
+                custom.append((name, regex))
+
         return cls(
             enabled=bool(enabled),
             backend=backend,
@@ -320,6 +384,8 @@ class PiiSettings:
             max_chars=max_chars_i,
             fields=parsed_fields,
             allow_list=tuple(v.strip() for v in allow if v.strip()),
+            custom_patterns=tuple(custom),
+            source=source,
             errors=tuple(errors),
         )
 
@@ -538,6 +604,25 @@ def resolve_overlaps(hits: Sequence[PiiHit]) -> List[PiiHit]:
     return kept
 
 
+def _merge_overlaps(text: str, hits: Sequence[PiiHit]) -> List[PiiHit]:
+    """Join overlapping spans into one, labelled by the best-scoring hit.
+
+    Dropping the loser is not enough once patterns are free-form: a custom
+    pattern for a company domain would win over the email holding it, and the
+    local part would stay readable.
+    """
+    out: List[PiiHit] = []
+    for hit in sorted(hits, key=lambda h: (h.start, -h.end)):
+        if out and hit.start < out[-1].end:
+            last = out[-1]
+            best = max(last, hit, key=lambda h: (h.score, h.end - h.start))
+            end = max(last.end, hit.end)
+            out[-1] = PiiHit(best.entity, best.score, last.start, end, text[last.start:end])
+        else:
+            out.append(hit)
+    return out
+
+
 def _append_unique(hits: List[PiiHit], hit: PiiHit) -> None:
     for prev in hits:
         if prev.entity == hit.entity and prev.start == hit.start and prev.end == hit.end:
@@ -692,9 +777,15 @@ def detect(text: str, settings: PiiSettings) -> PiiResult:
                     for h in found if h.value.strip().lower() not in allowed)
         if offset + settings.max_chars >= len(text):
             break
+    # Over the whole text, not per window: a pattern may match more than the
+    # overlap. No fixture filter either: the org wrote exactly what it means.
+    for name, regex in settings.custom_patterns:
+        hits.extend(PiiHit(name, 1.0, m.start(), m.end(), m.group(0))
+                    for m in re.finditer(regex, text)
+                    if m.end() > m.start() and m.group(0).strip().lower() not in allowed)
 
     return PiiResult(
-        hits=tuple(resolve_overlaps(hits)),
+        hits=tuple(_merge_overlaps(text, hits)),
         backend=backend,
         requested_backend=requested,
         fallback_reason=fallback,
@@ -722,6 +813,11 @@ def _local_token(value: str, entity: str, style: str) -> str:
         # is the style to use for SSN, NHS and phone numbers.
         return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
     return "•" * max(len(value), 1)
+
+
+def mask_token(hit: PiiHit, settings: PiiSettings) -> str:
+    """What ``hit`` reads as once masked under these settings."""
+    return _local_token(hit.value, hit.entity, settings.mask_style)
 
 
 def _anonymize_local(text: str, hits: Sequence[PiiHit], style: str) -> str:
@@ -818,6 +914,53 @@ def redact_text(text: str, settings: PiiSettings, *, prefer_presidio: bool = Tru
     if not result.hits:
         return text
     return anonymize(text, result.hits, settings.mask_style, prefer_presidio=prefer_presidio)
+
+
+# A client resends its whole history on every turn, so the same strings come back
+# again and again. Held in this process's memory only.
+_detect_cached = functools.lru_cache(maxsize=1024)(detect)
+
+
+def _masked(text: str, settings: PiiSettings) -> str:
+    from prismor.runtime.inline_images import is_image
+    if not text.strip() or is_image(text):
+        return text
+    hits = _detect_cached(text, settings).hits
+    return anonymize(text, hits, settings.mask_style) if hits else text
+
+
+#: Keys whose value the provider or client matches exactly. A digit pattern
+#: rewriting one breaks the request, and none holds prose.
+_OPAQUE_KEYS = frozenset({
+    "id", "type", "role", "model", "name", "call_id", "tool_use_id", "tool_call_id", "toolUseId",
+    "item_id", "previous_response_id", "file_id", "signature", "thoughtSignature",
+    "thought_signature", "encrypted_content", "media_type", "mimeType", "file_data", "bytes",
+    "filePath", "status", "finish_reason", "stop_reason",
+})
+
+
+def mask_tree(node: Any, settings: PiiSettings, content: bool = False) -> Any:
+    """A copy of a request body or tool result with the PII in it masked.
+
+    ``content`` is set once inside a tool call's own arguments or result object:
+    there ``id`` and ``name`` are data, and may well be somebody's.
+    """
+    if isinstance(node, str):
+        return _masked(node, settings)
+    if isinstance(node, list):
+        return [mask_tree(v, settings, content) for v in node]
+    if not isinstance(node, dict):
+        return node
+    if not content and node.get("signature") and "thinking" in node:
+        return node     # signed by the provider, which wrote it; a changed byte is a 400
+    out: Dict[Any, Any] = {}
+    for key, value in node.items():
+        inner = content or (key in ("input", "args", "arguments", "response", "json")
+                            and isinstance(value, dict))
+        opaque = not content and isinstance(value, str) and (
+            key in _OPAQUE_KEYS or (key == "data" and node.get("type") != "text"))
+        out[key] = value if opaque else mask_tree(value, settings, inner)
+    return out
 
 
 # ── findings ─────────────────────────────────────────────────────────────────
@@ -945,6 +1088,18 @@ def screen_event(
         or event.get("_pii_done")
     ):
         return []
+    if event.get("type") == "memory" and settings.mode == "enforce":
+        # An instruction file is scanned along with a session's first prompt.
+        # Stopping that prompt would stop every prompt in the repo, and nobody
+        # can rephrase a CLAUDE.md out of it: record the hit instead.
+        settings = replace(settings, mode="observe")
+    elif settings.action == "redact" and event.get("type") in ("shell", "file_read", "file_write"):
+        # These run on this machine. With a mask in it a command fails and a file
+        # is saved wrong, so the call runs as written and the hit is recorded.
+        # What comes back is masked before the model reads it.
+        from prismor.runtime.policy_engine import _is_pre_action_event
+        if _is_pre_action_event(event):
+            settings = replace(settings, mode="observe")
     chunks: List[str] = []
     for name in settings.fields:
         value = field_values.get(name) or ""
@@ -997,4 +1152,9 @@ def screen_event(
         subject=subject,
         suppressed_by=suppressed,
     )
+    if finding and event.get("type") == "prompt" and finding["mode"] == "enforce":
+        finding["remediation"] = (
+            "Remove the personal data from the prompt and send it again. A hook can stop a "
+            "prompt but not rewrite it. The value was not stored."
+        )
     return [finding] if finding else []

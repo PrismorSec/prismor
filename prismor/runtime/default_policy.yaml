@@ -397,6 +397,7 @@ settings:
     action: observe          # observe | redact | block
     mode: observe            # observe | enforce. redact/block act only in enforce
     mask_style: mask         # mask (•) | replace (<ENTITY>) | hash | redact ([REDACTED])
+    custom_patterns: []      # your own identifiers: [{name: EMPLOYEE_ID, regex: 'EMP-\d{6}'}]
     max_chars: 4000          # scan at most this many characters of each field
     entities:
       - PERSON               # spaCy NER; regex fallback cannot do these three

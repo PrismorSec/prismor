@@ -47,14 +47,17 @@ same split as every other rule:
 |---|---|---|
 | `observe` | either | a finding is recorded, the call is unchanged |
 | `redact` | `observe` | a finding is recorded, the call is unchanged |
-| `redact` | `enforce` | the value is masked, then the call continues |
+| `redact` | `enforce` | the value is masked before the model reads it; shell commands and file reads and writes run as written |
 | `block` | `observe` | a finding is recorded, the call is unchanged |
 | `block` | `enforce` | a pre-action call is refused; a gateway tool result is withheld |
 
 Start with `observe`. `block` refuses any pre-action call whose text contains
-a hit, including an `echo` of a name. `redact` rewrites the text in place
-(`transform: pii_ner_redact` on tool input, and the shared result redactor on
-tool output).
+a hit, including an `echo` of a name. `redact` masks tool output and requests to
+the provider. It leaves the agent's shell commands and file reads and writes
+alone, since they run on the machine that already holds the data: a command with
+a mask in it fails, and a file is saved wrong. The hit is recorded. A call to
+another service, such as an MCP tool, is still masked
+(`transform: pii_ner_redact`).
 
 Check a string without running it:
 
@@ -107,6 +110,7 @@ settings:
     entities: [PERSON, EMAIL_ADDRESS, PHONE_NUMBER, UK_NHS]
     fields: [prompt, response, content, stdout, stderr, command, mcp_args, outbound_payload, typed_text]
     allow_list: []             # values never reported, case-insensitive
+    custom_patterns: []        # your own identifiers, see below
 ```
 
 The spaCy models tag ordinary developer words as people or places. On coding
@@ -138,6 +142,67 @@ guessed from it. Use `mask` or `replace` for those.
 A longer field is scanned in overlapping windows of that size, so the whole
 field is checked and masked; cost grows with the length of the text.
 
+### Your own patterns
+
+`custom_patterns` finds identifiers only your organization knows about, such as
+badge, patient or account numbers. They run beside either backend.
+
+```yaml
+    custom_patterns:
+      - name: EMPLOYEE_ID        # what a hit is reported and masked as
+        regex: 'EMP-\d{6}'
+      - name: PATIENT_NO
+        regex: '(?i)pt-\d{8}'
+```
+
+Patterns are Python regular expressions, at most 100 of them and 500 characters
+each. One that does not compile, matches empty text, or repeats a group that
+already repeats (`(a+)+`, which can hang) is skipped with a warning; the others
+still run. Every device gets the list in plain text, so write the shape of a
+value and never a real one.
+
+## Turn it on for every laptop
+
+In the console, open **Secrets & PII**, choose the entity types, add your own
+patterns, set "On a hit" and "Enforce", and publish. The setting goes into the
+signed org policy. An enrolled device checks for a new version every 30 seconds
+while it is in use. Detection runs on the device: the values found are not sent
+to Prismor in a finding, only the entity names. If your organization turned on
+full capture, the text in it is masked first. So is text an LLM judge reads.
+Hosted evaluation is different: it does the detection itself, so it receives the
+event as it is.
+
+- The org's setting replaces the local one. A project's `allow_list`, `entities`
+  or `enabled: false` has no effect on it.
+- It applies when a hook or the proxy was started in observe. An admin who puts
+  one device in observe turns it off there.
+- A workspace that org policy does not cover (a personal repo, when the org
+  claims repos by pattern) stays uncovered.
+
+What reaches the model provider depends on how the agent is connected:
+
+| | Claude Code hooks | `prismor proxy` |
+|---|---|---|
+| Typed prompt | stopped, with the entity names | masked |
+| File reads, command, search and MCP output | masked | masked |
+| `@file` mentions, `CLAUDE.md`, system prompt, earlier turns | **not covered** | masked |
+| Images, PDFs and other binary uploads | not covered | not covered |
+
+Other coding agents do not let a hook rewrite tool output, so for them only the
+proxy covers it. The console setting does not start the proxy or point an agent
+at it: see [The LLM proxy](llm-proxy.md).
+
+Under `block`, the proxy masks and sends the request on. The client resends the
+whole conversation every turn, so refusing once would refuse every turn after it.
+If the proxy cannot read a body to check it, it does not send it.
+
+The agent only ever sees the mask. A `Write` or `Edit` that would save the mask
+over the real value is refused, in Claude Code's hooks and on a local proxy. A
+shell command that rewrites a whole file is not caught.
+
+`redact` does not stop a command that sends personal data somewhere, such as a
+`curl` upload. Use `block`, or an egress allowlist, for that.
+
 `backend: regex` never imports Presidio. Use it where you want the structured
 entities without a model. `PERSON`, `LOCATION` and `MEDICAL_LICENSE` stay
 unsupported.
@@ -166,9 +231,9 @@ Surfaces that already pass their policy engine into the shared redactor mask
 tool output when `action` is `redact` and `mode` is `enforce`: the MCP
 gateway, the LLM proxy, `POST /v1/redact`, and framework adapters that pass
 `engine=`. The gateway scans once while it masks, and does not run the model
-again on the masked text. On Claude Code the hook masks tool output the same way, except for the
-file tools (Read, Edit, Write). Hooks that cannot rewrite tool output can still
-refuse the call (`block`) or rewrite tool input (`redact` via `pii_ner_redact`). `prismor pause` suspends this pass with the rest of policy.
+again on the masked text. On Claude Code the hook masks tool output the same way, file reads
+included. Hooks that cannot rewrite tool output can still refuse the call
+(`block`). `prismor pause` suspends this pass with the rest of policy.
 Cloak masking keeps running.
 
 ## Latency
