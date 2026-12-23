@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from prismor.runtime.agent_accounts import account_homes
 from prismor.runtime.contract import _MEMORY_BASENAMES, _MEMORY_GLOBS, _is_pre_action  # noqa: F401  (re-exported)
 from prismor.runtime.instruction_text import _INVISIBLE_CONTROL_RE, strip_prismor_managed  # noqa: F401  (re-exported)
 from prismor.runtime.store import append_session_event, prismor_home
@@ -170,15 +171,113 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
             # override, default ~/.codex) even when scope == "project" (hooks.json
             # itself is correctly scoped).
             codex_home = _codex_home()
-            _ensure_codex_hooks_feature_enabled(codex_home / "config.toml")
             # Installing is the person's consent to these hooks; without the
             # trust record Codex would skip every one of them silently.
             try:
+                _ensure_codex_hooks_feature_enabled(codex_home / "config.toml")
                 trust_codex_hooks(config_path, command, codex_home)
             except Exception as exc:
-                sys.stderr.write(f"[prismor] could not record Codex hook trust: {exc}\n")
+                sys.stderr.write(f"[prismor] could not turn on or trust the hooks in {codex_home / 'config.toml'}: {exc}\n")
+        if scope not in ("project", "system") and current_agent in _ACCOUNT_FILES:
+            results[-1].update(_install_into_accounts(current_agent, command, workspace, mode))
     _record_installs(results, scope, workspace, installed=True)
     return results
+
+
+# Agents that can run several accounts, each from its own config folder (see
+# agent_accounts), and the file in that folder that holds the hooks.
+_ACCOUNT_FILES = {"claude": "settings.json", "codex": "hooks.json"}
+
+
+def _install_into_accounts(agent: str, command: str, workspace: Path, mode: str) -> Dict[str, List[str]]:
+    """Add the global hook to every other account folder, next to whatever hooks
+    that account has. One unreadable folder must not undo the main install, so
+    problems are returned rather than raised."""
+    main = _config_path(agent, "global", workspace).resolve()
+    done: List[str] = []
+    errors: List[str] = []
+    for home in account_homes(agent):
+        path = home / _ACCOUNT_FILES[agent]
+        try:
+            if agent == "codex":
+                _link_shared_codex_files(home)
+            if path.resolve() != main:  # a linked file already has the hook
+                config, _ = _strip_for_agent(agent, _read_json(path), "hook-dispatch")
+                if agent == "claude":
+                    config = _merge_claude(config, command, workspace, pin_workspace=False, mode=mode)
+                else:
+                    config = _merge_codex(config, command)
+                path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+                if agent == "claude":
+                    from prismor.runtime import cloaking
+                    if (cloaking.status(workspace=workspace, scope="user")["installed"] and not
+                            cloaking.status(workspace=workspace, scope="user", config_path=path)["installed"]):
+                        cloaking.install(workspace=workspace, scope="user", config_path=path)
+            if agent == "codex":
+                _ensure_codex_hooks_feature_enabled(home / "config.toml")
+                trust_codex_hooks(path, command, home)
+            done.append(str(path))
+        except Exception as exc:
+            errors.append(f"{path}: {exc}")
+    return {"accountPaths": done, "accountErrors": errors}
+
+
+def _link_shared_codex_files(home: Path) -> None:
+    """T3 Code builds a second Codex account from links into a shared home, and
+    will not start it if a shared file is a regular file there. Link the two we
+    write when they are missing (they were not in the shared home when T3 built
+    the folder), so the writes below land in the shared home."""
+    sessions = home / "sessions"
+    if not sessions.is_symlink():
+        return
+    shared = sessions.resolve().parent
+    for name in ("hooks.json", "config.toml"):
+        if not os.path.lexists(home / name):
+            (home / name).symlink_to(shared / name)
+
+
+def account_gaps(workspace: Path) -> List[Dict[str, str]]:
+    """Account folders the global hook does not cover: ``{agent, home, problem, fix}``.
+
+    Only for an agent that has the global hook. A machine-wide (system) install
+    applies whatever folder the agent runs from, so it leaves no gap.
+    """
+    gaps: List[Dict[str, str]] = []
+    for agent, name in _ACCOUNT_FILES.items():
+        if not hook_installed(agent, "global", workspace) or hook_installed(agent, "system", workspace):
+            continue
+        mode = hook_mode(agent, "global", workspace)
+        fix = (f"prismor install-hooks --agent {agent} --scope global --mode "
+               f"{mode if mode in ('observe', 'enforce') else 'enforce'}")
+        cloaked = False
+        if agent == "claude":
+            from prismor.runtime import cloaking
+            cloaked = cloaking.status(workspace=workspace, scope="user")["installed"]
+        for home in account_homes(agent):
+            path = home / name
+            try:
+                text = path.read_text(encoding="utf-8-sig")
+            except (OSError, ValueError):
+                text = ""
+            problem = ""
+            this_fix = fix
+            if "hook-dispatch" not in text:
+                problem = "no Prismor hook, so sessions on this account are not screened"
+            elif agent == "codex":
+                state = _codex_trust_state(home / "config.toml")
+                # Pinned off for the whole machine: a reinstall cannot change that,
+                # and hook_health reports it on the main hook.
+                if _codex_hooks_pinned() is not False and not _codex_hooks_feature_on(home):
+                    problem = "Codex hooks are turned off for this account, so it is not screened"
+                elif any((state.get(key) or {}).get("trusted_hash") != digest for _, key, digest
+                         in _codex_entries(_codex_key_path(path), lambda c: "hook-dispatch" in c)):
+                    problem = "Codex has not trusted the Prismor hook for this account, so it skips it"
+            elif cloaked and not cloaking.status(workspace=workspace, scope="user", config_path=path)["installed"]:
+                problem = "no cloaking hooks, so secrets are not protected on this account"
+                this_fix = "prismor cloak install --scope user"
+            if problem:
+                gaps.append({"agent": agent, "home": str(home), "problem": problem, "fix": this_fix})
+    return gaps
 
 
 # Agents whose hook is a generated plugin module (the dispatcher command is a
@@ -233,6 +332,13 @@ def codex_hook_hash(event: str, matcher: Optional[str], handler: Dict[str, Any])
     return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def _codex_key_path(hooks_json: Path) -> Path:
+    """The path Codex puts in the trust key. It resolves the folder but not the
+    file: a hooks.json linked from another folder is keyed by the link, so the
+    target's trust record does not count for it."""
+    return hooks_json.parent.resolve() / hooks_json.name
+
+
 def _codex_entries(path: Path, wanted) -> List[Tuple[str, str, str]]:
     """(event label, trust key, expected hash) for each handler in a Codex
     hooks.json whose command satisfies ``wanted``."""
@@ -265,7 +371,7 @@ def trust_codex_hooks(hooks_json: Path, command: str, codex_home: Optional[Path]
     command is exactly ``command``, so a hooks file someone else put in a repo is
     never approved on their behalf. Returns how many records were written."""
     config_toml = (codex_home or _codex_home()) / "config.toml"
-    entries = _codex_entries(hooks_json.resolve(), lambda c: c == command)
+    entries = _codex_entries(_codex_key_path(hooks_json), lambda c: c == command)
     state = _codex_trust_state(config_toml)
     todo = [(k, h) for _, k, h in entries if (state.get(k) or {}).get("trusted_hash") != h]
     if not todo:
@@ -305,8 +411,8 @@ def codex_hook_trust(workspace: Path, codex_home: Optional[Path] = None) -> Dict
     """
     home = codex_home or _codex_home()
     candidates = {
-        "project": (workspace / ".codex" / "hooks.json").resolve(),
-        "global": (home / "hooks.json").resolve(),
+        "project": _codex_key_path(workspace / ".codex" / "hooks.json"),
+        "global": _codex_key_path(home / "hooks.json"),
     }
     state = _codex_trust_state(home / "config.toml")
     scopes: Dict[str, List[str]] = {}
@@ -609,6 +715,11 @@ def hook_health(workspace: Path, *, self_test: bool = False) -> List[Dict[str, A
             if stale and not wired & stale:
                 row["stale_events"] = sorted(stale)
             results.append(row)
+    # Not "configured": these rows report a folder the hook is missing from.
+    for gap in account_gaps(workspace):
+        results.append({"agent": gap["agent"], "scope": "global", "state": "warn", "mode": None,
+                        "configured": False,
+                        "detail": f"account folder {gap['home']}: {gap['problem']}. Fix: {gap['fix']}"})
     return results
 
 
@@ -726,16 +837,30 @@ def ensure_global_coverage(*, repo_root: Path, workspace: Path, mode: str = "obs
             repaired.append("codex")
     except Exception:
         pass
+    # An account folder added since the install has no hook, and nothing on that
+    # account can report it. Reinstalling keeps the mode the main hook runs in.
+    try:
+        for agent in sorted({g["agent"] for g in account_gaps(workspace)} - set(repaired)):
+            if _hook_is_foreign(agent, "global", workspace):
+                continue
+            current = hook_mode(agent, "global", workspace)
+            done = install_hooks(repo_root=repo_root, workspace=workspace, agent=agent, scope="global",
+                                 mode=current if current in ("observe", "enforce") else mode)
+            if not done[0].get("accountErrors"):
+                repaired.append(agent)
+    except Exception:
+        pass
     return repaired
 
 
-def _codex_hooks_feature_on() -> bool:
+def _codex_hooks_feature_on(home: Optional[Path] = None) -> bool:
     """Whether Codex will run hooks: ``[features] hooks`` in the machine's
-    requirements.toml when it sets one, else in the user's config.toml."""
+    requirements.toml when it sets one, else in the config.toml of ``home``
+    (default: the user's Codex home)."""
     pinned = _codex_hooks_pinned()
     if pinned is not None:
         return pinned
-    features = _codex_features(_codex_home() / "config.toml")
+    features = _codex_features((home or _codex_home()) / "config.toml")
     return features.get("hooks") is True or features.get("codex_hooks") is True
 
 
@@ -825,12 +950,17 @@ def _ensure_codex_hooks_feature_enabled(config_toml_path: Path) -> None:
             r"^(\s*)codex_hooks(\s*=\s*true\s*)$", r"\1hooks\2", text, flags=re.MULTILINE
         )
     elif re.search(r"^\[features\]\s*$", text, re.MULTILINE):
+        # An existing `hooks = false` has to go: a second `hooks` key is a TOML
+        # error, and Codex would then reject the whole file.
+        text = re.sub(r"^(\[features\]\s*?\n(?:(?!\s*\[).*\n)*?)[ \t]*(?:codex_)?hooks\s*=\s*false[^\n]*(?:\n|\Z)",
+                      r"\1", text, count=1, flags=re.MULTILINE)
         text = re.sub(r"^\[features\]\s*$", "[features]\nhooks = true", text, count=1, flags=re.MULTILINE)
     else:
         if not text.endswith("\n"):
             text += "\n"
         text += "\n[features]\nhooks = true\n"
 
+    _toml_loads(text)  # never leave Codex a config it can't parse
     config_toml_path.write_text(text, encoding="utf-8")
 
 
@@ -925,6 +1055,17 @@ def uninstall_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str)
             config, removed = _strip_for_agent(current_agent, config, marker)
             if removed:
                 config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        account_errors: List[str] = []
+        if scope not in ("project", "system") and current_agent in _ACCOUNT_FILES:
+            for home in account_homes(current_agent):
+                path = home / _ACCOUNT_FILES[current_agent]
+                try:
+                    config, found = _strip_for_agent(current_agent, _read_json(path), "hook-dispatch")
+                    if found:
+                        path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+                        removed = True
+                except Exception as exc:
+                    account_errors.append(f"{path}: {exc}")
         # Claude Code also installs separate cloaking hooks (decloak.sh,
         # recloak-mcp.sh, userprompt-guard.sh). The detection-hook strip
         # above only removes entries that reference cli.py, so cloaking
@@ -951,6 +1092,7 @@ def uninstall_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str)
             "configPath": str(config_path),
             "removed": removed,
             "cloakRemoved": cloak_removed,
+            "accountErrors": account_errors,
         }
         if remaining_entries:
             entry["remainingEntries"] = remaining_entries

@@ -270,6 +270,7 @@ def install(
     enable_env_guard: bool = True,
     enable_sweep_on_stop: bool = False,
     enable_exec_wrap: bool = False,
+    config_path: Path | None = None,
 ) -> Dict[str, Any]:
     """Install the cloaking hooks into ``settings.json``.
 
@@ -298,6 +299,8 @@ def install(
             is scrubbed at execution time and calls without placeholders are
             not rewritten (auto mode refuses some rewritten calls). Off by
             default: the prefix fronts every hook and MCP server start too.
+        config_path: Write to this settings.json instead (one extra account
+            folder). A user-scope install without it covers every account.
 
     Returns:
         Dict with ``configPath``, ``hooksInstalled`` (list of event names),
@@ -314,7 +317,7 @@ def install(
     except PermissionError:
         pass
 
-    path = _claude_settings_path(workspace, scope)
+    path = config_path or _claude_settings_path(workspace, scope)
     config = _read_json(path)
     hooks = dict(config.get("hooks", {}))
 
@@ -409,6 +412,17 @@ def install(
 
     if scope == "project":
         _inject_claude_md(workspace)
+    elif config_path is None:
+        for extra in _account_settings(path):
+            # No exec wrap there: Bash calls are rewritten instead, which scrubs the same.
+            try:
+                install(workspace=workspace, scope=scope, config_path=extra,
+                        enable_userprompt_guard=enable_userprompt_guard,
+                        enable_secret_guard=enable_secret_guard, enable_read_guard=enable_read_guard,
+                        enable_env_guard=enable_env_guard, enable_sweep_on_stop=enable_sweep_on_stop)
+                installed.append(f"same hooks in {extra}")
+            except (OSError, ValueError, AttributeError) as exc:
+                installed.append(f"NOT installed in {extra}: {exc}")
 
     try:
         from prismor.runtime import hook_drift
@@ -423,14 +437,29 @@ def install(
     }
 
 
-def uninstall(*, workspace: Path, scope: str = "project") -> Dict[str, Any]:
+def _account_settings(main: Path) -> List[Path]:
+    """settings.json in every other Claude account folder. One linked to
+    ``main`` already has whatever main has."""
+    from prismor.runtime.agent_accounts import account_homes
+    paths = [home / "settings.json" for home in account_homes("claude")]
+    return [p for p in paths if p.resolve() != main.resolve()]
+
+
+def uninstall(*, workspace: Path, scope: str = "project", config_path: Path | None = None) -> Dict[str, Any]:
     """Remove cloaking hooks from ``settings.json``.
 
     Only entries whose command path contains ``_MARKER`` are stripped. Any
     other Prismor or user hooks in the file are left untouched.
     """
-    path = _claude_settings_path(workspace, scope)
-    prefix_removed = _uninstall_shell_prefix(workspace, scope)
+    path = config_path or _claude_settings_path(workspace, scope)
+    prefix_removed = False
+    if config_path is None:
+        prefix_removed = _uninstall_shell_prefix(workspace, scope)
+        for extra in _account_settings(path) if scope != "project" else []:
+            try:
+                prefix_removed |= uninstall(workspace=workspace, scope=scope, config_path=extra)["removed"]
+            except (OSError, ValueError, AttributeError):
+                pass  # an unreadable account folder must not keep the main hooks in place
     if not path.exists():
         return {"configPath": str(path), "removed": prefix_removed}
 
@@ -521,9 +550,9 @@ def precheck(tool: str, tool_input: Dict[str, Any], *, workspace: Path, cwd: str
     return ""
 
 
-def status(*, workspace: Path, scope: str = "project") -> Dict[str, Any]:
+def status(*, workspace: Path, scope: str = "project", config_path: Path | None = None) -> Dict[str, Any]:
     """Report installation state of cloaking hooks."""
-    path = _claude_settings_path(workspace, scope)
+    path = config_path or _claude_settings_path(workspace, scope)
     result: Dict[str, Any] = {
         "configPath": str(path),
         "installed": False,

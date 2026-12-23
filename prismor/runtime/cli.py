@@ -2130,6 +2130,10 @@ def _cmd_install_hooks(args: argparse.Namespace, workspace: Path, repo_root: Pat
             print(f"Wrote {item['agent']} hooks at {item['configPath']}, but they are NOT active: {item['loadWarning']}")
         else:
             print(f"Installed {item['agent']} hooks at {item['configPath']}")
+        for path in item.get("accountPaths") or []:
+            print(f"  also for another account: {path}")
+        for problem in item.get("accountErrors") or []:
+            print(f"  NOT installed for another account: {problem}", file=sys.stderr)
     if getattr(args, "portable", False):
         print("Portable: the hook finds `prismor` at run time, so this file is safe to commit. "
               "Install prismor in the cloud environment's setup script.")
@@ -2180,6 +2184,8 @@ def _cmd_uninstall_hooks(args: argparse.Namespace, workspace: Path, repo_root: P
         else:
             print(f"\n  {_color('–', _DIM)} No Prismor hooks found for {_color(item['agent'], _BOLD)}")
             print(f"    {_color(path, _DIM)}")
+        for problem in item.get("accountErrors") or []:
+            print(f"    {_color('Not removed for another account:', _YELLOW)} {problem}")
         remaining = item.get("remainingEntries") or []
         if remaining:
             print(f"    {_color('Note:', _YELLOW)} Non-hook Prismor entries still remain in {path}:")
