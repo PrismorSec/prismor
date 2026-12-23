@@ -35,11 +35,15 @@ _SURFACE_LABEL = {"hook-config": "native hooks", "sdk": "plugin", "mcp": "MCP pr
 
 _STATUS_BADGE = {"shipped": "✅", "roadmap": "🟡", "sweep-only": "—"}
 
+# We ship an adapter, but the agent never runs the hooks it installs (see the
+# entry's notes). status stays "shipped": it also decides what setup can install.
+_INERT = {"continue"}
+
 
 def _row(i: Integration) -> str:
-    badge = _STATUS_BADGE.get(i.status, i.status)
+    badge = "⚠️ hooks do not run" if i.id in _INERT else _STATUS_BADGE.get(i.status, i.status)
     surface = i.surface
-    blocking = "—" if i.blocking == "none" else f"`{i.blocking}`"
+    blocking = "—" if i.blocking == "none" or i.id in _INERT else f"`{i.blocking}`"
     event_types = ", ".join(f"`{t}`" for t in i.event_types) or "—"
     return f"| {i.name} | {i.kind} | {surface} | {badge} | {blocking} | {event_types} |"
 
@@ -80,7 +84,7 @@ def render_matrix() -> str:
 
     lines += [
         "",
-        "Legend: ✅ shipped · 🟡 roadmap · — sweep-only / not applicable. "
+        "Legend: ✅ shipped · ⚠️ adapter shipped, but the agent never runs it · 🟡 roadmap · — sweep-only / not applicable. "
         "Surfaces: `hook-config` (config-file hooks) · `sdk` (in-process adapter) · "
         "`mcp` (proxy) · `http` (eval-server sidecar) · `rules-only` (static guardrails) · "
         "`pass-through` (spawns other agents; no interception surface of its own). "
@@ -99,7 +103,7 @@ def render_readme() -> str:
     others = sorted((i for i in coding if i.status != "shipped"), key=lambda i: i.name.lower())
 
     def row(i: Integration) -> str:
-        blocks = "—" if i.blocking == "none" else "✅"
+        blocks = "—" if i.blocking == "none" or i.id in _INERT else "✅"
         mirror = "✅" if (i.mirror or {}).get("status") == "verified" else ""
         return (f"| {i.name} | {_SURFACE_LABEL.get(i.surface, i.surface)} | {blocks} "
                 f"| {mirror} |")

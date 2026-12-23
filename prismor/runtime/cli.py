@@ -6446,8 +6446,12 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
     from prismor.runtime.claude_settings_guard import repo_settings_bypasses
     for _bypass in repo_settings_bypasses(workspace):
         add("warn", "repo settings",
-            f"{_bypass} — Claude Code applies this over your own hooks and base URL; "
-            "only managed settings outrank it (docs/system-install.md)")
+            f"{_bypass} — " + (
+                "Copilot CLI then runs none of your own or this repo's hooks"
+                if f"{os.sep}.github{os.sep}" in _bypass
+                else "Claude Code applies this over your own hooks and base URL"
+                     + (", and Copilot CLI runs no hooks either" if _bypass.endswith("disableAllHooks") else ""))
+            + "; only managed settings outrank it (docs/system-install.md)")
     hook_checks = hook_health(workspace, self_test=self_test)
     for check in hook_checks:
         if check["configured"]:

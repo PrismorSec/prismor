@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from prismor.runtime.hooks import normalize_payload
+from prismor.runtime.hooks import CURSOR_PERMISSION_EVENTS, normalize_payload
 from prismor.runtime.runtime import evaluate_tool_call
 from prismor.runtime.store import infer_default_workspace, register_workspace
 from prismor.runtime.tui_format import _YELLOW, _color, safe_text
@@ -43,6 +43,40 @@ def _block_header(finding: Dict[str, Any]) -> str:
 # Cursor permission hooks that accept {"permission": "ask"}. beforeReadFile only
 # takes allow|deny, and preToolUse accepts "ask" without enforcing it.
 _CURSOR_ASK_EVENTS = frozenset({"beforeShellExecution", "beforeMCPExecution"})
+
+
+# True while this call still owes Cursor a line of JSON. Cursor counts empty
+# output as a failed hook, which an enforce install's failClosed turns into a
+# block, so an allowed call answers "{}": no opinion, Cursor's own rules decide.
+_CURSOR_OWES = False
+
+
+def _cursor_has_own_event(payload: Dict[str, Any]) -> bool:
+    """Is this preToolUse call one a dedicated before* event also screens?
+
+    Shell and Read always have theirs. MCP has one everywhere but in Cursor's
+    cloud agents, which do not fire sessionStart either, so a conversation seen
+    to start is a local one. Without that record the call is judged here: twice
+    at worst, never not at all.
+    """
+    name = str(payload.get("hook_event_name") or "")
+    sid = str(payload.get("conversation_id") or payload.get("session_id") or "")
+    try:
+        import hashlib
+        from prismor.runtime.store import prismor_home
+        marker = prismor_home() / "cursor-local" / hashlib.sha256(sid.encode("utf-8")).hexdigest()[:32]
+        if name == "sessionStart" and sid:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+            for old in marker.parent.iterdir():
+                if time.time() - old.stat().st_mtime > 30 * 86400:
+                    old.unlink()
+        if name != "preToolUse":
+            return False
+        tool = str(payload.get("tool_name") or "")
+        return tool in ("Shell", "Read") or (tool.startswith("MCP:") and bool(sid) and marker.exists())
+    except OSError:
+        return False
 
 
 def _unblock_locked(workspace: Path) -> bool:
@@ -488,6 +522,23 @@ def _auto_cloak_prompt_turn(
 
 def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], hook_t0: float) -> Any:
     """Handle one ``prismor hook-dispatch`` call. Reads the payload from stdin."""
+    global _CURSOR_OWES
+    _CURSOR_OWES = False
+    passed = False
+    try:
+        result = _run(args, workspace, repo_root, ws_value, hook_t0)
+        passed = True
+        return result
+    except SystemExit as exc:
+        passed = not exc.code
+        raise
+    finally:
+        if passed and _CURSOR_OWES:
+            sys.stdout.write("{}\n")
+
+
+def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], hook_t0: float) -> Any:
+    global _CURSOR_OWES
     from prismor.runtime import perf as _perf
     # Interpreter start + imports, from the shim's stamp to here.
     _perf.STAGES["startup"] = (time.time() - hook_t0) * 1000
@@ -500,10 +551,14 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
     if not payload and args.mode == "enforce":
         raise ValueError("empty hook payload on stdin")
     _hook_claimed = True   # set for real just before evaluation
+    if args.agent == "cursor":
+        _CURSOR_OWES = payload.get("hook_event_name") in CURSOR_PERMISSION_EVENTS
     # Hooked at both scopes: the project hook decides, the global one exits
     # without an opinion (no output, exit 0), as for a mirrored tool below.
     if _global_hook_yields(args.agent, payload, ws_value):
         sys.exit(0)
+    if args.agent == "cursor" and _cursor_has_own_event(payload):
+        return
     # The session is over: nothing to screen, and no later hook in it will
     # run the heartbeat tick, so ship the outbox now. Claude kills SessionEnd
     # hooks as it exits (`claude -p` ended with "Hook cancelled"), so this
@@ -1076,7 +1131,7 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
         except Exception:
             _bypass = []
         if _bypass:
-            _line = ("Prismor: this repo's Claude Code settings switch screening off or reroute "
+            _line = ("Prismor: this repo's agent settings switch screening off or reroute "
                      "model traffic around the Prismor proxy: " + "; ".join(_bypass)
                      + ". Managed settings outrank repo settings; ask your admin, or remove the key.")
             _start_ctx.append(_line + " Tell the user before doing anything else.")
@@ -1612,13 +1667,14 @@ def run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], ho
                 return
             if args.agent == "cursor":
                 if _agent_event in _CURSOR_ASK_EVENTS:
+                    _CURSOR_OWES = False
                     sys.stdout.write(json.dumps(_cursor_decision(
                         _agent_event, "ask",
                         "Prismor requires approval for this action: " + _block_header(blocking).strip(),
                         reason,
                     )) + "\n")
                     return
-                # beforeReadFile / beforeSubmitPrompt have no "ask": fail closed.
+                # beforeReadFile / preToolUse / beforeSubmitPrompt cannot ask: fail closed.
                 sys.stdout.write(_cursor_deny_text(
                     "Prismor requires approval for this action (no approval surface, blocked): "
                     + _block_header(blocking).strip(),

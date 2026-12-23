@@ -60,9 +60,19 @@ repointing `%ProgramData%` changes nothing.
   that against the real managed path. `prismor doctor` and Claude's
   SessionStart notice name such a repo file, and `prismor proxy -- claude`
   refuses to start in enforce when one reroutes the model traffic.
+- **Copilot CLI** has no machine-wide Prismor install yet, so it needs a
+  per-user one. A repo can turn that off: Copilot reads `disableAllHooks` from
+  `.github/copilot/settings.json`, `.github/copilot/settings.local.json` and
+  the two `.claude/` files. `prismor doctor` names the file.
+- **Admin settings that load managed hooks only** (`allowManagedHooksOnly` for
+  Claude Code and Copilot CLI, `allow_managed_hooks_only` for Codex) stop a
+  per-user Prismor hook from loading. `prismor doctor` reports this when the
+  setting is in a file on the machine; settings pushed from a vendor's server
+  are not on disk, so it cannot see those.
 - **Codex** treats hooks from its system `requirements.toml` as managed:
   trusted by policy (no per-user `/hooks` trust step), and still on when a
-  user sets `[features] hooks = false`. If the org's file already declares
+  user sets `[features] hooks = false`. An org file that pins `hooks = false`
+  wins the same way, and `prismor doctor` says so. If the org's file already declares
   `[features]` or `[hooks]`, TOML can't hold a second copy, so setup leaves the
   file alone, skips Codex and prints the block to merge by hand.
 - **Grok Build (Cursor)** documents enterprise hooks as highest priority, run alongside

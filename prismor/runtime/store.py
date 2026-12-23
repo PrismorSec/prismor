@@ -1404,6 +1404,11 @@ _ONE_ROW_PER_CALL_SQL = (
     " OR NOT EXISTS (SELECT 1 FROM events pre WHERE pre.session_id = e.session_id"
     " AND pre.agent_event IN ('PreToolUse', 'preToolUse', 'BeforeTool',"
     " 'beforeShellExecution', 'beforeMCPExecution')))"
+    # Cursor writes got a pre-call event later than its shell calls did, so an
+    # older session has the after row only.
+    " AND (COALESCE(e.agent_event, '') != 'afterFileEdit'"
+    " OR NOT EXISTS (SELECT 1 FROM events pre WHERE pre.session_id = e.session_id"
+    " AND pre.agent_event = 'preToolUse'))"
 )
 
 # A blocked call can carry several enforced findings (one per rule that
