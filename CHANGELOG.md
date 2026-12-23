@@ -2,6 +2,7 @@
 
 ### Added
 - **Your own PII patterns, set for every laptop from the console.** `settings.pii.custom_patterns` takes a name and a regular expression for identifiers only your organization knows about. See [PII detection](docs/pii.md).
+- **An org admin can route Claude Code and Codex through the local proxy on every enrolled device.** With `settings.llm_proxy.enabled` in the signed org policy, a device starts `prismor proxy` in the background, points both agents at it and keeps their own logins. Turning it off takes out only what Prismor wrote. If the proxy cannot run, the agents stop instead of sending traffic unscreened. `prismor status` and the console show which agents are really routed, judged by the sessions the proxy served. OpenCode and Gemini CLI are not routed yet. See [llm-proxy.md](docs/llm-proxy.md#turning-it-on-for-enrolled-devices).
 
 ### Fixed
 - **An org's PII setting now decides on its own.** `prismor proxy` started in observe sent personal data on to the provider even when the signed org policy said redact or block, and a project's own `allow_list` could exempt values from it. On a proxy with no repo, an org that claims repos by pattern had no PII policy at all. A setting in enforce now masks on every path that reaches a provider, including embeddings and token counting.
@@ -10,6 +11,8 @@
 - **Personal data in a `CLAUDE.md` no longer stops the first prompt of a session.** It is recorded instead.
 - **Personal data under a redact or block setting stays out of uploads and the judge.** Full capture, `logPayloads` and approval requests sent it to the console with only secrets removed, and an LLM judge was asked about the unmasked text.
 - **Secret patterns pushed by an org are used by the data boundary**, so the proxy and the MCP gateway mask them too.
+- **Codex signed in with ChatGPT works through `prismor proxy` with only a base URL.** Its requests went to the OpenAI API, which refuses that login. They now go to `chatgpt.com`.
+- **Codex no longer spends about 9 seconds retrying a WebSocket through `prismor proxy`.** The proxy now answers `426`, so Codex switches to HTTPS at once.
 
 ## [1.94.0] — 2026-12-22
 

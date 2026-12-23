@@ -1055,6 +1055,10 @@ def uninstall_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str)
             config, removed = _strip_for_agent(current_agent, config, marker)
             if removed:
                 config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        if scope != "project" and current_agent in ("claude", "codex"):
+            from prismor.runtime.enterprise import proxy_route
+            if not proxy_route._hooked(current_agent):  # no hook left to restart the proxy
+                proxy_route.set_routes(None, (current_agent,))
         account_errors: List[str] = []
         if scope not in ("project", "system") and current_agent in _ACCOUNT_FILES:
             for home in account_homes(current_agent):

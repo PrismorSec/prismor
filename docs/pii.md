@@ -189,8 +189,9 @@ What reaches the model provider depends on how the agent is connected:
 | Images, PDFs and other binary uploads | not covered | not covered |
 
 Other coding agents do not let a hook rewrite tool output, so for them only the
-proxy covers it. The console setting does not start the proxy or point an agent
-at it: see [The LLM proxy](llm-proxy.md).
+proxy covers it. The PII setting does not start the proxy or point an agent
+at it. An admin can do that for Claude Code and Codex with a second setting: see
+[Turning it on for enrolled devices](llm-proxy.md#turning-it-on-for-enrolled-devices).
 
 Under `block`, the proxy masks and sends the request on. The client resends the
 whole conversation every turn, so refusing once would refuse every turn after it.
