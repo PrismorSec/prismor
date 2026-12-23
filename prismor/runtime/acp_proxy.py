@@ -83,6 +83,8 @@ _GUARDED_AGENT_REQUESTS = frozenset({
 #: Client capability each guarded client method needs.
 _CAPABILITY_OF = {"terminal/create": "terminal", "fs/write_text_file": "fs.writeTextFile",
                   "fs/read_text_file": "fs.readTextFile"}
+#: Client → agent requests that reopen a session under the ``cwd`` they carry.
+_REOPENS = frozenset({"session/load", "session/resume"})
 #: Agent → client requests whose *result* (client → agent) is scanned.
 _SCANNED_RESULTS = frozenset({"fs/read_text_file", "terminal/output"})
 
@@ -159,6 +161,27 @@ def client_call_event(method: str, params: Dict[str, Any]) -> Tuple[str, Dict[st
     raise ValueError(f"not a guarded client call: {method}")
 
 
+def permission_call(params: Dict[str, Any]) -> Dict[str, Any]:
+    """The v1-shaped tool call a ``session/request_permission`` is about.
+
+    v1 puts it in ``toolCall``. v2 has an optional ``subject`` instead: a
+    ``tool_call``, a ``command``, or a type this proxy does not know. Those, and
+    a request with no subject, come back as text for the generic payload scan.
+    """
+    call = params.get("toolCall")
+    if isinstance(call, dict):
+        return call
+    subject = params.get("subject")
+    if isinstance(subject, dict):
+        if subject.get("type") == "tool_call" and isinstance(subject.get("toolCall"), dict):
+            return subject["toolCall"]
+        if subject.get("type") == "command" and isinstance(subject.get("command"), str):
+            return {"toolCallId": subject.get("toolCallId"), "kind": "execute",
+                    "title": subject["command"], "rawInput": {"command": subject["command"]}}
+    rest = {k: params[k] for k in ("description", "subject") if params.get(k)}
+    return {"title": str(params.get("title") or ""), "rawInput": rest}
+
+
 def permission_event(params: Dict[str, Any]) -> Dict[str, Any]:
     """Native-shaped body for a ``session/request_permission`` tool call.
 
@@ -171,7 +194,7 @@ def permission_event(params: Dict[str, Any]) -> Dict[str, Any]:
     """
     from prismor.runtime import mirror
 
-    call = params.get("toolCall") or {}
+    call = permission_call(params)
     raw = call.get("rawInput")
     raw = raw if isinstance(raw, dict) else ({} if raw is None else {"raw": raw})
     kind = str(call.get("kind") or "").lower()
@@ -215,7 +238,7 @@ def permission_events(params: Dict[str, Any]) -> List[Dict[str, Any]]:
     first = permission_event(params)
     out = [first]
     if first["type"] in ("file_read", "file_write"):
-        locations = (params.get("toolCall") or {}).get("locations")
+        locations = permission_call(params).get("locations")
         paths = [str(loc.get("path") or "") for loc in locations if isinstance(loc, dict)] \
             if isinstance(locations, list) else []
         out += [{**first, "path": p} for p in dict.fromkeys(paths) if p and p != first.get("path")]
@@ -296,7 +319,7 @@ class AcpProxy:
         self._client_reqs: Dict[Any, Tuple[str, Dict[str, Any]]] = {}
         #: ids of requests the proxy sent to the client itself.
         self._own: Dict[str, _Waiter] = {}
-        #: ACP sessionId -> workspace cwd (from session/new, session/load).
+        #: ACP sessionId -> workspace cwd (from session/new, load, resume, fork).
         self._session_cwd: Dict[str, str] = {}
         #: terminalId -> the command text it runs (provenance for output scans),
         #: and the same keyed by the terminal/create request id until it answers.
@@ -452,7 +475,9 @@ class AcpProxy:
         quoted = "\n".join(f"> {line}" if line else ">" for line in body.splitlines())
         self._write_client({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": session_id,
+            # v2 requires a messageId; v1 allows one.
             "update": {"sessionUpdate": "agent_message_chunk",
+                       "messageId": f"{_OWN_ID_PREFIX}{next(self._seq)}",
                        "content": {"type": "text", "text": f"\n\n{quoted}\n\n"}},
         }})
 
@@ -516,8 +541,9 @@ class AcpProxy:
         self._write_client(msg)
 
     def _guard_agent_request(self, msg: Dict[str, Any], method: str, params: Dict[str, Any]) -> None:
+        # A permission request that names no call covers none of them ("").
         self._mark_covered(params.get("sessionId"),
-                           (params.get("toolCall") or {}).get("toolCallId")
+                           permission_call(params).get("toolCallId") or ""
                            if method == "session/request_permission" else None)
         if method == "session/request_permission":
             self._guard_permission(msg, params)
@@ -712,8 +738,15 @@ class AcpProxy:
     def _guard_permission(self, msg: Dict[str, Any], params: Dict[str, Any]) -> None:
         session_id = params.get("sessionId")
         from prismor.runtime.contract import verdict_of
+        call = permission_call(params)
+        # The request may carry only the call's id, or part of it: fill in what
+        # the agent already reported about that call.
+        with self._state_lock:
+            seen = self._observed.get((str(session_id or ""), str(call.get("toolCallId") or "")), {})
+            call = {**{k: seen[k] for k in ("kind", "title", "rawInput", "_meta", "locations") if k in seen},
+                    **{k: v for k, v in call.items() if v}}
         tool_name, decision, err = "tool", None, None
-        for shaped in permission_events(params):
+        for shaped in permission_events({"toolCall": call}):
             tool_name = shaped.pop("tool_name", "tool")
             got, failed = self._evaluate(self._event(session_id, "PermissionRequest", tool_name,
                                                      "session/request_permission", shaped), session_id)
@@ -757,7 +790,7 @@ class AcpProxy:
         _log(f"refused permission for {tool_name}: {blocking.get('ruleId') or blocking.get('title')}")
         # Notice first: the agent reports the refusal as the user's ("User
         # refused permission"), and the reader should already know it wasn't.
-        title = str((params.get("toolCall") or {}).get("title") or tool_name)
+        title = str(call.get("title") or params.get("title") or tool_name)
         self._notice(session_id, _block_text(
             f"blocked `{title[:120]}` (you were not asked; the agent will report it as refused)",
             blocking, unblock=self._unblock_text(blocking, session_id)))
@@ -893,7 +926,7 @@ class AcpProxy:
                 self._client_reqs[req_id] = (str(method), params)
         if method == "initialize":
             self._report_capabilities(params)
-        elif method == "session/load" and params.get("sessionId") and params.get("cwd"):
+        elif method in _REOPENS and params.get("sessionId") and params.get("cwd"):
             with self._state_lock:
                 self._session_cwd[str(params["sessionId"])] = str(params["cwd"])
         elif method == "session/prompt":
@@ -903,11 +936,13 @@ class AcpProxy:
     def _on_agent_result(self, method: str, params: Dict[str, Any], msg: Dict[str, Any]) -> None:
         result = msg.get("result")
         session_id = None
-        if method == "session/new" and isinstance(result, dict) and result.get("sessionId"):
+        if method in ("session/new", "session/fork") and isinstance(result, dict) and result.get("sessionId"):
             session_id = str(result["sessionId"])
             with self._state_lock:
-                self._session_cwd[session_id] = str(params.get("cwd") or "")
-        elif method == "session/load" and "result" in msg and params.get("sessionId"):
+                # A fork is a new session: without its own cwd, its source's.
+                self._session_cwd[session_id] = str(
+                    params.get("cwd") or self._session_cwd.get(str(params.get("sessionId") or "")) or "")
+        elif method in _REOPENS and "result" in msg and params.get("sessionId"):
             session_id = str(params["sessionId"])
         if session_id:
             self._scan_session_memory(session_id)

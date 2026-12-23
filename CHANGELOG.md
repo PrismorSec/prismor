@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+- **`prismor acp` applies the project's policy to resumed and forked sessions.** After `session/resume` or `session/fork` it used the policy of the folder it was launched from and did not scan the project's instruction files.
+- **`prismor acp` screens ACP v2 permission requests.** v2 (beta) moves the call from `toolCall` to `subject`, so a request policy would refuse was put to the human with no check. A request that carries only a call's ID is now screened with what the agent already reported about that call. See [ACP proxy](docs/acp.md).
+
 ## [1.94.2] — 2026-12-23
 
 ### Added
