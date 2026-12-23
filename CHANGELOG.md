@@ -20,6 +20,12 @@
 - **Rate-limit and spend checks no longer call the judge.** Prismor's own counters were sent to it as if they were text to screen.
 - **A mode no longer stops a command because a comment, an `echo` or a commit message says `sudo` or `pip install`** when another program runs beside it. The word still counts when the text is piped, redirected, inside a loop or a group, or beside a shell, `eval`, `xargs` or `ssh`, and a commit message still counts beside a command that could read it back, such as `git log`.
 - **`egress-allowlist` no longer blocks a host that is only written down.** An address in a comment, a printed string, a commit message, a PR body, a text file or a Python script that imports nothing is reported and does not block, unless the same command could run or fetch it. Denied hosts, cloud metadata addresses and an egress policy set by the organization work as before.
+- **A broken `iam.yaml` no longer drops every restriction in it.** Until the file is fixed, any call that carries an identity (a user, a team or an agent profile) may only use `Read`; observe mode reports it instead. The reason names the file and the error, and `prismor iam list` shows it and exits 1. An empty field such as `deny_tools:` no longer cancels the rest of its profile. A missing file still restricts nothing.
+- **The "suspend a user" sample in the framework guide was invalid YAML**, and so was the one in the LangChain guide. If you copied either, check your file with `prismor iam list`.
+- **`prismor eval-server` refuses an unknown `event_type` or `mode` with 400** and lists the valid ones. An unknown event type was judged by no rule and allowed. The AuthZEN endpoints refuse an unknown `context.event_type` too.
+- **Mirrored `WebFetch` no longer follows a redirect to another host or port.** Only the first address was checked, so a redirect could reach a denied host or an internal address. The model is now given the target to request, and that request is checked. Redirects on the same host, and from http to https on it, still work.
+- **A resource embedded in an MCP prompt is masked and scanned** like the rest of the prompt.
+- **`prismor chatgpt-logs sync` no longer loses messages that contain a Unicode line separator**, and it says how many lines it could not read.
 
 ## [1.93.2] — 2026-12-22
 

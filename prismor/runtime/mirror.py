@@ -1004,6 +1004,27 @@ class _TextExtractor(HTMLParser):
         return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]{2,}", " ", joined)).strip()
 
 
+class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only where the screened request already went.
+
+    Policy judged the host and port the model asked for. A redirect elsewhere
+    (a denied host, cloud metadata, a private address) goes back to the model as
+    an address to request, so that request is judged like any other.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        def origin(url):
+            u = urllib.parse.urlsplit(url)
+            return u.scheme, u.hostname, u.port or {"http": 80, "https": 443}.get(u.scheme)
+        (old_scheme, old_host, old_port), new = origin(req.full_url), origin(newurl)
+        upgraded = (old_scheme, old_port) == ("http", 80) and new == ("https", old_host, 443)
+        if new != (old_scheme, old_host, old_port) and not upgraded:
+            raise MirrorError(
+                f"WebFetch: {req.full_url} redirects to {newurl}, which was not followed because it is a "
+                "different host or port. To read it, call WebFetch with that URL.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _run_webfetch(args: Dict[str, Any], workspace: Path) -> str:
     url = str(args.get("url") or "").strip()
     parsed = urllib.parse.urlparse(url)
@@ -1018,13 +1039,16 @@ def _run_webfetch(args: Dict[str, Any], workspace: Path) -> str:
         "Accept": "text/html,text/plain,application/json;q=0.9,*/*;q=0.5",
     })
     try:
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:  # scheme checked http(s) above  # nosec B310
+        opener = urllib.request.build_opener(_SameHostRedirect)
+        with opener.open(req, timeout=FETCH_TIMEOUT_S) as resp:  # scheme checked http(s) above  # nosec B310
             ctype = (resp.headers.get_content_type() or "").lower()
             charset = resp.headers.get_content_charset() or "utf-8"
             raw = resp.read(MAX_FETCH_BYTES + 1)
             final_url = resp.geturl()
     except urllib.error.HTTPError as exc:
         raise MirrorError(f"WebFetch: {url} returned HTTP {exc.code} {exc.reason}")
+    except MirrorError:
+        raise
     except Exception as exc:
         raise MirrorError(f"WebFetch: could not fetch {url}: {exc}")
 
