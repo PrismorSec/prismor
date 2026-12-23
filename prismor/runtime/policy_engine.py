@@ -2832,7 +2832,7 @@ class PolicyEngine:
                         ) and not (
                             rule.id in _LIVE_SCRIPT_PATHS
                             and _LIVE_SCRIPT_PATHS[rule.id].search(m.group(0))
-                        ) and (is_inert_script_literal(text, m.start(), m.end())
+                        ) and (is_inert_script_literal(text, m.start(), m.end(), _raw_command)
                                or is_inert_python_c_literal(text, m.start(), m.end())):
                             return True
                         # A self-protection rule guards THIS install. When the
