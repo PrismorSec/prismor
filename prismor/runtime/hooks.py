@@ -1861,6 +1861,16 @@ def _merge_claude(config: Dict[str, Any], command: str, workspace: Path, pin_wor
         hooks.get("SessionStart", []),
         {"matcher": "startup|resume|clear|compact|fork", "hooks": [{"type": "command", "command": command}]},
     )
+    # InstructionsLoaded: a CLAUDE.md in a subfolder, a path-scoped rule or an
+    # @import enters the context later or from outside the places SessionStart
+    # looks, so it was never scanned. Those reasons only: files loaded at
+    # session start, and reloaded after compaction, are scanned already.
+    # Informational in Claude Code; never blocks.
+    hooks["InstructionsLoaded"] = _merge_claude_entries(
+        hooks.get("InstructionsLoaded", []),
+        {"matcher": "nested_traversal|path_glob_match|include",
+         "hooks": [{"type": "command", "command": command}]},
+    )
     # SubagentStop: when a subagent finishes, the dispatcher tells the person
     # what Prismor blocked, asked about or flagged inside it. Its blocks and
     # warnings otherwise reach only the subagent, and a background subagent's
@@ -3939,8 +3949,9 @@ def _read_memory_file(path: Path) -> Optional[str]:
         return None
 
 
-def _read_project_memory(workspace: Path) -> Dict[str, Any]:
-    """Collect the instruction-file content the agent loads at session start.
+def _read_project_memory(workspace: Path, only: Optional[Path] = None) -> Dict[str, Any]:
+    """Collect the instruction-file content the agent loads at session start,
+    or just the one file ``only`` that it loaded later.
 
     Returns the concatenated text, the list of files it came from, and:
 
@@ -3964,7 +3975,7 @@ def _read_project_memory(workspace: Path) -> Dict[str, Any]:
     digests: Dict[str, str] = {}
     has_invisible = False
 
-    discovered = _discover_memory_files(workspace)
+    discovered = _discover_memory_files(workspace) if only is None else [only]
     for candidate in discovered:
         text = _read_memory_file(candidate)
         if text is None:
@@ -4049,7 +4060,7 @@ def _normalize_claude(payload: Dict[str, Any], session_id: str, workspace: Path)
             "raw": payload,
         },
     }
-    if hook_event == "SessionStart":
+    if hook_event in ("SessionStart", "InstructionsLoaded"):
         # payload["cwd"] is the live directory of *this* session, sent by
         # Claude on every hook call. `workspace` is whatever was configured
         # at `install-hooks` time (often a fixed dir for --scope user
@@ -4061,7 +4072,8 @@ def _normalize_claude(payload: Dict[str, Any], session_id: str, workspace: Path)
         # CLAUDE.md instead of the real project's, regardless of cwd.
         raw_cwd = payload.get("cwd")
         memory_root = Path(raw_cwd) if raw_cwd else workspace
-        memory = _read_project_memory(memory_root)
+        loaded = payload.get("file_path") if hook_event == "InstructionsLoaded" else None
+        memory = _read_project_memory(memory_root, Path(str(loaded)) if loaded else None)
         base["metadata"]["memory_files"] = memory["files"]
         # Structural facts about the scan itself, matched directly by the
         # memory-invisible-text / memory-oversized-instruction-file rules (#153).

@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Added
+- **The console gets the permission mode, effort level, prompt ID and tool run time of each Claude Code call.** They are labels, an ID and a number, so they are sent in redacted mode too. See [Extended Capture](docs/extended-capture.md).
+- **A call that Prismor allowed and Claude Code then refused is recorded as `refused`,** with who refused it: the person at the prompt, auto mode, a permission rule or another tool's hook. Before, it looked like it ran. Sent under full capture.
+- **Instruction files that Claude Code loads after the session starts are scanned:** a `CLAUDE.md` in a subfolder, a path-scoped rule, an `@import`. A warning reaches the model on its next tool result. Run `prismor install-hooks --agent claude` again to add the hook.
+
 ### Changed
 - **A secret handed to a subagent, or to an agent used as a tool, is blocked by default when the data boundary is in enforce.** Set `settings.data_boundary.handoffs.secret` to `allow` or `warn` to change it. In observe it is recorded. See [Data Boundary](docs/data-boundary.md#handing-data-to-a-subagent).
 - **The message for a pasted secret is shorter** and says that attached images were dropped.

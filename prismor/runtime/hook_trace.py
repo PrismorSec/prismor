@@ -8,6 +8,9 @@ Under extended capture (enterprise/capture.py) this records:
   dialog and never hears back, so the answer is read from what follows: the
   call's post-tool hook (it ran, so someone approved it) or the agent's
   transcript (it says the user refused);
+* that a call Prismor allowed was then refused by someone else: the person at
+  the agent's own prompt, the agent's auto mode, its permission rules or
+  another hook. The transcript says which (``toolDenialKind``);
 * what the model said between tool calls, from the transcript;
 * what the second hook decided when a global and a project install both fire.
 
@@ -19,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -34,6 +38,18 @@ _TEXT_LIMIT = 8000
 _JSON_LIMIT = 12_000
 #: Claude Code's marker on the tool result of a call the person declined.
 _REJECTED = ("User rejected tool use", "The user doesn't want to proceed with this tool use")
+#: Claude Code's ``toolDenialKind`` on that result -> (decided_by, decision_basis).
+#: ``permission-rule`` is also what a hook's refusal is filed under, see _refusal.
+#: ``interrupted`` is left out: Claude does not know whether that call ran.
+_DENIALS = {
+    "user-rejected": ("user", "rejected"),
+    "cancelled": (None, "not_run"),
+    "automode-blocked": ("agent", "auto_mode"),
+    "automode-unavailable": ("agent", "auto_mode_no_verdict"),
+    "permission-rule": ("agent", "agent_permission_rule"),
+}
+#: How a hook's refusal starts, whichever hook it was.
+_HOOK_REFUSAL = re.compile(r"\w+:\S+ hook error: ")
 
 
 def _state(session_id: str, suffix: str) -> Path:
@@ -253,10 +269,11 @@ _PHRASE = {"approved": "approved", "denied": "declined", "allowed": "cleared", "
 
 
 def outcome(engine: Any, *, decision: str, by: Optional[str], basis: str, rule: Any = None,
-            call: Optional[Dict[str, Any]] = None, response: str = "", **where: Any) -> None:
-    """A ``decision_outcome`` record: how an asked or held call ended."""
+            call: Optional[Dict[str, Any]] = None, response: str = "", title: str = "", **where: Any) -> None:
+    """A ``decision_outcome`` record: how an asked or held call ended, or that
+    one Prismor let through was refused by someone else (``title`` says so)."""
     emit(engine, kind=capture.OUTCOME,
-         title=f"Prismor's {'ask' if decision in ('approved', 'denied') else 'hold'} was "
+         title=title or f"Prismor's {'ask' if decision in ('approved', 'denied') else 'hold'} was "
                f"{_PHRASE.get(decision, decision)}",
          cap={"decision": decision, "decided_by": by, "decision_basis": basis, "decision_rule_id": rule},
          call=call, response=response, **where)
@@ -352,11 +369,26 @@ def _rows_since(session_id: str, agent: str, transcript: str, *, mark_only: bool
     return rows, digest
 
 
-def _parse(agent: str, rows: List[Dict[str, Any]], sidechain: bool) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+def _refusal(row: Dict[str, Any], said: str) -> Optional[Tuple[Optional[str], str]]:
+    """``(decided_by, basis)`` when this failed result means the call never ran
+    because someone other than Prismor refused it."""
+    if str(row.get("toolUseResult") or "").startswith(_REJECTED[0]) or said.startswith(_REJECTED[1]):
+        return _DENIALS["user-rejected"]
+    found = _DENIALS.get(str(row.get("toolDenialKind") or ""))
+    if found and _HOOK_REFUSAL.match(said):
+        # Prismor's own refusals already have their record.
+        return None if "prismor" in said.lower() else ("agent", "other_hook")
+    return found
+
+
+def _parse(agent: str, rows: List[Dict[str, Any]], sidechain: bool
+           ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     """``(texts, refused)``: assistant text blocks, each with whether a tool
-    call followed it, and {tool_use_id: text} for calls the person declined."""
+    call followed it, and {tool_use_id: {text, by, basis, ts, tool}} for calls
+    that were refused after Prismor had seen them."""
     texts: List[Dict[str, Any]] = []
-    refused: Dict[str, str] = {}
+    refused: Dict[str, Dict[str, Any]] = {}
+    tools: Dict[str, str] = {}
     for i, row in enumerate(rows):
         blocks: List[str] = []
         if agent == "codex":
@@ -379,6 +411,7 @@ def _parse(agent: str, rows: List[Dict[str, Any]], sidechain: bool) -> Tuple[Lis
                 if row.get("type") == "assistant" and b.get("type") == "text":
                     blocks.append(str(b.get("text") or ""))
                 elif row.get("type") == "assistant" and b.get("type") == "tool_use":
+                    tools[str(b.get("id") or "")] = str(b.get("name") or "")
                     for t in texts:
                         t["tool_followed"] = True
                     if blocks:  # text and the call it introduces in one row
@@ -389,8 +422,11 @@ def _parse(agent: str, rows: List[Dict[str, Any]], sidechain: bool) -> Tuple[Lis
                     said = b.get("content")
                     if isinstance(said, list):
                         said = "\n".join(str(x.get("text") or "") for x in said if isinstance(x, dict))
-                    if str(row.get("toolUseResult") or "").startswith(_REJECTED[0]) or str(said or "").startswith(_REJECTED[1]):
-                        refused[str(b.get("tool_use_id") or "")] = str(said or "")
+                    found = _refusal(row, str(said or ""))
+                    if found and b.get("tool_use_id"):
+                        call_id = str(b["tool_use_id"])
+                        refused[call_id] = {"text": str(said or ""), "by": found[0], "basis": found[1],
+                                            "ts": row.get("timestamp"), "tool": tools.get(call_id)}
         text = "\n\n".join(x.strip() for x in blocks if x.strip())
         if text:
             texts.append({"text": text, "ts": row.get("timestamp"), "id": str(row.get("uuid") or ""),
@@ -413,7 +449,7 @@ def follow_transcript(engine: Any, *, agent: str, payload: Dict[str, Any], where
                       final: Optional[str] = None, turn_over: bool = False, mark_only: bool = False,
                       transcript: str = "", sidechain: bool = False) -> None:
     """Record what the transcript gained since the last hook: the model's text
-    between tool calls, and asks the person declined.
+    between tool calls, and calls that were refused after Prismor saw them.
 
     ``turn_over``: text with no tool call after it is the reply, which the stop
     hook records itself. ``mark_only``: a new session's history is not ours."""
@@ -441,9 +477,24 @@ def follow_transcript(engine: Any, *, agent: str, payload: Dict[str, Any], where
                  call={"subagent_id": payload.get("agent_id"), "subagent_type": payload.get("agent_type")}
                  if sidechain else None, **where)
     if refused:
-        for ask in _take_asks(sid, lambda k: k in refused):
-            outcome(engine, decision="denied", by="user", basis="rejected", rule=ask.get("rule"), call=ask,
-                    response=clean_text(refused[ask["key"]], 2000), **where)
+        asked = {ask["key"]: ask for ask in _take_asks(sid, lambda k: k in refused)}
+        for call_id, r in refused.items():
+            ask = asked.get(call_id)
+            # An unflagged allow only reaches the console under full capture;
+            # so does the news that it never ran.
+            if ask is None and not _full_capture():
+                continue
+            # "refused", not "denied": Prismor said yes to this one, and a
+            # console must not count it as something Prismor stopped.
+            outcome(engine, decision="denied" if ask else "refused", by=r["by"], basis=r["basis"], rule=(ask or {}).get("rule"),
+                    call=ask or {"tool_use_id": call_id, "tool_name": r["tool"],
+                                 "subagent_id": payload.get("agent_id") if sidechain else None,
+                                 "subagent_type": payload.get("agent_type") if sidechain else None},
+                    title="" if ask else "Refused after Prismor allowed it",
+                    occurred_at=r["ts"] or None, response=clean_text(r["text"], 2000),
+                    # From the call's id, so a row read twice is one event.
+                    event_id="evt_" + hashlib.sha256(f"{sid}|refused|{call_id}".encode()).hexdigest()[:32],
+                    **where)
 
 
 def _time_to_spare() -> bool:

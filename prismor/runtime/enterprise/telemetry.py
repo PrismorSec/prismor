@@ -424,6 +424,7 @@ def build_record(
 
     if isinstance(cap, dict):
         record.update(_capture.record_fields(cap))
+        record.update(_capture.call_facts(event))
         # What the rule matched is the user's text: full capture only. Its own
         # field, so an oversized detail cannot take it down with it.
         if full_capture and finding.get("matchedText"):

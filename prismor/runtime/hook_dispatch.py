@@ -188,6 +188,23 @@ def _pending_memory_notice_path(session_id):
     return prismor_home() / "memory-notice" / f"{safe}.txt"
 
 
+def _hold_memory_notice(session_id, notices: List[str]) -> None:
+    """Keep project-memory notices for the session's next PostToolUse. Appended:
+    one tool call can load several instruction files."""
+    if not notices:
+        return
+    try:
+        pend = _pending_memory_notice_path(session_id)
+        pend.parent.mkdir(parents=True, exist_ok=True)
+        held = pend.read_text(encoding="utf-8") if pend.exists() else ""
+        new = [n for n in notices if n not in held]
+        if new:
+            with pend.open("a", encoding="utf-8") as fh:
+                fh.write(("\n\n" if held else "") + "\n\n".join(new))
+    except OSError:
+        pass
+
+
 def _carried_notice_path(session_id, payload: Dict[str, Any]) -> Path:
     """Where a PreToolUse notice waits for the same call's PostToolUse.
 
@@ -266,7 +283,7 @@ def _hook_claim_path(payload: Dict[str, Any], agent: str) -> Path:
     ident = (payload.get("tool_use_id") or payload.get("toolUseId")
              or json.dumps([payload.get("tool_name") or payload.get("toolName"),
                             payload.get("tool_input") or payload.get("toolArgs"),
-                            payload.get("prompt"), payload.get("source")],
+                            payload.get("prompt"), payload.get("source"), payload.get("file_path")],
                            sort_keys=True, default=str))
     key = hashlib.sha256("|".join([
         agent, str(payload.get("session_id") or payload.get("sessionId") or ""),
@@ -324,7 +341,8 @@ def _claim_hook_call(payload: Dict[str, Any], agent: str) -> bool:
     _event_name = str(payload.get("hook_event_name") or payload.get("hookEventName") or "")
     if _event_name in ("UserPromptSubmit", "userPromptSubmitted", "beforeSubmitPrompt"):
         return True
-    if not (payload.get("tool_use_id") or payload.get("toolUseId")) and _event_name not in ("SessionStart", "sessionStart"):
+    if not (payload.get("tool_use_id") or payload.get("toolUseId")) and _event_name not in (
+            "SessionStart", "sessionStart", "InstructionsLoaded"):
         return True
     # The warm server took this call and never answered (the watchdog killed its
     # fork), so this process is running it again. The dead run holds the claim;
@@ -717,6 +735,25 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                                                  session_id=str(payload["session_id"]), flush_at_exit=False)
                     _hook_trace.turn_ended(_finish, agent=args.agent, payload=payload, workspace=workspace,
                                            session_id=str(payload["session_id"]), subagent=True)
+        except Exception:
+            pass
+        return
+
+    # Claude loaded an instruction file SessionStart did not see (a subfolder's
+    # CLAUDE.md, a path-scoped rule, an @import). It is in the context already
+    # and Claude ignores this hook's answer, so: scan it, record it, and tell
+    # the model on its next tool result.
+    if str(payload.get("hook_event_name") or "") == "InstructionsLoaded":
+        try:
+            if payload.get("file_path") and _claim_hook_call(payload, args.agent):
+                _loaded = normalize_payload(agent=args.agent, payload=payload, workspace=workspace)
+                _scan = evaluate_tool_call(event=_loaded["event"], workspace=workspace, agent=args.agent,
+                                           mode="observe", session_id=_loaded["sessionId"], flush_at_exit=False)
+                _ctx, _said = _memory_notices(_scan.findings, "memory")
+                _hold_memory_notice(_loaded["sessionId"], _ctx)
+                from prismor.runtime import subagents as _subagents
+                for _line in _said:
+                    _subagents.queue_notice(_loaded["sessionId"], _line)
         except Exception:
             pass
         return
@@ -1122,12 +1159,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                   and _hook_caps.supports_context(args.agent, "UserPromptSubmit"))
     if (_first_ctx and not _first_now and _hook_claimed
             and _hook_caps.supports_context(args.agent, "PostToolUse")):
-        try:
-            _pend = _pending_memory_notice_path(normalized["sessionId"])
-            _pend.parent.mkdir(parents=True, exist_ok=True)
-            _pend.write_text("\n\n".join(_first_ctx), encoding="utf-8")
-        except OSError:
-            pass
+        _hold_memory_notice(normalized["sessionId"], _first_ctx)
 
     # A repo setting that reroutes model traffic leaves these hooks running but
     # takes the proxy out of the path. (One that sets disableAllHooks stops
