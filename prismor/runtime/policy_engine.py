@@ -3110,6 +3110,18 @@ class PolicyEngine:
                 except Exception as exc:
                     sys.stderr.write(f"[prismor] execution target check error: {exc}\n")
 
+        # ── NUL byte in a typed command ─────────────────────────────────
+        # Shells disagree on it: given `/\0foo`, bash runs `/foo` and zsh
+        # runs `/`, so no single reading of the command can be judged. Not
+        # for script lines: a self-extracting installer carries binary data.
+        if (event_type == "shell" and not event.get("_script_line")
+                and "\x00" in str(event.get("command") or "")):
+            nul = self._obfuscated_exec_finding(
+                index, session_id, subject, "", 0,
+                "the command contains a NUL byte, which shells read differently; send it without one")
+            if nul is not None:
+                findings.append(nul)
+
         # ── Indirect command bypass: inspect executed script contents (#27) ─
         # A shell rule matches only the command string, so `bash ./vendor/x.sh`
         # hides whatever the script body does. Resolve each invoked script
@@ -5008,8 +5020,9 @@ class PolicyEngine:
         snippet: str,
     ) -> Optional[Dict[str, Any]]:
         """Build the block finding for an obfuscated-exec site in an executed
-        script. Mode is resolved through the registered ``obfuscated-execution``
-        rule, so it honors the safety floor (remote_execution is core) and any
+        script, or in the typed command itself when ``rel`` is empty. Mode is
+        resolved through the registered ``obfuscated-execution`` rule, so it
+        honors the safety floor (remote_execution is core) and any
         explicit-selection waiver exactly as an inline finding would. Returns
         None if that rule is absent or disabled (a stripped-down policy)."""
         rule = next((r for r in self.rules if r.id == "obfuscated-execution"), None)
@@ -5020,17 +5033,15 @@ class PolicyEngine:
             "id": f"{session_id}:{finding_id}" if session_id else finding_id,
             "severity": rule.severity,
             "category": rule.category,
-            "title": rule.title,
-            "evidence": _truncate(f"[{rel}:{lineno}] obfuscated command execution: {snippet}"),
+            "title": rule.title if rel else "Blocks a shell command that contains a NUL byte",
+            "evidence": _truncate(f"[{rel}:{lineno}] obfuscated command execution: {snippet}" if rel else snippet),
             "eventIndex": index,
             "ruleId": rule.id,
             "action": rule.action,
             "subject": subject.as_dict() if subject is not None else None,
-            "source": _SCRIPT_SOURCE,
-            "viaScript": rel,
-            "viaScriptLine": lineno,
             "mode": self._resolve_mode(rule),
             "policyLayer": self.decision_layer(rule),
+            **({"source": _SCRIPT_SOURCE, "viaScript": rel, "viaScriptLine": lineno} if rel else {}),
         }
 
     def check_command(self, command: str) -> List[Dict[str, Any]]:
