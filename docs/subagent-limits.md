@@ -101,8 +101,9 @@ settings:
 Actions are `allow`, `observe`, `warn`, `step_up` (ask the person), and `block`.
 `redact` acts as `step_up`, because what is handed over is not rewritten. The
 classes, and the test values that never count (`user@example.com`, test card
-numbers), are the same as for [outbound calls](data-boundary.md). Without a
-`handoffs` block, nothing is screened.
+numbers), are the same as for [outbound calls](data-boundary.md). `secret` is
+`block` unless you set it; the other classes are not screened until you name
+them. Like the rest of the data boundary, it only stops a launch in enforce.
 
 What counts as a handoff:
 

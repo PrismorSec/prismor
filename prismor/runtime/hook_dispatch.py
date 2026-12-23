@@ -501,7 +501,8 @@ def _auto_cloak_prompt_turn(
             "reason": (
                 f"Prismor auto-cloaked secret(s) in your prompt as {placeholders} so the "
                 "raw value never reached the model. Your sanitized prompt is stashed — "
-                "reply 'go' (or any follow-up) to continue with the cloaked prompt."
+                "reply 'go' (or any follow-up) to continue with the cloaked prompt. "
+                "Attach any images again; they were dropped."
             ),
         }
         return "", "", block_json

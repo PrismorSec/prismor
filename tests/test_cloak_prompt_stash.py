@@ -52,6 +52,7 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     else:
         _failed += 1
         print(f"  FAIL  {name}  {detail}")
+    assert ok, f"{name} {detail}"  # else pytest passes a failed check
 
 
 _last_stderr = ""
@@ -95,6 +96,7 @@ def test_block_stashes_sanitized():
 
 
 def test_followup_reloads_and_clears():
+    run(_PROMPT, session="sess-A")  # not left to an earlier test: xdist may run it elsewhere
     res = run("go", session="sess-A")
     ctx = context_of(res)
     check("follow-up gets additionalContext", bool(ctx), str(res)[:200])
@@ -126,7 +128,7 @@ def test_reblock_overwrites_stash_without_reload():
 
 def test_pasted_sanitized_prompt_not_duplicated():
     res = run(_PROMPT, session="sess-E")
-    sanitized = res["reason"].split("---\n")[1].rstrip("\n-")
+    sanitized = (_STASH / "sess-E").read_text()
     res = run(sanitized, session="sess-E")
     check("pasting sanitized prompt passes clean", res is None, str(res)[:200])
     check("stash cleared after paste", not (_STASH / "sess-E").exists())

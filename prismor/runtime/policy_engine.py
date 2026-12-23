@@ -2032,6 +2032,18 @@ class PolicyEngine:
             override_settings["pii"] = {**base, **override_settings["pii"]}
             # An exemption is the org's own signed relaxation, still its stanza.
             self._pii_source = "remote" if source == "exemption" else source
+        # The boundary ships on. A block that leaves `enabled` out (only `mode:
+        # enforce`, or the `trusted_domains` a block message suggests) changes
+        # what it names and keeps the rest; replacing the whole stanza turned
+        # the boundary off. A block that sets `enabled` stands on its own:
+        # merging would put the shipped per_domain allowances back into it.
+        # The org's lands on the shipped defaults, as for pii.
+        if "data_boundary" in override_settings:
+            block = override_settings["data_boundary"]
+            if block is None or (isinstance(block, dict) and block.get("enabled") is None):
+                base = self._shipped_data_boundary if source == "remote" else settings.get("data_boundary")
+                override_settings["data_boundary"] = {
+                    **(base or {}), **{k: v for k, v in (block or {}).items() if k != "enabled"}}
         # Named conditions merge per name: an org layer redefining `is_finance`
         # wins over the project's, but does not erase the project's other names
         # (which its own rules still reference).
@@ -2126,6 +2138,7 @@ class PolicyEngine:
 
         # Settings start from defaults; project policy can extend or override.
         settings: Dict[str, Any] = dict(default_raw.get("settings", {}) or {})
+        self._shipped_data_boundary: Dict[str, Any] = settings.get("data_boundary") or {}
 
         # Merge project-level override if present.
         self.project_policy_ignored: Optional[str] = None

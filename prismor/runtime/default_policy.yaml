@@ -461,6 +461,7 @@ settings:
       iban:   {trusted: warn, external: step_up, untrusted: block, unknown: warn}
       secret: {trusted: warn, external: block, untrusted: block, unknown: warn}
       file:   {external: warn, untrusted: step_up, unknown: observe}
+    handoffs: {secret: block}       # what an agent may hand a subagent
     per_domain:
       # Transactional mail / SMS / CRM vendors receive third-party emails and
       # phones by design. Sending them there is the point of the integration.
