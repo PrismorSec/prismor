@@ -32,8 +32,11 @@ local hook never sees.
 > **Data promise differs from local mode.** The local hook keeps data on the
 > box. On this channel Anthropic *sends you the transcript* — text, tool
 > calls, tool results, and extracted attachment text — and Prismor evaluates it
-> in memory. Nothing is persisted per request unless you enable the audit
-> trail, and even then evidence is masked. Say so in your own privacy notice.
+> in memory. The transcript is never written to disk. The audit trail, on by
+> default, keeps one signed receipt per turn: who, when, the verdict and which
+> rule matched, not the text it matched. `PRISMOR_AUDIT_TRAIL=0` turns it
+> off. Say so in your own privacy notice. If you connected a console or
+> [telemetry sinks](telemetry-sinks.md), findings also go there under those settings.
 
 ---
 
@@ -362,12 +365,16 @@ snapshot, no agent inventory. `actor.email_address` becomes the Prismor
 
 ## Receipts
 
-With the audit trail enabled, each turn appends one signed record next to local
+Unless `PRISMOR_AUDIT_TRAIL=0`, each turn appends one signed record next to local
 decisions — same pane of glass — carrying the `reference_id` returned to
-Anthropic, `source.application`, the model, and masked findings. Records carry
-a null `device_id` and `"attestation": "service"`: they attest that *this
-service* reached this verdict, not that an enrolled machine did — weaker
+Anthropic, `source.application`, the model, the rules that matched and the
+reason. No prompt, attachment or tool text is kept. Records carry `"attestation": "service"`: they attest that
+*this service* reached this verdict, not that the user's machine did — weaker
 non-repudiation than the local channel, left visible rather than papered over.
+`device_id` is the server's own, and null when it is not enrolled.
+
+With `PRISMOR_AUDIT_STRICT=1` the receipt is written before the answer, and a
+turn whose receipt cannot be written is denied.
 
 ## Operations
 

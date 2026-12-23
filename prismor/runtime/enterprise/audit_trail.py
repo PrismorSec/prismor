@@ -73,6 +73,8 @@ CHECKPOINT_SCHEMA = "prismor.audit.checkpoint.v1"
 # ponytail: per-process map, so an approval recorded by another process has no
 # authority_hash; carry it on the Decision if that path ever matters.
 _LAST_AUTHORITY: Dict[str, str] = {}
+# Who the session's last decision was for, so its approval names them too.
+_LAST_WHO: Dict[str, tuple] = {}
 
 
 def enabled() -> bool:
@@ -290,11 +292,34 @@ def _scrub(obj: Any) -> Any:
         return obj
 
 
+def _mask_personal(text: str) -> str:
+    """Card numbers, SSNs, IBANs, phone numbers and email addresses, masked. A
+    chained record can never be redacted later, and evidence packs leave the
+    machine. If the classifier fails, the text is dropped rather than kept."""
+    try:
+        from prismor.runtime import data_boundary as _db
+        for m in reversed(_db.classify(text)):
+            if m.kind != "secret" and not (m.kind == "email" and m.synthetic):
+                text = text[:m.start] + _db.mask(m.value) + text[m.end:]
+        # classify() wants a "phone" or "ssn" label nearby; the pii-exposure
+        # rule does not, and what it matched is the evidence kept here.
+        for pattern in (_db._SSN_RE, _db._PHONE_LOCAL_RE):
+            text = pattern.sub(lambda m: _db.mask(m.group(0)), text)
+        return text
+    except Exception:
+        return "[text withheld: could not be checked for personal data]"
+
+
+def _summary(text: str) -> str:
+    # Masked before the cut, so a value on the cap is not left half readable.
+    return _mask_personal(text[:_SUMMARY_CAP * 2])[:_SUMMARY_CAP]
+
+
 def _input_summary(view: Dict[str, Any]) -> Optional[str]:
     for field in ("command", "path", "url", "prompt", "content"):
         value = view.get(field)
         if isinstance(value, str) and value.strip():
-            return value[:_SUMMARY_CAP]
+            return _summary(value)
     return None
 
 
@@ -307,7 +332,7 @@ def _stated_intent(event: Dict[str, Any]) -> Optional[str]:
         if isinstance(tool_input, dict):
             desc = tool_input.get("description")
             if isinstance(desc, str) and desc.strip():
-                return _scrub(desc)[:_SUMMARY_CAP]
+                return _summary(_scrub(desc))
     return None
 
 
@@ -337,7 +362,7 @@ def _reason(findings: List[Dict[str, Any]], blocking: Optional[Dict[str, Any]]) 
     if blocking is not None:
         parts = [f"[{blocking.get('severity', 'high')}] {blocking.get('title', 'blocked')}"]
         if blocking.get("evidence"):
-            parts.append(str(blocking["evidence"]))
+            parts.append(_mask_personal(str(_scrub(blocking["evidence"]))))
         if blocking.get("remediation"):
             parts.append(f"Recommended fix: {blocking['remediation']}")
         return "\n".join(parts)
@@ -360,8 +385,12 @@ def append_action_record(
     mode: str = "",
     eval_ms: Optional[int] = None,
     authority_hash: Optional[str] = None,
+    detail: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Append one signed record for an evaluated tool call (any verdict).
+
+    ``detail`` adds the caller's own fields (a channel's ``reference_id``, say).
+    It cannot replace a field below.
 
     Raises on I/O/lock failure so the caller can honor ``strict()``; callers
     on the tool path wrap this in try/except for the default best-effort
@@ -370,6 +399,7 @@ def append_action_record(
     meta = event.get("metadata") or {}
     view = _scrubbed_view(event)
     record: Dict[str, Any] = {
+        **(detail or {}),
         "record_type": "action",
         "ts": datetime.now(timezone.utc).isoformat(),
         # Identity — field names match receipt_signing.signed_identity().
@@ -410,6 +440,10 @@ def append_action_record(
     }
     if authority_hash and session_id:
         _LAST_AUTHORITY[session_id] = authority_hash
+    if session_id:
+        if len(_LAST_WHO) >= 10_000:  # a server sees new sessions for months
+            _LAST_WHO.clear()
+        _LAST_WHO[session_id] = (record["subject"], record["subagent_id"])
     return _append(record)
 
 
@@ -428,17 +462,23 @@ def append_approval_record(
     agent_name: str = "",
     resource: Optional[Dict[str, Any]] = None,
     rules: Optional[list] = None,
+    subject: Any = None,
 ) -> Dict[str, Any]:
     """Append one signed record for a human-approval outcome
-    (``approved | denied | expired | timeout | request_failed``)."""
+    (``approved | denied | expired | timeout | request_failed``).
+
+    ``subject`` is whose call was held; without it, the session's last one."""
+    last_subject, subagent_id = _LAST_WHO.get(session_id, ({}, None)) if session_id else ({}, None)
+    if hasattr(subject, "as_dict"):
+        subject = subject.as_dict()
     record: Dict[str, Any] = {
         "record_type": "approval",
         "ts": datetime.now(timezone.utc).isoformat(),
         "device_id": _device_id(),
         "agent": agent,
         "agent_name": agent_name or agent,
-        "subagent_id": None,
-        "subject": {},
+        "subagent_id": subagent_id,
+        "subject": subject or last_subject,
         "prismor_version": _prismor_version(),
         "session_id": session_id,
         "tool_name": tool or None,
@@ -452,7 +492,7 @@ def append_approval_record(
         "fingerprint": fingerprint or None,
         "rules": rules if rules is not None else ([rule_id] if rule_id else []),
         "severity": severity,
-        "reason": reason or f"human approval {status}",
+        "reason": _mask_personal(_scrub(reason)) if reason else f"human approval {status}",
         **_policy_ref(),
         # Same scope as the action it resolves: the session's last decision.
         "authority_hash": _LAST_AUTHORITY.get(session_id) if session_id else None,
