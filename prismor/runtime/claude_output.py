@@ -114,6 +114,52 @@ def read_notice(payload: Dict[str, Any]) -> Optional[str]:
 _MARKER = "[REDACTED:secret]"
 
 
+def _before_after(payload: Dict[str, Any]) -> tuple:
+    """``(file name, text now, text once this Write/Edit has run)``."""
+    ti = payload.get("tool_input") or {}
+    target = Path(ti.get("file_path") or ti.get("notebook_path"))
+    if not target.is_absolute():
+        target = Path(payload.get("cwd") or ".") / target
+    old = target.read_text(encoding="utf-8", errors="replace")
+    if payload.get("tool_name") == "Write":
+        return target.name, old, str(ti.get("content") or "")
+    if payload.get("tool_name") == "NotebookEdit":
+        cell = next(c for c in json.loads(old)["cells"] if c.get("id") == ti.get("cell_id"))
+        return target.name, "".join(cell["source"]), str(ti.get("new_source") or "")
+    after = old
+    for e in ti.get("edits") or [ti]:
+        after = after.replace(e["old_string"], e["new_string"], -1 if e.get("replace_all") else 1)
+    return target.name, old, after
+
+
+def pii_mask_write(payload: Dict[str, Any], settings: Any, local_enforce: bool) -> Optional[str]:
+    """Why this Write/Edit must be refused: it saves a PII mask over the real value.
+
+    The agent only ever saw the mask, so rewriting the file from what it read
+    would destroy the data. Refused when a value is gone from the file and more
+    copies of its mask are there than before, whatever the mask style.
+    ponytail: file tools only, like ``marker_write``; a shell heredoc that
+    rewrites the whole file is not covered.
+    """
+    if (payload.get("tool_name") not in ("Write", "Edit", "MultiEdit", "NotebookEdit")
+            or not settings.masks_model_input(local_enforce)):
+        return None
+    try:
+        from prismor.runtime.pii import detect, mask_token
+        name, old, after = _before_after(payload)
+        # "[REDACTED:" is the data-boundary mask, which a proxy in enforce applies first.
+        lost = [h for h in detect(old, settings).hits if h.value not in after
+                and any(after.count(t) > old.count(t)
+                        for t in (mask_token(h, settings), "[REDACTED:"))]
+    except Exception:
+        return None
+    if not lost:
+        return None
+    return (f"Prismor: {name} holds personal data ({', '.join(sorted({h.entity for h in lost}))}) "
+            "that you only saw masked, and this call would write the mask over the real value. Use Edit "
+            "on the other lines and leave the masked value out of old_string and new_string.")
+
+
 def marker_write(payload: Dict[str, Any]) -> Optional[str]:
     """Why this Write/Edit must be refused: it would save our mask over a key.
 
@@ -134,20 +180,7 @@ def marker_write(payload: Dict[str, Any]) -> Optional[str]:
     try:
         from prismor.runtime.cloaking.patterns import mask_credentials
         from prismor.runtime.redaction import _URL_PASSWORD, _mask_url_password
-        target = Path(path)
-        if not target.is_absolute():
-            target = Path(payload.get("cwd") or ".") / target
-        old = target.read_text(encoding="utf-8", errors="replace")
-        if tool == "Write":
-            after = str(ti.get("content") or "")
-        elif tool == "NotebookEdit":
-            cell = next(c for c in json.loads(old)["cells"] if c.get("id") == ti.get("cell_id"))
-            old, after = "".join(cell["source"]), str(ti.get("new_source") or "")
-        else:
-            after = old
-            for e in ti.get("edits") or [ti]:
-                after = after.replace(e["old_string"], e["new_string"],
-                                      -1 if e.get("replace_all") else 1)
+        name, old, after = _before_after(payload)
         if after.count(_MARKER) <= old.count(_MARKER):
             return None
         masked = _URL_PASSWORD.sub(_mask_url_password, mask_credentials(old)[0])
@@ -156,22 +189,32 @@ def marker_write(payload: Dict[str, Any]) -> Optional[str]:
             return None
     except Exception:
         return None
-    return (f"Prismor: {target.name} holds a credential that you only saw masked, and this "
+    return (f"Prismor: {name} holds a credential that you only saw masked, and this "
             f"call would write {_MARKER} over it. Edit the other lines with Edit, leaving "
             "the line with the credential out of old_string and new_string.")
 
 
 def rewrite(payload: Dict[str, Any], workspace: Path, engine: Any,
-            enforce: bool) -> Optional[Any]:
+            enforce: bool, paused: bool = False) -> Optional[Any]:
     """The masked ``tool_response`` for a Claude PostToolUse, or None to keep it."""
     if payload.get("hook_event_name") != "PostToolUse":
         return None
     tool = payload.get("tool_name")
     response = payload.get("tool_response")
-    if tool in _FILE_TOOLS or response is None:
+    if response is None:
         return None
+    pii = None if paused else getattr(engine, "pii", None)
+    if pii is not None and not pii.masks_model_input(enforce):
+        pii = None
     try:
         new = response
+        if pii is not None:
+            from prismor.runtime.pii import mask_tree
+            new = mask_tree(new, pii)
+        # Personal data in a file is masked, and ``pii_mask_write`` guards the
+        # way back. Credentials there keep their notice instead.
+        if tool in _FILE_TOOLS:
+            return new if new != response else None
         if (tool == "Grep" and enforce and engine is not None and isinstance(response, dict)
                 and isinstance(response.get("content"), str)):
             tool_input = payload.get("tool_input") or {}
@@ -180,7 +223,7 @@ def rewrite(payload: Dict[str, Any], workspace: Path, engine: Any,
                 base = os.path.dirname(base)
             content = _withhold_secret_lines(response["content"], base, engine)
             if content != response["content"]:
-                new = {**response, "content": content}
+                new = {**new, "content": content if pii is None else mask_tree(content, pii)}
         from prismor.runtime.redaction import redact_payload_values
         new, _ = redact_payload_values(new, workspace=workspace, data_boundary=enforce,
                                        engine=engine)

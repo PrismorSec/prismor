@@ -1541,6 +1541,7 @@ class Screen:
         # for where the agent is. A path a remote client claims never drives
         # a file read.
         self.client_cwd = False
+        self.local_disk = False
         # Declared conversations (X-Prismor-Session): which messages were
         # already screened, and which were blocked. See conversation_delta.
         self._screened: "OrderedDict[str, Dict[str, set]]" = OrderedDict()
@@ -1585,6 +1586,53 @@ class Screen:
 
     def connections(self) -> Any:
         return self._policy().agent_connections
+
+    def outbound_pii(self, body: Optional[Dict[str, Any]]) -> Any:
+        """The ``settings.pii`` to mask this request with, or None.
+
+        A proxy on its own neutral directory has no git remote. An org that
+        claims repos by pattern would read that as a personal workspace and its
+        PII policy would silently not apply, so the scope is taken from the
+        directory the agent says it works in, and an unknown one is the org's.
+        """
+        pii = self._policy().pii
+        if self.client_cwd and pii.source != "remote":
+            from prismor.runtime.enterprise import identity, remote_policy
+            from prismor.runtime.enterprise.workspace_scope import is_managed
+            if identity.is_enrolled() and not identity.revoked_info():
+                cwd = agent_cwd(body) if body is not None else ""
+                stanza = ((remote_policy.verify_and_load() or {}).get("settings") or {})
+                if (isinstance(stanza.get("pii"), dict) and (not cwd or is_managed(Path(cwd)))
+                        and str(stanza.get("device_mode") or "").lower() != "observe"):
+                    from prismor.runtime.pii import PiiSettings
+                    pii = PiiSettings.from_mapping(stanza["pii"], source="remote")
+        return pii if pii.masks_model_input(self.mode == "enforce") else None
+
+    #: Whole-file and find-and-replace tools: Claude Code, OpenCode, Gemini CLI.
+    _WRITERS = {"write": "Write", "write_file": "Write", "edit": "Edit", "replace": "Edit",
+                "multiedit": "MultiEdit", "notebookedit": "NotebookEdit"}
+
+    def mask_write_refusal(self, tool_name: str, arguments: Any, session_id: str) -> Optional[str]:
+        """Why a proposed file write must not run: it would save a mask that
+        :meth:`outbound_pii` put in the model's view over the real value.
+        Only on a loopback proxy, which shares the agent's disk."""
+        writer = self._WRITERS.get(str(tool_name).lower())
+        if not self.local_disk or writer is None or not isinstance(arguments, dict):
+            return None
+        try:
+            pii = self.outbound_pii(None)
+            if pii is None:
+                return None
+            from prismor.runtime.claude_output import pii_mask_write
+            a = dict(arguments)
+            for ours, theirs in (("file_path", "filePath"), ("old_string", "oldString"),
+                                 ("new_string", "newString"), ("replace_all", "replaceAll")):
+                if theirs in a:
+                    a.setdefault(ours, a[theirs])
+            return pii_mask_write({"tool_name": writer, "tool_input": a,
+                                   "cwd": self._cwd_of.get(session_id, "")}, pii, self.mode == "enforce")
+        except Exception:
+            return None
 
     # -- threads ---------------------------------------------------------
 
@@ -3140,7 +3188,7 @@ class StreamScreen:
         self.screen.log(decision, tool_name)
         blocking = self.screen.blocking(decision)
         if blocking is None:
-            return None
+            return self.screen.mask_write_refusal(tool_name, arguments, self.session_id)
         # Logged here, with the rule, even when the caller hears the spoken line.
         sys.stderr.write(f"[prismor-proxy] {refusal_reason(blocking)} (tool={tool_name})\n")
         return refusal_reason(blocking, self.spoken)
@@ -3822,6 +3870,22 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 return
             raw_body = _mask_raw(raw_body, self.screen.redact)
             body = _loads_object(raw_body)
+        # Personal data, on every path that reaches a provider: judged or not,
+        # screened in parallel, or observed. Last, so nothing can put it back.
+        pii = None
+        if raw_body and self.screen is not None:
+            try:
+                pii = self.screen.outbound_pii(body)
+                if pii is not None:
+                    if encoding and encoding.lower() != "identity" and not self._decoded:
+                        raise ValueError(f"could not read the {encoding}-encoded body")
+                    raw_body = _mask_pii(raw_body, pii)
+                    body = _loads_object(raw_body)
+            except Exception as exc:
+                self._refuse(provider, "Blocked by Prismor: personal data could not be checked "
+                                       f"({exc.__class__.__name__}), so the request was not sent "
+                                       "(policy: settings.pii)")
+                return
         if body is not None and isinstance(self._key_meta.get("body"), dict):
             raw_body = json.dumps(apply_body_rules(body, self._key_meta["body"])).encode()
 
@@ -3838,7 +3902,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             # send what it signed. Something was masked: only we could sign that.
             if _same_json(original, raw_body):
                 raw_body = original
-            elif self.screen is not None and self.screen.mode == "enforce":
+            elif self.screen is not None and (self.screen.mode == "enforce" or pii is not None):
                 self._refuse(provider, "Blocked by Prismor: this request had to be changed (a secret "
                                        "masked or content removed), and the client signed the original "
                                        "for AWS. Set \"auth\": \"aws-sigv4\" on the upstream so the "
@@ -4243,6 +4307,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 blocked[id(call_obj)] = refusal_reason(blocking, getattr(self, "_spoken", False))
                 sys.stderr.write(
                     f"[prismor-proxy] {blocked[id(call_obj)]} (tool={tool_name})\n")
+                continue
+            masked_write = self.screen.mask_write_refusal(tool_name, arguments, sid)
+            if masked_write:
+                blocked[id(call_obj)] = masked_write
         if blocked:
             body = _strip_blocked_calls(provider, body, blocked,
                                         rename=getattr(self, "_cc_class", "") == "main")
@@ -4737,6 +4805,22 @@ def _mask_in_place(node: Any, redact: Callable[[str], str]) -> None:
                 _mask_in_place(value, redact)
 
 
+def _mask_pii(raw: bytes, settings: Any) -> bytes:
+    """``raw`` with personal data masked, byte-identical when there is none.
+    Bytes that are not text (an uploaded image or PDF) are not read."""
+    from prismor.runtime.pii import mask_tree
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    try:
+        node = json.loads(text)
+    except ValueError:
+        return str(mask_tree(text, settings)).encode("utf-8")
+    masked = mask_tree(node, settings)
+    return raw if masked == node else json.dumps(masked).encode("utf-8")
+
+
 def _same_json(a: bytes, b: bytes) -> bool:
     """Same JSON value, and ``a`` repeats no key (a parser keeps only the last,
     so what was judged may not be what another parser would read)."""
@@ -5190,6 +5274,7 @@ def build_proxy_server(host: str = "127.0.0.1", port: int = 7080,
         agent_name=agent_name,
     )
 
+    ProxyHandler.screen.local_disk = _is_loopback_host(host)
     ProxyHandler.screen.client_cwd = workspace is None and _is_loopback_host(host)
     server = _ThreadingHTTPServer((host, port), ProxyHandler)
     return server, ws, warm, config
