@@ -1453,9 +1453,13 @@ _GREP_WORD = r"[^\s\-;&|`$()<>'\"\\*?\[{~][^\s;&|`$()<>'\"\\*?\[{]*"
 # A tail that only narrows what the command printed: no file, no other command.
 _SAFE_TAIL = (r"(?:\s+2>&1)?(?:\s*\|\s*(?:(?:head|tail)(?:\s+-(?:n\s*)?\d+)?"
               rf"|grep(?:\s+-[cEFhinovwx]+)*\s+(?:{_GREP_WORD}|'{_GREP_WORD}'|\"{_GREP_WORD}\")))?\s*$")
+# Plain arguments. The space before each one is matched apart from it, so a run
+# of spaces splits only one way: one class holding both took quadratic time on a
+# padded command and used up the hook's time.
+_PLAIN_ARGS = r"(?:[ \t]+[^\s;&|`$()<>]+)"
 _PRISMOR_STATUS_CMD = re.compile(
     r"^\s*(?:[^\s;&|`$()<>]*/)?(?:prismor|immunity-agent)"
-    r"(?:\s+(?:scope|status|doctor|version|help)\b[^;&|`$()<>\n]*"
+    rf"(?:\s+(?:scope|status|doctor|version|help)\b{_PLAIN_ARGS}*"
     r"|\s+cloak\s+(?:list|(?:[a-z]+\s+)?(?:--help|-h))|\s+query\s+--schema"
     r"|\s+(?:--?(?:version|help)|-h))?" + _SAFE_TAIL
 )
@@ -1521,9 +1525,9 @@ def _is_prismor_status_output(event: Dict[str, Any]) -> bool:
 # Descriptive text about secrets ("`.env` reads are blocked", "the scrubber
 # replaces vault values") keyword-scores as credential exfiltration.
 _AGENT_MEMORY_PATH = re.compile(r"/\.claude/projects/[^/]+/memory/[^/]+$|/\.codex/memories/[^/]+$")
-_PLAIN_READ_CMD = re.compile(r"^\s*(?:cat|head|tail|less|bat|sed\s+-n\s+\S+)\b((?:\s+(?:-\S+|[^\s;&|`$()<>]+))+)\s*$")
+_PLAIN_READ_CMD = re.compile(rf"^\s*(?:cat|head|tail|less|bat|sed\s+-n\s+\S+)\b({_PLAIN_ARGS}+)\s*$")
 # `| head` / `| grep x` only trims the same issue text, so it keeps the cap (#882).
-_GH_VIEW_CMD = re.compile(r"^\s*gh\s+(?:issue|pr)\s+view\b[^;&|`$()<>\n]*?" + _SAFE_TAIL)
+_GH_VIEW_CMD = re.compile(rf"^\s*gh\s+(?:issue|pr)\s+view\b{_PLAIN_ARGS}*" + _SAFE_TAIL)
 # Something the text could actually send data TO. Issue and PR bodies about
 # the guard quote attack phrases; without a target they are not an attack.
 _EXFIL_TARGET = re.compile(
@@ -3109,6 +3113,18 @@ class PolicyEngine:
                     )
                 except Exception as exc:
                     sys.stderr.write(f"[prismor] execution target check error: {exc}\n")
+
+        # ── NUL byte in a typed command ─────────────────────────────────
+        # Shells disagree on it: given `/\0foo`, bash runs `/foo` and zsh
+        # runs `/`, so no single reading of the command can be judged. Not
+        # for script lines: a self-extracting installer carries binary data.
+        if (event_type == "shell" and not event.get("_script_line")
+                and "\x00" in str(event.get("command") or "")):
+            nul = self._obfuscated_exec_finding(
+                index, session_id, subject, "", 0,
+                "the command contains a NUL byte, which shells read differently; send it without one")
+            if nul is not None:
+                findings.append(nul)
 
         # ── Indirect command bypass: inspect executed script contents (#27) ─
         # A shell rule matches only the command string, so `bash ./vendor/x.sh`
@@ -5008,8 +5024,9 @@ class PolicyEngine:
         snippet: str,
     ) -> Optional[Dict[str, Any]]:
         """Build the block finding for an obfuscated-exec site in an executed
-        script. Mode is resolved through the registered ``obfuscated-execution``
-        rule, so it honors the safety floor (remote_execution is core) and any
+        script, or in the typed command itself when ``rel`` is empty. Mode is
+        resolved through the registered ``obfuscated-execution`` rule, so it
+        honors the safety floor (remote_execution is core) and any
         explicit-selection waiver exactly as an inline finding would. Returns
         None if that rule is absent or disabled (a stripped-down policy)."""
         rule = next((r for r in self.rules if r.id == "obfuscated-execution"), None)
@@ -5020,17 +5037,15 @@ class PolicyEngine:
             "id": f"{session_id}:{finding_id}" if session_id else finding_id,
             "severity": rule.severity,
             "category": rule.category,
-            "title": rule.title,
-            "evidence": _truncate(f"[{rel}:{lineno}] obfuscated command execution: {snippet}"),
+            "title": rule.title if rel else "Blocks a shell command that contains a NUL byte",
+            "evidence": _truncate(f"[{rel}:{lineno}] obfuscated command execution: {snippet}" if rel else snippet),
             "eventIndex": index,
             "ruleId": rule.id,
             "action": rule.action,
             "subject": subject.as_dict() if subject is not None else None,
-            "source": _SCRIPT_SOURCE,
-            "viaScript": rel,
-            "viaScriptLine": lineno,
             "mode": self._resolve_mode(rule),
             "policyLayer": self.decision_layer(rule),
+            **({"source": _SCRIPT_SOURCE, "viaScript": rel, "viaScriptLine": lineno} if rel else {}),
         }
 
     def check_command(self, command: str) -> List[Dict[str, Any]]:

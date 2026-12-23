@@ -621,7 +621,7 @@ def collect(
     for target in resolve_targets(command, cwd):
         try:
             key = str(target.path.resolve())
-        except OSError:
+        except (OSError, ValueError):  # ValueError: a NUL byte in the path
             continue
         if key in seen:
             continue

@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.94.1] — 2026-12-23
+
+### Security
+- **A command with a NUL byte in it is blocked**, under `obfuscated-execution`. bash drops the byte and zsh ends the word at it, so the command that runs is not the one that was checked. One such path also ended the inspection of every script, `make` target, `npm` script and Dockerfile in the command.
+- **A comment that ends in a backslash no longer hides the line below it.** The two were read as one comment, so the command on the second line was not checked.
+- **Files in the project can no longer be loaded by Prismor's own Python.** The cloaking hooks, the sandbox runner and three background tasks started Python in the project folder, so a file named `json.py` or a folder named `prismor` there was imported, and could switch the env-file guard off or run before the sandbox started.
+- **The env-file guard checks every line of a command that starts with `prismor cloak`.** The exemption for that command also covered the lines after it.
+- **Long runs of spaces no longer use up the hook's time.** Output of a padded `prismor status` or `gh pr view` command could go unchecked for injected instructions.
+- **Cloaking no longer misses secrets when `grep` or `tr` fails.** On macOS, one registered secret of about 2.6 KB or more, or a single invalid UTF-8 byte, made the search stop, and the hooks read that as "no secret here". Bash output could then show secrets split over several lines, and the Read, Grep and `@file` guards could let a file holding a secret through. A failed search now leads to the full check.
+
 ### Added
 - **Your own PII patterns, set for every laptop from the console.** `settings.pii.custom_patterns` takes a name and a regular expression for identifiers only your organization knows about. See [PII detection](docs/pii.md).
 - **An org admin can route Claude Code and Codex through the local proxy on every enrolled device.** With `settings.llm_proxy.enabled` in the signed org policy, a device starts `prismor proxy` in the background, points both agents at it and keeps their own logins. Turning it off takes out only what Prismor wrote. If the proxy cannot run, the agents stop instead of sending traffic unscreened. `prismor status` and the console show which agents are really routed, judged by the sessions the proxy served. OpenCode and Gemini CLI are not routed yet. See [llm-proxy.md](docs/llm-proxy.md#turning-it-on-for-enrolled-devices).

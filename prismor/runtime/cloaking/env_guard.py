@@ -244,6 +244,8 @@ def _tokens(command: str):
     `\\cat` and `c""at` are all `cat`; newlines kept as separators), or None
     when it does not lex (unbalanced quotes)."""
     import shlex
+    from prismor.runtime.shell_context import join_lines
+    command = join_lines(command, "")   # shlex drops the newline after `# note \\`
     try:
         lex = shlex.shlex(_FD_RE.sub("", _IFS_RE.sub(" ", winslash(command))), posix=True, punctuation_chars=_PUNCT)
         lex.whitespace = " \t\r"

@@ -76,6 +76,15 @@ _is_env_basename() {
   return 1
 }
 
+# $1 = interpreter, $2 = code, rest = its arguments. The hook starts in the
+# project, and a plain `-c` puts that folder on the module path, so a project
+# file named like a module would run here and could switch the guard off. -I
+# leaves out the folder and PYTHONPATH; only Prismor's own root is added.
+_guard_run() {
+  local py="$1" code="$2"; shift 2
+  "$py" -I -c "import sys; sys.path.insert(0, sys.argv.pop(1)); $code" "$_PKG_ROOT" "$@"
+}
+
 # The first interpreter that can import the checker. On Windows `python3` is
 # usually the Microsoft Store alias stub, which exits non-zero, so this check
 # failed and the read went through.
@@ -83,8 +92,7 @@ _guard_python() {
   local c
   for c in "${PRISMOR_PYTHON:-}" python3 python; do
     [[ -n "$c" ]] || continue
-    if PYTHONPATH="$_PKG_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$c" -c \
-        'import prismor.runtime.cloaking.env_guard' >/dev/null 2>&1; then printf '%s' "$c"; return; fi
+    if _guard_run "$c" 'import prismor.runtime.cloaking.env_guard' >/dev/null 2>&1; then printf '%s' "$c"; return; fi
   done
 }
 
@@ -108,7 +116,7 @@ _deny_if_unprotected() {
   local py report
   py="$(_guard_python)"
   [[ -n "$py" ]] || return 0
-  report="$(PYTHONPATH="$_PKG_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$py" -c \
+  report="$(_guard_run "$py" \
     'from prismor.runtime.cloaking.env_guard import main; main()' "$@" 2>/dev/null)" || return 0
   _deny_report "$how" "$report"
 }
@@ -124,7 +132,7 @@ if [[ "$tool_name" == "Read" ]]; then
   [[ "$_lc" == *env* || -L "$file_path" ]] || exit 0
   _py="$(_guard_python)"
   [[ -n "$_py" ]] || exit 0
-  report="$(PYTHONPATH="$_PKG_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$_py" -c \
+  report="$(_guard_run "$_py" \
     'from prismor.runtime.cloaking.env_guard import read_main; read_main()' "$file_path" "$cwd" 2>/dev/null)" || exit 0
   _deny_report "reading" "$report"
   exit 0
@@ -136,7 +144,7 @@ if [[ "$tool_name" == "Grep" ]]; then
   gpath="$(printf '%s' "$input" | jq -r '.tool_input.path // empty')"   # empty, relative, C:\x or /c/x: Python resolves it against cwd
   py="$(_guard_python)"
   [[ -n "$py" ]] || exit 0
-  report="$(PYTHONPATH="$_PKG_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$py" -c \
+  report="$(_guard_run "$py" \
     'from prismor.runtime.cloaking.env_guard import grep_main; grep_main()' "$gpath" \
     "$(printf '%s' "$input" | jq -r '.tool_input.glob // empty')" \
     "$(printf '%s' "$input" | jq -r '.tool_input.type // empty')" "$cwd" 2>/dev/null)" || exit 0
@@ -152,7 +160,12 @@ cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty')"
 # names the file but never prints values — allowed when it is the WHOLE
 # command. Anywhere-in-the-command matching let `prismor cloak list; cat .env`
 # through, and #440's `prismer` spelling exempted nothing real at all.
-if [[ "$cmd" =~ ^[[:space:]]*([/A-Za-z0-9_.~-]*/)?prismor[[:space:]]+cloak([[:space:]][^\;\&\|\`\$\<\>]*)?$ ]]; then
+# A line break starts another command, so a multi-line one is checked below. A
+# continued line is still one command, but not after a comment or a `\\`.
+nl=$'\n'
+one="$cmd"
+[[ "$cmd" == *'#'* ]] || one="${cmd//[[:space:]]\\$nl/ }"
+if [[ "$one" != *[$'\n\r']* && "$one" =~ ^[[:space:]]*([/A-Za-z0-9_.~-]*/)?prismor[[:space:]]+cloak([[:space:]][^\;\&\|\`\$\<\>]*)?$ ]]; then
   exit 0
 fi
 
@@ -189,7 +202,7 @@ fi
 # symlinks. A path inside `ssh host '<cmd>'` is a file on the other machine.
 _py="$(_guard_python)"
 [[ -n "$_py" ]] || exit 0
-report="$(printf '%s' "$cmd" | PYTHONPATH="$_PKG_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$_py" -c \
+report="$(printf '%s' "$cmd" | _guard_run "$_py" \
   'from prismor.runtime.cloaking.env_guard import bash_main; bash_main()' "$cwd" 2>/dev/null)" || exit 0
 unknown_env="$(printf '%s' "$report" | jq -r '.unknown // empty')"
 if [[ -n "$unknown_env" ]]; then

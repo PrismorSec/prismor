@@ -278,7 +278,10 @@ def _refresh_in_background(home: Path) -> None:
         stamp.touch()
         import subprocess
         import sys
-        subprocess.Popen([sys.executable, "-m", "prismor.runtime.pricing"],  # nosec B603 - fixed argv
+        # -I: the hook's folder is the project, whose files must not be importable.
+        code = (f"import sys; sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r}); "
+                "from prismor.runtime.pricing import _table; _table(fetch=True)")
+        subprocess.Popen([sys.executable, "-I", "-c", code],  # nosec B603 - fixed argv
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True, close_fds=True)
     except Exception:
