@@ -188,6 +188,37 @@ class TestCheckMatchesTheHook(unittest.TestCase):
         from prismor.runtime.cli import _effective_verdict
         self.assertEqual(_effective_verdict({"mode": "observe", "action": "block"}), "WARN")
 
+    def test_context_inert_enforce_block_rule_reports_warn_like_the_hook(self):
+        from prismor.runtime.cli import _blocks, _effective_verdict
+        from prismor.runtime.hooks import should_block
+        from prismor.runtime.policy_engine import PolicyEngine
+
+        cmd = "grep -icE 'weights|shutdown|queue' /etc/hosts"
+        event = {"type": "shell", "command": cmd, "agent_event": "PreToolUse"}
+        findings = PolicyEngine().evaluate(event, 0)
+        inert = [f for f in findings if f["ruleId"] == "destructive-command"]
+        self.assertTrue(inert)
+        self.assertTrue(inert[0]["contextInert"])
+        self.assertIsNone(should_block(inert, event))
+        self.assertEqual(_effective_verdict(inert[0]), "WARN")
+        self.assertFalse(_blocks(inert[0]))
+        self.assertEqual(
+            _effective_verdict({"mode": "enforce", "action": "log", "contextInert": True}),
+            "LOG",
+        )
+
+    def test_context_inert_timeout_wrapped_grep_does_not_block_in_check(self):
+        from prismor.runtime.cli import _blocks, _effective_verdict
+        from prismor.runtime.policy_engine import PolicyEngine
+
+        cmd = "timeout 5 grep -icE 'weights|shutdown|queue' /etc/hosts"
+        findings = PolicyEngine().check_command(cmd)
+        destructive = [f for f in findings if f["ruleId"] == "destructive-command"]
+        self.assertTrue(destructive)
+        self.assertTrue(destructive[0]["contextInert"])
+        self.assertEqual(_effective_verdict(destructive[0]), "WARN")
+        self.assertFalse(_blocks(destructive[0]))
+
     def test_check_says_when_paused(self):
         from prismor.runtime import cli
         with mock.patch("prismor.runtime.pause.active_state", return_value={"source": "local"}):
