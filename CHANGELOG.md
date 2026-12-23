@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.94.2] — 2026-12-23
+
 ### Added
 - **The console gets the permission mode, effort level, prompt ID and tool run time of each Claude Code call.** They are labels, an ID and a number, so they are sent in redacted mode too. See [Extended Capture](docs/extended-capture.md).
 - **A call that Prismor allowed and Claude Code then refused is recorded as `refused`,** with who refused it: the person at the prompt, auto mode, a permission rule or another tool's hook. Before, it looked like it ran. Sent under full capture.
