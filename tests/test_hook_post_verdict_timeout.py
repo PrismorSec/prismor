@@ -192,12 +192,15 @@ def test_run_until_nests_and_gives_the_time_back(monkeypatch):
         with pytest.raises(ZeroDivisionError):  # an ordinary error still comes out
             hook_failclosed.run_until(1.0, lambda: 1 / 0)
 
-        def brief():
-            end = time.monotonic() + 0.001
+        def brief(seconds):
+            end = time.monotonic() + seconds
             while time.monotonic() < end:
                 pass
-        cut = [hook_failclosed.run_until(hook_failclosed.time_left() - 0.001, brief)
-               for _ in range(1000)]  # work that ends just as its timer fires
+        # Work that ends around when its 1 ms timer fires. The length sweeps 0
+        # to 2 ms so a slow runner still sees both outcomes.
+        cut = [hook_failclosed.run_until(hook_failclosed.time_left() - 0.001,
+                                         lambda: brief(i % 21 / 10000))
+               for i in range(1000)]
         assert len(set(cut)) == 2, "the race was not exercised"
         assert hook_failclosed.time_left() > 20
     finally:
