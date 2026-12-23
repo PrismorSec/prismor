@@ -247,6 +247,33 @@ def test_copilot_timeout_in_observe_lets_the_call_through(env):
     assert json.loads(r.stdout)["permissionDecision"] == "deny", r
 
 
+@pytest.mark.skipif(os.name == "nt", reason="runs the sh form of the command")
+@pytest.mark.parametrize("missing", ["python", "launcher"])
+def test_copilot_launcher_that_cannot_start(env, tmp_path, missing):
+    """No code of ours runs here, so the installed command itself has to pass it."""
+    _, ws, _ = env
+
+    def run(mode, **extra):
+        cmd = hooks._dispatcher_command(repo_root=REPO, workspace=ws, agent="copilot", mode=mode, shim_home=tmp_path / "sh")
+        gone = sys.executable if missing == "python" else str(tmp_path / "sh" / "hook-dispatch.py")
+        return subprocess.run(["sh", "-c", cmd.replace(gone, str(tmp_path / "gone"))], input="{}", capture_output=True,
+                              text=True, env={"PATH": os.environ["PATH"], **extra}, timeout=30).returncode
+    assert run("observe") == 0
+    assert run("observe", PRISMOR_HOOK_REQUIRED="1") != 0
+    assert run("enforce") != 0
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_copilot_observe_command_is_still_read_by_doctor(env, tmp_path, monkeypatch, windows):
+    _, ws, _ = env
+    monkeypatch.setattr(hooks, "_IS_WINDOWS", windows)
+    lines = {m: hooks._dispatcher_command(repo_root=REPO, workspace=ws, agent="copilot", mode=m, shim_home=tmp_path / "sh")
+             for m in ("observe", "enforce")}
+    assert "PRISMOR_HOOK_REQUIRED" in lines["observe"] and "PRISMOR_HOOK_REQUIRED" not in lines["enforce"]
+    bare = {m: hooks._strip_powershell_wrapper(line) for m, line in lines.items()}
+    assert bare["observe"].endswith("--mode observe") and bare["enforce"].endswith("--mode enforce")
+
+
 # ── Copilot: tools that were recorded as unknown ─────────────────────────────
 
 @pytest.mark.parametrize("tool,args,expect", [
