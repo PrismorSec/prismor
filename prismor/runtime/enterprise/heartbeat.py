@@ -90,6 +90,12 @@ def device_status_record(workspace: Optional[Path] = None) -> Dict[str, Any]:
     except Exception:
         pass
     mode = _hook_mode(agents, workspace or home) if scan else None
+    proxy = None
+    try:
+        from prismor.runtime.enterprise import proxy_route
+        proxy = proxy_route.status() if scan else None
+    except Exception:
+        pass
     return {
         "schema": "prismor.runtime.telemetry.v1",
         "event_id": "evt_" + uuid.uuid4().hex,
@@ -114,6 +120,8 @@ def device_status_record(workspace: Optional[Path] = None) -> Dict[str, Any]:
             # observe | enforce | mixed: what the hooks above were installed
             # with, so the console has a mode before the first finding arrives.
             **({"mode": mode} if mode else {}),
+            # Only while the org routes agents through the local proxy.
+            **({"proxy": proxy} if proxy else {}),
         },
     }
 
@@ -152,6 +160,20 @@ def _hook_mode(agents: Dict[str, Any], workspace: Path) -> Optional[str]:
     if not modes:
         return None
     return modes.pop() if len(modes) == 1 else "mixed"
+
+
+def request_status() -> None:
+    """Send a device_status with the next flush instead of at the next hour."""
+    path = _counter_path()
+    try:
+        from prismor.runtime.store import file_lock
+        with file_lock(path):
+            data = _load(path)
+            data["last_status"] = 0
+            path.write_text(json.dumps(data), encoding="utf-8")
+            path.chmod(0o600)
+    except OSError:
+        pass
 
 
 def status_record_once(workspace: Optional[Path] = None, force: bool = False) -> Optional[Dict[str, Any]]:

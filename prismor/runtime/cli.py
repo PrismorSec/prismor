@@ -1006,6 +1006,8 @@ def _cmd_logout(args: argparse.Namespace, **_: Any) -> Any:
     from prismor.runtime.enterprise import identity as _identity, remote_policy as _remote
     had = _identity.clear_identity()
     _identity.clear_revoked()
+    from prismor.runtime.enterprise import proxy_route as _route
+    _route.reconcile()  # un-enrolled: agents stop using the org's proxy
     try:
         from prismor.runtime.enterprise import telemetry_spool as _spool
         _spool.clear()
@@ -6955,6 +6957,15 @@ def _print_status_overview(workspace: Path) -> None:
             _pmsg += f"  ({_pstate['reason']})"
         print(f"  {_color('Paused:', _YELLOW)}      {_color(_pmsg, _YELLOW)}")
         print(f"               {_pause.HARD_NOTE if _pause.lifts_floor(_pstate) else _pause.FLOOR_NOTE}")
+
+    try:
+        from prismor.runtime.enterprise import proxy_route as _route
+        _routing = _route.status()
+    except Exception:
+        _routing = None
+    if _routing is not None:
+        _up = "running" if _routing["up"] else _color("not running", _RED)
+        print(f"  Org proxy:   {_up}  ({', '.join(f'{a}: {v}' for a, v in _routing['agents'].items()) or 'no agents'})")
 
     # Cloaking — lazy import so the cloaking subsystem stays optional
     cloak_state = "unknown"

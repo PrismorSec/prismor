@@ -306,6 +306,8 @@ DEFAULT_UPSTREAMS: Dict[str, Dict[str, str]] = {
                "api_key_env": "GEMINI_API_KEY",
                "auth_header": "x-goog-api-key"},
     "ollama": {"base_url": "http://127.0.0.1:11434"},
+    # Codex signed in with ChatGPT; picked per request, see ``_chatgpt_login``.
+    "chatgpt": {"base_url": "https://chatgpt.com"},
 }
 
 #: Credentials we swap out in virtual-key mode. Every provider's key lands in
@@ -3550,6 +3552,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
     #: the host the agent called (chatgpt.com, cloudcode-pa…), not the
     #: provider default. Without the token the header is ignored.
     warp_token: str = ""
+    #: Set by enterprise/proxy_route.py on the proxy an org policy started: takes
+    #: this handler, returns True once it has answered the request itself.
+    route: Optional[Callable[[Any], bool]] = None
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -3566,7 +3571,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return False
         refused = browser_gate(self, check_host=not self.config.keys)
         if refused is None:
-            return True
+            return not (self.route and self.route())
         self.close_connection = True  # the unread body would parse as the next request
         self._json({"error": refused[1]}, status=refused[0])
         return False
@@ -3575,6 +3580,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self._json({"status": "ok", "surface": SURFACE_ID,
                         "mode": self.screen.mode if self.screen else "observe"})
+            return
+        if self.headers.get("Upgrade") and generation_route(self.path):
+            # A WebSocket cannot be screened. 426 is what makes Codex switch to
+            # HTTPS at once; the provider's 401 cost it seven tries, about 9 s.
+            self.close_connection = True
+            self._json({"error": "Prismor screens model traffic over HTTPS only"}, status=426)
             return
         self._forward(b"")
 
@@ -3736,9 +3747,26 @@ class ProxyHandler(BaseHTTPRequestHandler):
             subject.task = task
         return subject, meta.get("upstream"), None
 
+    def _chatgpt_login(self) -> bool:
+        """Codex on a ChatGPT login: same calls, another host.
+
+        With only its base URL changed, Codex asks for ``/v1/responses`` whichever
+        way the user signed in, and names the account in a header. OpenAI's API
+        refuses that token. Read per request, so changing login needs no setup.
+        """
+        path = normalized_path(self.path)
+        if not self.headers.get("chatgpt-account-id") or self.config.keys or self._warp_upstream():
+            return False
+        if path.startswith("/v1/"):
+            query = urlsplit(self.path).query
+            self.path = "/backend-api/codex" + path[3:] + (f"?{query}" if query else "")
+            return True
+        return path.startswith("/backend-api/codex/")
+
     # -- the request path ------------------------------------------------
 
     def _forward(self, raw_body: bytes) -> None:
+        chatgpt = self._chatgpt_login()
         provider = self._provider()
         path, query = urlsplit(self.path).path, urlsplit(self.path).query
         self._decoded = False
@@ -3889,7 +3917,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if body is not None and isinstance(self._key_meta.get("body"), dict):
             raw_body = json.dumps(apply_body_rules(body, self._key_meta["body"])).encode()
 
-        name = upstream_override or self._warp_upstream() or ("ollama" if ollama else provider)
+        name = upstream_override or self._warp_upstream() or (
+            "ollama" if ollama else "chatgpt" if chatgpt else provider)
         try:
             chain = self.config.chain(name)
         except ProxyConfigError as exc:

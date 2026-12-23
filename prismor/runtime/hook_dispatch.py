@@ -890,6 +890,13 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                     sys.stderr.write("[prismor] enforcement resumed by your organization.\n")
     except Exception:
         pass
+    # Org-managed proxy routing. After the refresh, so a switch the admin just
+    # flipped is acted on here. Never costs the agent its verdict.
+    try:
+        from prismor.runtime.enterprise import proxy_route as _route
+        _route.on_hook(args.agent, _hook_event or _agent_event, str(payload.get("session_id") or ""))
+    except Exception as _route_exc:
+        sys.stderr.write(f"[prismor] proxy routing error: {_route_exc}\n")
     _perf.lap("remote_policy", then="scope_synthesis")
 
     # (payload / normalized / event were read at the top of hook-dispatch,
