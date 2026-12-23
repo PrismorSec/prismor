@@ -120,7 +120,9 @@ if [[ -n "$mentions" ]]; then
       [[ -f "$sf" ]] || continue
       rv="$(cat "$sf")"
       prismor_scrubbable "$rv" || continue
-      if grep -qF -- "$rv" "$fp" 2>/dev/null; then
+      # First 1024 bytes of each line: macOS grep exits 2, which reads as "not
+      # found", on a pattern over 5117 bytes or (without LC_ALL=C) a bad one.
+      if LC_ALL=C grep -qF -f <(printf '%s\n' "$rv" | LC_ALL=C cut -b 1-1024) -- "$fp" 2>/dev/null; then
         name="$(basename "$sf")"
         prismor_cloak_event prompt_file blocked "$session_id" "$name"
         reason="Prismor cloaking: your prompt references @${mp}, and that file contains the registered secret '${name}'. Claude Code would attach its raw contents to the model context, bypassing cloaking. Remove the @-mention and reference @@SECRET:${name}@@ in a tool command instead — Prismor substitutes the real value at execution time and scrubs it from the output."

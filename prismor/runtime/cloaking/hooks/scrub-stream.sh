@@ -137,9 +137,12 @@ if (( ${#reals[@]} )); then
   fi
   # Needles for the whitespace pass below. One holding whitespace can't match
   # the flattened text, so it is left out (that also keeps one per line).
+  # Only the first 1024 characters: macOS grep exits 2 ("out of memory") when
+  # any one needle is over 5117 bytes, which drops the search for all of them.
+  # A prefix can't miss a full match, and python does the exact replacement.
   needles="$(
     for real in "${reals[@]}" ${vvals[@]+"${vvals[@]}"}; do
-      (( ${#real} >= 16 )) && [[ "$real" != *[[:space:]]* ]] && printf '%s\n' "$real"
+      (( ${#real} >= 16 )) && [[ "$real" != *[[:space:]]* ]] && printf '%s\n' "${real:0:1024}"
     done
   )"
 fi
@@ -182,15 +185,19 @@ _scrub() {
   # ${data//[[:space:]]/} and [[ == *x* ]] in quadratic time: 87 s for 20 KB
   # of output, hours for a big docker log. Needles reach grep through a pipe,
   # never a file or argv. Not `grep -q`: under pipefail its early exit SIGPIPEs
-  # `tr` and a hit would read as a miss.
-  local hit=0 scrubbed _here _py
-  printf '%s' "$data" | tr -d '[:space:]' | grep -F -f <(printf '%s\n' "$needles") >/dev/null && hit=1
-  (( hit )) || return 0
+  # `tr` and a hit would read as a miss. LC_ALL=C: in a UTF-8 locale macOS `tr`
+  # and `grep` stop at the first invalid byte. Only "both ran, no match" skips
+  # python; an error from either counts as a hit.
+  local scrubbed _here _py
+  printf '%s' "$data" | LC_ALL=C tr -d '[:space:]' | LC_ALL=C grep -F -f <(printf '%s\n' "$needles") >/dev/null
+  [[ "${PIPESTATUS[1]} ${PIPESTATUS[2]}" == "0 1" ]] && return 0
   _here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   _py="$(cat "$SECRETS_DIR/.meta/python" 2>/dev/null)"; [[ -x "$_py" ]] || _py=python3
   scrubbed="$(printf '%s' "$data" | "$_py" -I "$_here/../encoded.py" --wrapped "$SECRETS_DIR" && printf x)"
   if [[ "$scrubbed" == *x ]]; then
-    data="${scrubbed%x}"
+    scrubbed="${scrubbed%x}"
+    [[ "$scrubbed" != "$data" ]] || return 0   # a prefix or error hit, nothing to mask
+    data="$scrubbed"
     prismor_cloak_event output redacted "${PRISMOR_CLOAK_SESSION:-}" "" "" Bash
   else
     data="[prismor] output withheld: it holds a registered secret split across lines, and the scrubber could not run."$'\n'

@@ -60,10 +60,12 @@ if [[ "$tool_name" == "Grep" ]]; then
     real="$(cat "$secret_file")"
     prismor_scrubbable "$real" || continue
     # grep -F matches per line; a multi-line value is caught by any of its lines.
-    while IFS= read -r l; do (( ${#l} >= 8 )) && pats+=("$l"); done <<< "$real"
+    # Capped and run under LC_ALL=C: on macOS one pattern over 5117 bytes, or one
+    # holding an invalid UTF-8 byte, makes grep exit 2 and find nothing at all.
+    while IFS= read -r l; do (( ${#l} >= 8 )) && pats+=("${l:0:1024}"); done <<< "$real"
   done
   [[ ${#pats[@]} -gt 0 ]] || exit 0
-  hit="$(grep -rlIF --exclude-dir=.git --exclude-dir=node_modules ${incl[@]+"${incl[@]}"} \
+  hit="$(LC_ALL=C grep -rlIF --exclude-dir=.git --exclude-dir=node_modules ${incl[@]+"${incl[@]}"} \
     -f <(printf '%s\n' "${pats[@]}") -- "$path" 2>/dev/null | head -1)"
   [[ -n "$hit" ]] || exit 0
   _deny "" "Prismor cloaking: a content-mode Grep over '$path' would print lines of '$hit', which holds a registered secret. Use output_mode files_with_matches or count, narrow path/glob to exclude that file, or work with the value as an @@SECRET:name@@ placeholder in a Bash command (its output is scrubbed)."
@@ -95,11 +97,15 @@ for secret_file in "$SECRETS_DIR"/*; do
     # through tr/awk: bash string ops over a large file are slow (about 10s per
     # 18MB under Git Bash) and $(cat) truncates at a NUL byte there. CR and NUL
     # are dropped from the file so CRLF checkouts still match.
-    tr -d '\000\001\r' < "$file_path" 2>/dev/null \
-      | PRISMOR_PAT="$real" awk 'BEGIN { RS = "\001"; p = ENVIRON["PRISMOR_PAT"] } index($0, p) { f = 1 } END { exit f ? 0 : 1 }' \
+    # LC_ALL=C: macOS tr stops at the first invalid UTF-8 byte otherwise.
+    LC_ALL=C tr -d '\000\001\r' < "$file_path" 2>/dev/null \
+      | LC_ALL=C PRISMOR_PAT="$real" awk 'BEGIN { RS = "\001"; p = ENVIRON["PRISMOR_PAT"] } index($0, p) { f = 1 } END { exit f ? 0 : 1 }' \
       || continue
   else
-    grep -qF -- "$real" "$file_path" 2>/dev/null \
+    # A prefix, because macOS grep fails on a pattern over 5117 bytes. A file
+    # holding the first 1024 characters of a secret is worth blocking anyway.
+    real="${real:0:1024}"
+    LC_ALL=C grep -qF -- "$real" "$file_path" 2>/dev/null \
       || { (( utf16 )) && LC_ALL=C tr -d '\000\r' < "$file_path" 2>/dev/null | LC_ALL=C grep -qaF -- "$real"; } || continue
   fi
   what="Reading it"; [[ "$tool_name" == Read ]] || what="Editing it (the result shows the lines around the change)"
