@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+## [1.94.0] — 2026-12-22
+
+### Security
+- **GHSA-w3p6-m5pc-6xwj: a Python script could run a blocked command by reaching it under another name.** `import os; os.system(...)` was stopped, but `from os import system` and other routes to the same function were read as text, so the finding was recorded and not blocked. Whether a script can start a program is now decided from the names it uses. Affects 1.68.4 to 1.93.2. Found internally.
+
 ### Added
 - **`prismor allow <rule> --call <id>`** allows the exact command a block message is about, using the id in that message. Nothing to retype or quote, so it works for a script of many lines. The exception is saved in the workspace where the call was blocked. A command that contains a secret is refused, since `policy.yaml` is a file people commit.
 
