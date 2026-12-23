@@ -1693,7 +1693,10 @@ def _do_install(target: Path, mode: str, rules: List[dict], agents: List[str], c
                     mode=mode,
                 )
                 warning = next((r["loadWarning"] for r in results if r.get("loadWarning")), "")
-                return (False, f"written but not active: {warning}") if warning else (True, "")
+                if warning:
+                    return False, f"written but not active: {warning}"
+                missed = [e for r in results for e in r.get("accountErrors") or []]
+                return (False, f"not installed for another account: {'; '.join(missed)}") if missed else (True, "")
             except Exception as e:
                 return False, str(e)[:200]
         _spinner_run(f"Installing {agent} hooks", _install_hook)
