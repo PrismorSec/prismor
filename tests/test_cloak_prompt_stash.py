@@ -33,7 +33,8 @@ os.environ["PRISMOR_SECRETS_DIR"] = str(_SECRETS)
 os.environ["PRISMOR_PROMPT_STASH_DIR"] = str(_STASH)
 
 _GUARD = _REPO / "prismor" / "runtime" / "cloaking" / "hooks" / "userprompt-guard.sh"
-_GNU_STAT_SHIM = '#!/bin/sh\n# Mimic GNU coreutils stat: -c prints the mtime, -f means --file-system\n# (prints a report to stdout AND exits non-zero).\ncase "$1" in\n  -c) exec /usr/bin/stat -f %m "$3" ;;\n  -f) printf \'  File: "%s"\\n    ID: deadbeef Namelen: 255\\n\' "$3"\n      echo "stat: cannot read file system information" >&2\n      exit 1 ;;\nesac\nexit 1\n'
+# The -c branch asks the real stat, so it needs both forms: this runs on Linux too.
+_GNU_STAT_SHIM = '#!/bin/sh\n# Mimic GNU coreutils stat: -c prints the mtime, -f means --file-system\n# (prints a report to stdout AND exits non-zero).\ncase "$1" in\n  -c) /usr/bin/stat -c %Y "$3" 2>/dev/null || /usr/bin/stat -f %m "$3"; exit ;;\n  -f) printf \'  File: "%s"\\n    ID: deadbeef Namelen: 255\\n\' "$3"\n      echo "stat: cannot read file system information" >&2\n      exit 1 ;;\nesac\nexit 1\n'
 # Synthetic JWT-shaped canary, assembled at runtime so no literal token sits in
 # this file (the cloaking Write guard would otherwise vault it).
 _JWT = ".".join(["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJDQU5BUlkiLCJpYXQiOjB9",
