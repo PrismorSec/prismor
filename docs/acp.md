@@ -61,7 +61,7 @@ agent entry's `env`.
 
 | ACP message | Prismor sees it as | When policy says no |
 |---|---|---|
-| `session/new`, `session/load` | `SessionStart`: project-memory scan (CLAUDE.md / AGENTS.md / GEMINI.md) | Reported in the editor's thread |
+| `session/new`, `session/load`, `session/resume`, `session/fork` | `SessionStart`: project-memory scan (CLAUDE.md / AGENTS.md / GEMINI.md) | Reported in the editor's thread |
 | `session/prompt` (editor → agent) | `UserPromptSubmit`: recorded for session context | Recorded only |
 | `terminal/create` | `PreToolUse`, shell | JSON-RPC error back to the agent; the editor never runs it |
 | `fs/write_text_file` | `PreToolUse`, file write | JSON-RPC error back to the agent |
@@ -121,6 +121,12 @@ Tools an agent runs without reporting them to the editor at all (some run a
 built-in web fetch that way) are invisible here. Only the agent's own hooks, the
 [LLM proxy](llm-proxy.md) or the [mirror](mcp-gateway.md#mirrored-built-ins---mirror-prismor-mirror)
 can govern those.
+
+**ACP v2 (beta).** v2 removes the `fs/*` and `terminal/*` client methods, so
+permission requests are the only calls the proxy can refuse there. It screens
+v2's `tool_call` and `command` subjects like a v1 `toolCall`. A request with no
+subject, or a type it does not know, gets only a text scan and goes to the human.
+With a v2 agent, keep the agent's native hooks installed.
 
 On start the proxy logs which client capabilities the editor offered, for
 example:
