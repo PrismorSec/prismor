@@ -243,6 +243,8 @@ def test_a_separate_codex_account_gets_its_own_hook_and_config(home):
     "[features]\nother = true\nhooks = false # off\n\n[x]\nhooks = false\n",
     "[features]\nother = true\n\n[x]\nhooks = false\n",
     "[features]\nhooks = false",
+    "features.other = true\n[x]\nhooks = false\n",
+    "features.hooks = true\n",
 ])
 def test_turning_the_codex_flag_on_keeps_the_file_valid(tmp_path, before):
     path = tmp_path / "config.toml"

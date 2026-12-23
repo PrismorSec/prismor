@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+- **Codex is routed through the org proxy when its config has no `[features]` table.** On Python older than 3.14 without `zstandard`, a missing, empty or plain `config.toml` was reported as `compressed` and Codex kept connecting directly.
+- **Codex hooks can be turned on in a `config.toml` that uses dotted feature keys.** With a line such as `features.goals = true`, `prismor install-hooks --agent codex` could not add the `hooks` flag and printed a warning, and Codex ran no Prismor hook. A file that already said `features.hooks = true` got the same warning.
+
 ## [1.94.1] — 2026-12-23
 
 ### Security

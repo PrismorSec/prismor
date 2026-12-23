@@ -700,7 +700,8 @@ again, and `~/.prismor/proxy-route.log` says why if it cannot start.
 
 **Off.** Clearing the setting, revoking the device, `prismor logout` or removing
 the global hooks takes out only the values Prismor wrote and keeps any other edit
-made since. An idle device restores itself within about a minute. The proxy keeps
+made since. For Codex that is the base URL and, where this Python cannot read
+compressed requests, `enable_request_compression = false`. An idle device restores itself within about a minute. The proxy keeps
 serving sessions that still hold its address, and exits after 8 hours unused. If
 the cached policy cannot be verified, no config changes in either direction and a
 proxy already in use is kept running.
@@ -718,7 +719,7 @@ means that session went around it.
 | `custom_url`, `cloud_provider` | left alone: it has its own base URL, or uses Bedrock, Vertex, Foundry or another Codex provider |
 | `not_started` | the proxy never came up on this device, so nothing was changed and its agents still connect directly |
 | `no_hook` | no machine-wide Prismor hook, so nothing would restart the proxy |
-| `compressed` | Codex is pinned to compressed requests and this Python cannot read them (needs 3.14 or `zstandard`) |
+| `compressed` | this Python cannot read compressed requests (needs 3.14 or `zstandard`), and Codex's config pins `enable_request_compression` to true or writes `features = { ... }` on one line, which Prismor does not edit |
 | `unreadable` | its config file does not parse |
 
 **Limits.**
