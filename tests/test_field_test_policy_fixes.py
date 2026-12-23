@@ -206,6 +206,28 @@ class TestCheckMatchesTheHook(unittest.TestCase):
                 self.assertEqual(should_block(found, event) is not None, blocked)
                 self.assertEqual({_effective_verdict(f) for f in found}, {"BLOCK" if blocked else "WARN"})
 
+    def test_other_verdicts_report_warn_when_the_hook_would_not_act(self):
+        from prismor.runtime.cli import _effective_verdict
+        for action in ("step_up", "defer", "modify"):
+            with self.subTest(action=action):
+                self.assertEqual(_effective_verdict(
+                    {"mode": "enforce", "action": action, "contextInert": True}), "WARN")
+                self.assertEqual(_effective_verdict({"mode": "observe", "action": action}), "WARN")
+                self.assertEqual(_effective_verdict({"mode": "enforce", "action": action}), action.upper())
+
+    def test_check_does_not_exit_0_for_a_command_that_needs_approval(self):
+        from prismor.runtime import cli
+        ws = _workspace("rules:\n  - {id: t-ask, title: t, severity: HIGH, category: custom, mode: enforce, "
+                        "action: step_up, event_types: [shell], fields: [command], "
+                        "patterns: ['(?:^|[;&|]\\s*)frobnicate\\b']}\n")
+        parser = cli.build_parser()
+        for command in ("frobnicate now", "grep -E 'a|frobnicate|b' app.log"):
+            with self.subTest(command=command):
+                args = parser.parse_args(["check", command, "--workspace", str(ws)])
+                with mock.patch("sys.stdout"), self.assertRaises(SystemExit) as caught:
+                    cli._cmd_check(args, workspace=ws)
+                self.assertEqual(caught.exception.code, 1)
+
     def test_check_says_when_paused(self):
         from prismor.runtime import cli
         with mock.patch("prismor.runtime.pause.active_state", return_value={"source": "local"}):
