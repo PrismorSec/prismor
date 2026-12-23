@@ -357,7 +357,7 @@ def test_old_launcher_is_rewritten_with_the_same_root_and_mode(tmp_path):
 def test_launcher_2_is_rewritten(tmp_path):
     """Launcher 2 only used the warm server with PRISMOR_HOOKD=1; 3 uses it by default."""
     shim = tmp_path / "hook-dispatch.py"
-    old = hooks._SHIM_TEMPLATE.format(repo_root="/x").replace("# launcher: 4", "# launcher: 2").replace(
+    old = hooks._SHIM_TEMPLATE.format(repo_root="/x").replace("# launcher: 5", "# launcher: 2").replace(
         "os.environ.get('PRISMOR_HOOKD') != '0' and hasattr(os, 'fork')", "os.environ.get('PRISMOR_HOOKD') == '1'")
     assert old != hooks._SHIM_TEMPLATE.format(repo_root="/x")
     shim.write_text(old, encoding="utf-8")

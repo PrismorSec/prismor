@@ -280,6 +280,7 @@ def _audit_outcome(
     approver: Optional[Dict[str, Any]] = None,
     resource: Optional[Dict[str, Any]] = None,
     rules: Optional[list] = None,
+    subject: Any = None,
 ) -> None:
     """Record the human-approval outcome on the signed audit trail.
 
@@ -302,6 +303,7 @@ def _audit_outcome(
                 approver=approver,
                 resource=resource,
                 rules=rules,
+                subject=subject,
             )
     except Exception:
         pass
@@ -417,7 +419,8 @@ def enqueue_step_up(
         and _decision_mode(created) != "redacted"
     status = "approved" if approved else "queued" if approval_id else "request_failed"
     try:
-        _audit_outcome(body, status=status, approval_id=approval_id, agent=agent, session_id=session_id)
+        _audit_outcome(body, status=status, approval_id=approval_id, agent=agent, session_id=session_id,
+                       subject=getattr(decision, "subject", None))
     except Exception:
         pass
     return ApprovalOutcome(approved, approval_id=approval_id, status=status)
@@ -526,7 +529,7 @@ def await_step_up(
             {**body, "reason": reason} if reason else body,
             status=status, approval_id=approval_id,
             agent=agent, session_id=session_id, approver=approver,
-            resource=resource, rules=rules,
+            resource=resource, rules=rules, subject=getattr(decision, "subject", None),
         )
 
     poll_timeout = min(10.0, _poll_interval() + 5.0)

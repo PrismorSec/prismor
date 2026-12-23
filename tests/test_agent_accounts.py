@@ -229,13 +229,13 @@ def test_a_separate_codex_account_gets_its_own_hook_and_config(home):
     (acct / "auth.json").write_text("{}")
     _install(home, "codex")
     assert "hook-dispatch" in (acct / "hooks.json").read_text()
-    assert hooks._codex_feature_in(acct / "config.toml")
+    assert hooks._codex_hooks_feature_on(acct)
     assert hooks.codex_hook_trust(home / "repo", codex_home=acct)["status"] == "trusted"
     (acct / "config.toml").write_text("[features]\nhooks = false\n")
     gap, = hooks.account_gaps(home)
     assert "turned off" in gap["problem"]
     _install(home, "codex")  # must replace the flag, not add a second key
-    assert hooks._codex_feature_in(acct / "config.toml") and hooks.account_gaps(home) == []
+    assert hooks._codex_hooks_feature_on(acct) and hooks.account_gaps(home) == []
 
 
 @pytest.mark.parametrize("before", [

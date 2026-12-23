@@ -180,7 +180,7 @@ class TestCursorInstallMigration(unittest.TestCase):
     """install_hooks(agent="cursor") registers Cursor's real events and
     migrates configs written by releases that used invented names."""
 
-    _REAL = ["sessionStart", "beforeSubmitPrompt", "beforeShellExecution",
+    _REAL = ["sessionStart", "preToolUse", "beforeSubmitPrompt", "beforeShellExecution",
              "afterShellExecution", "beforeMCPExecution", "afterMCPExecution",
              "beforeReadFile", "afterFileEdit", "afterAgentResponse", "afterAgentThought"]
     _LEGACY = ["beforeShellCommand", "afterShellCommand", "beforeFileWrite", "afterFileWrite"]

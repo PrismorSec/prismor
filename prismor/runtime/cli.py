@@ -2522,6 +2522,7 @@ def _cmd_iam(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         check_iam as _check_iam_cmd,
         init_global_iam as _init_global_iam,
         init_project_iam as _init_project_iam,
+        LOAD_ERROR as _IAM_LOAD_ERROR,
     )
     subcmd = getattr(args, "iam_subcommand", None)
 
@@ -2535,12 +2536,18 @@ def _cmd_iam(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         print("Edit it to define your agent identities, then set PRISMOR_AGENT_ID=<name>.")
         return
 
-    cfg = _load_iam(workspace)
+    cfg = _load_iam(workspace)  # says on stderr which file is broken, if one is
     agent_ids = _list_agent_ids(cfg)
 
     if subcmd == "list" or subcmd is None:
         active = _get_agent_id()
         print(f"\n  {_color('PRISMOR', _BOLD)}  agent identities\n")
+        if cfg.get(_IAM_LOAD_ERROR):
+            print(f"  {_color('Not readable:', _RED)} {safe_text(cfg[_IAM_LOAD_ERROR])}")
+            print("  Fix that file. Until then, callers with an identity may only read files.\n")
+            for aid in agent_ids:
+                print(f"  {_color(aid, _CYAN)}")
+            raise SystemExit(1)
         if not agent_ids:
             print(f"  {_color('No agents defined.', _DIM)}")
             print(f"  Run: prismor iam init\n")
@@ -6445,8 +6452,12 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
     from prismor.runtime.claude_settings_guard import repo_settings_bypasses
     for _bypass in repo_settings_bypasses(workspace):
         add("warn", "repo settings",
-            f"{_bypass} — Claude Code applies this over your own hooks and base URL; "
-            "only managed settings outrank it (docs/system-install.md)")
+            f"{_bypass} — " + (
+                "Copilot CLI then runs none of your own or this repo's hooks"
+                if f"{os.sep}.github{os.sep}" in _bypass
+                else "Claude Code applies this over your own hooks and base URL"
+                     + (", and Copilot CLI runs no hooks either" if _bypass.endswith("disableAllHooks") else ""))
+            + "; only managed settings outrank it (docs/system-install.md)")
     hook_checks = hook_health(workspace, self_test=self_test)
     for check in hook_checks:
         if check["configured"]:

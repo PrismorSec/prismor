@@ -577,6 +577,7 @@ def evaluate_tool_call(
     subject: Optional[Subject] = None,
     persist: bool = True,
     record: bool = True,
+    audit: bool = True,
     agent_name: str = "",
     taint_store: Optional[Any] = None,
     register_agent: bool = True,
@@ -613,6 +614,9 @@ def evaluate_tool_call(
         record: when False, decide only - no event, finding, telemetry, heartbeat
             or audit record. Used when another hook process (a global and a
             project install of the same agent) already records this call.
+        audit: when False, write no audit record for this event; telemetry is
+            unchanged. For a caller that writes one record of its own for a
+            whole turn (the hosted inference-hook channel).
         persist: append the event + write a session snapshot (set ``False`` for
             pure pre-checks like ``immunity check``).
         session_seq: zero-based position of this event in its session when the
@@ -1625,7 +1629,7 @@ def evaluate_tool_call(
     _strict_block: Optional[Dict[str, Any]] = None
     try:
         from prismor.runtime.enterprise import audit_trail as _audit
-        if record and _audit.enabled():
+        if record and audit and _audit.enabled():
             if not _budget_allows(1.0):
                 raise TimeoutError("audit trail skipped: hook budget nearly exhausted")
             _authority = None

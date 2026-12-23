@@ -118,7 +118,10 @@ Nothing is screened without a `handoffs` block. See
 | `file-upload-to-external` | A local file upload (`-d @file`, `-F field=@file`) carrying no other sensitive value, when the `file` action isn't `allow` |
 | `secret-to-subagent` / `pii-to-subagent` | A credential, or email, phone, SSN, card or IBAN, handed to a subagent, when `handoffs` sets an action for it |
 
-Evidence is always masked (`53*******47`): the value itself is never stored.
+Evidence in these findings is always masked (`53*******47`), and so is personal
+data in the [signed audit trail](audit-trail.md). The local session store
+(`~/.prismor/prismor.db` and the session files) keeps the call as the agent made
+it, with secrets masked but personal data as typed.
 
 ## Making an exception
 

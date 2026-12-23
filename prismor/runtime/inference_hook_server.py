@@ -375,6 +375,15 @@ class InferenceHookHandler(BaseHTTPRequestHandler):
             sys.stderr.write(f"[prismor] inference-hook: evaluation error: {exc}\n")
             verdict = fail_verdict(cfg, f"evaluation error: {exc}")
 
+        # Under PRISMOR_AUDIT_STRICT nothing is allowed without its record, so
+        # there the receipt goes first. Otherwise the provider is not kept waiting.
+        strict = _audit_strict()
+        if strict and not _record_receipt(verdict, frame=frame, cfg=cfg, workspace=self.workspace) and verdict.allow:
+            verdict = TurnVerdict(
+                allow=False, basis="fail_closed",
+                reason="Security screening could not record this request, so it was blocked. Please try again shortly.",
+            )
+
         wire = verdict.to_wire(org_id=frame.tenant_id, footer=cfg.deny_footer)
         wire["prismor"]["auth"] = method
         wire["prismor"]["application"] = frame.application or None
@@ -389,47 +398,52 @@ class InferenceHookHandler(BaseHTTPRequestHandler):
                 f"actor={frame.actor_email or frame.actor_id or '-'} events={verdict.events_evaluated} "
                 f"ms={verdict.eval_ms} ref={verdict.reference_id}\n"
             )
-        _record_receipt(verdict, frame=frame, cfg=cfg, workspace=self.workspace)
+        if not strict:
+            _record_receipt(verdict, frame=frame, cfg=cfg, workspace=self.workspace)
 
 
-def _record_receipt(verdict: TurnVerdict, *, frame: Frame, cfg: ChannelConfig, workspace: Path) -> None:
-    """Append one signed turn record to the audit trail.
+def _audit_strict() -> bool:
+    from prismor.runtime.enterprise import audit_trail
+    return audit_trail.enabled() and audit_trail.strict()
 
-    Signed with this host's key and carrying a null ``device_id``: there is no
-    enrolled device on this path, so the record attests that *this service*
+
+def _record_receipt(verdict: TurnVerdict, *, frame: Frame, cfg: ChannelConfig, workspace: Path) -> bool:
+    """Append one signed turn record to the audit trail. False if that failed.
+
+    Signed with this host's key and marked ``attestation: service``: no user
+    device is on this path, so the record attests that *this service*
     reached this verdict, not that a known machine did. That is genuinely weaker
     non-repudiation than the local channel and is left visible in the record
     rather than papered over. The record carries the ``reference_id`` we
     returned so a denial in Anthropic's Activity Feed joins to it.
 
-    Runs after the response is written — the provider is waiting, and a receipt
-    is not worth latency on their critical path.
+    Runs after the response is written unless the audit trail is strict — the
+    provider is waiting, and a receipt is not worth latency on their critical path.
     """
     try:
         from prismor.runtime.enterprise import audit_trail
         if not audit_trail.enabled():
-            return
+            return True
         event = {
             "type": "prompt",
             "agent_event": "PreToolUse" if frame.type == EVENT_TOOL_CALL else "UserPromptSubmit",
             "session_id": frame.session_id,
-            "metadata": {
-                "channel": "inference_hook",
-                "protocol": "claude-inference-hooks",
-                "hook_event": frame.type,
-                "org_id": frame.tenant_id or None,
-                "application": frame.application or None,
-                "model": frame.model or None,
-                "request_id": frame.request_id or None,
-                "reference_id": verdict.reference_id,
-                "attestation": "service",
-                "basis": verdict.basis,
-                "events_evaluated": verdict.events_evaluated,
-                "transcript_truncated": verdict.truncated,
-                "approval_id": verdict.approval_id,
-                "downgraded_action": verdict.downgraded_action,
-                "shadow_action": verdict.shadow_action,
-            },
+        }
+        detail = {
+            "channel": "inference_hook",
+            "hook_event": frame.type,
+            "source": {"application": frame.application or None},
+            "model": frame.model or None,
+            "request_id": frame.request_id or None,
+            "reference_id": verdict.reference_id,
+            "attestation": "service",
+            "action": verdict.action,
+            "basis": verdict.basis,
+            "events_evaluated": verdict.events_evaluated,
+            "transcript_truncated": verdict.truncated,
+            "approval_id": verdict.approval_id,
+            "downgraded_action": verdict.downgraded_action,
+            "shadow_action": verdict.shadow_action,
         }
         subject: Dict[str, Any] = {}
         if frame.tenant_id:
@@ -439,7 +453,8 @@ def _record_receipt(verdict: TurnVerdict, *, frame: Frame, cfg: ChannelConfig, w
         audit_trail.append_action_record(
             event=event,
             findings=verdict.findings,
-            blocking=verdict.blocking,
+            # Evidence quotes the transcript around the match; the rule names it.
+            blocking={**verdict.blocking, "evidence": None} if verdict.blocking else None,
             workspace=workspace,
             agent=AGENT_ID,
             agent_name=AGENT_ID,
@@ -447,9 +462,12 @@ def _record_receipt(verdict: TurnVerdict, *, frame: Frame, cfg: ChannelConfig, w
             subject=subject,
             mode=cfg.mode,
             eval_ms=verdict.eval_ms,
+            detail=detail,
         )
+        return True
     except Exception as exc:
         sys.stderr.write(f"[prismor] inference-hook: receipt write failed: {exc}\n")
+        return False
 
 
 def _preflight(workspace: Path) -> None:

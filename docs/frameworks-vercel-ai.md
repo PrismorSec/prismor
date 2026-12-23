@@ -333,6 +333,10 @@ adapter. Validated on a Linux host with real OpenAI function calls:
 }
 ```
 
+`mode` is `enforce` (the default) or `observe`. An `event_type` or `mode` Prismor
+does not know is refused with `400` and the valid values; `GET /v1/contract`
+lists the event types.
+
 Subject can also be passed via `X-Prismor-Subject` header (takes precedence over body field).
 The end user's IdP token goes in `X-Prismor-Identity: Bearer <jwt>` (the
 `identityToken` option of `prismorTools()`); see

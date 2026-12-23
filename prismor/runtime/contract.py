@@ -348,6 +348,14 @@ def surface(surface_id: str) -> Optional[Surface]:
 
 # ── validation ───────────────────────────────────────────────────────────────
 
+def unknown_type(etype: Any) -> Optional[str]:
+    """The problem with an event type no rule is written for, or None."""
+    if isinstance(etype, str) and etype in TYPE_FIELD:
+        return None
+    return (f"unknown type {etype!r} (known: {', '.join(EVENT_TYPES)}) — "
+            "type-scoped rules will not match this event")
+
+
 def validate_event(event: Any) -> List[str]:
     """Return human-readable problems with a normalized event; empty == valid.
 
@@ -364,10 +372,8 @@ def validate_event(event: Any) -> List[str]:
     etype = event.get("type")
     if not etype:
         problems.append("missing 'type'")
-    elif etype not in TYPE_FIELD:
-        problems.append(
-            f"unknown type {etype!r} (known: {', '.join(EVENT_TYPES)}) — "
-            "type-scoped rules will not match this event")
+    elif unknown_type(etype):
+        problems.append(unknown_type(etype))
     elif etype in TEXT_TYPES:
         # Any folded text field satisfies a text-bearing event, because the
         # engine matches them as one blob. Naming the non-preferred one is

@@ -186,7 +186,7 @@ agents:
   # bob keeps every tool except shell + network
   user:bob:
     allowed_tools: ["*"]
-        deny_tools: [run_shell]   # the tool's name in your framework
+    deny_tools: [run_shell]   # the tool's name in your framework
     deny_network: true
     allowed_paths: ["**"]
 
