@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+- **Codex is routed through the org proxy when its config has no `[features]` table.** On Python older than 3.14 without `zstandard`, a missing, empty or plain `config.toml` was reported as `compressed` and Codex kept connecting directly.
+- **Codex hooks can be turned on in a `config.toml` that uses dotted feature keys.** With a line such as `features.goals = true`, `prismor install-hooks --agent codex` could not add the `hooks` flag and printed a warning, and Codex ran no Prismor hook. A file that already said `features.hooks = true` got the same warning.
+
 ## [1.94.1] — 2026-12-23
 
 ### Security
@@ -23,7 +27,6 @@
 - **Secret patterns pushed by an org are used by the data boundary**, so the proxy and the MCP gateway mask them too.
 - **Codex signed in with ChatGPT works through `prismor proxy` with only a base URL.** Its requests went to the OpenAI API, which refuses that login. They now go to `chatgpt.com`.
 - **Codex no longer spends about 9 seconds retrying a WebSocket through `prismor proxy`.** The proxy now answers `426`, so Codex switches to HTTPS at once.
-- **Codex hooks can be turned on in a `config.toml` that uses dotted feature keys.** With a line such as `features.goals = true`, `prismor install-hooks --agent codex` could not add the `hooks` flag and printed a warning, and Codex ran no Prismor hook. A file that already said `features.hooks = true` got the same warning.
 
 ## [1.94.0] — 2026-12-22
 
