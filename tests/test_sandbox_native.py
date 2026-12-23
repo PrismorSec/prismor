@@ -6,6 +6,7 @@ import shutil
 import socket
 import socketserver
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -135,6 +136,25 @@ class TestOpenRing(unittest.TestCase):
                 del os.environ[key]
             self.assertEqual(sn.run("true", workspace=Path(d), cfg=_cfg(network="bridge")), 0)
         self.assertEqual([k for k in seen if k.lower().endswith("_proxy")], [])
+
+
+@unittest.skipIf(sys.platform == "win32", "Linux engine")
+class TestBridgeStart(unittest.TestCase):
+    def test_bridge_ignores_project_modules(self):
+        # bubblewrap is absent on most test machines, so run the bridge part of the argv itself.
+        seen = {}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(sn, "status", return_value={"ready": True, "engine": "bubblewrap"}), \
+                mock.patch.object(sn, "EgressProxy"), \
+                mock.patch.object(sn.subprocess, "run",
+                                  lambda argv, **kw: seen.update(argv=argv, env=kw["env"]) or mock.Mock(returncode=0)):
+            sn.run("echo hello", workspace=Path(d), cfg=_cfg(network="allowlist"))
+        argv = seen["argv"][seen["argv"].index(sys.executable):]
+        argv[argv.index("bridge") + 2] = "0"  # any free port
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "json.py").write_text("raise SystemExit('project file ran')\n", encoding="utf-8")
+            r = subprocess.run(argv, cwd=d, env=seen["env"], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (0, "hello\n"), r.stderr[-300:])
 
 
 class TestMissingProtected(unittest.TestCase):
