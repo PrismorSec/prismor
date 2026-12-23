@@ -1741,6 +1741,8 @@ def _dispatcher_command(*, repo_root: Path, workspace: Path, agent: str, mode: s
     # own directory stay off sys.path, so nothing planted next to the shim or
     # exported into the agent's environment runs inside the hook.
     command = f'{q(py)} -I {q(shim)} hook-dispatch --agent {agent} {ws_flag}--mode {mode}'
+    if agent == "copilot" and mode == "observe":
+        command += _COPILOT_PASS_PS if ps else _COPILOT_PASS
     if _IS_WINDOWS and agent in _POWERSHELL_HOOK_AGENTS:
         return _POWERSHELL_PREFIX + command + _POWERSHELL_SUFFIX
     return command
@@ -1758,12 +1760,21 @@ _IS_WINDOWS = os.name == "nt"
 _POWERSHELL_HOOK_AGENTS = frozenset({"codex", "copilot", "gemini"})
 _POWERSHELL_PREFIX = "& "
 _POWERSHELL_SUFFIX = "; exit $LASTEXITCODE"
+# Copilot denies the call on any nonzero exit, and a launcher that never starts
+# (python moved, launcher deleted) exits nonzero before any of our code runs. So
+# an observe hook forgives the exit code here. An org-enforced deny is JSON on
+# stdout, which Copilot reads on exit 0 too.
+_COPILOT_PASS = ' || [ -z "$PRISMOR_HOOK_REQUIRED" ]'
+_COPILOT_PASS_PS = "; if (-not $env:PRISMOR_HOOK_REQUIRED) { exit 0 }"
 
 
 def _strip_powershell_wrapper(command: str) -> str:
-    """The generated launcher line inside its PowerShell wrapper, if any."""
+    """The generated launcher line without its PowerShell wrapper or Copilot ending."""
     if command.startswith(_POWERSHELL_PREFIX) and command.endswith(_POWERSHELL_SUFFIX):
-        return command[len(_POWERSHELL_PREFIX):-len(_POWERSHELL_SUFFIX)]
+        command = command[len(_POWERSHELL_PREFIX):-len(_POWERSHELL_SUFFIX)]
+    for tail in (_COPILOT_PASS, _COPILOT_PASS_PS):
+        if command.endswith(tail):
+            return command[:-len(tail)]
     return command
 
 
