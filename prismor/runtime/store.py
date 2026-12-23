@@ -547,6 +547,11 @@ def _migrate_workspace_runtime_state(workspace: Path, data_dir: Path) -> None:
         # marker never verified and every hook re-merged the legacy DBs.
         if project_dir.resolve() == data_dir.resolve():
             roots.remove(project_dir)
+        elif project_dir.resolve() == (Path.home() / ".prismor").resolve():
+            # With $PRISMOR_HOME moved, ~/.prismor is still another home's live
+            # store. A demo home started from $HOME got a copy of all of it.
+            # ~/.prismor-warden is that home's own older data.
+            roots = [previous_central_dir]
     except OSError:
         pass
     src_dbs = [
