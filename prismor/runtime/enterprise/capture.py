@@ -15,6 +15,7 @@ is therefore its own ``decision`` field, and ``verdict`` only gets more honest:
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 ENV = "PRISMOR_TELEMETRY_EXTENDED_CAPTURE"
@@ -171,6 +172,33 @@ def honest_verdict(legacy: str, cap: Dict[str, Any]) -> str:
 
 _FIELDS = (("check_phase", 10), ("decision", 20), ("decided_by", 20), ("decision_basis", 40),
            ("decision_rule_id", 80), ("hook_scope", 20), ("parent_session_id", 80))
+
+
+_LABEL = re.compile(r"[A-Za-z][A-Za-z_-]{0,29}")
+_ID = re.compile(r"[A-Za-z0-9._:-]{1,80}")
+
+
+def call_facts(event: Dict[str, Any]) -> Dict[str, Any]:
+    """What the agent itself said about the call, from its hook payload: the
+    permission mode it ran under, the effort level, the prompt it belongs to and
+    how long the tool took (prompts and hooks excluded). Labels, an id and a
+    number, so safe in redacted mode; anything else is dropped."""
+    meta = event.get("metadata")
+    raw = meta.get("raw") if isinstance(meta, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    effort = raw.get("effort")
+    if isinstance(effort, dict):  # Claude Code sends {"level": "high"}
+        effort = effort.get("level")
+    out: Dict[str, Any] = {}
+    for key, value, shape in (("permission_mode", raw.get("permission_mode"), _LABEL),
+                              ("effort", effort, _LABEL), ("prompt_id", raw.get("prompt_id"), _ID)):
+        if isinstance(value, str) and shape.fullmatch(value):
+            out[key] = value
+    took = raw.get("duration_ms")
+    if isinstance(took, (int, float)) and not isinstance(took, bool) and 0 <= took < 2**31:
+        out["tool_duration_ms"] = int(took)
+    return out
 
 
 def record_fields(cap: Dict[str, Any]) -> Dict[str, Any]:
