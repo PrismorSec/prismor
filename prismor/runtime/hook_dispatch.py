@@ -44,6 +44,26 @@ def _block_header(finding: Dict[str, Any]) -> str:
 # takes allow|deny, and preToolUse accepts "ask" without enforcing it.
 _CURSOR_ASK_EVENTS = frozenset({"beforeShellExecution", "beforeMCPExecution"})
 
+_POST_TOOL_AGENT_EVENTS = frozenset({
+    "posttooluse", "posttoolusefailure",
+    "post_tool_use", "post_tool_use_failure",
+    "aftertool", "aftershellexecution", "aftermcpexecution",
+    "afterfileedit", "tool.execute.after", "after_tool_call",
+})
+
+
+def _is_post_tool_event(hook_event: str, agent_event: str) -> bool:
+    return (
+        hook_event in ("PostToolUse", "PostToolUseFailure")
+        or str(agent_event or "").lower() in _POST_TOOL_AGENT_EVENTS
+    )
+
+
+def _breaker_tree_scope(event: Dict[str, Any], session_id: str) -> str:
+    from prismor.runtime.subagent_context import tree_session
+    meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    return str(meta.get("delegation_scope") or tree_session(session_id, bool(meta.get("subagent_id"))))
+
 
 # True while this call still owes Cursor a line of JSON. Cursor counts empty
 # output as a failed hook, which an enforce install's failClosed turns into a
@@ -652,6 +672,19 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             _sid = payload_session_id(args.agent, payload, workspace)
             for _result in _replies.antigravity_events(payload, _sid):
                 _row = _result["metadata"].pop("row")
+                if _result.get("agent_event") == "PostToolUse":
+                    try:
+                        from prismor.runtime import ratelimit as _rl
+                        from prismor.runtime.hooks import ag_swarm_link as _ag_link
+                        _link = _ag_link(payload)
+                        _ag_scope = (_link[0] if _link
+                                     else str(payload.get("rootConversationId") or "") or _sid)
+                        _rl.reset_denial_breaker(
+                            workspace, _ag_scope,
+                            held_call_key=_rl.denial_call_key(_result),
+                        )
+                    except Exception:
+                        pass
                 # Global + project installs fire together: one records.
                 if _claim_hook_call({"tool_use_id": _row, "session_id": _sid}, args.agent):
                     evaluate_tool_call(event=_result, workspace=workspace, agent=args.agent,
@@ -731,9 +764,24 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             _loop = on_failure(payload)
         except Exception:
             pass
+        _fail_norm = None
+        try:
+            from prismor.runtime import ratelimit as _rl
+            _fail_norm = normalize_payload(agent=args.agent, payload=payload, workspace=workspace)
+            _fail_ev = _fail_norm["event"]
+            _rl.reset_denial_breaker(
+                workspace,
+                _breaker_tree_scope(_fail_ev, str(_fail_norm["sessionId"] or "")),
+                held_call_key=_rl.denial_call_key(_fail_ev, payload=payload),
+            )
+        except Exception:
+            pass
         try:
             if _claim_hook_call(payload, args.agent):
-                _failed = normalize_payload(agent=args.agent, payload=payload, workspace=workspace)["event"]
+                _failed = (
+                    _fail_norm["event"] if _fail_norm is not None
+                    else normalize_payload(agent=args.agent, payload=payload, workspace=workspace)["event"]
+                )
                 _verdict = evaluate_tool_call(
                     event=_failed, workspace=workspace, agent=args.agent, mode="observe",
                     session_id=str(_failed.get("session_id") or ""), flush_at_exit=False)
@@ -972,6 +1020,17 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
         sys.stderr.write(f"[prismor] extension ledger error: {_ext_exc}\n")
     _perf.lap("extension_ledger", then="token_usage")
 
+    if _is_post_tool_event(str(_hook_event or ""), _agent_event):
+        try:
+            from prismor.runtime import ratelimit as _rl
+            _rl.reset_denial_breaker(
+                workspace,
+                _breaker_tree_scope(event, normalized["sessionId"]),
+                held_call_key=_rl.denial_call_key(event, payload=payload),
+            )
+        except Exception:
+            pass
+
     # ── Token usage accounting (best-effort, never blocks) ──────────────
     _left = _hook_failclosed.time_left()
     if _left is None or _left > 1.5:
@@ -1033,6 +1092,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             workspace, args.agent,
             ratelimit.hook_call_id(payload, args.agent, normalized["sessionId"])),
         outcome_hint=_outcome_hint,
+        pause_state=_pstate,
     )
     _perf.lap("decision", then="hook_trace")
     _current_engine = decision.engine
@@ -1336,6 +1396,17 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                             )
                     except Exception as exc:
                         sys.stderr.write(f"[prismor] audit trail error: {exc}\n")
+                try:
+                    _db_cfg = getattr(_current_engine, "denial_breaker", None)
+                    if _db_cfg and _db_cfg.get("enabled"):
+                        ratelimit.undo_denial(
+                            workspace,
+                            _breaker_tree_scope(event, normalized["sessionId"]),
+                            ratelimit.denial_call_key(event, payload=payload),
+                            cfg=_db_cfg,
+                        )
+                except Exception:
+                    pass
                 blocking = None
         except Exception:
             pass
@@ -1386,6 +1457,17 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                         f for f in current_findings
                         if f.get("ruleId") != "agent-config-tampering-path"
                     ]
+                    try:
+                        _db_cfg = getattr(_current_engine, "denial_breaker", None)
+                        if _db_cfg and _db_cfg.get("enabled"):
+                            ratelimit.undo_denial(
+                                workspace,
+                                _breaker_tree_scope(event, normalized["sessionId"]),
+                                ratelimit.denial_call_key(event, payload=payload),
+                                cfg=_db_cfg,
+                            )
+                    except Exception:
+                        pass
                     blocking = None
         except Exception:
             pass
@@ -1465,6 +1547,20 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                         f"[prismor] allowed once by human approval {_granted['id']} "
                         f"(rule: {blocking.get('ruleId')})\n")
                     _granted_finding, blocking = blocking, None
+                    try:
+                        _db_cfg = getattr(_current_engine, "denial_breaker", None)
+                        if _db_cfg and _db_cfg.get("enabled"):
+                            _b_scope = _breaker_tree_scope(event, normalized["sessionId"])
+                            if _granted_finding.get("ruleId") == "denial-breaker":
+                                ratelimit.reset_denial_breaker(workspace, _b_scope)
+                            else:
+                                ratelimit.undo_denial(
+                                    workspace, _b_scope,
+                                    ratelimit.denial_call_key(event, payload=payload),
+                                    cfg=_db_cfg,
+                                )
+                    except Exception:
+                        pass
                     try:
                         from prismor.runtime.enterprise import audit_trail as _audit
                         if _audit.enabled():
@@ -1592,6 +1688,17 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                 _cleared = False
             _note_outcome("allowed" if _cleared else "blocked", "policy", "deferred_check", blocking.get("ruleId"))
             if _cleared:
+                try:
+                    _db_cfg = getattr(_current_engine, "denial_breaker", None)
+                    if _db_cfg and _db_cfg.get("enabled"):
+                        ratelimit.undo_denial(
+                            workspace,
+                            _breaker_tree_scope(event, normalized["sessionId"]),
+                            ratelimit.denial_call_key(event, payload=payload),
+                            cfg=_db_cfg,
+                        )
+                except Exception:
+                    pass
                 blocking = None  # adjudicated allow → skip the block entirely
             else:
                 verdict = "block"  # adjudicated deny → block with the reason

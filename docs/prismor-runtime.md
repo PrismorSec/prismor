@@ -291,6 +291,79 @@ capacity or ask the operator to review policy; changing session ids does not
 reset quota. The internal `rate_limit` policy event and `rate.*` conditions are
 populated by the live gate; supplied event metadata cannot manufacture them.
 
+## Session denial breaker
+
+An opt-in circuit breaker pauses a session tree after repeated enforced
+policy denials, preventing an agent from working around controls by trying
+variants or following a prompt injection. It is disabled by default; enable it
+in `.prismor/policy.yaml` or your signed org policy:
+
+```yaml
+version: "1.0"
+settings:
+  denial_breaker:
+    enabled: true
+    consecutive: 3      # trip after 3 enforced denials in a row (default: 3)
+    total: 20           # or 20 enforced denials in the session tree (default: 20)
+    action: step_up     # step_up (ask a human) or block (hard deny)
+```
+
+Only `enabled: true` is required; omitted fields keep their defaults. A signed
+org policy is authoritative over a workspace's `.prismor/policy.yaml`, and a
+project policy cannot disable or loosen a breaker enabled in a user or system
+policy.
+
+### How it counts and trips
+
+- **Scope:** Counters are stored atomically in `$PRISMOR_HOME/prismor.db`
+  (SQLite WAL) keyed by `(canonical workspace, tree_session)` and expire after
+  24 hours of inactivity. No raw commands, paths, URLs, or secrets are stored.
+- **Subagent sharing:** Parent and subagent tool calls share the same
+  `tree_session`, so denials inside spawned subagents count toward the same
+  breaker. Separate sessions stay isolated.
+- **Triggering call:** When the Nth enforced denial trips the breaker, that
+  call keeps its original rule verdict (a hard `block` is never downgraded to
+  `step_up`). Subsequent pre-action tool calls in the session tree receive the
+  `denial-breaker` finding (`category: agent-control`, `mode: enforce`) with
+  the configured `action`.
+- **Streak behavior:** Any allowed pre-action tool call before the breaker
+  trips resets `consecutive` to `0` while preserving `total`.
+
+### What is excluded from counting
+
+- Observe-mode findings (not enforced).
+- Blocks lifted by an active `prismor pause` (rules that still enforce while
+  paused, such as safety-floor and self-protection rules, still count).
+- Rate-limit and MCP repeat/session-tool limit denials (`rate_limit`).
+- `denial-breaker`'s own `step_up`/`block` verdicts (no self-feeding).
+- Non-live or non-tool evaluations: `prismor check` (`PreCheck`), prompts,
+  memory/skill scans, post-tool hooks, transcript replays, and post-approval
+  re-checks (`record=False` / `rate_accounting=False`).
+- Self-edits lifted by an open `prismor unlock` window, benign allowlisted
+  `.claude/settings.json` edits, and calls approved by a human via
+  `prismor approvals approve`.
+- Duplicate hook deliveries for the same tool call (global + project hooks or
+  `PreToolUse` + `PermissionRequest`) are deduplicated so each call counts once.
+
+### How it resets
+
+Approving a `denial-breaker` prompt resets both `consecutive` and `total` to
+`0` and clears the tripped state:
+
+- **Inline approval hosts** (Claude Code, Qwen Code, Muse Code, Copilot,
+  Cursor, Antigravity): approving the inline prompt lets the held call run;
+  its matching `PostToolUse` or `PostToolUseFailure` (or Antigravity transcript
+  result) resets the breaker. Unrelated or concurrent post-tool events do not
+  reset it, and denying the prompt leaves the breaker tripped.
+- **Local / subagent approval queue** (Codex, subagents, headless hooks):
+  approving the pending request with `prismor approvals approve <id>` (either
+  hold-open via `PRISMOR_APPROVAL_WAIT` / `PRISMOR_SUBAGENT_APPROVAL_WAIT` or
+  on retry) resets the breaker.
+- **Enterprise approval queue** (SDK adapters / gateway): approving the
+  `step_up` request in the console resets the breaker after the post-approval
+  re-check succeeds. Denial, expiration, timeout, or post-approval revocation
+  leaves the breaker tripped.
+
 ## Allowed models and spend budgets
 
 Two optional settings cap what agents may use and spend. Configure a workspace

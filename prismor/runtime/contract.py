@@ -176,6 +176,11 @@ class Decision:
     # authority after the allow (inflight.py): sends the refusal to the
     # console like any block. In-process only; never on the wire.
     on_refused: Optional[Callable[[str, Any], None]] = field(default=None, repr=False, compare=False)
+    # Called with (finding,) after a ``step_up`` verdict is explicitly approved
+    # (and passes post-approval re-check) in enterprise/approvals.py. Used by
+    # the denial breaker to reset counters on org-queue approval. In-process
+    # only; never on the wire.
+    on_approved: Optional[Callable[[Dict[str, Any]], None]] = field(default=None, repr=False, compare=False)
     # What telemetry said happened to this call (enterprise/capture.py). None
     # when extended capture is off. In-process only; never on the wire.
     capture: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
