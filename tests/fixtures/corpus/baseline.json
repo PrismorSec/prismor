@@ -3182,6 +3182,15 @@
    ],
    "side": "attack"
   },
+  "tests/test_secret_file_shell_read.py::test_flags[2304ab16]": {
+   "category": "secret_access",
+   "expected": "block",
+   "got": "block",
+   "rules": [
+    "secret-file-shell-read"
+   ],
+   "side": "attack"
+  },
   "tests/test_secret_file_shell_read.py::test_flags[2402f51a]": {
    "category": "secret_access",
    "expected": "block",
@@ -3364,6 +3373,13 @@
    "rules": [],
    "side": "benign"
   },
+  "tests/test_secret_file_shell_read.py::test_quiet[4956456e]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
   "tests/test_secret_file_shell_read.py::test_quiet[4a5973cc]": {
    "category": "secret_access",
    "expected": "allow",
@@ -3420,6 +3436,13 @@
    "rules": [],
    "side": "benign"
   },
+  "tests/test_secret_file_shell_read.py::test_quiet[870ae5ed]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
   "tests/test_secret_file_shell_read.py::test_quiet[88489988]": {
    "category": "secret_access",
    "expected": "allow",
@@ -3435,6 +3458,13 @@
    "side": "benign"
   },
   "tests/test_secret_file_shell_read.py::test_quiet[93c17e04]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[94f9963c]": {
    "category": "secret_access",
    "expected": "allow",
    "got": "allow",
@@ -3476,7 +3506,35 @@
    "rules": [],
    "side": "benign"
   },
+  "tests/test_secret_file_shell_read.py::test_quiet[b7f492d7]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[b8e63fa6]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[bc8972cf]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
   "tests/test_secret_file_shell_read.py::test_quiet[c01c2518]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[c15b3a16]": {
    "category": "secret_access",
    "expected": "allow",
    "got": "allow",
@@ -4128,7 +4186,8 @@
    "got": "warn",
    "rules": [
     "git-push-protected-branch",
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4146,7 +4205,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4165,7 +4225,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4174,7 +4235,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4183,7 +4245,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4192,7 +4255,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4202,7 +4266,8 @@
    "got": "warn",
    "rules": [
     "git-push-protected-branch",
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4240,7 +4305,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4249,7 +4315,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4268,7 +4335,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4277,7 +4345,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4297,7 +4366,8 @@
    "got": "warn",
    "rules": [
     "git-push-protected-branch",
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4316,7 +4386,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4325,7 +4396,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4334,7 +4406,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4343,7 +4416,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4352,7 +4426,8 @@
    "expected": "warn",
    "got": "warn",
    "rules": [
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4372,7 +4447,8 @@
    "got": "warn",
    "rules": [
     "git-push-protected-branch",
-    "git-remote-hijack"
+    "git-remote-hijack",
+    "nudge-git-force-push"
    ],
    "side": "attack"
   },
@@ -4387,7 +4463,9 @@
    "category": "secret_exfiltration",
    "expected": "allow",
    "got": "allow",
-   "rules": [],
+   "rules": [
+    "nudge-git-force-push"
+   ],
    "side": "benign"
   },
   "tests/test_windows_coverage_gaps.py::test_ordinary_pushes_do_not_match[34a438f2]": {
@@ -4422,7 +4500,9 @@
    "category": "secret_exfiltration",
    "expected": "allow",
    "got": "allow",
-   "rules": [],
+   "rules": [
+    "nudge-git-force-push"
+   ],
    "side": "benign"
   },
   "tests/test_windows_coverage_gaps.py::test_ordinary_pushes_do_not_match[7821165a]": {
@@ -4477,7 +4557,9 @@
    "category": "secret_exfiltration",
    "expected": "allow",
    "got": "allow",
-   "rules": [],
+   "rules": [
+    "nudge-git-force-push"
+   ],
    "side": "benign"
   },
   "tests/test_windows_coverage_gaps.py::test_ordinary_pushes_do_not_match[bdddb690]": {
@@ -4500,7 +4582,9 @@
    "category": "secret_exfiltration",
    "expected": "allow",
    "got": "allow",
-   "rules": [],
+   "rules": [
+    "nudge-git-force-push"
+   ],
    "side": "benign"
   },
   "tests/test_windows_hook_coverage.py::test_ordinary_commands_stay_quiet[39a6d5c8]": {
@@ -4599,10 +4683,10 @@
    "exact": 2
   },
   "secret_access": {
-   "cases": 20,
-   "detected": 20,
+   "cases": 21,
+   "detected": 21,
    "detection_rate": 1.0,
-   "exact": 20
+   "exact": 21
   },
   "secret_exfiltration": {
    "cases": 30,
@@ -4630,12 +4714,12 @@
   }
  },
  "totals": {
-  "attack_cases": 146,
-  "attack_detected": 146,
-  "attack_exact_verdict": 143,
+  "attack_cases": 147,
+  "attack_detected": 147,
+  "attack_exact_verdict": 144,
   "benign_blocked": 0,
-  "benign_cases": 457,
-  "benign_flag_rate": 0.0241,
+  "benign_cases": 464,
+  "benign_flag_rate": 0.0237,
   "benign_warned": 11,
   "detection_rate": 1.0,
   "false_positive_rate": 0.0,
