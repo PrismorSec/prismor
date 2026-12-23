@@ -6336,8 +6336,10 @@ async function openFile(path) {
 }
 async function loadFriction() {
   const out = document.getElementById('frictionOut');
+  const get = () => apiFetch('/api/friction?days=' + windowDays(), {timeoutMs: 20000});
   try {
-    const d = await apiFetch('/api/friction?days=' + windowDays(), {timeoutMs: 20000});
+    // The server finishes a read this page gave up on and keeps it: ask once more to pick it up.
+    const d = await get().catch(e => { if (e.name === 'AbortError') return get(); throw e; });
     const ps = d.patterns || [];
     if (!ps.length) { out.innerHTML = '<div class="empty">No failure repeated across the last ' + d.sessions + ' sessions.</div>'; return; }
     out.innerHTML = ps.map(p => '<div class="dev-row"><div class="dev-mono"><b>' + safe(p.command) + '</b> <span class="dev-quiet">' + p.sessions + ' sessions · ' + p.failures + ' failures</span></div>' +
@@ -11626,13 +11628,15 @@ const _bootTasks = [
   _afterStats(() => loadFindings()),
   _afterStats(() => loadEvents()),
   loadSupplyChain(),
-  _afterStats(() => loadFriction()),
   _afterStats(() => loadNetworkCalls()),
   _afterStats(() => loadTokens()),
   loadAgents(),
   loadWorkspaces()
     .then(() => Promise.allSettled([loadSessionControl(), loadPolicy()])),
 ];
+// Last: its first answer after a restart reads up to 40 transcripts, which took
+// 25 s next to the requests above and passed the 20 s limit.
+Promise.allSettled(_bootTasks).then(() => loadFriction());
 // Background refresh: nothing while the tab is hidden, and only what the page
 // in front of you shows (plus the headline numbers behind the sidebar counts).
 

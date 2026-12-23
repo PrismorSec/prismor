@@ -84,6 +84,49 @@ def test_rca_changes_blame(tmp_path):
     assert f["sessions"] == 1 and f["patterns"] == []  # one session is not a pattern
 
 
+def test_friction_reads_a_transcript_again_only_when_it_changes(tmp_path, monkeypatch):
+    initialize_database(tmp_path)
+    fail = lambda i, cmd, err: "".join(json.dumps(r) + "\n" for r in (_use(i, "Bash", {"command": cmd}), _result(i, err)))
+    conn = sqlite3.connect(prismor_home() / "prismor.db")
+    for sid in ("a", "b"):
+        path = tmp_path / f"{sid}.jsonl"
+        path.write_text(fail(1, "make", "no rule") + json.dumps(_use(2, "Bash", {"command": "ls"})) + "\n")
+        conn.execute("INSERT INTO sessions (session_id, agent, source, workspace_path, started_at, updated_at) "
+                     "VALUES (?, 'claude', 'hook', ?, datetime('now'), datetime('now'))", (sid, str(tmp_path)))
+        conn.execute("INSERT INTO events (session_id, ts, type, raw_json) VALUES (?, 't', 'prompt', ?)",
+                     (sid, json.dumps({"metadata": {"raw": {"transcript_path": str(path)}}})))
+    conn.commit()
+    conn.close()
+    reads, read = [], devlog._from_transcript
+    monkeypatch.setattr(devlog, "_from_transcript", lambda p, *a: reads.append(Path(p).name) or read(p, *a))
+    counts = lambda: {p["command"]: (p["sessions"], p["failures"]) for p in devlog.friction(days=1)["patterns"]}
+
+    assert counts() == counts() == {"make": (2, 2)}
+    assert sorted(reads) == ["a.jsonl", "b.jsonl"]
+
+    with open(tmp_path / "a.jsonl", "a") as fh:  # the session went on
+        fh.write(fail(3, "make", "no rule"))
+    assert counts() == {"make": (2, 3)} and reads[2:] == ["a.jsonl"]
+
+    sub = tmp_path / "b" / "subagents" / "agent-1.jsonl"  # and one started a subagent
+    sub.parent.mkdir(parents=True)
+    sub.write_text(fail(4, "make", "no rule"))
+    assert counts() == {"make": (2, 4)} and reads[3:] == ["b.jsonl", "agent-1.jsonl"]
+
+
+def test_friction_leaves_out_failures_copied_into_a_forked_session(tmp_path, monkeypatch):
+    # The rows a fork inherited are the parent's failures; counting them again would invent a pattern.
+    from prismor.runtime import attribution
+    path = tmp_path / "fork.jsonl"
+    rows = [{**_use(1, "Bash", {"command": "make"}), "uuid": "u1"}, {**_result(1, "no rule"), "uuid": "u2"},
+            {**_use(2, "Bash", {"command": "tox"}), "uuid": "u3"}, {**_result(2, "no env"), "uuid": "u4"}]
+    path.write_text("\n".join(json.dumps(r) for r in rows))
+    initialize_database(tmp_path)
+    monkeypatch.setattr(devlog, "_transcript_path", lambda conn, sid: str(path))
+    monkeypatch.setattr(attribution, "lineage", lambda t: {"from": "parent", "inherited": {"u1", "u2"}})
+    assert devlog._failures("fork") == [("tox", "Bash", "no env")]
+
+
 def test_loop_warning_on_third_identical_failure():
     p = {"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "make"}, "error": "Exit code 2\nno rule"}
     assert devlog.on_failure(p) is None and devlog.on_failure(p) is None

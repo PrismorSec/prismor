@@ -370,15 +370,16 @@ def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[s
                    **({"lineage": links} if links else {})}
 
 
-def session_calls(session_id: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Every tool call of a session, oldest first, with its error when known."""
+def session_calls(session_id: str, links: bool = True) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Every tool call of a session, oldest first, with its error when known.
+    ``links=False`` leaves out which session started which: finding that reads every desktop app record."""
     conn = _db()
     if conn is None:
         return [], {}
     from prismor.runtime.attribution import lineage, spawn_links
     try:
         # Which session started this one, and which it started (desktop app).
-        spawn = spawn_links(session_id)
+        spawn = spawn_links(session_id) if links else {}
         transcript = _transcript_path(conn, session_id)
         if transcript:
             kin = lineage(transcript)
@@ -919,6 +920,48 @@ def _command_key(detail: str) -> str:
     return " ".join(words[:3] if len(words) > 2 and words[1] == "-m" else words[:2])
 
 
+# {session id: (stamp of its transcripts, its failures)}, least recently used first.
+_FAILURES: Dict[str, Tuple[Any, List[Tuple[str, str, str]]]] = {}
+_FAILURES_MAX = 512
+_FAILURES_LOCK = threading.Lock()
+
+
+def _transcript_stamp(session_id: str) -> Optional[Tuple[Any, ...]]:
+    """Changes when the session's transcript or one of its subagents' does; None without a transcript."""
+    conn = _db()
+    if conn is None:
+        return None
+    try:
+        path = _transcript_path(conn, session_id)
+    finally:
+        conn.close()
+    if not path:
+        return None
+    try:
+        return tuple((str(p), st.st_mtime_ns, st.st_size)
+                     for p in [Path(path), *sorted(Path(path).with_suffix("").glob("subagents/**/*.jsonl"))]
+                     for st in [p.stat()])
+    except OSError:
+        return None
+
+
+def _failures(session_id: str) -> List[Tuple[str, str, str]]:
+    """(command key, tool, error line) of each failed call. Transcripts run to hundreds of MB
+    across a window, so each session is parsed again only when its files change."""
+    stamp = _transcript_stamp(session_id)  # before the read: a line added during it counts as a change
+    hit = _FAILURES.pop(session_id, None)
+    if hit is None or stamp is None or hit[0] != stamp:
+        calls, meta = session_calls(session_id, links=False)
+        hit = (stamp, [((_command_key(c["detail"]) if c["tool"] == "Bash" else "") or c["tool"], c["tool"],
+                        _error_line(c["error"])) for c in calls if c["error"] and not c["denied"]])
+        if stamp is None or meta.get("source") != "transcript":  # events are cheap to read, and have no stamp
+            return hit[1]
+    _FAILURES[session_id] = hit
+    while len(_FAILURES) > _FAILURES_MAX:
+        del _FAILURES[next(iter(_FAILURES))]
+    return hit[1]
+
+
 def friction(workspace: Optional[str] = None, days: int = 14, max_sessions: int = 40) -> Dict[str, Any]:
     """Failures that recur across sessions: the things worth a line in AGENTS.md."""
     conn = _db()
@@ -932,19 +975,15 @@ def friction(workspace: Optional[str] = None, days: int = 14, max_sessions: int 
     finally:
         conn.close()
     capped, sids = len(sids) > max_sessions, sids[:max_sessions]
-    # ponytail: re-reads up to max_sessions transcripts per call; cache per (path, mtime) if the card gets slow.
     groups: Dict[str, Dict[str, Any]] = {}
-    for sid in sids:
-        calls, _ = session_calls(sid)
-        for c in calls:
-            if not c["error"] or c["denied"]:
-                continue
-            key = (_command_key(c["detail"]) if c["tool"] == "Bash" else "") or c["tool"]
-            g = groups.setdefault(key, {"command": key, "tool": c["tool"], "count": 0,
-                                        "sessions": set(), "errors": Counter()})
-            g["count"] += 1
-            g["sessions"].add(sid)
-            g["errors"][_error_line(c["error"])] += 1
+    with _FAILURES_LOCK:  # a refresh waits for the read already running instead of starting a second one
+        failed = [(sid, f) for sid in sids for f in _failures(sid)]
+    for sid, (key, tool, error) in failed:
+        g = groups.setdefault(key, {"command": key, "tool": tool, "count": 0,
+                                    "sessions": set(), "errors": Counter()})
+        g["count"] += 1
+        g["sessions"].add(sid)
+        g["errors"][error] += 1
     patterns = []
     for g in groups.values():
         if len(g["sessions"]) < 2:
