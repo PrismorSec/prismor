@@ -152,7 +152,12 @@ cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty')"
 # names the file but never prints values — allowed when it is the WHOLE
 # command. Anywhere-in-the-command matching let `prismor cloak list; cat .env`
 # through, and #440's `prismer` spelling exempted nothing real at all.
-if [[ "$cmd" =~ ^[[:space:]]*([/A-Za-z0-9_.~-]*/)?prismor[[:space:]]+cloak([[:space:]][^\;\&\|\`\$\<\>]*)?$ ]]; then
+# A line break starts another command, so a multi-line one is checked below. A
+# continued line is still one command, but not after a comment or a `\\`.
+nl=$'\n'
+one="$cmd"
+[[ "$cmd" == *'#'* ]] || one="${cmd//[[:space:]]\\$nl/ }"
+if [[ "$one" != *[$'\n\r']* && "$one" =~ ^[[:space:]]*([/A-Za-z0-9_.~-]*/)?prismor[[:space:]]+cloak([[:space:]][^\;\&\|\`\$\<\>]*)?$ ]]; then
   exit 0
 fi
 
