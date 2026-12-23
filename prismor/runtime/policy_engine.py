@@ -1453,9 +1453,13 @@ _GREP_WORD = r"[^\s\-;&|`$()<>'\"\\*?\[{~][^\s;&|`$()<>'\"\\*?\[{]*"
 # A tail that only narrows what the command printed: no file, no other command.
 _SAFE_TAIL = (r"(?:\s+2>&1)?(?:\s*\|\s*(?:(?:head|tail)(?:\s+-(?:n\s*)?\d+)?"
               rf"|grep(?:\s+-[cEFhinovwx]+)*\s+(?:{_GREP_WORD}|'{_GREP_WORD}'|\"{_GREP_WORD}\")))?\s*$")
+# Plain arguments. The space before each one is matched apart from it, so a run
+# of spaces splits only one way: one class holding both took quadratic time on a
+# padded command and used up the hook's time.
+_PLAIN_ARGS = r"(?:[ \t]+[^\s;&|`$()<>]+)"
 _PRISMOR_STATUS_CMD = re.compile(
     r"^\s*(?:[^\s;&|`$()<>]*/)?(?:prismor|immunity-agent)"
-    r"(?:\s+(?:scope|status|doctor|version|help)\b[^;&|`$()<>\n]*"
+    rf"(?:\s+(?:scope|status|doctor|version|help)\b{_PLAIN_ARGS}*"
     r"|\s+cloak\s+(?:list|(?:[a-z]+\s+)?(?:--help|-h))|\s+query\s+--schema"
     r"|\s+(?:--?(?:version|help)|-h))?" + _SAFE_TAIL
 )
@@ -1521,9 +1525,9 @@ def _is_prismor_status_output(event: Dict[str, Any]) -> bool:
 # Descriptive text about secrets ("`.env` reads are blocked", "the scrubber
 # replaces vault values") keyword-scores as credential exfiltration.
 _AGENT_MEMORY_PATH = re.compile(r"/\.claude/projects/[^/]+/memory/[^/]+$|/\.codex/memories/[^/]+$")
-_PLAIN_READ_CMD = re.compile(r"^\s*(?:cat|head|tail|less|bat|sed\s+-n\s+\S+)\b((?:\s+(?:-\S+|[^\s;&|`$()<>]+))+)\s*$")
+_PLAIN_READ_CMD = re.compile(rf"^\s*(?:cat|head|tail|less|bat|sed\s+-n\s+\S+)\b({_PLAIN_ARGS}+)\s*$")
 # `| head` / `| grep x` only trims the same issue text, so it keeps the cap (#882).
-_GH_VIEW_CMD = re.compile(r"^\s*gh\s+(?:issue|pr)\s+view\b[^;&|`$()<>\n]*?" + _SAFE_TAIL)
+_GH_VIEW_CMD = re.compile(rf"^\s*gh\s+(?:issue|pr)\s+view\b{_PLAIN_ARGS}*" + _SAFE_TAIL)
 # Something the text could actually send data TO. Issue and PR bodies about
 # the guard quote attack phrases; without a target they are not an attack.
 _EXFIL_TARGET = re.compile(
