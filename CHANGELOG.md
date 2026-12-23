@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.94.1] — 2026-12-23
+
+### Security
+- **A command with a NUL byte in it is blocked**, under `obfuscated-execution`. bash drops the byte and zsh ends the word at it, so the command that runs is not the one that was checked. One such path also ended the inspection of every script, `make` target, `npm` script and Dockerfile in the command.
+- **A comment that ends in a backslash no longer hides the line below it.** The two were read as one comment, so the command on the second line was not checked.
+- **Files in the project can no longer be loaded by Prismor's own Python.** The cloaking hooks, the sandbox runner and three background tasks started Python in the project folder, so a file named `json.py` or a folder named `prismor` there was imported, and could switch the env-file guard off or run before the sandbox started.
+- **The env-file guard checks every line of a command that starts with `prismor cloak`.** The exemption for that command also covered the lines after it.
+- **Long runs of spaces no longer use up the hook's time.** Output of a padded `prismor status` or `gh pr view` command could go unchecked for injected instructions.
+- **Cloaking no longer misses secrets when `grep` or `tr` fails.** On macOS, one registered secret of about 2.6 KB or more, or a single invalid UTF-8 byte, made the search stop, and the hooks read that as "no secret here". Bash output could then show secrets split over several lines, and the Read, Grep and `@file` guards could let a file holding a secret through. A failed search now leads to the full check.
+
 ### Added
 - **Your own PII patterns, set for every laptop from the console.** `settings.pii.custom_patterns` takes a name and a regular expression for identifiers only your organization knows about. See [PII detection](docs/pii.md).
 - **An org admin can route Claude Code and Codex through the local proxy on every enrolled device.** With `settings.llm_proxy.enabled` in the signed org policy, a device starts `prismor proxy` in the background, points both agents at it and keeps their own logins. Turning it off takes out only what Prismor wrote. If the proxy cannot run, the agents stop instead of sending traffic unscreened. `prismor status` and the console show which agents are really routed, judged by the sessions the proxy served. OpenCode and Gemini CLI are not routed yet. See [llm-proxy.md](docs/llm-proxy.md#turning-it-on-for-enrolled-devices).
@@ -23,12 +33,6 @@
 - **`prismor allow <rule> --call <id>`** allows the exact command a block message is about, using the id in that message. Nothing to retype or quote, so it works for a script of many lines. The exception is saved in the workspace where the call was blocked. A command that contains a secret is refused, since `policy.yaml` is a file people commit.
 
 ### Fixed
-- **A command with a NUL byte in it is blocked**, under `obfuscated-execution`. bash drops the byte and zsh ends the word at it, so the command that runs is not the one that was checked. One such path also ended the inspection of every script, `make` target, `npm` script and Dockerfile in the command.
-- **A comment that ends in a backslash no longer hides the line below it.** The two were read as one comment, so the command on the second line was not checked.
-- **Files in the project can no longer be loaded by Prismor's own Python.** The cloaking hooks, the sandbox runner and three background tasks started Python in the project folder, so a file named `json.py` or a folder named `prismor` there was imported, and could switch the env-file guard off or run before the sandbox started.
-- **The env-file guard checks every line of a command that starts with `prismor cloak`.** The exemption for that command also covered the lines after it.
-- **Long runs of spaces no longer use up the hook's time.** Output of a padded `prismor status` or `gh pr view` command could go unchecked for injected instructions.
-- **Cloaking no longer misses secrets when `grep` or `tr` fails.** On macOS, one registered secret of about 2.6 KB or more, or a single invalid UTF-8 byte, made the search stop, and the hooks read that as "no secret here". Bash output could then show secrets split over several lines, and the Read, Grep and `@file` guards could let a file holding a secret through. A failed search now leads to the full check.
 - **A second Claude or Codex account is screened too.** Each account runs from its own folder (`CLAUDE_CONFIG_DIR=~/.claude-work`, or an account added in T3 Code), and a global install only wrote to the default one, so sessions on the others ran with no Prismor hook and no warning. `prismor install-hooks --scope global`, `prismor setup` and `prismor cloak install --scope user` now cover every account folder they find and leave that account's own hooks alone. `prismor status` and `prismor doctor` warn about an account that is not covered, and `uninstall-hooks` removes the hooks from every account folder it can find. An enrolled device adds the hook to a new account by itself.
 - **Turning Codex hooks on no longer breaks a `config.toml` that says `hooks = false`.** A second `hooks` key was added, which is invalid TOML.
 - **`prismor inference-hook` no longer copies prompts into the audit trail.** The guide said nothing about a request was kept, but the trail is on by default and got a record for every message, with the start of its text. It now gets one receipt per turn with no prompt, attachment or tool text. Records already written keep what they have: check `~/.prismor/audit/trail.jsonl` on the server.
