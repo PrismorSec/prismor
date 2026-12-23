@@ -4,6 +4,7 @@
 - **`prismor allow <rule> --call <id>`** allows the exact command a block message is about, using the id in that message. Nothing to retype or quote, so it works for a script of many lines. The exception is saved in the workspace where the call was blocked. A command that contains a secret is refused, since `policy.yaml` is a file people commit.
 
 ### Fixed
+- **The package check sees an install however it is written.** Only the word right after the program name was read, so `pip -q install`, `npm -g install`, `pnpm --filter web add` and `yarn global add` were not checked, and neither was an install behind `sudo`, `env` or `timeout`. The same went for `prismor supplychain`. `uv tool install` and `yarn workspace <name> add` are now checked too, and the package after `go get -t` or `pnpm add -r` is no longer skipped.
 - **`prismor proxy` judges tool calls it used to pass on.** Bedrock `/invoke` replies in the chat completions, Cohere and streamed Nova shapes, a plain JSON reply to a `stream: true` request, chunks with `"error": null`, and Gemini arguments streamed in pieces (`streamFunctionCallArguments`). In enforce, a stream frame that holds JSON the proxy cannot read is dropped.
 - **`prismor proxy` checks MCP servers in a Gemini request** (`tools[].mcpServers`) against the egress policy and removes a denied one. Gemini file search and Google Maps now have policy names, `file_search` and `google_maps`.
 - **A2A fields in a chat request no longer turn off its screening in `prismor proxy`.**
