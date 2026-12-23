@@ -1372,13 +1372,14 @@ def _cmd_check(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     if _cloak:
         raise SystemExit(2)
 
-    # Exit 2 if a finding would actually block, 1 for warn-only, 0 for
-    # log-only — keyed on the effective verdict, so a CI gate reflects what
-    # this policy does rather than what its rules would like to do.
+    # Exit 2 if a finding would actually block, 1 if one warns, asks for
+    # approval, defers or rewrites the call, 0 for log-only — keyed on the
+    # effective verdict, so a CI gate reflects what this policy does rather
+    # than what its rules would like to do.
     if any(_blocks(f) for f in findings):
         _report_agent_precheck(engine, findings, workspace, args.type, args.value)
         raise SystemExit(2)
-    if any(_effective_verdict(f) == "WARN" for f in findings):
+    if any(_effective_verdict(f) in ("WARN", "STEP_UP", "DEFER", "MODIFY") for f in findings):
         raise SystemExit(1)
     return
 
@@ -5563,13 +5564,15 @@ def _effective_verdict(finding: Dict[str, Any]) -> str:
     question it exists to answer.
     """
     action = str(finding.get("action") or "warn").lower()
-    if str(finding.get("mode") or "").lower() == "enforce":
+    from prismor.runtime.contract import VERDICTS, verdict_of
+    # hooks.should_block never blocks on a match inside inert text (a grep
+    # pattern, a commit message), whatever the mode.
+    if str(finding.get("mode") or "").lower() == "enforce" and not finding.get("contextInert"):
         # Same verdict the hook reaches (hooks.should_block → contract.verdict_of):
         # an enforce-mode finding stops the call whatever its declared action,
         # so `warn` there used to print WARN for what the hook blocked.
-        from prismor.runtime.contract import verdict_of
         return verdict_of(finding).upper()
-    if action == "block":
+    if action in VERDICTS:  # block, step_up, defer, modify: the hook does none of them here
         return "WARN"
     return action.upper()
 

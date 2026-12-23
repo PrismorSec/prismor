@@ -5,6 +5,8 @@
 - **Codex is routed through the org proxy when its config has no `[features]` table.** On Python older than 3.14 without `zstandard`, a missing, empty or plain `config.toml` was reported as `compressed` and Codex kept connecting directly.
 - **Codex hooks can be turned on in a `config.toml` that uses dotted feature keys.** With a line such as `features.goals = true`, `prismor install-hooks --agent codex` could not add the `hooks` flag and printed a warning, and Codex ran no Prismor hook. A file that already said `features.hooks = true` got the same warning.
 - **The dashboard's Agent friction card no longer times out on a large history.** It read up to 40 full transcripts on every request. It now reads each one again only when it changes, skips a lookup it never used, loads after the rest of the page, and asks once more if the first answer is late. `prismor friction` is faster too.
+- **`prismor check` no longer says BLOCK for text the hook lets through.** A word such as `shutdown` inside a quoted `grep` pattern is recorded and never blocked, but `check` printed BLOCK and exited 2. It now prints WARN and exits 1. (#1366)
+- **`prismor check` reports the other verdicts the way the hook does.** A `step_up`, `defer` or `modify` rule that matched quoted text, or that only observes, was shown as STEP_UP, DEFER or MODIFY; it is now WARN. When one of these rules does apply, `check` exits 1 instead of 0.
 
 ## [1.94.1] — 2026-12-23
 
