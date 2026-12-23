@@ -98,8 +98,8 @@ Per-user IAM example (`.prismor/iam.yaml`):
 
 ```yaml
 agents:
-    user:bob:
-    allowed_tools: [\"*\"]
+  user:bob:
+    allowed_tools: ["*"]
     deny_tools: [run_shell]
     deny_network: true
     allowed_paths: ["**"]

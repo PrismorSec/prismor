@@ -488,6 +488,15 @@ def _subsystem_steps(
             '2. Or ask an admin for an exemption: prismor exempt request --reason "<why>"',
         ]
 
+    if rule_id == "iam" and finding.get("iamLoadError"):
+        return [
+            "An iam.yaml file cannot be read, so Prismor cannot tell what this identity may do. "
+            "Only reading files is allowed until it is fixed.",
+            f"1. Fix the file in your own editor: {finding['iamLoadError']}",
+            "2. Check it: prismor iam list",
+            "Do not run `prismor iam init` to repair it: that replaces the file and its profiles.",
+        ]
+
     if rule_id == "iam":
         path = str((workspace / ".prismor" / "iam.yaml")) if workspace else ".prismor/iam.yaml"
         return [
