@@ -163,6 +163,7 @@ def command_substitution_spans(value: str) -> List[Tuple[int, int]]:
     return spans
 
 
+@functools.lru_cache(maxsize=16)  # asked once per word; callers only read the result
 def quoted_spans(command: str) -> List[Tuple[int, int, bool, bool]]:
     """Return (start, end, is_payload, is_closed) for each quoted span.
 

@@ -5,6 +5,7 @@
 - **The message for a pasted secret is shorter** and says that attached images were dropped.
 
 ### Fixed
+- **The env guard no longer refuses commands that never touch an env file.** It lost the quotes in a command and read any value it did not know, such as `$(which tool)`, `$PWD` or `$1`, as a possible `.env`. It now follows quotes, arguments, arrays, loops, `$(...)`, heredocs and `cd` as the shell does, and stops several ways of sending an env file that it used to miss.
 - **`data_boundary` with only `mode: enforce` turned the data boundary off.** So did adding only `trusted_domains`, which block messages suggest. A block without `enabled` now changes the keys it names and keeps the rest. A policy like that starts screening after this update, and starts blocking if it says `enforce`.
 - **An `@`-mentioned file holding a key that is not in the vault is caught** in Claude Code. The prompt is stopped before the file is attached.
 - **A separate `PRISMOR_HOME` no longer fills up with the history in `~/.prismor`.** Any command run from your home directory, such as `prismor dashboard`, took the default store for old project data and copied all of it, which could be many gigabytes. Older data inside a project is still imported. If you moved `PRISMOR_HOME` and want your earlier history there, copy the folder yourself.
