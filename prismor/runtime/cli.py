@@ -5563,7 +5563,9 @@ def _effective_verdict(finding: Dict[str, Any]) -> str:
     question it exists to answer.
     """
     action = str(finding.get("action") or "warn").lower()
-    if str(finding.get("mode") or "").lower() == "enforce":
+    # hooks.should_block never blocks on a match inside inert text (a grep
+    # pattern, a commit message), whatever the mode.
+    if str(finding.get("mode") or "").lower() == "enforce" and not finding.get("contextInert"):
         # Same verdict the hook reaches (hooks.should_block → contract.verdict_of):
         # an enforce-mode finding stops the call whatever its declared action,
         # so `warn` there used to print WARN for what the hook blocked.
