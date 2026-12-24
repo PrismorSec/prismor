@@ -15,7 +15,7 @@ import shlex
 import sys
 import unicodedata
 from contextvars import ContextVar
-from itertools import zip_longest
+from itertools import islice, zip_longest
 from pathlib import Path
 from typing import Iterable, Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
@@ -4510,7 +4510,7 @@ class PolicyEngine:
         ``contextInert`` while ``execution_target_action`` is "observe", which
         keeps them out of every blocking path.
         """
-        from prismor.runtime.exec_targets import collect
+        from prismor.runtime.exec_targets import collect, resolve_targets
         from prismor.runtime.shell_context import is_inert_match
 
         cwd = root or self.workspace or Path.cwd()
@@ -4518,7 +4518,19 @@ class PolicyEngine:
         findings: List[Dict[str, Any]] = []
         seen: Set[Tuple[str, str]] = set()
 
-        for line in collect(command, cwd):
+        # Parsed once, then looked up in the root as always, and after that in
+        # each folder the command may have moved to (`cd sub && make`).
+        named = list(dict.fromkeys(resolve_targets(command, Path())))
+        targets = [t._replace(path=cwd / t.path) for t in named]
+        if named:
+            moved, cut = self._targets_in_other_dirs(named, _strip_basename_copy(command), cwd)
+            targets += moved
+            if cut:
+                findings.append(self._not_inspected_finding(
+                    index, session_id, subject_dict, named[0].path.name,
+                    "too many folders and files to check every one this could run", "target"))
+
+        for line in collect(command, cwd, targets=targets):
             for rule in self.rules:
                 if "shell" not in rule.event_types:
                     continue
@@ -4787,6 +4799,69 @@ class PolicyEngine:
         })
         return findings
 
+    @staticmethod
+    def _targets_in_other_dirs(named: List[Any], command: str, root: Path) -> Tuple[List[Any], bool]:
+        """``named`` files found in the folders ``command`` moves to, likeliest
+        folder first, and whether a limit cut the search short. Only files that
+        really sit inside ``root``, and one script's worth of bytes in all, so
+        copies in many folders can't outlast the deadline."""
+        dirs, cut = _possible_dirs(command, str(root))
+        total = 0
+        ws_real = os.path.realpath(str(root))
+        out: Dict[str, Any] = {}
+        pairs = ((d, t) for d in dirs if d != str(root) for t in named)
+        for tries, (d, t) in enumerate(pairs):
+            if tries >= _MAX_DIR_JOINS:
+                return list(out.values()), True
+            path = os.path.join(d, t.path)
+            try:
+                if not os.path.isfile(path):
+                    continue
+                real = os.path.realpath(path)
+                Path(real).relative_to(ws_real)
+                if real in out:
+                    continue
+                size = os.path.getsize(real)
+            except (OSError, ValueError):
+                continue
+            if len(out) >= _MAX_TOTAL_SCRIPTS:
+                return list(out.values()), True
+            # A file too big to read is left out, so it can't use up the room.
+            if size > _MAX_SCRIPT_BYTES or (out and total + size > _MAX_SCRIPT_BYTES):
+                cut = True
+                continue
+            total += size
+            out[real] = t._replace(path=Path(path))
+        return list(out.values()), cut
+
+    @staticmethod
+    def _not_inspected_finding(
+        index: int, session_id: str, subject: Optional[Dict[str, Any]], name: str, why: str, n: Any
+    ) -> Dict[str, Any]:
+        # Silently stopping inspection is exactly what padding a script
+        # counts on, so say so out loud. Warn-level: not knowing is not
+        # itself proof of malice, but it must never look like a clean scan.
+        finding_id = f"script-not-fully-inspected-{index}"
+        prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
+        return {
+            "id": f"{prefixed_id}~s{n}",
+            "severity": "LOW",
+            # Deliberately its own category, outside the policy's
+            # block_categories: incomplete coverage is a reporting
+            # signal, never grounds to fail a build. Omitting `mode`
+            # leaves it observe-only, so should_block() ignores it —
+            # same convention as the other code-authored warnings.
+            "category": "inspection_coverage",
+            "title": f"Executed script not fully inspected: {name}",
+            "evidence": _truncate(f"[{name}] {why}"),
+            "eventIndex": index,
+            "ruleId": "script-not-fully-inspected",
+            "action": "warn",
+            "subject": subject,
+            "source": _SCRIPT_SOURCE,
+            "viaScript": name,
+        }
+
     def _script_root(self, event: Dict[str, Any]) -> Optional[Path]:
         """Where the commands of ``event`` run, for finding the scripts they name.
 
@@ -4818,9 +4893,10 @@ class PolicyEngine:
 
     def _resolve_scripts_in_workspace(
         self, raw_path: str, bases: List[str], root: Optional[Path] = None
-    ) -> List[Path]:
+    ) -> Dict[Path, List[str]]:
         """Every real file *inside* the workspace that a script path referenced
-        by a shell command could mean, likeliest first.
+        by a shell command could mean, likeliest first, each with the folders
+        it was found from.
 
         A relative path is tried in each of ``bases``, the directories the
         command may be in (``cd build && bash run.sh``). All matches count:
@@ -4836,7 +4912,7 @@ class PolicyEngine:
         fetch-then-execute rule.
         """
         root = root or self.workspace
-        out: List[Path] = []
+        out: Dict[Path, List[str]] = {}
         if root is None or not raw_path:
             return out
         try:
@@ -4848,11 +4924,16 @@ class PolicyEngine:
             try:
                 # A cd target is itself untrusted text; containment below is
                 # what makes trying it safe. (An absolute raw_path wins the join.)
-                real = Path(os.path.realpath(os.path.join(base, raw_path)))
+                joined = os.path.join(base, raw_path)
+                # One cheap look first. Not with a `..`, which realpath can
+                # follow out of a folder that does not exist yet.
+                if ".." not in raw_path and not os.path.isfile(joined):
+                    continue
+                real = Path(os.path.realpath(joined))
                 # Containment check (relative_to raises when outside).
                 real.relative_to(ws_real)
-                if real not in out and real.is_file():
-                    out.append(real)
+                if real in out or real.is_file():
+                    out.setdefault(real, []).append(base)
             except (OSError, ValueError):
                 continue
         return out
@@ -4866,6 +4947,7 @@ class PolicyEngine:
         subject: Optional[Any],
         depth: int = 0,
         seen: Optional[set] = None,
+        starts: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """For each local script a shell command runs, evaluate the script's
         body **line by line as synthetic shell events**.
@@ -4881,6 +4963,9 @@ class PolicyEngine:
         ``[^\\n]`` single-line semantics, and evaluating a whole body at once
         would let unrelated lines match as if adjacent.
 
+        ``starts`` are the folders the command may start in, likeliest first;
+        the root when not given.
+
         Fail-open throughout: a script that can't be resolved or read is
         skipped, never raised.
         """
@@ -4890,47 +4975,30 @@ class PolicyEngine:
         if seen is None:
             seen = set()
         root = self._script_root(event)
+        raw_paths = _extract_invoked_scripts(command)
+        if not raw_paths:
+            return findings
         # The basename spelling would repeat every cd.
-        dirs, dirs_truncated = _possible_dirs(_strip_basename_copy(command), str(root))
+        dirs, dirs_truncated = _possible_dirs(_strip_basename_copy(command), *(starts or [str(root)]))
         # ``command`` may carry a second spelling of itself (_normalize_command).
         as_typed = str(event.get("command") or "")
-        raw_paths = _extract_invoked_scripts(command)
-        found = [[(raw_path, real) for real in self._resolve_scripts_in_workspace(raw_path, dirs, root)]
+        found = [[(raw_path, *hit) for hit in self._resolve_scripts_in_workspace(raw_path, dirs, root).items()]
                  for raw_path in raw_paths]
+        subject_dict = subject.as_dict() if subject is not None else None
+        # Lines to look at again from the folder the script is really in.
+        again: List[Tuple[Dict[str, Any], str, List[str], set]] = []
 
-        def not_inspected(name: str, why: str, n: int) -> Dict[str, Any]:
-            # Silently stopping inspection is exactly what padding a script
-            # counts on, so say so out loud. Warn-level: not knowing is not
-            # itself proof of malice, but it must never look like a clean scan.
-            finding_id = f"script-not-fully-inspected-{index}"
-            prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
-            return {
-                "id": f"{prefixed_id}~s{n}",
-                "severity": "LOW",
-                # Deliberately its own category, outside the policy's
-                # block_categories: incomplete coverage is a reporting
-                # signal, never grounds to fail a build. Omitting `mode`
-                # leaves it observe-only, so should_block() ignores it —
-                # same convention as the other code-authored warnings.
-                "category": "inspection_coverage",
-                "title": f"Executed script not fully inspected: {name}",
-                "evidence": _truncate(f"[{name}] {why}"),
-                "eventIndex": index,
-                "ruleId": "script-not-fully-inspected",
-                "action": "warn",
-                "subject": subject.as_dict() if subject is not None else None,
-                "source": _SCRIPT_SOURCE,
-                "viaScript": name,
-            }
+        def not_inspected(name: str, why: str, n: Any) -> Dict[str, Any]:
+            return self._not_inspected_finding(index, session_id, subject_dict, name, why, n)
 
-        if dirs_truncated and raw_paths:
+        if dirs_truncated:
             findings.append(not_inspected(
                 raw_paths[0], "the command changes directory too many times to check every "
                 "file this could be", len(raw_paths) * _MAX_DIRS))
         # Each script's likeliest file before anyone's second guess, so guesses
         # for one script can't use up the shared limit before the next is read.
         ordered = [pair for tier in zip_longest(*found) for pair in tier if pair]
-        for n, (raw_path, real) in enumerate(ordered):
+        for n, (raw_path, real, bases) in enumerate(ordered):
             key = str(real)
             if key in seen:
                 continue
@@ -4963,8 +5031,9 @@ class PolicyEngine:
                 rel = str(real)
 
             # One finding per rule per script: a loop that repeats a risky line
-            # shouldn't produce fifty identical findings.
-            seen_rules: set[str] = set()
+            # shouldn't produce fifty identical findings. A mention that can't
+            # block is counted apart, so it never hides the real command.
+            seen_rules: set[Tuple[str, bool]] = set()
             lines, line_truncated = _executable_lines(body)
 
             # Obfuscated execution: a .py body that computes its command (reverse,
@@ -5004,7 +5073,8 @@ class PolicyEngine:
                 }
                 for f in self.evaluate(synthetic, index, session_id, subject):
                     rule_id = str(f.get("ruleId", ""))
-                    if rule_id in seen_rules:
+                    rule_key = (rule_id, bool(f.get("contextInert")))
+                    if rule_key in seen_rules:
                         continue
                     if rule_id == "prismor-self-edit" and not f.get("viaScript"):
                         # Its patterns read a backtick as a command, and in a
@@ -5020,7 +5090,7 @@ class PolicyEngine:
                                  "_script_depth": _MAX_SCRIPT_DEPTH}, index, session_id, subject)
                         ):
                             continue
-                    seen_rules.add(rule_id)
+                    seen_rules.add(rule_key)
                     # Provenance: the match is in a script the command runs,
                     # not in the command text itself. A finding bubbling up
                     # from a nested script already carries its own (deeper)
@@ -5033,7 +5103,29 @@ class PolicyEngine:
                         # Disambiguate ids when one command runs several
                         # scripts that trip the same rule (evaluate keys ids
                         # off `index`).
-                        f["id"] = f"{f['id']}~s{n}"
+                        f["id"] = f"{f['id']}~s{n}{'i' * rule_key[1]}"
+                    findings.append(f)
+
+            # The pass above starts every line at the root. Follow the script's
+            # own folder and its earlier cds too. Not needed for lines whose
+            # scripts are past the depth limit anyway.
+            if depth + 1 < _MAX_SCRIPT_DEPTH:
+                moved, cut = _script_lines_elsewhere(lines, bases, str(root))
+                again += [({**synthetic, "command": line}, text, where, seen_rules)
+                          for line, text, where in moved]
+                if cut:
+                    findings.append(not_inspected(
+                        rel, "the script changes directory too many times to follow", f"{n}d"))
+
+        # Last, so these only use what is left of the script limit and never
+        # push out a file the pass above reads.
+        for k, (synthetic, text, where, seen_rules) in enumerate(again):
+            for f in self._scan_invoked_script_contents(
+                    synthetic, text, index, session_id, subject, depth + 1, seen, where):
+                rule_key = (str(f.get("ruleId", "")), bool(f.get("contextInert")))
+                if rule_key not in seen_rules:
+                    seen_rules.add(rule_key)
+                    f["id"] = f"{f['id']}~d{k}"
                     findings.append(f)
         return findings
 
@@ -6336,11 +6428,27 @@ _CD_RE = re.compile(
 _MAX_DIRS = 64
 _MAX_DIR_JOINS = 4096  # total work: padding with cds must not outlast the hook deadline
 _MAX_PATH = 4096
+# `env -C sub bash go.sh`: the folder of one command, so it moves nothing else.
+_ENV_CHDIR_RE = re.compile(
+    r"""\benv[ \t](?:[^\n;&|]{0,100}?[ \t])?(?:-C[ \t]*|--chdir[= \t])"""
+    r"""(?P<dir>(?:"[^"]*"|'[^']*'|\\.|[^\s;&|()<>"'\\])+)""",
+)
 
 
-def _possible_dirs(command: str, root: str) -> Tuple[List[str], bool]:
+def _unquote_dir(word: str) -> str:
+    try:
+        word = "".join(shlex.split(word))
+    except ValueError:
+        word = word.strip("\"'")
+    return os.path.expanduser(word)
+
+
+def _possible_dirs(
+    command: str, root: str, *others: str, max_joins: int = _MAX_DIR_JOINS
+) -> Tuple[List[str], bool]:
     """Directories a script in ``command`` may run from, likeliest first, and
-    whether the list was cut short.
+    whether the list was cut short. The command starts in ``root``, or less
+    likely in one of ``others``.
 
     Any cd may fail, or sit in a subshell, so each one is applied to every
     directory reached so far and those are kept too. Only those guesses are
@@ -6351,22 +6459,18 @@ def _possible_dirs(command: str, root: str) -> Tuple[List[str], bool]:
     """
     here = root
     direct: Dict[str, None] = {}
-    guesses = [root]
+    guesses = [root, *others]
     truncated = False
     joins = 0
     for m in _CD_RE.finditer(command):
-        try:
-            target = "".join(shlex.split(m.group("dir")))
-        except ValueError:
-            target = m.group("dir").strip("\"'")
-        target = os.path.expanduser(target)
+        target = _unquote_dir(m.group("dir"))
         # normpath, not realpath: a shell's `cd ..` undoes `cd link`.
         here = os.path.normpath(os.path.join(here, target))
         if len(here) > _MAX_PATH:
             here, truncated = root, True
         direct[os.path.normpath(os.path.join(root, target))] = None
         joins += len(guesses)
-        if joins > _MAX_DIR_JOINS:
+        if joins > max_joins:
             truncated = True
             continue
         moved = [os.path.normpath(os.path.join(d, target)) for d in guesses]
@@ -6375,7 +6479,36 @@ def _possible_dirs(command: str, root: str) -> Tuple[List[str], bool]:
         truncated = truncated or len(fits) < len(guesses) or len(fits) > _MAX_DIRS
         guesses = fits[:_MAX_DIRS]
     existing = [d for d in reversed(direct) if os.path.isdir(d)]
-    return list(dict.fromkeys([here, root, *existing, *guesses])), truncated
+    envs = [m.group("dir") for m in islice(_ENV_CHDIR_RE.finditer(command), _MAX_DIRS + 1)]
+    truncated = truncated or len(envs) > _MAX_DIRS
+    env_dirs = [os.path.normpath(os.path.join(d, _unquote_dir(e))) for e in envs for d in (here, root)]
+    return list(dict.fromkeys([here, root, *existing, *guesses, *env_dirs])), truncated
+
+
+def _script_lines_elsewhere(
+    lines: List[Tuple[int, str]], bases: List[str], root: str
+) -> Tuple[List[Tuple[str, str, List[str]]], bool]:
+    """The lines of a script that run another script and may do so outside
+    ``root``, as (line, normalized line, folders it may start in), and whether
+    a limit cut that short. ``bases`` are the folders the script may start in.
+    """
+    out: List[Tuple[str, str, List[str]]] = []
+    where = bases[:_MAX_DIRS]
+    cut = len(bases) > _MAX_DIRS
+    joins = 8 * _MAX_DIR_JOINS  # for the whole script
+    for _, line in lines:
+        text = _normalize_command(line)
+        if where != [root] and _extract_invoked_scripts(text):
+            out.append((line, text, where))
+        cds = sum(1 for _ in _CD_RE.finditer(_strip_basename_copy(text)))
+        if cds:
+            dirs, short = _possible_dirs(_strip_basename_copy(text), *where, max_joins=min(joins, _MAX_DIR_JOINS))
+            joins = max(0, joins - cds * _MAX_DIRS)
+            # Where every cd worked, where the script started, then the rest.
+            dirs = list(dict.fromkeys([dirs[0], bases[0], *(d for d in dirs if os.path.isdir(d))]))
+            cut = cut or short or len(dirs) > _MAX_DIRS
+            where = dirs[:_MAX_DIRS]
+    return out, cut and bool(out)
 
 
 _INVOKED_INTERPRETERS = frozenset({

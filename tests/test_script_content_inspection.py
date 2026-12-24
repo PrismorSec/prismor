@@ -555,6 +555,131 @@ class TestSameNamedScripts(_WorkspaceCase):
         self.assertLess(len(dirs), 100)
 
 
+class TestScriptsFollowTheFolder(_WorkspaceCase):
+    """A script is read from the folder it runs in, not only from the root."""
+
+    def _via_scripts(self, command):
+        event, findings = self._shell(command)
+        hits = {f["viaScript"] for f in self._via(findings) if f["ruleId"] == "remote-execution"}
+        self.assertEqual(bool(hits), should_block(findings, event) is not None, msg=command)
+        return hits
+
+    def setUp(self):
+        super().setUp()
+        # Reads scripts on its own; off, so these test the script reader.
+        self.engine.inspect_execution_targets = False
+        self._write("sub/inner.sh", f"{_PIPE_TO_SHELL}\n")
+
+    def test_script_run_by_a_script_after_a_typed_cd(self):
+        self._write("sub/go.sh", f"{_BASH} inner.sh\n")
+        self.assertEqual(self._via_scripts(f"cd sub && {_BASH} go.sh"), {"sub/inner.sh"})
+        self._write("inner.sh", "echo hi\n")
+        self.assertEqual(self._via_scripts(f"cd sub && {_BASH} go.sh"), {"sub/inner.sh"})
+
+    def test_cd_on_an_earlier_script_line(self):
+        self._write("inner.sh", "echo hi\n")
+        self._write("a/b/x.sh", f"{_PIPE_TO_SHELL}\n")
+        for body, hit in ((f"cd sub\n{_BASH} inner.sh\n", "sub/inner.sh"),
+                          (f"cd a\necho hi\ncd b\n{_BASH} x.sh\n", "a/b/x.sh"),
+                          (f"(cd a)\n(cd new)\ncd sub\n{_BASH} inner.sh\n", "sub/inner.sh"),
+                          (f"mkdir new\ncd new\ncd ../sub\n{_BASH} inner.sh\n", "sub/inner.sh")):
+            self._write("go.sh", body)
+            self.assertEqual(self._via_scripts(f"{_BASH} go.sh"), {hit}, msg=body)
+
+    def test_script_comes_back_to_the_folder_it_started_in(self):
+        self._write("sub/go.sh", "(cd a)\n" * 3 + "cd /\n" + "cd missing\n" * 70 + f"{_BASH} inner.sh\n")
+        self.assertEqual(self._via_scripts(f"cd sub && {_BASH} go.sh"), {"sub/inner.sh"})
+
+    def test_harmless_scripts_stay_allowed(self):
+        self._write("sub/go.sh", f"{_BASH} ok.sh\n")
+        self._write("sub/ok.sh", "echo hi\n")
+        self.assertEqual(self._via_scripts(f"cd sub && {_BASH} go.sh"), set())
+
+    def test_script_cannot_lead_out_of_the_workspace(self):
+        outside = Path(tempfile.mkdtemp(prefix="prismor-outside-"))
+        (outside / "evil.sh").write_text(f"{_PIPE_TO_SHELL}\n")
+        self._write("go.sh", f"cd {outside}\n{_BASH} evil.sh\n")
+        self.assertEqual(self._via_scripts(f"{_BASH} go.sh"), set())
+
+    def test_new_copies_do_not_push_out_a_root_script(self):
+        names = [f"s{i}.sh" for i in range(7)]
+        for name in names:
+            self._write(name, "echo hi\n")
+            self._write(f"sub/{name}", "echo hi\n")
+        self._write("s6.sh", f"{_PIPE_TO_SHELL}\n")
+        self._write("go.sh", "cd sub\n" + "".join(f"{_BASH} {n}\n" for n in names))
+        event, findings = self._shell(f"{_BASH} go.sh")
+        self.assertIn("s6.sh", {f["viaScript"] for f in self._via(findings) if f["ruleId"] == "remote-execution"})
+        self.assertIn("script-not-fully-inspected", {f["ruleId"] for f in findings})
+
+    def test_a_mention_does_not_hide_the_real_command(self):
+        wipe = "rm " + "-rf ~"
+        for outer, inner in ((f"grep '{wipe}' x\n", ""), ("", f"echo '{wipe}'\n")):
+            self._write("go.sh", f"{outer}cd sub\n{_BASH} inner.sh\n")
+            self._write("sub/inner.sh", f"{inner}{wipe}\n")
+            event, findings = self._shell(f"{_BASH} go.sh")
+            self.assertIsNotNone(should_block(findings, event), msg=(outer, inner))
+            self._write("sub/inner.sh", f"echo '{wipe}'\n")
+            event, findings = self._shell(f"{_BASH} go.sh")
+            self.assertIsNone(should_block(findings, event), msg=(outer, inner))
+
+    def test_env_chdir(self):
+        self._write("inner.sh", "echo hi\n")
+        for cmd in ("env -C sub", "env -i -C 'sub'", "/usr/bin/env --chdir=sub"):
+            self.assertEqual(self._via_scripts(f"{cmd} {_BASH} inner.sh"), {"sub/inner.sh"}, msg=cmd)
+
+
+class TestMakeFollowsTheFolder(_WorkspaceCase):
+    def _blocked(self, command):
+        event, findings = self._shell(command)
+        return should_block(findings, event) is not None
+
+    def test_cd_then_make(self):
+        self._write("sub/Makefile", f"all:\n\t{_PIPE_TO_SHELL}\n")
+        for cmd in ("cd sub && make", "env -C sub make"):
+            self.assertTrue(self._blocked(cmd), msg=cmd)
+        self._write("Makefile", "all:\n\techo hi\n")
+        self.assertTrue(self._blocked("cd sub && make"))
+        self.assertFalse(self._blocked("make"))
+
+    def test_a_file_too_big_to_read_does_not_use_up_the_limit(self):
+        self._write("sub/Makefile", f"all:\n\t{_PIPE_TO_SHELL}\n")
+        self._write("sub/big.sh", "# pad\n" * 50_000)
+        self.assertTrue(self._blocked(f"cd sub && {_BASH} big.sh && make"))
+
+    def test_root_makefile_is_still_read(self):
+        self._write("Makefile", f"all:\n\t{_PIPE_TO_SHELL}\n")
+        for i in range(9):
+            self._write(f"d{i}/Makefile", "all:\n\techo hi\n")
+        event, findings = self._shell("; ".join(f"cd {self.ws}/d{i}" for i in range(9)) + "; cd ..; make")
+        self.assertIsNotNone(should_block(findings, event))
+        self.assertIn("script-not-fully-inspected", {f["ruleId"] for f in findings})
+
+    def test_makefile_outside_the_workspace_is_not_read(self):
+        outside = Path(tempfile.mkdtemp(prefix="prismor-outside-"))
+        (outside / "Makefile").write_text(f"all:\n\t{_PIPE_TO_SHELL}\n")
+        (self.ws / "sub").mkdir()
+        (self.ws / "sub/Makefile").symlink_to(outside / "Makefile")
+        for cmd in (f"cd {outside} && make", "cd sub && make"):
+            self.assertFalse(self._blocked(cmd), msg=cmd)
+
+
+def test_folder_cases_block_a_tool_call(tmp_path, monkeypatch):
+    from prismor.runtime.runtime import evaluate_tool_call
+
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    (ws / "sub/inner.sh").write_text(f"{_PIPE_TO_SHELL}\n")
+    (ws / "sub/go.sh").write_text(f"{_BASH} inner.sh\n")
+    (ws / "top.sh").write_text(f"cd sub\n{_BASH} inner.sh\n")
+    (ws / "sub/Makefile").write_text(f"all:\n\t{_PIPE_TO_SHELL}\n")
+    for cmd in (f"cd sub && {_BASH} go.sh", f"{_BASH} top.sh", "cd sub && make"):
+        event = {"type": "shell", "command": cmd, "agent_event": "PreToolUse", "session_id": "s"}
+        decision = evaluate_tool_call(event=event, workspace=ws, agent="claude", mode="enforce", session_id="s")
+        assert decision.verdict == "block", cmd
+
+
 class TestWrappedScriptInvocation(_WorkspaceCase):
     """Issue #1206: wrapping a script invocation in caffeinate or another
     command wrapper must not skip script-content scanning."""
