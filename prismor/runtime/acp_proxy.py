@@ -586,9 +586,8 @@ class AcpProxy:
         if err is not None:
             self._error_to_agent(msg["id"], err)
             return
-        passthrough = self._passthrough()
         blocking = decision.blocking if decision is not None else None
-        if blocking is not None and passthrough:
+        if blocking is not None and self._passthrough(blocking):
             _log(f"would have blocked {method} ({blocking.get('ruleId') or blocking.get('title')}) — "
                  "passing through: prismor is paused")
             blocking = None
@@ -790,7 +789,7 @@ class AcpProxy:
             self._forward_agent_request(msg, params)
             return
         blocking = decision.blocking if decision is not None else None
-        if blocking is not None and self._passthrough():
+        if blocking is not None and self._passthrough(blocking):
             _log(f"would have refused permission ({blocking.get('ruleId')}) — prismor is paused")
             blocking = None
         if blocking is None:
@@ -1190,12 +1189,14 @@ class AcpProxy:
         """(decision, error). ``error`` is set only when the engine failed in
         enforce mode on a pre-action call — the caller refuses with it."""
         try:
+            from prismor.runtime import pause as _pause
             from prismor.runtime.runtime import evaluate_tool_call, log_observe_findings
             with self._eval_lock:
                 decision = evaluate_tool_call(
                     event=event, workspace=self._workspace_for(session_id),
                     agent=ACP_AGENT, mode=mode or self.mode,
-                    session_id=self._sid(session_id), agent_name=self.agent_name)
+                    session_id=self._sid(session_id), agent_name=self.agent_name,
+                    pause_state=_pause.active_state())
             if not quiet and decision is not None:
                 try:
                     log_observe_findings(decision, tool_name=event["metadata"]["tool_name"],
@@ -1210,10 +1211,12 @@ class AcpProxy:
                               "call denied (fail-closed)")
             return None, None
 
-    def _passthrough(self) -> bool:
+    def _passthrough(self, blocking: Optional[Dict[str, Any]] = None) -> bool:
+        """Whether Prismor is paused and, given a block, whether the pause lifts it."""
         try:
-            from prismor.runtime import mirror as _mirror
-            return _mirror.passthrough_state(None) is not None
+            from prismor.runtime import pause as _pause
+            state = _pause.active_state()
+            return state is not None and (blocking is None or _pause.lifts_block(state, blocking))
         except Exception:
             return False
 
