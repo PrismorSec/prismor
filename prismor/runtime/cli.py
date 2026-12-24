@@ -235,6 +235,8 @@ def _run_extensions(args) -> None:
             if info.get(key):
                 v = info[key]
                 print(f"  {label}: {', '.join(v) if isinstance(v, list) else v}")
+        for when, text in info.get("commands") or ():
+            print(f"  {when}: {json.dumps(text)}")
         for inv in info["invocations"][-5:]:
             print(f"  invoked: session {inv['session']} at {inv['ts']}")
         for url, ref in info["remote_refs"].items():
@@ -5514,11 +5516,11 @@ def build_parser() -> argparse.ArgumentParser:
     # ── extensions ────────────────────────────────────────────────────────
     ext_parser = subparsers.add_parser(
         "extensions",
-        help="Ledger of everything that puts instructions or code into an agent: skills, plugins, hooks, MCP servers",
+        help="Ledger of everything that puts instructions or code into an agent: skills, plugins, hooks, MCP servers, repo files that run commands",
     )
     ext_subs = ext_parser.add_subparsers(dest="extensions_subcommand")
     _ext_list = ext_subs.add_parser("list", help="What is installed, where it came from, what it can do (exit 1 if new/changed)")
-    _ext_list.add_argument("--kind", choices=["skill", "plugin", "hook", "mcp"], default=None)
+    _ext_list.add_argument("--kind", choices=["skill", "plugin", "hook", "mcp", "command"], default=None)
     _ext_why = ext_subs.add_parser("why", help="One extension's chain: origin, installer, sessions that used it, documents it caused to be fetched")
     _ext_approve = ext_subs.add_parser("approve", help="Accept a NEW/CHANGED extension after review")
     for _p in (_ext_why, _ext_approve):

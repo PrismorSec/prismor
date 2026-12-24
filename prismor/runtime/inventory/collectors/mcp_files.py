@@ -163,14 +163,18 @@ def read_mcp_file(path: Path) -> List[Dict[str, Any]]:
     else:
         # Codex keeps [mcp_servers.*] in config.toml; opencode writes JSONC.
         # TOMLDecodeError is a ValueError, so the caller's diagnostic still fires.
-        from prismor.runtime.scanner import loads_jsonc, tomllib
+        from prismor.runtime.scanner import is_t3_settings, loads_jsonc, t3_mcp_servers, tomllib
         try:
             data = tomllib.loads(text) if suffix == ".toml" else loads_jsonc(text)
         except RecursionError:  # nested too deep; not a ValueError, so it would end the scan
             raise ValueError("too_deep") from None
         if not isinstance(data, dict):
             raise ValueError("not_object")
-        servers = servers_from_mapping(data)
+        if is_t3_settings(path):
+            servers = [s for name, _, cfg in t3_mcp_servers(data)
+                       for s in servers_from_mapping({"mcpServers": {name: cfg}})]
+        else:
+            servers = servers_from_mapping(data)
     secret = file_has_provider_secret(text)
     for server in servers:
         server["secret_in_config"] = secret
