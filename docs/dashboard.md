@@ -89,7 +89,7 @@ token instead of getting a random one per start.
 | `GET /api/top-mcp` | Busiest MCP servers and skills (`?days`) |
 | `GET /api/network-calls` | Destinations the recorded sessions reached, busiest first (`?days`) |
 | `GET /api/dependencies` | External dependencies used: secrets, MCP servers, skills, packages (`?days`) |
-| `GET /api/agents` | Agent registry merged with per-agent call stats |
+| `GET /api/agents` | Agent registry merged with per-agent call stats and the organization's controls (`disabled_by`, `org_mode`) |
 | `POST /api/agents/<name>` | Update per-agent controls: `{enabled?, mode?, iam_profile?, scope?}`. `scope: "device"` saves to `~/.prismor/agents.yaml`, for every project; without it, only the project the dashboard was started in |
 | `GET /api/get-started` | What the Get started page shows: each agent's switch and the suggestions (`?fresh=1` reads the sessions again) |
 | `POST /api/agents/skills` | Add (`{id}`) or remove (`{id, remove: true}`) one bundled security skill for every agent found. An edited copy is left alone |
@@ -299,8 +299,11 @@ workspace (Claude Code, Codex, Grok Build (Cursor) and others; they auto-registe
   `observe` (log only), or `enforce` (block in real time).
 - **IAM profile** — pin the agent to a least-privilege profile from `iam.yaml`.
 
-Changes are written to `.prismor/agents.yaml` and picked up by running
-agents within 30 s. The topbar also shows the **effective enforcement mode**
+The toggle and the mode apply in every project on this computer (saved in
+`~/.prismor/agents.yaml`). An IAM profile applies only to the folder the
+dashboard was started in (`.prismor/agents.yaml`). A control your organization
+set is shown and can't be changed here. Running agents pick up a change within
+30 s. The topbar also shows the **effective enforcement mode**
 (observe/enforce, merged across enterprise > project > global policy) at all
 times.
 
