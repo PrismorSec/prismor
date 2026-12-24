@@ -292,8 +292,8 @@ class TestDashboardQueries(unittest.TestCase):
         write_policy_layer("global", 'version: "1.0"\nsettings:\n  default_mode: observe\n')
         write_policy_layer("project", 'version: "1.0"\nsettings:\n  default_mode: enforce\n', self.workspace)
 
-        with patch("prismor.runtime.store.get_enrollment", return_value={"org_id": "org_123", "device_id": "dev_123"}), \
-             patch("prismor.runtime.store._enterprise_remote_cache", return_value='version: "1.0"\nsettings:\n  default_mode: enforce\n'):
+        org = {"exists": True, "yaml": 'version: "1.0"\nsettings:\n  default_mode: enforce\n'}
+        with patch("prismor.runtime.store._read_org_policy", return_value=org):
             precedence = get_policy_precedence(
                 self.workspace,
                 {"allowed_tools": ["Read"], "deny_tools": ["Bash"], "deny_network": True},

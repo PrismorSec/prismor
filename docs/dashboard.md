@@ -277,6 +277,11 @@ is read-only. To fix what it finds, run `prismor discover --fix`. Cloud agents
 
 ### Policy Control tab
 
+The precedence card lists each layer and which one governs this workspace. The
+organization policy counts only when its signature verifies and your
+organization manages this workspace, the same test the runtime uses; otherwise
+the card says why it is not in use.
+
 Shows the **effective** state, not the static file: the mode chip reflects what
 actually blocks (an explicit-selection install shows *N blocking / M total*
 with per-rule blocks/reports pills), and the YAML editor edits the project

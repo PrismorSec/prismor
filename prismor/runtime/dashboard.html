@@ -7892,7 +7892,7 @@ function renderPolicyPrecedenceHtml(precedence, opts = {}) {
     chain.map((entry, idx) => {
       // One status per layer instead of a row of badges that contradict each other.
       const status = entry.winning ? ['governs', 'Governs']
-        : !entry.exists ? ['unset', 'Not set']
+        : !entry.exists ? ['unset', entry.status || 'Not set']
         : entry.scope === 'default' ? ['fallback', 'Fallback']
         // The engine never reads the global file (see _policy_layer_summary).
         : entry.scope === 'global' ? ['unset', 'Not merged']
@@ -11321,11 +11321,13 @@ function renderPolicyTab(data) {
   const enrolled = data.enterprise_enrolled;
   const enBanner = document.getElementById('enterpriseBanner');
   const enText = document.getElementById('enterpriseBannerText');
+  // What the layer is doing here, in the same words as the precedence card.
+  const enNote = (((data.precedence || {}).chain || []).find(x => x.scope === 'enterprise') || {}).summary || '';
   if (enrolled) {
     enBanner.className = 'banner banner-enterprise';
     enText.innerHTML = '<strong>Enterprise enrolled</strong>' +
       'Org: <code>' + safeAttr((data.enrollment||{}).org_id||'') + '</code> · Device: <code>' + safeAttr((data.enrollment||{}).device_id||'') + '</code>. ' +
-      'This policy is pushed by your org admin. To change it, go to <a href="https://prismor.dev/admin" target="_blank" style="color:inherit">prismor.dev/admin</a>.';
+      safe(enNote) + ' Your org admin sets this policy. To change it, go to <a href="https://prismor.dev/admin" target="_blank" style="color:inherit">prismor.dev/admin</a>.';
   } else if (data.revoked) {
     // "Not enrolled" is the wrong story for a device that WAS enrolled and got
     // rejected: the identity is still on disk, the cached org policy is still
@@ -11344,7 +11346,7 @@ function renderPolicyTab(data) {
   }
   document.getElementById('enterprisePolicyEditor').value = e.yaml || (
     enrolled
-      ? '# Enrolled in org ' + ((data.enrollment||{}).org_id||'') + ': no policy has been pushed to this device yet.\n# Your org admin can push a policy from prismor.dev/admin.'
+      ? '# ' + enNote
       : '# No enterprise policy: device is not enrolled.\n# Run: prismor enroll <token>'
   );
 

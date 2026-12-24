@@ -4434,15 +4434,26 @@ def get_enrollment() -> Optional[Dict[str, Any]]:
         return None
 
 
-def _enterprise_remote_cache() -> Optional[str]:
-    cache = prismor_home() / "remote_policy_cache.json"
-    if not cache.exists():
-        return None
-    try:
-        d = json.loads(cache.read_text(encoding="utf-8"))
-        return d.get("yaml") or d.get("policy_yaml")
-    except Exception:
-        return None
+def _read_org_policy(workspace: Optional[Path]) -> Dict[str, Any]:
+    """The signed org policy, by the runtime's own tests (``PolicyEngine._load``):
+    it counts only when it verifies and this workspace is managed. ``status``
+    says why a policy that is on this device is not in use."""
+    from prismor.runtime.enterprise import identity, remote_policy, workspace_scope
+    enrollment = get_enrollment()
+    layer: Dict[str, Any] = {"exists": False, "yaml": "", "enrollment": enrollment,
+                             "readonly": enrollment is not None}
+    if identity.revoked_info() or not remote_policy.cached_policy_path().exists():
+        return layer
+    policy = remote_policy.verify_and_load()
+    if policy is None:
+        return {**layer, "status": "Not valid"}
+    layer["version"] = (policy.pop("_remote_meta", None) or {}).get("version")
+    if not workspace_scope.is_managed(workspace):
+        return {**layer, "status": "Not used here"}
+    import yaml
+    # An output can carry a webhook token, and this text goes to a page.
+    text = yaml.safe_dump(policy, sort_keys=False, default_flow_style=False, allow_unicode=True, width=1000)
+    return {**layer, "exists": True, "yaml": mask_secret_patterns(text)}
 
 
 def read_policy_layer(scope: str, workspace: Optional[Path] = None) -> Dict[str, Any]:
@@ -4478,16 +4489,7 @@ def read_policy_layer(scope: str, workspace: Optional[Path] = None) -> Dict[str,
             return {"exists": False, "yaml": "", "path": str(path), "error": str(exc)}
 
     if scope == "enterprise":
-        if get_enrollment() is None:
-            return {"exists": False, "yaml": "", "enrollment": None, "readonly": False}
-        yaml_content = _enterprise_remote_cache()
-        enrollment = get_enrollment()
-        return {
-            "exists": yaml_content is not None,
-            "yaml": yaml_content or "",
-            "enrollment": enrollment,
-            "readonly": True,
-        }
+        return _read_org_policy(workspace)
 
     return {"exists": False, "yaml": "", "error": "unknown scope"}
 
@@ -4536,13 +4538,20 @@ def _policy_layer_summary(scope: str, layer: Dict[str, Any]) -> str:
     if scope == "default":
         return "Built-in Prismor defaults apply when no higher layer overrides them."
     if scope == "enterprise":
+        name = "Organization policy" + (f" v{layer['version']}" if layer.get("version") is not None else "")
+        if layer.get("status") == "Not valid":
+            return ("The organization policy saved on this device could not be verified, so it is not in use. "
+                    "Prismor fetches it again on its next check. See `prismor enroll-status`.")
+        if layer.get("status"):
+            return (f"{name} is on this device, but your organization does not manage this workspace, "
+                    "so it does not apply here.")
         if layer.get("exists"):
             return (
-                f"Org-managed policy is active. Default mode: {_policy_default_mode(layer.get('yaml') or '')}. "
+                f"{name} is active. Default mode: {_policy_default_mode(layer.get('yaml') or '')}. "
                 f"{_policy_rule_override_count(layer.get('yaml') or '')} explicit rule override(s)."
             )
         if layer.get("enrollment"):
-            return "This device is enrolled, but no enterprise policy has been pushed yet."
+            return "This device is enrolled, but no organization policy has reached it yet."
         return "No enterprise policy. Enroll this device to receive org-managed controls."
     if scope == "project":
         if layer.get("exists"):
@@ -4590,7 +4599,7 @@ def _policy_layer_summary(scope: str, layer: Dict[str, Any]) -> str:
 def get_policy_precedence(workspace: Optional[Path] = None, scoped: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     global_layer = read_policy_layer("global")
     project_layer = read_policy_layer("project", workspace)
-    enterprise_layer = read_policy_layer("enterprise")
+    enterprise_layer = read_policy_layer("enterprise", workspace)
 
     winner = "default"
     for scope, layer in (
@@ -4634,6 +4643,7 @@ def get_policy_precedence(workspace: Optional[Path] = None, scoped: Optional[Dic
             "mode": _policy_default_mode(layer.get("yaml") or ""),
             "path": layer.get("path") or "",
             "summary": _policy_layer_summary(scope, layer),
+            "status": layer.get("status") or "",
         })
 
     chain.append({
