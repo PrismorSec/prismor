@@ -113,6 +113,10 @@ _BY_TEXT = (("The user doesn't want", "user"), ("The server-side auto mode class
             ("Permission for this action", "auto"))
 
 
+#: How Claude Code records a prompt a hook refused; the prompt itself is dropped.
+_PROMPT_REFUSED = "UserPromptSubmit operation blocked by hook:"
+
+
 def _stopped_by(text: str, kind: str = "") -> str:
     """Who refused a call: ``prismor`` (a rule or guard), ``timeout`` (Prismor's
     hook ran out of time), ``auto`` (auto mode), ``user`` or ``other`` (another
@@ -215,6 +219,7 @@ def _from_transcript(path: str, skip: frozenset = frozenset()) -> Tuple[List[Dic
     copied from the session this one continues) are not this session's work."""
     calls: Dict[str, Dict[str, Any]] = {}
     prompts: List[Dict[str, str]] = []
+    refused: List[Dict[str, str]] = []  # prompts Prismor stopped
     branch = cwd = ""
     try:
         fh = open(path, encoding="utf-8", errors="replace")
@@ -222,13 +227,21 @@ def _from_transcript(path: str, skip: frozenset = frozenset()) -> Tuple[List[Dic
         return [], {}
     with fh:
         for line in fh:
-            if '"tool_use"' not in line and '"tool_result"' not in line and '"user"' not in line:
+            if '"tool_use"' not in line and '"tool_result"' not in line and '"user"' not in line \
+                    and _PROMPT_REFUSED not in line:
                 continue
             try:
                 rec = json.loads(line)
             except ValueError:
                 continue
             msg = rec.get("message") if isinstance(rec, dict) else None
+            if isinstance(rec, dict) and rec.get("type") == "system" and rec.get("uuid") not in skip \
+                    and str(rec.get("content") or "").startswith(_PROMPT_REFUSED):
+                said = str(rec["content"])[len(_PROMPT_REFUSED):].strip()
+                by = _stopped_by(said)
+                if by in ("prismor", "timeout"):
+                    refused.append({"ts": rec.get("timestamp") or "", "error": said, "by": by})
+                continue
             # api-request-blob / api-request-shape rows replay earlier messages
             # to the API; only user/assistant rows are what happened.
             if not isinstance(msg, dict) or rec.get("type") not in ("user", "assistant") or rec.get("uuid") in skip:
@@ -258,6 +271,7 @@ def _from_transcript(path: str, skip: frozenset = frozenset()) -> Tuple[List[Dic
                     if isinstance(body, list):
                         body = "\n".join(str(b.get("text") or "") for b in body if isinstance(b, dict))
                     body = str(body or "")
+                    call["done"] = True
                     if call["tool"] in _WRITE_TOOLS:  # keeps its patch; a Read's result is a whole file
                         call["result"] = rec.get("toolUseResult")
                     if item.get("is_error") in (True, "True", "true"):
@@ -270,7 +284,7 @@ def _from_transcript(path: str, skip: frozenset = frozenset()) -> Tuple[List[Dic
                         if hit:
                             # The summary line names the cause, except for a traceback, whose cause is last.
                             call["error"] = body[hit.start():]
-    return list(calls.values()), {"branch": branch, "prompts": prompts, "cwd": cwd}
+    return list(calls.values()), {"branch": branch, "prompts": prompts, "cwd": cwd, "refusedPrompts": refused}
 
 
 def _call_id(meta: Dict[str, Any]) -> str:
@@ -310,7 +324,8 @@ def antigravity_input(hook: Any) -> Optional[Dict[str, Any]]:
 
 
 def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    calls, prompts, results = [], [], {}
+    calls, prompts, results, refused = [], [], {}, []
+    by_key: Dict[Any, Dict[str, Any]] = {}
     links: Dict[str, Any] = {}
     ag_calls: List[Tuple[Any, Any]] = []  # (epoch, step) per call; Antigravity has no call id
     ag_results: List[Dict[str, Any]] = []
@@ -318,7 +333,7 @@ def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[s
     # blocks: the findings a call raised, keyed by its position in the whole
     # session. Reading only the events said "0 denied" for a blocked session.
     from prismor.runtime.replies import antigravity_outcome, pair_antigravity
-    from prismor.runtime.store import _enforced, _epoch_of
+    from prismor.runtime.store import _DUPLICATE_WINDOW_S, _enforced, _epoch_of
     blocked: Dict[int, str] = {}
     for idx, title, enr in conn.execute(
             "SELECT event_index, title, enrichment_json FROM findings WHERE session_id = ?", (session_id,)):
@@ -353,10 +368,19 @@ def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[s
             continue
         if typ == "prompt":
             prompts.append({"ts": ts, "text": str((meta.get("raw") or {}).get("prompt") or "")[:2000]})
+            if rn in blocked:
+                refused.append({"ts": ts, "error": blocked[rn], "by": "prismor"})
             continue
         hook = meta.get("raw") if isinstance(meta.get("raw"), dict) else {}
         inp = hook.get("tool_input") or antigravity_input(hook) or {}
         tool = str(meta.get("tool_name") or typ)
+        # A hook installed at two scopes logs each call twice.
+        key = _call_id(meta) or ((hook["stepIdx"], cmd, path, url) if hook.get("stepIdx") is not None else None)
+        twin = by_key.get(key) if key else None
+        if twin and (_call_id(meta) or (_epoch_of(ts) or 0) - (_epoch_of(twin["ts"]) or 0) <= _DUPLICATE_WINDOW_S):
+            if rn in blocked and not twin["denied"]:
+                twin.update(error=blocked[rn], denied=True, by="prismor")
+            continue
         ag_calls.append((_epoch_of(ts), hook.get("stepIdx")))
         root = str(hook.get("rootConversationId") or "")  # the conversation that started this one
         if root and root != session_id:
@@ -365,6 +389,8 @@ def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[s
                       "detail": " ".join(str(cmd or path or url or "").split())[:400],
                       "error": blocked.get(rn, ""), "denied": rn in blocked,
                       **({"by": "prismor"} if rn in blocked else {})})
+        if key:
+            by_key[key] = calls[-1]
     for call in calls:
         body = results.get(call["id"]) if call["id"] else None
         if body is None:
@@ -390,7 +416,7 @@ def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[s
         call["error"] = (o["output"] or "error" if o["failed"]
                          else f"Exit code {o['exit_code']}\n{o['output']}" if shell and o["exit_code"]
                          else o["output"][hit.start():] if hit else "")
-    return calls, {"branch": "", "prompts": prompts, "outcomes": bool(results or pairs),
+    return calls, {"branch": "", "prompts": prompts, "refusedPrompts": refused, "outcomes": bool(results or pairs),
                    **({"lineage": links} if links else {})}
 
 
@@ -420,7 +446,7 @@ def session_calls(session_id: str, links: bool = True) -> Tuple[List[Dict[str, A
             kin.update(spawn)
             if kin:
                 meta["lineage"] = kin
-            if calls or kin.get("from"):
+            if calls or meta.get("refusedPrompts") or kin.get("from"):
                 calls.sort(key=lambda c: c["ts"])
                 return calls, {**meta, "source": "transcript"}
         calls, meta = _from_events(conn, session_id)
@@ -567,7 +593,7 @@ def rca(session_id: str) -> Dict[str, Any]:
         "calls": len(calls), "failures": len(failed), "denied": len(denied),
         "firstFailure": first, "loops": loops, "reverts": reverts, "churn": churn,
         "failed": [_public(c) for c in failed[-30:]],
-        "stops": dict(stops),
+        "stops": dict(stops), "refusedPrompts": len(meta.get("refusedPrompts") or []),
         "deniedCalls": [{**_public(c), "by": c["by"]} for c in denied if id(c) in kept],
     }
     return _redact(out)

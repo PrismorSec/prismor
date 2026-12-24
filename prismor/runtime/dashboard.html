@@ -6035,9 +6035,10 @@ function devRca(r) {
   const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
   if (r.source === 'events' && !r.outcomes) return {dot: '', line: 'This agent\'s hooks do not report whether a call succeeded, so failures cannot be shown.', body: ''};
   const bits = [];
-  const st = r.stops || {}, mine = st.prismor || 0, late = st.timeout || 0, others = r.denied - mine - late;
-  if (mine) bits.push('<b class="hook-bad">' + mine + ' blocked by Prismor</b>');
-  if (late) bits.push('<b>' + late + ' blocked by a Prismor timeout</b>');
+  const st = r.stops || {}, mine = st.prismor || 0, late = st.timeout || 0, asked = r.refusedPrompts || 0, others = r.denied - mine - late;
+  // One number, the same one the header and the flow show.
+  const parts = [late && late + ' timed out', asked && plural(asked, 'prompt')].filter(Boolean).join(', ');
+  if (mine + late + asked) bits.push('<b class="hook-bad">' + (mine + late + asked) + ' blocked by Prismor</b>' + (parts ? ' (' + parts + ')' : ''));
   if (r.failures) bits.push('<b>' + plural(r.failures, 'call') + ' failed</b>');
   if (others) bits.push(others + ' stopped by something else');
   if (r.loops.length) bits.push('<b class="hook-bad">stuck retrying ' + plural(r.loops.length, 'time') + '</b>');
@@ -6069,7 +6070,7 @@ function devRca(r) {
   if (r.churn.length) h += '<div class="dev-h">Rewritten over and over <span class="dev-quiet">often a sign the agent was going in circles</span></div>' + r.churn.map(c =>
     '<div class="dev-row dev-mono">' + safe(c.path) + ' <span class="dev-quiet">' + c.writes + ' writes</span></div>').join('');
   if (!h) h = '<div class="empty">Nothing went wrong that the record shows.</div>';
-  return {dot: mine || r.loops.length || r.failures ? 'bad' : r.denied || r.reverts.length || r.churn.length ? 'warn' : 'ok', line: line, body: h};
+  return {dot: mine || asked || r.loops.length || r.failures ? 'bad' : r.denied || r.reverts.length || r.churn.length ? 'warn' : 'ok', line: line, body: h};
 }
 function devCopy(text, btn) { navigator.clipboard.writeText(text).then(() => { btn.textContent = 'Copied'; setTimeout(() => btn.textContent = 'Copy', 1200); }); }
 async function loadSessionDev(sessionId) {
@@ -8553,10 +8554,11 @@ async function openSessionView(sessionId, workspace, isBack){
     document.getElementById('sessFlowCanvas').innerHTML = '<div class="flow-empty" style="color:var(--tone-danger-fg)">Failed to load session: '+safe(e.message)+'</div>';
   }
 }
+function sessBlockCount(data){ return ((data && data.recent_events) || []).filter(e => flowVerdict(e) === 'block').length; }
 function renderSessionView(data){
   const scoped = data.scoped || null;
   const paused = scoped && scoped.paused;
-  const blocks = data.recent_blocked || [];
+  const nBlocks = sessBlockCount(data);
   const trail = (data.recent_events || []).slice().reverse(); // oldest to newest
 
   const agent = _sessionViewState.agent;
@@ -8565,7 +8567,7 @@ function renderSessionView(data){
   if (paused) pills += '<span class="status-pill status-paused"><span class="status-dot"></span>Scoped rules paused</span>';
   else if (scoped) pills += '<span class="status-pill status-scoped" title="Prismor derived a tool scope from the prompt: only the tools, paths and hosts the task needs are allowed in this session."><span class="status-dot"></span>Scoped <i class="help">?</i></span>';
   else pills += '<span class="status-pill status-active"><span class="status-dot"></span>Active</span>';
-  if (blocks.length) pills += '<span class="status-pill status-blocked"><span class="status-dot"></span>'+blocks.length+' block'+(blocks.length===1?'':'s')+'</span>';
+  if (nBlocks) pills += '<span class="status-pill status-blocked"><span class="status-dot"></span>'+nBlocks+' blocked</span>';
   document.getElementById('sessFlowMeta').innerHTML = pills;
 
   const act = document.getElementById('sessFlowActions');
@@ -8940,7 +8942,7 @@ function renderSessionFlow(trail){
     ];
     bar.innerHTML = '<div class="aui-tcg">'
       + '<div class="aui-tcg-summary">'
-      + '<span>Used ' + fmtNum(counts.all) + ' call' + (counts.all === 1 ? '' : 's') + '</span>'
+      + '<span title="Tool calls, prompts, replies and loaded context">' + fmtNum(counts.all) + ' event' + (counts.all === 1 ? '' : 's') + '</span>'
       + (counts.block ? '<span class="aui-tc-status st-block">' + counts.block + ' blocked</span>' : '')
       + (counts.warn ? '<span class="aui-tc-status st-warn">' + counts.warn + ' warned</span>' : '')
       + (avgMs != null ? '<span style="font-weight:500;color:var(--gray-500)">avg ' + fmtMs(avgMs) + '</span>' : '')
@@ -9004,7 +9006,8 @@ function renderNodePanelDefault(data){
   const blocks=(data&&data.recent_blocked)||[];
   let html='<h4>Session summary</h4>';
   if (blocks.length){
-    html+='<div style="font-size: 12px;color:var(--gray-500);margin-bottom:8px">'+blocks.length+' block'+(blocks.length===1?'':'s')+' in this session.</div>';
+    const n=sessBlockCount(data);
+    html+='<div style="font-size: 12px;color:var(--gray-500);margin-bottom:8px">'+n+' block'+(n===1?'':'s')+' in this session.</div>';
     html+=blocks.slice(0,4).map(b=>'<div class="drawer-block-item">'+
       '<span class="blocked-sev"><span class="sev-badge '+sevClass(b.severity)+'">'+safe(b.severity)+'</span></span>'+
       '<div class="drawer-block-body"><div class="drawer-block-title">'+safe(b.title)+'</div>'+
@@ -9079,7 +9082,7 @@ function renderNodePanel(ev){
           + (policy.pattern ? '<div class="drawer-rule-row stack"><span class="drawer-rule-label">Pattern</span><div><details><summary>Show the regex (' + String(policy.pattern).length + ' chars)</summary><div class="match-pattern">' + safe(policy.pattern) + '</div></details></div></div>' : '')
           + (policy.when ? '<div class="drawer-rule-row stack"><span class="drawer-rule-label">Condition that held</span><div class="drawer-code">when: ' + safe(policy.when) + '</div></div>' : '')
           + (policy.evidence ? '<div class="drawer-rule-row stack"><span class="drawer-rule-label">Why it matched</span>' + reasonHtml(policy) + '</div>' : '')
-          + '<div class="drawer-rule-row stack" style="margin-bottom:0"><span class="drawer-rule-label">What happened</span>' + modeHtml(policy, v) + '</div>'
+          + '<div class="drawer-rule-row stack" style="margin-bottom:0"><span class="drawer-rule-label">What happened</span>' + modeHtml(policy, v, ev.outcome) + '</div>'
           + (v !== 'allow' ? '<div class="drawer-rule-row" style="margin:8px 0 0"><a class="link" onclick="openDoc(\'faq.md\',\'How do I allow something that was blocked?\')">How do I allow this?</a>'
             + '<a class="link" style="margin-left:14px" onclick="openDoc(\'faq.md\',\'Why was my command blocked?\')">Why was this flagged?</a></div>' : '')
         + '</div>' : '')
@@ -9125,9 +9128,16 @@ function reasonHtml(policy){
 }
 // Mode is how Prismor runs; action is what the rule asks for. Two tags side by
 // side ("observe" "block") read as a contradiction, so say what happened.
-function modeHtml(policy, v){
+const SETTLED = {
+  ran: 'A blocking rule matched, but it went through. Either Prismor was paused or unlocked at the time, or the match was in something already produced, such as command output.',
+  refused: 'A blocking rule matched, and the call did not run. Something other than this match stopped it.',
+  unknown: 'A blocking rule matched, but the session transcript does not show Prismor stopping this call.',
+};
+function modeHtml(policy, v, outcome){
   const mode = policy.mode || (v === 'block' ? 'enforce' : 'observe'), act = policy.action || '';
-  const text = v === 'block' ? 'Blocked. The rule says ' + (act || 'block') + ' and Prismor is enforcing.'
+  const text = v === 'warn' && SETTLED[outcome] ? SETTLED[outcome]
+    : v === 'block' && !policy.ruleId ? 'Blocked by Prismor before it ran.'
+    : v === 'block' ? 'Blocked. The rule says ' + (act || 'block') + ' and Prismor is enforcing.'
     : act === 'block' && mode === 'observe' ? 'Only logged. The rule says block, but Prismor is in observe mode, so the call went through.'
     : 'Logged as a warning' + (act ? ' (rule action: ' + act + ')' : '') + '. The call went through.';
   return '<div style="font-size: 12px;line-height:1.5;color:var(--gray-700)">' + safe(text) + '</div>';
