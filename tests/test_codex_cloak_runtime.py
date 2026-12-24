@@ -121,6 +121,33 @@ class TestCodexCloakRuntime(unittest.TestCase):
                 if blocked:
                     self.assertEqual(finding["ruleId"], "codex-cloak-read-guard")
 
+    def test_codex_guard_recursive_reader_edge_cases(self):
+        # Cases beyond test_codex_read_guard_blocks_recursive_readers_on_directory (#1204):
+        # a trailing-slash operand, an absolute directory, a dotfile in a subdirectory,
+        # and non-recursive readers of a directory.
+        (self.workspace / "secrets.env").write_text("OPENAI_API_KEY=sk-test-1234567890\n", encoding="utf-8")
+        (self.workspace / "cfg").mkdir()
+        (self.workspace / "cfg" / ".env").write_text("OPENAI_API_KEY=sk-test-1234567890\n", encoding="utf-8")
+        cases = {
+            "grep --recursive OPENAI ./": True,
+            f"egrep -R OPENAI {self.workspace}": True,
+            "grep -r OPENAI cfg": True,
+            "rg --hidden OPENAI cfg": True,
+            # grep without -r does not read a directory
+            "grep OPENAI .": False,
+            "ls -R .": False,
+        }
+        for command, blocked in cases.items():
+            with self.subTest(command=command):
+                finding = codex_cloak_finding(
+                    {"type": "shell", "command": command, "metadata": {"cwd": str(self.workspace)}},
+                    "s1",
+                )
+                self.assertEqual(finding is not None, blocked)
+                if blocked:
+                    self.assertEqual(finding["ruleId"], "codex-cloak-read-guard")
+                    self.assertNotIn("sk-test-1234567890", finding["evidence"])
+
     def test_wrapped_reader_still_blocks_values_the_runner_does_not_mask(self):
         add_secret("UNMASKED", "ordinary")
         (self.workspace / "report.py").write_text("ordinary\n", encoding="utf-8")
