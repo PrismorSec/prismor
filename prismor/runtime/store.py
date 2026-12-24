@@ -7,6 +7,7 @@ import functools
 import re
 import shutil
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from collections.abc import Sequence
@@ -1976,6 +1977,47 @@ def _connect_ro(db_path: Path):
         return None
 
 
+class StoreReadError(RuntimeError):
+    """The database is there but could not be read."""
+
+
+_reads = threading.local()
+
+
+def _read_failed(db_path: Path, exc: Optional[Exception] = None) -> None:
+    """Note, for the reader that is running, that this database could not be
+    read (``exc`` None: not even opened). A missing file, and a table, column
+    or index an older version did not have, are not failures."""
+    if exc is None and not db_path.exists():
+        return
+    if isinstance(exc, sqlite3.OperationalError) and str(exc).startswith("no such "):
+        return
+    failed = getattr(_reads, "failed", None)
+    if failed is not None:
+        failed.setdefault(str(db_path), str(exc or "it could not be opened"))
+
+
+def _reports_failed_reads(read):
+    """For the dashboard's readers. Zeros from a database that could not be
+    read look like a quiet week: raise when none could be, and name the ones
+    left out under ``unreadable`` when others could. A short lock never gets
+    here, sqlite3 waits 5 s for it."""
+    @functools.wraps(read)
+    def wrapper(*args, **kwargs):
+        outer, failed = getattr(_reads, "failed", None), {}
+        _reads.failed = failed
+        try:
+            out = read(*args, **kwargs)
+        finally:
+            _reads.failed = outer
+        if failed and len(failed) >= len(_state_query_workspaces()):
+            raise StoreReadError("; ".join(f"Could not read {p}: {why}" for p, why in failed.items()))
+        if failed:
+            out["unreadable"] = sorted(failed)
+        return out
+    return wrapper
+
+
 def _state_query_workspaces() -> List[Path]:
     """Return a single logical source for dashboard queries.
 
@@ -2016,6 +2058,7 @@ def get_hook_latency_ms(limit: int = 5000) -> List[int]:
     return samples
 
 
+@_reports_failed_reads
 def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
     """Query all registered workspace DBs and return dashboard-shaped data.
 
@@ -2048,12 +2091,14 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
     live_events_raw: List[Dict[str, Any]] = []
     top_users_acc: Dict[str, Dict[str, Any]] = {}
     severity_breakdown: Counter = Counter()
+    severe_not_stopped = 0
     last_event_ts = ""
 
     for ws in workspaces:
         db_path = get_db_path(ws)
         conn = _connect_ro(db_path)
         if conn is None:
+            _read_failed(db_path)
             continue
         try:
             row = conn.execute("SELECT MAX(ts) FROM events").fetchone()
@@ -2312,8 +2357,22 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
                 # Any other word (info) counts as low, so the four add up to every match.
                 severity_breakdown[sev if sev in ("critical", "high", "medium") else "low"] += row["cnt"]
 
-        except Exception:
-            pass
+            # Critical or high matches on calls that no rule stopped, so the page
+            # does not say "all clear" over them.
+            severe_not_stopped += conn.execute(
+                f"""
+                SELECT COUNT(*) FROM findings f
+                JOIN sessions s ON s.session_id = f.session_id
+                WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
+                  AND LOWER(f.severity) IN ('critical', 'high')
+                  AND NOT EXISTS (SELECT 1 FROM findings g WHERE g.session_id = f.session_id
+                                  AND g.event_index IS f.event_index AND {_ENFORCED_SQL.replace("f.", "g.")})
+                """,  # _ENFORCED_SQL is a module constant  # nosec B608
+                (f"-{hours} hours",),
+            ).fetchone()[0]
+
+        except Exception as exc:
+            _read_failed(db_path, exc)
         finally:
             conn.close()
 
@@ -2373,6 +2432,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             "activeSessions": active_sessions,
             "toolCallsInspected24h": tool_calls_24h,
             "dangerousCommandsPrevented24h": dangerous_prevented_24h,
+            "severeNotStopped": severe_not_stopped,
             "deltas": {
                 "threats": _pct_delta(sum(threats_out.values()), threats_prev_acc[0]),
                 "tools": _pct_delta(tool_calls_24h, tool_calls_prev),
@@ -2457,6 +2517,7 @@ def _since_filter(since_hours: int):
     return keep
 
 
+@_reports_failed_reads
 def get_sessions_page(
     page: int = 1,
     limit: int = 20,
@@ -2490,6 +2551,7 @@ def get_sessions_page(
         db_path = get_db_path(ws)
         conn = _connect_ro(db_path)
         if conn is None:
+            _read_failed(db_path)
             continue
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
@@ -2518,8 +2580,8 @@ def get_sessions_page(
                     "workspace": workspace_path,
                     "workspaceName": Path(workspace_path).name if workspace_path else "",
                 })
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(db_path, exc)
         finally:
             conn.close()
 
@@ -2586,6 +2648,7 @@ def _sessions_with_prompt(needle: str, workspaces: List[Path]) -> set:
     for ws in workspaces:
         conn = _connect_ro(get_db_path(ws))
         if conn is None:
+            _read_failed(get_db_path(ws))
             continue
         try:
             out.update(sid for (sid,) in conn.execute(
@@ -2593,8 +2656,8 @@ def _sessions_with_prompt(needle: str, workspaces: List[Path]) -> set:
                 "AND instr(lower(content_text), ?) > 0",
                 (needle,),
             ))
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            _read_failed(get_db_path(ws), exc)
         finally:
             conn.close()
     return out
@@ -2646,6 +2709,7 @@ def _first_prompts(session_ids: List[str], workspaces: List[Path]) -> Dict[str, 
 _MCP_ROWS = 20000
 
 
+@_reports_failed_reads
 def get_top_mcp_and_skills(hours: int = 24) -> Dict[str, Any]:
     """The busiest MCP servers and skills. Reads the newest ``_MCP_ROWS``
     calls in the window; ``capped`` says when that left some out."""
@@ -2656,6 +2720,7 @@ def get_top_mcp_and_skills(hours: int = 24) -> Dict[str, Any]:
         db_path = get_db_path(ws)
         conn = _connect_ro(db_path)
         if conn is None:
+            _read_failed(db_path)
             continue
         seen = facts_for(db_path).calls
         try:
@@ -2697,8 +2762,8 @@ def get_top_mcp_and_skills(hours: int = 24) -> Dict[str, Any]:
                         row = acc.setdefault(call, {"name": call[1], "type": call[0], "calls": 0, "blocked": 0})
                         row["calls"] += 1
                         row["blocked"] += i in blocked
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(db_path, exc)
         finally:
             conn.close()
     # MCP first (typically higher signal), then skills.
@@ -2794,6 +2859,7 @@ JOIN decided d ON d.session_id = n.session_id AND d.event_index = n.rn
 """
 
 
+@_reports_failed_reads
 def get_network_calls(hours: int = 24 * 7, limit: int = 50) -> Dict[str, Any]:
     """Destinations the recorded sessions reached, busiest first.
 
@@ -2814,6 +2880,7 @@ def get_network_calls(hours: int = 24 * 7, limit: int = 50) -> Dict[str, Any]:
         db_path = get_db_path(workspace)
         conn = _connect_ro(db_path)
         if conn is None:
+            _read_failed(db_path)
             continue
         try:
             agents = {r["session_id"]: (r["agent"] or "unknown")
@@ -2843,8 +2910,8 @@ def get_network_calls(hours: int = 24 * 7, limit: int = 50) -> Dict[str, Any]:
                     entry["sessions"].add(session)
                     entry["agents"].add(agents.get(session, "unknown"))
                     entry["lastTs"] = max(entry["lastTs"] or ts, ts)
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(db_path, exc)
         finally:
             conn.close()
 
@@ -2939,6 +3006,7 @@ def _service_of(command: str, hosts: List[str]) -> List[str]:
     return ["(local)"]
 
 
+@_reports_failed_reads
 def get_dependency_usage(hours: int = 24 * 30, limit: int = 5000) -> Dict[str, Any]:
     """Every external dependency an agent used in the window, one row per
     (part, name, target, session). See the block comment above for the grain."""
@@ -2980,6 +3048,7 @@ def get_dependency_usage(hours: int = 24 * 30, limit: int = 5000) -> Dict[str, A
     for workspace in _state_query_workspaces():
         conn = _connect_ro(get_db_path(workspace))
         if conn is None:
+            _read_failed(get_db_path(workspace))
             continue
         try:
             who_by_session = {
@@ -3032,8 +3101,8 @@ def get_dependency_usage(hours: int = 24 * 30, limit: int = 5000) -> Dict[str, A
                 add("package", row["package_name"] or "?", row["ecosystem"] or "unknown",
                     session, who_by_session.get(session, ("", str(workspace))), row["ts"] or "",
                     " ".join(filter(None, (row["package_version"], row["verdict"]))))
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(get_db_path(workspace), exc)
         finally:
             conn.close()
 
@@ -3043,6 +3112,7 @@ def get_dependency_usage(hours: int = 24 * 30, limit: int = 5000) -> Dict[str, A
     return {"rows": out[:limit], "hours": hours, "truncated": len(out) > limit}
 
 
+@_reports_failed_reads
 def get_findings_page(
     page: int = 1,
     limit: int = 25,
@@ -3064,6 +3134,7 @@ def get_findings_page(
         db_path = get_db_path(ws)
         conn = _connect_ro(db_path)
         if conn is None:
+            _read_failed(db_path)
             continue
         try:
             where_clauses: List[str] = []
@@ -3137,8 +3208,8 @@ def get_findings_page(
                     "_db": db_path,
                     "_trigId": row["trig_id"],
                 })
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(db_path, exc)
         finally:
             conn.close()
 
@@ -3169,8 +3240,8 @@ def get_findings_page(
                     ids,
                 ):
                     found[ev["id"]] = ev
-            except Exception:
-                pass
+            except Exception as exc:
+                _read_failed(db_path, exc)
             finally:
                 conn.close()
         for r in page_rows:
@@ -3313,6 +3384,7 @@ def _hook_timings(conn, session_id: str = "", limit: int = 5000) -> Dict[tuple, 
         return {}
 
 
+@_reports_failed_reads
 def get_events_page(
     page: int = 1,
     limit: int = 30,
@@ -3334,6 +3406,7 @@ def get_events_page(
         db_path = get_db_path(ws)
         conn = _connect_ro(db_path)
         if conn is None:
+            _read_failed(db_path)
             continue
         try:
             timings = _hook_timings(conn)
@@ -3480,8 +3553,8 @@ def get_events_page(
                         "source": enrichment.get("source") or ("finding" if finding_id else ""),
                     },
                 })
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(db_path, exc)
         finally:
             conn.close()
 
@@ -3683,6 +3756,7 @@ def _extract_advisory_ids(signals_json: str) -> List[str]:
 _HOOK_INSTALL_TITLE = re.compile(r"(\w+) install: (\S+) \(score (\d+)/100")
 
 
+@_reports_failed_reads
 def get_supply_chain_stats(hours: int = 24) -> Dict[str, Any]:
     """Aggregate supply chain enforcement data across all registered workspaces."""
     from collections import Counter
@@ -3705,6 +3779,7 @@ def get_supply_chain_stats(hours: int = 24) -> Dict[str, Any]:
         db_path = get_db_path(ws)
         conn = _connect_ro(db_path)
         if conn is None:
+            _read_failed(db_path)
             continue
         try:
             for row in conn.execute(
@@ -3857,8 +3932,8 @@ def get_supply_chain_stats(hours: int = 24) -> Dict[str, Any]:
                     "lastSeenAbs": _absolute_time_store(row["last_seen"] or ""),
                     "_tsRaw": row["last_seen"] or "",
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(db_path, exc)
         finally:
             conn.close()
 
@@ -5789,6 +5864,7 @@ def get_hook_calls(session_ids: List[str], matcher: str, limit: int = 200) -> Li
     return out
 
 
+@_reports_failed_reads
 def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any]:
     """Return scoped rules + recent blocked findings for a session."""
     from prismor.runtime.devlog import antigravity_input
@@ -5982,6 +6058,8 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
             for item in recent_events:
                 item.pop("_tsRaw", None)
             conn.close()
+        except sqlite3.Error as exc:
+            _read_failed(db, exc)
         except Exception:
             pass
 

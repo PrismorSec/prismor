@@ -81,7 +81,7 @@ token instead of getting a random one per start.
 |---|---|
 | `GET /` | The HTML dashboard |
 | `GET /health` | `{"status": "ok", "ts": …}` |
-| `GET /api/stats` | Aggregate stats for the KPIs / charts |
+| `GET /api/stats` | Aggregate stats for the KPIs / charts. This and the lists below answer 500 with the reason when the database cannot be read, never zeros |
 | `GET /api/sessions` | Paginated sessions (`?page&limit&sort&dir`). Each row carries `costUsd` (estimated, list prices; `null` when its model has no known price), `costKnown` (`false` when no usage is on this machine for it, not $0), `costTokens` and `costTurns`. The Sessions page shows the cost on each session's line |
 | `GET /api/findings` | Paginated findings (`?page&limit&agent&severity&category&q`) |
 | `GET /api/events` | Paginated events (`?page&limit&verdict&agent`) |
