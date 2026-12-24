@@ -1620,6 +1620,9 @@ class PolicyEngine:
         self.mcp_session_tool_limit_source = "default"
         self.rate_limit_source: str = "default"
         self.rate_limit_error: Optional[str] = None
+        self.denial_breaker: Optional[Dict[str, Any]] = None
+        self.denial_breaker_source: str = "default"
+        self.denial_breaker_error: Optional[str] = None
         self.outputs: List[Dict[str, Any]] = []
         self.semantic_guard_config: Dict[str, Any] = {}
         self.sandbox_config: Dict[str, Any] = {}
@@ -1809,6 +1812,13 @@ class PolicyEngine:
                 # Reject the whole invalid layer before it can weaken the
                 # previous rate rules while leaving their settings behind.
                 self.rate_limit_error = "; ".join(_rate_errors)
+                return
+        if "denial_breaker" in _layer_settings:
+            from prismor.runtime.ratelimit import validate_denial_breaker
+            _db_errors = validate_denial_breaker(_layer_settings["denial_breaker"])
+            if _db_errors:
+                # Reject the whole invalid layer before it can weaken earlier layers.
+                self.denial_breaker_error = "; ".join(_db_errors)
                 return
         # A repo may bring its own MCP allow list, but not replace or switch off
         # the one the user or the machine's admin already set.
@@ -2020,6 +2030,45 @@ class PolicyEngine:
         if "rate_limit" in override_settings:
             self.rate_limit_source = source
             self.rate_limit_error = None
+        if isinstance(override_settings.get("denial_breaker"), dict):
+            from prismor.runtime.ratelimit import DENIAL_BREAKER_DEFAULTS
+            _db_in = override_settings["denial_breaker"]
+            _db_earlier = settings.get("denial_breaker")
+            if source == "remote":
+                # Signed org policy resets over defaults — never inherit looser
+                # local/project thresholds (e.g. consecutive: 999).
+                override_settings["denial_breaker"] = {
+                    **DENIAL_BREAKER_DEFAULTS,
+                    **_db_in,
+                }
+                self.denial_breaker_source = "remote"
+                self.denial_breaker_error = None
+            elif source == "project" and isinstance(_db_earlier, dict) and _db_earlier.get("enabled") is True:
+                # Project layer is tighten-only when user/system already enabled the breaker.
+                _db_merged = {**DENIAL_BREAKER_DEFAULTS, **_db_earlier}
+                if _db_in.get("enabled") is False:
+                    sys.stderr.write(
+                        "[prismor] Ignoring settings.denial_breaker.enabled: false from the "
+                        "project policy layer (already enabled in an earlier policy layer)\n"
+                    )
+                _db_merged["enabled"] = True
+                if "consecutive" in _db_in:
+                    _db_merged["consecutive"] = min(int(_db_merged["consecutive"]), int(_db_in["consecutive"]))
+                if "total" in _db_in:
+                    _db_merged["total"] = min(int(_db_merged["total"]), int(_db_in["total"]))
+                if "action" in _db_in:
+                    if _db_merged["action"] != "block" and _db_in["action"] == "block":
+                        _db_merged["action"] = "block"
+                override_settings["denial_breaker"] = _db_merged
+                self.denial_breaker_error = None
+            else:
+                override_settings["denial_breaker"] = {
+                    **DENIAL_BREAKER_DEFAULTS,
+                    **(_db_earlier if isinstance(_db_earlier, dict) else {}),
+                    **_db_in,
+                }
+                self.denial_breaker_source = source
+                self.denial_breaker_error = None
         if "default_mode" in override_settings or "mode" in override_settings:
             self._default_mode_source = source
         # semantic_guard is a nested stanza with its own defaults (enabled,
@@ -2217,6 +2266,12 @@ class PolicyEngine:
                     if _rate_errors:
                         self.rate_limit_error = "; ".join(_rate_errors)
                         raise ValueError(self.rate_limit_error)
+                if "denial_breaker" in _rate_settings:
+                    from prismor.runtime.ratelimit import validate_denial_breaker
+                    _db_errors = validate_denial_breaker(_rate_settings["denial_breaker"])
+                    if _db_errors:
+                        self.denial_breaker_error = "; ".join(_db_errors)
+                        raise ValueError(self.denial_breaker_error)
             except Exception as exc:  # malformed YAML or shape: fall back, say so
                 override_raw = None
                 detail = " ".join(str(exc).split())[:240]
@@ -2286,6 +2341,8 @@ class PolicyEngine:
         # Compile settings.
         self.block_categories = set(settings.get("block_categories", []))
         self.rate_limit = settings.get("rate_limit")
+        from prismor.runtime.ratelimit import normalize_denial_breaker
+        self.denial_breaker = normalize_denial_breaker(settings.get("denial_breaker"))
         from prismor.runtime import budgets as _budgets
         _spend_errors: List[str] = []
         for _key, _check in (("models", _budgets.validate_models),
@@ -7584,6 +7641,10 @@ def validate_policy(path: Path) -> List[str]:
         from prismor.runtime.ratelimit import validate_settings
         errors.extend(validate_settings(raw["settings"]["rate_limit"]))
 
+    if "denial_breaker" in (raw.get("settings") or {}):
+        from prismor.runtime.ratelimit import validate_denial_breaker
+        errors.extend(validate_denial_breaker(raw["settings"]["denial_breaker"]))
+
     from prismor.runtime import budgets as _budgets
     for _key, _check in (("models", _budgets.validate_models),
                          ("spend_budgets", _budgets.validate_budgets)):
@@ -7774,6 +7835,7 @@ def export_effective_policy(engine: "PolicyEngine") -> Dict[str, Any]:
             "mcp_transport_action": engine.mcp_transport_action,
             "mcp_tool_repeat_limits": engine.mcp_tool_repeat_limits,
             "mcp_session_tool_limit": engine.mcp_session_tool_limit,
+            "denial_breaker": engine.denial_breaker,
             "supply_chain_install_check": engine.supply_chain_install_check,
             "supply_chain_transitive_scan": engine.supply_chain_transitive_scan,
             "semantic_guard": engine.semantic_guard_config,

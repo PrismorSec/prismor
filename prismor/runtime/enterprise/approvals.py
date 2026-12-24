@@ -238,6 +238,16 @@ def _report_outcome(ident: Dict[str, Any], approval_id: Optional[str], outcome: 
         pass
 
 
+def _notify_approved(decision: Any, finding: Dict[str, Any]) -> None:
+    """Invoke Decision.on_approved best-effort after an explicit approval passes re-check."""
+    cb = getattr(decision, "on_approved", None)
+    if callable(cb):
+        try:
+            cb(finding)
+        except Exception:
+            pass
+
+
 def _decision_mode(data: Dict[str, Any]) -> str:
     """``"full"`` only when the response says so explicitly; a missing or
     unrecognised mode reads as ``"redacted"``. An approval never grants more
@@ -425,6 +435,8 @@ def enqueue_step_up(
                        subject=getattr(decision, "subject", None))
     except Exception:
         pass
+    if approved:
+        _notify_approved(decision, finding)
     return ApprovalOutcome(approved, approval_id=approval_id, status=status)
 
 
@@ -545,6 +557,7 @@ def await_step_up(
         _record("approved" if _mode != "redacted" else "approved_redacted", approval_id)
         if _revoked_since(decision, finding, resource, _record, approval_id):
             return _refused(decision, approval_id, "revoked_after_approval")
+        _notify_approved(decision, finding)
         _report_outcome(ident, approval_id, "executed")
         return ApprovalOutcome(True, redacted=_mode == "redacted", approval_id=approval_id, status="approved")
 
@@ -560,6 +573,7 @@ def await_step_up(
             _record("approved" if mode != "redacted" else "approved_redacted", approval_id, approver=approver)
             if _revoked_since(decision, finding, resource, _record, approval_id):
                 return _refused(decision, approval_id, "revoked_after_approval")
+            _notify_approved(decision, finding)
             _report_outcome(ident, approval_id, "executed")
             return ApprovalOutcome(True, redacted=mode == "redacted", approval_id=approval_id, status="approved")
         if status in _DECIDED:  # denied / expired

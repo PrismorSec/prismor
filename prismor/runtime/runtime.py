@@ -596,6 +596,7 @@ def evaluate_tool_call(
     mcp_spec: Optional[Any] = None,
     outcome_hint: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
     pause_state: Optional[Dict[str, Any]] = None,
+    _breaker_recheck: bool = False,
 ) -> Decision:
     """Evaluate one normalized tool-call ``event`` against active policy.
 
@@ -1620,6 +1621,77 @@ def evaluate_tool_call(
             else:
                 perf.degraded("finding_persistence:budget")
 
+    # Session denial circuit breaker (Issue #1021): count enforced denials per
+    # (workspace, tree_session) and escalate subsequent calls to step_up/block
+    # once consecutive or cumulative thresholds are reached. Runs after observe
+    # downgrade so observe findings never count, and before audit/telemetry so
+    # emitted denial-breaker findings flow through all existing pipelines.
+    _breaker_cfg = getattr(engine, "denial_breaker", None)
+    _breaker_call_key: Optional[str] = None
+    _breaker_eligible = (
+        bool(_breaker_cfg and _breaker_cfg.get("enabled"))
+        and bool(_scope)
+        and _pre_action
+        and event.get("agent_event") != "PreCheck"
+        and str(event.get("type") or "") not in _BREAKER_EXCLUDED_TYPES
+        and (rate_accounting or _breaker_recheck)
+    )
+    if _breaker_eligible:
+        _breaker_call_key = ratelimit.denial_call_key(event)
+        if blocking is not None:
+            if (record and rate_accounting
+                    and _is_breaker_countable_denial(blocking, pause_state=pause_state)):
+                ratelimit.record_denial(
+                    workspace, _scope, str(blocking.get("ruleId") or ""),
+                    _breaker_cfg, call_key=_breaker_call_key,
+                )
+            # Keep the triggering call's original blocking finding untouched
+            # (never downgrade a hard block to step_up); enforce denial-breaker
+            # starting on the next call.
+        elif pause_state is None:
+            _breaker_read_only = (not record) or (not rate_accounting) or _breaker_recheck
+            _bstate = ratelimit.check_or_clear_streak(
+                workspace, _scope,
+                call_key=_breaker_call_key,
+                record_held=(not _breaker_read_only and _breaker_cfg.get("action") == "step_up"),
+                read_only=_breaker_read_only,
+            )
+            if _bstate.get("tripped"):
+                _b_action = str(_breaker_cfg.get("action") or "step_up")
+                _b_rules = _bstate.get("last_rules") or []
+                breaker_finding: Dict[str, Any] = {
+                    "id": f"{session_id}:denial-breaker:{_session_seq}",
+                    "eventId": "evt_" + uuid.uuid4().hex,
+                    "ruleId": "denial-breaker",
+                    "severity": "high",
+                    "category": "agent-control",
+                    "mode": "enforce",
+                    "action": _b_action,
+                    "title": (
+                        f"Session paused after repeated denials "
+                        f"({_bstate['consecutive']} consecutive, {_bstate['total']} total)"
+                    ),
+                    "evidence": (
+                        f"recent denied rules: {', '.join(_b_rules)}"
+                        if _b_rules else "repeated policy denials"
+                    ),
+                    "remediation": (
+                        "Stop and ask the human to review why recent calls were blocked. "
+                        "Approving this prompt resets the denial counter."
+                    ),
+                    "policyLayer": getattr(engine, "denial_breaker_source", "default"),
+                    "eventIndex": _session_seq,
+                }
+                if getattr(engine, "denial_breaker_source", "default") in {"remote", "exemption"}:
+                    breaker_finding["authoritative"] = True
+                findings.append(breaker_finding)
+                blocking = breaker_finding
+                if (persist or record) and _budget_allows(1.0):
+                    try:
+                        persist_runtime_findings(workspace, session_id, [breaker_finding], _session_seq)
+                    except Exception as exc:
+                        sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
+
     # The mode this call was governed under, for telemetry and the audit
     # record. The hook's --mode flag is only an install default: enforcement
     # comes from each finding's mode (device_mode, rule, default_mode), so an
@@ -1796,6 +1868,8 @@ def evaluate_tool_call(
                 resource=resource_now if resource_now is not None else resource,
                 identity_token=identity_token, deny_tools=deny_tools,
                 rate_accounting=False,
+                pause_state=pause_state,
+                _breaker_recheck=True,
             )
     _on_refused = None
     if record:
@@ -1818,6 +1892,20 @@ def evaluate_tool_call(
                 capture={"decision": "blocked", "decided_by": "policy",
                          "decision_basis": status, "decision_rule_id": rule},
             )
+    _on_approved: Optional[Callable[[Dict[str, Any]], None]] = None
+    if (record and rate_accounting and _scope
+            and _breaker_cfg and _breaker_cfg.get("enabled")
+            and blocking is not None
+            and str(blocking.get("action") or "").lower() == "step_up"):
+        if blocking.get("ruleId") == "denial-breaker":
+            def _on_approved(_finding: Dict[str, Any]) -> None:
+                ratelimit.reset_denial_breaker(workspace, _scope)
+        elif _breaker_call_key:
+            _db_cfg_snap = dict(_breaker_cfg)
+            _db_key_snap = _breaker_call_key
+
+            def _on_approved(_finding: Dict[str, Any]) -> None:
+                ratelimit.undo_denial(workspace, _scope, _db_key_snap, cfg=_db_cfg_snap)
     return Decision(
         allow=blocking is None,
         findings=findings,
@@ -1829,8 +1917,38 @@ def evaluate_tool_call(
         recheck=_recheck,
         call_key=_step_up_call_key(blocking, event, resource),
         on_refused=_on_refused,
+        on_approved=_on_approved,
         capture=_cap,
     )
+
+
+_BREAKER_EXCLUDED_TYPES = frozenset({
+    "prompt", "memory", "skill_manifest",
+    "rate_limit", "mcp_repeat", "mcp_tools",
+    "spend_budget", "model_policy", "mcp_allowlist",
+})
+
+
+def _is_breaker_countable_denial(
+    blocking: Optional[Dict[str, Any]],
+    *,
+    pause_state: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """True iff ``blocking`` is an enforced denial that increments the session denial breaker."""
+    if blocking is None:
+        return False
+    if str(blocking.get("ruleId") or "") == "denial-breaker":
+        return False
+    if "rateLimit" in blocking or str(blocking.get("category") or "") == "rate_limit":
+        return False
+    if pause_state is not None:
+        try:
+            from prismor.runtime import pause as _pause
+            if _pause.lifts_block(pause_state, blocking):
+                return False
+        except Exception:
+            return False
+    return True
 
 
 def _call_capture(event: Dict[str, Any], findings: List[Dict[str, Any]], blocking: Optional[Dict[str, Any]],
