@@ -2737,6 +2737,16 @@ def _cmd_sweep(args: argparse.Namespace, **_: Any) -> Any:
             )
             raise SystemExit(1)
 
+    if getattr(args, "stop_hook", False):
+        from prismor.runtime.sweep import stop_hook_message
+        try:
+            message = stop_hook_message(json.loads(sys.stdin.read() or "{}"))
+        except Exception as exc:
+            message = f"Prismor: the transcript could not be checked for secrets ({exc.__class__.__name__})."
+        if message:
+            print(json.dumps({"systemMessage": message}))
+        return
+
     # Show vault contents
     if getattr(args, "show_vault", False):
         passphrase = _need_passphrase()
@@ -5121,6 +5131,7 @@ def build_parser() -> argparse.ArgumentParser:
     sweep_parser.add_argument("--purge", action="store_true", help="With --redact: skip vault, no recovery possible")
     sweep_parser.add_argument("--all", action="store_true", help="With --restore: restore all entries")
     sweep_parser.add_argument("--file", help="With --restore: restore only this file")
+    sweep_parser.add_argument("--stop-hook", action="store_true", help=argparse.SUPPRESS)  # sweep-on-stop.sh
     sweep_parser.add_argument("paths", nargs="*", help="Directories to scan (default: AI tool config dirs)")
     sweep_parser.add_argument("--dirs", nargs="+", help="(deprecated) Same as positional paths")
 
@@ -5147,7 +5158,7 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Omit the PreToolUse hook that denies reading .env-style files whose entries "
                                 "are not yet imported into the vault (prismor cloak add --env-file)")
     t_install.add_argument("--sweep-on-stop", action="store_true",
-                           help="Also wire a Stop-hook dry-run sweep for residue detection")
+                           help="Also check the session transcript for secrets after each turn, and warn if one is there")
     t_install.add_argument("--exec-wrap", action="store_true",
                            help="Claude Code, macOS/Linux: scrub Bash output through CLAUDE_CODE_SHELL_PREFIX "
                                 "so calls are not rewritten (auto mode refuses some rewritten calls)")

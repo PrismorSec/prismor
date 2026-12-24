@@ -19,7 +19,11 @@ Redaction never raises and never fails a call closed. Pre-call policy has
 already had its say, and the result scan still gets a vote; turning a masking
 failure into a refusal would trade a small information leak for an outage,
 which is the wrong trade for a tool that sits in the critical path of every
-call an agent makes.
+call an agent makes. A pass that breaks says so once on stderr.
+
+The model proxy is the exception. What it masks is about to leave for a third
+party, so it passes ``strict=True``, gets :class:`MaskingError`, and in enforce
+mode does not send the request.
 
 The bash twin
 -------------
@@ -31,6 +35,7 @@ test, not by sharing code.
 from __future__ import annotations
 
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -45,6 +50,22 @@ _URL_PASSWORD = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s:/@]+:)([^\s@/]+)
 _ENGINE_TTL = 5.0
 _ENGINES: Dict[str, Tuple[Any, float]] = {}
 _ENGINES_LOCK = threading.Lock()
+
+
+_WARNED: set = set()
+
+
+class MaskingError(RuntimeError):
+    """A masking pass broke, so the text may still hold what it should have masked."""
+
+
+def _pass_failed(what: str, exc: Optional[BaseException], strict: bool) -> None:
+    reason = exc.__class__.__name__ if exc else "policy unavailable"    # never the text
+    if strict:
+        raise MaskingError(f"{what} could not be masked ({reason})") from exc
+    if (what, reason) not in _WARNED:
+        _WARNED.add((what, reason))
+        sys.stderr.write(f"[prismor] {what} could not be masked ({reason})\n")
 
 
 def policy_engine(workspace: Optional[Path] = None) -> Any:
@@ -105,6 +126,7 @@ def redact_text(
     data_boundary: bool = True,
     engine: Any = None,
     pii_notes: Optional[List[Any]] = None,
+    strict: bool = False,
 ) -> Tuple[str, bool]:
     """Mask cloak secrets and classified data-boundary values in ``text``.
 
@@ -117,18 +139,23 @@ def redact_text(
     (every ``Decision`` carries one). Without it the workspace's engine comes
     from a short-lived cache, so every caller (gateway logs, judge text, ACP)
     gets the same data-boundary and PII masking as the decision path.
+
+    ``strict`` raises :class:`MaskingError` when a pass breaks, instead of
+    returning text that pass did not mask.
     """
     if not isinstance(text, str) or not text:
         return text, False
     original = text
     if engine is None and data_boundary:
         engine = policy_engine(workspace)
+        if engine is None and strict:
+            _pass_failed("organization data", None, strict)
 
     try:
         from prismor.runtime.cloaking.runtime import scrub_text
         text = scrub_text(text)
-    except Exception:
-        pass
+    except Exception as exc:
+        _pass_failed("registered secrets", exc, strict)
 
     # A password inside a connection URL (postgres://user:pass@host) is a
     # secret wherever it appears; the cloak vault only knows registered values
@@ -147,8 +174,8 @@ def redact_text(
                 policy=getattr(engine, "data_boundary", None))
             if isinstance(redacted, str):
                 text = redacted
-        except Exception:
-            pass
+        except Exception as exc:
+            _pass_failed("credentials", exc, strict)
     else:
         # Vendor-shaped credentials (sk-proj-…, ghp_…, AKIA…) are secrets
         # whether or not anyone vaulted them, so they are masked with the
@@ -159,8 +186,8 @@ def redact_text(
                   if m.kind == "secret" and not m.synthetic]
             if ms:
                 text, _ = redact_command(text, ms)
-        except Exception:
-            pass
+        except Exception as exc:
+            _pass_failed("credentials", exc, strict)
 
     # Opt-in NER pass. A disabled stanza (the default) is one attribute
     # check and does not import Presidio. Pause suspends it with the rest
@@ -189,8 +216,8 @@ def redact_text(
                             if found.fallback_reason:
                                 pii_notes.fallback = found.fallback_reason
                     text = updated
-        except Exception:
-            pass
+        except Exception as exc:
+            _pass_failed("personal data", exc, strict)
 
     return text, text != original
 

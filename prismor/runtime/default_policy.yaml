@@ -396,7 +396,7 @@ settings:
     score_threshold: 0.5     # drop hits below this. IP_ADDRESS regex scores 0.6
     action: observe          # observe | redact | block
     mode: observe            # observe | enforce. redact/block act only in enforce
-    mask_style: mask         # mask (•) | replace (<ENTITY>) | hash | redact ([REDACTED])
+    mask_style: mask         # mask (•) | replace (<ENTITY>) | token (<ENTITY_kbfhacjdmelg>) | hash | redact ([REDACTED])
     custom_patterns: []      # your own identifiers: [{name: EMPLOYEE_ID, regex: 'EMP-\d{6}'}]
     max_chars: 4000          # scan at most this many characters of each field
     entities:

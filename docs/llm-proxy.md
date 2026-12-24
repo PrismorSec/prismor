@@ -741,7 +741,10 @@ means that session went around it.
 
 `--mode observe` (default) evaluates and logs but never blocks. `--mode enforce`
 blocks. An engine *error* refuses in enforce mode and forwards in observe mode,
-matching the MCP gateway: a broken engine must not become a silent allow.
+matching the MCP gateway: a broken engine must not become a silent allow. The same
+goes for masking: if the secrets in a request cannot be masked, enforce refuses it
+and observe forwards it with a line on stderr. A reply is passed on either way, since
+the provider already has that text.
 
 ## When to use it, and when not to
 

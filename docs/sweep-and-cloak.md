@@ -159,7 +159,7 @@ brings it back unless an admin removes access in the console.
 
 ### Bind a secret to its hosts
 
-The scrubber removes the value from output, also in base64, hex, URL-encoded
+The scrubber removes the value from output, also in base64, base32, hex, URL, HTML, `\u`
 and reversed form, including when line wraps or spaces split it (`base64`,
 `xxd -p`, `od -tx1`). A custom encoding (XOR, the value split into parts) still
 gets past it. To stop a deliberate leak, bind the secret to the hosts it is
@@ -232,7 +232,7 @@ the tool-call guard.
 | Secret in a pasted prompt | ✅ auto-vaulted, prompt re-sanitized |
 | Raw secret in a command / file write / MCP arg | ✅ denied + vaulted |
 | Model using a placeholder | ✅ resolved locally, output scrubbed |
-| Model re-encoding a resolved value (base64, hex, reversed) | ✅ scrubbed in those forms |
+| Model re-encoding a resolved value (base64, base32, hex, HTML, `\u`, reversed) | ✅ scrubbed in those forms |
 | Model sending a value off with a custom encoding or to another host | ✅ **only for a secret bound to its hosts** |
 | Agent directly reading a vault file | ✅ **only with the enforce-mode monitor** |
 | Secret with no recognizable shape (hand-typed, freshly generated) | ⚠️ may not match a pattern |
