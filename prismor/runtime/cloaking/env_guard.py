@@ -30,8 +30,9 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
-from typing import Dict, List, Set
+from typing import Callable, Dict, List, Set
 
 from prismor.runtime.cloaking.runtime import _MAX_SCRUB_LEN, is_scrubbable_secret
 from prismor.runtime.cloaking.secrets_store import _parse_env_line, secrets_dir
@@ -1303,13 +1304,64 @@ def vaulted_flow(command: str, cwd: str, vaulted: List[str],
     return False
 
 
+_VALUE_RE = re.compile(r"\$\{[^{}]*\}|\$[A-Za-z_]\w*|\$[0-9@*]")
+
+
+def guess_cause(command: str, stopped: Callable[[str], bool]) -> str:
+    """The `$(...)` or `$NAME` that made the guard assume an env file, or ""
+    when the command names one itself. Only words the block message: the
+    verdict stands either way.
+
+    Found by asking again with parts of the command replaced by plain text:
+    what is left is the smallest set without which ``stopped`` is false."""
+    from prismor.runtime.shell_context import command_substitution_spans
+    if any(is_env_basename(m.group(0)) for m in _WORD.finditer(command)):
+        return ""
+    subs = command_substitution_spans(command)
+    # Variables first, so of `F=$(cat list); run $F` the `$(...)` is what stays.
+    spans = [m.span() for m in _VALUE_RE.finditer(command)
+             if not any(a <= m.start() < b for a, b in subs)] + subs
+    if not spans or len(spans) > 40:
+        return ""
+    deadline = time.monotonic() + 1.0
+
+    def clears(chosen: List[tuple]) -> bool:
+        text = command
+        for a, b in sorted(chosen, reverse=True):
+            text = text[:a] + "x" + text[b:]
+        return not stopped(text)
+
+    if not clears(spans):
+        return ""
+    for span in list(spans):
+        if time.monotonic() > deadline:
+            return ""
+        rest = [s for s in spans if s != span]
+        if rest and clears(rest):
+            spans = rest
+    parts = dict.fromkeys(" ".join(command[a:b].split()) for a, b in sorted(spans))
+    return " and ".join(p if len(p) <= 120 else p[:117] + "..." for p in parts)
+
+
+def _for_the_record(text: str) -> str:
+    """``text`` as the local store may keep it: no secret value in it."""
+    try:
+        from prismor.runtime.store import _recloak_event
+        return _recloak_event({"c": text})["c"][:1500]
+    except Exception:
+        return ""
+
+
 def bash_main() -> None:
     """env-guard.sh's Bash path in one process: stdin = command, argv[1] = cwd.
     Prints ``{"files": {path: [names]}, "total": N, "unknown": word,
     "vaulted_flow": path}``; ``vaulted_flow`` names a fully vaulted env file
-    the command sends somewhere other than the scrubbed tool output."""
+    the command sends somewhere other than the scrubbed tool output. For a
+    command to stop, also ``cause`` (see ``guess_cause``) and ``command``, both
+    without secret values, for the message and `prismor explain`."""
     cwd = native_path(sys.argv[1]) if len(sys.argv) > 1 else os.getcwd()
-    command = local_text(winslash(sys.stdin.read()))
+    typed = sys.stdin.read()
+    command = local_text(winslash(typed))
     reads = env_reads(command, cwd)
     unknown = next((p[1:] for p in reads if p.startswith(UNKNOWN)), "")
     unknown = _MARKS.sub("", _SUB_RE.sub("$(...)", unknown.replace(_OPAQUE, "$(...)")).translate(_UNMASK))
@@ -1337,8 +1389,19 @@ def bash_main() -> None:
     flow = vaulted[0] if vaulted and vaulted_flow(command, cwd, vaulted) else ""
     from prismor.runtime.cloaking.publish_gate import check as publish_check
     publish = "" if files or flow else (publish_check(command, cwd, vault) or "")
-    print(json.dumps({"files": files, "total": sum(map(len, files.values())), "unknown": unknown,
-                      "vaulted_flow": flow, "publish": publish}))
+    report = {"files": files, "total": sum(map(len, files.values())), "unknown": unknown,
+              "vaulted_flow": flow, "publish": publish}
+    if files or flow or unknown or publish:
+        cause = ""
+        try:
+            if flow:
+                cause = guess_cause(command, lambda c: vaulted_flow(c, cwd, [flow]))
+            elif files and not unknown:
+                cause = guess_cause(command, lambda c: any(p in files for p in env_reads(c, cwd)))
+        except Exception:
+            pass   # the block must go out, with or without its cause
+        report.update(cause=_for_the_record(cause) if cause else "", command=_for_the_record(typed))
+    print(json.dumps(report))
 
 
 def grep_targets(path: str, glob: "str | List[str]" = "", ftype: str = "", limit: int = 20000) -> List[str]:

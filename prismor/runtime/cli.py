@@ -2050,10 +2050,12 @@ def _cmd_session(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
 
 
 def _cmd_explain(args: argparse.Namespace, **_: Any) -> Any:
-    from prismor.runtime.explain_event import explain, format_explain
+    from prismor.runtime.explain_event import explain, explain_last, format_explain
     ws = Path(args.workspace).resolve() if getattr(args, "workspace", None) else Path.cwd()
     try:
-        info = explain(ws, args.session_id, args.event)
+        if args.event is not None and not args.session_id:
+            raise LookupError("--event needs a session id")
+        info = explain(ws, args.session_id, args.event) if args.session_id else explain_last(ws)
     except LookupError as exc:
         print(f"prismor explain: {exc}", file=sys.stderr)
         raise SystemExit(1)
@@ -4565,8 +4567,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ── traces (terminal browser, prismor/runtime/traces.py) ───────────
     explain_p = subparsers.add_parser(
-        "explain", help="Re-run a session's flagged events and show why each was blocked")
-    explain_p.add_argument("session_id", help="Session id (from the console or `prismor traces`)")
+        "explain", help="Show the last call Prismor blocked and why, or every flagged event of a session")
+    explain_p.add_argument("session_id", nargs="?",
+                           help="Session id (from the console or `prismor traces`); default: the last blocked call")
     explain_p.add_argument("--event", type=int, help="Explain only this event index")
     explain_p.add_argument("--json", action="store_true")
     explain_p.add_argument("--workspace", help="Workspace path")

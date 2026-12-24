@@ -1935,6 +1935,8 @@ def _dispatch_cloak_ledger(
                 persist_runtime_findings(workspace, sid, [dict(
                     finding, id=f"{sid}:cloak-{uuid.uuid4().hex}",
                     evidence=str(rec.get("reason") or rec.get("name") or ""),
+                    # Local only: ``finding`` itself, which is shipped, has neither.
+                    call={k: rec[k] for k in ("ts", "tool", "command", "cause") if rec.get(k)},
                 )], -1)
             except Exception as exc:
                 sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")

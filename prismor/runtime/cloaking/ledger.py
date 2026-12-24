@@ -72,9 +72,23 @@ def drain() -> List[Dict[str, Any]]:
         os.replace(path, taken)
     except OSError:
         return []
+    records = _parse(taken)
+    try:
+        taken.unlink()
+    except OSError:
+        pass
+    return records
+
+
+def pending() -> List[Dict[str, Any]]:
+    """The lines not stored yet, left in place."""
+    return _parse(ledger_path())
+
+
+def _parse(path: Path) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
     try:
-        with open(taken, encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 if len(records) >= _MAX_LINES:
                     break
@@ -86,11 +100,6 @@ def drain() -> List[Dict[str, Any]]:
                     records.append(rec)
     except OSError:
         pass
-    finally:
-        try:
-            taken.unlink()
-        except OSError:
-            pass
     return records
 
 
