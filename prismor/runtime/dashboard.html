@@ -3816,7 +3816,19 @@ html .page .sess-act-btn:is(.pause,.resume,.clear):hover{background:var(--sui-ho
 /* ═══ Responsive (last, so it wins) ═══════════════════════════════════════ */
 html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body a scroll box and the sticky topbar scrolls away */
 .ov-table,.logs-spend,.card>div[style*="overflow-x"]{overflow-x:auto;-webkit-overflow-scrolling:touch}
+/* Session tables: Open and Controls stay on one line. Below about 1420px the name shrinks to what is left and the
+   least useful columns go, so status, cost, last active and Open fit without a sideways scroll. */
+.sess-table .sess-ctrl-btns{flex-wrap:nowrap}
+.sess-ws-sub{display:none;font-size:12px;font-weight:400;color:var(--sui-fg-muted);overflow:hidden;text-overflow:ellipsis}
+@media (max-width:1420px){
+  .page .sess-table{min-width:640px}
+  .page .sess-table :is(th,td){white-space:nowrap;padding-left:8px;padding-right:8px}
+  .page .sess-table td.sess-cell-title{width:100%;max-width:0}
+  .sess-table :is(.at-wide,.ov-risk-bar,.risk-bar){display:none}
+  .sess-ws-sub{display:block}
+}
 @media (max-width:1100px){
+  .sess-table .at-mid{display:none}
   #daysSeg,#helpBtn,#winLoadingTxt{display:none}
   .topbar .sel-btn.topbar-days{display:inline-flex !important}
 }
@@ -3836,10 +3848,13 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 @media (max-width:640px){
   .page.active{padding:14px 12px 84px}
   .prismor-cta,html[data-theme="dark"] .prismor-cta{margin:0 12px 84px}
-  .topbar{padding:0 10px}.topbar-right{overflow:hidden}
-  #refreshBtn,#orgBtn,#rtPause{display:none !important}
-  #modeChip,#unlockChip{order:-1} /* the bar clips on a phone: the state comes first */
+  .topbar{padding:0 10px}.topbar-right{padding-right:0;-webkit-mask-image:none;mask-image:none}
+  #refreshBtn,#orgBtn,#upgradeBtn{display:none !important}
+  /* The state comes first, then Pause or Resume. The time window is last: it scrolls off when the bar is full. */
+  #modeChip,#unlockChip,#rtPause{order:-1}.topbar-days{order:1}
+  #rtPause .upgrade-btn{width:44px;height:44px;padding:0;gap:0;font-size:0} /* the icon; its label is still read out */
   #rtVersion button>span{display:none}
+  .page .sess-table{min-width:720px} /* it scrolls here, so leave the name readable */
   .tab-nav{padding:6px 4px}.tab-nav-footer{position:static;margin:0;padding:0;border:0}
   :is(.stat-grid,.ref-metrics,.logs-stats,.ext-summary,.page .kpi-strip){grid-template-columns:repeat(2,minmax(0,1fr)) !important}
   .ref-metrics>.ref-card,.stat-grid>.ref-card,.logs-stat,.logs-stat+.logs-stat,.ext-stat,.ext-stat.warn,.page .kpi-strip>div{padding:10px 12px}
@@ -4195,7 +4210,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
         <div class="ref-delta"><span id="sevCritical">-</span> critical &middot; <span id="sevHigh">-</span> high &middot; <span id="sevMedium">-</span> medium &middot; <span id="sevLow">-</span> low</div>
       </div>
       <div class="ref-card">
-        <div class="ref-card-h"><i class="ref-dot bad"></i><span title="Calls a rule stopped before they ran. Warn-only matches are not counted here.">Blocked</span><button class="ref-more" title="Open blocked calls" aria-label="Open blocked calls" onclick="auiOpenLogsFiltered({verdict:'blocked'})">&middot;&middot;&middot;</button></div>
+        <div class="ref-card-h"><i class="ref-dot bad"></i><span title="Calls a rule stopped before they ran. Warn-only matches are not counted here.">Blocked</span><button class="ref-more" title="Open blocked calls" aria-label="Open blocked calls" onclick="openLogs({status:'blocked'})">&middot;&middot;&middot;</button></div>
         <div id="kpiDangerous" class="ref-big">-</div>
         <div id="kpiDangerousDelta" class="ref-delta kpi-delta"></div>
       </div>
@@ -4235,8 +4250,8 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     </div>
   </div>
   <div class="ov-table">
-    <table>
-      <thead><tr><th class="ck"><input type="checkbox" id="ovAll" aria-label="Select all" onchange="ovSelAll(this.checked)"></th><th>Session</th><th>Agent</th><th>Status</th><th>Turns</th><th>Risk</th><th class="right sortable" onclick="ovSortBy('tokens')">Tokens <i class="srt" id="srtTokens"></i></th><th class="right">Cost</th><th>Started</th><th class="right sortable" onclick="ovSortBy('appr')">Approval <i class="srt" id="srtAppr"></i></th></tr></thead>
+    <table class="sess-table">
+      <thead><tr><th class="ck"><input type="checkbox" id="ovAll" aria-label="Select all" onchange="ovSelAll(this.checked)"></th><th>Session</th><th>Agent</th><th>Status</th><th class="at-wide">Turns</th><th>Risk</th><th class="right sortable at-mid" onclick="ovSortBy('tokens')">Tokens <i class="srt" id="srtTokens"></i></th><th class="right">Cost</th><th>Started</th><th class="right sortable" onclick="ovSortBy('appr')">Approval <i class="srt" id="srtAppr"></i></th></tr></thead>
       <tbody id="ovSessBody"></tbody>
     </table>
   </div>
@@ -4633,13 +4648,13 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
       </div>
     </div>
     <div style="overflow-x:auto">
-      <table>
+      <table class="sess-table">
         <thead id="sessThead">
           <tr>
             <th style="width:28px;padding-right:8px"><input type="checkbox" class="sess-checkbox" onclick="event.stopPropagation()" /></th>
             <th data-col="sessionId">Session<span class="sort-ind">↕</span></th>
             <th data-col="agent">Agent<span class="sort-ind">↕</span></th>
-            <th data-col="workspace">Workspace<span class="sort-ind">↕</span></th>
+            <th data-col="workspace" class="at-wide">Workspace<span class="sort-ind">↕</span></th>
             <th data-col="riskScore">Risk Score<span class="sort-ind">↕</span></th>
             <th data-col="findingsCount" class="right">Findings<span class="sort-ind">↕</span></th>
             <th class="right" title="Estimated at list prices from the session's transcript or proxy calls. A subscription plan is billed differently.">Est. cost</th>
@@ -9467,9 +9482,9 @@ function renderSessions(rows, hiddenMcp) {
     const srcLabel=s.source==='supply_chain'?'supply-chain':'agent';
     return '<tr class="clickable-row" onclick="navigateToSession(\''+safeJsArg(s.sessionId)+'\', \''+safeJsArg(s.workspace)+'\')">'+
       '<td style="padding-right:8px"><input type="checkbox" class="sess-checkbox" onclick="event.stopPropagation()" /></td>'+
-      '<td'+(s.title?' class="sess-cell-title"':' class="mono"')+' title="'+safeAttr(s.sessionId)+'">'+safe(s.title||shortId(s.sessionId,24))+'</td>'+
+      '<td class="sess-cell-title'+(s.title?'':' mono')+'" title="'+safeAttr(s.sessionId)+'">'+safe(s.title||shortId(s.sessionId,24))+sessWsSub(s.workspaceName||workspaceName(s.workspace))+'</td>'+
       '<td><span class="agent-pill link" onclick="event.stopPropagation();openAgentView(\''+safeJsArg(s.agent)+'\')">'+agentIcon(s.agent)+safe(s.agent)+'</span><span class="src-pill '+srcCls+'">'+safe(srcLabel)+'</span></td>'+
-      '<td style="color:var(--gray-500)" title="'+safeAttr(s.workspace || '')+'">'+safe(s.workspaceName || workspaceName(s.workspace))+'</td>'+
+      '<td class="at-wide" style="color:var(--gray-500)" title="'+safeAttr(s.workspace || '')+'">'+safe(s.workspaceName || workspaceName(s.workspace))+'</td>'+
       '<td><div class="risk-wrap"><div class="risk-bar"><div class="risk-fill '+rc+'" style="width:'+s.riskScore+'%"></div></div><span class="risk-num">'+s.riskScore+'</span></div></td>'+
       '<td class="right"'+(s.findingsCount>0?' style="color:var(--pink-600);font-weight:600"':'')+'>'+s.findingsCount+'</td>'+
       '<td class="right">'+sessCostCell(s)+'</td>'+
@@ -9477,6 +9492,8 @@ function renderSessions(rows, hiddenMcp) {
     '</tr>';
   }).join('');
 }
+// The workspace under the session's name, shown when its own column is dropped.
+function sessWsSub(name){ return name ? '<small class="sess-ws-sub">'+safe(name)+'</small>' : ''; }
 // "–" with a reason, never $0: no usage found and no known price are not free.
 function sessCostCell(s){
   if(!s.costKnown) return '<span style="color:var(--gray-400)" title="No token usage on this machine for this session (this agent\'s usage is not readable)">–</span>';
@@ -9546,9 +9563,9 @@ function renderOverviewSessions(rows) {
       '<td class="sess-cell-title" title="' + safeAttr(s.sessionId) + '">' + safe(s.title || shortId(s.sessionId, 24)) + '</td>' +
       '<td><span class="ov-agent">' + agentIcon(s.agent) + '</span>' + safe(s.agent || '-') + '</td>' +
       '<td>' + status + '</td>' +
-      '<td><span class="ov-turns">' + ovTurnsBars(turns) + (turns ? fmtNum(turns) : '-') + '</span></td>' +
+      '<td class="at-wide"><span class="ov-turns">' + ovTurnsBars(turns) + (turns ? fmtNum(turns) : '-') + '</span></td>' +
       '<td><span class="ov-risk"><span class="ov-risk-bar"><i style="width:' + risk + '%"></i></span>' + risk + '%</span></td>' +
-      '<td class="right">' + tok + '</td><td class="right">' + cost + '</td>' +
+      '<td class="right at-mid">' + tok + '</td><td class="right">' + cost + '</td>' +
       '<td>' + tsCell(s.updatedAt, s.updatedAtAbs) + '</td>' +
       '<td class="right">' + appr + '</td></tr>';
   }).join('');
@@ -9930,7 +9947,7 @@ function markLiveCalls(ts){
 function renderAttention(k){
   const items = [];
   const win = String(k.days)==='1' ? 'last 24 hours' : 'last '+k.days+' days';
-  if (k.blocked) items.push({n:k.blocked, t:'call'+(k.blocked===1?'':'s')+' blocked in the '+win, d:'See which rule stopped each one.', go:"document.querySelector('.tab-btn[data-tab=\\'sessions\\']')?.click()"});
+  if (k.blocked) items.push({n:k.blocked, t:'call'+(k.blocked===1?'':'s')+' blocked in the '+win, d:'See which rule stopped each one.'+(k.days>30?' Logs cover the last 30 days.':''), go:"openLogs({status:'blocked'})"});
   const ext = _attn.ext;
   if (ext && ext.review) items.push({n:ext.review, t:'extension'+(ext.review===1?'':'s')+' waiting for review', d:'New or changed skills, servers and hooks. Review once.', go:"_extView='installed';_extFilter='review';document.querySelector('.tab-btn[data-tab=\\'extensions\\']')?.click()"});
   if (!k.total) items.push({n:'', t:'No calls screened yet', d:'Run an agent in a hooked workspace, or run `prismor setup` to install the hooks.', go:''});
@@ -10771,11 +10788,11 @@ function renderSessionControl(items, workspace, hiddenMcp) {
     const open = 'navigateToSession(\'' + safeJsArg(sessId) + '\',\'' + safeJsArg(ws) + '\')';
     const cost = s.costKnown && s.costUsd != null ? sessCostCell(s) : '<span class="ov-none">-</span>';
     return '<tr class="clickable-row" onclick="' + open + '">' +
-      '<td class="sess-cell-title" title="' + safeAttr(sessId) + '">' + safe(s.title || shortId(sessId, 32)) + '</td>' +
+      '<td class="sess-cell-title" title="' + safeAttr(sessId) + '">' + safe(s.title || shortId(sessId, 32)) + sessWsSub(wsLabel || ws) + '</td>' +
       '<td><span id="pill-' + i + '">' + statusPill(s, null) + '</span></td>' +
       '<td><span class="agent-pill link" onclick="event.stopPropagation();openAgentView(\'' + safeJsArg(s.agent||'') + '\')">' + agentIcon(s.agent) + safe(s.agent||'?') + '</span></td>' +
-      '<td class="sess-ws-cell" title="' + safeAttr(ws) + '">' + safe(wsLabel || ws) + '</td>' +
-      '<td class="right">' + (s.costTokens ? fmtTok(s.costTokens) : '<span class="ov-none">-</span>') + '</td>' +
+      '<td class="sess-ws-cell at-wide" title="' + safeAttr(ws) + '">' + safe(wsLabel || ws) + '</td>' +
+      '<td class="right at-mid">' + (s.costTokens ? fmtTok(s.costTokens) : '<span class="ov-none">-</span>') + '</td>' +
       '<td class="right">' + cost + '</td>' +
       '<td>' + safe(s.updatedAt || '-') + '</td>' +
       '<td class="right"><span class="sess-ctrl-btns" onclick="event.stopPropagation()">' +
@@ -10784,7 +10801,7 @@ function renderSessionControl(items, workspace, hiddenMcp) {
       '</span></td></tr>' +
       '<tr class="sess-detail-row"><td colspan="8"><div id="' + detailId + '" class="sess-detail"></div></td></tr>';
   }).join('');
-  body.innerHTML = '<div class="ov-table"><table><thead><tr><th>Session</th><th>Status</th><th>Agent</th><th>Workspace</th><th class="right">Tokens</th><th class="right">Cost</th><th>Last active</th><th class="right">Actions</th></tr></thead><tbody>' + rowsHtml + '</tbody></table></div>';
+  body.innerHTML = '<div class="ov-table"><table class="sess-table"><thead><tr><th>Session</th><th>Status</th><th>Agent</th><th class="at-wide">Workspace</th><th class="right at-mid">Tokens</th><th class="right">Cost</th><th>Last active</th><th class="right">Actions</th></tr></thead><tbody>' + rowsHtml + '</tbody></table></div>';
 }
 
 async function toggleSessDetail(detailId, sessId, ws, idx) {
@@ -12396,12 +12413,6 @@ function auiOpenPolicyRule(ruleId) {
   document.addEventListener('mouseout', e => { if (!e.relatedTarget || !host || !host.contains(e.relatedTarget)) hide(); });
   document.addEventListener('scroll', hide, true); document.addEventListener('mousedown', hide, true);
 })();
-function auiOpenLogsFiltered(opts) {
-  document.querySelector('.tab-btn[data-tab="logs"]')?.click();
-  setTimeout(() => {
-    if (opts && opts.verdict) { try { logsSet('status', opts.verdict, true); } catch (e) {} }
-  }, 200);
-}
 function auiFormatJsonHtml(raw) {
   const str = String(raw == null ? '' : raw).trim();
   if (!str) return '<span style="color:var(--gray-400)">—</span>';
