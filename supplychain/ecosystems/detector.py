@@ -77,12 +77,28 @@ _ECO_VALUE_FLAGS: Dict[str, frozenset] = {
     "maven": frozenset({"-f", "--file", "-s", "--settings", "-P",
                         "--activate-profiles", "-pl", "--projects", "-gs",
                         "--global-settings", "-l", "--log-file"}),
+    # `cargo add` and `cargo install`. `--config` is left out on purpose: its
+    # value can redirect or patch crates.io, so it is still refused, not skipped.
+    "cargo": frozenset({
+        "-F", "--features", "-p", "--package", "-m", "--manifest-path",
+        "--lockfile-path", "--rename", "--target", "--target-dir", "--base",
+        "--branch", "--tag", "--rev", "--root", "--bin", "--example",
+        "--profile", "-j", "--jobs", "--message-format", "--color", "-Z",
+    }),
 }
 
 # Flags whose value is a non-default package source (custom registry).
-_SOURCE_FLAGS = {"--registry", "-s", "--source", "--repository"}
-# bundle add flags that point the gem at a VCS checkout instead of rubygems.org.
-_GEM_VCS_FLAGS = {"--git", "--github"}
+_SOURCE_FLAGS = {"--registry", "-s", "--source", "--repository", "--index"}
+# Flags that take the package from a checkout or a folder, not the registry.
+_DIRECT_SOURCE_FLAGS: Dict[str, Dict[str, str]] = {
+    "gem": {"--git": "git", "--github": "git"},
+    "cargo": {"--git": "git", "--path": "local"},
+}
+# Flags that carry the version. cargo's `-v` is --verbose; `--vers` is its alias.
+_VERSION_FLAGS: Dict[str, frozenset] = {
+    "gem": frozenset({"-v", "--version"}),
+    "cargo": frozenset({"--version", "--vers"}),
+}
 _MAVEN_BINARIES = {"mvn", "mvnw", "mvn.cmd", "mvnw.cmd"}
 
 # Flags that consume the next token (so we don't mistake values for package names)
@@ -296,7 +312,8 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
     packages: List[PackageSpec] = []
     custom_registry: Optional[str] = None
     flag_version = ""
-    vcs_source = False
+    direct_flags = _DIRECT_SOURCE_FLAGS.get(eco, {})
+    direct_source = location = ""
     skip_next = False
 
     for i, arg in enumerate(rest):
@@ -311,18 +328,20 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
         elif arg in source_flags and has_next:
             custom_registry = rest[i + 1]
             skip_next = True
-        elif eco == "gem" and flag in ("-v", "--version"):
+        elif flag in _VERSION_FLAGS.get(eco, ()):
             if eq:
                 flag_version = value
             elif has_next:
                 flag_version = rest[i + 1]
                 skip_next = True
-        elif eco == "gem" and flag in _GEM_VCS_FLAGS:
-            # bundle add NAME --git URL / --github user/repo
-            vcs_source = True
+        elif flag in direct_flags:
+            # bundle add NAME --git URL / --github user/repo ; cargo install --path DIR
             skip_next = not eq and has_next
+            direct_source = direct_flags[flag]
+            location = rest[i + 1] if skip_next else value
         elif arg in value_flags and has_next:
-            skip_next = True
+            # cargo's --bin, --example, --target and -p may come without a value.
+            skip_next = eco != "cargo" or not rest[i + 1].startswith("-")
         elif arg.startswith("-"):
             pass  # other flag, ignore
         elif eco == "composer" and "/" not in arg:
@@ -338,15 +357,20 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
             version = _extract_version(arg, eco) if source == "registry" else ""
             packages.append(PackageSpec(raw=arg, name=name, source=source, version=version))
 
-    if eco == "gem":
-        if vcs_source:
-            packages = [PackageSpec(raw=p.raw, name=p.name, source="git") for p in packages]
-        elif flag_version and len(packages) == 1 and not packages[0].version:
-            p = packages[0]
-            version = _extract_version(f"{p.name}:{flag_version}", eco)
-            # An inexact -v (`~> 7.1`) stays on raw, so it reads as a range, not a bare name.
-            packages = [PackageSpec(raw=p.raw if version else f"{p.raw}:{flag_version}",
-                                    name=p.name, source=p.source, version=version)]
+    if direct_source:
+        # With no name given (`cargo install --git URL`) the location is the
+        # package: an empty list would let the install run unchecked.
+        named = [(p.raw, p.name) for p in packages] or [(location, location)]
+        packages = [PackageSpec(raw=raw, name=name, source=direct_source) for raw, name in named]
+    elif flag_version and (eco == "cargo" or len(packages) == 1):
+        # cargo applies --version to every crate named; gem takes it for one only.
+        sep = "@" if eco == "cargo" else ":"
+        version = _extract_version(f"x{sep}{flag_version}", eco)
+        # An inexact -v (`~> 7.1`) stays on raw, so it reads as a range, not a bare name.
+        packages = [p if p.version else
+                    PackageSpec(raw=p.raw if version else f"{p.raw}{sep}{flag_version}",
+                                name=p.name, source=p.source, version=version)
+                    for p in packages]
 
     return InstallEvent(
         ecosystem=eco,

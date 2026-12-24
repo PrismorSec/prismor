@@ -169,6 +169,49 @@ def test_bundle_add_from_vcs_is_not_registry():
     assert [(p.name, p.source) for p in ev.packages] == [("mygem", "git")]
 
 
+@pytest.mark.parametrize("args, expected", [
+    # Without a crate name the URL or path is all there is to report: an empty
+    # list would run the install unchecked.
+    (["install", "--git", "https://github.com/x/y"], [("https://github.com/x/y", "git")]),
+    (["install", "--git=https://github.com/x/y"], [("https://github.com/x/y", "git")]),
+    (["add", "y", "--git", "https://github.com/x/y", "--branch", "main"], [("y", "git")]),
+    (["install", "--bin", "--git", "https://github.com/x/y", "y"], [("y", "git")]),
+    (["install", "--path", "crates/foo"], [("crates/foo", "local")]),
+    (["install", "--path=crates/foo"], [("crates/foo", "local")]),
+    (["add", "foo", "--path", "../foo"], [("foo", "local")]),
+])
+def test_cargo_git_and_path_are_reported_as_sources(args, expected):
+    ev = detect_install(["cargo", *args])
+    assert [(p.name, p.source) for p in ev.packages] == expected
+
+
+@pytest.mark.parametrize("args", [
+    ["add", "foo", "--registry", "corp"],
+    ["install", "--index", "corp", "foo"],
+    ["install", "--index=corp", "foo"],
+])
+def test_cargo_custom_registry(args):
+    ev = detect_install(["cargo", *args])
+    assert ev.custom_registry == "corp"
+    assert [p.name for p in ev.packages] == ["foo"]
+
+
+def test_cargo_config_value_is_not_skipped():
+    # `--config` can point crates.io somewhere else, so its value is still checked.
+    ev = detect_install(["cargo", "install", "foo", "--config", "source.crates-io.replace-with='x'"])
+    assert [p.name for p in ev.packages] == ["foo", "source.crates-io.replace-with='x'"]
+
+
+def test_cargo_install_version_flag_pins_every_crate():
+    ev = detect_install(["cargo", "install", "ripgrep", "--version", "13.0.0"])
+    assert [(p.name, p.version) for p in ev.packages] == [("ripgrep", "13.0.0")]
+    ev = detect_install(["cargo", "install", "a", "b", "--vers=1.0.0"])
+    assert [(p.name, p.version) for p in ev.packages] == [("a", "1.0.0"), ("b", "1.0.0")]
+    # A range stays on raw, so the scorer still sees that no exact version was asked for.
+    ev = detect_install(["cargo", "install", "ripgrep", "--version", "~13"])
+    assert [(p.raw, p.version) for p in ev.packages] == [("ripgrep@~13", "")]
+
+
 def test_bundle_install_is_not_a_package_install():
     assert detect_install(["bundle", "install"]) is None
 
