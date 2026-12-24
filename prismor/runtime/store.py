@@ -1674,6 +1674,7 @@ def _truncate(value: Any, max_length: int = 4000) -> str:
 
 _CATEGORY_MAP: Dict[str, str] = {
     "prompt_injection":        "prompt_injection",
+    "prompt_injection_semantic": "prompt_injection",  # the same finding, made by the judge
     "jailbreak":               "jailbreak_attempt",
     "remote_execution":        "tool_call_abuse",
     "privilege_escalation":    "tool_call_abuse",
@@ -2308,7 +2309,8 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
                 (f"-{hours} hours",),
             ):
                 sev = (row["severity"] or "low").lower()
-                severity_breakdown[sev] += row["cnt"]
+                # Any other word (info) counts as low, so the four add up to every match.
+                severity_breakdown[sev if sev in ("critical", "high", "medium") else "low"] += row["cnt"]
 
         except Exception:
             pass
@@ -2334,8 +2336,8 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             "passed": max(0, total - flagged),
         })
 
-    # ── Assemble threatsByCategory with all 6 keys always present ────────────
-    threats_out = {cat: threats_by_category.get(cat, 0) for cat in _DASH_CATEGORIES}
+    # ── Every category, plus the 6 usual ones at zero when absent ────────────
+    threats_out = {**dict.fromkeys(_DASH_CATEGORIES, 0), **threats_by_category}
 
     # ── Sort and trim ─────────────────────────────────────────────────────────
     top_patterns = sorted(patterns_acc.values(), key=lambda x: x["count"], reverse=True)[:20]
@@ -3053,7 +3055,8 @@ def get_findings_page(
     """Return a paginated, filtered list of findings across all registered workspaces,
     limited to the last ``since_hours`` when set (the dashboard's time window)."""
     severity_filter = severity.lower() if severity else ""
-    raw_cats = _REVERSE_CATEGORY_MAP.get(category, [category]) if category else []
+    # The name itself too: a rule can store a dashboard category as its own.
+    raw_cats = [*_REVERSE_CATEGORY_MAP.get(category, []), category] if category else []
     workspaces = _state_query_workspaces()
     rows: List[Dict[str, Any]] = []
 
