@@ -212,6 +212,72 @@ def test_cargo_install_version_flag_pins_every_crate():
     assert [(p.raw, p.version) for p in ev.packages] == [("ripgrep@~13", "")]
 
 
+@pytest.mark.parametrize("argv", [
+    # These change what code is fetched or run, so their value is not skipped.
+    ["go", "install", "-toolexec", "VALUE", "ex.com/x"],
+    ["go", "get", "-modfile", "VALUE", "ex.com/x"],
+    ["go", "install", "-overlay", "VALUE", "ex.com/x"],
+    ["npm", "install", "--globalconfig", "VALUE", "x"],
+    ["npm", "install", "--proxy", "VALUE", "x"],
+    ["npm", "install", "--script-shell", "VALUE", "x"],
+    ["pnpm", "add", "--pnpmfile", "VALUE", "x"],
+    ["yarn", "add", "--use-yarnrc", "VALUE", "x"],
+    ["bun", "add", "--config", "VALUE", "x"],
+])
+def test_values_that_change_the_code_are_still_checked(argv):
+    assert [p.name for p in detect_install(argv).packages] == ["VALUE", argv[-1]]
+
+
+@pytest.mark.parametrize("argv", [
+    # The second flag can be the value of the first, so the last word is checked.
+    ["npm", "install", "--script-shell", "--omit", "x"],
+    ["npm", "install", "--omit", "--omit", "x"],
+    ["npm", "install", "--save-prefix", "--script-shell", "--omit", "x"],
+    ["npm", "install", "--unlisted", "--registry", "x"],
+    ["npm", "install", "--no-cpu", "--omit", "x"],
+    ["pnpm", "add", "--allow-build", "--filter", "x"],
+    ["yarn", "add", "--use-yarnrc", "--cwd", "x"],
+    ["bun", "add", "--env-file", "--cwd", "x"],
+    ["go", "install", "-toolexec", "-tags", "x"],
+    # Everything after `--` is a package.
+    ["npm", "install", "--", "y", "--omit", "x"],
+])
+def test_word_after_two_flags_is_still_checked(argv):
+    assert detect_install(argv).packages[-1].name == "x"
+
+
+@pytest.mark.parametrize("args, raw", [
+    # npm picks the version: --tag for a bare name, --before for any name without
+    # an exact version. Neither is an exact version, even when it looks like one.
+    ("--tag beta x", "x@beta"),
+    ("x --tag=1.2.3", "x@1.2.3"),
+    ("--tag beta x@latest", "x@latest"),
+    ("--tag beta x@1.2.3", "x@1.2.3"),
+    ("--before 2024-01-01 x", "x@before 2024-01-01"),
+    ("--before=2024-01-01 x@latest", "x@before 2024-01-01"),
+    ("--before 2024-01-01 --tag latest x", "x@before 2024-01-01"),
+    ("--tag=latest --before=2024-01-01 x", "x@before 2024-01-01"),
+    ("--before 2024-01-01 x@1.2.3", "x@1.2.3"),
+])
+def test_npm_tag_and_before(args, raw):
+    (spec,) = detect_install(["npm", "install", *args.split()]).packages
+    exact = "x@1.2.3" in args.split()
+    assert (spec.raw, spec.name, spec.version) == (raw, "x", "1.2.3" if exact else "")
+
+
+@pytest.mark.parametrize("argv", [
+    ["npm", "install", "--reg", "https://r.example", "x"],
+    ["npm", "install", "--ignore-scripts", "--registry", "https://r.example", "x"],
+    ["pnpm", "add", "-D", "--registry", "https://r.example", "x"],
+    ["yarn", "add", "--exact", "--registry", "https://r.example", "x"],
+    ["bun", "add", "--dev", "--registry", "https://r.example", "x"],
+])
+def test_js_custom_registry(argv):
+    ev = detect_install(argv)
+    assert ev.custom_registry == "https://r.example"
+    assert [p.name for p in ev.packages] == ["x"]
+
+
 def test_bundle_install_is_not_a_package_install():
     assert detect_install(["bundle", "install"]) is None
 
