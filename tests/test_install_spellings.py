@@ -1,4 +1,4 @@
-"""Aliases, updates and run-once commands (npx, dlx, bunx) reach the install check."""
+"""Aliases, updates and run-once commands (npx, dlx, create, uvx) reach the install check."""
 from __future__ import annotations
 
 import gzip
@@ -28,6 +28,9 @@ def offline(tmp_path, monkeypatch):
 
     def registry(url, *a, **k):
         asked.append(url)
+        if "pypi.org" in url:
+            return {"info": {"version": "1.0.0"}, "releases": {
+                "1.0.0": [{"upload_time": "2015-01-01T00:00:00", "packagetype": "bdist_wheel"}]}}
         return {"dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": {}},
                 "maintainers": [{}, {}], "time": {"created": "2015-01-01T00:00:00Z", "1.0.0": "2015-01-01T00:00:00Z"}}
     monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
@@ -112,7 +115,7 @@ def test_an_install_run_through_npx_is_checked_too(command, expected):
 
 
 @pytest.mark.parametrize("command", [
-    "npx", "npx --version", "npx -c 'eslint .'", "npm exec", "npm run in foo", "npm run npx", "npm init", "npm ls foo",
+    "npx", "npx --version", "npx -c 'eslint .'", "npm exec", "npm run in foo", "npm run npx", "npm ls foo",
     "pnpm exec foo", "yarn exec foo", "yarn dlx", "bun run x", "bun upgrade", "corepack enable", "corepack", "corepack use pnpm@9",
     "npm update", "npm install-test", "pnpm update --latest", "pnpm up '@babel/*' '!webpack' 'types-*'",
     "yarn upgrade --scope @angular", "pnpm install --color=never", "pnpm install --link-workspace-packages=deep", "yarn upgrade --pattern types", "echo npx foo", "which npx",
@@ -302,3 +305,172 @@ def test_a_listed_version_is_refused_however_it_is_written(spec, tmp_path, offli
 
 def test_an_exact_version_with_a_prefix_is_an_exact_version(tmp_path, offline):
     assert not _decide("npm install foo@v1.0.0 bar@=1.0.0", tmp_path)[1]
+
+
+@pytest.mark.parametrize("command,fetched", [
+    # npm (lib/commands/init.js) and bun always add the prefix
+    ("npm init foo", "create-foo"), ("npm create foo@latest my-app -- --template x", "create-foo"),
+    ("npm create create-foo", "create-create-foo"), ("npm init @scope", "@scope/create"),
+    ("npm init @scope@1.2.3", "@scope/create"), ("npm init @scope/foo@next", "@scope/create-foo"),
+    *((f"npm {w} foo", "create-foo") for w in "ini inn inni innit cr cre crea creat create".split()),
+    ("npm -y init foo", "create-foo"), ("npm init -y foo", "create-foo"), ("npm init -w web foo", "create-foo"),
+    ("npm init --init-license MIT foo", "create-foo"), ("npm init --package bar foo", "create-foo"),
+    ("bun create foo my-app", "create-foo"), ("bun c foo", "create-foo"), ("bun create --bun foo x", "create-foo"),
+    ("bun create create-foo", "create-create-foo"), ("bun create @scope@2", "@scope/create"),
+    # pnpm keeps a prefix that is there
+    ("pnpm create foo", "create-foo"), ("pnpm create create-foo", "create-foo"),
+    ("pnpm create @scope/create-foo@1.0.0", "@scope/create-foo"), ("pnpm create @scope", "@scope/create"),
+    ("pnpm --package=foo create bar", "foo"), ("pn create foo", "create-foo"), ("corepack pnpm create foo", "create-foo"),
+    ("yarn create foo --template x", "create-foo"), ("yarn create @scope/foo", "@scope/create-foo"),
+    ("yarn create -p foo bar", "foo"), ("yarn create -q foo", "create-foo"),
+])
+def test_create_checks_the_package_it_downloads(command, fetched):
+    assert _names(command) == [fetched]
+
+
+def test_a_starter_that_can_be_read_two_ways_is_checked_as_both():
+    # yarn 1 adds the prefix again, later versions do not
+    assert _names("yarn create create-foo") == ["create-foo", "create-create-foo"]
+    assert _names("yarn create @scope/create@1") == ["@scope/create", "@scope/create-create"]
+    assert {"create-foo", "create-bar"} <= set(_names("pnpm create --allow-build bar foo"))
+    assert {"foo", "bar"} <= set(_names("pnpm dlx --allow-build bar foo"))
+    assert {"create-foo", "create-bar"} <= set(_names("bun create --cwd bar foo"))
+
+
+def test_the_version_of_a_starter_is_kept():
+    [spec] = detect_install(["npm", "create", "foo@1.2.3"]).packages
+    assert (spec.raw, spec.version) == ("create-foo@1.2.3", "1.2.3")
+    [spec] = detect_install(["npm", "init", "@scope@2.0.0"]).packages
+    assert (spec.raw, spec.version) == ("@scope/create@2.0.0", "2.0.0")
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("npm link foo", ["foo"]), ("npm ln foo @scope/bar", ["foo", "@scope/bar"]), ("npm lin --save foo", ["foo"]),
+    ("npm link foo@1.2.3", ["foo"]),
+    # a flag's value that looks like the subcommand
+    ("npm --prefix link install foo", ["foo"]), ("npm --message link install foo", ["foo"]),
+    ("npm --prefix create install foo", ["foo"]), ("npm --message init install foo", ["foo"]),
+    ("uv --directory run add foo", ["foo"]), ("uv --directory tool add foo", ["foo"]),
+])
+def test_link_and_flag_values(command, expected):
+    assert _names(command) == expected
+
+
+@pytest.mark.parametrize("command", [
+    "uvx foo", "uvx foo x.py --with bar", "uvx -q foo", "uvx --python 3.12 foo", "uvx -p 3.12 foo", "uvx -p3.12 foo",
+    "uvx --refresh foo", "uvx --index-url https://i.example foo", "uvx -- foo --help", "uvx --cache-dir /tmp/c foo",
+    "uvx 'foo[extra]>=1,<2'", "uvx foo@latest", "uvx foo@1.2", "uvx --from foo bar", "uvx --from=foo@1.0 bar",
+    "uvx --from 'foo[cli]' bar baz", "/opt/bin/uvx foo", "uv tool run foo", "uv -q tool run foo",
+    "uv --directory d tool run foo", "uv tool run --from foo bar", "uvx --with-editable . foo",
+    "uvx --with ./lib foo", "uvx --with-requirements r.txt foo", "uvx --config-file c.toml foo",
+    "pipx run foo", "pipx run foo --spec bar", "pipx run --spec foo bar", "pipx run --spec=foo bar",
+    "pipx run --python 3.12 foo", "pipx run -- foo", "pipx run --no-cache foo==1.2", "pipx -q run foo",
+    "uv run --with foo x.py", "uv run --with=foo -- pytest", "uv run -w foo python -m pytest", "uv run -wfoo x.py",
+    "uv run -qw foo x.py", "uv run --with 'foo>=1,<2' x.py", "uv run --with 'foo[a,b]' x.py", "uv -q run --with foo x",
+    "uv run --package web --extra dev --group test --with foo pytest", "uv run --with foo -m pytest",
+    "uv run --with foo --with-editable . --with dist/bar-1.0-py3-none-any.whl python - ",
+])
+def test_the_package_of_a_python_run_once_command_is_checked(command):
+    assert _names(command) == ["foo"]
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("uvx --with foo,bar baz", ["baz", "foo", "bar"]), ("uvx -w foo -w bar --from baz x", ["baz", "foo", "bar"]),
+    ("uv run --with foo --with 'bar[a,b]>=1,<2,baz' x.py", ["foo", "bar", "baz"]),
+    ("pipx run --with foo bar", ["bar", "foo"]), ("uvx --unknown-flag foo bar", ["bar", "foo"]),
+    # what the tool runs is a command of its own
+    ("uvx pip install foo", ["pip", "foo"]), ("uvx poetry@1.8.0 add foo", ["poetry", "foo"]),
+    ("uv run pip install foo", ["foo"]), ("uv run python -m pip install foo", ["foo"]),
+    ("uv run --with bar -m pip install foo", ["bar", "foo"]), ("uv run npx foo", ["foo"]),
+    ("pipx run uv add foo", ["uv", "foo"]), ("uvx python -m pip install foo", ["foo"]),
+])
+def test_every_package_of_a_python_run_once_command_is_checked(command, expected):
+    assert _names(command) == expected
+
+
+@pytest.mark.parametrize("command", [
+    "npm init", "npm init -y", "npm init --yes --scope @foo", "npm --prefix web init -y", "npm init -y -w packages/a",
+    "npm init --init-type module -y", "npm create", "npm link", "npm link --help", "yarn init foo", "yarn create", "pnpm init",
+    "pnpm link foo", "bun init foo", "bun create", "npm run create foo", "yarn run create foo", "pnpm run init foo",
+    "uvx", "uvx --version", "uvx python", "uvx python3.12 x.py", "uvx python@3.13 -c pass", "uv run pytest -q",
+    "uv run app.py --with foo", "uv run --extra dev pytest", "uv run python -m http.server", "uv run --package foo x",
+    "uv run --with-editable . python", "uvx --from . tool", "uvx ./tool", "uv tool list", "uv tool run --help",
+    "pipx list", "pipx run", "uv python install 3.12", "uv sync",
+])
+def test_commands_that_fetch_no_named_package(command):
+    assert [name for name in _names(command) if not name.startswith(".")] == []
+
+
+@pytest.mark.parametrize("command", [
+    "npm create @antv", "npm init @antv/app@latest", "yarn create @antv/app", "pnpm create @antv", "bun create @antv/app",
+    f"npm link {BAD}", f"npm ln foo {BAD}", f"uv run npx {BAD}", f"uvx --with foo npm install {BAD}",
+    "uvx guardrails-ai@0.10.1", "uvx --from guardrails-ai==0.10.1 x", "pipx run --spec mistralai==2.4.6 x",
+    "uv run --with foo,guardrails-ai==0.10.1 x.py",
+])
+def test_known_malware_is_blocked_for_the_other_commands_too(command, tmp_path, offline):
+    assert _decide(command, tmp_path)[0].blocking
+
+
+@pytest.mark.parametrize("command", [
+    "npm create {}", "yarn create {}", "pnpm create {}", "bun create {}", "npm link {}", "uvx {}", "uvx --from {} x",
+    "uvx --with {} x", "uv tool run {}", "uv run --with {} x.py", "pipx run {}", "pipx run --spec {} x",
+])
+def test_malware_that_only_osv_knows_is_refused(command, tmp_path, offline, monkeypatch):
+    listed = {"foo", "create-foo"}
+    monkeypatch.setattr("supplychain.scoring.engine.fetch_vulns", lambda name, eco, version: [
+        {"id": "MAL-1", "title": "t", "severity": "critical", "malicious": True}] if name in listed else [])
+    assert _decide(command.format("foo"), tmp_path)[0].blocking
+    assert not _decide(command.format("other"), tmp_path)[1]
+
+
+def test_the_version_uvx_runs_is_the_one_checked(tmp_path, offline, monkeypatch):
+    asked = []
+    monkeypatch.setattr("supplychain.scoring.engine.fetch_vulns", lambda *a: asked.append(a[2]) or [])
+    for spec in ("foo@0.9.1", "foo==0.9.1", "'foo[x]@v0.9.1'"):
+        assert not _decide(f"uvx {spec}", tmp_path)[1]
+    assert set(asked) == {"0.9.1"}
+
+
+@pytest.mark.parametrize("vulns", [None, [{"id": "CVE-1", "severity": "high", "title": "t"}]])
+@pytest.mark.parametrize("command", [
+    "npm create vite@latest", "npm init playwright", "yarn create next-app", "npm link my-lib", "uvx ruff check .",
+    "uvx --from build pyproject-build", "uv run --with 'pytest>=8' python -m pytest", "pipx run black .",
+])
+def test_an_everyday_command_only_warns_for_a_cve_or_a_failed_lookup(command, vulns, tmp_path, offline, monkeypatch):
+    monkeypatch.setattr("supplychain.scoring.engine.fetch_vulns", lambda *a, **k: vulns)
+    decision, found = _decide(command, tmp_path)
+    assert not decision.blocking and [f["action"] for f in found] == ["warn"]
+
+
+@pytest.mark.parametrize("command", ["npm link my-private-lib", "npm create my-private-lib", "uvx my-private-tool"])
+def test_a_name_the_registry_does_not_have_only_warns(command, tmp_path, offline, monkeypatch):
+    monkeypatch.setattr("supplychain.ecosystems.metadata._http_get", lambda *a, not_found=None, **k: not_found)
+    decision, found = _decide(command, tmp_path)
+    assert not decision.blocking and [f["action"] for f in found] == ["warn"]
+
+
+@pytest.mark.parametrize("command", [
+    "npm create user/repo", "npm init git+https://h.example/r.git", "npm create foo@npm:bar@1.0.0", "bun create user/repo",
+    "bun create https://github.com/user/repo", "bun create github.com/user/repo", "npm link user/repo",
+    "npm link https://h.example/x.tgz", "uvx git+https://h.example/r", "uvx --from git+https://h.example/r tool",
+    "uvx https://h.example/x-1.0-py3-none-any.whl", "uvx --from 'foo @ https://h.example/x.whl' foo",
+    "uvx --with git+ssh://git@h.example/r tool", "uv run --with git+https://h.example/r x.py",
+    "uv run --with-editable git+https://h.example/r x.py", "pipx run --spec git+https://h.example/r tool",
+    "pipx run https://h.example/x.py",
+])
+def test_code_from_outside_the_registry_is_refused_for_create_and_uvx_too(command, tmp_path, offline):
+    assert _decide(command, tmp_path)[0].blocking
+
+
+def test_the_dependency_view_leaves_out_what_is_only_run():
+    from prismor.runtime.store import _installed_packages
+
+    assert _installed_packages("npm create foo; npm link foo; uvx foo; uv run --with foo x; uv add bar") == [("uv", "bar", "")]
+
+
+@pytest.mark.parametrize("argv,blocked", [
+    (["npm", "create", "@antv"], True), (["npm", "link", BAD], True), (["uvx", "git+https://h.example/r"], True),
+    (["uvx", "ruff", "check"], False), (["pipx", "run", "black"], False), (["npm", "create", "vite@latest"], False),
+])
+def test_the_wrapper_checks_create_and_uvx(argv, blocked, monkeypatch, tmp_path, offline):
+    test_the_wrapper_checks_the_same_commands(argv, blocked, monkeypatch, tmp_path, offline)

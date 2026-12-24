@@ -1,6 +1,7 @@
 """Install command parser — turns argv into a structured InstallEvent.
 
-Supports: npm, pnpm, yarn, bun (npx, bunx and dlx included), pip, pip3, uv, poetry, cargo, go,
+Supports: npm, pnpm, yarn, bun (npx, bunx, dlx and create included), pip, pip3,
+uv (uvx and `uv run --with` included), pipx, poetry, cargo, go,
 gem / bundle add (RubyGems), composer require (Packagist) and
 mvn dependency:get (Maven). Gradle has no "add a dependency" command --
 those land via build-file edits -- so it is not an install command here.
@@ -11,7 +12,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 
 @dataclass
@@ -28,7 +29,9 @@ class InstallEvent:
     argv: List[str]           # original full argv passed to immunity
     packages: List[PackageSpec]
     custom_registry: Optional[str] = None
-    run_once: bool = False     # npx, dlx, bunx: downloaded for one command, not added to a project
+    # npx, dlx, create, uvx: downloaded for one command, not added to a project.
+    # `npm link` too: most often it links a folder, and it downloads only what is missing.
+    run_once: bool = False
     local_first: bool = False  # run_once, and a copy the project already has is used instead
 
 
@@ -75,6 +78,9 @@ _UPDATE_MAP: Dict[tuple, str] = {
     ("bun", "update"): "bun", ("bun", "up"): "bun",
 }
 _INSTALL_MAP.update(_UPDATE_MAP)
+# `npm link NAME` installs NAME globally when it is not there yet (lib/commands/link.js).
+_LINK_MAP: Dict[tuple, str] = {("npm", word): "npm" for word in ("link", "lin", "ln")}
+_INSTALL_MAP.update(_LINK_MAP)
 # `pnpm update "@babel/*" "!webpack"` and a bare scope select dependencies the
 # project already has. None of them can be the name of a package.
 _UPDATE_PATTERN_RE = re.compile(r"!|@?[^@]*\*|@[^/]*/?$")
@@ -93,12 +99,47 @@ _RUN_ONCE: Dict[tuple, tuple] = {
     ("pnpx", ""): ("pnpm", ("--package",)), ("pnpm", "dlx"): ("pnpm", ("--package",)),
     ("yarn", "dlx"): ("yarn", ("-p", "--package")),
     ("bunx", ""): ("bun", ("-p", "--package")), ("bun", "x"): ("bun", ("-p", "--package")),
+    # uvx is `uv tool run`, and _canonical_argv writes pipx as pip. `uv run`
+    # takes packages from --with only.
+    ("uv pip", "run"): ("uv", ("--from",)), ("uv", "run"): ("uv", ()), ("pip", "run"): ("pip", ("--spec",)),
 }
+# `npm create foo` runs the package create-foo; see _starter_packages.
+_CREATE: Dict[tuple, tuple] = {
+    **{("npm", word): ("npm", ("--package",)) for word in "init ini inn inni innit create creat crea cre cr".split()},
+    ("pnpm", "create"): ("pnpm", ("--package",)), ("yarn", "create"): ("yarn", ("-p", "--package")),
+    ("bun", "create"): ("bun", ()), ("bun", "c"): ("bun", ()),
+}
+_RUN_ONCE.update(_CREATE)
 # Flags that take a value but are not in _ECO_VALUE_FLAGS: the value is checked
 # as a package, and so is the word that names the tool.
 _RUN_ONCE_CHECKED_FLAGS = frozenset((
     "--script-shell --shell --globalconfig --proxy --https-proxy --node-options --git --node-gyp --ca --cafile "
-    "--cert --key --before --tag --env-file").split())
+    "--cert --key --before --tag --env-file --allow-build --init-module").split())
+
+# uv's and pipx's own flags, for the commands that run a tool once.
+_PY_VALUE_FLAGS = frozenset((
+    "--from --spec --with -w --with-editable --with-requirements --constraints --constraint -c --build-constraints "
+    "--build-constraint -b --overrides --override --env-file --python-platform --index --default-index --index-url -i "
+    "--extra-index-url --find-links -f --index-strategy --keyring-provider --upgrade-package -P --resolution "
+    "--prerelease --fork-strategy --exclude-newer --exclude-newer-package --reinstall-package --link-mode "
+    "--config-setting --config-settings -C --config-setting-package --config-settings-package "
+    "--no-build-isolation-package --no-build-package --no-binary-package --no-sources-package --no-editable-package "
+    "--cache-dir --refresh-package --python -p --python-preference --python-fetch --color --allow-insecure-host "
+    "--trusted-host --directory --project --config-file --preview-features --preview-feature --torch-backend "
+    "--tls-ca-store --variants-target --max-recursion-depth --extra --no-extra --group --no-group --only-group "
+    "--package --pip-args --python-args --backend --cooldown").split())
+# Every other flag may be one that takes a value.
+_PY_SWITCHES = frozenset((
+    "--isolated --upgrade -U --reinstall --force-reinstall --compile-bytecode --compile --refresh --managed-python "
+    "--quiet -q --verbose -v --native-tls --system-certs --offline --preview --help -h --version -V --all-extras "
+    "--all-groups --module -m --only-dev --dev --exact --inexact --active --locked --frozen --script -s --gui-script "
+    "--all-packages --lfs --pre --show-settings --show-resolution --editable -e --path --pypackages "
+    "--system-site-packages --fetch-missing-python --skip-maintenance --global -n --no-cache --no-env-file --no-index "
+    "--no-build --no-binary --no-build-isolation --no-sources --no-progress --no-python-downloads --no-config "
+    "--no-project --no-default-groups --no-sync --no-installer-metadata --no-color --no-path-check").split())
+_PY_INDEX_FLAGS = frozenset(("--index", "--default-index", "--index-url", "--extra-index-url", "-i"))
+# `-wfoo`, `-w=foo` or `-qw foo`: a short flag that takes a value, after switches.
+_PY_SHORT_FLAG_RE = re.compile(r"-[^-wcbifPCp]*([wcbifPCp])=?(.*)", re.DOTALL)
 
 # First words that only lead to the real subcommand: `yarn global add`.
 _SUBGROUPS: Dict[tuple, str] = {
@@ -135,7 +176,8 @@ _ECO_VALUE_FLAGS: Dict[str, frozenset] = {
         "--workspace -w --prefix -C --userconfig --omit --include --only --also --cache --cache-min --cache-max "
         "--cpu --os --libc --save-prefix --install-strategy --loglevel --location -L --otp --audit-level --depth "
         "--fetch-retries --fetch-retry-factor --fetch-retry-maxtimeout --fetch-retry-mintimeout "
-        "--maxsockets --lockfile-version --logs-max --noproxy --scope").split()),
+        "--maxsockets --lockfile-version --logs-max --noproxy --scope --init-author-email --init-author-name "
+        "--init-author-url --init-license --init-version --init-type").split()),
     "pnpm": frozenset((
         "--filter -F --filter-prod --dir -C --prefix --lockfile-dir --modules-dir --virtual-store-dir --store-dir "
         "--cache-dir --global-dir --global-bin-dir --cpu --os --libc --save-prefix --save-catalog-name --loglevel "
@@ -164,6 +206,7 @@ _KNOWN_VALUES: Dict[str, str] = {
     "--install-strategy": "hoisted|nested|shallow|linked", "--linker": "hoisted|isolated",
     "--location": "global|user|project", "-L": "global|user|project", "--lockfile-version": "[1-3]",
     "--concurrent-scripts": r"\d+", "--network-concurrency": r"\d+", "--minimum-release-age": r"\d+",
+    "--init-type": "commonjs|module",
 }
 
 # Flags that never take a following flag as their value. After any other flag, a
@@ -250,8 +293,8 @@ _PIP_VALUE_FLAGS = frozenset({
 })
 
 
-# npm, pnpm, yarn and bun fetch `user/repo` from GitHub.
-_GITHUB_SHORTHAND_RE = re.compile(r"[\w-][\w.-]*/[\w.-]+(#.*)?")
+# npm, pnpm, yarn and bun fetch `user/repo` from GitHub, and so do they with the host in front.
+_GITHUB_SHORTHAND_RE = re.compile(r"((https?://)?github\.com/)?[\w-][\w.-]*/[\w.-]+(#.*)?")
 
 
 def _classify_source(raw: str) -> str:
@@ -374,6 +417,8 @@ def _canonical_argv(argv: List[str]) -> List[str]:
             return _canonical_argv(module)
     if _PIP_RE.match(binary):
         return ["pip", *argv[1:]]
+    if binary == "uvx":
+        return ["uv", "tool", "run", *argv[1:]]
     return [_BINARY_ALIASES.get(binary, binary), *argv[1:]]
 
 
@@ -408,17 +453,19 @@ def _find_install(binary: str, args: List[str]) -> Optional[tuple]:
     maybe_value = False
     for i, arg in enumerate(args):
         word = arg.lower()
+        # `npm --prefix x install foo`: here `x` is a folder, not `npm x`.
+        is_value = maybe_value and _takes_value(binary, flags[-1][:-1], (args[j] for j in range(i + 1, len(args))))
         if arg.startswith("+"):  # cargo's toolchain
             maybe_value = False
         elif arg.startswith("-"):
             # "=" closes the flag, so it cannot swallow the first package later.
             flags.append(arg if "=" in arg else f"{arg}=")
             maybe_value = "=" not in arg
-        elif (binary, word) in _INSTALL_MAP:
+        elif (binary, word) in _INSTALL_MAP and not (is_value and (binary, word) in _LINK_MAP):
             return (binary, word), flags + args[i + 1:]
-        elif (binary, word) in _RUN_ONCE and not (maybe_value and _takes_value(binary, flags[-1][:-1])):
+        elif (binary, word) in _RUN_ONCE and not is_value:
             return (binary, word), flags + args[i + 1:]
-        elif (binary, word) in _SUBGROUPS:
+        elif (binary, word) in _SUBGROUPS and not is_value:
             binary, maybe_value = _SUBGROUPS[(binary, word)], False
         elif (binary, word) == ("yarn", "workspace"):
             flags.append("--workspace=")
@@ -431,9 +478,15 @@ def _find_install(binary: str, args: List[str]) -> Optional[tuple]:
     return None
 
 
-def _takes_value(binary: str, flag: str) -> bool:
-    """`npm --prefix x install foo`: here `x` is a folder, not `npm x`."""
-    return flag in _ECO_VALUE_FLAGS[binary] or flag in _RUN_ONCE_CHECKED_FLAGS or flag in _REGISTRY_FLAGS
+def _takes_value(binary: str, flag: str, after: Iterable[str] = ()) -> bool:
+    """True when the word after ``flag`` is its value. ``after`` is what follows
+    that word: behind a flag nobody knows, `x install foo` installs foo."""
+    known = _ECO_VALUE_FLAGS.get(binary, _PY_VALUE_FLAGS)
+    if flag in known or flag in _RUN_ONCE_CHECKED_FLAGS or flag in _REGISTRY_FLAGS:
+        return True
+    following = next((word.lower() for word in after if not word.startswith("-")), "")
+    return ((binary, following) in _INSTALL_MAP and (binary, following) not in _LINK_MAP
+            and not _is_switch(flag, _SWITCHES.get(binary, _PY_SWITCHES)))
 
 
 def _is_switch(flag: str, switches: frozenset) -> bool:
@@ -472,8 +525,82 @@ def _to_spec(raw: str, eco: str) -> PackageSpec:
     return PackageSpec(raw=raw, name=_normalize_name(raw, eco), source=source, version=_extract_version(raw, eco))
 
 
+def _starter_packages(word: str, eco: str) -> List[str]:
+    """The package `create WORD` downloads: create-foo for foo, @scope/create for
+    @scope and @scope/create-foo for @scope/foo. Each tool has its own rule for a
+    name that has the prefix already, and yarn's changed after version 1."""
+    match = re.fullmatch(r"(@[^/@:]+(?:/|(?=@|$)))?([^/@:]*)(@.*)?", word)
+    if not match or _classify_source(word) != "registry":
+        return [word]  # a folder, a git host or a URL
+    scope, name, version = match[1] or "", match[2], match[3] or ""
+    if scope and not name:
+        return [f"{scope.rstrip('/')}/create{version}"]
+    prefixed = f"{scope}create-{name}{version}"
+    if eco == "pnpm" and name.startswith("create-"):
+        return [word]
+    if eco == "yarn" and re.match("create(-|$)", name):
+        return [word, prefixed]
+    return [prefixed]
+
+
+def _python_requirement(word: str) -> str:
+    """uvx takes `foo@1.2` for foo==1.2, and `foo@latest`."""
+    match = re.fullmatch(r"([\w.-]+(?:\[[^\]]*\])?)@(?:latest|v?(\d[\w.]*))", word)
+    return word if not match else match[1] + (f"=={match[2]}" if match[2] else "")
+
+
+def _parse_python_run_once(argv: List[str], key: tuple, rest: List[str]) -> tuple:
+    """_parse_run_once for `uvx`, `uv tool run`, `uv run --with` and `pipx run`."""
+    eco, package_flags = _RUN_ONCE[key]
+    named: List[str] = []
+    extra: List[str] = []  # --with adds to the tool's package, --from replaces it
+    maybe: List[str] = []  # the word after an unknown flag: its value, or the tool
+    command: List[str] = []
+    registry: Optional[str] = None
+    unsure = False
+    i = 0
+    while i < len(rest):
+        word = rest[i]
+        i += 1
+        if word == "--":
+            command = rest[i:]
+            break
+        if word == "-" or not word.startswith("-"):
+            if unsure:
+                maybe.append(word)
+                unsure = False
+                continue
+            command = rest[i - 1:]
+            break
+        short = _PY_SHORT_FLAG_RE.fullmatch(word)
+        flag, eq, value = (f"-{short[1]}", short[2], short[2]) if short else word.partition("=")
+        unsure = not eq and not _is_switch(flag, _PY_SWITCHES)
+        if flag not in _PY_VALUE_FLAGS:
+            continue
+        if not eq:
+            value = rest[i] if i < len(rest) else ""
+            i += 1
+        unsure = False
+        if flag in package_flags:
+            named = [value]
+        elif flag in ("--with", "-w", "--with-editable"):
+            # uv splits at a comma, but not in "foo[a,b]" or "foo>=1,<2".
+            words = re.findall(r"(?:\[[^\]]*(?:\]|$)|,(?=\s*[!=<>~])|[^,\[])+", value)
+            extra += [w.strip() for w in words if flag != "--with-editable" or ":" in w]
+        elif flag in _PY_INDEX_FLAGS:
+            registry = value
+    if key != ("uv", "run"):  # its command is a file or a tool that is there already
+        # uvx runs the interpreter itself for `python` and `python3.12`.
+        tool = [w for w in named or command[:1] if eco != "uv" or not re.fullmatch(r"python(@?\d[\d.]*)?", w.lower())]
+        extra = [*tool, *extra, *maybe]
+        command = [re.split(r"[@=<>~!\[ ]", word)[0] for word in command[:1]] + command[1:]
+    packages = [_to_spec(_python_requirement(word), eco) for word in dict.fromkeys(extra)
+                if word and not re.match(r"[\w.~+-]*/", word)]  # a path, nothing to look up
+    return InstallEvent(ecosystem=eco, argv=argv, packages=packages, custom_registry=registry, run_once=True), command
+
+
 def _parse_run_once(argv: List[str]) -> Optional[tuple]:
-    """``(InstallEvent, command it runs)`` for `npx`, `npm exec`, `bunx` or `dlx`, else None.
+    """``(InstallEvent, command it runs)`` for `npx`, `npm exec`, `bunx`, `dlx`, `create` or `uvx`, else None.
 
     Words after the tool's name are the tool's own arguments.
     """
@@ -485,6 +612,9 @@ def _parse_run_once(argv: List[str]) -> Optional[tuple]:
     if key not in _RUN_ONCE:
         return None
     eco, package_flags = _RUN_ONCE[key]
+    if eco not in _SWITCHES:
+        return _parse_python_run_once(argv, key, rest)
+    creates = key in _CREATE
     named: List[str] = []
     maybe: List[str] = []  # words that may be the tool or a flag's value
     command: List[str] = []
@@ -522,6 +652,8 @@ def _parse_run_once(argv: List[str]) -> Optional[tuple]:
             i += 1
             if eco in ("npm", "bun") and flag in _KNOWN_VALUES:
                 checked = checked or not re.fullmatch(_KNOWN_VALUES[flag], value)
+            # `bun create` takes the first word for the starter, a flag's value too.
+            checked = checked or (creates and eco == "bun")
         if flag in package_flags:
             named.append(value)
         elif flag in _REGISTRY_FLAGS:
@@ -531,6 +663,12 @@ def _parse_run_once(argv: List[str]) -> Optional[tuple]:
         unsure = npx_guesses = False
     if was_unsure:
         maybe += command[:1]
+    if creates:
+        maybe = [name for word in maybe if word for name in _starter_packages(word, eco)]
+        # npm reads --package here but does not use it.
+        named = [word for word in named if word and eco != "npm"] or [
+            name for word in command[:1] if word for name in _starter_packages(word, eco)]
+        command = []  # the words are the starter's arguments
     named = [word for word in named if word]
     packages = [_to_spec(word, eco) for word in dict.fromkeys([*(named or command[:1]), *maybe]) if word]
     local_first = eco in ("npm", "bun") and not named and not elsewhere and len(packages) == 1
@@ -693,6 +831,7 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
         argv=argv,
         packages=packages,
         custom_registry=custom_registry,
+        run_once=subcommand in _LINK_MAP,
     )
 
 

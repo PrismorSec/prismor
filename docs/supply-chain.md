@@ -146,7 +146,7 @@ manifest edit. Not yet: transitive dependencies before install, and bare
 `npm install` / `pip install -r requirements.txt`, which install from the
 manifest or lockfile.
 
-### Tools run once: `npx`, `dlx`, `bunx`
+### Tools run once: `npx`, `dlx`, `bunx`, `create`, `uvx`
 
 Only the tool's package is checked, not the words after it. If the project
 already has the tool, `npx` and `bunx` run that copy, so nothing is looked up.
@@ -155,18 +155,30 @@ vulnerability, an open version (`npx eslint@8`) or an unreachable OSV gives a
 warning, so `npx tsc` still works when a lookup fails. Known malware, code from
 git or a URL, and a score of 60 or more are blocked.
 
+The same rules apply to:
+
+- **`npm create foo`** and the same command in yarn, pnpm and bun. The package
+  checked is the one the tool downloads: `create-foo`, or `@scope/create` for
+  `@scope`. `npm init -y` downloads nothing and is not checked.
+- **`npm link foo`**, which installs `foo` when it is not linked yet.
+- **`uvx`, `uv tool run`, `pipx run` and `uv run --with`**, including the
+  packages added with `--with`.
+
+A command started this way is checked too: `uv run pip install foo` is checked
+like `pip install foo`.
+
 ---
 
 ## Supported Ecosystems
 
 | Ecosystem | Commands intercepted |
 |---|---|
-| npm | `npm install` and its aliases (`npm i`, `npm add`, …), `npm update <pkg>`, `npx`, `npm exec` |
-| pnpm | `pnpm install`, `pnpm add`, `pnpm i`, `pnpm update <pkg>`, `pnpm dlx`, `pnpx` |
-| yarn | `yarn add`, `yarn upgrade <pkg>`, `yarn up <pkg>`, `yarn dlx` |
-| bun | `bun add`, `bun install`, `bun update <pkg>`, `bunx`, `bun x` |
-| pip | `pip install`, `pip3 install`, `python -m pip install`, `pipx install` |
-| uv | `uv add`, `uv pip install` |
+| npm | `npm install` and its aliases (`npm i`, `npm add`, …), `npm update <pkg>`, `npx`, `npm exec`, `npm create <name>`, `npm link <pkg>` |
+| pnpm | `pnpm install`, `pnpm add`, `pnpm i`, `pnpm update <pkg>`, `pnpm dlx`, `pnpx`, `pnpm create <name>` |
+| yarn | `yarn add`, `yarn upgrade <pkg>`, `yarn up <pkg>`, `yarn dlx`, `yarn create <name>` |
+| bun | `bun add`, `bun install`, `bun update <pkg>`, `bunx`, `bun x`, `bun create <name>` |
+| pip | `pip install`, `pip3 install`, `python -m pip install`, `pipx install`, `pipx run` |
+| uv | `uv add`, `uv pip install`, `uv tool install`, `uvx`, `uv tool run`, `uv run --with <pkg>` |
 | poetry | `poetry add` |
 | cargo | `cargo add`, `cargo install` |
 | go | `go get`, `go install` |
