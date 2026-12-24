@@ -1172,6 +1172,7 @@ def initialize_database(workspace: Path) -> Path:
             CREATE INDEX IF NOT EXISTS idx_sc_session ON supply_chain_events(session_id);
             CREATE INDEX IF NOT EXISTS idx_token_usage_ts ON token_usage(ts DESC);
             CREATE INDEX IF NOT EXISTS idx_token_usage_workspace ON token_usage(workspace_path);
+            CREATE INDEX IF NOT EXISTS idx_token_usage_session_id ON token_usage(session_id);
             CREATE INDEX IF NOT EXISTS idx_tool_output_size_ts ON tool_output_size(ts DESC);
             CREATE INDEX IF NOT EXISTS idx_tool_output_size_workspace ON tool_output_size(workspace_path);
             """
