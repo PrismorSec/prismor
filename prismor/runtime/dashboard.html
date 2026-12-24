@@ -10266,18 +10266,21 @@ document.getElementById('globalDays').addEventListener('change',function(){
   document.getElementById('hintActivity').textContent = document.getElementById('hintSupply').textContent = 'last ' + (windowDays() === 1 ? '24 hours' : windowDays() + ' days');
   document.getElementById('ccCap').textContent = '';
   const open = id => document.getElementById(id)?.classList.contains('active');
+  // Same order as at start-up: the headline first, the heavy tables after it.
+  let first;
+  const after = load => () => { const seq = _winSeq, go = () => seq === _winSeq && load(); return first.then(go, go); };
   const parts = [
-    [loadStats, ['ringPct', 'kpiToolCalls', 'kpiFindings', 'kpiDangerous', 'attnTitle', 'attnList', 'donutChart', 'agentBar', 'toolBar', 'mcpBar', 'usersContainer', 'patternsBody']],
+    [() => first = loadStats(), ['ringPct', 'kpiToolCalls', 'kpiFindings', 'kpiDangerous', 'attnTitle', 'attnList', 'donutChart', 'agentBar', 'toolBar', 'mcpBar', 'usersContainer', 'patternsBody']],
     [loadSessions, ['ovSessBody', 'sessBody']],
     [loadSessionControl, ['sessCtrlBody']],
-    [loadTokens, ['tokCard']],
-    [loadNetworkCalls, ['netBody']],
+    [after(loadTokens), ['tokCard']],
+    [after(loadNetworkCalls), ['netBody']],
     [loadSupplyChain, ['scAllowed', 'scWarned', 'scBlocked', 'scChecked', 'scEcoBar', 'scBlocksBody', 'scSessionsBody']],
-    [loadFindings, ['findBody']],
-    [loadEvents, ['evtContainer']],
-    [loadFriction, ['frictionOut', 'stopsOut']],
+    [after(loadFindings), ['findBody']],
+    [after(loadEvents), ['evtContainer']],
+    [after(loadFriction), ['frictionOut', 'stopsOut']],
     [loadAgents, ['agentsBody']],
-    [() => ensureAllSessions(true), []],
+    [after(() => ensureAllSessions(true)), []],
   ];
   if (open('page-files')) parts.push([loadFiles, ['filesList']]);
   if (open('page-logs')) { _logs.page = 1; parts.push([loadLogs, ['logsBody']]); }

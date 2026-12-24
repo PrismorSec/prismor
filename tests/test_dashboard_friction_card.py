@@ -19,7 +19,7 @@ const late = Object.assign(new Error('took too long'), { name: 'AbortError' }), 
   { command: 'npm test', sessions: 2, failures: 3, error: 'no module', agentsMd: '- x' }] };
 const run = async (...answers) => {
   let n = 0; out.innerHTML = '';
-  global.apiFetch = async () => { const a = answers[n++]; if (a instanceof Error) throw a; return a; };
+  global.winFetch = async () => { const a = answers[n++]; if (a instanceof Error) throw a; return a; };
   await loadFriction(); return n;
 };
 (async () => {
