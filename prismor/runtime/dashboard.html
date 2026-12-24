@@ -9944,6 +9944,20 @@ function renderAttention(k){
       .catch(()=>{ _attn.ext = {review:0, failed:true}; renderAttention(k); });
   }
 }
+async function loadTopMcp(){
+  const cap=document.getElementById('mcpCap');
+  try{
+    const data=await winFetch('/api/top-mcp?days='+windowDays()), mcp=data.items||[];
+    cap.textContent='newest 20,000 calls in this window'; cap.hidden=!data.capped;
+    mcpBarChart.data.labels=mcp.map(m=>m.name); mcpBarChart.data.datasets[0].data=mcp.map(m=>m.calls); mcpBarChart.data.datasets[1].data=mcp.map(m=>m.blocked); mcpBarChart.update();
+  }catch(e){ 
+    if(e.stale) return;
+    console.error('[prismor] top mcp:',e);
+    // Bars from the last window must not stand under this one's dates.
+    mcpBarChart.data.labels=[]; mcpBarChart.data.datasets.forEach(d=>d.data=[]); mcpBarChart.update();
+    cap.textContent='Could not load: '+e.message; cap.hidden=false;
+  }
+}
 async function loadStats(){
   try{
     const days=document.getElementById('globalDays').value;
@@ -10014,9 +10028,6 @@ async function loadStats(){
     agentBarChart.data.labels=ab.map(a=>a.agent); agentBarChart.data.datasets[0].data=ab.map(a=>a.blocked); agentBarChart.update();
     const tb=data.toolCallBreakdown||[];
     toolBarChart.data.labels=tb.map(t=>t.tool); toolBarChart.data.datasets[0].data=tb.map(t=>t.count); toolBarChart.update();
-    const mcp=data.topMcpAndSkills||[];
-    document.getElementById('mcpCap').hidden=!data.topMcpAndSkillsCapped;
-    mcpBarChart.data.labels=mcp.map(m=>m.name); mcpBarChart.data.datasets[0].data=mcp.map(m=>m.calls); mcpBarChart.data.datasets[1].data=mcp.map(m=>m.blocked); mcpBarChart.update();
     const sessions=data.topSessionsByBlocks||[];
     const maxBlocked=sessions.length>0?sessions[0].blocked:1;
     document.getElementById('usersContainer').innerHTML=sessions.length ? sessions.map((u,i)=>{
@@ -10295,9 +10306,10 @@ document.getElementById('globalDays').addEventListener('change',function(){
   let first;
   const after = load => () => { const seq = _winSeq, go = () => seq === _winSeq && load(); return first.then(go, go); };
   const parts = [
-    [() => first = loadStats(), ['ringPct', 'kpiToolCalls', 'kpiFindings', 'kpiDangerous', 'attnTitle', 'attnList', 'donutChart', 'agentBar', 'toolBar', 'mcpBar', 'usersContainer', 'patternsBody']],
+    [() => first = loadStats(), ['ringPct', 'kpiToolCalls', 'kpiFindings', 'kpiDangerous', 'attnTitle', 'attnList', 'donutChart', 'agentBar', 'toolBar', 'usersContainer', 'patternsBody']],
     [loadSessions, ['ovSessBody', 'sessBody']],
     [loadSessionControl, ['sessCtrlBody']],
+    [after(loadTopMcp), ['mcpBar']],
     [after(loadTokens), ['tokCard']],
     [after(loadNetworkCalls), ['netBody']],
     [loadSupplyChain, ['scAllowed', 'scWarned', 'scBlocked', 'scChecked', 'scEcoBar', 'scBlocksBody', 'scSessionsBody']],
@@ -11803,6 +11815,7 @@ const _bootTasks = [
   _afterStats(() => loadEvents()),
   loadSupplyChain(),
   _afterStats(() => loadNetworkCalls()),
+  _afterStats(() => loadTopMcp()),
   _afterStats(() => loadTokens()),
   loadAgents(),
   loadWorkspaces()
@@ -12142,7 +12155,7 @@ setInterval(() => {
   const pg = document.querySelector('.page.active')?.id || '';
   loadStats();
   if (pg === 'page-overview') {
-    loadSessions(); loadSupplyChain(); loadNetworkCalls(); loadTokens();
+    loadSessions(); loadSupplyChain(); loadNetworkCalls(); loadTopMcp(); loadTokens();
     if (findState.page===1 && !findState.agent && !findState.severity && !findState.category && !findState.q) loadFindings();
     if (evtState.page===1 && !evtState.verdict && !evtState.agent && !evtState.rule) loadEvents();
   }

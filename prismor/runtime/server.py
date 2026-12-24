@@ -11,6 +11,7 @@ Read endpoints:
     GET /                  → self-hosted HTML dashboard
     GET /health            → {"status": "ok", "ts": "<iso>"}
     GET /api/stats         → aggregate stats for charts/KPIs
+    GET /api/top-mcp       → busiest MCP servers and skills (?days)
     GET /api/sessions      → paginated sessions  (?page&limit&sort&dir)
     GET /api/findings      → paginated findings  (?page&limit&agent&severity&category&q)
     GET /api/events        → paginated events    (?page&limit&verdict&agent&rule)
@@ -74,6 +75,7 @@ from prismor.runtime.store import (
     get_dependency_usage,
     get_hook_stats,
     get_network_calls,
+    get_top_mcp_and_skills,
     get_findings_page,
     get_events_page,
     get_supply_chain_stats,
@@ -1149,6 +1151,13 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             self._send_json(data)
             return
 
+        if path == "/api/top-mcp":
+            try:
+                self._send_json(get_top_mcp_and_skills(hours=max(1, qint("days", 7)) * 24))
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
+            return
+
         if path == "/api/network-calls":
             try:
                 days = max(1, qint("days", 7))
@@ -1915,9 +1924,9 @@ def _warm_dashboard_reads() -> None:
     """Pay the one-off costs before anyone opens a page: the read index, the
     parse of recent shell commands the Files page lists, and a price refresh
     (hooks never fetch prices, so nothing else keeps the cache current)."""
-    from prismor.runtime import devlog, pricing
+    from prismor.runtime import devlog, event_facts, pricing
     from prismor.runtime.store import ensure_read_indexes
-    for step in (ensure_read_indexes, devlog._shell_writes, lambda: pricing.price_for("", fetch=True)):
+    for step in (ensure_read_indexes, event_facts.warm, devlog._shell_writes, lambda: pricing.price_for("", fetch=True)):
         try:
             step()
         except Exception:
