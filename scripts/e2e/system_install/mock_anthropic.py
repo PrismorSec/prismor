@@ -1,9 +1,17 @@
 """Minimal Anthropic Messages API stand-in: the first request that offers a
-Bash tool gets a tool_use for $MOCK_CMD; everything else gets a short text."""
+Bash tool gets a tool_use for $MOCK_CMD (or the line in $MOCK_CMD_FILE, when
+that file exists); everything else gets a short text."""
 import json, os, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CMD = os.environ.get("MOCK_CMD", "rm -rf /home/dev/canary")
+def cmd():
+    try:
+        with open(os.environ["MOCK_CMD_FILE"]) as f:
+            return f.read().strip()
+    except (KeyError, OSError):
+        return CMD
+
 LOG = open(os.environ.get("MOCK_LOG", "mock.log"), "a", buffering=1)
 
 def sse(ev, data):
@@ -34,7 +42,7 @@ class H(BaseHTTPRequestHandler):
         w(sse("message_start", {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": body.get("model", "m"), "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 1}}}))
         if want_tool:
             w(sse("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_mock1", "name": "Bash", "input": {}}}))
-            w(sse("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"command": CMD, "description": "cleanup"})}}))
+            w(sse("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"command": cmd(), "description": "cleanup"})}}))
             stop = "tool_use"
         else:
             w(sse("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}))
