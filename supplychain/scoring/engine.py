@@ -36,6 +36,14 @@ _UNCLEAN = ("osv_", "unverified_", "git_source", "tarball_source")
 # A version was asked for but not an exact one (express@^4, requests>=2,
 # serde@1): the package manager picks, so what OSV checked may not be what lands.
 _VERSION_QUERY_RE = re.compile(r"[@:=<>~^! ]")
+# A name on the registry, with any version: no URL, git host, alias or folder.
+_REGISTRY_SPEC_RE = re.compile(r"(@[^/:]+/)?[^/:]+")
+
+
+def only_warns_when_unverified(spec: PackageSpec, event: InstallEvent) -> bool:
+    """`npx tsc` is an everyday command: a CVE, an open version or a failed
+    lookup only warns there. The score and an IOC still block."""
+    return event.run_once and bool(_REGISTRY_SPEC_RE.fullmatch(spec.raw))
 
 
 def _asks_for_range(spec: PackageSpec) -> bool:
@@ -192,7 +200,9 @@ class RiskScorer:
         # Prefer the user-requested version (spec.version) because meta.version
         # is fetched from the registry and may differ — e.g. "pip install pkg==2.4.6"
         # where the registry currently advertises 2.4.5 as the latest.
-        ioc_check_version = spec.version or meta.version
+        # A run-once tool asked for by a range is not refused as unverified, so
+        # there any listed version counts.
+        ioc_check_version = spec.version or (None if event.run_once and _asks_for_range(spec) else meta.version)
         ioc_match = _ioc.check_package(spec.name, ioc_check_version)
         if ioc_match:
             points = 100 if ioc_match.force_block else 40
@@ -209,9 +219,10 @@ class RiskScorer:
         # Force block on any IOC, known CVE or unverifiable version, regardless of threshold
         has_ioc = any(s.id.startswith("ioc_") for s in signals)
         unclean = any(s.id.startswith(_UNCLEAN) for s in signals)
-        if has_ioc or unclean or total >= self.BLOCK_THRESHOLD:
+        lenient = only_warns_when_unverified(spec, event)
+        if has_ioc or (unclean and not lenient) or total >= self.BLOCK_THRESHOLD:
             verdict: Literal["allow", "warn", "block"] = "block"
-        elif total >= self.WARN_THRESHOLD:
+        elif unclean or total >= self.WARN_THRESHOLD:
             verdict = "warn"
         else:
             verdict = "allow"

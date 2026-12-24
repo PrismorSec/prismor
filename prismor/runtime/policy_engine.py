@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import sys
+import time
 import unicodedata
 from contextvars import ContextVar
 from itertools import islice, zip_longest
@@ -3178,7 +3179,8 @@ class PolicyEngine:
             _cmd = field_values.get("command", "")
             if _cmd:
                 try:
-                    findings.extend(self._check_supply_chain(_cmd, index, session_id))
+                    findings.extend(self._check_supply_chain(
+                        _cmd, index, session_id, str((event.get("metadata") or {}).get("cwd") or "")))
                 except Exception as exc:
                     sys.stderr.write(f"[prismor] supply chain check error: {exc}\n")
 
@@ -4384,21 +4386,47 @@ class PolicyEngine:
         index: int,
         session_id: str,
         refuse: str = "",
+        deadline: float = 0,
     ) -> Optional[Dict[str, Any]]:
         """Score one package spec and build a finding dict, or None on an
         "allow" verdict. Shared by the command-line and manifest-write
         supply-chain checks below. A check that fails blocks (unchecked is not
-        clean); ``refuse`` skips the lookup and blocks with that reason.
+        clean); ``refuse`` skips the lookup and blocks with that reason. A tool
+        run once is looked up until ``deadline`` and only warns when that fails.
         """
         from supplychain.ecosystems.metadata import fetch_metadata
+
+        def look_up() -> Tuple[Any, Any]:
+            found = fetch_metadata(spec, ecosystem)
+            return found, scorer.score(spec, found, install_event)
 
         try:
             if refuse:
                 raise RuntimeError(refuse)
-            meta = fetch_metadata(spec, ecosystem)
-            verdict = scorer.score(spec, meta, install_event)
+            if install_event.run_once:
+                now = time.monotonic()
+                gave_up = _RUN_ONCE_GAVE_UP.get(spec.raw, 0) > now
+                try:
+                    meta, verdict = _within(0 if gave_up else deadline - now, look_up)
+                except TimeoutError:
+                    if len(_RUN_ONCE_GAVE_UP) > 1000:
+                        _RUN_ONCE_GAVE_UP.clear()
+                    if not gave_up:
+                        _RUN_ONCE_GAVE_UP[spec.raw] = now + 10
+                    raise
+            else:
+                meta, verdict = look_up()
         except Exception as exc:
+            from supplychain.ioc import check_package
+            from supplychain.scoring.engine import Signal, only_warns_when_unverified
             verdict = self._unchecked_verdict(spec, ecosystem, refuse or f"check failed ({exc})")
+            if only_warns_when_unverified(spec, install_event) and not refuse:
+                listed = check_package(spec.name, spec.version)  # the bundled list needs no lookup
+                if listed:
+                    verdict.score = 100
+                    verdict.signals.insert(0, Signal(f"ioc_{listed.ioc_id}", 100, listed.description))
+                else:
+                    verdict.verdict = "warn"
             meta = verdict.meta
         if verdict.verdict == "allow":
             return None
@@ -4434,7 +4462,7 @@ class PolicyEngine:
             mimic = check_typosquat(spec.name, meta.ecosystem)
 
         _sv = None
-        if mimic is None and not refuse:
+        if mimic is None and not refuse and not install_event.run_once:
             try:
                 from supplychain.scoring.safe_version import recommend_safe_version
                 _sv = recommend_safe_version(spec.name, ecosystem, exclude_version=spec.version)
@@ -4587,6 +4615,7 @@ class PolicyEngine:
         command: str,
         index: int,
         session_id: str,
+        cwd: str = "",
     ) -> List[Dict[str, Any]]:
         """Score package installs found in ``command`` via the supplychain
         engine (OSV CVEs, typosquatting, IOC/malicious-package matches,
@@ -4601,45 +4630,53 @@ class PolicyEngine:
         """
         findings: List[Dict[str, Any]] = []
         try:
-            from supplychain.ecosystems.detector import detect_install
+            from supplychain.ecosystems.detector import detect_install, runs_project_copy
         except Exception:
             return findings
 
-        scorer = None  # built on the first install: the scorer pulls in urllib, ~13ms per shell call
-        checked = 0
+        start = here = Path(cwd or self.workspace or os.sep)
+        # Each package once: a script may run `npx tsc` on forty lines. One that
+        # is both installed and run once is judged as an install.
+        wanted: Dict[Tuple[str, str, Optional[str]], Tuple[Any, Any]] = {}
         for argv in _iter_install_argvs(command):
+            if argv[0] in ("cd", "pushd"):
+                here = _folder_after_cd(here, start, argv[-1])
+                continue
             try:
                 install_event = detect_install(argv)
+                if install_event is None or not install_event.packages or runs_project_copy(install_event, here):
+                    continue
             except Exception:
                 continue
-            if install_event is None or not install_event.packages:
-                continue
-            if scorer is None:
-                try:
-                    from supplychain.scoring.engine import RiskScorer, load_allowlist
-                except Exception:
-                    return findings
-                scorer = RiskScorer(allowlist=load_allowlist(self.workspace) if self.workspace else set())
-            findings.extend(self._score_specs(install_event.packages, install_event.ecosystem,
-                                              install_event, scorer, index, session_id, checked))
-            checked += len(install_event.packages)
-        return findings
+            for spec in install_event.packages:
+                key = (install_event.ecosystem, spec.raw, install_event.custom_registry)
+                if key not in wanted or wanted[key][1].run_once:
+                    wanted[key] = (spec, install_event)
+        if not wanted:
+            return findings
+        try:  # only now: the scorer pulls in urllib, ~13ms per shell call
+            from supplychain.scoring.engine import RiskScorer, load_allowlist
+        except Exception:
+            return findings
+        scorer = RiskScorer(allowlist=load_allowlist(self.workspace) if self.workspace else set())
+        return self._score_specs(list(wanted.values()), scorer, index, session_id)
 
-    def _score_specs(self, specs: List[Any], ecosystem: str, install_event: Any, scorer: Any,
-                     index: int, session_id: str, checked: int = 0) -> List[Dict[str, Any]]:
-        """Score up to the per-command cap, then refuse each remaining package:
-        an unchecked package is not a clean one."""
+    def _score_specs(self, wanted: List[Tuple[Any, Any]], scorer: Any,
+                     index: int, session_id: str) -> List[Dict[str, Any]]:
+        """Score each (package, install it came from) up to the per-command cap,
+        then refuse each remaining one: an unchecked package is not a clean one."""
         if self.backlog:
             return []
         cap = _SUPPLY_CHAIN_MAX_PACKAGES_PER_COMMAND
         over = f"more than {cap} packages in one command, install them in smaller batches"
+        deadline = time.monotonic() + _RUN_ONCE_LOOKUP_S
 
-        def one(numbered: Tuple[int, Any]) -> Optional[Dict[str, Any]]:
-            n, spec = numbered
-            return self._score_package(spec, ecosystem, install_event, scorer, index,
-                                       session_id, refuse=over if n > cap else "")
+        def one(numbered: Tuple[int, Tuple[Any, Any]]) -> Optional[Dict[str, Any]]:
+            n, (spec, install_event) = numbered
+            return self._score_package(spec, install_event.ecosystem, install_event, scorer, index,
+                                       session_id, refuse=over if n > cap else "", deadline=deadline)
 
-        numbered = list(enumerate(specs, checked + 1))
+        numbered = list(enumerate(wanted, 1))
         if len(numbered) < 2:
             results: Iterable[Optional[Dict[str, Any]]] = map(one, numbered)
         else:
@@ -4705,9 +4742,9 @@ class PolicyEngine:
         first: Dict[str, str] = {}  # a name pinned twice: the first pin counts
         for name, version in pins:
             first.setdefault(name, version)
-        specs = [PackageSpec(raw=f"{name}@{version}", name=name, source="registry", version=version)
-                 for name, version in first.items()]
-        return self._score_specs(specs, ecosystem, install_event, scorer, index, session_id)
+        wanted = [(PackageSpec(raw=f"{name}@{version}", name=name, source="registry", version=version), install_event)
+                  for name, version in first.items()]
+        return self._score_specs(wanted, scorer, index, session_id)
 
     def _check_transitive_postinstall(self, index: int, session_id: str) -> List[Dict[str, Any]]:
         """Scan the FULL resolved npm dependency tree (including
@@ -6128,7 +6165,8 @@ _RUNS_STRING = re.compile(
     r"""\b(?:(?:ba|z|da|k|fi)?sh|script|su|runuser)\b[^\n;&|'"]*?\s(?:-[A-Za-z]*c|--command)(?:=|\s+)(['"])(.*?)(?<!\\)\1"""
     r"""|\b(?:echo|printf)\s+(['"])(.*?)(?<!\\)\3\s*\|\s*(?:\S*/)?(?:ba|z|da|k)?sh\b"""
     r"""|\b(?:ba|z|da|k)?sh\s*<<<\s*(['"])(.*?)(?<!\\)\5"""
-    r"""|\b(?:system|popen|getoutput|getstatusoutput|check_output|check_call|call|run|Popen|exec|execSync|spawnSync)\s*\(\s*(['"])(.*?)(?<!\\)\7"""
+    r"""|\b(?:npx|npm\s+(?:exec|x))(?:\s+-[^\s'"]+(?:\s+[^-\s'"][^\s'"]*)?){0,8}?\s+(?:-c|--call)(?:=|\s+)(['"])(.*?)(?<!\\)\7"""
+    r"""|\b(?:system|popen|getoutput|getstatusoutput|check_output|check_call|call|run|Popen|exec|execSync|spawnSync)\s*\(\s*(['"])(.*?)(?<!\\)\9"""
 )
 # An argv list handed to an exec call: `subprocess.run(["prismor", "approvals", ...])`.
 _ARGV_LIST = re.compile(r"""\[\s*((?:"[^"\n]*"|'[^'\n]*')(?:\s*,\s*(?:"[^"\n]*"|'[^'\n]*'))+)\s*,?\s*\]""")
@@ -7132,6 +7170,12 @@ _ENV_ASSIGNMENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 # (#1315).
 _SUPPLY_CHAIN_MAX_PACKAGES_PER_COMMAND = 32
 _SUPPLY_CHAIN_LOOKUP_WORKERS = 16
+# Seconds all lookups for tools run once (`npx tsc`) may take together. They only
+# warn when a lookup fails, so a dead network must not run the hook out of time.
+_RUN_ONCE_LOOKUP_S = 4.0
+# Package -> when to look it up again after that ran out: the session analysis
+# judges the same command a moment later in the same hook.
+_RUN_ONCE_GAVE_UP: Dict[str, float] = {}
 
 # Matches an exact-pinned npm/pnpm/yarn manifest dependency entry, e.g.
 # `"lodash": "4.17.4"`. Deliberately excludes range specifiers (^, ~, >=,
@@ -7228,6 +7272,7 @@ def _strip_command_wrappers(tokens: List[str]) -> List[str]:
     """Drop what comes before the program: ``VAR=x``, ``sudo -u me``, ``env``,
     ``timeout 60``, ``then``, an opening ``(``."""
     from prismor.runtime.agent_connections import _KEYWORDS, _WRAPPERS
+    from supplychain.ecosystems.detector import RUNNERS
 
     i = 0
     while i < len(tokens):
@@ -7236,7 +7281,7 @@ def _strip_command_wrappers(tokens: List[str]) -> List[str]:
             i += 1
             continue
         base = word.rsplit("/", 1)[-1]
-        if base not in _WRAPPERS:
+        if base not in _WRAPPERS or base in RUNNERS:  # npx names a package itself
             out = [word, *tokens[i + 1:]]
             if "(" not in out[-1]:  # the end of a subshell
                 out[-1] = out[-1].rstrip(")")
@@ -7258,7 +7303,10 @@ def _iter_install_argvs(command: str) -> List[List[str]]:
     Strips leading ``VAR=value`` env assignments, wrappers such as ``sudo``
     and ``env``, and shell redirections (``2>&1``, ``>/dev/null``, ``> file``, etc.) so the package-manager
     binary lands at argv[0] and redirections are never parsed as package names.
+    A command run through npx or dlx is listed after it.
     """
+    from supplychain.ecosystems.detector import with_inner_commands
+
     argvs: List[List[str]] = []
     for segment in _SHELL_SEP_RE.split(command):
         segment = segment.strip()
@@ -7270,8 +7318,41 @@ def _iter_install_argvs(command: str) -> List[List[str]]:
             continue
         tokens = _strip_command_wrappers(_strip_shell_redirections(tokens))
         if tokens:
-            argvs.append(tokens)
+            argvs.extend(with_inner_commands(tokens))
     return argvs
+
+
+def _folder_after_cd(here: Path, start: Path, target: str) -> Path:
+    """The folder after ``cd target``. _normalize_command may repeat the whole
+    command, so a folder missing from ``here`` is looked for from ``start``."""
+    target = os.path.expanduser(target)
+    folders = [Path(os.path.normpath(base / target)) for base in (here, start)]
+    # os.path, not Path.is_dir(): that one raises on an unreadable folder before 3.14.
+    return next((f for f in folders if os.path.isdir(f)), folders[0])
+
+
+def _within(seconds: float, call: Any) -> Any:
+    """``call()``, or TimeoutError. The daemon thread it leaves behind ends with the hook."""
+    import threading
+
+    box: List[Any] = []
+
+    def run() -> None:
+        try:
+            box.append((call(), None))
+        except Exception as exc:
+            box.append((None, exc))
+
+    if seconds > 0:
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(seconds)
+    if not box:
+        raise TimeoutError("the lookup took too long")
+    result, error = box[0]
+    if error is not None:
+        raise error
+    return result
 
 
 # Bounds the transitive post-install scan: a lockfile can list hundreds
@@ -7294,7 +7375,8 @@ def _is_completed_npm_install(command: str) -> bool:
     """True if `command` contains a JS-ecosystem install sub-command — used to
     trigger the post-install transitive scan regardless of whether explicit
     packages were given on the command line (a bare `npm install` is exactly
-    the case that scan exists for).
+    the case that scan exists for). Running a tool (`npx tsc`) adds nothing to
+    the project, so it does not count.
 
     Covers npm, pnpm and yarn: all three resolve from the same registry, so OSV
     treats them as one `npm` ecosystem and `read_js_lockfiles_full` parses all
@@ -7311,7 +7393,8 @@ def _is_completed_npm_install(command: str) -> bool:
             install_event = detect_install(argv)
         except Exception:
             continue
-        if install_event is not None and install_event.ecosystem in _JS_INSTALL_ECOSYSTEMS:
+        if (install_event is not None and not install_event.run_once
+                and install_event.ecosystem in _JS_INSTALL_ECOSYSTEMS):
             return True
     return False
 
