@@ -13,7 +13,12 @@ import pytest
 HTML = (Path(__file__).resolve().parents[1] / "prismor/runtime/dashboard.html").read_text(encoding="utf-8")
 CHART_JS = HTML[HTML.index("const CC_SERIES"):HTML.index("function updateSessHeaders()")]
 
-STUB = "global.window = global; global.addEventListener = () => {};\n"
+BLOCKS_JS = "\n".join(re.search(p, HTML, re.S).group(0) for p in (
+    r"function vsPrevious\(pct\) \{.*?\n\}", r"function renderBlocks\(b\) \{.*?\n\}"))
+STUB = """global.window = global; global.addEventListener = () => {}; global.renderHeadline = global.ssFillStats = () => {};
+const chart = () => ({ data: { labels: [], datasets: [{}, {}] }, update() {} });
+global.agentBarChart = chart(); global.ringChart = chart(); global.lineChart = chart(); global.windowDays = () => 7;
+"""
 CHECK = r"""
 const assert = require('assert');
 const els = {};
@@ -25,8 +30,10 @@ let calls = [];
 global.apiFetch = url => new Promise((ok, fail) => calls.push({ url, ok, fail }));
 const settle = () => new Promise(r => setImmediate(r));
 const NUMS = ['ccTotal', 'ccPass', 'ccFlag', 'ccAsk', 'ccBlock', 'kpiRate'];
-const good = n => ({ histogram: [{ t: '2026-12-20T00:00:00Z', allowed: n, flagged: 0, asked: 0, blocked: n }] });
+const good = n => ({ histogram: [{ t: '2026-12-20T00:00:00Z', allowed: n, flagged: 0, asked: 0, blocked: n }],
+  stats: { total: 2 * n }, blocks: { total: n, change: null, agents: [], sessions: [] } });
 const blank = (why) => { NUMS.forEach(id => assert.equal(els[id].textContent, '-', why + ': ' + id)); assert.equal(window._ccPts, null, why); };
+_brAt = Date.now();  // the 30-day card has its own request
 (async () => {
   // First load fails.
   loadCallsChart('7'); calls.pop().fail(Object.assign(new Error('x'), { name: 'AbortError' })); await settle();
@@ -66,7 +73,7 @@ const blank = (why) => { NUMS.forEach(id => assert.equal(els[id].textContent, '-
 
 @pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
 def test_failed_or_late_request_shows_no_other_windows_numbers():
-    r = subprocess.run(["node", "-"], input=STUB + CHART_JS + CHECK, capture_output=True, text=True, encoding="utf-8", timeout=30)
+    r = subprocess.run(["node", "-"], input=STUB + BLOCKS_JS + CHART_JS + CHECK, capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert r.returncode == 0, r.stdout + r.stderr
 
 

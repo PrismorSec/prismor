@@ -3816,7 +3816,19 @@ html .page .sess-act-btn:is(.pause,.resume,.clear):hover{background:var(--sui-ho
 /* ═══ Responsive (last, so it wins) ═══════════════════════════════════════ */
 html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body a scroll box and the sticky topbar scrolls away */
 .ov-table,.logs-spend,.card>div[style*="overflow-x"]{overflow-x:auto;-webkit-overflow-scrolling:touch}
+/* Session tables: Open and Controls stay on one line. Below about 1420px the name shrinks to what is left and the
+   least useful columns go, so status, cost, last active and Open fit without a sideways scroll. */
+.sess-table .sess-ctrl-btns{flex-wrap:nowrap}
+.sess-ws-sub{display:none;font-size:12px;font-weight:400;color:var(--sui-fg-muted);overflow:hidden;text-overflow:ellipsis}
+@media (max-width:1420px){
+  .page .sess-table{min-width:640px}
+  .page .sess-table :is(th,td){white-space:nowrap;padding-left:8px;padding-right:8px}
+  .page .sess-table td.sess-cell-title{width:100%;max-width:0}
+  .sess-table :is(.at-wide,.ov-risk-bar,.risk-bar){display:none}
+  .sess-ws-sub{display:block}
+}
 @media (max-width:1100px){
+  .sess-table .at-mid{display:none}
   #daysSeg,#helpBtn,#winLoadingTxt{display:none}
   .topbar .sel-btn.topbar-days{display:inline-flex !important}
 }
@@ -3836,10 +3848,13 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 @media (max-width:640px){
   .page.active{padding:14px 12px 84px}
   .prismor-cta,html[data-theme="dark"] .prismor-cta{margin:0 12px 84px}
-  .topbar{padding:0 10px}.topbar-right{overflow:hidden}
-  #refreshBtn,#orgBtn,#rtPause{display:none !important}
-  #modeChip,#unlockChip{order:-1} /* the bar clips on a phone: the state comes first */
+  .topbar{padding:0 10px}.topbar-right{padding-right:0;-webkit-mask-image:none;mask-image:none}
+  #refreshBtn,#orgBtn,#upgradeBtn{display:none !important}
+  /* The state comes first, then Pause or Resume. The time window is last: it scrolls off when the bar is full. */
+  #modeChip,#unlockChip,#rtPause{order:-1}.topbar-days{order:1}
+  #rtPause .upgrade-btn{width:44px;height:44px;padding:0;gap:0;font-size:0} /* the icon; its label is still read out */
   #rtVersion button>span{display:none}
+  .page .sess-table{min-width:720px} /* it scrolls here, so leave the name readable */
   .tab-nav{padding:6px 4px}.tab-nav-footer{position:static;margin:0;padding:0;border:0}
   :is(.stat-grid,.ref-metrics,.logs-stats,.ext-summary,.page .kpi-strip){grid-template-columns:repeat(2,minmax(0,1fr)) !important}
   .ref-metrics>.ref-card,.stat-grid>.ref-card,.logs-stat,.logs-stat+.logs-stat,.ext-stat,.ext-stat.warn,.page .kpi-strip>div{padding:10px 12px}
@@ -4185,7 +4200,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
         <div id="kpiToolsDelta" class="ref-delta kpi-delta neutral"></div>
       </div>
       <div class="ref-card">
-        <div class="ref-card-h"><i class="ref-dot ok"></i><span title="Share of screened tool calls that were allowed.">Allow rate</span><button class="ref-more" title="Open sessions" aria-label="Open sessions" onclick="document.querySelector('.tab-btn[data-tab=&quot;sessions&quot;]')?.click()">&middot;&middot;&middot;</button></div>
+        <div class="ref-card-h"><i class="ref-dot ok"></i><span title="Share of screened tool calls Prismor did not block. A flagged call matched a rule but still ran.">Allow rate</span><button class="ref-more" title="Open sessions" aria-label="Open sessions" onclick="document.querySelector('.tab-btn[data-tab=&quot;sessions&quot;]')?.click()">&middot;&middot;&middot;</button></div>
         <div class="ref-big"><span id="kpiRate">-</span><small>%</small></div>
         <div class="ref-delta" id="ovRateSub">&nbsp;</div>
       </div>
@@ -4195,7 +4210,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
         <div class="ref-delta"><span id="sevCritical">-</span> critical &middot; <span id="sevHigh">-</span> high &middot; <span id="sevMedium">-</span> medium &middot; <span id="sevLow">-</span> low</div>
       </div>
       <div class="ref-card">
-        <div class="ref-card-h"><i class="ref-dot bad"></i><span title="Calls a rule stopped before they ran. Warn-only matches are not counted here.">Blocked</span><button class="ref-more" title="Open blocked calls" aria-label="Open blocked calls" onclick="auiOpenLogsFiltered({verdict:'blocked'})">&middot;&middot;&middot;</button></div>
+        <div class="ref-card-h"><i class="ref-dot bad"></i><span title="Calls Prismor stopped before they ran, including the ones its check timed out on. A call that ran while Prismor was paused is not counted.">Blocked</span><button class="ref-more" title="Open blocked calls" aria-label="Open blocked calls" onclick="openLogs({status:'blocked'})">&middot;&middot;&middot;</button></div>
         <div id="kpiDangerous" class="ref-big">-</div>
         <div id="kpiDangerousDelta" class="ref-delta kpi-delta"></div>
       </div>
@@ -4235,8 +4250,8 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     </div>
   </div>
   <div class="ov-table">
-    <table>
-      <thead><tr><th class="ck"><input type="checkbox" id="ovAll" aria-label="Select all" onchange="ovSelAll(this.checked)"></th><th>Session</th><th>Agent</th><th>Status</th><th>Turns</th><th>Risk</th><th class="right sortable" onclick="ovSortBy('tokens')">Tokens <i class="srt" id="srtTokens"></i></th><th class="right">Cost</th><th>Started</th><th class="right sortable" onclick="ovSortBy('appr')">Approval <i class="srt" id="srtAppr"></i></th></tr></thead>
+    <table class="sess-table">
+      <thead><tr><th class="ck"><input type="checkbox" id="ovAll" aria-label="Select all" onchange="ovSelAll(this.checked)"></th><th>Session</th><th>Agent</th><th>Status</th><th class="at-wide">Turns</th><th>Risk</th><th class="right sortable at-mid" onclick="ovSortBy('tokens')">Tokens <i class="srt" id="srtTokens"></i></th><th class="right">Cost</th><th>Started</th><th class="right sortable" onclick="ovSortBy('appr')">Approval <i class="srt" id="srtAppr"></i></th></tr></thead>
       <tbody id="ovSessBody"></tbody>
     </table>
   </div>
@@ -4633,13 +4648,13 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
       </div>
     </div>
     <div style="overflow-x:auto">
-      <table>
+      <table class="sess-table">
         <thead id="sessThead">
           <tr>
             <th style="width:28px;padding-right:8px"><input type="checkbox" class="sess-checkbox" onclick="event.stopPropagation()" /></th>
             <th data-col="sessionId">Session<span class="sort-ind">↕</span></th>
             <th data-col="agent">Agent<span class="sort-ind">↕</span></th>
-            <th data-col="workspace">Workspace<span class="sort-ind">↕</span></th>
+            <th data-col="workspace" class="at-wide">Workspace<span class="sort-ind">↕</span></th>
             <th data-col="riskScore">Risk Score<span class="sort-ind">↕</span></th>
             <th data-col="findingsCount" class="right">Findings<span class="sort-ind">↕</span></th>
             <th class="right" title="Estimated at list prices from the session's transcript or proxy calls. A subscription plan is billed differently.">Est. cost</th>
@@ -4741,11 +4756,11 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     <div class="ov-title">Sessions <span class="ov-chip" id="agentSessCount"></span></div>
   </div>
   <div class="ov-table">
-    <table>
+    <table class="sess-table">
       <thead><tr><th>Session</th><th>Workspace</th><th>Risk</th><th class="right">Findings</th><th>Last active</th></tr></thead>
       <tbody id="agentSessBody"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
     </table>
-    <div id="agentSessPagerWrap"></div>
+    <div id="agentSessPagerWrap" class="pager"></div>
   </div>
 </div>
 
@@ -4947,11 +4962,12 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 
   <!-- Global policy -->
   <div id="pscope-global" class="policy-scope-pane">
-    <div class="banner banner-warn">
+    <div class="banner banner-info">
       <span class="banner-icon"><svg class="icon"><use href="#i-globe"/></svg></span>
       <div class="banner-text">
-        <strong>Global policy: not applied by the runtime yet</strong>
-        Edits here do not change what agents may do. Use the <strong>Project</strong> tab.
+        <strong>Global policy</strong>
+        Applies to every project on this computer. A project policy can change it for one project,
+        and an organization policy overrides both. Neither file can switch off the pinned safety rules.
         Path: <code id="globalPolicyPath">~/.prismor/policy.yaml</code>
       </div>
     </div>
@@ -6379,14 +6395,13 @@ async function loadFriction() {
     if (!_stopsDrawn) document.getElementById('stopsOut').innerHTML = out.innerHTML;
   }
 }
-// What Prismor stopped, across the recent sessions. Read from the agents' own
-// transcripts, so a call a pause let through is not listed.
+// What Prismor stopped in the window: the calls the Blocked tile counts and Logs lists as blocked.
 let _stopsDrawn = false;
 function renderStops(d) {
   const out = document.getElementById('stopsOut'), all = d.stops || [], total = d.stopsTotal || 0;
   const rules = all.filter(s => s.by === 'prismor'), late = all.filter(s => s.by === 'timeout');
   _stopsDrawn = true;
-  document.getElementById('stopsNote').textContent = total + ' call' + (total === 1 ? '' : 's') + ' in the ' + (d.capped ? 'newest ' : '') + d.sessions + ' session' + (d.sessions === 1 ? '' : 's') + ' of the last ' + d.days + ' days' +
+  document.getElementById('stopsNote').textContent = total + ' call' + (total === 1 ? '' : 's') + ' in the last ' + (d.stopsDays === 1 ? '24 hours' : d.stopsDays + ' days') +
     (total > all.length ? ' · last ' + all.length + ' of ' + total : '');
   const row = s => {
     const cmd = String(s.detail || '').split('\n')[0], why = String(s.error || '').replace(/^\w+:\S+ hook error: (\[.*?\]: )?/, '');
@@ -6394,10 +6409,10 @@ function renderStops(d) {
       '<div class="dev-err">' + safe(why) + '</div>' +
       '<div class="dev-quiet" style="margin:0">' + safe(extWhen(s.ts)) + ' · <a class="ext-sess" href="#/session/' + encodeURIComponent(s.sessionId) + '">session ' + safe(s.sessionId.slice(0, 8)) + '</a></div></div>';
   };
-  const unread = d.stopsUnread || 0;
-  out.innerHTML = (rules.map(row).join('') || '<div class="empty">No rule or guard stopped a call' + (unread ? ' in the sessions Prismor could read' : '') + '.</div>') +
+  const unsure = d.stopsUnsure || 0;
+  out.innerHTML = (rules.map(row).join('') || '<div class="empty">No rule or guard stopped a call.</div>') +
     (late.length ? '<details class="dev-fail-full"><summary>' + late.length + ' more refused because the Prismor check timed out</summary>' + late.map(row).join('') + '</details>' : '') +
-    (unread ? '<div class="dev-quiet" style="margin:8px 0 0">' + unread + ' of these sessions left no transcript to read, so blocks in ' + (unread === 1 ? 'it' : 'them') + ' are not listed here. Open the session to check.</div>' : '');
+    (unsure ? '<div class="dev-quiet" style="margin:8px 0 0">' + unsure + ' of these come' + (unsure === 1 ? 's' : '') + ' from Prismor\'s own record, because the agent left no transcript to read. If Prismor was paused at the time, the call ran.</div>' : '');
 }
 
 // ── Extensions: the ledger of what puts instructions or code into the agent ──
@@ -7885,18 +7900,16 @@ function renderPolicyPrecedenceHtml(precedence, opts = {}) {
       '<div style="font-size: 12px;color:var(--gray-500);margin-top:4px">' + safe(intro) + '</div>' +
       '<div style="font-size: 12px;color:var(--gray-400);margin-top:8px">No policy layers loaded yet.</div>';
   }
-  const seenWinner = chain.findIndex(e => e.winning);
   return '<div class="drawer-section-title">' + safe(title) + '</div>' +
     '<div style="font-size: 12px;color:var(--gray-500);margin-top:4px;margin-bottom:10px">' + safe(intro) + '</div>' +
     '<div class="prec-table">' +
     chain.map((entry, idx) => {
       // One status per layer instead of a row of badges that contradict each other.
       const status = entry.winning ? ['governs', 'Governs']
-        : !entry.exists ? ['unset', 'Not set']
+        : !entry.exists ? ['unset', entry.status || 'Not set']
         : entry.scope === 'default' ? ['fallback', 'Fallback']
-        // The engine never reads the global file (see _policy_layer_summary).
-        : entry.scope === 'global' ? ['unset', 'Not merged']
-        : idx > seenWinner && seenWinner >= 0 ? ['over', 'Overridden'] : ['over', 'Present'];
+        // Layers merge rule by rule, so what the one above leaves out still counts.
+        : ['over', 'Also applies'];
       const mode = entry.exists && entry.mode
         ? '<span class="prec-mode ' + (entry.mode === 'enforce' ? 'enf' : '') + '">' + safe(entry.mode) + '</span>' : '<span class="prec-mode">-</span>';
       const action = entry.scope === 'session'
@@ -7963,6 +7976,8 @@ async function apiFetch(url, opts) {
   }
   return res.json();
 }
+// Some stores could not be read (store._reports_failed_reads): the numbers leave them out.
+function unreadNote(d) { return d.unreadable ? ' · incomplete: could not read ' + d.unreadable.join(', ') : ''; }
 // Every read that follows the top-bar window goes through here. 90 days of a
 // multi-GB store can take most of a minute, so it waits longer than apiFetch.
 // A poll that asks for what is already loading joins that read: starting it
@@ -8340,12 +8355,12 @@ async function openAgentView(agentName, isBack){
   document.getElementById('agentAvatar').textContent = (agentName[0]||'?').toUpperCase();
   document.getElementById('agentSessBody').innerHTML = '<tr><td colspan="5" class="empty">Loading…</td></tr>';
   if (!_agentsCache) { try { await loadAgents(); } catch(e){} }
-  await ensureAllSessions(true);
+  loadAgentSessions(agentName);
+  await ensureAllSessions(false);
   renderAgentSwitch(agentName);
   renderAgentHero(agentName);
   renderAgentControls(agentName);
   loadAgentTools(agentName);
-  renderAgentSessions(agentName);
   renderAgentExtensions(agentName);
   loadStartupContext(agentName);
 }
@@ -8363,8 +8378,8 @@ function renderAgentHero(agentName){
   const status = document.getElementById('agentHeroStatus');
   const sub = document.getElementById('agentHeroSub');
   const stats = document.getElementById('agentStats');
-  const sessions = _allSessionsCache.filter(s=>sessionBelongsToAgent(s, agentName));
-  const findings = sessions.reduce((n,s)=>n+(s.findingsCount||0),0);
+  const mine = _agentSess.name === agentName && _agentSess.total != null ? _agentSess : null;  // null while loading
+  const count = mine ? fmtNum(mine.total) : '-', findings = mine ? fmtNum(mine.findings) : '-';
   if (a){
     const ico = agentIcon(agentName, a.framework);
     if (ico) avatar.innerHTML = ico;
@@ -8378,17 +8393,16 @@ function renderAgentHero(agentName){
     sub.textContent = (a.framework && a.framework!==a.name ? a.framework+' · ' : '') +
       'mode: ' + (a.mode||'inherit') + ' · last seen ' + fmtLastSeen(a.last_seen);
     stats.innerHTML =
-      agentStat('Sessions · ' + windowDays() + 'd', fmtNum(a.total_calls||0), 'blue') +
+      agentStat('Sessions · ' + windowDays() + 'd', count, 'blue') +
       agentStat('Sessions flagged', fmtNum(a.blocked_calls||0), 'bad', a.total_calls ? (Math.round((a.blocked_calls||0)/a.total_calls*1000)/10) + '% of sessions' : '') +
-      agentStat('Sessions', fmtNum(sessions.length), 'ok', 'recorded for this agent') +
-      agentStat('Findings', fmtNum(findings), 'warn', 'rule matches across sessions');
+      agentStat('Findings', findings, 'warn', 'rule matches in these sessions');
     const sw = document.getElementById('agentHeroSwitch');
     if (sw) sw.innerHTML = '<span class="ag-sw-l">Enabled</span><button class="aui-switch ' + (a.enabled ? 'on' : '') + '" role="switch" aria-checked="' + (a.enabled ? 'true' : 'false') + '" aria-label="Enable or disable this agent"' + agentOrgLock(agentOrgStop(a)) + ' onclick="agentToggleBtn(\'' + safeJsArg(a.name) + '\',' + (a.enabled ? 'true' : 'false') + ')"><i></i></button>';
   } else {
     avatar.className='agent-avatar';
     status.innerHTML='';
-    sub.textContent = sessions.length + ' session' + (sessions.length===1?'':'s') + ' recorded';
-    stats.innerHTML = agentStat('Sessions', fmtNum(sessions.length), 'ok') + agentStat('Findings', fmtNum(findings), 'warn');
+    sub.textContent = 'last ' + (windowDays() === 1 ? '24 hours' : windowDays() + ' days');
+    stats.innerHTML = agentStat('Sessions', count, 'ok') + agentStat('Findings', findings, 'warn');
     const sw0 = document.getElementById('agentHeroSwitch'); if (sw0) sw0.innerHTML = '';
   }
 }
@@ -8494,33 +8508,39 @@ async function toolPolicySet(agent, tool, action){
     toast(tool+': '+action);
   } catch(e){ toast(e.message, true); loadAgents(); }
 }
-// An agent page is keyed on the instance label, which for a hooked agent is
-// the framework id and for a surface is the name it was started with
-// (`--agent-name n8n-hr-agent` on a proxy whose framework is prismor-proxy).
-// Matching only `agent` reported 0 sessions for every named surface, while the
-// call and block counters -- which group on the label server-side -- were right.
-function sessionBelongsToAgent(s, agentName){
-  return s.agent === agentName || s.agentName === agentName;
+// This agent's sessions from the server, a page at a time. Picking them out of the newest
+// 200 of every agent left a quiet agent with none.
+let _agentSess = {name: ''};
+async function loadAgentSessions(agentName){
+  if (_agentSess.name !== agentName) _agentSess = {name: agentName, page: 1, limit: 25, pages: 1, total: null, findings: 0, items: [], error: ''};
+  const mine = _agentSess;
+  try {
+    const d = await winFetch('/api/sessions?agent=' + encodeURIComponent(agentName) + '&page=' + mine.page + '&limit=' + mine.limit + '&sort=updatedAt&dir=desc&since_hours=' + windowDays() * 24);
+    Object.assign(mine, {page: d.page, pages: d.pages, total: d.total, findings: d.findingsTotal || 0, items: d.items || [], error: ''});
+  } catch(e) {
+    if (e.stale) return;
+    mine.error = e.message;
+  }
+  if (_agentViewName !== agentName) return;  // another agent was opened meanwhile
+  renderAgentSessions();
+  renderAgentHero(agentName);
 }
-function renderAgentSessions(agentName){
-  const rows = _allSessionsCache.filter(s=>sessionBelongsToAgent(s, agentName));
-  const tbody = document.getElementById('agentSessBody');
-  document.getElementById('agentSessCount').textContent = fmtNum(rows.length)+' total';
-  const pager = document.getElementById('agentSessPagerWrap');
-  pager.innerHTML = '';
-  if(!rows.length){ tbody.innerHTML='<tr><td colspan="5" class="empty">No sessions recorded for this agent yet.</td></tr>'; return; }
-  const pg = clientPage('agentSessPager', rows, 25, () => renderAgentSessions(agentName), agentName);
-  pager.innerHTML = pg.html;
-  tbody.innerHTML = pg.rows.map(s=>{
+function renderAgentSessions(){
+  const d = _agentSess, rows = d.items, tbody = document.getElementById('agentSessBody');
+  document.getElementById('agentSessCount').textContent = d.total == null ? '' : fmtNum(d.total)+' total';
+  document.getElementById('agentSessPagerWrap').innerHTML = '';
+  if(d.error){ tbody.innerHTML='<tr><td colspan="5" class="empty">Could not load sessions: '+safe(d.error)+' <a class="link" onclick="loadAgentSessions(_agentViewName)">Try again</a></td></tr>'; return; }
+  if(!rows.length){ tbody.innerHTML='<tr><td colspan="5" class="empty">No sessions for this agent in the last '+(windowDays()===1?'24 hours':windowDays()+' days')+'.</td></tr>'; return; }
+  buildPager('agentSessPagerWrap', d, () => loadAgentSessions(d.name));
+  tbody.innerHTML = rows.map(s=>{
     const risk=Math.max(0,Math.min(100,Math.round(Number(s.riskScore)||0)));
     return '<tr class="clickable-row" onclick="openSessionView(\''+safeJsArg(s.sessionId)+'\',\''+safeJsArg(s.workspace)+'\')">'+
       '<td class="sess-cell-title" title="'+safeAttr(s.sessionId)+'">'+safe(s.title||shortId(s.sessionId,24))+'</td>'+
       '<td class="ag-seen" title="'+safeAttr(s.workspace||'')+'">'+safe(s.workspaceName||workspaceName(s.workspace))+'</td>'+
       '<td><span class="ov-risk"><span class="ov-risk-bar"><i style="width:'+risk+'%"></i></span>'+risk+'%</span></td>'+
-      '<td class="right">'+(s.findingsCount>0?'<span class="st"><i class="ref-dot bad"></i>'+fmtNum(s.findingsCount)+'</span>':'<span class="ov-none">0</span>')+'</td>'+
+      '<td class="right">'+(s.findingsCount>0?'<span class="st"'+(s.blockCount>0?' title="'+fmtNum(s.blockCount)+' blocked"><i class="ref-dot bad"></i>':'>')+fmtNum(s.findingsCount)+'</span>':'<span class="ov-none">0</span>')+'</td>'+
       '<td>'+tsCell(s.updatedAt,s.updatedAtAbs)+'</td></tr>';
   }).join('');
-  pg.wire();
 }
 
 // ── Session flow view ──────────────────────────────────────────────────
@@ -8566,7 +8586,7 @@ async function openSessionView(sessionId, workspace, isBack){
     renderSessionExtensions();
     loadSessionCost(sessionId);
   } catch(e){
-    document.getElementById('sessFlowCanvas').innerHTML = '<div class="flow-empty" style="color:var(--tone-danger-fg)">Failed to load session: '+safe(e.message)+'</div>';
+    document.getElementById('sessFlowCanvas').innerHTML = '<div class="flow-empty" style="color:var(--tone-danger-fg)">Could not load session: '+safe(e.message)+' <a class="link" onclick="openSessionView(_sessionViewState.sessionId,_sessionViewState.workspace,true)">Try again</a></div>';
   }
 }
 function sessBlockCount(data){ return ((data && data.recent_events) || []).filter(e => flowVerdict(e) === 'block').length; }
@@ -9467,16 +9487,18 @@ function renderSessions(rows, hiddenMcp) {
     const srcLabel=s.source==='supply_chain'?'supply-chain':'agent';
     return '<tr class="clickable-row" onclick="navigateToSession(\''+safeJsArg(s.sessionId)+'\', \''+safeJsArg(s.workspace)+'\')">'+
       '<td style="padding-right:8px"><input type="checkbox" class="sess-checkbox" onclick="event.stopPropagation()" /></td>'+
-      '<td'+(s.title?' class="sess-cell-title"':' class="mono"')+' title="'+safeAttr(s.sessionId)+'">'+safe(s.title||shortId(s.sessionId,24))+'</td>'+
+      '<td class="sess-cell-title'+(s.title?'':' mono')+'" title="'+safeAttr(s.sessionId)+'">'+safe(s.title||shortId(s.sessionId,24))+sessWsSub(s.workspaceName||workspaceName(s.workspace))+'</td>'+
       '<td><span class="agent-pill link" onclick="event.stopPropagation();openAgentView(\''+safeJsArg(s.agent)+'\')">'+agentIcon(s.agent)+safe(s.agent)+'</span><span class="src-pill '+srcCls+'">'+safe(srcLabel)+'</span></td>'+
-      '<td style="color:var(--gray-500)" title="'+safeAttr(s.workspace || '')+'">'+safe(s.workspaceName || workspaceName(s.workspace))+'</td>'+
+      '<td class="at-wide" style="color:var(--gray-500)" title="'+safeAttr(s.workspace || '')+'">'+safe(s.workspaceName || workspaceName(s.workspace))+'</td>'+
       '<td><div class="risk-wrap"><div class="risk-bar"><div class="risk-fill '+rc+'" style="width:'+s.riskScore+'%"></div></div><span class="risk-num">'+s.riskScore+'</span></div></td>'+
-      '<td class="right"'+(s.findingsCount>0?' style="color:var(--pink-600);font-weight:600"':'')+'>'+s.findingsCount+'</td>'+
+      '<td class="right"'+(s.blockCount>0?' style="color:var(--pink-600);font-weight:600" title="'+fmtNum(s.blockCount)+' blocked"':'')+'>'+s.findingsCount+'</td>'+
       '<td class="right">'+sessCostCell(s)+'</td>'+
       '<td>'+tsCell(s.updatedAt,s.updatedAtAbs)+'</td>'+
     '</tr>';
   }).join('');
 }
+// The workspace under the session's name, shown when its own column is dropped.
+function sessWsSub(name){ return name ? '<small class="sess-ws-sub">'+safe(name)+'</small>' : ''; }
 // "–" with a reason, never $0: no usage found and no known price are not free.
 function sessCostCell(s){
   if(!s.costKnown) return '<span style="color:var(--gray-400)" title="No token usage on this machine for this session (this agent\'s usage is not readable)">–</span>';
@@ -9485,18 +9507,59 @@ function sessCostCell(s){
   return '<span title="'+safeAttr(tip)+'">'+fmtUsd(s.costUsd)+'</span>';
 }
 function sessionStatusMarkup(s) {
-  if ((s.findingsCount || 0) > 0) {
-    return '<span class="sess-status blocked"><span class="sess-status-dot"></span>' + safe(String(s.findingsCount)) + ' finding' + (s.findingsCount === 1 ? '' : 's') + '</span>';
-  }
+  const n = s.blockCount || 0, m = s.findingsCount || 0;
+  if (n) return '<span class="sess-status blocked"><span class="sess-status-dot"></span>' + fmtNum(n) + ' blocked</span>';
+  if (m) return '<span class="st" title="A rule matched, but the call was not blocked"><i class="ref-dot"></i>' + fmtNum(m) + (m === 1 ? ' match' : ' matches') + '</span>';
   return '<span class="sess-status"><span class="sess-status-dot"></span>Clean</span>';
 }
 function ssFillStats() {
-  const st = window._stats, k = (st && st.kpis) || {}, set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+  const k = (window._stats && window._stats.kpis) || {}, set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
   set('ssTotal', fmtNum(k.activeSessions || 0)); set('ssTotalSub', 'with a call in this window');
-  set('ssBlocked', fmtNum(k.dangerousCommandsPrevented24h || 0));
-  const d = st && st.kpis && st.kpis.deltas; set('ssBlockedSub', d && d.dangerous != null ? (d.dangerous > 0 ? '+' : '') + d.dangerous + '% vs yesterday' : ' ');
-  set('ssCalls', fmtNum(k.toolCallsInspected24h || 0)); set('ssCallsSub', d && d.tools != null ? (d.tools > 0 ? '+' : '') + d.tools + '% vs yesterday' : ' ');
+  const calls = fmtNum(callsShown()); set('ssCalls', calls); set('kpiToolCalls', calls); set('stepReq', calls + ' inspected'); set('ssCallsSub', vsPrevious((k.deltas || {}).tools));
   set('ssAwait', fmtNum((typeof _approvals !== 'undefined' ? _approvals : []).filter(r => r.status === 'pending').length));
+}
+// Calls screened: the chart's total, so it is the number Allow rate is a share of. The stats
+// count stands in until the chart is in, and past the 30 days the chart covers.
+function callsShown() {
+  return window._blocks && !_ccCapped ? window._blocks.calls : ((window._stats || {}).kpis || {}).toolCallsInspected24h || 0;
+}
+// The change against the same number of days before, or nothing when there is nothing to compare with.
+function vsPrevious(pct) {
+  const d = windowDays();
+  return pct == null ? ' ' : (pct > 0 ? '+' : '') + pct + '% vs previous ' + (d === 1 ? '24 hours' : d + ' days');
+}
+// Every blocked number on Overview and Sessions, from the count behind the chart and the Logs page.
+// b is null while it is loading or could not be read.
+function renderBlocks(b) {
+  window._blocks = b;
+  const set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+  const n = b ? fmtNum(b.total) : '-', sub = !b ? ' ' : _ccCapped ? 'last ' + CC_MAX_DAYS + ' days' : vsPrevious(b.change);
+  set('kpiDangerous', n); set('ssBlocked', n); set('kpiDangerousDelta', sub); set('ssBlockedSub', sub);
+  const all = b ? b.calls : 0, rate = all ? (Math.round((1 - b.total / all) * 1000) / 10).toFixed(1) : '-';
+  set('kpiRate', rate); set('stepDec', all ? rate + '% not blocked' : '-');
+  set('ovRateSub', !b ? ' ' : fmtNum(all - b.total) + ' of ' + fmtNum(all) + ' not blocked' + (_ccCapped ? ', last ' + CC_MAX_DAYS + ' days' : ''));
+  document.getElementById('ringPct').innerHTML = all ? rate + '<small>%</small>' : '–';
+  set('ringPassed', b ? fmtNum(all - b.total) : '-'); set('ringBlocked', n);
+  ringChart.data.datasets[0].data = all ? [all - b.total, b.total] : [1, 0]; ringChart.update();
+  const agents = b ? b.agents : [], sessions = b ? b.sessions : [], most = sessions.length ? sessions[0].blocked : 1;
+  agentBarChart.data.labels = agents.map(a => a.agent); agentBarChart.data.datasets[0].data = agents.map(a => a.blocked); agentBarChart.update();
+  document.getElementById('usersContainer').innerHTML= !b ? '' : sessions.length ? sessions.map((u,i)=>{
+    const pct=Math.max(2, Math.round(u.blocked/most*100));
+    return '<div class="user-row">'+
+      '<span class="user-rank">'+(i+1)+'</span>'+
+      '<div class="user-info">'+
+        '<div class="user-top">'+
+          '<span class="user-id">'+sessLink(u.sessionId, String(u.sessionId||'').slice(0,8))+'</span>'+
+          '<span class="user-count" title="blocked calls">'+fmtNum(u.blocked)+'</span>'+
+        '</div>'+
+        '<div class="user-meta">'+
+          '<span>'+agentLink(u.agent, agentIcon(u.agent,'',true)+safe(u.agent))+'</span>'+
+          '<span class="user-seen">'+tsCell(u.lastSeen,u.lastSeenAbs,'var(--muted)')+'</span>'+
+        '</div>'+
+        '<div class="user-bar"><div class="user-bar-fill" style="width:'+pct+'%"></div></div>'+
+      '</div>'+
+    '</div>';
+  }).join('') : '<div class="empty">No blocked calls in this window.</div>';
 }
 function ovPending(sessionId) { return (typeof _approvals !== 'undefined' ? _approvals : []).find(r => r.session_id === sessionId && r.status === 'pending'); }
 const _ovSel = new Set();
@@ -9546,9 +9609,9 @@ function renderOverviewSessions(rows) {
       '<td class="sess-cell-title" title="' + safeAttr(s.sessionId) + '">' + safe(s.title || shortId(s.sessionId, 24)) + '</td>' +
       '<td><span class="ov-agent">' + agentIcon(s.agent) + '</span>' + safe(s.agent || '-') + '</td>' +
       '<td>' + status + '</td>' +
-      '<td><span class="ov-turns">' + ovTurnsBars(turns) + (turns ? fmtNum(turns) : '-') + '</span></td>' +
+      '<td class="at-wide"><span class="ov-turns">' + ovTurnsBars(turns) + (turns ? fmtNum(turns) : '-') + '</span></td>' +
       '<td><span class="ov-risk"><span class="ov-risk-bar"><i style="width:' + risk + '%"></i></span>' + risk + '%</span></td>' +
-      '<td class="right">' + tok + '</td><td class="right">' + cost + '</td>' +
+      '<td class="right at-mid">' + tok + '</td><td class="right">' + cost + '</td>' +
       '<td>' + tsCell(s.updatedAt, s.updatedAtAbs) + '</td>' +
       '<td class="right">' + appr + '</td></tr>';
   }).join('');
@@ -9571,7 +9634,8 @@ function blankCallsChart(html, rateNote) {
   clearTimeout(window._ccT); window._ccPts = null; _ccDays = 0;  // or a resize redraws the old bars
   const set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
   const host = document.getElementById('callsChart'); if (host) host.innerHTML = '<div class="empty">' + html + '</div>';
-  ['ccTotal', 'ccPass', 'ccFlag', 'ccAsk', 'ccBlock', 'kpiRate'].forEach(id => set(id, '-'));
+  ['ccTotal', 'ccPass', 'ccFlag', 'ccAsk', 'ccBlock'].forEach(id => set(id, '-'));
+  renderBlocks(null);
   set('ovRateSub', rateNote);
 }
 async function loadCallsChart(days) {
@@ -9583,17 +9647,33 @@ async function loadCallsChart(days) {
   const bh = Math.max(1, Math.round(n * 24 / 60));
   try {
     // fit=1: when the calls are bunched into a few bars, the server zooms the chart to when they happened.
-    const d = await apiFetch('/api/logs?days=' + n + '&limit=1&bucket_hours=' + bh + '&fit=1', { timeoutMs: 30000 });
+    const d = await apiFetch('/api/logs?days=' + n + '&limit=1&bucket_hours=' + bh + '&fit=1', { timeoutMs: 60000 });
     if (req !== _ccReq) return;  // the window changed while this one was loading
     renderCallsChart(d.histogram || [], bh, d.fitSeconds || 0);
     _ccDays = picked;
+    renderBlocks({ ...d.blocks, calls: d.stats.total }); ssFillStats(); renderHeadline();
+    loadBlockRate();
   } catch (e) {
     if (req !== _ccReq) return;
     console.error('[prismor] calls chart:', e);
     // No stand-in from /api/stats: its daily series is always 30 days and counts events, not calls.
     blankCallsChart('Could not load tool calls: ' + safe(e.name === 'AbortError' ? 'the server took too long to answer.' : e.message)
       + ' <a class="link" onclick="loadCallsChart(' + picked + ')">Try again</a>', 'unavailable');
+    if (window._stats) { document.getElementById('attnTitle').textContent = 'Could not count blocked calls'; document.getElementById('attnList').innerHTML = ''; }
   }
+}
+// Always 30 days, whatever the page shows, so it is read once and then every ten minutes.
+let _brAt = 0;
+async function loadBlockRate() {
+  if (Date.now() - _brAt < 6e5) return;
+  _brAt = Date.now();
+  let pts = [];
+  try { pts = (await apiFetch('/api/logs?days=30&limit=1', { timeoutMs: 60000 })).histogram || []; }
+  catch (e) { _brAt = 0; console.error('[prismor] block rate:', e); }
+  lineChart.data.labels = pts.map(p => p.t.slice(0, 10));
+  lineChart.data.datasets[0].data = pts.map(p => p.allowed + p.flagged + p.asked);
+  lineChart.data.datasets[1].data = pts.map(p => p.blocked);
+  lineChart.update();
 }
 let _ccW = 0;
 window.addEventListener('resize', () => { const h = document.getElementById('callsChart'); if (!h || !window._ccPts || Math.abs(h.clientWidth - _ccW) < 40) return; _ccW = h.clientWidth; clearTimeout(window._ccT); window._ccT = setTimeout(() => renderCallsChart(window._ccPts, window._ccBh, window._ccFit), 150); });
@@ -9637,9 +9717,6 @@ function renderCallsChart(pts, bh, fitSec) {
   });
   const sum = f => pts.reduce((a, p) => a + (p[f] || 0), 0), set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = fmtNum(v); };
   set('ccPass', sum('allowed')); set('ccFlag', sum('flagged')); set('ccAsk', sum('asked')); set('ccBlock', sum('blocked')); set('ccTotal', pts.reduce((a, p) => a + tot(p), 0));
-  const all = pts.reduce((a, p) => a + tot(p), 0), rate = document.getElementById('kpiRate');
-  const rs = document.getElementById('ovRateSub'); if (rs) rs.textContent = all ? fmtNum(sum('allowed')) + ' allowed of ' + fmtNum(all) + (_ccCapped ? ', last ' + CC_MAX_DAYS + ' days' : '') : ' ';
-  if (rate) rate.textContent = all ? (Math.round((1 - sum('blocked') / all) * 1000) / 10).toFixed(1) : '-';
 }
 function updateSessHeaders(){
   document.querySelectorAll('#sessThead th[data-col]').forEach(th=>{
@@ -9676,7 +9753,7 @@ async function loadFindings(){
     }
     renderFindings(data.items);
     buildPager('findPager',findState,loadFindings);
-    document.getElementById('findCount').textContent=fmtNum(data.total)+' findings';
+    document.getElementById('findCount').textContent=fmtNum(data.total)+' findings'+unreadNote(data);
   }catch(e){
     if(e.stale) return;
     console.error('[prismor] findings:',e);
@@ -9754,11 +9831,11 @@ async function loadEvents(){
     }
     renderEvents(data.items);
     buildPager('evtPager',evtState,loadEvents);
-    document.getElementById('evtCount').textContent=fmtNum(data.total)+' events';
+    document.getElementById('evtCount').textContent=fmtNum(data.total)+' events'+unreadNote(data);
   }catch(e){
     if (e.stale) return;
     console.error('[prismor] events:',e);
-    if (reqId === _eventsReqId && container) container.innerHTML='<div class="empty">Failed to load events. Retry the filter.</div>';
+    if (reqId === _eventsReqId && container) container.innerHTML='<div class="empty">Could not load events: '+safe(e.message)+' <a class="link" onclick="loadEvents()">Try again</a></div>';
   }
 }
 // Hook wall time as the harness saw it: process start to exit.
@@ -9930,7 +10007,8 @@ function markLiveCalls(ts){
 function renderAttention(k){
   const items = [];
   const win = String(k.days)==='1' ? 'last 24 hours' : 'last '+k.days+' days';
-  if (k.blocked) items.push({n:k.blocked, t:'call'+(k.blocked===1?'':'s')+' blocked in the '+win, d:'See which rule stopped each one.', go:"document.querySelector('.tab-btn[data-tab=\\'sessions\\']')?.click()"});
+  if (k.blocked) items.push({n:k.blocked, t:'call'+(k.blocked===1?'':'s')+' blocked in the '+win, d:'See which rule stopped each one.'+(k.days>30?' Logs cover the last 30 days.':''), go:"openLogs({status:'blocked'})"});
+  if (k.severe) items.push({n:k.severe, t:'call'+(k.severe===1?'':'s')+' with a critical or high match ran in the '+win, d:'Prismor recorded the match and let the call'+(k.severe===1?'':'s')+' through. See what matched.', go:"openLogs({status:'flagged'})"});
   const ext = _attn.ext;
   if (ext && ext.review) items.push({n:ext.review, t:'extension'+(ext.review===1?'':'s')+' waiting for review', d:'New or changed skills, servers and hooks. Review once.', go:"_extView='installed';_extFilter='review';document.querySelector('.tab-btn[data-tab=\\'extensions\\']')?.click()"});
   if (!k.total) items.push({n:'', t:'No calls screened yet', d:'Run an agent in a hooked workspace, or run `prismor setup` to install the hooks.', go:''});
@@ -9958,6 +10036,20 @@ async function loadTopMcp(){
     cap.textContent='Could not load: '+e.message; cap.hidden=false;
   }
 }
+// The top of Overview: what was checked (the stats) and what was stopped (the blocked count).
+// The two arrive separately, so nothing is claimed until both are in.
+function renderHeadline(){
+  const k=(window._stats||{}).kpis, b=window._blocks;
+  if(!k||!b||window._stats.window.hours!==windowDays()*24) return;
+  const severe=b.severe||0, total=callsShown(), blocked=b.total, sess=k.activeSessions||0;
+  const days=_ccCapped?CC_MAX_DAYS:windowDays(), winTxt=days===1?'the last 24 hours':'the last '+days+' days';
+  renderAttention({blocked, total, severe, days});
+  // The whole window in one sentence a newcomer can read without the charts.
+  document.getElementById('attnSub').textContent = total
+    ? 'Prismor checked '+fmtNum(total)+' agent action'+(total===1?'':'s')+' across '+fmtNum(sess)+' session'+(sess===1?'':'s')+
+      (blocked ? '. '+fmtNum(blocked)+(blocked===1?' was':' were')+' blocked'+(_ccCapped?' in '+winTxt:'')+'.' : ' in '+winTxt+'. '+(severe ? 'Nothing was blocked, but '+fmtNum(severe)+' call'+(severe===1?'':'s')+' with a critical or high match ran.' : 'Nothing needed stopping.'))
+    : 'Prismor checks every action an agent takes (commands, file edits, web requests) before it runs.';
+}
 async function loadStats(){
   try{
     const days=document.getElementById('globalDays').value;
@@ -9966,7 +10058,7 @@ async function loadStats(){
     const hasData=data.kpis&&data.kpis.toolCallsInspected24h>0;
     badge.className='badge '+(hasData?'badge-live':'badge-demo');
     badge.innerHTML='<span class="badge-dot"></span> '+(hasData?'live':'no data');
-    document.getElementById('lastUpdated').textContent='updated '+new Date().toLocaleTimeString();
+    document.getElementById('lastUpdated').textContent='updated '+new Date().toLocaleTimeString()+unreadNote(data);
     if(data.window){
       const fmt=d=>new Date(d).toLocaleDateString(undefined,{month:'short',day:'numeric'});
       const r=fmt(data.window.from)+' – '+fmt(data.window.to);
@@ -9975,35 +10067,16 @@ async function loadStats(){
     }
     const k=data.kpis||{};
     auiTicker(document.getElementById('kpiSessions'), fmtNum(k.activeSessions||0));
-    auiTicker(document.getElementById('kpiToolCalls'), fmtNum(k.toolCallsInspected24h||0));
     markLiveCalls(data.lastEventAbs);
-    auiTicker(document.getElementById('kpiDangerous'), fmtNum(k.dangerousCommandsPrevented24h||0));
     const d=k.deltas||{};
-    if(d.tools!==undefined){const cls=d.tools>0?'up':'down';document.getElementById('kpiToolsDelta').innerHTML='<span class="'+cls+'">'+(d.tools>0?'+':'')+d.tools+'%</span> vs yesterday';}
-    if(d.dangerous!==undefined){const cls=d.dangerous>0?'up':'down';document.getElementById('kpiDangerousDelta').innerHTML='<span class="'+cls+'">'+(d.dangerous>0?'+':'')+d.dangerous+'%</span> vs yesterday';}
+    document.getElementById('kpiToolsDelta').textContent=vsPrevious(d.tools);
     const sv=data.severityBreakdown||{};
     document.getElementById('sevCritical').textContent=fmtNum(sv.critical||0);
     document.getElementById('sevHigh').textContent=fmtNum(sv.high||0);
     document.getElementById('sevMedium').textContent=fmtNum(sv.medium||0);
     document.getElementById('sevLow').textContent=fmtNum(sv.low||0);
-    const total=k.toolCallsInspected24h||0, blocked=k.dangerousCommandsPrevented24h||0, passed=Math.max(0,total-blocked);
-    const pctText=total?(Math.round(passed/total*1000)/10)+'%':'–';
     const findings=(sv.critical||0)+(sv.high||0)+(sv.medium||0)+(sv.low||0);
-    document.getElementById('ringPct').innerHTML=total?pctText.replace('%','<small>%</small>'):'–';
-    document.getElementById('ringPassed').textContent=fmtNum(passed);
-    document.getElementById('ringBlocked').textContent=fmtNum(blocked);
     auiTicker(document.getElementById('kpiFindings'), fmtNum(findings));
-    renderAttention({blocked, total, findings, days});
-    // The whole window in one sentence a newcomer can read without the charts.
-    const sess=k.activeSessions||0, winTxt=String(days)==='1'?'the last 24 hours':'the last '+days+' days';
-    document.getElementById('attnSub').textContent = total
-      ? 'Prismor checked '+fmtNum(total)+' agent action'+(total===1?'':'s')+' across '+fmtNum(sess)+' session'+(sess===1?'':'s')+
-        (blocked ? '. '+fmtNum(blocked)+(blocked===1?' was':' were')+' blocked.' : ' in '+winTxt+'. Nothing needed stopping.')
-      : 'Prismor checks every action an agent takes (commands, file edits, web requests) before it runs.';
-    ringChart.data.datasets[0].data=total?[passed,blocked]:[1,0];
-    ringChart.update();
-    document.getElementById('stepReq').textContent=fmtNum(total)+' inspected';
-    document.getElementById('stepDec').textContent=pctText+' passed';
     document.getElementById('stepEv').textContent=fmtNum(findings)+' findings';
     _navSessions=k.activeSessions||0;
     syncNavCounts();
@@ -10017,36 +10090,10 @@ async function loadStats(){
     donutChart.data.datasets[0].data=top.map(([,v])=>v);
     donutChart.update();
     renderDonutLegend();
-    const ts=data.blockRateTimeseries||[];
-    lineChart.data.labels=ts.map(t=>t.date);
-    lineChart.data.datasets[0].data=ts.map(t=>t.passed);
-    lineChart.data.datasets[1].data=ts.map(t=>t.intercepted);
-    lineChart.update();
+    window._stats = data; ssFillStats(); renderHeadline();
     loadCallsChart(days);
-    window._stats = data; ssFillStats();
-    const ab=data.agentBlockedCommands||[];
-    agentBarChart.data.labels=ab.map(a=>a.agent); agentBarChart.data.datasets[0].data=ab.map(a=>a.blocked); agentBarChart.update();
     const tb=data.toolCallBreakdown||[];
     toolBarChart.data.labels=tb.map(t=>t.tool); toolBarChart.data.datasets[0].data=tb.map(t=>t.count); toolBarChart.update();
-    const sessions=data.topSessionsByBlocks||[];
-    const maxBlocked=sessions.length>0?sessions[0].blocked:1;
-    document.getElementById('usersContainer').innerHTML=sessions.length ? sessions.map((u,i)=>{
-      const pct=Math.max(2, Math.round(u.blocked/maxBlocked*100));
-      return '<div class="user-row">'+
-        '<span class="user-rank">'+(i+1)+'</span>'+
-        '<div class="user-info">'+
-          '<div class="user-top">'+
-            '<span class="user-id">'+sessLink(u.sessionId, String(u.sessionId||'').slice(0,8))+'</span>'+
-            '<span class="user-count" title="blocked calls">'+fmtNum(u.blocked)+'</span>'+
-          '</div>'+
-          '<div class="user-meta">'+
-            '<span>'+agentLink(u.agent, agentIcon(u.agent,'',true)+safe(u.agent))+(u.source==='supply_chain' ? ' · supply chain' : '')+'</span>'+
-            '<span class="user-seen">'+tsCell(u.lastSeen,u.lastSeenAbs,'var(--muted)')+'</span>'+
-          '</div>'+
-          '<div class="user-bar"><div class="user-bar-fill" style="width:'+pct+'%"></div></div>'+
-        '</div>'+
-      '</div>';
-    }).join('') : '<div class="empty">No blocked calls in this window.</div>';
     const patterns=data.topPatterns||[];
     document.getElementById('patternsBody').innerHTML=patterns.map(p=>
       '<tr>'+
@@ -10059,10 +10106,10 @@ async function loadStats(){
     ).join('');
   }catch(e){
     if(e.stale) return;  // the window changed; its own load draws the page
-    // The numbers on screen are another window's: clear them.
-    if(((window._stats||{}).window||{}).hours!==windowDays()*24)
-      ['kpiToolCalls','kpiFindings','kpiDangerous','kpiSessions','ringPct','ringPassed','ringBlocked','sevCritical','sevHigh','sevMedium','sevLow'].forEach(id=>{ document.getElementById(id).textContent='–'; });
-    ['kpiToolsDelta','kpiDangerousDelta'].forEach(id=>{ document.getElementById(id).textContent=''; });
+    // The numbers on screen are old: clear them.
+    ['kpiToolCalls','kpiFindings','kpiSessions','sevCritical','sevHigh','sevMedium','sevLow'].forEach(id=>{ document.getElementById(id).textContent='–'; });
+    document.getElementById('kpiToolsDelta').textContent='';
+    window._stats=null;  // or the blocked count, when it arrives, would write over the error below
     if(_ccDays!==windowDays()) loadCallsChart(windowDays());  // its own request; it can still load
     console.error('[prismor] stats:',e);
     // Say it failed and offer a retry, rather than leaving dashes that read as zero.
@@ -10198,7 +10245,7 @@ async function loadNetworkCalls(){
     renderNetworkCalls();
   }catch(e){
     if(e.stale) return;
-    document.getElementById('netBody').innerHTML='<tr><td colspan="7" class="empty">Failed to load: '+safe(e.message)+'</td></tr>';
+    document.getElementById('netBody').innerHTML='<tr><td colspan="7" class="empty">Could not load network calls: '+safe(e.message)+' <a class="link" onclick="loadNetworkCalls()">Try again</a></td></tr>';
   }
 }
 // Overview tables open short so the page reads top to bottom; the rest is a click away.
@@ -10744,14 +10791,12 @@ async function loadSessionControl() {
 function statusPill(item, scoped) {
   const paused = scoped && scoped.paused;
   const hasScoped = !!scoped;
-  // blockCount when the caller knows real blocks; the sessions list only has
-  // findingsCount, which includes warnings, so it says "findings".
-  const n = item.blockCount != null ? item.blockCount : item.findingsCount;
-  const noun = item.blockCount != null ? 'block' : 'finding';
-  const hasBlocks = n > 0;
+  // Red is for calls Prismor stopped. A rule match that let its call run is worth a word, not an alarm.
+  const n = item.blockCount || 0, m = item.findingsCount || 0;
   if (paused) return '<span class="status-pill status-paused"><span class="status-dot"></span>Paused</span>';
   if (hasScoped) return '<span class="status-pill status-scoped"><span class="status-dot"></span>Scoped</span>';
-  if (hasBlocks) return '<span class="status-pill status-blocked"><span class="status-dot"></span>' + n + ' ' + noun + (n === 1 ? '' : 's') + '</span>';
+  if (n) return '<span class="status-pill status-blocked"><span class="status-dot"></span>' + fmtNum(n) + ' blocked</span>';
+  if (m) return '<span class="status-pill status-idle" title="A rule matched, but the call was not blocked"><span class="status-dot"></span>' + fmtNum(m) + (m === 1 ? ' match' : ' matches') + '</span>';
   if (item.isMcpHandshake) return '<span class="status-pill status-idle" title="MCP gateway startup egress check with no tool calls"><span class="status-dot"></span>Handshake</span>';
   return '<span class="status-pill status-active"><span class="status-dot"></span>Active</span>';
 }
@@ -10772,11 +10817,11 @@ function renderSessionControl(items, workspace, hiddenMcp) {
     const open = 'navigateToSession(\'' + safeJsArg(sessId) + '\',\'' + safeJsArg(ws) + '\')';
     const cost = s.costKnown && s.costUsd != null ? sessCostCell(s) : '<span class="ov-none">-</span>';
     return '<tr class="clickable-row" onclick="' + open + '">' +
-      '<td class="sess-cell-title" title="' + safeAttr(sessId) + '">' + safe(s.title || shortId(sessId, 32)) + '</td>' +
+      '<td class="sess-cell-title" title="' + safeAttr(sessId) + '">' + safe(s.title || shortId(sessId, 32)) + sessWsSub(wsLabel || ws) + '</td>' +
       '<td><span id="pill-' + i + '">' + statusPill(s, null) + '</span></td>' +
       '<td><span class="agent-pill link" onclick="event.stopPropagation();openAgentView(\'' + safeJsArg(s.agent||'') + '\')">' + agentIcon(s.agent) + safe(s.agent||'?') + '</span></td>' +
-      '<td class="sess-ws-cell" title="' + safeAttr(ws) + '">' + safe(wsLabel || ws) + '</td>' +
-      '<td class="right">' + (s.costTokens ? fmtTok(s.costTokens) : '<span class="ov-none">-</span>') + '</td>' +
+      '<td class="sess-ws-cell at-wide" title="' + safeAttr(ws) + '">' + safe(wsLabel || ws) + '</td>' +
+      '<td class="right at-mid">' + (s.costTokens ? fmtTok(s.costTokens) : '<span class="ov-none">-</span>') + '</td>' +
       '<td class="right">' + cost + '</td>' +
       '<td>' + safe(s.updatedAt || '-') + '</td>' +
       '<td class="right"><span class="sess-ctrl-btns" onclick="event.stopPropagation()">' +
@@ -10785,7 +10830,7 @@ function renderSessionControl(items, workspace, hiddenMcp) {
       '</span></td></tr>' +
       '<tr class="sess-detail-row"><td colspan="8"><div id="' + detailId + '" class="sess-detail"></div></td></tr>';
   }).join('');
-  body.innerHTML = '<div class="ov-table"><table><thead><tr><th>Session</th><th>Status</th><th>Agent</th><th>Workspace</th><th class="right">Tokens</th><th class="right">Cost</th><th>Last active</th><th class="right">Actions</th></tr></thead><tbody>' + rowsHtml + '</tbody></table></div>';
+  body.innerHTML = '<div class="ov-table"><table class="sess-table"><thead><tr><th>Session</th><th>Status</th><th>Agent</th><th class="at-wide">Workspace</th><th class="right at-mid">Tokens</th><th class="right">Cost</th><th>Last active</th><th class="right">Actions</th></tr></thead><tbody>' + rowsHtml + '</tbody></table></div>';
 }
 
 async function toggleSessDetail(detailId, sessId, ws, idx) {
@@ -10802,7 +10847,7 @@ async function toggleSessDetail(detailId, sessId, ws, idx) {
     renderSessDetail(detail, data, idx);
     // Update pill
     const pill = document.getElementById('pill-' + idx);
-    if (pill) pill.innerHTML = statusPill({blockCount: (data.recent_blocked||[]).length}, data.scoped);
+    if (pill) pill.innerHTML = statusPill((_sessCtrlCache.items || [])[idx] || {}, data.scoped);
   } catch(e) {
     detail.innerHTML = '<div style="font-size: 12px;color:var(--tone-danger-fg)">Failed to load: ' + safe(e.message) + '</div>';
   }
@@ -10873,7 +10918,7 @@ async function sessAction(sessId, action, workspace, idx) {
       const data = await apiFetch(`/api/sessions/${encodeURIComponent(sessId)}/control${params}`);
       renderSessDetail(detail, data, idx);
       const pill = document.getElementById('pill-' + idx);
-      if (pill) pill.innerHTML = statusPill({blockCount:(data.recent_blocked||[]).length}, data.scoped);
+      if (pill) pill.innerHTML = statusPill((_sessCtrlCache.items || [])[idx] || {}, data.scoped);
     }
     toast({pause:'Scoped rules paused for this session', resume:'Session resumed', clear:'Scope cleared'}[action] || 'Done');
   } catch(e) {
@@ -11318,11 +11363,13 @@ function renderPolicyTab(data) {
   const enrolled = data.enterprise_enrolled;
   const enBanner = document.getElementById('enterpriseBanner');
   const enText = document.getElementById('enterpriseBannerText');
+  // What the layer is doing here, in the same words as the precedence card.
+  const enNote = (((data.precedence || {}).chain || []).find(x => x.scope === 'enterprise') || {}).summary || '';
   if (enrolled) {
     enBanner.className = 'banner banner-enterprise';
     enText.innerHTML = '<strong>Enterprise enrolled</strong>' +
       'Org: <code>' + safeAttr((data.enrollment||{}).org_id||'') + '</code> · Device: <code>' + safeAttr((data.enrollment||{}).device_id||'') + '</code>. ' +
-      'This policy is pushed by your org admin. To change it, go to <a href="https://prismor.dev/admin" target="_blank" style="color:inherit">prismor.dev/admin</a>.';
+      safe(enNote) + ' Your org admin sets this policy. To change it, go to <a href="https://prismor.dev/admin" target="_blank" style="color:inherit">prismor.dev/admin</a>.';
   } else if (data.revoked) {
     // "Not enrolled" is the wrong story for a device that WAS enrolled and got
     // rejected: the identity is still on disk, the cached org policy is still
@@ -11341,7 +11388,7 @@ function renderPolicyTab(data) {
   }
   document.getElementById('enterprisePolicyEditor').value = e.yaml || (
     enrolled
-      ? '# Enrolled in org ' + ((data.enrollment||{}).org_id||'') + ': no policy has been pushed to this device yet.\n# Your org admin can push a policy from prismor.dev/admin.'
+      ? '# ' + enNote
       : '# No enterprise policy: device is not enrolled.\n# Run: prismor enroll <token>'
   );
 
@@ -11456,6 +11503,17 @@ function _rulesDirty() {
   return _rulesCatalog.some(r => _rulesState[r.id] !== r.enabled);
 }
 
+// Which layer switched a rule off, and where a rule that is not built in comes from.
+const RULE_OFF_BY = {global: 'Off in the Global policy.', system: "Off in this computer's system policy.",
+  org: "Off in your organization's policy.", exemption: 'Off here by an exemption from your organization.'};
+const RULE_ORIGIN = {global: 'the Global policy', system: "this computer's system policy", project: 'this project\'s policy',
+  org: "your organization's policy", exemption: 'an exemption from your organization', pack: 'a policy pack'};
+function ruleNote(r, on, managed) {
+  return [RULE_ORIGIN[r.origin] ? 'Custom rule from ' + RULE_ORIGIN[r.origin] + '.' : '',
+    !on && RULE_OFF_BY[r.offBy] ? RULE_OFF_BY[r.offBy] + (r.offBy === 'global' && !managed ? ' Turning it on here changes this project only.' : '') : '',
+  ].filter(Boolean).join(' ');
+}
+
 let _rulesFilter = 'all';
 function renderRules() {
   const q = (document.getElementById('rulesSearch').value || '').toLowerCase();
@@ -11504,16 +11562,17 @@ function renderRules() {
     const fixed = (locked && !floorSwitch) || _policyLocked;
     // What this rule does right now. Without it every row is an identical
     // green toggle whether it stops a call or merely notes it.
+    const modeBy = r.modeBy === 'local' ? '. Set in the Global policy' : '', note = ruleNote(r, on, _policyLocked);
     const verdict = !on ? ''
       : r.blocks
-        ? '<span class="rule-verdict blocks" title="Stops the call">blocks</span>'
+        ? '<span class="rule-verdict blocks" title="Stops the call' + modeBy + '">blocks</span>'
         : r.mode
-          ? '<span class="rule-verdict reports" title="Detected and recorded, but the call proceeds">reports</span>'
+          ? '<span class="rule-verdict reports" title="Detected and recorded, but the call proceeds' + modeBy + '">reports</span>'
           : '';
     return '<div class="rule-row ' + (on ? '' : 'off') + (locked ? ' locked' : '') + '">'
       + '<span class="rule-sev ' + safeAttr(r.severity) + '">' + safe(String(r.severity || '').toLowerCase()) + '</span>'
       + '<div class="rule-main"><div class="rule-meta"><div class="rule-id">' + safe(r.id) + '</div>' + verdict + lockBadge + '</div>'
-      + '<div class="rule-title">' + safe(r.title) + '</div></div>'
+      + '<div class="rule-title">' + safe(r.title) + '</div>' + (note ? '<div class="rule-title">' + safe(note) + '</div>' : '') + '</div>'
       + '<label class="rule-toggle' + (fixed ? ' locked' : '') + '"><input type="checkbox" aria-label="' + safeAttr(r.id) + '" data-rid="' + safeAttr(r.id) + '"'
       + (floorSwitch ? ' data-floor="1"' : '') + (on ? ' checked' : '') + (fixed ? ' disabled' : '') + '><span class="rule-track"></span></label>'
       + '</div>'
@@ -11838,9 +11897,9 @@ Promise.allSettled(_bootTasks).then(() => loadFriction());
 const LOG_FACETS = [['status', 'Outcome'], ['rule', 'Rule'], ['type', 'Event type'], ['tool', 'Tool'], ['server', 'MCP server'], ['agent', 'Agent'], ['session', 'Session']];
 const LOG_STATUS = {
   allowed: ['ok', 'Allowed', 'No rule matched; the call ran.'],
-  blocked: ['danger', 'Blocked', 'A rule in enforce mode stopped it.'],
+  blocked: ['danger', 'Blocked', 'Prismor stopped it before it ran.'],
   asked: ['info', 'Asked', 'The agent asked a person to confirm it before running.'],
-  flagged: ['warn', 'Flagged', 'A rule matched but did not stop it (observe mode, or a warn or log rule).'],
+  flagged: ['warn', 'Flagged', 'A rule matched but the call was not stopped (observe mode, a warn or log rule, or Prismor was paused).'],
 };
 const _logs = { f: { status: [], rule: [], type: [], tool: [], server: [], agent: [], session: [] }, q: '', page: 1, data: null, live: false, timer: null };
 let _logsPop = null;   // {k, q}: the open filter dropdown
@@ -11989,7 +12048,7 @@ function renderLogs() {
   body.innerHTML = !d.items.length ? '<tr><td colspan="7" class="empty">No events match these filters in the last ' + d.days + ' day' + (d.days === 1 ? '' : 's') + '.</td></tr>'
     : d.items.map(it => {
       const f = it.findings[0];
-      return '<tr class="clickable-row' + (_logSel === it.id ? ' sel' : '') + '" onclick="openLogEvent(\'' + safeJsArg(it.id) + '\')">' +
+      return '<tr class="clickable-row' + (_logSel === it.id ? ' sel' : '') + '" onclick="' + (it.id ? 'openLogEvent(\'' + safeJsArg(it.id) + '\')' : 'openSessionView(\'' + safeJsArg(it.session) + '\',\'\')') + '">' +
         '<td class="logs-bar-col"><i class="logs-bar s-' + it.status + '"></i></td>' +
         '<td class="logs-time"><span title="' + safeAttr(it.abs) + '">' + safe(fmtLogTime(it.ts)) + '</span><small>' + safe(it.rel) + '</small></td>' +
         '<td class="logs-call"><code>' + logTypeIcon(it) + safe(it.tool) + '</code>' + (it.detail ? '<div class="logs-detail">' + safe(it.detail) + '</div>' : '') +
@@ -12104,6 +12163,7 @@ async function openLogEvent(id) {
   body.innerHTML =
     '<div class="mcp-kv">' +
       row('Outcome', LOG_STATUS[e.status] ? safe(LOG_STATUS[e.status][2]) : safe(e.status)) +
+      (e.refusal ? row('Reason', safe(e.refusal.replace(/^\w+:\S+ hook error: (\[.*?\]: )?/, ''))) : '') +
       row('Time', safe(e.abs)) +
       row('Session', '<a href="#" onclick="closeLogDrawer();openSessionView(\'' + safeJsArg(e.session) + '\',\'\');return false">' + safe(e.session) + '</a>' +
         ' <a href="#" class="logs-also" onclick="closeLogDrawer();openLogs({session:\'' + safeJsArg(e.session) + '\'});return false">Only this session\'s logs</a>', e.session) +
@@ -12119,7 +12179,7 @@ async function openLogEvent(id) {
         '<b>' + safe(f.title || f.category) + '</b>' + (f.on === 'result' ? '<span class="tone t-outline" title="Matched the tool\'s output, not its input">on result</span>' : '') + '</div>' +
         '<div class="logs-finding-meta">' + [f.category, f.rule && 'rule ' + f.rule, f.action && f.action + (f.mode ? ' in ' + f.mode + ' mode' : '')].filter(Boolean).map(safe).join(' · ') + '</div>' +
         (f.evidence ? '<pre class="logs-pre">' + safe(f.evidence) + '</pre>' : '') + '</div>').join('') + '</div>'
-      : '<div class="mcp-hint" style="margin-top:0">None. Prismor saw this event and let it through.</div>') +
+      : '<div class="mcp-hint" style="margin-top:0">' + (e.status === 'blocked' ? 'None on record: the check stopped the call without one.' : 'None. Prismor saw this event and let it through.') + '</div>') +
     logImagesHtml(e) +
     '<div class="mcp-section-h">' + (e.result ? 'Call record' : 'Record') + ' <span style="margin-left:auto">' + mcpCopyBtn(raw) + '</span></div>' +
     '<pre class="logs-pre logs-raw">' + safe(raw) + '</pre>' +
@@ -12142,7 +12202,9 @@ function openLogImage(src) {
 }
 function logStep(dd) {
   const items = _logs.data?.items || [], i = items.findIndex(x => x.id === _logSel);
-  if (items[i + dd]) openLogEvent(items[i + dd].id);
+  let n = i + dd;
+  while (items[n] && !items[n].id) n += dd;  // a call refused by a timeout left no record to open
+  if (items[n]) openLogEvent(items[n].id);
 }
 function closeLogDrawer() {
   _logSel = null;
@@ -12397,12 +12459,6 @@ function auiOpenPolicyRule(ruleId) {
   document.addEventListener('mouseout', e => { if (!e.relatedTarget || !host || !host.contains(e.relatedTarget)) hide(); });
   document.addEventListener('scroll', hide, true); document.addEventListener('mousedown', hide, true);
 })();
-function auiOpenLogsFiltered(opts) {
-  document.querySelector('.tab-btn[data-tab="logs"]')?.click();
-  setTimeout(() => {
-    if (opts && opts.verdict) { try { logsSet('status', opts.verdict, true); } catch (e) {} }
-  }, 200);
-}
 function auiFormatJsonHtml(raw) {
   const str = String(raw == null ? '' : raw).trim();
   if (!str) return '<span style="color:var(--gray-400)">—</span>';

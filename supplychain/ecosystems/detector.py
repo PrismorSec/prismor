@@ -542,12 +542,18 @@ _MAX_NESTED = 64  # each level names a package, and the hook refuses a command w
 
 
 def with_inner_commands(argv: List[str]) -> List[List[str]]:
-    """``argv``, then what it runs through npx or dlx: `npx pnpm add x` is also `pnpm add x`."""
+    """``argv``, then what it runs through npx or dlx: `npx pnpm add x` is also `pnpm add x`,
+    and so is `npx -p y env pnpm add x`."""
     out = [argv]
     parsed = _parse_run_once(argv)
     while parsed and parsed[1] and len(out) < _MAX_NESTED:
-        out.append(parsed[1])
-        parsed = _parse_run_once(parsed[1])
+        from prismor.runtime.policy_engine import _strip_command_wrappers
+
+        inner = _strip_command_wrappers(parsed[1])
+        if not inner:
+            break
+        out.append(inner)
+        parsed = _parse_run_once(inner)
     return out
 
 
