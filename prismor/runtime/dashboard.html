@@ -10641,10 +10641,14 @@ function gsStepLimits() {
     return gsRow({title: s.title, text: safe([s.detail, s.cost].filter(Boolean).join(' ')),
       more: gsMore(s.id, s.names ? 'Show the names' : 'Show examples', gsExamples(s)),
       ctl: gsSw(on, on ? 'gsUndo(\'' + id + '\')' : 'gsTurnOn([\'' + id + '\'])', s.title)});
-  }).join('') : '<div class="empty">' + (sc.status === 'reading' ? 'Still reading. Limits appear here when it is done.' : 'Nothing to suggest from your history.') + '</div>';
+  }).join('') : '<div class="empty">' + (sc.status === 'reading' ? 'Still reading. Limits appear here when it is done.'
+    : _gs.managed ? 'Your organization sets these limits.' : 'Nothing to suggest from your history.') + '</div>';
+  // The server keeps a finished scan until it restarts, so finding nothing needs a way to look again.
+  const again = sc.status === 'failed' || (sc.status === 'done' && !sc.calls);
   return gsCard({n: 2, done: list.length > 0 && !off.length, title: 'Add limits from your history', sub,
     meta: list.length ? fmtNum(list.length - off.length) + ' of ' + fmtNum(list.length) + ' on' : '',
-    action: off.length > 1 ? gsBtn('Turn on all ' + off.length, 'gsTurnOn(' + gsIds(off) + ')') : '',
+    action: off.length > 1 ? gsBtn('Turn on all ' + off.length, 'gsTurnOn(' + gsIds(off) + ')')
+      : again ? gsBtn('Check again', 'loadGetStarted(true)') : '',
     rows, foot: 'Limits only make things stricter. To allow something, you choose the exact call yourself.'});
 }
 
