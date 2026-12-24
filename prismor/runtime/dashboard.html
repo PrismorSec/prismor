@@ -2436,8 +2436,6 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .pc-sub-btn { font: inherit; font-size: 13px; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--hairline); background: var(--surface); color: var(--muted); cursor: pointer; }
   .pc-sub-btn.active { color: var(--ink); border-color: var(--ink); }
   #pcAgent { min-width: 180px; }
-  .upgrade-btn.rt-update { color: #1d4ed8; border-color: #bfdbfe; background: #eff6ff; }
-  html[data-theme="dark"] .upgrade-btn.rt-update { color: #93c5fd; border-color: rgba(147,197,253,.35); background: rgba(147,197,253,.08); }
   #pcAgentControls, #globalToolGrid .tp-block { border: 1px solid var(--hairline); border-radius: 8px; background: var(--surface); padding: 4px 18px; }
   #globalToolGrid .tp-block { padding: 14px 18px; }
   .rt-bar { display: flex; flex-wrap: wrap; gap: 10px 28px; align-items: center; border: 1px solid var(--hairline); border-radius: 8px; background: var(--surface); padding: 12px 18px; margin-bottom: 14px; font-size: 13px; color: var(--ink); }
@@ -2499,8 +2497,6 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
     .appr-actions { margin-left:0; }
     .appr-actions button { flex:1; min-height:40px; }
   }
-  .upgrade-btn.rt-paused { color: #b45309; border-color: #fcd34d; background: #fffbeb; }
-  html[data-theme="dark"] .upgrade-btn.rt-paused { color: #fbbf24; border-color: rgba(251,191,36,.4); background: rgba(251,191,36,.08); }
   .cl-body { padding: 8px 28px 22px; font-size: 13px; line-height: 1.55; color: var(--gray-700); max-height: 55vh; overflow-y: auto; }
   .cl-body h2 { font-size: 14px; margin: 18px 0 6px; color: var(--ink); }
   .cl-body h3 { font-size: 11px; text-transform: none; letter-spacing: 0; color: var(--muted); margin: 12px 0 4px; }
@@ -3275,16 +3271,17 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
     width: 6px !important; height: 6px !important; border-radius: 50% !important; background: var(--dot) !important; box-shadow: none !important; animation: none;
   }
   :is(.sev-critical, .sev-high, .CRITICAL, .critical, .HIGH, .high, .rule-verdict.blocks, .status-blocked, .flow-node-verdict.block, .ext-badge.changed, .t-danger, .mode-chip.enforce) { --dot: var(--dot-danger); }
-  :is(.sev-medium, .MEDIUM, .medium, .ext-badge.new, .flow-node-verdict.warn, .status-paused, .t-warn) { --dot: var(--dot-warn); }
+  :is(.sev-medium, .MEDIUM, .medium, .ext-badge.new, .flow-node-verdict.warn, .status-paused, .t-warn, .mode-chip.paused) { --dot: var(--dot-warn); }
   :is(.ext-badge.approved, .status-active, .flow-node-verdict.allow, .t-ok, .badge-live) { --dot: var(--dot-ok); }
   #statusBadge.badge-live { color: var(--ok) !important; }
   :is(.status-scoped, .t-info, .mode-chip.observe, .rule-verdict.reports) { --dot: var(--dot-info); }
   /* The topbar mode chip is a button: keep the outline, the state is the dot. */
   #modeChip.mode-chip { height: 28px !important; padding: 0 10px !important; border: 1px solid var(--sui-border-emph) !important; border-radius: var(--r-ctl) !important;
     background: var(--sui-surface) !important; color: var(--sui-fg) !important; }
-  .upgrade-btn.rt-paused, .upgrade-btn.rt-appr { background: var(--sui-surface) !important; color: var(--sui-fg) !important; border-color: var(--sui-border-emph) !important; }
-  .upgrade-btn.rt-paused::before, .upgrade-btn.rt-appr::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--dot-warn); display: inline-block; margin-right: 6px; vertical-align: middle; }
-  .upgrade-btn.rt-paused:has(.rt-dot)::before { content: none; }
+  #unlockChip { cursor: default; margin: 0 4px; color: var(--sui-fg) !important; }
+  #unlockChip[hidden] { display: none !important; }  /* .mode-chip above sets display with !important */
+  .upgrade-btn.rt-appr { background: var(--sui-surface) !important; color: var(--sui-fg) !important; border-color: var(--sui-border-emph) !important; }
+  .upgrade-btn.rt-appr::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--dot-warn); display: inline-block; margin-right: 6px; vertical-align: middle; }
   /* Neutral tags: outline badge. */
   :is(.agent-pill, .src-pill, .scoped-tag, .adv-pill, .sugg-pill, .trigger-kind, .tool-tag-badge, .hook-pill, .rule-lock, .ext-cap, .ext-kind, .flow-node-chip, .tone.t-outline) {
     display: inline-flex; align-items: center; height: 20px !important; padding: 0 6px !important; border-radius: 4px !important;
@@ -3841,6 +3838,8 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
   .prismor-cta,html[data-theme="dark"] .prismor-cta{margin:0 12px 84px}
   .topbar{padding:0 10px}.topbar-right{overflow:hidden}
   #refreshBtn,#orgBtn,#rtPause{display:none !important}
+  #modeChip,#unlockChip{order:-1} /* the bar clips on a phone: the state comes first */
+  #rtVersion button>span{display:none}
   .tab-nav{padding:6px 4px}.tab-nav-footer{position:static;margin:0;padding:0;border:0}
   :is(.stat-grid,.ref-metrics,.logs-stats,.ext-summary,.page .kpi-strip){grid-template-columns:repeat(2,minmax(0,1fr)) !important}
   .ref-metrics>.ref-card,.stat-grid>.ref-card,.logs-stat,.logs-stat+.logs-stat,.ext-stat,.ext-stat.warn,.page .kpi-strip>div{padding:10px 12px}
@@ -3888,6 +3887,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
   <symbol id="i-puzzle" viewBox="0 0 24 24"><path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"/></symbol>
   <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
   <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></symbol>
+  <symbol id="i-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4"/><path d="M12 16V8"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.5 6.3L3 16"/><path d="M3 21v-5h5"/><path d="M3 12A9 9 0 0 1 18.5 5.7L21 8"/><path d="M21 3v5h-5"/></symbol>
   <symbol id="i-radio" viewBox="0 0 24 24"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.2 19.1 19.1"/></symbol>
   <symbol id="i-pen" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.376 3.622a1 1 0 0 1 3.002 3.002L7.368 18.635a2 2 0 0 1-.855.506l-2.872.838a.5.5 0 0 1-.62-.62l.838-2.872a2 2 0 0 1 .506-.854z"/></symbol>
@@ -3972,10 +3972,11 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
       <span class="badge-dot"></span><span id="modeChipLabel">mode</span>
     </button>
     <button id="apprBtn" class="upgrade-btn rt-appr" hidden onclick="openApprovals()" title="Blocked calls waiting for your decision"></button>
+    <span id="unlockChip" class="mode-chip paused" hidden><span class="badge-dot"></span><span id="unlockLabel"></span></span>
     <span id="rtPause"></span>
     <button id="helpBtn" class="upgrade-btn" onclick="openPageHelp()" title="Open the guide for this page">Help</button>
     <button id="refreshBtn" class="upgrade-btn" title="Refresh" aria-label="Refresh" onclick="refreshDashboard()"><svg class="icon"><use href="#i-refresh"/></svg><span class="vh">Refresh</span></button>
-    <button class="upgrade-btn" id="upgradeBtn" onclick="openUpgradeModal()"><svg class="icon"><use href="#i-sparkles"/></svg> Upgrade</button>
+    <button class="upgrade-btn" id="upgradeBtn" hidden title="Upgrade to the team plan" onclick="openUpgradeModal()"><svg class="icon"><use href="#i-arrow-up"/></svg> Upgrade</button>
     <a class="upgrade-btn" id="orgBtn" hidden target="_blank" rel="noopener">Org dashboard</a>
   </div>
 </div>
@@ -7300,10 +7301,23 @@ function _modeIn(yaml) {
   const m = (yaml || '').match(/default_mode\s*:\s*(\w+)/);
   return m ? m[1] : null;
 }
+// The policy and the pause state arrive from two requests, in either order, so
+// each one redraws the chip from both. Without that it said "Blocking" while
+// Prismor was paused.
+let _chipPolicy = null;
 function updateModeChip(data) {
   const chip = document.getElementById('modeChip');
   const label = document.getElementById('modeChipLabel');
   if (!chip || !label) return;
+  data = _chipPolicy = data || _chipPolicy;
+  const r = _runtime;
+  if (r.paused) {
+    chip.className = 'mode-chip paused';
+    label.textContent = 'Paused' + (r.paused_by_org ? ' by org' : '') + timeLeft(r.paused_until);
+    chip.title = (r.paused_until ? 'Paused until ' + new Date(r.paused_until * 1000).toLocaleString() : 'Paused until resumed')
+      + (r.paused_by_org ? '. Only an org admin can resume it' : '') + '. ' + (r.pause_note || '');
+  }
+  if (!data) return;
   // Ask the server what the merged policy actually does. Reading default_mode
   // out of the YAML answers a different question: a policy written by
   // `prismor setup --mode enforce` sets default_mode: observe and flips its
@@ -7315,6 +7329,9 @@ function updateModeChip(data) {
             || _modeIn((data.project || {}).yaml)
             || _modeIn((data.global || {}).yaml)
             || 'observe';
+  _navMode = mode; if (eff.total) _navRules = eff.total;
+  syncNavCounts();
+  if (r.paused) return;
   chip.className = 'mode-chip ' + (mode === 'enforce' ? 'enforce' : 'observe');
   // A rule set to block stops nothing for an agent on Watch, so say how many
   // agents it applies to rather than one word for the whole computer.
@@ -7322,8 +7339,6 @@ function updateModeChip(data) {
   label.textContent = mode === 'enforce'
     ? (on === all ? 'Blocking' : 'Blocking ' + on + ' of ' + all)
     : limits ? 'Watching, ' + limits + ' limit' + (limits === 1 ? '' : 's') : 'Watching only';
-  _navMode = mode; if (eff.total) _navRules = eff.total;
-  syncNavCounts();
   chip.title = mode === 'enforce'
     ? (all ? 'On for ' + on + ' of ' + all + ' agents. ' : '') + (eff.blocking ? eff.blocking + ' of ' + eff.total + ' rules stop a call before it runs. Click to change which agents.' : 'Risky calls are stopped before they run. Click to change.')
     : 'Risky calls are recorded, not stopped' + (limits ? ', except for the limits you set' : '') + '. Click to turn blocking on.';
@@ -11065,7 +11080,7 @@ async function decideApproval(id, approve, forSeconds) {
   loadApprovals();
 }
 loadApprovals();
-setInterval(() => { if (!document.hidden) loadApprovals(); }, 5000);
+setInterval(() => { if (!document.hidden) { loadApprovals(); loadRuntime(); } }, 5000);  // an unlock window can be 30 s
 // Closing or reloading with unsaved rule toggles or policy YAML loses them: ask first.
 window.addEventListener('beforeunload', e => {
   const dirty = (typeof _rulesDirty === 'function' && _rulesCatalog.length && _rulesDirty())
@@ -11080,23 +11095,37 @@ window.addEventListener('beforeunload', e => {
 
 // ── Version + pause bar on the policy page ─────────────────────────────────
 let _runtime = {};
+function timeLeft(until) {
+  if (!until) return '';
+  const m = Math.max(1, Math.ceil((until * 1000 - Date.now()) / 60000));
+  return ', ' + (m < 60 ? m + 'm' : m < 2880 ? Math.round(m / 60) + 'h' : Math.round(m / 1440) + 'd') + ' left';
+}
 function renderRuntime(r) {
-  _runtime = r || {};
+  // Polled every few seconds: a redraw would drop focus and any open tooltip.
+  const setHtml = (el, html) => { if (el && el._html !== html) { el._html = html; el.innerHTML = html; } };
+  r = _runtime = r || {};
+  updateModeChip();
+  const u = document.getElementById('unlockChip');
+  if (u) {
+    u.hidden = !r.unlocked;
+    document.getElementById('unlockLabel').textContent = 'Unlocked' + timeLeft(r.unlocked_until);
+    u.title = 'Agents can edit Prismor itself (its policy, hooks and settings)'
+      + (r.unlocked_workspace ? ' in ' + r.unlocked_workspace : '') + (r.unlocked_until ? ' until ' + new Date(r.unlocked_until * 1000).toLocaleTimeString() : '')
+      + '. Close it now with: prismor lock';
+  }
   const v = document.getElementById('rtVersion');
-  if (v) v.innerHTML = r.update_available
-    ? '<button class="upgrade-btn rt-update" title="You have ' + safeAttr(r.version) + '. See what changed and update." onclick="openChangelog()">Update to ' + safe(r.latest) + '</button>'
-    : '<span title="Installed Prismor version' + (r.latest ? ': the latest release' : '') + '">v' + safe(r.version) + (r.latest ? ' · latest' : '') + '</span>';
+  setHtml(v, r.update_available
+    ? '<button class="upgrade-btn rt-update" title="You have ' + safeAttr(r.version) + '. See what changed and update." onclick="openChangelog()"><svg class="icon"><use href="#i-download"/></svg><span>Update to ' + safe(r.latest) + '</span></button>'
+    : '<span title="Installed Prismor version' + (r.latest ? ': the latest release' : '') + '">v' + safe(r.version) + (r.latest ? ' · latest' : '') + '</span>');
   const nv = document.getElementById('navVer'); if (nv) nv.textContent = 'Prismor v' + r.version;
   const od = document.getElementById('ovStatusDot'), ot = document.getElementById('ovStatusTxt');
-  if (od && ot) { od.className = 'ref-dot ' + (r.paused ? 'warn' : 'ok'); ot.textContent = r.paused ? (r.paused_by_org ? 'Paused by org' : 'Paused') : 'Active'; }
-  const p = document.getElementById('rtPause');
-  if (!p) return;
-  const until = r.paused_until ? 'Paused until ' + new Date(r.paused_until * 1000).toLocaleString() : 'Paused';
-  p.innerHTML = !r.paused
+  if (od && ot) { od.className = 'ref-dot ' + (r.paused || r.unlocked ? 'warn' : 'ok'); ot.textContent = r.paused ? (r.paused_by_org ? 'Paused by org' : 'Paused') : r.unlocked ? 'Unlocked' : 'Active'; }
+  // The chip says "Paused"; this is only the button that changes it.
+  setHtml(document.getElementById('rtPause'), !r.paused
     ? '<button class="upgrade-btn" title="Pause Prismor on this machine, for every agent and session: only floor rules block for 24 h; screening and telemetry keep running" onclick="togglePause(true)"><svg class="icon"><use href="#i-pause"/></svg> Pause all</button>'
     : r.paused_by_org
-      ? '<span class="upgrade-btn rt-paused" title="' + safeAttr(until) + '. Only an org admin can resume it.">Paused by org</span>'
-      : '<button class="upgrade-btn rt-paused" title="' + safeAttr(until) + '. Click to resume." onclick="togglePause(false)"><span class="rt-dot off"></span>All paused · Resume</button>';
+      ? ''
+      : '<button class="upgrade-btn" title="Turn Prismor back on for every agent and session" onclick="togglePause(false)"><svg class="icon"><use href="#i-play"/></svg> Resume</button>');
 }
 async function loadRuntime() {
   try { renderRuntime(await apiFetch('/api/runtime')); } catch(e) { console.error('[prismor] runtime:', e); }
@@ -12101,14 +12130,14 @@ function closeLogDrawer() {
 setInterval(() => {
   if (document.hidden) return;
   const pg = document.querySelector('.page.active')?.id || '';
-  loadStats(); loadRuntime();
+  loadStats();
   if (pg === 'page-overview') {
     loadSessions(); loadSupplyChain(); loadNetworkCalls(); loadTokens();
     if (findState.page===1 && !findState.agent && !findState.severity && !findState.category && !findState.q) loadFindings();
     if (evtState.page===1 && !evtState.verdict && !evtState.agent && !evtState.rule) loadEvents();
   }
   if (pg === 'page-sessions') { loadSessions(); loadSessionControl(); }
-  if (pg === 'page-policy') loadPolicy();
+  loadPolicy();  // the header chip, on every page: the mode can change from a terminal
   if (pg === 'page-agents' || pg === 'page-agent') loadAgents();
   if (pg === 'page-logs' && !_logs.live && _logs.page === 1) loadLogs(true);
 }, 30000);
