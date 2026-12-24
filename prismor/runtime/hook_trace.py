@@ -159,10 +159,13 @@ def predict(
     from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS
     rid = str(blocking.get("ruleId") or "")
     if rid in _SELF_PROTECTION_RULE_IDS:
-        from prismor.runtime import unlock
+        from prismor.runtime import pause, unlock
         if unlock.may_lift(rid, str(event.get("command") or ""), str(event.get("path") or ""),
-                           str(blocking.get("evidence") or "")) and unlock.is_open(unlock_workspace):
-            return {"decision": "approved", "decided_by": "user", "decision_basis": "unlock_window"}
+                           str(blocking.get("evidence") or "")):
+            if unlock.is_open(unlock_workspace):
+                return {"decision": "approved", "decided_by": "user", "decision_basis": "unlock_window"}
+            if pause.lifts_self_edit(pstate):
+                return {"decision": "flagged", "decided_by": "user", "decision_basis": "paused"}
     if dry_run:
         return {"decision": "flagged", "decided_by": "user", "decision_basis": "dry_run"}
     from prismor.runtime import pause

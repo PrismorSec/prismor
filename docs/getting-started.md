@@ -118,7 +118,7 @@ The pages are listed in the sidebar on the left.
 - **Policy Control.** The rules, and whether each one blocks or only reports.
   You can turn rules on and off and edit the list of websites agents may
   contact. Some rules are pinned: turning one off needs your unlock password, and the
-  rules that protect Prismor itself always stay on.
+  rules that protect Prismor itself cannot be turned off here.
 - **Extensions.** Skills, plugins, hooks, MCP servers, secrets and packages
   your agents used. New or changed items are flagged until someone reviews
   them. MCP servers have their own tab here.

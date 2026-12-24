@@ -754,8 +754,8 @@ dive: [`docs/prompt-guardrails.md`](./docs/prompt-guardrails.md).
 `prismor pause --indefinite` (until `prismor resume`) suspend *enforcement only* —
 observe-mode logging keeps running, secret masking stays on, and safety-floor
 rules still block. Only a human at a real terminal can lift floor rules with
-`prismor pause --hard` and their unlock password (Prismor self-protection stays
-on even then). These are for a human who needs breathing room during an
+`prismor pause --hard` and their unlock password (that also lets an agent edit
+Prismor itself, but never its password, keys, pause marker or audit trail). These are for a human who needs breathing room during an
 incident, never for getting one command through. Don't run them on your own
 initiative.
 
