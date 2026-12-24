@@ -5159,7 +5159,7 @@ def build_parser() -> argparse.ArgumentParser:
     t_install.add_argument("--scope", choices=["project", "user", "global"], default="project",
                            help="Hook scope (default: project)")
     t_install.add_argument("--no-userprompt-guard", action="store_true",
-                           help="Skip the UserPromptSubmit soft-block hook (use a clipboard filter instead)")
+                           help="Omit the UserPromptSubmit soft-block hook (use a clipboard filter instead)")
     t_install.add_argument("--no-secret-guard", action="store_true",
                            help="Omit the PreToolUse detect-and-block hook for raw secrets in tool calls")
     t_install.add_argument("--no-read-guard", action="store_true",
@@ -5173,7 +5173,7 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Claude Code, macOS/Linux: scrub Bash output through CLAUDE_CODE_SHELL_PREFIX "
                                 "so calls are not rewritten (auto mode refuses some rewritten calls)")
 
-    t_uninstall = cloak_sub.add_parser("uninstall", help="Remove secret-cloaking hooks")
+    t_uninstall = cloak_sub.add_parser("uninstall", help="Uninstall secret-cloaking hooks")
     t_uninstall.add_argument("--agent", choices=["claude", "hermes", "all"], default="claude",
                              help="Agent to remove cloaking for (default: claude)")
     t_uninstall.add_argument("--workspace", help="Workspace path")
@@ -5223,7 +5223,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     t_run = cloak_sub.add_parser(
         "run",
-        help="Run a command with @@SECRET:name@@ placeholders resolved and output scrubbed",
+        help="Run a command with @@SECRET:name@@ placeholders resolved, and scrub the values from what it prints",
     )
     t_run.add_argument("cloak_run_command", nargs=argparse.REMAINDER,
                        help="Command to execute; use `--` before the command")
