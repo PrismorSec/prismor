@@ -12,8 +12,9 @@
 - **`prismor pause --hard` also lets agents edit Prismor itself** (its policy, hooks and settings), and warns you that it does. Before, only `prismor unlock` did. The unlock password, signing keys, pause marker and audit trail stay protected. An org that turned self-edit off keeps it off, and its limit on unlock windows applies here too. The pause has to be signed with the unlock password. A hard pause that is already active when you update gains this as well; run `prismor resume` first if you don't want that. See [Pause and resume](docs/pause-and-login.md).
 
 ### Fixed
-- **A pause keeps every pinned rule blocking,** in the agent hooks. All the rules the Rules page marks that way now stay on until a hard pause, not only the core few. A call that matches one of them and an ordinary rule is judged by the one that stays on.
-- **An agent you switched off stays off during a pause,** in the agent hooks, and the message says so.
+- **Editing a project's network policy keeps the settings that already apply there.** The first change on the dashboard's Network tab, or with `prismor egress`, starts from the policy in `~/.prismor/policy.yaml`. Remove also works on a host from that file, for this project only. If a policy file can't be read, nothing is saved and the message names the file.
+- **A pause keeps every pinned rule blocking,** in the agent hooks and the ACP proxy. All the rules the Rules page marks that way now stay on until a hard pause, not only the core few. A call that matches one of them and an ordinary rule is judged by the one that stays on.
+- **An agent you switched off stays off during a pause,** in the agent hooks and the ACP proxy, and the message says so.
 - **Turning an extension on or off in the dashboard asks for your Prismor password,** like approving one does.
 - **Blocking an agent, or changing its mode, on the dashboard's Agents page applies in every project on this computer,** as on the Get started page. An IAM profile still applies to one folder, and the page says so.
 - **The Agents page shows the controls your organization set.** An agent it stopped shows as blocked, and what it decides can't be changed there.

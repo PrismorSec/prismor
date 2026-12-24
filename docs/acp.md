@@ -94,8 +94,9 @@ The editor is handed the placeholder form and a small resolver script that fills
 it in on the machine, so the real value isn't in the command it receives. The
 model never sees it.
 
-**Pause.** `prismor pause` lifts enforcement here as it does for hooks. Calls are
-still evaluated and logged, and cloak masking keeps running.
+**Pause.** `prismor pause` lifts enforcement here as it does for hooks: pinned
+rules keep blocking until `prismor pause --hard`, and an agent you switched off
+stays off. Calls are still evaluated and logged, and cloak masking keeps running.
 
 ## Coverage: what the proxy cannot see
 

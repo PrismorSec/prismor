@@ -114,6 +114,8 @@ prismor egress mode enforce
 
 `prismor egress report` lists real destinations from recorded sessions with the verdict the current policy gives each one, so you can see exactly what enforcement would break before you turn it on. Use `--fail-on-block` to gate this in CI.
 
+The first network edit in a project copies the policy already in force there (from `~/.prismor/policy.yaml`) into the project's own policy. Later changes to the user policy do not reach that project's network settings.
+
 ### Per-agent scoping
 
 A release bot needs a much smaller network than a developer's agent. Override per registered agent; the override inherits the fleet posture and layers on top:

@@ -206,6 +206,29 @@ def test_observe_mode_logs_but_relays(ws):
         ed.close()
 
 
+def _perm(ed, command):
+    return ed.prompt({"op": "perm", "options": _OPTIONS, "toolCall": {
+        "toolCallId": "p1", "title": command, "kind": "execute", "rawInput": {"command": command}}})[0]
+
+
+def test_a_pause_lifts_ordinary_rules_only(editor, monkeypatch):
+    from prismor.runtime import agents, pause
+    drop, wipe = "psql -c 'DROP TABLE users'", "rm -rf /"
+    run = lambda cmd: editor.prompt({"op": "run", "command": "bash", "args": ["-c", cmd]})[0]
+    assert "error" in run(drop)
+    state = {"paused": True, "source": "local"}
+    monkeypatch.setattr(pause, "active_state", lambda: state)
+    assert "ok" in run(drop) and "error" in run(wipe)
+    assert "error" in run(f"{drop}; docker run --privileged -v /:/host alpine")
+    assert _perm(editor, drop)["ok"]["outcome"]["optionId"] == "allow"
+    assert _perm(editor, wipe)["ok"]["outcome"]["optionId"] == "reject"
+    state["floor"] = True  # a hard pause
+    assert "ok" in run(wipe)
+    agents.upsert_agent(editor.proxy.agent_name or acp_proxy.ACP_AGENT, editor.ws, enabled=False)
+    agents._CONFIG_CACHE.clear()
+    assert "error" in run("ls")
+
+
 # ── permission requests ──────────────────────────────────────────────────────
 
 _OPTIONS = [
