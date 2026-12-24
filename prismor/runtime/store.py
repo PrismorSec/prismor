@@ -2040,6 +2040,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
     tool_breakdown: Counter = Counter()
     mcp_acc: Dict[str, Dict[str, Any]] = {}    # real MCP servers
     skill_acc: Dict[str, Dict[str, Any]] = {}  # claude skills
+    mcp_rows = 0
 
     # keyed by date string → [total, flagged]
     timeseries_acc: Dict[str, List[int]] = {}
@@ -2192,7 +2193,9 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             # Skip supply_chain events so they don't show up next to Bash/Read.
             for row in conn.execute(
                 "SELECT type, COUNT(*) as count FROM events "
-                "WHERE type != 'supply_chain' GROUP BY type"
+                "WHERE type != 'supply_chain' "
+                "AND ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) GROUP BY type",
+                (f"-{hours} hours",),
             ):
                 label = _TYPE_LABEL.get(row["type"] or "", row["type"] or "other")
                 tool_breakdown[label] += row["count"] or 0
@@ -2317,10 +2320,11 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
                   -- Only MCP and Skill calls are counted here; skip parsing the rest.
                   AND (instr(e.raw_json, 'mcp__') > 0 OR instr(e.raw_json, 'mcp_server') > 0
                        OR instr(e.raw_json, '"Skill"') > 0)
-                LIMIT 20000
+                ORDER BY e.ts DESC LIMIT 20000
                 """,  # _ENFORCED_SQL is a module constant  # nosec B608
                 (f"-{hours} hours",),
             ):
+                mcp_rows += 1
                 info = _extract_mcp_or_tool(row["raw_json"] or "")
                 if info is None or info["kind"] == "tool":
                     continue
@@ -2435,6 +2439,8 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
         "liveEvents": live_events_deduped,
         "topSessionsByBlocks": top_users,
         "topMcpAndSkills": top_mcp_and_skills,
+        # The query reads the newest 20,000 matching rows; the card says so.
+        "topMcpAndSkillsCapped": mcp_rows >= 20000,
         "severityBreakdown": {
             "critical": severity_breakdown.get("critical", 0),
             "high": severity_breakdown.get("high", 0),

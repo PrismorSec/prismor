@@ -3786,6 +3786,13 @@ html .page :is(.policy-scope-nav,.ext-kinds),html .page :is(.policy-scope-btn,.p
 .up-feat .fi .icon{color:var(--sui-fg-muted)}
 .sess-drawer,.up-modal{background:var(--sui-surface);border:1px solid var(--sui-border-emph);box-shadow:var(--sui-shadow-overlay)}
 @media(prefers-reduced-motion:reduce){.aui-tip,.aui-menu{animation:none}}
+/* A new time window is loading: the old window's numbers stay readable but faded. */
+.win-loading{display:inline-flex;align-items:center;gap:6px;flex:none;font-size:12px;color:var(--sui-fg-muted);white-space:nowrap}
+.win-loading[hidden]{display:none}
+.win-loading i{width:12px;height:12px;border-radius:50%;border:2px solid var(--sui-border);border-top-color:var(--sui-fg);animation:winSpin .8s linear infinite}
+@keyframes winSpin{to{transform:rotate(360deg)}}
+.win-wait{opacity:.4;transition:opacity .15s}
+@media(prefers-reduced-motion:reduce){.win-loading i{animation-duration:3s}.win-wait{transition:none}}
 
 /* ── Session tree ── */
 .page .aui-tcg{padding:8px 12px}
@@ -3813,7 +3820,7 @@ html .page .sess-act-btn:is(.pause,.resume,.clear):hover{background:var(--sui-ho
 html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body a scroll box and the sticky topbar scrolls away */
 .ov-table,.logs-spend,.card>div[style*="overflow-x"]{overflow-x:auto;-webkit-overflow-scrolling:touch}
 @media (max-width:1100px){
-  #daysSeg,#helpBtn{display:none}
+  #daysSeg,#helpBtn,#winLoadingTxt{display:none}
   .topbar .sel-btn.topbar-days{display:inline-flex !important}
 }
 @media (max-width:900px){
@@ -3950,6 +3957,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     <span id="breadcrumbLabel">Overview</span><span id="breadcrumbSub" hidden></span>
   </div>
   <div class="topbar-right">
+    <span id="winLoading" class="win-loading" role="status" hidden><i aria-hidden="true"></i><span id="winLoadingTxt"></span></span>
     <div class="seg" id="daysSeg" role="group" aria-label="Time window"><button type="button" data-days="1" title="Last 1 day">1d</button><button type="button" data-days="7" title="Last 7 days">7d</button><button type="button" data-days="14" title="Last 14 days">14d</button><button type="button" data-days="30" title="Last 30 days">30d</button><button type="button" data-days="90" title="Last 90 days">90d</button></div>
     <select id="globalDays" class="fsel topbar-days" title="Time window, applied across the dashboard">
       <option value="1">Last 1 day</option>
@@ -4319,7 +4327,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 
   <div class="grid" style="grid-template-columns:1fr">
     <div class="card">
-      <div class="card-title">Top MCP Servers &amp; Skills</div>
+      <div class="card-title">Top MCP Servers &amp; Skills <span class="dev-quiet" id="mcpCap" hidden>newest 20,000 calls in this window</span></div>
       <div class="chart-container" style="height:220px"><canvas id="mcpBar"></canvas></div>
     </div>
   </div>
@@ -6289,10 +6297,10 @@ async function vaultRemove(name) {
 async function loadFiles() {
   const el = document.getElementById('filesList'), q = document.getElementById('filesSearch').value.trim();
   try {
-    _filesData = (await apiFetch('/api/files?days=' + windowDays() + (q ? '&q=' + encodeURIComponent(q) : ''), {timeoutMs: 60000})).files || [];
+    _filesData = (await winFetch('/api/files?days=' + windowDays() + (q ? '&q=' + encodeURIComponent(q) : ''))).files || [];
     if (!_filesData.length) { el.innerHTML = '<div class="empty">' + (q ? 'No agent-written file matches.' : 'No agent has written a file yet.') + '</div>'; return; }
     renderFiles();
-  } catch (e) { el.innerHTML = '<div class="empty" style="color:var(--tone-danger-fg)">' + safe(e.message) + '</div>'; }
+  } catch (e) { if (!e.stale) el.innerHTML = '<div class="empty" style="color:var(--tone-danger-fg)">' + safe(e.message) + '</div>'; }
 }
 function fileRow(f, label) {
   return '<div class="file-item' + (f.path === _filesSel ? ' active' : '') + (f.deleted ? ' deleted' : '') + '" data-path="' + safeAttr(f.path) + '" onclick="openFile(this.dataset.path)">' +
@@ -6352,7 +6360,7 @@ async function openFile(path) {
 }
 async function loadFriction() {
   const out = document.getElementById('frictionOut');
-  const get = () => apiFetch('/api/friction?days=' + windowDays(), {timeoutMs: 20000});
+  const get = () => winFetch('/api/friction?days=' + windowDays());
   try {
     // The server finishes a read this page gave up on and keeps it: ask once more to pick it up.
     const d = await get().catch(e => { if (e.name === 'AbortError') return get(); throw e; });
@@ -6364,6 +6372,7 @@ async function loadFriction() {
       '<div class="dev-h">For AGENTS.md <button class="fbtn" onclick="devCopy(_frictionMd,this)">Copy</button></div>';
     window._frictionMd = ps.map(p => p.agentsMd).join('\n');
   } catch (e) {
+    if (e.stale) return;
     out.innerHTML = '<div class="empty" style="color:var(--tone-danger-fg)">' + safe(e.message) + '</div>';
     if (!_stopsDrawn) document.getElementById('stopsOut').innerHTML = out.innerHTML;
   }
@@ -6687,8 +6696,8 @@ let _depCache = null, _extTab = 'all', _extQuery = '';
 // rather than keeping a second, competing selector.
 let _depDays = +(document.getElementById('globalDays') || {}).value || 7;
 async function loadDependencies() {
-  try { _depCache = await apiFetch('/api/dependencies?days=' + _depDays, {timeoutMs: 30000}); }
-  catch (e) { _depCache = {rows: [], error: e.message}; }
+  try { _depCache = await winFetch('/api/dependencies?days=' + _depDays); }
+  catch (e) { if (!e.stale) _depCache = {rows: [], error: e.message}; }
 }
 function extItems(kind) {
   const items = new Map();
@@ -7938,6 +7947,54 @@ async function apiFetch(url, opts) {
   }
   return res.json();
 }
+// Every read that follows the top-bar window goes through here. 90 days of a
+// multi-GB store can take most of a minute, so it waits longer than apiFetch.
+// A poll that asks for what is already loading joins that read: starting it
+// again every 30 s meant a slow list never finished. Picking another window
+// cancels the old one's reads, which fail with e.stale and draw nothing.
+const WIN_READ_MS = 120000, _winReads = new Map();
+let _winSeq = 0;
+function winFetch(url) {
+  const running = _winReads.get(url);
+  if (running) return running.done;
+  const seq = _winSeq, ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), WIN_READ_MS);
+  const stale = () => Object.assign(new Error('The time window changed'), {stale: true});
+  const read = {ctl};
+  _winReads.set(url, read);
+  read.done = apiFetch(url, {signal: ctl.signal}).then(d => {
+    if (seq !== _winSeq) throw stale();
+    return d;
+  }, e => {
+    if (seq !== _winSeq) throw stale();
+    if (e.name === 'AbortError') throw Object.assign(new Error('The dashboard server took too long to answer. Refresh to try again.'), {name: 'AbortError'});
+    throw e;
+  }).finally(() => { clearTimeout(timer); if (_winReads.get(url) === read) _winReads.delete(url); });
+  return read.done;
+}
+function dropWinReads() {
+  _winSeq++;
+  _winReads.forEach(read => read.ctl.abort());
+  _winReads.clear();
+}
+// Fades what each loader draws until that loader is done, and says in the top
+// bar which window is on its way. parts: [[loader, [element ids]], ...]
+async function loadWindow(days, parts) {
+  dropWinReads();
+  const seq = _winSeq, box = document.getElementById('winLoading');
+  const label = 'Loading the last ' + (days === 1 ? '24 hours' : days + ' days') + '…';
+  const done = el => { el.classList.remove('win-wait'); el.removeAttribute('aria-busy'); };
+  document.querySelectorAll('.win-wait').forEach(done);
+  document.getElementById('winLoadingTxt').textContent = label;
+  document.getElementById('attnSub').textContent = label;
+  box.title = label; box.hidden = false;
+  await Promise.allSettled(parts.map(async ([load, ids]) => {
+    const els = ids.map(id => { const el = document.getElementById(id); return el && (el.closest('.ref-card,.ref-cluster,.ov-table,.card') || el); }).filter(Boolean);
+    els.forEach(el => { el.classList.add('win-wait'); el.setAttribute('aria-busy', 'true'); });
+    try { await load(); }
+    finally { if (seq === _winSeq) els.forEach(done); }
+  }));
+  if (seq === _winSeq) box.hidden = true;
+}
 function fmtMtime(mt) {
   if (!mt) return '';
   const d = new Date(mt * 1000);
@@ -8092,9 +8149,9 @@ function backToSessions(){
 async function ensureAllSessions(force){
   if (_allSessionsCache.length && !force) return _allSessionsCache;
   try {
-    const data = await apiFetch('/api/sessions?page=1&limit=200&sort=updatedAt&dir=desc&since_hours=' + windowDays() * 24);
+    const data = await winFetch('/api/sessions?page=1&limit=200&sort=updatedAt&dir=desc&since_hours=' + windowDays() * 24);
     _allSessionsCache = data.items || [];
-  } catch(e){ console.error('[prismor] all sessions:', e); }
+  } catch(e){ if (!e.stale) console.error('[prismor] all sessions:', e); }
   return _allSessionsCache;
 }
 
@@ -9348,7 +9405,7 @@ async function loadSessions() {
   const {page,limit,sort,dir} = sessState;
   const seq = ++_sessSeq;
   try {
-    const data = await apiFetch(`/api/sessions?page=${page}&limit=${limit}&sort=${sort}&dir=${dir}` + sessFilterQuery() + sessWindowQuery() + sessMcpQuery());
+    const data = await winFetch(`/api/sessions?page=${page}&limit=${limit}&sort=${sort}&dir=${dir}` + sessFilterQuery() + sessWindowQuery() + sessMcpQuery());
     if (seq !== _sessSeq) return;  // a newer search superseded this one
     sessAgain(data);
     const hiddenMcp = data.hiddenMcpHandshakes || 0;
@@ -9358,7 +9415,15 @@ async function loadSessions() {
     buildPager('sessPager',sessState,loadSessions);
     document.getElementById('sessCount').innerHTML=sessCountHtml(data.total, hiddenMcp);
     updateSessHeaders();
-  } catch(e){console.error('[prismor] sessions:',e);}
+  } catch(e){
+    if (e.stale || seq !== _sessSeq) return;
+    console.error('[prismor] sessions:',e);
+    // Say so: the rows on screen can be another window's.
+    document.getElementById('sessCount').textContent = 'Could not load sessions';
+    document.getElementById('ovCount').textContent = '';
+    const why = 'Could not load sessions: ' + safe(e.message) + ' <a class="link" onclick="loadSessions()">Try again</a>';
+    ['sessBody', 'ovSessBody'].forEach(id => { document.getElementById(id).innerHTML = '<tr><td colspan="8" class="empty">' + why + '</td></tr>'; });
+  }
 }
 function renderSessions(rows, hiddenMcp) {
   const tbody=document.getElementById('sessBody');
@@ -9574,7 +9639,7 @@ async function loadFindings(){
   const {page,limit,agent,severity,category,q}=findState;
   const params=new URLSearchParams({page,limit,agent,severity,category,q,days:windowDays()});
   try{
-    const data=await apiFetch('/api/findings?'+params,{timeoutMs:30000});
+    const data=await winFetch('/api/findings?'+params);
     findState.page=data.page; findState.pages=data.pages; findState.total=data.total;
     if(data.agents){
       const sel=document.getElementById('fAgent'); const cur=sel.value;
@@ -9588,6 +9653,7 @@ async function loadFindings(){
     buildPager('findPager',findState,loadFindings);
     document.getElementById('findCount').textContent=fmtNum(data.total)+' findings';
   }catch(e){
+    if(e.stale) return;
     console.error('[prismor] findings:',e);
     document.getElementById('findBody').innerHTML='<tr><td colspan="6" class="empty">Could not load findings: '+safe(e.name==='AbortError'?'the server took too long to answer.':e.message)+' <a class="link" onclick="loadFindings()">Try again</a></td></tr>';
   }
@@ -9639,19 +9705,15 @@ document.getElementById('findLimit').addEventListener('change',e=>{
 
 // ── Events ────────────────────────────────────────────────────────────────
 const evtState={page:1,limit:30,verdict:'',agent:'',rule:'',total:0,pages:1};
-let _eventsAbort = null;
 let _eventsReqId = 0;
 async function loadEvents(){
   const {page,limit,verdict,agent,rule}=evtState;
   const params=new URLSearchParams({page,limit,verdict,agent,rule,days:windowDays()});
   const reqId = ++_eventsReqId;
-  if (_eventsAbort) _eventsAbort.abort();
-  const controller = new AbortController();
-  _eventsAbort = controller;
   const container=document.getElementById('evtContainer');
   if (container) container.innerHTML='<div class="empty">Loading events…</div>';
   try{
-    const data=await apiFetch('/api/events?'+params, { signal: controller.signal });
+    const data=await winFetch('/api/events?'+params);
     if (reqId !== _eventsReqId) return;
     evtState.page=data.page; evtState.pages=data.pages; evtState.total=data.total;
     if(data.agents){
@@ -9669,11 +9731,9 @@ async function loadEvents(){
     buildPager('evtPager',evtState,loadEvents);
     document.getElementById('evtCount').textContent=fmtNum(data.total)+' events';
   }catch(e){
-    if (e.name === 'AbortError') return;
+    if (e.stale) return;
     console.error('[prismor] events:',e);
     if (reqId === _eventsReqId && container) container.innerHTML='<div class="empty">Failed to load events. Retry the filter.</div>';
-  } finally {
-    if (_eventsAbort === controller) _eventsAbort = null;
   }
 }
 // Hook wall time as the harness saw it: process start to exit.
@@ -9862,8 +9922,7 @@ function renderAttention(k){
 async function loadStats(){
   try{
     const days=document.getElementById('globalDays').value;
-    const data=await apiFetch('/api/stats?days='+days,{timeoutMs:30000});
-    if(document.getElementById('globalDays').value!==days) return;  // the window changed; its own load draws the page
+    const data=await winFetch('/api/stats?days='+days);
     const badge=document.getElementById('statusBadge');
     const hasData=data.kpis&&data.kpis.toolCallsInspected24h>0;
     badge.className='badge '+(hasData?'badge-live':'badge-demo');
@@ -9931,6 +9990,7 @@ async function loadStats(){
     const tb=data.toolCallBreakdown||[];
     toolBarChart.data.labels=tb.map(t=>t.tool); toolBarChart.data.datasets[0].data=tb.map(t=>t.count); toolBarChart.update();
     const mcp=data.topMcpAndSkills||[];
+    document.getElementById('mcpCap').hidden=!data.topMcpAndSkillsCapped;
     mcpBarChart.data.labels=mcp.map(m=>m.name); mcpBarChart.data.datasets[0].data=mcp.map(m=>m.calls); mcpBarChart.data.datasets[1].data=mcp.map(m=>m.blocked); mcpBarChart.update();
     const sessions=data.topSessionsByBlocks||[];
     const maxBlocked=sessions.length>0?sessions[0].blocked:1;
@@ -9962,6 +10022,12 @@ async function loadStats(){
       '</tr>'
     ).join('');
   }catch(e){
+    if(e.stale) return;  // the window changed; its own load draws the page
+    // The numbers on screen are another window's: clear them.
+    if(((window._stats||{}).window||{}).hours!==windowDays()*24)
+      ['kpiToolCalls','kpiFindings','kpiDangerous','kpiSessions','ringPct','ringPassed','ringBlocked','sevCritical','sevHigh','sevMedium','sevLow'].forEach(id=>{ document.getElementById(id).textContent='–'; });
+    ['kpiToolsDelta','kpiDangerousDelta'].forEach(id=>{ document.getElementById(id).textContent=''; });
+    if(_ccDays!==windowDays()) loadCallsChart(windowDays());  // its own request; it can still load
     console.error('[prismor] stats:',e);
     // Say it failed and offer a retry, rather than leaving dashes that read as zero.
     const badge=document.getElementById('statusBadge');
@@ -10012,11 +10078,11 @@ function sessAgain(d){
 }
 async function loadTokens(){
   clearTimeout(_tokTimer);
-  loadTokenBreakdown();
+  const breakdown = loadTokenBreakdown();
   const set = (id, html) => { document.getElementById(id).innerHTML = html; };
   try{
     const days = document.getElementById('globalDays').value;
-    const d = await apiFetch('/api/tokens?days=' + days, {timeoutMs: 60000});
+    const d = await winFetch('/api/tokens?days=' + days);
     // A routine refresh is done by the second ask; only a longer read is worth a note.
     _tokAsks = d.updating ? _tokAsks + 1 : 0;
     const all = d.byModel || [], models = _tokAll ? all : all.slice(0, OVERVIEW_ROWS);
@@ -10052,9 +10118,11 @@ async function loadTokens(){
       '<td class="right">' + fmtTok(o.approxTokens) + '</td></tr>').join('')
       : '<tr><td colspan="3" class="empty">No tool output recorded in this window.</td></tr>');
   }catch(e){
+    if (e.stale) return;
     set('tokSub', 'Failed to load: ' + safe(e.message));
     set('tokModelBody', '<tr><td colspan="7" class="empty">–</td></tr>');
   }
+  await breakdown;
 }
 
 async function loadTokenBreakdown(){
@@ -10063,7 +10131,7 @@ async function loadTokenBreakdown(){
   document.getElementById('tokByHead').textContent = {day:'Day', week:'Week of', month:'Month', project:'Project', agent:'Agent'}[by];
   try{
     const days = document.getElementById('globalDays').value;
-    const d = await apiFetch('/api/tokens?by=' + by + '&days=' + days, {timeoutMs: 60000});
+    const d = await winFetch('/api/tokens?by=' + by + '&days=' + days);
     tokAgain(d);
     const rows = d.rows || [];
     // Newest period first; projects and agents arrive costliest first.
@@ -10081,6 +10149,7 @@ async function loadTokenBreakdown(){
         '<td class="right">' + (r.usd === null ? '<span title="No price known for these models">–</span>' : fmtUsd(r.usd)) + '</td></tr>';
     }).join('') : '<tr><td colspan="5" class="empty">No model usage recorded in this window.</td></tr>';
   }catch(e){
+    if (e.stale) return;
     body.innerHTML = '<tr><td colspan="5" class="empty">Failed to load: ' + safe(e.message) + '</td></tr>';
   }
 }
@@ -10089,9 +10158,10 @@ let _netCache = null, _netLocal = false;
 async function loadNetworkCalls(){
   try{
     const days=document.getElementById('globalDays').value;
-    _netCache=await apiFetch('/api/network-calls?days='+days,{timeoutMs:30000});
+    _netCache=await winFetch('/api/network-calls?days='+days);
     renderNetworkCalls();
   }catch(e){
+    if(e.stale) return;
     document.getElementById('netBody').innerHTML='<tr><td colspan="7" class="empty">Failed to load: '+safe(e.message)+'</td></tr>';
   }
 }
@@ -10147,7 +10217,7 @@ function renderScBlocks(){
 async function loadSupplyChain(){
   try{
     const days=document.getElementById('globalDays').value;
-    const data=await apiFetch('/api/supply-chain?days='+days);
+    const data=await winFetch('/api/supply-chain?days='+days);
     const k=data.kpis||{};
     document.getElementById('scAllowed').textContent=fmtNum(k.allowedPackages24h||0);
     document.getElementById('scWarned').textContent=fmtNum(k.warnedPackages24h||0);
@@ -10174,7 +10244,12 @@ async function loadSupplyChain(){
         '<td>'+tsCell(s.lastSeen,s.lastSeenAbs)+'</td>'+
       '</tr>'
     ).join('');}
-  }catch(e){console.error('[prismor] supply-chain:',e);}
+  }catch(e){
+    if(e.stale) return;
+    console.error('[prismor] supply-chain:',e);
+    ['scAllowed','scWarned','scBlocked','scChecked'].forEach(id=>{ document.getElementById(id).textContent='–'; });
+    document.getElementById('scSessionsBody').innerHTML='<tr><td colspan="7" class="empty">Could not load installs: '+safe(e.message)+' <a class="link" onclick="loadSupplyChain()">Try again</a></td></tr>';
+  }
 }
 // The segmented time window drives the select, which stays the one source of truth.
 (() => {
@@ -10185,16 +10260,34 @@ async function loadSupplyChain(){
 })();
 document.getElementById('globalDays').addEventListener('change',function(){
   _depDays = +this.value || 7;
-  loadStats(); loadSupplyChain(); loadNetworkCalls(); loadTokens();
   // Every list follows the same window, so the numbers agree with each other.
   sessState.page = 1; findState.page = 1; evtState.page = 1;
-  loadSessions(); loadSessionControl(); loadFindings(); loadEvents(); loadFriction();
-  if (document.getElementById('page-files')?.classList.contains('active')) loadFiles();
-  loadAgents(); ensureAllSessions(true);
-  if (document.getElementById('page-logs')?.classList.contains('active')) { _logs.page = 1; loadLogs(); }
+  blankCallsChart('Loading…', ' ');  // loadStats draws it again
+  document.getElementById('hintActivity').textContent = document.getElementById('hintSupply').textContent = 'last ' + (windowDays() === 1 ? '24 hours' : windowDays() + ' days');
+  document.getElementById('ccCap').textContent = '';
+  const open = id => document.getElementById(id)?.classList.contains('active');
+  // Same order as at start-up: the headline first, the heavy tables after it.
+  let first;
+  const after = load => () => { const seq = _winSeq, go = () => seq === _winSeq && load(); return first.then(go, go); };
+  const parts = [
+    [() => first = loadStats(), ['ringPct', 'kpiToolCalls', 'kpiFindings', 'kpiDangerous', 'attnTitle', 'attnList', 'donutChart', 'agentBar', 'toolBar', 'mcpBar', 'usersContainer', 'patternsBody']],
+    [loadSessions, ['ovSessBody', 'sessBody']],
+    [loadSessionControl, ['sessCtrlBody']],
+    [after(loadTokens), ['tokCard']],
+    [after(loadNetworkCalls), ['netBody']],
+    [loadSupplyChain, ['scAllowed', 'scWarned', 'scBlocked', 'scChecked', 'scEcoBar', 'scBlocksBody', 'scSessionsBody']],
+    [after(loadFindings), ['findBody']],
+    [after(loadEvents), ['evtContainer']],
+    [after(loadFriction), ['frictionOut', 'stopsOut']],
+    [loadAgents, ['agentsBody']],
+    [after(() => ensureAllSessions(true)), []],
+  ];
+  if (open('page-files')) parts.push([loadFiles, ['filesList']]);
+  if (open('page-logs')) { _logs.page = 1; parts.push([loadLogs, ['logsBody']]); }
   // Extensions is driven by the same window; refresh it if it has data.
-  if (_depCache) { _depCache = null; loadDependencies().then(renderExtensions); }
-  if (document.getElementById('page-extension')?.classList.contains('active') && _extViewId) openExtension(_extViewId, true);
+  if (_depCache) { parts.push([() => loadDependencies().then(renderExtensions), []]); }
+  if (open('page-extension') && _extViewId) parts.push([() => openExtension(_extViewId, true), []]);
+  loadWindow(windowDays(), parts);
 });
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -10229,7 +10322,7 @@ function fmtLastSeen(iso) {
 
 async function loadAgents() {
   try {
-    const data = await apiFetch('/api/agents?days=' + windowDays());
+    const data = await winFetch('/api/agents?days=' + windowDays());
     _agentsCache = data;
     renderAgents(data);
     syncNavCounts();
@@ -10237,6 +10330,7 @@ async function loadAgents() {
     if (document.getElementById('pscope-tools')?.classList.contains('active')) renderGlobalTools();
     if (_pcAgent) renderAgentControls(_pcAgent);
   } catch (e) {
+    if (e.stale) return;
     console.error('[prismor] agents:', e);
     if (!_agentsCache) {
       document.getElementById('agentsBody').innerHTML =
@@ -10588,7 +10682,7 @@ async function loadSessionControl() {
   const { page, limit } = _sessCtrlData;
   const seq = ++_sessCtrlSeq;
   try {
-    const data = await apiFetch(`/api/sessions?page=${page}&limit=${limit}&sort=updatedAt&dir=desc` + sessFilterQuery() + sessWindowQuery() + sessMcpQuery());
+    const data = await winFetch(`/api/sessions?page=${page}&limit=${limit}&sort=updatedAt&dir=desc` + sessFilterQuery() + sessWindowQuery() + sessMcpQuery());
     if (seq !== _sessCtrlSeq) return;
     sessAgain(data);
     const hiddenMcp = data.hiddenMcpHandshakes || 0;
@@ -10602,6 +10696,7 @@ async function loadSessionControl() {
     document.getElementById('scSessCount').innerHTML = sessCountHtml(data.total || 0, hiddenMcp);
     buildPager('scSessPager', _sessCtrlData, () => loadSessionControl());
   } catch(e) {
+    if (e.stale) return;
     console.error('[prismor] session-ctrl:', e);
     if (seq === _sessCtrlSeq) document.getElementById('scSessCount').textContent = 'Search failed — try again';
   }
