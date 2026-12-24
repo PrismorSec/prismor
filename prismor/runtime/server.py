@@ -46,7 +46,7 @@ Write endpoints (human-only — localhost):
     PATCH /api/sessions/:id/control → body: {action, workspace, …data}
     POST /api/pause                → body: {paused} — `prismor pause` / `prismor resume`
     POST /api/update               → `prismor update`
-    (GET /api/runtime: versions + pause state; GET /api/changelog: notes since the installed version)
+    (GET /api/runtime: versions, pause and unlock state; GET /api/changelog: notes since the installed version)
 
 Every request passes ``_request_allowed``: no CORS, a loopback-only Host header
 (DNS rebinding), same-origin only (CSRF), and a token when bound off loopback.
@@ -585,9 +585,13 @@ def _version_key(v: str) -> tuple:
 def _runtime_state() -> Dict[str, Any]:
     from prismor.runtime import __version__
     from prismor.runtime import pause as _pause
+    from prismor.runtime import unlock
     from prismor.runtime.version_check import latest_known_version
     latest = latest_known_version()
     state = _pause.active_state() or {}
+    # Any window counts, also one scoped to another folder: this page is about
+    # the whole computer, and the workspace goes out with it.
+    window = unlock.active_state() or {}
     return {
         "version": __version__,
         "latest": latest,
@@ -596,6 +600,11 @@ def _runtime_state() -> Dict[str, Any]:
         # An org pause can't be lifted from here, same as `prismor resume`.
         "paused_by_org": bool(state) and (_pause.org_state() or {}).get("paused") is True,
         "paused_until": state.get("until"),
+        "pause_note": (_pause.hard_note(state) if _pause.lifts_floor(state) else _pause.FLOOR_NOTE) if state else "",
+        "unlocked": bool(window),
+        # Epoch seconds, like paused_until (the grant stores ISO text).
+        "unlocked_until": unlock._parse_iso(window.get("until")),
+        "unlocked_workspace": window.get("workspace") or "",
         "pause_needs_password": _pause.needs_password(),
     }
 

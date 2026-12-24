@@ -65,7 +65,7 @@ _SUBGROUPS: Dict[tuple, str] = {
     ("composer", "global"): "composer",
 }
 
-# Per-ecosystem flags that consume the next token, on top of _VALUE_FLAGS.
+# Per-ecosystem flags that consume the next token, instead of _VALUE_FLAGS.
 _ECO_VALUE_FLAGS: Dict[str, frozenset] = {
     # gem install NAME -v 1.2.3 ; bundle add NAME --version "~> 1.2" --group dev
     "gem": frozenset({
@@ -85,10 +85,88 @@ _ECO_VALUE_FLAGS: Dict[str, frozenset] = {
         "--branch", "--tag", "--rev", "--root", "--bin", "--example",
         "--profile", "-j", "--jobs", "--message-format", "--color", "-Z",
     }),
+    # npm, pnpm, yarn, bun and go: a flag that changes what code is fetched or
+    # run (a config file, a proxy, a shell, go's -toolexec) is left out on
+    # purpose, so its value is still checked. Never add one here.
+    "npm": frozenset((
+        "--workspace -w --prefix -C --userconfig --omit --include --only --also --cache --cache-min --cache-max "
+        "--cpu --os --libc --save-prefix --install-strategy --loglevel --location -L --otp --audit-level --depth "
+        "--fetch-retries --fetch-retry-factor --fetch-retry-maxtimeout --fetch-retry-mintimeout "
+        "--maxsockets --lockfile-version --logs-max --noproxy --scope").split()),
+    "pnpm": frozenset((
+        "--filter -F --filter-prod --dir -C --prefix --lockfile-dir --modules-dir --virtual-store-dir --store-dir "
+        "--cache-dir --global-dir --global-bin-dir --cpu --os --libc --save-prefix --save-catalog-name --loglevel "
+        "--reporter --child-concurrency --network-concurrency --fetch-retries --fetch-retry-factor "
+        "--fetch-retry-maxtimeout --fetch-retry-mintimeout --fetch-timeout --node-linker --package-import-method "
+        "--hoist-pattern --public-hoist-pattern --workspace-packages --noproxy --minimum-release-age "
+        "--minimum-release-age-exclude").split()),
+    "yarn": frozenset((
+        "--cwd --modules-folder --cache-folder --preferred-cache-folder --global-folder --link-folder --mutex "
+        "--network-timeout --network-concurrency --otp --prefix --mode").split()),
+    "bun": frozenset((
+        "--cwd --cache-dir --backend --concurrent-scripts --network-concurrency --omit --linker --cpu --os --libc "
+        "-F --minimum-release-age").split()),
+    "go": frozenset((
+        "-C -p -covermode -coverpkg -asmflags -buildmode -compiler -gccgoflags -gcflags -installsuffix -ldflags "
+        "-mod -pgo -tags").split()),
 }
 
-# Flags whose value is a non-default package source (custom registry).
+# Flags that some npm and bun versions do not know. Those read the next word as a
+# package, so it is skipped only when it is a value the flag accepts.
+_CPUS = "arm|arm64|ia32|loong64|mips|mipsel|ppc64|riscv64|s390x|x64"
+_SYSTEMS = "aix|android|darwin|freebsd|linux|netbsd|openbsd|sunos|win32"
+_KNOWN_VALUES: Dict[str, str] = {
+    "--omit": "dev|optional|peer", "--include": "prod|dev|optional|peer",
+    "--cpu": _CPUS, "--os": _SYSTEMS, "--libc": "glibc|musl",
+    "--install-strategy": "hoisted|nested|shallow|linked", "--linker": "hoisted|isolated",
+    "--location": "global|user|project", "-L": "global|user|project", "--lockfile-version": "[1-3]",
+    "--concurrent-scripts": r"\d+", "--network-concurrency": r"\d+", "--minimum-release-age": r"\d+",
+}
+
+# Flags that never take a following flag as their value. After any other flag, a
+# second flag may be the first one's value, so the word after it is checked, not
+# skipped. A flag missing here costs one check too many, never one too few.
+_SWITCHES: Dict[str, frozenset] = {
+    "npm": frozenset((
+        "-a --all --allow-same-version --audit --bin-links --color --commit-hooks --dev --dry-run --engine-strict -f "
+        "--force --foreground-scripts --format-package-lock --fund -g --global --global-style --if-present "
+        "--ignore-scripts --include-workspace-root --iwr --install-links --json --legacy-bundling --legacy-peer-deps "
+        "--link -l --long --offline --optional --package-lock --package-lock-only -p --parseable --porcelain "
+        "--prefer-dedupe --prefer-offline --prefer-online --production --progress -S --save -B --save-bundle -D "
+        "--save-dev -E --save-exact -O --save-optional --save-peer -P --save-prod --shrinkwrap --strict-peer-deps "
+        "--strict-ssl --timing --unicode --update-notifier --workspaces --ws --workspaces-update -y --yes -n --local "
+        "-s --silent -q --quiet --verbose -d -dd -ddd").split()),
+    "pnpm": frozenset((
+        "--aggregate-output --color --engine-strict --fail-if-no-match -f --force -g --global --hoist --ignore-pnpmfile "
+        "--ignore-scripts --ignore-workspace --ignore-workspace-root-check --include-workspace-root "
+        "--link-workspace-packages --lockfile --lockfile-only --offline --optional -p --parseable --prefer-offline "
+        "--production --prod -P -r --recursive -S --save -D --save-dev --dev -E --save-exact -O --save-optional "
+        "--save-peer --save-prod --save-catalog --save-workspace-protocol --shamefully-hoist "
+        "--shared-workspace-lockfile --side-effects-cache --stream --strict-peer-dependencies --unsafe-perm "
+        "--use-stderr --verify-store-integrity --workspace -w --workspace-root -s --silent -q --quiet --verbose -d"
+        ).split()),
+    "yarn": frozenset((
+        "--verbose --offline --prefer-offline --enable-pnp --pnp --disable-pnp --strict-semver --json "
+        "--ignore-scripts --har --ignore-platform --ignore-engines --ignore-optional --force --skip-integrity-check "
+        "--check-files --bin-links --flat --prod --production --lockfile --pure-lockfile --frozen-lockfile "
+        "--update-checksums --link-duplicates --emoji -s --silent --progress --non-interactive "
+        "--scripts-prepend-node-path --node-version-check --focus -W --ignore-workspace-root-check -D --dev -P --peer "
+        "-O --optional -E --exact -T --tilde -A --audit --default-rc -C --caret -F --fixed --prefer-dev -i "
+        "--interactive --cached").split()),
+    "bun": frozenset((
+        "-y --yarn -p --production --save --dry-run --frozen-lockfile -f --force --cache --silent --quiet --verbose "
+        "--progress --summary --verify --offline --prefer-offline --ignore-scripts --trust -g --global "
+        "--save-text-lockfile --lockfile-only --use-system-ca --use-openssl-ca --use-bundled-ca -d --dev -D "
+        "--save-dev --optional --peer --save-prod -E --exact -a --analyze --only-missing --catalog").split()),
+    "go": frozenset((
+        "-a -n -race -msan -asan -cover -v -work -x -json -linkshared -modcacherw -trimpath -buildvcs -t -u -d "
+        "-tool -insecure").split()),
+}
+
+# Flags whose value is a non-default package source (custom registry). `-s` is
+# --silent in npm, pnpm and yarn; `--reg` is npm's short form of --registry.
 _SOURCE_FLAGS = {"--registry", "-s", "--source", "--repository", "--index"}
+_REGISTRY_FLAGS = {"--registry", "--reg"}
 # Flags that take the package from a checkout or a folder, not the registry.
 _DIRECT_SOURCE_FLAGS: Dict[str, Dict[str, str]] = {
     "gem": {"--git": "git", "--github": "git"},
@@ -98,10 +176,11 @@ _DIRECT_SOURCE_FLAGS: Dict[str, Dict[str, str]] = {
 _VERSION_FLAGS: Dict[str, frozenset] = {
     "gem": frozenset({"-v", "--version"}),
     "cargo": frozenset({"--version", "--vers"}),
+    "npm": frozenset({"--tag"}),
 }
 _MAVEN_BINARIES = {"mvn", "mvnw", "mvn.cmd", "mvnw.cmd"}
 
-# Flags that consume the next token (so we don't mistake values for package names)
+# pip and uv flags that consume the next token, with _PIP_VALUE_FLAGS below.
 _VALUE_FLAGS = {
     "--registry", "--workspace", "-C", "--prefix", "--userconfig",
     "--requirement",
@@ -113,8 +192,6 @@ _VALUE_FLAGS = {
 
 # pip / uv / poetry flags whose value is a path or version, never a package:
 # `uv pip install --python .venv/bin/python X` must not score the interpreter path.
-# Short flags belong here, not in _VALUE_FLAGS: `go get -t` and `pnpm add -r`
-# take no value, so sharing pip's `-t`/`-r` swallowed the package after them.
 _PIP_VALUE_FLAGS = frozenset({
     "-r", "-t", "-i",
     "--python", "-p", "--python-version", "--python-platform",
@@ -282,6 +359,13 @@ def _find_install(binary: str, args: List[str]) -> Optional[tuple]:
     return None
 
 
+def _is_switch(flag: str, switches: frozenset) -> bool:
+    """`--force`, `--no-force`, `-f` or `-gf`, for the known switches."""
+    if flag.startswith("--"):
+        return flag in switches or (flag.startswith("--no-") and f"--{flag[5:]}" in switches)
+    return flag in switches or (len(flag) > 2 and all(f"-{c}" in switches for c in flag[1:]))
+
+
 def detect_install(argv: List[str]) -> Optional[InstallEvent]:
     """Parse argv (e.g. ['npm', 'install', 'express']) → InstallEvent or None.
 
@@ -307,27 +391,42 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
     value_flags = _ECO_VALUE_FLAGS.get(eco, _VALUE_FLAGS)
     if eco in ("pip", "uv"):
         value_flags = value_flags | _PIP_VALUE_FLAGS
-    source_flags = _SOURCE_FLAGS if eco in _ECO_VALUE_FLAGS else {"--registry"}
+    switches = _SWITCHES.get(eco)
+    source_flags = _SOURCE_FLAGS if eco in _ECO_VALUE_FLAGS and switches is None else _REGISTRY_FLAGS
 
     packages: List[PackageSpec] = []
     custom_registry: Optional[str] = None
-    flag_version = ""
+    flag_version = before = ""
     direct_flags = _DIRECT_SOURCE_FLAGS.get(eco, {})
     direct_source = location = ""
-    skip_next = False
+    skip_next = maybe_value = options_ended = False
 
     for i, arg in enumerate(rest):
         if skip_next:
-            skip_next = False
+            skip_next = maybe_value = False
             continue
 
         flag, eq, value = arg.partition("=")
         has_next = i + 1 < len(rest)
+        if switches is not None:
+            if eco == "go" and flag.startswith("--"):
+                flag = flag[1:]  # go reads --tags as -tags
+            elif has_next and rest[i + 1].startswith("-") and eco != "go":
+                has_next = False  # not every flag takes a flag as its value
+            unsure = maybe_value or options_ended
+            bare_flag = arg.startswith("-") and not eq
+            options_ended = options_ended or arg == "--"
+            maybe_value = bare_flag and not _is_switch(flag, switches)
+            if unsure and bare_flag:
+                continue
         if arg.startswith("-") and eq and flag in source_flags:
             custom_registry = value
         elif arg in source_flags and has_next:
             custom_registry = rest[i + 1]
             skip_next = True
+        elif eco == "npm" and flag == "--before" and (eq or has_next):
+            skip_next = not eq
+            before = value if eq else rest[i + 1]
         elif flag in _VERSION_FLAGS.get(eco, ()):
             if eq:
                 flag_version = value
@@ -339,9 +438,11 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
             skip_next = not eq and has_next
             direct_source = direct_flags[flag]
             location = rest[i + 1] if skip_next else value
-        elif arg in value_flags and has_next:
+        elif flag in value_flags and not eq and has_next:
             # cargo's --bin, --example, --target and -p may come without a value.
             skip_next = eco != "cargo" or not rest[i + 1].startswith("-")
+            if eco in ("npm", "bun") and flag in _KNOWN_VALUES:
+                skip_next = bool(re.fullmatch(_KNOWN_VALUES[flag], rest[i + 1]))
         elif arg.startswith("-"):
             pass  # other flag, ignore
         elif eco == "composer" and "/" not in arg:
@@ -362,6 +463,13 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
         # package: an empty list would let the install run unchecked.
         named = [(p.raw, p.name) for p in packages] or [(location, location)]
         packages = [PackageSpec(raw=raw, name=name, source=direct_source) for raw, name in named]
+    elif eco == "npm" and (before or flag_version):
+        # npm picks the version, so this is never an exact one: --tag applies to
+        # a bare name, --before to every name without an exact version.
+        query = f"before {before}" if before else flag_version
+        packages = [PackageSpec(raw=f"{p.name}@{query}", name=p.name, source=p.source)
+                    if p.source == "registry" and not p.version and (before or p.raw == p.name) else p
+                    for p in packages]
     elif flag_version and (eco == "cargo" or len(packages) == 1):
         # cargo applies --version to every crate named; gem takes it for one only.
         sep = "@" if eco == "cargo" else ":"
