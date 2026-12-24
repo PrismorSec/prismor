@@ -106,6 +106,12 @@ def test_a_flag_value_that_looks_like_a_subcommand_hides_nothing(command):
     ("npx pnpm add foo", ["pnpm", "foo"]), ("npx -y npm@10 install foo", ["npm", "foo"]),
     ("npm exec -- yarn add foo", ["yarn", "foo"]), ("pnpm dlx npm in foo", ["npm", "foo"]),
     ("npx -p pnpm pnpm add foo", ["pnpm", "foo"]), ("npx npx foo", ["npx", "foo"]),
+    # the tool npx starts can be a wrapper around the install
+    ("npx -p semver env npm install foo", ["semver", "foo"]), ("npx env A=1 pip install foo", ["env", "foo"]),
+    ("npm exec --package=semver -- sudo -u me npm install foo", ["semver", "foo"]),
+    ("pnpm dlx timeout 60 npx foo", ["timeout", "foo"]), ("bunx xargs -n 1 cargo add foo", ["xargs", "foo"]),
+    ("npx -p a env npx -p b nohup npm add foo", ["a", "b", "foo"]),
+    ("npx env", ["env"]), ("npx -p semver env A=1", ["semver"]),
 ])
 def test_an_install_run_through_npx_is_checked_too(command, expected):
     assert _names(command) == expected
@@ -125,7 +131,7 @@ def test_nothing_is_checked(command):
     f"npm in {BAD}", f"npm it {BAD}", f"bun a {BAD}", f"pnpm update {BAD}", f"yarn upgrade {BAD}",
     f"corepack pnpm add {BAD}", f"npx {BAD}", f"npx -y {BAD} --port 3000", f"npx -p {BAD} tool",
     f"bunx {BAD}", f"pnpm dlx {BAD}", f"yarn dlx {BAD}", f"npm exec -- {BAD}", f"npx pnpm add {BAD}",
-    f"npx -c 'npm install {BAD}'", f"npx --yes --call='npm install {BAD}'",
+    f"npx -c 'npm install {BAD}'", f"npx --yes --call='npm install {BAD}'", f"npx -p semver env npm install {BAD}",
 ])
 def test_known_malware_is_blocked(command, tmp_path, offline):
     decision, _ = _decide(command, tmp_path)
@@ -206,7 +212,8 @@ def test_the_dependency_view_counts_installs_only():
 
 @pytest.mark.parametrize("argv,blocked", [
     (["npx", BAD], True), (["npm", "in", BAD], True), (["corepack", "pnpm", "add", BAD], True),
-    (["npx", "pnpm", "add", BAD], True), (["npx", "tsc"], False), (["npx", "other@^1"], False),
+    (["npx", "pnpm", "add", BAD], True), (["npx", "-p", "semver", "env", "npm", "install", BAD], True),
+    (["npx", "tsc"], False), (["npx", "other@^1"], False),
 ])
 def test_the_wrapper_checks_the_same_commands(argv, blocked, monkeypatch, tmp_path, offline):
     from supplychain import cli
