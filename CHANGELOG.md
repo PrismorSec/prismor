@@ -1,6 +1,8 @@
 ## [Unreleased]
 
 ### Added
+- **What Prismor blocked is easy to find.** `prismor rca` and the session page list Prismor's blocks first, then its timeouts, and say who stopped every other refused call: auto mode, you, or something else. `prismor rca --blocks` and the dashboard's Sessions page list the blocks across recent sessions.
+- **A hook timeout records which call it refused.** The local audit trail keeps the command. The console gets the call's ID and a hash, and the command itself, with secrets masked, only under full capture.
 - **MCP servers added in T3 Code are in the inventory:** `prismor discover`, `prismor extensions` and the device report read them from T3 Code's settings, including servers set for one project. `prismor mcp-gateway install --all` leaves that file alone.
 - **Repository files that run commands by themselves are listed for review.** `prismor extensions list` shows the commands in `t3.json`, `.vscode/tasks.json` and dev container files that start without anyone typing them, and asks again when their text or a script they name changes. Prismor reports them; it cannot stop an editor from running them. See [Extension Ledger](docs/extensions.md#repository-files-that-run-commands).
 

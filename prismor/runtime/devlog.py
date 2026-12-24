@@ -104,6 +104,27 @@ _DENIAL = re.compile(r"(Error: )?(Blocked|\S+ hook error|Permission to use|The u
                      r"Permission for this action (?:was|has been) denied|The server-side auto mode classifier|"
                      r"Prismor|Hook PreToolUse)", re.I)
 
+# Prismor names itself at the start of what it says, after the prefix Claude puts
+# on any hook's refusal. Anchored: another hook's message can quote a path with
+# "Prismor" in it.
+_HOOK_SAID = re.compile(r"(?:Error: )?(\w+:\S+ hook error: )?(?:\[.*?\]: )?\s*(Prismor\b)?", re.S)
+_BY_KIND = {"user-rejected": "user", "automode-blocked": "auto", "automode-unavailable": "auto"}
+_BY_TEXT = (("The user doesn't want", "user"), ("The server-side auto mode classifier", "auto"),
+            ("Permission for this action", "auto"))
+
+
+def _stopped_by(text: str, kind: str = "") -> str:
+    """Who refused a call: ``prismor`` (a rule or guard), ``timeout`` (Prismor's
+    hook ran out of time), ``auto`` (auto mode), ``user`` or ``other`` (another
+    hook, a permission rule, a cancelled call, or not known)."""
+    text = re.sub(r"</?tool_use_error>", "", text or "").strip()
+    said = _HOOK_SAID.match(text)
+    if said and said.group(2):
+        return "timeout" if text.startswith("Prismor hook failed (TimeoutError", said.start(2)) else "prismor"
+    if said and said.group(1):
+        return "other"
+    return _BY_KIND.get(kind) or next((by for start, by in _BY_TEXT if text.startswith(start)), "other")
+
 
 _READERS = frozenset("cat head tail grep egrep rg sed awk less more wc ls find jq cut sort uniq tr nl "
                      "stat echo printf cd true".split())
@@ -242,6 +263,8 @@ def _from_transcript(path: str, skip: frozenset = frozenset()) -> Tuple[List[Dic
                     if item.get("is_error") in (True, "True", "true"):
                         call["error"] = body or "error"
                         call["denied"] = bool(rec.get("toolDenialKind")) or bool(_DENIAL.match(_error_line(body)))
+                        if call["denied"]:
+                            call["by"] = _stopped_by(body, str(rec.get("toolDenialKind") or ""))
                     elif call["tool"] == "Bash" and not _only_reads(str(call["input"].get("command") or "")):
                         hit = _OUTPUT_FAIL.search(body)
                         if hit:
@@ -340,7 +363,8 @@ def _from_events(conn: sqlite3.Connection, session_id: str) -> Tuple[List[Dict[s
             links["spawned_from"] = {"session": root, "title": ""}
         calls.append({"id": _call_id(meta), "ts": ts, "tool": tool, "type": typ, "input": inp if isinstance(inp, dict) else {},
                       "detail": " ".join(str(cmd or path or url or "").split())[:400],
-                      "error": blocked.get(rn, ""), "denied": rn in blocked})
+                      "error": blocked.get(rn, ""), "denied": rn in blocked,
+                      **({"by": "prismor"} if rn in blocked else {})})
     for call in calls:
         body = results.get(call["id"]) if call["id"] else None
         if body is None:
@@ -501,6 +525,9 @@ def rca(session_id: str) -> Dict[str, Any]:
     calls, meta = session_calls(session_id)
     failed = [c for c in calls if c["error"] and not c["denied"]]
     denied = [c for c in calls if c["denied"]]
+    stops = Counter(c["by"] for c in denied)
+    # The last 30 of each, so refusals by others cannot push Prismor's out.
+    kept = {id(c) for by in stops for c in [d for d in denied if d["by"] == by][-30:]}
 
     # Per agent: three parallel subagents failing once each is not one retrying.
     by_detail: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
@@ -540,7 +567,8 @@ def rca(session_id: str) -> Dict[str, Any]:
         "calls": len(calls), "failures": len(failed), "denied": len(denied),
         "firstFailure": first, "loops": loops, "reverts": reverts, "churn": churn,
         "failed": [_public(c) for c in failed[-30:]],
-        "deniedCalls": [_public(c) for c in denied[-30:]],
+        "stops": dict(stops),
+        "deniedCalls": [{**_public(c), "by": c["by"]} for c in denied if id(c) in kept],
     }
     return _redact(out)
 
@@ -920,8 +948,8 @@ def _command_key(detail: str) -> str:
     return " ".join(words[:3] if len(words) > 2 and words[1] == "-m" else words[:2])
 
 
-# {session id: (stamp of its transcripts, its failures)}, least recently used first.
-_FAILURES: Dict[str, Tuple[Any, List[Tuple[str, str, str]]]] = {}
+# {session id: (stamp of its transcripts, its failures, what Prismor stopped)}, least recently used first.
+_FAILURES: Dict[str, Tuple[Any, List[Tuple[str, str, str]], Optional[List[Dict[str, Any]]]]] = {}
 _FAILURES_MAX = 512
 _FAILURES_LOCK = threading.Lock()
 
@@ -945,28 +973,33 @@ def _transcript_stamp(session_id: str) -> Optional[Tuple[Any, ...]]:
         return None
 
 
-def _failures(session_id: str) -> List[Tuple[str, str, str]]:
-    """(command key, tool, error line) of each failed call. Transcripts run to hundreds of MB
-    across a window, so each session is parsed again only when its files change."""
+def _failures(session_id: str) -> Tuple[List[Tuple[str, str, str]], Optional[List[Dict[str, Any]]]]:
+    """(command key, tool, error line) of each failed call, and the calls Prismor stopped
+    (None without a transcript: the recorded events cannot say whether a pause let a call run).
+    Transcripts run to hundreds of MB across a window, so each session is parsed again only
+    when its files change."""
     stamp = _transcript_stamp(session_id)  # before the read: a line added during it counts as a change
     hit = _FAILURES.pop(session_id, None)
     if hit is None or stamp is None or hit[0] != stamp:
         calls, meta = session_calls(session_id, links=False)
         hit = (stamp, [((_command_key(c["detail"]) if c["tool"] == "Bash" else "") or c["tool"], c["tool"],
-                        _error_line(c["error"])) for c in calls if c["error"] and not c["denied"]])
+                        _error_line(c["error"])) for c in calls if c["error"] and not c["denied"]],
+               [{**_public(c), "by": c["by"], "sessionId": session_id} for c in calls
+                if c["denied"] and c["by"] in ("prismor", "timeout")] if meta.get("source") == "transcript" or not calls else None)
         if stamp is None or meta.get("source") != "transcript":  # events are cheap to read, and have no stamp
-            return hit[1]
+            return hit[1:]
     _FAILURES[session_id] = hit
     while len(_FAILURES) > _FAILURES_MAX:
         del _FAILURES[next(iter(_FAILURES))]
-    return hit[1]
+    return hit[1:]
 
 
 def friction(workspace: Optional[str] = None, days: int = 14, max_sessions: int = 40) -> Dict[str, Any]:
-    """Failures that recur across sessions: the things worth a line in AGENTS.md."""
+    """Failures that recur across sessions: the things worth a line in AGENTS.md.
+    ``stops`` lists the calls Prismor stopped in those sessions, newest first."""
     conn = _db()
     if conn is None:
-        return {"days": days, "sessions": 0, "patterns": []}
+        return {"days": days, "sessions": 0, "patterns": [], "stops": [], "stopsTotal": 0, "stopsUnread": 0}
     try:
         sids = [r[0] for r in conn.execute(
             "SELECT session_id FROM sessions WHERE updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
@@ -977,8 +1010,9 @@ def friction(workspace: Optional[str] = None, days: int = 14, max_sessions: int 
     capped, sids = len(sids) > max_sessions, sids[:max_sessions]
     groups: Dict[str, Dict[str, Any]] = {}
     with _FAILURES_LOCK:  # a refresh waits for the read already running instead of starting a second one
-        failed = [(sid, f) for sid in sids for f in _failures(sid)]
-    for sid, (key, tool, error) in failed:
+        read = [(sid, *_failures(sid)) for sid in sids]
+    stops = sorted((s for _, _, stopped in read for s in stopped or ()), key=lambda s: s["ts"], reverse=True)
+    for sid, (key, tool, error) in ((sid, f) for sid, failed, _ in read for f in failed):
         g = groups.setdefault(key, {"command": key, "tool": tool, "count": 0,
                                     "sessions": set(), "errors": Counter()})
         g["count"] += 1
@@ -993,7 +1027,10 @@ def friction(workspace: Optional[str] = None, days: int = 14, max_sessions: int 
                          "sessions": len(g["sessions"]), "error": err,
                          "agentsMd": f"- `{g['command']}` has failed in {len(g['sessions'])} sessions: {_clip(err, 160)}"})
     patterns.sort(key=lambda p: (-p["sessions"], -p["failures"]))
-    return _redact({"days": days, "sessions": len(sids), "capped": capped, "patterns": patterns[:25]})
+    return _redact({"days": days, "sessions": len(sids), "capped": capped, "patterns": patterns[:25],
+                    "stops": stops[:100], "stopsTotal": len(stops),
+                    # Sessions whose stops are not known, so "none" is never claimed for them.
+                    "stopsUnread": sum(stopped is None for _, _, stopped in read)})
 
 
 def on_failure(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1048,11 +1085,51 @@ def _clip(s: str, n: int = 110) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+_STOP_HEADS = (("Blocked by Prismor", ("prismor",)), ("Blocked by a Prismor timeout", ("timeout",)),
+               ("Stopped by something else", ("auto", "user", "other")))
+_STOP_WHO = {"auto": "auto mode", "user": "you", "other": "another hook, a permission rule or a cancelled call"}
+
+
+def _format_stops(r: Dict[str, Any], groups: Any) -> List[str]:
+    out: List[str] = []
+    for head, who in groups:
+        calls = [c for c in r.get("deniedCalls") or [] if c.get("by") in who]
+        total = sum((r.get("stops") or {}).get(by, 0) for by in who)
+        if calls:
+            out += ["", f"{head} ({total})" + (f", last {len(calls)} shown" if total > len(calls) else "")]
+        for c in calls:
+            out.append(f"  {(c.get('ts') or '')[:19]}  {c.get('tool')}: {_clip(c.get('detail') or '')}")
+            out += [f"    by {_STOP_WHO[c['by']]}"] if c["by"] in _STOP_WHO else []
+            out += [f"    → {c['error']}"] if c.get("error") else []
+    return out
+
+
+def format_stops(r: Dict[str, Any]) -> str:
+    """Everything Prismor stopped in the recent sessions, newest first."""
+    stops = r.get("stops") or []
+    window = (f"the newest {r['sessions']} sessions of the last {r['days']} days" if r.get("capped")
+              else f"the last {r['days']} days ({r['sessions']} sessions)")
+    unread = r.get("stopsUnread") or 0
+    note = (f"{unread} of these sessions left no transcript Prismor can read, so blocks in them are not listed. "
+            "Check one with: prismor rca <session>") if unread else ""
+    if not stops:
+        return f"No blocked call found in {window}." + (f"\n{note}" if note else "")
+    total = r.get("stopsTotal", len(stops))
+    out = [f"{total} calls blocked in {window}, newest first" + (f" (last {len(stops)} shown)" if total > len(stops) else "")]
+    for s in stops:
+        out += ["", f"{s['ts'][:19]}  session {s['sessionId'][:8]}" + ("  Prismor timed out" if s["by"] == "timeout" else ""),
+                f"  {s['tool']}: {_clip(s['detail'])}", f"    → {s['error']}"]
+    return "\n".join(out + ["", note or "One session in full: prismor rca <session>"])
+
+
 def format_rca(r: Dict[str, Any]) -> str:
     out = [f"Session {r['sessionId']}" + (f"  (branch {r['branch']})" if r.get("branch") else ""),
            f"{r['calls']} calls · {r['failures']} failed · {r['denied']} denied"]
     if r.get("source") == "events" and not r.get("outcomes"):
         out.append("(this agent's hooks don't report outcomes; failures are unknown)")
+    out += _format_stops(r, _STOP_HEADS[:2])
+    if r.get("source") == "events" and (r.get("stops") or {}).get("prismor"):
+        out.append("  (from Prismor's own record: if Prismor was paused at the time, the call ran)")
     f = r.get("firstFailure")
     if f and not any(l["detail"] == f["detail"] for l in r.get("loops") or []):
         out += ["", "First failure", f"  {f['ts'][:19]}  {f['tool']}: {_clip(f['detail'])}", f"    → {f['error']}"]
@@ -1067,9 +1144,7 @@ def format_rca(r: Dict[str, Any]) -> str:
     for c in r.get("churn") or []:
         out.append(f"Rewritten {c['writes']}×: {c['path']}")
     denied = r.get("deniedCalls") or []
-    if denied:
-        out += ["", "Blocked"] + [f"  {(c.get('ts') or '')[:19]}  {c.get('tool')}: {_clip(c.get('detail') or '')}"
-                                  + (f"\n    → {c['error']}" if c.get("error") else "") for c in denied]
+    out += _format_stops(r, _STOP_HEADS[2:])
     if not (f or denied or r.get("loops") or r.get("reverts") or r.get("churn")):
         out += ["", "Nothing went wrong that the record shows."]
     return "\n".join(out)

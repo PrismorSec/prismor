@@ -445,6 +445,67 @@ def test_watchdog_timeout_leaves_trail_record_and_spooled_event(tmp_path):
     assert ev[0]["decision_basis"] == "timeout" and ev[0]["verdict"] == "blocked" and ev[0].get("hash")
 
 
+def _timeout_rows(tmp_path, command, full_capture):
+    """(trail row, telemetry row) that a timed-out Bash call leaves behind."""
+    ws, home = tmp_path / "ws", tmp_path / "home"
+    ws.mkdir()
+    home.mkdir()
+    (home / "identity.json").write_text(json.dumps(
+        {"device_key": "k", "device_id": "dev-1", "org_id": "o", "api_base": "http://127.0.0.1:9"}))
+    code = (
+        "import json, sys\n"
+        "from prismor.runtime import hook_failclosed as h, redaction\n"
+        "from prismor.runtime.enterprise import remote_policy\n"
+        f"remote_policy.current_full_capture = lambda: {full_capture!r}\n"
+        "redaction.policy_engine(None)\n"  # a running hook has the policy loaded
+        "h._record_timeout_evidence(['--agent', 'claude'], sys.stdin.read(), 8000, True)\n")
+    payload = {"hook_event_name": "PreToolUse", "session_id": "s", "cwd": str(ws), "tool_name": "Bash",
+               "tool_use_id": "toolu_1", "tool_input": {"command": command}}
+    env = dict(os.environ, PRISMOR_HOME=str(home), PRISMOR_SECRETS_DIR=str(home / "secrets"),
+               PRISMOR_WORKSPACE=str(ws), PYTHONPATH=str(REPO_ROOT))
+    subprocess.run([sys.executable, "-c", code], input=json.dumps(payload), text=True, env=env, timeout=30, check=True)
+    trail = [json.loads(l) for l in (home / "audit" / "trail.jsonl").read_text().splitlines()]
+    spool = [json.loads(l) for p in home.glob("telemetry-spool*.jsonl") for l in p.read_text().splitlines()]
+    return ([r for r in trail if r.get("rules") == ["hook-timeout"]][0],
+            [r for r in spool if r.get("rule_id") == "hook-timeout"][0])
+
+
+# Split so no scanner reads this file as holding a key; it is not a real one.
+_FAKE_KEY = "AKIA" + "Q7ZN4XW2LMPR8KTD"
+
+
+def test_a_timeout_says_which_call_it_refused(tmp_path):
+    big = f"deploy --key {_FAKE_KEY} --to prod " + "x" * 400_000
+    trail, sent = _timeout_rows(tmp_path, big, full_capture=True)
+    assert trail["input_summary"].startswith("deploy --key")
+    assert sent["tool_use_id"] == "toolu_1"
+    assert sent["detail"]["command"].startswith("deploy --key [REDACTED] --to prod")
+    assert len(sent["detail"]["command"]) <= 2000
+    assert _FAKE_KEY not in json.dumps(sent)
+
+
+@pytest.mark.parametrize("lines", [20, 600])  # whole, and cut by the window
+def test_a_secret_on_the_cut_of_a_timed_out_call_is_not_sent(tmp_path, lines):
+    """The scrubbers match whole values, so half of one would go out as it is."""
+    from prismor.runtime.hook_failclosed import _CALL_WINDOW
+    body = "MIIEpAIBAAKCAQEA7bq9ZxLm2Pq8\n"
+    pem = "cat > k <<E\n-----BEGIN RSA PRIVATE " + "KEY-----\n" + body * lines + "-----END RSA PRIVATE " + "KEY-----"
+    trail, sent = _timeout_rows(tmp_path, pem, full_capture=True)
+    assert sent["detail"]["command"].startswith("cat > k")
+    assert "MIIE" not in json.dumps(sent) + json.dumps(trail)
+    from prismor.runtime.hook_failclosed import _call_window
+    assert _call_window("x " + _FAKE_KEY) == "x " + _FAKE_KEY  # whole: the scrubbers take it
+    assert _call_window("a " * (_CALL_WINDOW // 2 - 5) + _FAKE_KEY).rstrip().endswith("a")
+
+
+def test_a_redacted_org_gets_no_command_text_for_a_timeout(tmp_path):
+    from prismor.runtime.contract import call_hash
+    _, sent = _timeout_rows(tmp_path, "deploy the-secret-project", full_capture=False)
+    assert "detail" not in sent and sent["redacted"] is True
+    assert "the-secret-project" not in json.dumps(sent)
+    assert sent["tool_use_id"] == "toolu_1" and sent["call_hash"] == call_hash("deploy the-secret-project")
+
+
 def test_low_budget_skips_post_verdict_refusals_and_cloak_ledger_and_records_stages(tmp_path, monkeypatch):
     from prismor.runtime import hook_failclosed, perf, runtime
 

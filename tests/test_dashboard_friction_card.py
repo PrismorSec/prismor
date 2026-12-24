@@ -7,12 +7,14 @@ from pathlib import Path
 import pytest
 
 HTML = (Path(__file__).resolve().parents[1] / "prismor/runtime/dashboard.html").read_text(encoding="utf-8")
-LOAD_JS = re.search(r"async function loadFriction\(\) \{.*?\n\}", HTML, re.S).group(0)
+LOAD_JS = "\n".join(re.search(p, HTML, re.S).group(0) for p in (
+    r"async function loadFriction\(\) \{.*?\n\}", r"let _stopsDrawn = false;\nfunction renderStops\(d\) \{.*?\n\}"))
 CHECK = r"""
 const assert = require('assert');
-const out = {};
+const out = {}, els = { frictionOut: out, stopsOut: {}, stopsNote: {} };
+global.extWhen = String;
 global.window = global; global.safe = String; global.windowDays = () => 7;
-global.document = { getElementById: () => out };
+global.document = { getElementById: id => els[id] };
 const late = Object.assign(new Error('took too long'), { name: 'AbortError' }), data = { sessions: 2, patterns: [
   { command: 'npm test', sessions: 2, failures: 3, error: 'no module', agentsMd: '- x' }] };
 const run = async (...answers) => {
@@ -21,7 +23,14 @@ const run = async (...answers) => {
   await loadFriction(); return n;
 };
 (async () => {
+  assert.equal(await run(new Error('HTTP 500')), 1); assert.match(els.stopsOut.innerHTML, /HTTP 500/);
   assert.equal(await run(data), 1); assert.match(out.innerHTML, /npm test/);
+  assert.match(els.stopsOut.innerHTML, /No rule or guard stopped a call/);
+  await run({ ...data, stopsUnread: 3 });
+  assert.match(els.stopsOut.innerHTML, /in the sessions Prismor could read.*3 of these sessions left no transcript/s);
+  const stop = (by, detail) => ({ by, detail, tool: 'Bash', ts: 't', sessionId: 's1', error: 'PreToolUse:Bash hook error: [command hook 1]: Prismor blocked this action: r' });
+  await run({ ...data, stopsTotal: 2, stops: [stop('prismor', 'rm x'), stop('timeout', 'slow y')] });
+  assert.match(els.stopsOut.innerHTML, /rm x.*">Prismor blocked this action: r<.*1 more refused.*slow y/s);
   assert.equal(await run(late, data), 2); assert.match(out.innerHTML, /npm test/);
   assert.equal(await run(late, late, data), 2); assert.match(out.innerHTML, /took too long/);
   assert.equal(await run(new Error('HTTP 500'), data), 1); assert.match(out.innerHTML, /HTTP 500/);

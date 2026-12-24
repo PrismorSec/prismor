@@ -5,6 +5,8 @@ import json
 import os
 import sqlite3
 import sys
+import pytest
+
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -124,7 +126,7 @@ def test_friction_leaves_out_failures_copied_into_a_forked_session(tmp_path, mon
     initialize_database(tmp_path)
     monkeypatch.setattr(devlog, "_transcript_path", lambda conn, sid: str(path))
     monkeypatch.setattr(attribution, "lineage", lambda t: {"from": "parent", "inherited": {"u1", "u2"}})
-    assert devlog._failures("fork") == [("tox", "Bash", "no env")]
+    assert devlog._failures("fork")[0] == [("tox", "Bash", "no env")]
 
 
 def test_loop_warning_on_third_identical_failure():
@@ -349,3 +351,90 @@ def test_files_window_keeps_an_old_file_whose_folder_was_deleted_inside_it(tmp_p
     got = {f["path"][len(w) + 1:]: (f["deleted"], f["sessions"]) for f in devlog.files(f"{w}/win", days=7)["files"]}
     assert got == {"win/pkg/a.py": (True, 1), "win/both.py": (False, 1), "win/rel.py": (False, 1)}
     assert len(devlog.files(f"{w}/win")["files"]) == 4
+
+
+HOOK = "PreToolUse:Bash hook error: [command hook 1]: "
+
+
+@pytest.mark.parametrize("text,kind,by", [
+    (HOOK + "Prismor blocked this action: [HIGH] x (rule: y)", "permission-rule", "prismor"),
+    ("PreToolUse:Bash hook error: Prismor cloaking: this command reads .env", "permission-rule", "prismor"),
+    (HOOK + "Prismor hook failed (TimeoutError: hook exceeded its 8000 ms time budget); blocked", "permission-rule", "timeout"),
+    (HOOK + "Prismor hook failed (ValueError: x); blocked", "permission-rule", "prismor"),
+    # Another hook that quotes a path with Prismor in it did not become Prismor.
+    ("PreToolUse:Bash hook error: [/w/Prismor/lint.sh]: /w/Prismor/a.py is not formatted", "permission-rule", "other"),
+    ("The server-side auto mode classifier gave no verdict for Bash", "", "auto"),
+    ("This is not a judgement against Bash.", "automode-unavailable", "auto"),
+    ("The user doesn't want to take this action right now. STOP", "user-rejected", "user"),
+    ("The user doesn't want to proceed with this tool use.", "", "user"),
+    ("[Tool call not completed: your task was stopped.]", "cancelled", "other"),
+    ("Permission to use Bash has been denied.", "permission-rule", "other"),
+])
+def test_stopped_by(text, kind, by):
+    assert devlog._stopped_by(text, kind) == by
+    assert devlog._stopped_by(f"<tool_use_error>{text}</tool_use_error>", kind) == by
+
+
+def _session(tmp_path, sid, refusals):
+    recs = []
+    for i, error in enumerate(refusals):
+        recs += [_use(i, "Bash", {"command": f"cmd-{i}"}), _result(i, error, denied=True)]
+    path = tmp_path / f"{sid}.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in recs))
+    initialize_database(tmp_path)
+    conn = sqlite3.connect(prismor_home() / "prismor.db")
+    conn.execute("INSERT INTO sessions (session_id, agent, source, workspace_path, started_at, updated_at) VALUES "
+                 "(?, 'claude', 'hook', ?, datetime('now'), strftime('%Y-%m-%dT%H:%M:%S', 'now'))", (sid, str(tmp_path)))
+    conn.execute("INSERT INTO events (session_id, ts, type, agent_event, raw_json) VALUES (?, 't0', 'prompt', "
+                 "'UserPromptSubmit', ?)", (sid, json.dumps({"metadata": {"raw": {"transcript_path": str(path)}}})))
+    conn.commit()
+    conn.close()
+
+
+def test_rca_lists_prismor_stops_first_and_refusals_cannot_push_them_out(tmp_path):
+    _session(tmp_path, "s-stops", [HOOK + "Prismor blocked this action: rule a",
+                                   HOOK + "Prismor hook failed (TimeoutError: x)"]
+             + ["The user doesn't want to proceed with this tool use."] * 35)
+    r = devlog.rca("s-stops")
+    assert r["denied"] == 37 and r["stops"] == {"prismor": 1, "timeout": 1, "user": 35}
+    assert [c["detail"] for c in r["deniedCalls"][:2]] == ["cmd-0", "cmd-1"] and len(r["deniedCalls"]) == 32
+    text = devlog.format_rca(r)
+    order = [text.index(h) for h in ("Blocked by Prismor (1)", "Blocked by a Prismor timeout (1)",
+                                     "Stopped by something else (35), last 30 shown")]
+    assert order == sorted(order) and "by you" in text
+
+
+def test_stops_are_listed_across_sessions_without_other_refusals(tmp_path):
+    _session(tmp_path, "s-a", [HOOK + "Prismor blocked this action: rule a", "The user doesn't want to proceed"])
+    _session(tmp_path, "s-b", [HOOK + "Prismor hook failed (TimeoutError: x)"])
+    f = devlog.friction(days=1)
+    assert {(s["sessionId"], s["by"]) for s in f["stops"]} == {("s-a", "prismor"), ("s-b", "timeout")}
+    text = devlog.format_stops(f)
+    assert "2 calls blocked" in text and "rule a" in text and "Prismor timed out" in text
+    assert "No blocked call found" in devlog.format_stops({**f, "stops": []})
+
+
+def test_a_session_without_a_transcript_is_never_reported_clean(tmp_path):
+    """Its record says a rule blocked a call, not whether a pause let it run."""
+    initialize_database(tmp_path)
+    conn = sqlite3.connect(prismor_home() / "prismor.db")
+    conn.execute("INSERT INTO sessions (session_id, agent, source, workspace_path, started_at, updated_at) VALUES "
+                 "('s-ev', 'sdk', 'hook', ?, datetime('now'), strftime('%Y-%m-%dT%H:%M:%S', 'now'))", (str(tmp_path),))
+    for event in ("PreToolUse", "PostToolUse"):
+        conn.execute("INSERT INTO events (session_id, ts, type, agent_event, command_text, raw_json) "
+                     "VALUES ('s-ev', 't1', 'shell', ?, 'rm x', '{}')", (event,))
+    # Opened and closed again: no call, so nothing to miss.
+    conn.execute("INSERT INTO sessions (session_id, agent, source, workspace_path, started_at, updated_at) VALUES "
+                 "('s-empty', 'claude', 'hook', ?, datetime('now'), strftime('%Y-%m-%dT%H:%M:%S', 'now'))", (str(tmp_path),))
+    enforced = json.dumps({"mode": "enforce", "action": "block", "ruleId": "r"})
+    for i in (0, 1):  # before the call, and again on its result
+        conn.execute("INSERT INTO findings (finding_id, session_id, event_index, severity, title, enrichment_json) "
+                     "VALUES (?, 's-ev', ?, 'HIGH', 'rule a', ?)", (f"f{i}", i, enforced))
+    conn.commit()
+    conn.close()
+    f = devlog.friction(days=1)
+    assert f["stops"] == [] and f["stopsUnread"] == 1
+    assert "1 of these sessions left no transcript" in devlog.format_stops(f)
+    r = devlog.rca("s-ev")
+    assert r["stops"] == {"prismor": 1}
+    assert "if Prismor was paused" in devlog.format_rca(r)

@@ -4557,6 +4557,11 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     <div class="ref-card"><div class="ref-card-h"><i class="ref-dot ok"></i><span>Calls screened</span></div><div class="ref-big" id="ssCalls">-</div><div class="ref-delta" id="ssCallsSub">&nbsp;</div></div>
   </div>
 
+  <div class="card" style="margin-bottom:16px">
+    <div class="card-title">Stopped by Prismor <span class="dev-quiet" id="stopsNote"></span></div>
+    <div id="stopsOut" class="dev-list" style="max-height:360px;overflow-y:auto"><div class="empty">Loading…</div></div>
+  </div>
+
   <div class="bar sess-filters" id="sessFilters">
     <input id="sfSearch" class="finput" type="search" spellcheck="false" autocomplete="off" placeholder="Search prompt or session id" />
     <select id="sfAgent" class="fsel"><option value="">All agents</option></select>
@@ -6016,18 +6021,30 @@ function devLocateRow(idx) {
   leaf.scrollIntoView({behavior: 'smooth', block: 'center'});
   leaf.classList.remove('flash'); void leaf.offsetWidth; leaf.classList.add('flash');
 }
+const DEV_STOPPED_BY = {auto: 'Auto mode', user: 'You', other: 'Another hook, a permission rule or a cancelled call'};
 function devRca(r) {
   _devFails = [];
   const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
   if (r.source === 'events' && !r.outcomes) return {dot: '', line: 'This agent\'s hooks do not report whether a call succeeded, so failures cannot be shown.', body: ''};
   const bits = [];
+  const st = r.stops || {}, mine = st.prismor || 0, late = st.timeout || 0, others = r.denied - mine - late;
+  if (mine) bits.push('<b class="hook-bad">' + mine + ' blocked by Prismor</b>');
+  if (late) bits.push('<b>' + late + ' blocked by a Prismor timeout</b>');
   if (r.failures) bits.push('<b>' + plural(r.failures, 'call') + ' failed</b>');
-  if (r.denied) bits.push('<b>' + r.denied + ' blocked</b>');
+  if (others) bits.push(others + ' stopped by something else');
   if (r.loops.length) bits.push('<b class="hook-bad">stuck retrying ' + plural(r.loops.length, 'time') + '</b>');
   if (r.reverts.length) bits.push('<b style="color:var(--tone-warn-fg)">' + plural(r.reverts.length, 'edit') + ' undone</b>');
   if (r.churn.length) bits.push(plural(r.churn.length, 'file') + ' rewritten repeatedly');
   const line = bits.length ? bits.join(' · ') + ' <span class="ext-quiet">out of ' + r.calls + ' calls</span>' : 'All ' + r.calls + ' calls succeeded';
   let h = '';
+  const stopped = (by, title, note) => {
+    const total = by.reduce((n, k) => n + (st[k] || 0), 0), cs = (r.deniedCalls || []).filter(c => by.includes(c.by)).reverse();
+    if (!total) return '';
+    return '<div class="dev-h">' + title + ' <span class="dev-quiet">' + note + (total > cs.length ? ' · last ' + cs.length + ' of ' + total + ' shown' : '') + '</span></div>' +
+      cs.map(c => devFail(c, DEV_STOPPED_BY[c.by])).join('');
+  };
+  h += stopped(['prismor'], 'Blocked by Prismor', r.source === 'events' ? 'a rule blocked ' + (mine === 1 ? 'this call; if Prismor was paused at the time, it' : 'these calls; if Prismor was paused at the time, they') + ' ran' : 'a rule or a secret guard stopped ' + (mine === 1 ? 'this call' : 'these calls') + ' before it ran');
+  h += stopped(['timeout'], 'Blocked by a Prismor timeout', 'the check ran out of time, so the call was refused; no rule matched');
   r.loops.forEach(l => {
     h += devFail({tool: l.tool, detail: l.detail, error: l.error, ts: l.last},
       'Stuck retrying: the same call failed ' + l.count + ' times over ' + devSpan(l.first, l.last) + (l.tokens ? ', costing ' + fmtNum(l.tokens) + ' tokens' : ''));
@@ -6038,14 +6055,13 @@ function devRca(r) {
     if ((f.before || []).length) h += '<details class="dev-fail-full dev-before"><summary>what the agent did just before</summary>' + f.before.map(devCall).join('') + '</details>';
   }
   if (rest.length) h += '<div class="dev-h">' + (f ? 'Other failures' : 'Failures') + '</div>' + rest.slice().reverse().map(c => devFail(c)).join('');
-  if (r.denied) h += '<div class="dev-h">Blocked <span class="dev-quiet">a Prismor rule or a permission prompt stopped ' + (r.denied === 1 ? 'this call' : 'these calls') + '; locate one to see why</span></div>' +
-    ((r.deniedCalls || []).length ? r.deniedCalls.slice().reverse().map(c => devFail(c)).join('') : '<div class="dev-note">' + r.denied + ' blocked. They are the red rows in the flow below.</div>');
+  h += stopped(['auto', 'user', 'other'], 'Stopped by something else', 'Prismor did not stop these');
   if (r.reverts.length) h += '<div class="dev-h">Edits undone <span class="dev-quiet">the agent put back exactly what an earlier edit replaced</span></div>' + r.reverts.map(v =>
     '<div class="dev-row dev-mono">' + safe(v.path) + ' <span class="dev-quiet">' + safe(extWhen(v.ts)) + '</span></div>').join('');
   if (r.churn.length) h += '<div class="dev-h">Rewritten over and over <span class="dev-quiet">often a sign the agent was going in circles</span></div>' + r.churn.map(c =>
     '<div class="dev-row dev-mono">' + safe(c.path) + ' <span class="dev-quiet">' + c.writes + ' writes</span></div>').join('');
   if (!h) h = '<div class="empty">Nothing went wrong that the record shows.</div>';
-  return {dot: r.loops.length || r.failures ? 'bad' : r.denied || r.reverts.length || r.churn.length ? 'warn' : 'ok', line: line, body: h};
+  return {dot: mine || r.loops.length || r.failures ? 'bad' : r.denied || r.reverts.length || r.churn.length ? 'warn' : 'ok', line: line, body: h};
 }
 function devCopy(text, btn) { navigator.clipboard.writeText(text).then(() => { btn.textContent = 'Copied'; setTimeout(() => btn.textContent = 'Copy', 1200); }); }
 async function loadSessionDev(sessionId) {
@@ -6055,7 +6071,7 @@ async function loadSessionDev(sessionId) {
   try { d = await apiFetch('/api/sessions/' + encodeURIComponent(sessionId) + '/dev', {timeoutMs: 20000}); } catch (e) { return; }
   if (!_sessionViewState || _sessionViewState.sessionId !== sessionId || !d.rca) return;
   const r = d.rca, ch = d.changes, rc = devRca(r);
-  let h = '<details name="sesssum" class="sess-ext-all"' + (r.loops.length || r.reverts.length ? ' open' : '') + '>' + sessHead(rc.dot, 'Problems', rc.line) + rc.body;
+  let h = '<details name="sesssum" class="sess-ext-all"' + (r.loops.length || r.reverts.length || (r.stops || {}).prismor ? ' open' : '') + '>' + sessHead(rc.dot, 'Problems', rc.line) + rc.body;
   h += '</details>';
   h += '<details name="sesssum" class="sess-ext-all">' + sessHead('', 'Changes', '' +
     ch.files.length + ' file' + (ch.files.length === 1 ? '' : 's') + ' · ' + devCounts({added: ch.files.reduce((n, f) => n + f.added, 0), removed: ch.files.reduce((n, f) => n + f.removed, 0), removedUnknown: ch.files.some(f => f.removedUnknown)}) + ' · ' + ch.commands.length + ' commands' + (ch.branch && ch.branch !== 'HEAD' ? ' · on ' + safe(ch.branch) : '')) +
@@ -6340,13 +6356,37 @@ async function loadFriction() {
   try {
     // The server finishes a read this page gave up on and keeps it: ask once more to pick it up.
     const d = await get().catch(e => { if (e.name === 'AbortError') return get(); throw e; });
+    renderStops(d);
     const ps = d.patterns || [];
     if (!ps.length) { out.innerHTML = '<div class="empty">No failure repeated across the last ' + d.sessions + ' sessions.</div>'; return; }
     out.innerHTML = ps.map(p => '<div class="dev-row"><div class="dev-mono"><b>' + safe(p.command) + '</b> <span class="dev-quiet">' + p.sessions + ' sessions · ' + p.failures + ' failures</span></div>' +
       '<div class="dev-mono dev-err">' + safe(p.error) + '</div></div>').join('') +
       '<div class="dev-h">For AGENTS.md <button class="fbtn" onclick="devCopy(_frictionMd,this)">Copy</button></div>';
     window._frictionMd = ps.map(p => p.agentsMd).join('\n');
-  } catch (e) { out.innerHTML = '<div class="empty" style="color:var(--tone-danger-fg)">' + safe(e.message) + '</div>'; }
+  } catch (e) {
+    out.innerHTML = '<div class="empty" style="color:var(--tone-danger-fg)">' + safe(e.message) + '</div>';
+    if (!_stopsDrawn) document.getElementById('stopsOut').innerHTML = out.innerHTML;
+  }
+}
+// What Prismor stopped, across the recent sessions. Read from the agents' own
+// transcripts, so a call a pause let through is not listed.
+let _stopsDrawn = false;
+function renderStops(d) {
+  const out = document.getElementById('stopsOut'), all = d.stops || [], total = d.stopsTotal || 0;
+  const rules = all.filter(s => s.by === 'prismor'), late = all.filter(s => s.by === 'timeout');
+  _stopsDrawn = true;
+  document.getElementById('stopsNote').textContent = total + ' call' + (total === 1 ? '' : 's') + ' in the ' + (d.capped ? 'newest ' : '') + d.sessions + ' session' + (d.sessions === 1 ? '' : 's') + ' of the last ' + d.days + ' days' +
+    (total > all.length ? ' · last ' + all.length + ' of ' + total : '');
+  const row = s => {
+    const cmd = String(s.detail || '').split('\n')[0], why = String(s.error || '').replace(/^\w+:\S+ hook error: (\[.*?\]: )?/, '');
+    return '<div class="dev-row"><div><b>' + safe(s.tool) + '</b> ' + safe(cmd.length > 160 ? cmd.slice(0, 160) + '…' : cmd) + '</div>' +
+      '<div class="dev-err">' + safe(why) + '</div>' +
+      '<div class="dev-quiet" style="margin:0">' + safe(extWhen(s.ts)) + ' · <a class="ext-sess" href="#/session/' + encodeURIComponent(s.sessionId) + '">session ' + safe(s.sessionId.slice(0, 8)) + '</a></div></div>';
+  };
+  const unread = d.stopsUnread || 0;
+  out.innerHTML = (rules.map(row).join('') || '<div class="empty">No rule or guard stopped a call' + (unread ? ' in the sessions Prismor could read' : '') + '.</div>') +
+    (late.length ? '<details class="dev-fail-full"><summary>' + late.length + ' more refused because the Prismor check timed out</summary>' + late.map(row).join('') + '</details>' : '') +
+    (unread ? '<div class="dev-quiet" style="margin:8px 0 0">' + unread + ' of these sessions left no transcript to read, so blocks in ' + (unread === 1 ? 'it' : 'them') + ' are not listed here. Open the session to check.</div>' : '');
 }
 
 // ── Extensions: the ledger of what puts instructions or code into the agent ──
@@ -11636,6 +11676,8 @@ const _bootTasks = [
 ];
 // Last: its first answer after a restart reads up to 40 transcripts, which took
 // 25 s next to the requests above and passed the 20 s limit.
+// The Sessions page opens on this list; elsewhere it can wait its turn.
+if (location.hash.startsWith('#/sessions')) loadFriction();
 Promise.allSettled(_bootTasks).then(() => loadFriction());
 // Background refresh: nothing while the tab is hidden, and only what the page
 // in front of you shows (plus the headline numbers behind the sidebar counts).
