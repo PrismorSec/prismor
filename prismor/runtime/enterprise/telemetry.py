@@ -139,7 +139,8 @@ def scrub(text: str, scrubbers: List[re.Pattern[str]]) -> str:
     """
     if not text:
         return text
-    out = text
+    from prismor.runtime.cloaking.patterns import mask_private_keys
+    out = mask_private_keys(text)  # first: the patterns know only a key's first line
     for rx in scrubbers:
         out = rx.sub(_REDACTED, out)
     return out
@@ -182,13 +183,14 @@ def _safe_title(title: Any, scrubbers: List[re.Pattern[str]], mask: Any = None) 
     scrubbed."""
     if not isinstance(title, str) or not title:
         return title
+    from prismor.runtime.cloaking.patterns import mask_private_keys
     kept: List[str] = []
 
     def _hold(m: "re.Match[str]") -> str:
         kept.append(m.group(0))
         return f"\x00{len(kept) - 1}\x00"
 
-    t = title
+    t = mask_private_keys(title)
     for static in _catalog_titles():
         if static in t:
             t = re.sub(re.escape(static), _hold, t)
@@ -246,6 +248,8 @@ def build_record(
     metadata and hashes — no user free text. In full mode, scrubbed raw
     evidence/content is added under ``detail``.
     """
+    from prismor.runtime.cloaking.patterns import mask_private_keys
+
     extra = extra or {}
     event_type = str(event.get("type", "")).lower() or None
     # Compile scrubbers up front — used to sanitize the title in redacted mode
@@ -262,7 +266,9 @@ def build_record(
     # but secret-shaped substrings are still scrubbed as defense-in-depth.
     raw_title = finding.get("title")
     # ``mask`` first, and before any cut below: half a value matches nothing.
+    # Private keys before that: a masked digit run would split the key body.
     def clean(text: str) -> str:
+        text = mask_private_keys(text)
         return scrub(mask(text) if mask is not None else text, scrubbers)
 
     title = _safe_title(raw_title, scrubbers, mask) if not full_capture else clean(raw_title) if isinstance(raw_title, str) else raw_title

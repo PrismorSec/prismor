@@ -327,6 +327,33 @@ def scrub_text(text: str, *, secrets: Optional[Dict[str, str]] = None) -> str:
     return scrub_wrapped(out, pairs) if _may_hold("".join(out.split()), heads) else out
 
 
+def mask_unregistered_keys(text: str) -> str:
+    """Mask private keys that are not in the vault whole. Goes before
+    :func:`scrub_text`: the guards vault a pasted key's header and first line,
+    and swapping those for a placeholder would leave the other lines readable."""
+    if "PRIVATE" not in text:
+        return text
+    from prismor.runtime.cloaking.patterns import mask_private_keys
+    return mask_private_keys(text, (v for v in _read_secret_map().values() if is_scrubbable_secret(v.strip())))
+
+
+def mask_response_main() -> None:
+    """For recloak-mcp.sh: a tool response as JSON on stdin, printed back with
+    unregistered private keys masked in every string."""
+    import json
+
+    def walk(x):
+        if isinstance(x, str):
+            return mask_unregistered_keys(x)
+        if isinstance(x, list):
+            return [walk(v) for v in x]
+        return {k: walk(v) for k, v in x.items()} if isinstance(x, dict) else x
+
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    json.dump(walk(json.load(sys.stdin)), sys.stdout, ensure_ascii=False, separators=(",", ":"))
+
+
 def _split_env_assignments(args: List[str]) -> tuple[Dict[str, str], List[str]]:
     """Split leading shell-style env assignments from the command argv."""
     env_updates: Dict[str, str] = {}

@@ -152,8 +152,8 @@ def redact_text(
             _pass_failed("organization data", None, strict)
 
     try:
-        from prismor.runtime.cloaking.runtime import scrub_text
-        text = scrub_text(text)
+        from prismor.runtime.cloaking.runtime import mask_unregistered_keys, scrub_text
+        text = scrub_text(mask_unregistered_keys(text))
     except Exception as exc:
         _pass_failed("registered secrets", exc, strict)
 
