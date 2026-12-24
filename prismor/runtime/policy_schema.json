@@ -164,6 +164,20 @@
           "description": "Settings for the optional LLM-assisted semantic prompt-injection layer.",
           "additionalProperties": true
         },
+        "shell_complexity": {
+          "type": "object",
+          "description": "Optional flag for long/obfuscated shell commands. Off by default; never blocks.",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "low_threshold": {"type": "number", "minimum": 0, "maximum": 1},
+            "high_threshold": {"type": "number", "minimum": 0, "maximum": 1},
+            "action": {"type": "string", "enum": ["warn", "step_up", "log"]},
+            "judge": {"type": "boolean", "description": "Escalate the middle band to the semantic_guard judge."},
+            "judge_flag_threshold": {"type": "number", "minimum": 0, "maximum": 1},
+            "budget_ms": {"type": "number", "minimum": 0}
+          }
+        },
         "inventory": {
           "type": "object",
           "description": "Shadow-agent inventory (prismor discover endpoint). Secret values are never stored here; sink credentials stay in the environment or Cloak.",
