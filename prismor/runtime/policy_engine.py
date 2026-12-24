@@ -1573,6 +1573,8 @@ class PolicyEngine:
         # Rule ids the signed org policy sets. Local layers can't loosen them.
         self._org_rule_ids: set[str] = set()
         self._pre_local: Dict[str, Dict[str, Any]] = {}
+        # Every rule after all layers merged, switched-off ones included.
+        self.merged_rules: Dict[str, Dict[str, Any]] = {}
         self.block_categories: set[str] = set()
         self._manifest_re: Optional[re.Pattern[str]] = None
         self.egress_allowlist = []
@@ -1898,6 +1900,8 @@ class PolicyEngine:
                 merged["_layer"] = source
                 if "mode" in rule:
                     merged["_mode_layer"] = source
+                if "enabled" in rule:
+                    merged["_enabled_layer"] = source
                 rules_by_id[rule["id"]] = merged
             else:
                 # No existing rule with this id. Treat it as a brand-new rule only
@@ -1917,6 +1921,8 @@ class PolicyEngine:
                 rule["_layer"] = source
                 if "mode" in rule:
                     rule["_mode_layer"] = source
+                if "enabled" in rule:
+                    rule["_enabled_layer"] = source
                 rules_by_id[rule["id"]] = rule
         allowlist_raw.extend(
             {**a, "_source": source} if isinstance(a, dict) else a
@@ -2495,6 +2501,7 @@ class PolicyEngine:
             floor_off = {rid for rid in _floor_off_ids() if rid not in _SELF_PROTECTION_RULE_IDS}
         self.floor_off: set = floor_off
 
+        self.merged_rules = rules_by_id
         # Compile rules.
         for rule_data in rules_by_id.values():
             if rule_data.get("id") in floor_off:

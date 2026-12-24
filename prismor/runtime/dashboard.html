@@ -4947,11 +4947,12 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 
   <!-- Global policy -->
   <div id="pscope-global" class="policy-scope-pane">
-    <div class="banner banner-warn">
+    <div class="banner banner-info">
       <span class="banner-icon"><svg class="icon"><use href="#i-globe"/></svg></span>
       <div class="banner-text">
-        <strong>Global policy: not applied by the runtime yet</strong>
-        Edits here do not change what agents may do. Use the <strong>Project</strong> tab.
+        <strong>Global policy</strong>
+        Applies to every project on this computer. A project policy can change it for one project,
+        and an organization policy overrides both. Neither file can switch off the pinned safety rules.
         Path: <code id="globalPolicyPath">~/.prismor/policy.yaml</code>
       </div>
     </div>
@@ -7885,7 +7886,6 @@ function renderPolicyPrecedenceHtml(precedence, opts = {}) {
       '<div style="font-size: 12px;color:var(--gray-500);margin-top:4px">' + safe(intro) + '</div>' +
       '<div style="font-size: 12px;color:var(--gray-400);margin-top:8px">No policy layers loaded yet.</div>';
   }
-  const seenWinner = chain.findIndex(e => e.winning);
   return '<div class="drawer-section-title">' + safe(title) + '</div>' +
     '<div style="font-size: 12px;color:var(--gray-500);margin-top:4px;margin-bottom:10px">' + safe(intro) + '</div>' +
     '<div class="prec-table">' +
@@ -7894,9 +7894,8 @@ function renderPolicyPrecedenceHtml(precedence, opts = {}) {
       const status = entry.winning ? ['governs', 'Governs']
         : !entry.exists ? ['unset', entry.status || 'Not set']
         : entry.scope === 'default' ? ['fallback', 'Fallback']
-        // The engine never reads the global file (see _policy_layer_summary).
-        : entry.scope === 'global' ? ['unset', 'Not merged']
-        : idx > seenWinner && seenWinner >= 0 ? ['over', 'Overridden'] : ['over', 'Present'];
+        // Layers merge rule by rule, so what the one above leaves out still counts.
+        : ['over', 'Also applies'];
       const mode = entry.exists && entry.mode
         ? '<span class="prec-mode ' + (entry.mode === 'enforce' ? 'enf' : '') + '">' + safe(entry.mode) + '</span>' : '<span class="prec-mode">-</span>';
       const action = entry.scope === 'session'
@@ -11461,6 +11460,17 @@ function _rulesDirty() {
   return _rulesCatalog.some(r => _rulesState[r.id] !== r.enabled);
 }
 
+// Which layer switched a rule off, and where a rule that is not built in comes from.
+const RULE_OFF_BY = {global: 'Off in the Global policy.', system: "Off in this computer's system policy.",
+  org: "Off in your organization's policy.", exemption: 'Off here by an exemption from your organization.'};
+const RULE_ORIGIN = {global: 'the Global policy', system: "this computer's system policy", project: 'this project\'s policy',
+  org: "your organization's policy", exemption: 'an exemption from your organization', pack: 'a policy pack'};
+function ruleNote(r, on, managed) {
+  return [RULE_ORIGIN[r.origin] ? 'Custom rule from ' + RULE_ORIGIN[r.origin] + '.' : '',
+    !on && RULE_OFF_BY[r.offBy] ? RULE_OFF_BY[r.offBy] + (r.offBy === 'global' && !managed ? ' Turning it on here changes this project only.' : '') : '',
+  ].filter(Boolean).join(' ');
+}
+
 let _rulesFilter = 'all';
 function renderRules() {
   const q = (document.getElementById('rulesSearch').value || '').toLowerCase();
@@ -11509,16 +11519,17 @@ function renderRules() {
     const fixed = (locked && !floorSwitch) || _policyLocked;
     // What this rule does right now. Without it every row is an identical
     // green toggle whether it stops a call or merely notes it.
+    const modeBy = r.modeBy === 'local' ? '. Set in the Global policy' : '', note = ruleNote(r, on, _policyLocked);
     const verdict = !on ? ''
       : r.blocks
-        ? '<span class="rule-verdict blocks" title="Stops the call">blocks</span>'
+        ? '<span class="rule-verdict blocks" title="Stops the call' + modeBy + '">blocks</span>'
         : r.mode
-          ? '<span class="rule-verdict reports" title="Detected and recorded, but the call proceeds">reports</span>'
+          ? '<span class="rule-verdict reports" title="Detected and recorded, but the call proceeds' + modeBy + '">reports</span>'
           : '';
     return '<div class="rule-row ' + (on ? '' : 'off') + (locked ? ' locked' : '') + '">'
       + '<span class="rule-sev ' + safeAttr(r.severity) + '">' + safe(String(r.severity || '').toLowerCase()) + '</span>'
       + '<div class="rule-main"><div class="rule-meta"><div class="rule-id">' + safe(r.id) + '</div>' + verdict + lockBadge + '</div>'
-      + '<div class="rule-title">' + safe(r.title) + '</div></div>'
+      + '<div class="rule-title">' + safe(r.title) + '</div>' + (note ? '<div class="rule-title">' + safe(note) + '</div>' : '') + '</div>'
       + '<label class="rule-toggle' + (fixed ? ' locked' : '') + '"><input type="checkbox" aria-label="' + safeAttr(r.id) + '" data-rid="' + safeAttr(r.id) + '"'
       + (floorSwitch ? ' data-floor="1"' : '') + (on ? ' checked' : '') + (fixed ? ' disabled' : '') + '><span class="rule-track"></span></label>'
       + '</div>'

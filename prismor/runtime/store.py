@@ -4584,15 +4584,15 @@ def _policy_layer_summary(scope: str, layer: Dict[str, Any]) -> str:
             )
         return "No project override file for this workspace."
     if scope == "global":
-        # The engine merges defaults → project → org; it never reads this file
-        # (grep prismor_home in policy_engine.py). Listing it in the chain
-        # without saying so implies a layer that does not take part.
+        # Merge order in PolicyEngine._load: defaults, packs, this file, project, org.
         if layer.get("exists"):
+            text = layer.get("yaml") or ""
             return (
-                "This file exists but the policy engine does not currently merge it — "
-                "it changes nothing on its own. Use the project policy instead."
+                f"Applies to every project on this computer. Default mode: {_policy_default_mode(text)}. "
+                f"{_policy_rule_override_count(text)} explicit rule override(s). "
+                "A project or organization policy comes after it and wins where they differ."
             )
-        return "No custom global policy on this machine (this layer is not applied by the runtime)."
+        return "No Global policy on this computer. If you add one, it applies to every project."
     return ""
 
 
@@ -4983,151 +4983,120 @@ def remove_egress_host(workspace: Path, host: str) -> Dict[str, Any]:
     return result
 
 
-def get_policy_rule_catalog(workspace: Optional[Path] = None) -> List[Dict[str, Any]]:
-    """Return every rule from the bundled default policy with its current state
-    — the data behind the dashboard's per-rule list.
+def _rules_below_project(engine: Any, workspace: Optional[Path]) -> Dict[str, Dict[str, Any]]:
+    """Every rule as it stands before this project's own policy file."""
+    from prismor.runtime.policy_engine import PolicyEngine
+    if workspace and _project_policy_path(workspace).resolve() == _global_policy_path().resolve():
+        return engine._pre_local  # opened in the home folder: one file is both layers
+    return PolicyEngine().merged_rules
 
-    Two different states, and the difference matters: a rule is *off* when the
-    project override lists it with ``enabled: false``, and separately it either
+
+def get_policy_rule_catalog(workspace: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Return every rule the engine merged for this workspace (built-in, from a
+    pack, or defined in a policy layer) with its current state — the data behind
+    the dashboard's per-rule list.
+
+    Two different states, and the difference matters: a rule is *off* when a
+    layer says ``enabled: false`` (``offBy`` names it), and separately it either
     *blocks* or only *reports*, which is what the merged policy's resolved mode
     decides. Reporting only the first would show 78 identical green toggles for
     a policy where three rules actually stop anything.
     """
-    from prismor.runtime.policy_engine import (
-        PolicyEngine,
-        _load_yaml,
-        is_floor_protected_rule,
-        is_self_protection_rule,
-    )
+    from prismor.runtime.policy_engine import PolicyEngine, is_floor_protected_rule, is_self_protection_rule
 
-    disabled: set = set()
-    if workspace:
-        ppath = _project_policy_path(workspace)
-        if ppath.exists():
-            try:
-                pdata = _load_yaml(ppath) or {}
-                for r in pdata.get("rules", []):
-                    if isinstance(r, dict) and not r.get("enabled", True):
-                        disabled.add(r.get("id"))
-            except Exception:
-                pass
+    # All of it straight from the engine that decides at dispatch — never
+    # recomputed here, or the dashboard would drift from enforcement the first
+    # time the resolution rules change.
+    engine = PolicyEngine(workspace=workspace) if workspace else PolicyEngine()
+    compiled = {c.id: c for c in engine.rules}
+    below = _rules_below_project(engine, workspace)
+    floor_off = engine.floor_off
+    # Same condition the engine uses: the floor is local to waive only off-org.
+    floor_off_allowed = not engine.workspace_managed and not engine.remote_policy_meta
+    layer_names = {"user": "global", "remote": "org"}
 
-    # Effective mode per rule, straight from the engine that decides it at
-    # dispatch — never recomputed here, or the dashboard would drift from
-    # enforcement the first time the resolution rules change.
-    modes: Dict[str, str] = {}
-    floor_off: set = set()
-    floor_off_allowed = False
-    try:
-        engine = PolicyEngine(workspace=workspace) if workspace else PolicyEngine()
-        for compiled in engine.rules:
-            modes[compiled.id] = engine._resolve_mode(compiled)
-        floor_off = set(getattr(engine, "floor_off", set()))
-        # Same condition the engine uses: the floor is local to waive only off-org.
-        floor_off_allowed = not engine.workspace_managed and not engine.remote_policy_meta
-    except Exception:
-        modes = {}
-
-    default_path = Path(__file__).resolve().parent / "default_policy.yaml"
     rules: List[Dict[str, Any]] = []
-    try:
-        data = _load_yaml(default_path) or {}
-        for r in data.get("rules", []):
-            rid = r.get("id")
-            if not rid:
-                continue
-            locked = is_floor_protected_rule(rid, r)
-            self_protect = is_self_protection_rule(rid)
-            requested_enabled = rid not in disabled
-            enabled = True if locked else requested_enabled
-            if rid in floor_off:
-                enabled = False
-            mode = modes.get(rid, "")
-            rules.append({
-                "id": rid,
-                "severity": r.get("severity", "MEDIUM"),
-                "category": r.get("category", ""),
-                "title": r.get("title", rid),
-                "action": r.get("action", ""),
-                "enabled": enabled,
-                "locked": locked,
-                "selfProtect": self_protect,
-                # Pinned, but turned off with the unlock password (floor_off.py).
-                "floorOff": rid in floor_off,
-                "floorOffAllowed": bool(locked and not self_protect and floor_off_allowed),
-                "requestedEnabled": requested_enabled,
-                # What this rule does right now: stop the call, or report it.
-                "mode": mode,
-                "blocks": bool(enabled and mode == "enforce"),
-                "lockReason": (
-                    "Prismor guards its own configuration with this rule — it always blocks."
-                    if self_protect else
-                    "Pinned by Prismor's core safety floor and cannot be disabled at the project level."
-                    if locked else ""
-                ),
-            })
-    except Exception:
-        pass
+    for rid, r in engine.merged_rules.items():
+        builtin = bool(r.get("_builtin"))
+        locked = is_floor_protected_rule(rid, below.get(rid))
+        self_protect = is_self_protection_rule(rid)
+        requested_enabled = bool(r.get("enabled", True))
+        enabled = requested_enabled and rid not in floor_off
+        rule = compiled.get(rid)
+        mode = engine._resolve_mode(rule) if rule else ""
+        off_by = "" if requested_enabled else str(r.get("_enabled_layer") or "")
+        first = "" if builtin else "pack" if r.get("_pack") else str((below.get(rid) or r).get("_layer") or "")
+        rules.append({
+            "id": rid,
+            "severity": r.get("severity", "MEDIUM"),
+            "category": r.get("category", ""),
+            "title": r.get("title", rid),
+            "action": r.get("action", ""),
+            "enabled": enabled,
+            "locked": locked,
+            "selfProtect": self_protect,
+            # Pinned, but turned off with the unlock password (floor_off.py).
+            "floorOff": rid in floor_off,
+            "floorOffAllowed": bool(locked and builtin and not self_protect and floor_off_allowed),
+            "requestedEnabled": requested_enabled,
+            # Which layer switched it off, set its mode, and defined it when it is not built in.
+            "offBy": layer_names.get(off_by, off_by),
+            "modeBy": engine.decision_layer(rule) if rule else "",
+            "origin": layer_names.get(first, first),
+            # What this rule does right now: stop the call, or report it.
+            "mode": mode,
+            "blocks": bool(enabled and mode == "enforce"),
+            "lockReason": (
+                "Prismor guards its own configuration with this rule — it always blocks."
+                if self_protect else
+                "This rule is in a core safety category, so a project cannot switch it off. Change it in the Global policy."
+                if locked and not builtin else
+                "Pinned by Prismor's core safety floor and cannot be disabled at the project level."
+                if locked else ""
+            ),
+        })
     return rules
 
 
 def set_project_rule_states(workspace: Path, disabled_ids: List[str]) -> Dict[str, Any]:
     """Persist per-rule enable/disable to the project policy, preserving any
     other settings (mode, allowlists) already in the file. ``disabled_ids`` is
-    the list of rule ids to turn off; everything else stays enabled."""
+    the list of rule ids to turn off; everything else stays enabled.
+
+    Only a rule whose state changes is written, and only the difference from
+    the layers below: a rule the Global policy switched off is not copied into
+    the project, and turning it on here takes an explicit ``enabled: true``."""
     if not workspace:
         return {"ok": False, "error": "workspace required"}
-    from prismor.runtime.policy_engine import _load_yaml, is_floor_protected_rule
+    from prismor.runtime.policy_engine import PolicyEngine, is_floor_protected_rule
 
-    ppath = _project_policy_path(workspace)
-    data: Dict[str, Any] = {}
-    if ppath.exists():
-        try:
-            loaded = _load_yaml(ppath)
-            if isinstance(loaded, dict):
-                data = loaded
-        except Exception:
-            data = {}
-
-    default_rules_by_id: Dict[str, Dict[str, Any]] = {}
     try:
-        default_path = Path(__file__).resolve().parent / "default_policy.yaml"
-        default_data = _load_yaml(default_path) or {}
-        default_rules_by_id = {
-            str(rule.get("id")): rule
-            for rule in default_data.get("rules", [])
-            if isinstance(rule, dict) and rule.get("id")
-        }
-    except Exception:
-        default_rules_by_id = {}
+        data = _load_project_policy(workspace)
+    except Exception as exc:
+        # Saving now would replace the file with only these switches.
+        return {"ok": False, "error": f"Not saved: the project policy is not valid YAML. Fix it in the Project tab first. ({exc})"}
 
     data.setdefault("version", "1.0")
-    seen: List[str] = []
-    ignored: List[str] = []
-    wanted_off: List[str] = []
-    for rid in disabled_ids or []:
-        if not rid or rid in seen:
-            continue
-        seen.append(rid)
-        if is_floor_protected_rule(rid, default_rules_by_id.get(rid)):
-            ignored.append(rid)
-            continue
-        wanted_off.append(rid)
+    engine = PolicyEngine(workspace=workspace)
+    below = _rules_below_project(engine, workspace)
+    wanted_off = {rid for rid in disabled_ids or [] if rid}
+    ignored = [rid for rid in dict.fromkeys(disabled_ids or [])
+               if rid and is_floor_protected_rule(rid, below.get(rid))]
 
     # Merge into the existing entries rather than replacing them. The rules
     # block also carries the per-rule `mode` that `prismor setup --mode enforce`
     # writes to record which rules were chosen to block, and rewriting the block
     # from the enable/disable list alone would silently discard that selection.
-    existing: List[Dict[str, Any]] = [
-        dict(r) for r in (data.get("rules") or []) if isinstance(r, dict) and r.get("id")
-    ]
-    by_id = {str(r["id"]): r for r in existing}
-    for rid in wanted_off:
-        by_id.setdefault(rid, {"id": rid})
-        by_id[rid]["enabled"] = False
-    for rid, rule in by_id.items():
-        if rid not in wanted_off:
-            rule.pop("enabled", None)  # re-enabled: drop the override, keep mode
+    by_id = {str(r["id"]): dict(r) for r in (data.get("rules") or []) if isinstance(r, dict) and r.get("id")}
+    for rid, rule in engine.merged_rules.items():
+        want = rid not in wanted_off
+        if want == bool(rule.get("enabled", True)) or is_floor_protected_rule(rid, below.get(rid)):
+            continue
+        entry = by_id.setdefault(rid, {"id": rid})
+        if want == bool((below.get(rid) or {}).get("enabled", True)):
+            entry.pop("enabled", None)  # what the layers below already say
+        else:
+            entry["enabled"] = want
     rules_block = [r for r in by_id.values() if len(r) > 1]
     data["rules"] = rules_block
 
@@ -5139,7 +5108,7 @@ def set_project_rule_states(workspace: Path, disabled_ids: List[str]) -> Dict[st
         if rules_block:
             for r in rules_block:
                 lines.append(f"  - id: {r['id']}")
-                lines.append("    enabled: false")
+                lines.append(f"    enabled: {str(r.get('enabled', True)).lower()}")
         else:
             lines[-1] = "rules: []"
         content = "\n".join(lines) + "\n"

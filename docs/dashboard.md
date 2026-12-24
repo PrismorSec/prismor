@@ -280,7 +280,13 @@ is read-only. To fix what it finds, run `prismor discover --fix`. Cloud agents
 The precedence card lists each layer and which one governs this workspace. The
 organization policy counts only when its signature verifies and your
 organization manages this workspace, the same test the runtime uses; otherwise
-the card says why it is not in use.
+the card says why it is not in use. The Global policy (`~/.prismor/policy.yaml`)
+applies to every project on this computer. A project policy is applied after it,
+and an organization policy last.
+
+The **Rules** list shows every rule in force, custom ones included. A rule that a
+layer other than this project switched off says which one. Switching a rule here
+changes only this project's `.prismor/policy.yaml`.
 
 Shows the **effective** state, not the static file: the mode chip reflects what
 actually blocks (an explicit-selection install shows *N blocking / M total*
