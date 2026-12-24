@@ -273,26 +273,25 @@ def run_supply(argv: Optional[List[str]] = None) -> None:
         _cmd_harden(argv[1:])
         return
 
-    from supplychain.ecosystems.detector import detect_install, is_known_manager
+    from supplychain.ecosystems.detector import (
+        detect_install, is_known_manager, runs_project_copy, with_inner_commands)
     if not is_known_manager(argv):
         sys.stderr.write(
             f"prismor supplychain: unknown package manager `{argv[0]}` — "
             "expected npm, pnpm, yarn, bun, pip, uv, poetry, cargo, go, gem, bundle, composer or mvn "
             "(or `harden`).\n")
         sys.exit(2)
-    event = detect_install(argv)
+    # Nothing to check in other commands, a bare manifest install (`npm install`
+    # with no packages) or a tool the project already has: hand off transparently.
+    events = [e for e in map(detect_install, with_inner_commands(argv))
+              if e and e.packages and not runs_project_copy(e, Path.cwd())]
+    for event in events:
+        _check(event)
+    _exec(argv, scored=bool(events))
 
-    # Not a recognised install command — hand off transparently
-    if event is None:
-        _exec(argv)
-        return  # unreachable; satisfies type checkers
 
-    # Bare manifest install (e.g. `npm install` with no packages) — pass through
-    if not event.packages:
-        _exec(argv)
-        return
-
-    # ── Evaluate ──────────────────────────────────────────────────────────────
+def _check(event) -> None:
+    """Score and report the packages of one install. Exits when one is blocked."""
     from supplychain.ecosystems.metadata import fetch_metadata
     from supplychain.scoring.engine import RiskScorer, load_allowlist
 
@@ -344,8 +343,6 @@ def run_supply(argv: Optional[List[str]] = None) -> None:
 
     if warned:
         print(f"  {_c('Warning:', _YELLOW)} flagged packages above — proceeding.\n")
-
-    _exec(argv, scored=True)
 
 
 def _cmd_harden(args: List[str]) -> None:

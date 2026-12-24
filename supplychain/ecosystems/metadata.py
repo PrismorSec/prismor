@@ -6,6 +6,7 @@ treats missing data conservatively but never blocks solely on a failed fetch.
 """
 from __future__ import annotations
 
+import gzip
 import json
 import time
 import urllib.error
@@ -87,11 +88,16 @@ def _http_get(url: str, timeout: int = 3, not_found=None) -> Optional[dict]:
             url,
             headers={
                 "Accept": "application/json",
+                # npm's record of a package with many releases is tens of MB as text.
+                "Accept-Encoding": "gzip",
                 "User-Agent": "immunity-agent/1.0",
             },
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            body = resp.read()
+        if body[:2] == b"\x1f\x8b":
+            body = gzip.decompress(body)
+        return json.loads(body.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         return not_found if exc.code == 404 else None
     except Exception:
