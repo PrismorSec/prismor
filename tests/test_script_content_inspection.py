@@ -27,6 +27,7 @@ from prismor.runtime.policy_engine import (
     PolicyEngine,
     _executable_lines,
     _extract_invoked_scripts,
+    _possible_dirs,
 )
 from prismor.runtime.hooks import should_block
 
@@ -452,6 +453,106 @@ class TestCwdRelativeResolution(_WorkspaceCase):
         rel = os.path.relpath(outside, self.ws)
         _, findings = self._shell(f"cd {rel} && {_BASH} evil.sh")
         self.assertEqual(self._via(findings), [])
+
+
+class TestSameNamedScripts(_WorkspaceCase):
+    """A harmless script must not hide a same-named one in the folder the
+    command moves into. Every test plants the harmless one."""
+
+    def _blocked(self, command):
+        event, findings = self._shell(command)
+        return should_block(findings, event) is not None
+
+    def _decoy(self, evil: str, *harmless: str):
+        self._write(evil, f"{_PIPE_TO_SHELL}\n")
+        for rel in ("go.sh", *harmless):
+            self._write(rel, "echo hi\n")
+
+    def test_decoy_at_the_root(self):
+        self._decoy("sub/go.sh")
+        self.assertTrue(self._blocked(f"cd sub && {_BASH} go.sh"))
+
+    def test_harmless_copies_stay_allowed(self):
+        self._decoy("other/go.sh", "sub/go.sh")
+        self.assertFalse(self._blocked(f"cd sub && {_BASH} go.sh"))
+
+    def test_nested_cd(self):
+        self._decoy("a/b/go.sh", "a/go.sh", "b/go.sh")
+        for cmd in ("cd a && cd b", "cd a; cd x; cd ../b", "cd a/b; cd ..; cd b", "cd .. && cd {ws}/a/b"):
+            cmd = cmd.format(ws=self.ws)
+            self.assertTrue(self._blocked(f"{cmd} && {_BASH} go.sh"), msg=cmd)
+
+    def test_root_script_runs_after_coming_back(self):
+        self._write("a/x.sh", "echo hi\n")
+        self._write("x.sh", f"{_PIPE_TO_SHELL}\n")
+        for cmd in ("cd a; cd ..;", "(cd a);", "cd missing;"):
+            self.assertTrue(self._blocked(f"{cmd} {_BASH} x.sh"), msg=cmd)
+
+    def test_folder_name_with_a_space(self):
+        self._decoy("my dir/go.sh")
+        for name in ("'my dir'", '"my dir"', "my\\ dir", 'my" "dir'):
+            self.assertTrue(self._blocked(f"cd {name} && {_BASH} go.sh"), msg=name)
+
+    def test_absolute_cd_inside_the_workspace(self):
+        self._decoy("sub/go.sh")
+        self.assertTrue(self._blocked(f"cd {self.ws}/sub && {_BASH} go.sh"))
+
+    def test_other_ways_to_write_cd(self):
+        self._decoy("sub/go.sh")
+        for cmd in (f"cd sub\n{_BASH} go.sh", f"cd -- sub && {_BASH} go.sh", f"pushd sub && {_BASH} go.sh",
+                    f"{{ cd sub; {_BASH} go.sh; }}", f'{_BASH} -c "cd sub && {_BASH} go.sh"'):
+            self.assertTrue(self._blocked(cmd), msg=cmd)
+
+    def test_composed_cd_cannot_escape_the_workspace(self):
+        self._write("a/keep", "")
+        outside = Path(tempfile.mkdtemp(prefix="prismor-outside-"))
+        (outside / "go.sh").write_text(f"{_PIPE_TO_SHELL}\n")
+        _, findings = self._shell(f"cd a && cd ../../{outside.name} && {_BASH} go.sh")
+        self.assertEqual(self._via(findings), [])
+
+    def test_each_file_gets_its_own_finding(self):
+        self._write("go.sh", f"{_PIPE_TO_SHELL}\n")
+        self._write("sub/go.sh", f"{_PIPE_TO_SHELL}\n")
+        _, findings = self._shell(f"cd sub && {_BASH} go.sh")
+        hits = [f for f in self._via(findings) if f["ruleId"] == "remote-execution"]
+        self.assertEqual({f["viaScript"] for f in hits}, {"go.sh", "sub/go.sh"})
+        self.assertEqual(len({f["id"] for f in hits}), 2)
+
+    def test_many_copies_do_not_crowd_out_the_real_script(self):
+        names = [f"d{i}" for i in range(9)]
+        self._decoy("d8/go.sh", *(f"{d}/go.sh" for d in names[:8]))
+        self._write("d8/b.sh", f"{_PIPE_TO_SHELL}\n")
+        self._write("d8/go.sh", "echo hi\n")
+        cds = "; ".join(f"cd {self.ws}/{d}" for d in names)
+        event, findings = self._shell(f"{cds}; {_BASH} go.sh; {_BASH} b.sh")
+        self.assertIsNotNone(should_block(findings, event))
+        # The copies past the limit are reported, not dropped in silence.
+        self.assertIn("script-not-fully-inspected", {f["ruleId"] for f in findings})
+
+    def test_too_many_folders_is_reported(self):
+        self._write("go.sh", "echo hi\n")
+        cds = "; ".join(f"cd d{i}" for i in range(40))
+        _, findings = self._shell(f"{cds}; {_BASH} go.sh")
+        self.assertIn("script-not-fully-inspected", {f["ruleId"] for f in findings})
+
+    def test_many_cds_do_not_hide_the_script(self):
+        subshells = " ".join(f"(cd d{i});" for i in range(8))
+        for i in range(8):
+            self._write(f"d{i}/x.sh", "echo hi\n")
+        self._write("x.sh", f"{_PIPE_TO_SHELL}\n")
+        self._decoy("sub/go.sh")
+        missing = " ".join(f"cd n{i};" for i in range(7))
+        for cmd in (f"{subshells} {_BASH} x.sh",
+                    f"{missing} cd sub; {_BASH} go.sh",
+                    " ".join(f"cd n{i};" for i in range(100)) + f" cd {self.ws}/sub; {_BASH} go.sh",
+                    "cd .; " * 5000 + f"cd sub; {_BASH} go.sh"):
+            self.assertTrue(self._blocked(cmd), msg=cmd[:80])
+
+    def test_padding_with_cds_is_cut_short(self):
+        # Unbounded, this took 40 seconds, far past the hook deadline.
+        dirs, truncated = _possible_dirs("cd \"a'" * 20000, str(self.ws))
+        self.assertTrue(truncated)
+        self.assertLess(len(dirs), 100)
 
 
 class TestWrappedScriptInvocation(_WorkspaceCase):
