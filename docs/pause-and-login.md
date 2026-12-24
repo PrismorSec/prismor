@@ -24,7 +24,9 @@ secret exfiltration, remote execution, privilege escalation and Prismor's own
 self-protection rules (an agent rewriting its hooks or policy). A pause is for
 getting work past a rule that is in your way, not for running `rm -rf /`. The
 rules marked "Pinned" or "Always on" on the dashboard's Rules page are the ones that stay. An
-agent you switched off also stays off, in a plain pause and in a hard one.
+agent you switched off also stays off, in a plain pause and in a hard one. This
+is about calls the agent hooks check; the [MCP gateway](mcp-gateway.md) passes
+every call through while Prismor is paused.
 
 `prismor pause --hard` lifts the floor too, for when you really need it (for
 example, generating a dataset of attack commands). It also lets agents edit

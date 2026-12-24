@@ -13,7 +13,7 @@
 
 ### Fixed
 - **A pause keeps every pinned rule blocking,** in the agent hooks. All the rules the Rules page marks that way now stay on until a hard pause, not only the core few. A call that matches one of them and an ordinary rule is judged by the one that stays on.
-- **An agent you switched off stays off during a pause,** and the message says so.
+- **An agent you switched off stays off during a pause,** in the agent hooks, and the message says so.
 - **Turning an extension on or off in the dashboard asks for your Prismor password,** like approving one does.
 - **Blocking an agent, or changing its mode, on the dashboard's Agents page applies in every project on this computer,** as on the Get started page. An IAM profile still applies to one folder, and the page says so.
 - **The Agents page shows the controls your organization set.** An agent it stopped shows as blocked, and what it decides can't be changed there.
