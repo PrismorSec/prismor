@@ -174,6 +174,10 @@ Each one has an on/off switch. A limit only ever makes things stricter. Past
 sessions can contain an attack, so having done something before is never
 offered as a reason to allow it.
 
+The reading is kept until the dashboard restarts. If it found no sessions, or
+failed, **Check again** reads them again. On an enrolled device the
+organization's policy sets the ask and block limits, so none are offered here.
+
 **3. Give your agents security skills.** A skill is a short instruction file an
 agent reads when the situation comes up. Prismor ships these:
 

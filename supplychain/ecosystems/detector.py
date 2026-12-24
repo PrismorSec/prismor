@@ -1,14 +1,16 @@
 """Install command parser — turns argv into a structured InstallEvent.
 
-Supports: npm, pnpm, yarn, bun, pip, pip3, uv, poetry, cargo, go,
+Supports: npm, pnpm, yarn, bun (npx, bunx and dlx included), pip, pip3, uv, poetry, cargo, go,
 gem / bundle add (RubyGems), composer require (Packagist) and
 mvn dependency:get (Maven). Gradle has no "add a dependency" command --
 those land via build-file edits -- so it is not an install command here.
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional
 
 
@@ -26,6 +28,8 @@ class InstallEvent:
     argv: List[str]           # original full argv passed to immunity
     packages: List[PackageSpec]
     custom_registry: Optional[str] = None
+    run_once: bool = False     # npx, dlx, bunx: downloaded for one command, not added to a project
+    local_first: bool = False  # run_once, and a copy the project already has is used instead
 
 
 # (binary, subcommand) -> ecosystem
@@ -56,6 +60,45 @@ _INSTALL_MAP: Dict[tuple, str] = {
     ("composer", "req"): "composer",
     # mvn dependency:get is parsed by _detect_maven (goal can follow options).
 }
+# npm's own aliases and the shortened forms it accepts (lib/utils/cmd-list.js).
+_INSTALL_MAP.update({("npm", word): "npm" for word in (
+    "in ins inst insta instal isnt isnta isntal isntall "
+    "it install-test install-t install-te install-tes installtest").split()})
+_INSTALL_MAP.update({("bun", "a"): "bun", ("bun", "i"): "bun"})
+
+# Updates fetch new code for the packages they name.
+_UPDATE_MAP: Dict[tuple, str] = {
+    **{("npm", word): "npm" for word in (
+        "update up upd upda updat upgrade upg upgr upgra upgrad udpate ud udp udpa udpat").split()},
+    ("pnpm", "update"): "pnpm", ("pnpm", "up"): "pnpm", ("pnpm", "upgrade"): "pnpm",
+    ("yarn", "upgrade"): "yarn", ("yarn", "up"): "yarn",
+    ("bun", "update"): "bun", ("bun", "up"): "bun",
+}
+_INSTALL_MAP.update(_UPDATE_MAP)
+# `pnpm update "@babel/*" "!webpack"` and a bare scope select dependencies the
+# project already has. None of them can be the name of a package.
+_UPDATE_PATTERN_RE = re.compile(r"!|@?[^@]*\*|@[^/]*/?$")
+_UPDATE_VALUE_FLAGS: Dict[str, frozenset] = {
+    "pnpm": frozenset({"--depth"}),
+    "yarn": frozenset({"-S", "--scope", "-P", "--pattern"}),
+}
+
+# Commands that download a package and run it once -> ecosystem, and the flags
+# that name the package. Without one, the first plain word names it.
+RUNNERS = frozenset({"npx", "pnpx", "bunx"})
+_RUN_ONCE: Dict[tuple, tuple] = {
+    ("npx", ""): ("npm", ("-p", "--package")),
+    ("npm", "exec"): ("npm", ("--package",)), ("npm", "exe"): ("npm", ("--package",)),
+    ("npm", "x"): ("npm", ("--package",)),
+    ("pnpx", ""): ("pnpm", ("--package",)), ("pnpm", "dlx"): ("pnpm", ("--package",)),
+    ("yarn", "dlx"): ("yarn", ("-p", "--package")),
+    ("bunx", ""): ("bun", ("-p", "--package")), ("bun", "x"): ("bun", ("-p", "--package")),
+}
+# Flags that take a value but are not in _ECO_VALUE_FLAGS: the value is checked
+# as a package, and so is the word that names the tool.
+_RUN_ONCE_CHECKED_FLAGS = frozenset((
+    "--script-shell --shell --globalconfig --proxy --https-proxy --node-options --git --node-gyp --ca --cafile "
+    "--cert --key --before --tag --env-file").split())
 
 # First words that only lead to the real subcommand: `yarn global add`.
 _SUBGROUPS: Dict[tuple, str] = {
@@ -163,6 +206,13 @@ _SWITCHES: Dict[str, frozenset] = {
         "-tool -insecure").split()),
 }
 
+# The words a switch takes besides true and false, from npm's and pnpm's own tables.
+_SWITCH_WORDS: Dict[tuple, frozenset] = {
+    ("npm", "--color"): frozenset({"always"}),
+    ("pnpm", "--color"): frozenset({"always", "auto", "never"}),
+    ("pnpm", "--link-workspace-packages"): frozenset({"deep"}),
+}
+
 # Flags whose value is a non-default package source (custom registry). `-s` is
 # --silent in npm, pnpm and yarn; `--reg` is npm's short form of --registry.
 _SOURCE_FLAGS = {"--registry", "-s", "--source", "--repository", "--index"}
@@ -198,6 +248,10 @@ _PIP_VALUE_FLAGS = frozenset({
     "--constraint", "--override", "--cache-dir", "--root", "--src",
     "--platform", "--abi", "--implementation", "--target", "--prefix",
 })
+
+
+# npm, pnpm, yarn and bun fetch `user/repo` from GitHub.
+_GITHUB_SHORTHAND_RE = re.compile(r"[\w-][\w.-]*/[\w.-]+(#.*)?")
 
 
 def _classify_source(raw: str) -> str:
@@ -254,6 +308,8 @@ def _extract_version(raw: str, ecosystem: str) -> str:
         # @scope/pkg@1.2.3  pkg@1.2.3  crate@1.2.3
         parts = raw.lstrip("@").split("@")
         version = parts[1] if len(parts) > 1 else ""
+        if ecosystem != "cargo":
+            version = version.lstrip("=v ")  # to npm, pkg@v1.2.3 and pkg@=1.2.3 are exact too
         return version if re.fullmatch(r'\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?', version) else ""
     if ecosystem == "go":
         # module@v1.2.3 → 1.2.3 (OSV and the go proxy take it without the v)
@@ -284,6 +340,10 @@ _PIP_RE = re.compile(r"^pip(?:\d+(?:\.\d+)*)?$")
 _PY_MODULE_RE = re.compile(r"^-[bBdEhiIOPqRsSuvVx]*m(.*)$")
 
 
+# Other names of the same program.
+_BINARY_ALIASES = {"pipx": "pip", "yarnpkg": "yarn", "pn": "pnpm", "pnx": "pnpx"}
+
+
 def _python_module_argv(args: List[str]) -> Optional[List[str]]:
     """``["pip", "install", ...]`` for python's own ``[flags] -m pip install ...``."""
     i = 0
@@ -305,13 +365,23 @@ def _canonical_argv(argv: List[str]) -> List[str]:
         return argv
     binary = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
     binary = re.sub(r"\.(exe|cmd|bat)$", "", binary)
+    if binary == "corepack" and len(argv) > 1:
+        return _canonical_argv(argv[1:]) if _js_manager(argv[1]) else [binary, *argv[1:]]
+    binary = _js_manager(binary) or binary
     if _PY_RE.match(binary) or binary == "py":
         module = _python_module_argv(argv[1:])
         if module:
             return _canonical_argv(module)
-    if _PIP_RE.match(binary) or binary == "pipx":
+    if _PIP_RE.match(binary):
         return ["pip", *argv[1:]]
-    return [binary, *argv[1:]]
+    return [_BINARY_ALIASES.get(binary, binary), *argv[1:]]
+
+
+def _js_manager(word: str) -> str:
+    """``pnpm`` for ``pnpm@9``, as `npx` and `corepack` take it. "" for anything else."""
+    name = word.lower().split("@")[0]
+    known = name in RUNNERS or name in _BINARY_ALIASES or name in ("npm", "pnpm", "yarn", "bun")
+    return name if known else ""
 
 
 _PASSTHROUGH_TOOLS = {"npx", "pnpx", "bunx", "pipx", "node", "deno", "corepack", "python", "python3", "py",
@@ -328,7 +398,7 @@ def is_known_manager(argv: List[str]) -> bool:
 
 
 def _find_install(binary: str, args: List[str]) -> Optional[tuple]:
-    """``(ecosystem, args without the subcommand)``, or None if not an install.
+    """``((binary, subcommand), args without the subcommand)``, or None if not an install.
 
     Global flags may come first: `pip -q install`, `pnpm --filter web add`. Not
     every manager's flags are known, so one plain word after a flag may be that
@@ -345,7 +415,9 @@ def _find_install(binary: str, args: List[str]) -> Optional[tuple]:
             flags.append(arg if "=" in arg else f"{arg}=")
             maybe_value = "=" not in arg
         elif (binary, word) in _INSTALL_MAP:
-            return _INSTALL_MAP[(binary, word)], flags + args[i + 1:]
+            return (binary, word), flags + args[i + 1:]
+        elif (binary, word) in _RUN_ONCE and not (maybe_value and _takes_value(binary, flags[-1][:-1])):
+            return (binary, word), flags + args[i + 1:]
         elif (binary, word) in _SUBGROUPS:
             binary, maybe_value = _SUBGROUPS[(binary, word)], False
         elif (binary, word) == ("yarn", "workspace"):
@@ -359,11 +431,139 @@ def _find_install(binary: str, args: List[str]) -> Optional[tuple]:
     return None
 
 
+def _takes_value(binary: str, flag: str) -> bool:
+    """`npm --prefix x install foo`: here `x` is a folder, not `npm x`."""
+    return flag in _ECO_VALUE_FLAGS[binary] or flag in _RUN_ONCE_CHECKED_FLAGS or flag in _REGISTRY_FLAGS
+
+
 def _is_switch(flag: str, switches: frozenset) -> bool:
     """`--force`, `--no-force`, `-f` or `-gf`, for the known switches."""
     if flag.startswith("--"):
         return flag in switches or (flag.startswith("--no-") and f"--{flag[5:]}" in switches)
     return flag in switches or (len(flag) > 2 and all(f"-{c}" in switches for c in flag[1:]))
+
+
+def _is_word_after_switch(eco: str, flag: str, value: str) -> bool:
+    """npm, pnpm and yarn read `--json=foo` as `--json foo`, and a switch leaves ``foo`` as an argument."""
+    return (eco in ("npm", "pnpm", "yarn") and value not in ("", "true", "false", "null")
+            and value not in _SWITCH_WORDS.get((eco, flag), ())
+            and flag.startswith("-") and _is_switch(flag, _SWITCHES[eco]))
+
+
+def _packages_after(words: List[str], package_flags: tuple) -> List[str]:
+    """The packages named by flags in ``words``, up to "--"."""
+    found: List[str] = []
+    rest = iter(words)
+    for word in rest:
+        flag, eq, value = word.partition("=")
+        if word == "--":
+            break
+        if flag in package_flags:
+            found.append(value if eq else next(rest, ""))
+    return found
+
+
+def _to_spec(raw: str, eco: str) -> PackageSpec:
+    source = _classify_source(raw)
+    if eco in _SWITCHES and eco != "go" and _GITHUB_SHORTHAND_RE.fullmatch(raw):
+        source = "git"
+    if source != "registry":
+        return PackageSpec(raw=raw, name=raw, source=source)
+    return PackageSpec(raw=raw, name=_normalize_name(raw, eco), source=source, version=_extract_version(raw, eco))
+
+
+def _parse_run_once(argv: List[str]) -> Optional[tuple]:
+    """``(InstallEvent, command it runs)`` for `npx`, `npm exec`, `bunx` or `dlx`, else None.
+
+    Words after the tool's name are the tool's own arguments.
+    """
+    argv = _canonical_argv(argv)
+    if not argv:
+        return None
+    key, rest = ((argv[0], ""), argv[1:]) if argv[0] in RUNNERS else (
+        _find_install(argv[0], argv[1:]) or (("", ""), []))
+    if key not in _RUN_ONCE:
+        return None
+    eco, package_flags = _RUN_ONCE[key]
+    named: List[str] = []
+    maybe: List[str] = []  # words that may be the tool or a flag's value
+    command: List[str] = []
+    registry: Optional[str] = None
+    unsure = was_unsure = npx_guesses = elsewhere = False
+    i = 0
+    while i < len(rest):
+        flag, eq, value = rest[i].partition("=")
+        i += 1
+        if flag == "--":
+            command = rest[i:]
+            break
+        after_switch = flag not in package_flags and _is_word_after_switch(eco, flag, value)
+        if after_switch or not flag.startswith("-"):
+            command = [value if after_switch else rest[i - 1], *rest[i:]]
+            if key[0] == "npm":  # npm reads its own flags after the tool's name too
+                named += _packages_after(rest[i:], package_flags)
+                elsewhere = elsewhere or any(word.startswith(("-C", "--pre")) for word in rest[i:])
+            elif npx_guesses:
+                maybe += _packages_after(rest[i:], package_flags)
+            break
+        # Any flag but a known switch may name another folder, as --prefix does.
+        elsewhere = elsewhere or not (_is_switch(flag, _SWITCHES[eco]) or flag in ("--no", "--no-install", "--bun"))
+        is_call = eco == "npm" and flag in ("-c", "--call")
+        checked = unsure or flag in _RUN_ONCE_CHECKED_FLAGS
+        if not (checked or is_call or flag in package_flags or _takes_value(eco, flag)):
+            # npx takes the word after a flag it does not know for that flag's value.
+            npx_guesses = key[0] == "npx" and flag not in _SWITCHES["npm"] and flag != "--no-install"
+            continue
+        if not eq:
+            if i < len(rest) and rest[i].startswith("-"):
+                unsure = was_unsure = True  # not every flag takes a flag as its value
+                continue
+            value = rest[i] if i < len(rest) else ""
+            i += 1
+            if eco in ("npm", "bun") and flag in _KNOWN_VALUES:
+                checked = checked or not re.fullmatch(_KNOWN_VALUES[flag], value)
+        if flag in package_flags:
+            named.append(value)
+        elif flag in _REGISTRY_FLAGS:
+            registry = value
+        if unsure or (checked and not eq):
+            maybe.append(value)
+        unsure = npx_guesses = False
+    if was_unsure:
+        maybe += command[:1]
+    named = [word for word in named if word]
+    packages = [_to_spec(word, eco) for word in dict.fromkeys([*(named or command[:1]), *maybe]) if word]
+    local_first = eco in ("npm", "bun") and not named and not elsewhere and len(packages) == 1
+    return InstallEvent(ecosystem=eco, argv=argv, packages=packages, custom_registry=registry, run_once=True,
+                        local_first=local_first), command
+
+
+_MAX_NESTED = 64  # each level names a package, and the hook refuses a command with more than 32
+
+
+def with_inner_commands(argv: List[str]) -> List[List[str]]:
+    """``argv``, then what it runs through npx or dlx: `npx pnpm add x` is also `pnpm add x`."""
+    out = [argv]
+    parsed = _parse_run_once(argv)
+    while parsed and parsed[1] and len(out) < _MAX_NESTED:
+        out.append(parsed[1])
+        parsed = _parse_run_once(parsed[1])
+    return out
+
+
+def runs_project_copy(event: InstallEvent, folder: Path) -> bool:
+    """True when `npx tool` in ``folder`` runs a copy the project has, so nothing is downloaded."""
+    from supplychain.ioc import check_package
+
+    if not event.local_first or not os.path.isdir(folder):
+        return False
+    raw = event.packages[0].raw
+    if not re.fullmatch(r"(@[\w-][\w.-]*/)?[\w-][\w.-]*", raw):
+        return False  # a version or a URL: the project's copy may not be the one
+    if check_package(raw, None):
+        return False
+    # os.path, not Path.is_file(): that one raises on an unreadable folder before 3.14.
+    return any(os.path.isfile(d / "node_modules" / ".bin" / raw) for d in (folder, *folder.parents))
 
 
 def detect_install(argv: List[str]) -> Optional[InstallEvent]:
@@ -381,16 +581,23 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
     if binary.replace("\\", "/").rsplit("/", 1)[-1] in _MAVEN_BINARIES:
         return _detect_maven(argv)
 
+    run_once = _parse_run_once(argv)
+    if run_once:
+        return run_once[0]
     found = _find_install(binary, argv[1:])
     if found is None:
         return None
-    eco, rest = found
+    subcommand, rest = found
+    eco = _INSTALL_MAP[subcommand]
 
     # The newer ecosystems get only their own value flags: pip's `-r`/`-i`
     # mean something else to gem (`-r` is --remote and takes no value).
     value_flags = _ECO_VALUE_FLAGS.get(eco, _VALUE_FLAGS)
     if eco in ("pip", "uv"):
         value_flags = value_flags | _PIP_VALUE_FLAGS
+    updates = subcommand in _UPDATE_MAP
+    if updates:
+        value_flags = value_flags | _UPDATE_VALUE_FLAGS.get(eco, frozenset())
     switches = _SWITCHES.get(eco)
     source_flags = _SOURCE_FLAGS if eco in _ECO_VALUE_FLAGS and switches is None else _REGISTRY_FLAGS
 
@@ -407,6 +614,8 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
             continue
 
         flag, eq, value = arg.partition("=")
+        if _is_word_after_switch(eco, flag, value):
+            arg, flag, eq, value = value, value, "", ""
         has_next = i + 1 < len(rest)
         if switches is not None:
             if eco == "go" and flag.startswith("--"):
@@ -445,6 +654,8 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
                 skip_next = bool(re.fullmatch(_KNOWN_VALUES[flag], rest[i + 1]))
         elif arg.startswith("-"):
             pass  # other flag, ignore
+        elif updates and _UPDATE_PATTERN_RE.match(arg):
+            pass
         elif eco == "composer" and "/" not in arg:
             # `composer require vendor/pkg 1.2.3`, or a platform package
             # (php, ext-json) that never comes from the registry.
@@ -453,10 +664,7 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
                 packages[-1] = PackageSpec(raw=prev.raw, name=prev.name, source=prev.source,
                                            version=_extract_version(f"{prev.name}:{arg}", eco))
         else:
-            source = _classify_source(arg)
-            name = _normalize_name(arg, eco) if source == "registry" else arg
-            version = _extract_version(arg, eco) if source == "registry" else ""
-            packages.append(PackageSpec(raw=arg, name=name, source=source, version=version))
+            packages.append(_to_spec(arg, eco))
 
     if direct_source:
         # With no name given (`cargo install --git URL`) the location is the
