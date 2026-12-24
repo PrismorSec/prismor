@@ -124,9 +124,17 @@ can govern those.
 
 **ACP v2 (beta).** v2 removes the `fs/*` and `terminal/*` client methods, so
 permission requests are the only calls the proxy can refuse there. It screens
-v2's `tool_call` and `command` subjects like a v1 `toolCall`. A request with no
-subject, or a type it does not know, gets only a text scan and goes to the human.
-With a v2 agent, keep the agent's native hooks installed.
+v2's `tool_call` and `command` subjects like a v1 `toolCall`, and reads an
+unknown subject type by the command, call or call ID it carries. A request that
+carries none of these has nothing to judge: it gets a text scan and goes to the
+human, in enforce mode without `Always allow`. With a v2 agent, keep the agent's
+native hooks installed.
+
+**Forks and extra folders.** A forked session starts with its source's risk: an
+injection seen, tags, labels and untrusted text already read. An ordered tag rule
+whose earlier steps all happened in the source does not carry over. Instruction
+files in a session's `additionalDirectories` are scanned with the project's own;
+the policy stays the project's.
 
 On start the proxy logs which client capabilities the editor offered, for
 example:

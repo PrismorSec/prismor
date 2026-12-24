@@ -725,6 +725,48 @@ def trusted_grams(
     return out
 
 
+def inherit_session(src_ws: Path, source: str, dst_ws: Path, target: str) -> None:
+    """Start session ``target`` with everything ``source`` is restricted by.
+
+    For a forked session: it opens with the source's conversation in context.
+    Everything joins before the fork's first event.
+    ponytail: tags all join at index 0, as in :meth:`TagLedger.join`, so an
+    ordered rule whose earlier steps are ALL in the source does not fire.
+    """
+    from prismor.runtime.contracts import SessionLabel
+    from prismor.runtime.policy_engine import _TaintStore
+    from prismor.runtime.store import locked_json_update
+
+    old, new = _TaintStore(src_ws, source), _TaintStore(dst_ws, target)
+    if old.injection_detected:
+        new.mark_injection(0)
+    for domain in old.seen_domains:
+        new.add_domain(domain)
+    for src in old.sources:
+        new._update(source={**src, "index": 0})
+    new.add_installed(old.installed)
+
+    tags = TagLedger(src_ws, source)
+    if tags.seen:
+        ledger = TagLedger(dst_ws, target)
+        ledger.join(tags)
+        ledger._save()
+
+    state, label = SessionLabel(src_ws, source)._state(), SessionLabel(dst_ws, target)
+    for n, entry in enumerate([state.get("base"), *(state.get("entries") or [])]):
+        if isinstance(entry, dict):
+            label._commit({**entry, "index": -1, "key": f"fork:{n}:{entry.get('key')}"})
+
+    try:
+        grams = json.loads(GramStore(src_ws, source)._path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(grams, dict) and isinstance(grams.get("grams"), dict):
+        with locked_json_update(GramStore(dst_ws, target)._path) as held:
+            held.update({"origins": grams.get("origins") or [], "grams": {
+                h: [rec[0] if isinstance(rec, list) else rec, 0] for h, rec in grams["grams"].items()}})
+
+
 def _rule_pref(match: Dict[str, Any]) -> tuple:
     """Ordering key for competing rule matches: block beats warn, then the
     larger tag set wins (clearest finding message)."""
