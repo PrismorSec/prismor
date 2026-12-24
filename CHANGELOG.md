@@ -12,6 +12,11 @@
 - **`prismor pause --hard` also lets agents edit Prismor itself** (its policy, hooks and settings), and warns you that it does. Before, only `prismor unlock` did. The unlock password, signing keys, pause marker and audit trail stay protected. An org that turned self-edit off keeps it off, and its limit on unlock windows applies here too. The pause has to be signed with the unlock password. A hard pause that is already active when you update gains this as well; run `prismor resume` first if you don't want that. See [Pause and resume](docs/pause-and-login.md).
 
 ### Fixed
+- **A pause keeps every pinned rule blocking,** in the agent hooks. All the rules the Rules page marks that way now stay on until a hard pause, not only the core few. A call that matches one of them and an ordinary rule is judged by the one that stays on.
+- **An agent you switched off stays off during a pause,** in the agent hooks, and the message says so.
+- **Turning an extension on or off in the dashboard asks for your Prismor password,** like approving one does.
+- **Blocking an agent, or changing its mode, on the dashboard's Agents page applies in every project on this computer,** as on the Get started page. An IAM profile still applies to one folder, and the page says so.
+- **The Agents page shows the controls your organization set.** An agent it stopped shows as blocked, and what it decides can't be changed there.
 - **The dashboard counts blocked calls one way.** Overview, its chart, Sessions, "Stopped by Prismor" and Logs each showed a different number. They now all show the calls Prismor really stopped in the window, timeouts included. A call that ran while Prismor was paused is listed as flagged. Percentages say what they compare with ("vs previous 7 days"), and Allow rate and the line under it describe the same calls.
 - **An agent's page lists all its sessions.** It looked through the newest 200 sessions of every agent, so a less used agent showed none.
 - **The dashboard no longer says the Global policy is not applied.** `~/.prismor/policy.yaml` applies to every project on this computer. The Rules list now counts it: a rule switched off there shows as off, with the layer that did it, and custom rules from any layer are listed. Turning such a rule on for one project now works; before, Save changed nothing.

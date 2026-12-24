@@ -1269,29 +1269,33 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/agents":
             try:
-                from prismor.runtime.agents import list_agents
+                from prismor.runtime.agents import list_agents, resolve_agent_control
                 from prismor.runtime.iam import list_agent_ids, load_iam_config
+                from prismor.runtime.policy_engine import PolicyEngine
                 workspace = _SERVER_WORKSPACE or Path.cwd()
 
                 # Merge store stats with registry config
                 store_stats = {a["name"]: a for a in get_agents_overview(qint("days", 0))}
-                registry = {a.name: a for a in list_agents(workspace)}
+                org = PolicyEngine(workspace=workspace).agent_controls
+                registry = {a.name for a in list_agents(workspace, org)}
 
                 # Union of both — include agents seen in store but not configured yet
-                all_names = sorted(set(store_stats) | set(registry))
+                all_names = sorted(set(store_stats) | registry)
                 items = []
                 for name in all_names:
                     stats = store_stats.get(name, {})
-                    ctrl = registry.get(name)
+                    ctrl = resolve_agent_control(name, workspace, org)
                     items.append({
                         "name": name,
-                        "framework": (ctrl.framework if ctrl else "") or stats.get("framework", ""),
-                        "enabled": ctrl.enabled if ctrl else True,
-                        "mode": ctrl.mode if ctrl else None,
-                        "iam_profile": ctrl.iam_profile if ctrl else None,
-                        "deny_tools": list(ctrl.deny_tools) if ctrl else [],
-                        "ask_tools": list(ctrl.ask_tools) if ctrl else [],
-                        "last_seen": stats.get("last_seen") or (ctrl.last_seen if ctrl else None),
+                        "framework": ctrl.framework or stats.get("framework", ""),
+                        "enabled": ctrl.enabled,
+                        "disabled_by": ctrl.disabled_by,
+                        "mode": ctrl.mode,
+                        "org_mode": ctrl.org_mode,
+                        "iam_profile": ctrl.iam_profile,
+                        "deny_tools": list(ctrl.deny_tools),
+                        "ask_tools": list(ctrl.ask_tools),
+                        "last_seen": stats.get("last_seen") or ctrl.last_seen,
                         "total_calls": stats.get("total_calls", 0),
                         "blocked_calls": stats.get("blocked_calls", 0),
                     })
@@ -1627,6 +1631,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             try:
                 body = json.loads(self.rfile.read(length)) if length else {}
+                if self._person_refused(body):
+                    return
                 from prismor.runtime.extensions import set_enabled
                 ws_str = body.get("workspace")
                 workspace = Path(ws_str) if ws_str else (_SERVER_WORKSPACE or Path.cwd())
@@ -1758,7 +1764,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"invalid JSON: {exc}"}, status=400)
                 return
             try:
-                from prismor.runtime.agents import set_agent_everywhere, upsert_agent
+                from prismor.runtime.agents import resolve_agent_control, set_agent_everywhere, upsert_agent
+                from prismor.runtime.policy_engine import PolicyEngine
                 # Resolve the workspace from the server's perspective
                 workspace = _SERVER_WORKSPACE or Path.cwd()
                 # Map camelCase keys the UI sends to snake_case
@@ -1778,12 +1785,16 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 # "device": every project on this computer. Without it only the
                 # folder the dashboard was started in.
                 save = set_agent_everywhere if body.get("scope") == "device" else upsert_agent
-                control = save(unquote(agent_name), workspace, **fields)
+                save(unquote(agent_name), workspace, **fields)
+                control = resolve_agent_control(unquote(agent_name), workspace,
+                                                PolicyEngine(workspace=workspace).agent_controls)
                 self._send_json({
                     "name": control.name,
                     "framework": control.framework,
                     "enabled": control.enabled,
+                    "disabled_by": control.disabled_by,
                     "mode": control.mode,
+                    "org_mode": control.org_mode,
                     "iam_profile": control.iam_profile,
                     "last_seen": control.last_seen,
                 })

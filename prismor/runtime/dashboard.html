@@ -4503,7 +4503,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
   <div class="pg-head">
     <div>
       <h1 class="ov-h1">Agents</h1>
-      <p class="ov-sub">Kill switch, mode and IAM profile for each agent. Saved to <code>.prismor/agents.yaml</code>.</p>
+      <p class="ov-sub">Kill switch and mode for each agent, in every project on this computer.</p>
     </div>
     <div class="ref-cluster">
       <button class="ref-cbtn" onclick="gotoPolicy()">Policy control</button>
@@ -8397,7 +8397,7 @@ function renderAgentHero(agentName){
       agentStat('Sessions flagged', fmtNum(a.blocked_calls||0), 'bad', a.total_calls ? (Math.round((a.blocked_calls||0)/a.total_calls*1000)/10) + '% of sessions' : '') +
       agentStat('Findings', findings, 'warn', 'rule matches in these sessions');
     const sw = document.getElementById('agentHeroSwitch');
-    if (sw) sw.innerHTML = '<span class="ag-sw-l">Enabled</span><button class="aui-switch ' + (a.enabled ? 'on' : '') + '" role="switch" aria-checked="' + (a.enabled ? 'true' : 'false') + '" aria-label="Enable or disable this agent" onclick="agentToggleBtn(\'' + safeJsArg(a.name) + '\',' + (a.enabled ? 'true' : 'false') + ')"><i></i></button>';
+    if (sw) sw.innerHTML = '<span class="ag-sw-l">Enabled</span><button class="aui-switch ' + (a.enabled ? 'on' : '') + '" role="switch" aria-checked="' + (a.enabled ? 'true' : 'false') + '" aria-label="Enable or disable this agent"' + agentOrgLock(agentOrgStop(a)) + ' onclick="agentToggleBtn(\'' + safeJsArg(a.name) + '\',' + (a.enabled ? 'true' : 'false') + ')"><i></i></button>';
   } else {
     avatar.className='agent-avatar';
     status.innerHTML='';
@@ -8429,16 +8429,16 @@ function _renderAgentControlsInto(el, agentName){
         '<option value=""'+(!a.iam_profile?' selected':'')+'>none</option>'+
         profiles.map(pf=>'<option value="'+safeAttr(pf)+'"'+(a.iam_profile===pf?' selected':'')+'>'+safe(pf)+'</option>').join('')+
       '</select>'+
-      '<span class="agent-ctrl-hint">least-privilege profile from iam.yaml: enforced when the agent runs in enforce mode</span></div>'
+      '<span class="agent-ctrl-hint">least-privilege profile from iam.yaml, for the folder this dashboard runs in: enforced when the agent runs in enforce mode</span></div>'
   ) : '';
   el.innerHTML =
     '<div class="agent-ctrl"><label>Enforcement mode</label>'+
-      '<select class="fsel" onchange="agentSet(\''+safeJsArg(a.name)+'\',{mode:this.value||null})">'+modeOpts+'</select>'+
-      '<span class="agent-ctrl-hint">observe = log only · enforce = block in real time · inherit = follow global policy</span></div>'+
+      '<select class="fsel"'+agentOrgLock(a.org_mode)+' onchange="agentSet(\''+safeJsArg(a.name)+'\',{mode:this.value||null})">'+modeOpts+'</select>'+
+      '<span class="agent-ctrl-hint">observe = log only · enforce = block in real time · inherit = follow global policy. '+(a.org_mode ? 'Set by your organization.' : 'Applies in every project on this computer.')+'</span></div>'+
     iamBlock+
     '<div class="agent-ctrl"><label>Agent enabled</label>'+
-      '<button class="aui-switch '+(a.enabled?'on':'')+'" role="switch" aria-checked="'+(a.enabled?'true':'false')+'" aria-label="Agent enabled" onclick="agentToggleBtn(\''+safeJsArg(a.name)+'\','+(a.enabled?'true':'false')+')"><i></i></button>'+
-      '<span class="agent-ctrl-hint">off = kill switch: every tool call from this agent is denied until re-enabled</span></div>'+
+      '<button class="aui-switch '+(a.enabled?'on':'')+'" role="switch" aria-checked="'+(a.enabled?'true':'false')+'" aria-label="Agent enabled"'+agentOrgLock(agentOrgStop(a))+' onclick="agentToggleBtn(\''+safeJsArg(a.name)+'\','+(a.enabled?'true':'false')+')"><i></i></button>'+
+      '<span class="agent-ctrl-hint">off = kill switch: every tool call from this agent is denied until re-enabled. '+(agentOrgStop(a) ? 'Stopped by your organization.' : 'Applies in every project on this computer.')+'</span></div>'+
     renderToolPolicyGrid(a);
 }
 
@@ -10490,17 +10490,22 @@ function renderAgents(data) {
       '<td><span class="ag-name"><span class="ag-ico">' + agentIcon(a.name, a.framework) + '</span><span class="ag-txt"><b>' + safe(a.name) + '</b>' +
         (a.framework && a.framework !== a.name ? '<small>' + safe(a.framework) + '</small>' : '') + '</span></span></td>' +
       '<td>' + status + '</td>' +
-      '<td onclick="event.stopPropagation()"><select class="fsel ag-mode" onchange="agentSet(\'' + safeJsArg(a.name) + '\',{mode:this.value||null})">' + modeOpts + '</select></td>' +
+      '<td onclick="event.stopPropagation()"><select class="fsel ag-mode"' + agentOrgLock(a.org_mode) + ' onchange="agentSet(\'' + safeJsArg(a.name) + '\',{mode:this.value||null})">' + modeOpts + '</select></td>' +
       '<td><span class="ov-risk"><span class="ov-risk-bar"><i style="width:' + callPct + '%"></i></span>' + fmtNum(a.total_calls || 0) + '</span></td>' +
       '<td><span class="ov-risk ag-blk' + (a.blocked_calls > 0 ? ' hot' : '') + '"><span class="ov-risk-bar"><i style="width:' + Math.max(a.blocked_calls ? 4 : 0, blkPct) + '%"></i></span>' + fmtNum(a.blocked_calls || 0) + '</span></td>' +
       '<td class="ag-seen">' + safe(fmtLastSeen(a.last_seen)) + '</td>' +
-      '<td class="right" onclick="event.stopPropagation()"><button class="aui-switch ' + (a.enabled ? 'on' : '') + '" role="switch" aria-checked="' + (a.enabled ? 'true' : 'false') + '" aria-label="' + (a.enabled ? 'Disable ' : 'Enable ') + safeAttr(a.name) + '" ' +
+      '<td class="right" onclick="event.stopPropagation()"><button class="aui-switch ' + (a.enabled ? 'on' : '') + '" role="switch" aria-checked="' + (a.enabled ? 'true' : 'false') + '" aria-label="' + (a.enabled ? 'Disable ' : 'Enable ') + safeAttr(a.name) + '"' + agentOrgLock(agentOrgStop(a)) + ' ' +
         'onclick="agentToggleBtn(\'' + safeJsArg(a.name) + '\',' + (a.enabled ? 'true' : 'false') + ')"><i></i></button></td>' +
     '</tr>';
   }).join('');
 }
 
+// What the organization's policy decides, this page shows but cannot change.
+const agentOrgStop = a => a.disabled_by === 'org' || a.disabled_by === 'both';
+const agentOrgLock = on => on ? ' disabled title="Set by your organization"' : '';
 async function agentSet(name, fields) {
+  // IAM profiles are named in each folder's own iam.yaml, so that one stays with the folder.
+  if (!('iam_profile' in fields)) fields = {...fields, scope: 'device'};
   try {
     const result = await apiFetch('/api/agents/' + encodeURIComponent(name), {
       method: 'POST',
@@ -10509,14 +10514,14 @@ async function agentSet(name, fields) {
     });
     if (_agentsCache) {
       const a = (_agentsCache.agents || []).find(x => x.name === name);
-      if (a) { a.enabled = result.enabled; a.mode = result.mode; a.iam_profile = result.iam_profile; }
+      if (a) for (const k of ['enabled', 'disabled_by', 'mode', 'org_mode', 'iam_profile']) a[k] = result[k];
       renderAgents(_agentsCache);
       fillPolicyAgents();
       if (_pcAgent === name) renderAgentControls(name);
       if (document.getElementById('page-agent')?.classList.contains('active')) { renderAgentHero(name); renderAgentControls(name); }
     }
-    if (fields.enabled === false)      toast(name + ' blocked: all tool calls denied');
-    else if (fields.enabled === true)  toast(name + ' unblocked');
+    if (fields.enabled === false)      toast(name + ' blocked in every project on this computer');
+    else if (fields.enabled === true)  toast(name + (result.enabled ? ' unblocked' : ' is still stopped by your organization'), !result.enabled);
     else                               toast(name + ' updated');
   } catch (e) {
     toast(e.message, true);
@@ -10525,16 +10530,8 @@ async function agentSet(name, fields) {
 }
 
 async function agentToggleBtn(name, currentlyEnabled) {
-  if (currentlyEnabled && !(await askConfirm('Block agent "' + name + '"?\n\nEvery tool call from this agent will be denied (kill switch) until you re-enable it here.'))) return;
+  if (currentlyEnabled && !(await askConfirm('Block agent "' + name + '"?\n\nEvery tool call from this agent will be denied (kill switch), in every project on this computer, until you re-enable it here.'))) return;
   agentSet(name, { enabled: !currentlyEnabled });
-}
-async function agentToggle(name, cb) {
-  const enabling = cb.checked;
-  if (!enabling && !(await askConfirm('Block agent "' + name + '"?\n\nEvery tool call from this agent will be denied (kill switch) until you unblock it here or via:\nprismor agents set ' + name + ' --enabled'))) {
-    cb.checked = true;
-    return;
-  }
-  agentSet(name, { enabled: enabling });
 }
 
 // ── Get started: 1 agents, 2 limits from past sessions, 3 security skills ──
