@@ -23,7 +23,7 @@ from typing import Any, Dict, List
 _SOURCES = {
     "prompt": ("cloak-prompt", "secret_exfiltration", "Secret in prompt cloaked"),
     "prompt_file": ("cloak-prompt-file", "secret_exfiltration", "Prompt @-mention of a file holding a secret blocked"),
-    "tool_input": ("cloak-tool-input", "secret_exfiltration", "Raw secret in tool call cloaked"),
+    "tool_input": ("cloak-tool-input", "secret_exfiltration", "Tool call holding a raw secret blocked"),
     "read": ("cloak-read", "secret_access", "Read of a file holding a secret blocked"),
     "env_guard": ("cloak-env-guard", "secret_access", "Env file read or publish holding a secret blocked"),
     "mcp_output": ("cloak-mcp-output", "secret_access", "MCP tool output scrubbed of a secret"),
