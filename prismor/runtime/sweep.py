@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -512,6 +513,85 @@ def scan(custom_dirs: Optional[list[str]] = None) -> list[dict]:
         all_findings.extend(f for f in findings if not _is_git_object_id(f))
 
     return all_findings
+
+
+# ── Stop hook ───────────────────────────────────────────────────────────
+
+#: Read per file per turn, so the hook stays quick. More than this in one turn is
+#: finished on the next ones. A transcript seen for the first time is read from
+#: this far before its end; what is older is for a manual sweep.
+_STOP_MAX_BYTES = 2 * 1024 * 1024
+
+#: Rules that match ordinary transcripts: hashes and ids next to a word like
+#: "key", and our own placeholder, which is what should be there.
+_STOP_SKIP_RULES = {"generic-api-key", "prismor-secret-placeholder-leak"}
+
+
+def stop_hook_message(payload: dict) -> Optional[str]:
+    """What to tell the user after a turn, or None when nothing leaked.
+
+    Checks only what was added to this session's transcript, and its subagents',
+    since the last turn, for registered secrets (each named once per session) and
+    for the sweep's vendor patterns. Names and rule ids only, never a value.
+    """
+    from prismor.runtime.cloaking.runtime import secret_names_in
+
+    main = Path(str(payload.get("transcript_path") or "")).expanduser()
+    if not main.is_file():
+        return None
+    # ponytail: one state file, last writer wins. Two sessions ending a turn at
+    # the same instant can repeat a warning; use a file per session if it shows.
+    state_path = PRISMOR_HOME / "stop-sweep.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state = {p: s for p, s in state.items() if os.path.exists(p)}
+    except (OSError, ValueError, AttributeError):
+        state = {}
+
+    names: set[str] = set()
+    rules: set[str] = set()
+    gitleaks = _find_gitleaks()
+    for path in [main, *sorted(main.with_suffix("").glob("subagents/**/*.jsonl"))]:
+        size = path.stat().st_size
+        seen = state.setdefault(str(path), {"at": max(0, size - _STOP_MAX_BYTES), "told": []})
+        if seen["at"] > size:       # rewritten, e.g. by `sweep --redact`
+            seen["at"] = 0
+        with open(path, "rb") as fh:
+            fh.seek(max(0, seen["at"] - 1))
+            if seen["at"]:
+                fh.readline()       # to the next line start; nothing when already at one
+            data = fh.read(_STOP_MAX_BYTES)
+            data += fh.readline()           # never cut a line, or a secret, in two
+            seen["at"] = fh.tell()
+        if not data:
+            continue
+        names.update(secret_names_in(data.decode("utf-8", "replace")))
+        with tempfile.TemporaryDirectory() as tmp:      # 0700
+            (Path(tmp) / "new.jsonl").write_bytes(data)
+            found = _scan_directory(gitleaks, Path(tmp)) if gitleaks else _fallback_scan(Path(tmp))
+            rules.update(str(f.get("RuleID")) for f in found if not _is_git_object_id(f))
+    rules -= _STOP_SKIP_RULES
+    names -= set(state[str(main)]["told"])
+    state[str(main)]["told"] += sorted(names)
+
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=state_path.parent, prefix="stop-sweep.")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(tmp_name, state_path)
+
+    if not names and not rules:
+        return None
+    said = [f"Prismor checked the session transcript {main}."]
+    if names:
+        said.append(f"It holds registered secrets: {', '.join(sorted(names))}. "
+                    "Replace any that is a real key; the old value stays in the file.")
+    if rules:
+        # Only these: `sweep` looks for patterns and does not know the vault.
+        said.append(f"It holds text that looks like a credential: {', '.join(sorted(rules))}. "
+                    "Replace any real key. To remove it from every session in that folder: "
+                    f"prismor sweep --redact {shlex.quote(str(main.parent))}")
+    return " ".join(said)
 
 
 def report_findings(findings: list[dict]) -> None:

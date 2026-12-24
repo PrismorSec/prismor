@@ -204,7 +204,8 @@ def _apply_rule_exemptions(
                         "decidedBy": f"{layer} {match.get('scope')} deny", "policyLayer": layer})
         elif action == "ask":
             out.append({**f, "mode": "enforce", "action": "step_up", "category": "agent-control",
-                        "decidedBy": f"{layer} {match.get('scope')} ask", "policyLayer": layer})
+                        "decidedBy": f"{layer} {match.get('scope')} ask", "policyLayer": layer,
+                        **({"floorRule": True} if floor else {})})
         elif action == "flag":
             # Keep the finding (auditable warning), but strip its ability to block.
             out.append({**f, "mode": "observe", "exempted": "flag", "policyLayer": layer})
@@ -637,6 +638,10 @@ def evaluate_tool_call(
         extra_findings: findings the caller already decided (the MCP gateway's
             tool decision webhook), added after rule exemptions so an exemption
             cannot drop them. Logged and shipped like any other finding.
+        pause_state: the active pause (``pause.active_state()``) for a caller
+            that honors one. The caller still decides whether the pause lifts
+            ``blocking``; this only makes ``blocking`` a finding it does not
+            lift when the call has one.
         taint_store: optional session-taint store to use instead of the on-disk
             per-session file. Callers with no local box (the hosted
             inference-hook channel) pass one ``InMemoryTaintStore`` shared
@@ -1533,6 +1538,7 @@ def evaluate_tool_call(
         blocking = legacy_should_block(findings, event, engine.block_categories)
 
     _enforce_rated = blocking
+    _eligible = findings
 
     # Local dry-run kill switch: a locally-passed observe mode suppresses blocks.
     # BUT once this machine is ENROLLED the org's signed policy is authoritative —
@@ -1564,11 +1570,9 @@ def evaluate_tool_call(
             # enforce-rated finding, which may be an ordinary detection sitting
             # ahead of an authoritative one that observe mode must not suppress.
             _would_block = blocking
-            blocking = should_block(
-                [f for f in findings
-                 if f.get("category") == "agent-control" or f.get("authoritative")],
-                event,
-            )
+            _eligible = [f for f in findings
+                         if f.get("category") == "agent-control" or f.get("authoritative")]
+            blocking = should_block(_eligible, event)
             # An org per-agent observe pin silently outranks --mode enforce and
             # device_mode, so say so (#256): stderr, and the audit verdict reads
             # "suppressed" instead of an ordinary "warned".
@@ -1578,6 +1582,17 @@ def evaluate_tool_call(
                     f"[prismor] would block ({_would_block.get('ruleId') or _would_block.get('category')}); "
                     f"suppressed by org per-agent control '{_agent_name}' mode=observe\n"
                 )
+
+    # One finding stands for the call, and a pause may lift that one while
+    # another on the same call still blocks. Let the one that holds decide.
+    if blocking is not None and pause_state is not None:
+        from prismor.runtime.pause import lifts_block
+        if lifts_block(pause_state, blocking):
+            _held = [f for f in _eligible if not lifts_block(pause_state, f)]
+            _still = should_block(_held, event)
+            if _still is None and mode == "enforce" and getattr(engine, "is_legacy_policy", False):
+                _still = legacy_should_block(_held, event, engine.block_categories)
+            blocking = _still or blocking
 
     # The finding that actually blocks reports as enforced. The legacy bridge
     # blocks by category while the finding still carries the rule's observe
@@ -2054,6 +2069,8 @@ def _dispatch_cloak_ledger(
                 persist_runtime_findings(workspace, sid, [dict(
                     finding, id=f"{sid}:cloak-{uuid.uuid4().hex}",
                     evidence=str(rec.get("reason") or rec.get("name") or ""),
+                    # Local only: ``finding`` itself, which is shipped, has neither.
+                    call={k: rec[k] for k in ("ts", "tool", "command", "cause") if rec.get(k)},
                 )], -1)
             except Exception as exc:
                 sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
@@ -2061,7 +2078,8 @@ def _dispatch_cloak_ledger(
             engine=engine,
             findings=[finding],
             event={"type": "cloak", "agent_event": "Cloak", "occurred_at": rec.get("ts"),
-                   "metadata": {"tool_name": finding.get("toolName") or "cloak"}},
+                   "metadata": {"tool_name": finding.get("toolName") or "cloak",
+                                "tool_use_id": rec.get("tool_use_id")}},
             workspace=workspace, agent=agent,
             mode="enforce" if rec.get("action") == "blocked" else "observe",
             session_id=sid,

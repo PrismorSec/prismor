@@ -59,7 +59,7 @@ This merges the hook entries into `.claude/settings.json` (preserving any Prismo
 | `PreToolUse` | `Bash` | `decloak.sh` | Substitute placeholders, wrap output through `scrub-stream.sh` |
 | `PostToolUse` | `mcp__.*` | `recloak-mcp.sh` | Scrub real values from MCP responses |
 | `UserPromptSubmit` | — | `userprompt-guard.sh` | Soft-block + auto-cloak pasted secrets |
-| `Stop` (opt) | — | `sweep-on-stop.sh` | Dry-run sweep for residue (off by default) |
+| `Stop` (opt) | — | `sweep-on-stop.sh` | Check what the turn added to the session transcript and warn when a secret is there (off by default) |
 
 For `Read`, `Edit` and `MultiEdit`, each registered value is matched as one
 literal string, including embedded newlines. A shared header or an isolated
@@ -76,7 +76,7 @@ prismor cloak install --scope user           # install globally in ~/.claude
 prismor cloak install --no-userprompt-guard  # skip the paste-detection hook
 prismor cloak install --no-secret-guard      # skip the tool-call detect-and-block hook
 prismor cloak install --no-env-guard         # skip the unimported-.env bootstrap guard
-prismor cloak install --sweep-on-stop        # add the Stop-hook sweep
+prismor cloak install --sweep-on-stop        # warn when a secret reaches the transcript
 ```
 
 ### The bootstrap gap (`env-guard.sh`)

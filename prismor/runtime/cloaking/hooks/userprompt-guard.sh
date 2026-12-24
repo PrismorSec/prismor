@@ -108,6 +108,7 @@ fi
 cwd="$(printf '%s' "$input" | jq -r '.cwd // empty')"
 mentions="$(printf '%s' "$prompt" | grep -oE '@[^[:space:]@]+' | sed 's/^@//' | sort -u || true)"
 if [[ -n "$mentions" ]]; then
+  prismor_load_patterns
   while IFS= read -r mp; do
     [[ -z "$mp" ]] && continue
     case "$mp" in
@@ -120,7 +121,9 @@ if [[ -n "$mentions" ]]; then
       [[ -f "$sf" ]] || continue
       rv="$(cat "$sf")"
       prismor_scrubbable "$rv" || continue
-      if grep -qF -- "$rv" "$fp" 2>/dev/null; then
+      # First 1024 bytes of each line: macOS grep exits 2, which reads as "not
+      # found", on a pattern over 5117 bytes or (without LC_ALL=C) a bad one.
+      if LC_ALL=C grep -qF -f <(printf '%s\n' "$rv" | LC_ALL=C cut -b 1-1024) -- "$fp" 2>/dev/null; then
         name="$(basename "$sf")"
         prismor_cloak_event prompt_file blocked "$session_id" "$name"
         reason="Prismor cloaking: your prompt references @${mp}, and that file contains the registered secret '${name}'. Claude Code would attach its raw contents to the model context, bypassing cloaking. Remove the @-mention and reference @@SECRET:${name}@@ in a tool command instead — Prismor substitutes the real value at execution time and scrubs it from the output."
@@ -128,6 +131,19 @@ if [[ -n "$mentions" ]]; then
         exit 0
       fi
     done
+    # A key nobody registered has its vendor's shape. Not vaulted here: that
+    # would make read-guard refuse every later Read and Edit of the file, which
+    # is wrong for a test fixture. The user decides.
+    # ponytail: first 2 MB of the file; a key past that is not seen.
+    [[ "${#PATTERNS[@]}" -gt 0 ]] && LC_ALL=C grep -Iq . "$fp" 2>/dev/null || continue
+    while IFS= read -r v; do
+      [[ -n "$v" ]] || continue
+      prismor_benign_match "$v" && continue
+      prismor_cloak_event prompt_file blocked "$session_id" "" "$(prismor_pattern_for "$v")"
+      reason="Prismor: @${mp} contains what looks like a live key (${v:0:4}…), and mentioning the file would send it to the model, so this prompt was not sent. Register the key with \`prismor cloak add NAME\`, then ask again without the @. If it is not a real key, start the prompt with '!!allow '."
+      jq -n --arg r "$reason" '{decision: "block", reason: $r}'
+      exit 0
+    done < <(prismor_find_matches "$(head -c 2000000 "$fp" | LC_ALL=C tr '\n' ' ')")
   done <<< "$mentions"
 fi
 
@@ -199,26 +215,21 @@ chmod 700 "$STASH_DIR" 2>/dev/null || true
 stash_hint=""
 if printf '%s' "$sanitized" > "$stash_file" 2>/dev/null; then
   chmod 600 "$stash_file" 2>/dev/null || true
-  stash_hint="Your original prompt was NOT sent to the model. The sanitized version
-below has been saved — just send any follow-up message (e.g. \"go\") and
-Prismor will load it automatically. Or paste it yourself:"
+  stash_hint="Send any message (e.g. \"go\") to continue: Prismor will load it automatically
+with the placeholders in place."
 else
-  stash_hint="Your original prompt was NOT sent to the model. Resubmit with the sanitized
-version below (the model will resolve each placeholder at tool-call time):"
+  stash_hint="Send it again like this:
+
+${sanitized}"
 fi
 
 # ── Emit soft-block decision ──────────────────────────────────────────────
-reason="Prismor cloaking: detected secret(s) in your prompt.
-
-Stored under ${SECRETS_DIR} as:
+reason="Prismor: your prompt held a secret, so it was not sent. The secret is now in your vault as:
 ${reported_placeholders%$'\n'}
 
 ${stash_hint}
 
----
-${sanitized}
----
-
-Prefix your prompt with '!!allow ' to bypass detection for a single message."
+Images attached to that prompt were dropped; attach them again.
+To send a prompt unchecked, start it with '!!allow '."
 
 jq -n --arg r "$reason" '{decision: "block", reason: $r}'

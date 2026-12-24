@@ -138,11 +138,12 @@ def _call_text(event: Optional[Dict[str, Any]], engine: Any = None) -> Dict[str,
     if not isinstance(event, dict):
         return {}
     try:
-        from prismor.runtime.cloaking.patterns import all_patterns
+        from prismor.runtime.cloaking.patterns import all_patterns, mask_private_keys
         from prismor.runtime.enterprise import remote_policy
         from prismor.runtime.enterprise.telemetry import _compile_scrubbers, scrub
-        from prismor.runtime.redaction import redact_text
+        from prismor.runtime.redaction import mask_pii, redact_text
 
+        workspace = getattr(engine, "workspace", None)
         out: Dict[str, str] = {}
         if remote_policy.current_full_capture():
             meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
@@ -161,7 +162,8 @@ def _call_text(event: Optional[Dict[str, Any]], engine: Any = None) -> Dict[str,
             if isinstance(logged, dict) and isinstance(logged.get("arguments"), str):
                 out["arguments"] = logged["arguments"]
         scrubbers = _compile_scrubbers(all_patterns()) if out else []
-        return {k: scrub(redact_text(v, engine=engine)[0], scrubbers) for k, v in out.items()}
+        return {k: scrub(redact_text(mask_pii(mask_private_keys(v), workspace), engine=engine)[0], scrubbers)
+                for k, v in out.items()}
     except Exception:
         return {}
 

@@ -114,11 +114,11 @@ def _scrub_for_sink(value: Any) -> Any:
         return value
     try:
         from prismor.runtime.cloaking.patterns import all_patterns
-        from prismor.runtime.cloaking.runtime import scrub_text
+        from prismor.runtime.cloaking.runtime import mask_unregistered_keys, scrub_text
         from prismor.runtime.enterprise import telemetry as _telemetry
         from prismor.runtime.redaction import _URL_PASSWORD
 
-        out = scrub_text(value)
+        out = scrub_text(mask_unregistered_keys(value))
         out = _telemetry.scrub(out, _telemetry._compile_scrubbers(all_patterns()))
         out = _URL_PASSWORD.sub(r"\1[REDACTED]\3", out)
         return _KV_SECRET.sub(r"\1\2[REDACTED]", out)
@@ -737,6 +737,21 @@ def _dispatch_prismor(
             scrub_patterns = all_patterns()
         except Exception:
             scrub_patterns = []
+    # Data the org keeps from model providers does not go to us either: titles,
+    # and under full capture or logPayloads the text the agent handled. If the
+    # policy cannot be read, only the content-free record goes.
+    from prismor.runtime.redaction import mask_pii
+    workspace = Path(extra["workspace"]) if extra.get("workspace") else None
+
+    def mask(value: str) -> str:
+        return mask_pii(value, workspace)
+
+    try:
+        mask("")
+    except Exception:
+        mask = None  # type: ignore[assignment]
+        full_capture = False
+        raw_event = {k: v for k, v in raw_event.items() if k != "log_payloads"}
 
     device_extra = {
         **extra,
@@ -756,6 +771,7 @@ def _dispatch_prismor(
             extra=device_extra,
             full_capture=full_capture,
             scrub_patterns=scrub_patterns,
+            mask=mask,
         )
         _telemetry.assert_redacted(rec)  # fail closed if redacted path leaks
         _seal(rec)

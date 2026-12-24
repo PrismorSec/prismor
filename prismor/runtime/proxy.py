@@ -88,6 +88,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from prismor.runtime.canary import agent_view
 from prismor.runtime.http_gate import browser_gate
+from prismor.runtime.redaction import MaskingError
 from prismor.runtime.sigv4 import _canonical_query, aws_canonical_path, sigv4_headers  # noqa: F401  (re-exported)
 
 PROXY_AGENT = "prismor-proxy"
@@ -306,6 +307,8 @@ DEFAULT_UPSTREAMS: Dict[str, Dict[str, str]] = {
                "api_key_env": "GEMINI_API_KEY",
                "auth_header": "x-goog-api-key"},
     "ollama": {"base_url": "http://127.0.0.1:11434"},
+    # Codex signed in with ChatGPT; picked per request, see ``_chatgpt_login``.
+    "chatgpt": {"base_url": "https://chatgpt.com"},
 }
 
 #: Credentials we swap out in virtual-key mode. Every provider's key lands in
@@ -1541,6 +1544,7 @@ class Screen:
         # for where the agent is. A path a remote client claims never drives
         # a file read.
         self.client_cwd = False
+        self.local_disk = False
         # Declared conversations (X-Prismor-Session): which messages were
         # already screened, and which were blocked. See conversation_delta.
         self._screened: "OrderedDict[str, Dict[str, set]]" = OrderedDict()
@@ -1585,6 +1589,53 @@ class Screen:
 
     def connections(self) -> Any:
         return self._policy().agent_connections
+
+    def outbound_pii(self, body: Optional[Dict[str, Any]]) -> Any:
+        """The ``settings.pii`` to mask this request with, or None.
+
+        A proxy on its own neutral directory has no git remote. An org that
+        claims repos by pattern would read that as a personal workspace and its
+        PII policy would silently not apply, so the scope is taken from the
+        directory the agent says it works in, and an unknown one is the org's.
+        """
+        pii = self._policy().pii
+        if self.client_cwd and pii.source != "remote":
+            from prismor.runtime.enterprise import identity, remote_policy
+            from prismor.runtime.enterprise.workspace_scope import is_managed
+            if identity.is_enrolled() and not identity.revoked_info():
+                cwd = agent_cwd(body) if body is not None else ""
+                stanza = ((remote_policy.verify_and_load() or {}).get("settings") or {})
+                if (isinstance(stanza.get("pii"), dict) and (not cwd or is_managed(Path(cwd)))
+                        and str(stanza.get("device_mode") or "").lower() != "observe"):
+                    from prismor.runtime.pii import PiiSettings
+                    pii = PiiSettings.from_mapping(stanza["pii"], source="remote")
+        return pii if pii.masks_model_input(self.mode == "enforce") else None
+
+    #: Whole-file and find-and-replace tools: Claude Code, OpenCode, Gemini CLI.
+    _WRITERS = {"write": "Write", "write_file": "Write", "edit": "Edit", "replace": "Edit",
+                "multiedit": "MultiEdit", "notebookedit": "NotebookEdit"}
+
+    def mask_write_refusal(self, tool_name: str, arguments: Any, session_id: str) -> Optional[str]:
+        """Why a proposed file write must not run: it would save a mask that
+        :meth:`outbound_pii` put in the model's view over the real value.
+        Only on a loopback proxy, which shares the agent's disk."""
+        writer = self._WRITERS.get(str(tool_name).lower())
+        if not self.local_disk or writer is None or not isinstance(arguments, dict):
+            return None
+        try:
+            pii = self.outbound_pii(None)
+            if pii is None:
+                return None
+            from prismor.runtime.claude_output import pii_mask_write
+            a = dict(arguments)
+            for ours, theirs in (("file_path", "filePath"), ("old_string", "oldString"),
+                                 ("new_string", "newString"), ("replace_all", "replaceAll")):
+                if theirs in a:
+                    a.setdefault(ours, a[theirs])
+            return pii_mask_write({"tool_name": writer, "tool_input": a,
+                                   "cwd": self._cwd_of.get(session_id, "")}, pii, self.mode == "enforce")
+        except Exception:
+            return None
 
     # -- threads ---------------------------------------------------------
 
@@ -2237,14 +2288,21 @@ class Screen:
         Cloak masking runs in both modes for the same reason the gateway does
         it while paused: `pause` suspends *policy*, and a suspended policy must
         still not push a live credential into a third party's logs.
+
+        For replies: the provider already has this text, and a refusal halfway
+        through a stream breaks the client, so a broken pass only warns.
         """
-        try:
-            from prismor.runtime.redaction import redact_text
-            out, _ = redact_text(text, workspace=self.workspace,
-                                 data_boundary=self.mode == "enforce")
-            return out
-        except Exception:
-            return text
+        from prismor.runtime.redaction import redact_text
+        return redact_text(text, workspace=self.workspace,
+                           data_boundary=self.mode == "enforce")[0]
+
+    def redact_outbound(self, text: str) -> str:
+        """:meth:`redact` for a request. In enforce mode a broken pass raises
+        ``MaskingError`` and the request is not sent; observe forwards it."""
+        if self.mode != "enforce":
+            return self.redact(text)
+        from prismor.runtime.redaction import redact_text
+        return redact_text(text, workspace=self.workspace, strict=True)[0]
 
 
 
@@ -3140,7 +3198,7 @@ class StreamScreen:
         self.screen.log(decision, tool_name)
         blocking = self.screen.blocking(decision)
         if blocking is None:
-            return None
+            return self.screen.mask_write_refusal(tool_name, arguments, self.session_id)
         # Logged here, with the rule, even when the caller hears the spoken line.
         sys.stderr.write(f"[prismor-proxy] {refusal_reason(blocking)} (tool={tool_name})\n")
         return refusal_reason(blocking, self.spoken)
@@ -3502,6 +3560,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
     #: the host the agent called (chatgpt.com, cloudcode-pa…), not the
     #: provider default. Without the token the header is ignored.
     warp_token: str = ""
+    #: Set by enterprise/proxy_route.py on the proxy an org policy started: takes
+    #: this handler, returns True once it has answered the request itself.
+    route: Optional[Callable[[Any], bool]] = None
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -3518,7 +3579,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return False
         refused = browser_gate(self, check_host=not self.config.keys)
         if refused is None:
-            return True
+            return not (self.route and self.route())
         self.close_connection = True  # the unread body would parse as the next request
         self._json({"error": refused[1]}, status=refused[0])
         return False
@@ -3527,6 +3588,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self._json({"status": "ok", "surface": SURFACE_ID,
                         "mode": self.screen.mode if self.screen else "observe"})
+            return
+        if self.headers.get("Upgrade") and generation_route(self.path):
+            # A WebSocket cannot be screened. 426 is what makes Codex switch to
+            # HTTPS at once; the provider's 401 cost it seven tries, about 9 s.
+            self.close_connection = True
+            self._json({"error": "Prismor screens model traffic over HTTPS only"}, status=426)
             return
         self._forward(b"")
 
@@ -3688,9 +3755,26 @@ class ProxyHandler(BaseHTTPRequestHandler):
             subject.task = task
         return subject, meta.get("upstream"), None
 
+    def _chatgpt_login(self) -> bool:
+        """Codex on a ChatGPT login: same calls, another host.
+
+        With only its base URL changed, Codex asks for ``/v1/responses`` whichever
+        way the user signed in, and names the account in a header. OpenAI's API
+        refuses that token. Read per request, so changing login needs no setup.
+        """
+        path = normalized_path(self.path)
+        if not self.headers.get("chatgpt-account-id") or self.config.keys or self._warp_upstream():
+            return False
+        if path.startswith("/v1/"):
+            query = urlsplit(self.path).query
+            self.path = "/backend-api/codex" + path[3:] + (f"?{query}" if query else "")
+            return True
+        return path.startswith("/backend-api/codex/")
+
     # -- the request path ------------------------------------------------
 
     def _forward(self, raw_body: bytes) -> None:
+        chatgpt = self._chatgpt_login()
         provider = self._provider()
         path, query = urlsplit(self.path).path, urlsplit(self.path).query
         self._decoded = False
@@ -3802,7 +3886,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             parallel = ((self.headers.get("x-prismor-screening") or "").strip().lower() == "parallel"
                         and streaming and provider in ("openai", "anthropic"))
             if parallel:
-                self._start_parallel_screen(provider, model, body, subject)
+                try:
+                    self._start_parallel_screen(provider, model, body, subject)
+                except MaskingError as exc:
+                    self._refuse(provider, _masking_refusal(exc))
+                    return
             else:
                 refusal = self._screen_request(provider, model, body, subject)
                 if refusal:
@@ -3820,12 +3908,33 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self._refuse(provider, "Blocked by Prismor: request body could not be "
                                        "decoded to mask secrets (fail-closed)")
                 return
-            raw_body = _mask_raw(raw_body, self.screen.redact)
+            try:
+                raw_body = _mask_raw(raw_body, self.screen.redact_outbound)
+            except MaskingError as exc:
+                self._refuse(provider, _masking_refusal(exc))
+                return
             body = _loads_object(raw_body)
+        # Personal data, on every path that reaches a provider: judged or not,
+        # screened in parallel, or observed. Last, so nothing can put it back.
+        pii = None
+        if raw_body and self.screen is not None:
+            try:
+                pii = self.screen.outbound_pii(body)
+                if pii is not None:
+                    if encoding and encoding.lower() != "identity" and not self._decoded:
+                        raise ValueError(f"could not read the {encoding}-encoded body")
+                    raw_body = _mask_pii(raw_body, pii)
+                    body = _loads_object(raw_body)
+            except Exception as exc:
+                self._refuse(provider, "Blocked by Prismor: personal data could not be checked "
+                                       f"({exc.__class__.__name__}), so the request was not sent "
+                                       "(policy: settings.pii)")
+                return
         if body is not None and isinstance(self._key_meta.get("body"), dict):
             raw_body = json.dumps(apply_body_rules(body, self._key_meta["body"])).encode()
 
-        name = upstream_override or self._warp_upstream() or ("ollama" if ollama else provider)
+        name = upstream_override or self._warp_upstream() or (
+            "ollama" if ollama else "chatgpt" if chatgpt else provider)
         try:
             chain = self.config.chain(name)
         except ProxyConfigError as exc:
@@ -3838,7 +3947,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             # send what it signed. Something was masked: only we could sign that.
             if _same_json(original, raw_body):
                 raw_body = original
-            elif self.screen is not None and self.screen.mode == "enforce":
+            elif self.screen is not None and (self.screen.mode == "enforce" or pii is not None):
                 self._refuse(provider, "Blocked by Prismor: this request had to be changed (a secret "
                                        "masked or content removed), and the client signed the original "
                                        "for AWS. Set \"auth\": \"aws-sigv4\" on the upstream so the "
@@ -3920,7 +4029,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             for msg in _turns(body):
                 if _message_fingerprint(msg) in blocked:
                     msg["content"] = SCRUBBED_MESSAGE
-        _mask_in_place(body, self.screen.redact)
+        _mask_in_place(body, self.screen.redact_outbound)
         threading.Thread(target=_judge, name="prismor-proxy-verdict", daemon=True).start()
         # _session_id is set by _screen_request on the judge thread; the stream
         # needs it now, and session_for is deterministic for the same input.
@@ -4010,7 +4119,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if blocking is not None:
             sys.stderr.write(f"[prismor-proxy] {refusal_reason(blocking)}\n")
             return refusal_reason(blocking, getattr(self, "_spoken", False))
-        _mask_in_place(body, self.screen.redact)
+        try:
+            _mask_in_place(body, self.screen.redact_outbound)
+        except MaskingError as exc:
+            return _masking_refusal(exc)
         return None
 
     def _a2a_url(self) -> str:
@@ -4243,6 +4355,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 blocked[id(call_obj)] = refusal_reason(blocking, getattr(self, "_spoken", False))
                 sys.stderr.write(
                     f"[prismor-proxy] {blocked[id(call_obj)]} (tool={tool_name})\n")
+                continue
+            masked_write = self.screen.mask_write_refusal(tool_name, arguments, sid)
+            if masked_write:
+                blocked[id(call_obj)] = masked_write
         if blocked:
             body = _strip_blocked_calls(provider, body, blocked,
                                         rename=getattr(self, "_cc_class", "") == "main")
@@ -4711,6 +4827,10 @@ def _eventstream_relay(stream: "StreamScreen", resp: Any) -> Iterator[bytes]:
         yield wrap(tail)
 
 
+def _masking_refusal(exc: MaskingError) -> str:
+    return f"Blocked by Prismor: {exc}, so the request was not sent (fail-closed)"
+
+
 def _loads_object(raw: bytes) -> Optional[Dict[str, Any]]:
     if not raw:
         return None
@@ -4735,6 +4855,22 @@ def _mask_in_place(node: Any, redact: Callable[[str], str]) -> None:
                 node[index] = redact(value)
             else:
                 _mask_in_place(value, redact)
+
+
+def _mask_pii(raw: bytes, settings: Any) -> bytes:
+    """``raw`` with personal data masked, byte-identical when there is none.
+    Bytes that are not text (an uploaded image or PDF) are not read."""
+    from prismor.runtime.pii import mask_tree
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    try:
+        node = json.loads(text)
+    except ValueError:
+        return str(mask_tree(text, settings)).encode("utf-8")
+    masked = mask_tree(node, settings)
+    return raw if masked == node else json.dumps(masked).encode("utf-8")
 
 
 def _same_json(a: bytes, b: bytes) -> bool:
@@ -5190,6 +5326,7 @@ def build_proxy_server(host: str = "127.0.0.1", port: int = 7080,
         agent_name=agent_name,
     )
 
+    ProxyHandler.screen.local_disk = _is_loopback_host(host)
     ProxyHandler.screen.client_cwd = workspace is None and _is_loopback_host(host)
     server = _ThreadingHTTPServer((host, port), ProxyHandler)
     return server, ws, warm, config

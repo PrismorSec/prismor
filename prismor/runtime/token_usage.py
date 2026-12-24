@@ -1101,12 +1101,13 @@ def record_from_event(*, workspace: Path, session_id: str, agent: str, event: Di
         return
     size = _output_size(event)
     if size > 0:
+        label = str(event.get("path") or event.get("command") or event.get("url") or "")
         store.record_tool_output_size(
             workspace=workspace,
             session_id=session_id,
             ts=ts,
             agent=agent,
             tool_name=tool_name,
-            label=str(event.get("path") or event.get("command") or event.get("url") or "")[:_LABEL_MAX],
+            label=store._recloak_event({"label": label})["label"][:_LABEL_MAX],
             size_chars=size,
         )

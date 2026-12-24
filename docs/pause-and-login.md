@@ -9,7 +9,7 @@ for the hosted judge.
 ```bash
 prismor pause                    # stop blocking for 24h, keep screening and logging
 prismor pause --for 2h --reason "release hotfix"
-prismor pause --hard             # also lift the floor rules (needs the unlock password)
+prismor pause --hard             # also lift the floor rules and allow self-edit (needs the unlock password)
 prismor pause --indefinite       # stop blocking until you run prismor resume
 prismor resume                   # start blocking again
 ```
@@ -22,13 +22,27 @@ call while paused shows up as a finding that would have blocked.
 The non-overridable floor keeps blocking while paused: destructive commands,
 secret exfiltration, remote execution, privilege escalation and Prismor's own
 self-protection rules (an agent rewriting its hooks or policy). A pause is for
-getting work past a rule that is in your way, not for running `rm -rf /`.
+getting work past a rule that is in your way, not for running `rm -rf /`. The
+rules marked "Pinned" or "Always on" on the dashboard's Rules page are the ones that stay. An
+agent you switched off also stays off, in a plain pause and in a hard one. This
+is about calls the agent hooks check; the [MCP gateway](mcp-gateway.md) passes
+every call through while Prismor is paused.
 
 `prismor pause --hard` lifts the floor too, for when you really need it (for
-example, generating a dataset of attack commands). Prismor's self-protection
-rules stay on, so an agent still cannot rewrite its hooks, policy, pause marker
-or audit trail while you are paused (use `prismor unlock` for a 3-minute
-self-edit window). It needs:
+example, generating a dataset of attack commands). It also lets agents edit
+Prismor itself: its policy, hooks and settings. Prismor warns you when you run
+it, because it covers every folder for the whole pause, and what an agent
+changes stays changed after you resume. Like an unlock window, it also lets an
+agent share a session publicly. For one edit, `prismor unlock` is narrower: one
+folder, 3 minutes. The unlock password, signing keys, pause marker and audit
+trail stay protected in both.
+
+Self-edit stays blocked during a hard pause if your org turned it off, or once
+the org's limit on unlock windows has passed. It also needs a pause signed with
+your unlock password; one set before signed pauses existed has to be set again
+with `prismor unlock --set-password`.
+
+`prismor pause --hard` needs:
 
 - a real terminal: an agent cannot run it, even inside a `prismor unlock` window;
 - the unlock password, typed each time (set one with
@@ -58,7 +72,8 @@ back on) while leaving the org pause intact.
 
 **Agents can't pause Prismor.** `prismor pause` (any form) and `resume` are
 self-protected: an agent that runs them is blocked, unless you have opened an
-unlock window with `prismor unlock`. Run them yourself in a terminal.
+unlock window with `prismor unlock` or are in a `prismor pause --hard`. Run them
+yourself in a terminal.
 
 **Enrolled devices.** An admin can pause or resume a device from the console.
 The command arrives in the signed policy:

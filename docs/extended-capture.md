@@ -24,13 +24,17 @@ this existed.
 | Field (wire) | Console column | Values |
 |---|---|---|
 | `check_phase` | `checkPhase` | `pre` before the call ran, `post` after it. Empty on records that are not checks |
-| `decision` | `decision` | `allowed`, `flagged` (a rule fired, the call ran), `ask`, `approved`, `denied`, `blocked`, `modified`, `deferred`, `withheld` (the call ran, its result was kept from the model) |
-| `decided_by` | `decidedBy` | `user`, `policy`, `admin`. Empty on an unanswered ask, and when nobody can be named |
+| `decision` | `decision` | `allowed`, `flagged` (a rule fired, the call ran), `ask`, `approved`, `denied`, `blocked`, `modified`, `deferred`, `withheld` (the call ran, its result was kept from the model), `refused` (Prismor allowed it, then the agent or the person at the agent's own prompt did not, so it never ran) |
+| `decided_by` | `decidedBy` | `user`, `policy`, `admin`, `agent`. Empty on an unanswered ask, and when nobody can be named |
 | `decision_basis` | `decisionBasis` | How that is known: see below |
 | `decision_rule_id` | `decisionRuleId` | The rule that governed the call |
 | `hook_scope` | `hookScope` | Which install decided: `global`, `project`, `system` |
 | `prismor_version` | `runtimeVersion` | The version that was running |
 | `parent_session_id` | `parentSessionId` | The session this one was started from, when known |
+| `permission_mode` | `permissionMode` | The agent's mode for this call, as it names it: `default`, `plan`, `acceptEdits`, `auto`, `dontAsk`, `bypassPermissions` |
+| `effort` | `effort` | The agent's effort level |
+| `prompt_id` | `promptId` | The prompt the call belongs to |
+| `tool_duration_ms` | `toolDurationMs` | How long the tool ran, as the agent measured it: no permission prompt, no hooks. On the result's record |
 | `matched_text` | `matchedText` | The phrases the semantic guard matched, with a little context. **Full capture only** |
 
 `verdict` keeps its four values, because it is part of the
@@ -45,14 +49,19 @@ hash or the signature.
 `surface_unsupported`, `deferred_check`, `rewrite_failed`, and for the answer to
 an ask: `executed` (the call ran, so someone approved it), `rejected` (the
 agent's transcript says the person declined) and `not_run` (the call never ran
-and nothing says who refused it, as in a headless run).
+and nothing says who refused it, as in a headless run). For a call the agent
+refused after Prismor allowed it, from Claude Code's transcript: `rejected` (the
+person, at the agent's own prompt), `auto_mode`, `auto_mode_no_verdict` (auto
+mode would not judge a call that a hook had changed), `agent_permission_rule`,
+`other_hook` (another tool's hook) and `not_run` (cancelled). These are sent
+under full capture only, because the unflagged call they are about is too.
 
 Three record types exist only under extended capture. They are not findings and
 do not count as tool calls:
 
 | Type | What it is |
 |---|---|
-| `decision_outcome` | How an ask, or a call held for approval, ended. Same `tool_use_id` as the ask |
+| `decision_outcome` | How an ask, or a call held for approval, ended, or that the agent refused a call Prismor allowed. Same `tool_use_id` as the call |
 | `hook_decision` | What the second hook decided when a global and a project install both screened a call |
 | `assistant_interim` | What the agent said between tool calls (Claude Code and Codex). **Full capture only** |
 
@@ -116,6 +125,9 @@ ORDER BY p.ts;
   (approved) or at the next hook (declined).
 - **Whether a person or a setting approved.** If the agent's own configuration
   answers the dialog, the call runs and reads as approved by the user.
+- **Mode, effort and run time for every agent.** Only Claude Code is known to
+  send them; elsewhere the fields are empty. Refusals are read from Claude Code's
+  transcript at the next hook, so one at the very end of a killed session is lost.
 - **Text only a model judged.** When an LLM judge flags text that trips no phrase
   signal, there is no matched text, only the judge's reason.
 - **The parent of a Claude Code session on macOS and Windows.** It is read from

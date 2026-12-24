@@ -174,6 +174,14 @@ def _iso(ts: float) -> str:
 
 HARD_NOTE = ("Floor rules are off too, except the rules that protect Prismor itself "
              "(its hooks, policy, pause marker and audit trail).")
+SELF_EDIT_WARNING = ("Warning: floor rules are off, and agents can edit Prismor itself (its policy, hooks "
+                     "and settings) in every folder. Those edits stay after you resume. Its password, "
+                     "keys, pause marker and audit trail stay protected.")
+
+
+def hard_note(state: Optional[Dict[str, Any]]) -> str:
+    """What `pause --hard` turned off, for wherever a pause is reported."""
+    return SELF_EDIT_WARNING if lifts_self_edit(state) else HARD_NOTE
 
 
 def lifts_floor(state: Optional[Dict[str, Any]]) -> bool:
@@ -183,14 +191,36 @@ def lifts_floor(state: Optional[Dict[str, Any]]) -> bool:
     the floor on its own (``{"source": "org", "floor": True}`` is ignored).
     When a human runs `prismor pause --hard` on top of an active org pause,
     :func:`active_state` attaches ``local_floor: True`` from the verified local
-    marker while keeping ``source == "org"``. Self-protection rules stay on
-    either way (checked by the caller).
+    marker while keeping ``source == "org"``. Self-protection rules are
+    decided by :func:`lifts_self_edit`.
     """
     if not state:
         return False
     if state.get("source", "local") == "local":
         return state.get("floor") is True
     return state.get("local_floor") is True
+
+
+def lifts_self_edit(state: Optional[Dict[str, Any]]) -> bool:
+    """True when `prismor pause --hard` also lets agents edit Prismor itself.
+
+    A person typed the unlock password for it, as for `prismor unlock`, so it
+    grants the same: the caller still checks ``unlock.may_lift``. Only a marker
+    signed with that password counts (or root's, on a system install). The key
+    of the older HMAC marker is readable by the agent's own user. An org that
+    turned self-edit off keeps it off, and its cap on the window holds here too."""
+    if not lifts_floor(state):
+        return False
+    from prismor.runtime import system_install, unlock
+    if not (needs_password() or system_install.is_system_managed()) or unlock.org_self_edit_disabled():
+        return False
+    cap = unlock.org_max_window_seconds()
+    if cap is None:
+        return True
+    try:  # an org pause has its own ``at``; the cap runs from the local one
+        return _now() < float(state.get("local_floor_at", state.get("at"))) + cap
+    except (TypeError, ValueError):
+        return False
 
 
 # Shown wherever a pause is reported, so nobody reads "paused" as "all off".
@@ -203,13 +233,18 @@ _DEFAULT_DURATION_SECONDS = 86400  # `prismor pause` auto-resumes after 24h unle
 def lifts_block(state: Optional[Dict[str, Any]], blocking: Dict[str, Any]) -> bool:
     """Whether an active pause lets this block through. Pause silences policy,
     not the floor: a forged or stale pause marker must never let an agent run
-    ``rm -rf /`` or rewrite Prismor itself."""
+    ``rm -rf /`` or rewrite Prismor itself. The floor is the one the Rules page
+    pins, by rule id or core category (``floorRule`` marks a finding whose
+    category an "ask" decision changed). An agent someone switched off stays
+    off in every pause."""
     if state is None:
         return False
-    from prismor.runtime.policy_engine import _NON_OVERRIDABLE_RULE_IDS, _SELF_PROTECTION_RULE_IDS
+    from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS, is_floor_protected_rule
     rid = str(blocking.get("ruleId") or "")
-    if rid in _NON_OVERRIDABLE_RULE_IDS:
-        # `pause --hard` lifts the floor, never the rules guarding Prismor.
+    if rid == "agent-disabled":
+        return False
+    if blocking.get("floorRule") or is_floor_protected_rule(rid, blocking):
+        # The rules guarding Prismor need the call itself: see lifts_self_edit.
         return lifts_floor(state) and rid not in _SELF_PROTECTION_RULE_IDS
     return True
 
@@ -422,6 +457,7 @@ def active_state() -> Optional[Dict[str, Any]]:
         if rec is not None and rec.get("floor") is True:
             merged = dict(org)
             merged["local_floor"] = True
+            merged["local_floor_at"] = rec.get("at")
             floor_end = rec.get("floor_until", rec.get("until"))
             if floor_end is not None:
                 merged["local_floor_until"] = floor_end

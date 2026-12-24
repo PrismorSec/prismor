@@ -2870,6 +2870,10 @@ def migrate_config(path: Path, mode: str = "enforce") -> MigrationResult:
     """
     if not path.exists():
         return MigrationResult(path, "skipped", detail="file no longer exists")
+    from prismor.runtime.scanner import is_t3_settings
+    if is_t3_settings(path):
+        # A key saved in T3 Code sits in its secret store, so a moved server would lose it.
+        return MigrationResult(path, "skipped", detail="T3 Code's own settings; change its servers in T3 Code")
     try:
         raw = path.read_text(encoding="utf-8")
         data = json.loads(raw)

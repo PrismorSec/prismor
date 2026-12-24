@@ -10,6 +10,7 @@ back as an `agent_message_chunk` before ending the turn:
     {"op": "write", "path": "...", "content": "..."}   -> fs/write_text_file
     {"op": "read", "path": "..."}                       -> fs/read_text_file
     {"op": "perm", "toolCall": {...}, "options": [...]} -> session/request_permission
+    {"op": "perm_v2", "request": {...}, "options": [...]} -> the same, ACP v2 shape
     {"op": "echo"}                                       -> no client call
 
 The report is a JSON object: {"ok": <result>} or {"error": <error>}.
@@ -61,7 +62,8 @@ def do_prompt(req_id, params):
     kind = op.get("op")
     if kind == "run":
         reply = call("terminal/create", {"sessionId": sid, "command": op["command"],
-                                         "args": op.get("args", []), "env": op.get("env", [])})
+                                         "args": op.get("args", []), "env": op.get("env", []),
+                                         **({"cwd": op["cwd"]} if "cwd" in op else {})})
         if "error" in reply:
             report(sid, reply)
         else:
@@ -97,6 +99,12 @@ def do_prompt(req_id, params):
             "rawOutput": (base64.b64decode(op["rawOutputB64"]).decode() if "rawOutputB64" in op
                           else op.get("rawOutput", ""))}}})
         say(sid, {"ok": "inproc"})
+    elif kind == "perm_v2":  # ACP v2: `subject` (or nothing) instead of `toolCall`
+        for update in op.get("updates", []):
+            send({"jsonrpc": "2.0", "method": "session/update",
+                  "params": {"sessionId": sid, "update": update}})
+        report(sid, call("session/request_permission", {
+            "sessionId": sid, "options": op["options"], **op["request"]}))
     elif kind == "perm":
         report(sid, call("session/request_permission", {
             "sessionId": sid, "toolCall": op["toolCall"], "options": op["options"]}))
@@ -122,6 +130,10 @@ def main():
                 "protocolVersion": 1, "agentCapabilities": {}, "authMethods": []}})
         elif method == "session/new":
             send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "sess-1"}})
+        elif method in ("session/load", "session/resume"):
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        elif method == "session/fork":
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "sess-fork"}})
         elif method == "session/prompt":
             threading.Thread(target=do_prompt, args=(req_id, params), daemon=True).start()
         elif req_id is not None:

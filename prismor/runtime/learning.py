@@ -186,13 +186,15 @@ def record_dismissal(
     reason: str,
 ) -> None:
     """Record that a finding was dismissed or allowlisted."""
+    from prismor.runtime.store import _recloak_event
+    evidence = _recloak_event({"evidence": evidence or ""})["evidence"]
     db_path = initialize_database(workspace)
     conn = sqlite3.connect(db_path)
     try:
         initialize_learning_tables(conn)
         conn.execute(
             "INSERT INTO dismissals (session_id, rule_id, evidence, dismissed_at, reason) VALUES (?, ?, ?, ?, ?)",
-            (session_id, rule_id, evidence[:4000] if evidence else "",
+            (session_id, rule_id, evidence[:4000],
              datetime.now(timezone.utc).isoformat(), reason),
         )
         conn.commit()

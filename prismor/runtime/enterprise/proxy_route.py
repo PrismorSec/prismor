@@ -1,0 +1,611 @@
+"""Org-managed routing: ``settings.llm_proxy.enabled`` in the signed org policy
+sends this device's Claude Code and Codex through a local ``prismor proxy``.
+
+One idempotent step, :func:`reconcile`, runs from the hooks at session start and
+on each prompt, and every 30 s inside the proxy itself:
+
+* **on**: a background proxy runs on a loopback port. Once it answers as ours,
+  each agent's own config points at it. If it has died, the next hook starts it.
+* **off** (setting cleared, device revoked or un-enrolled): our values come out
+  of the configs. The proxy keeps serving, because a session that is already
+  open still holds the address, and exits after ``DRAIN_IDLE`` without a request.
+* **unknown** (cached policy missing, expired or unverifiable): no config changes,
+  and a proxy the configs already point at is kept running.
+
+While routed, a proxy that cannot start stops the agent: its address refuses
+connections, so nothing goes out unmasked. That is the chosen failure mode.
+
+Our values are recognised by their ``/_prismor/`` path, so restoring needs no
+saved copy: only what we wrote is removed, whatever else changed in the file. An
+agent that already has a base URL (a company gateway) or uses a cloud provider
+is left alone and reported as not routed.
+
+What the console shows is evidence, not config: the proxy records the session
+ids it served, and a tool call from a session it never saw went around it. The
+Claude desktop app, for one, brings its own base URL and ignores ours.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from prismor.runtime.enterprise import identity as _identity
+
+AGENTS = ("claude", "codex")
+DEFAULT_PORT = 7081
+PREFIX = "/_prismor/"
+TICK = 30.0
+DRAIN_IDLE = 8 * 3600.0
+SPAWN_WINDOW = 15.0       # one start at a time; a second hook waits for the first
+UPGRADE_IDLE = 600.0      # as long as one model reply may take
+SEEN_KEEP = 24 * 3600.0
+SHELL_URL_KEEP = 7 * 24 * 3600.0
+START_GRACE = 60.0        # before "it never started" is worth telling the console
+MISSED_KEEP = 3600.0      # shorter: a session older than the switch ends, and should stop counting
+_MAX_SESSIONS = 200
+
+_OURS = re.compile(r"http://127\.0\.0\.1:\d+/_prismor/")
+_MARK = "  # set by Prismor (org proxy)"
+# Set by the Claude desktop app, whose base URL is its own and not the user's.
+_HOST = ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "CLAUDE_CODE_DESKTOP_APP_VERSION")
+_CLOUD = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+
+
+# ── state ───────────────────────────────────────────────────────────────────
+
+def _file(name: str = "") -> Path:
+    return _identity.prismor_home() / f"proxy-route{name}.json"
+
+
+def _read(name: str = "") -> Dict[str, Any]:
+    try:
+        data = json.loads(_file(name).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _replace(path: Path, text: str) -> None:
+    """Atomic, keeping the file's mode, and through a symlink (dotfile repos)."""
+    path = Path(os.path.realpath(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        if path.exists():
+            os.chmod(tmp, path.stat().st_mode & 0o777)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink()
+        raise
+
+
+def _update(name: str = "", **values: Any) -> Dict[str, Any]:
+    from prismor.runtime.store import file_lock
+    with file_lock(_file(name)):
+        data = {**_read(name), **values}
+        _replace(_file(name), json.dumps(data))
+    return data
+
+
+def desired() -> Optional[bool]:
+    """Whether the org wants routing here; None when this device cannot tell.
+
+    Only the verified org policy is read, never merged settings: a cloned repo's
+    ``.prismor/policy.yaml`` must not be able to reroute a machine."""
+    if _identity._env_identity() is not None:
+        return None    # an SDK workload's key, not this machine
+    if not (_identity.load_identity() or _identity.keyless_identity()) or _identity.policy_revoked():
+        return False
+    from prismor.runtime.enterprise import remote_policy
+    policy = remote_policy.verify_and_load()
+    if policy is None:
+        return None
+    block = (policy.get("settings") or {}).get("llm_proxy")
+    return isinstance(block, dict) and block.get("enabled") is True
+
+
+# ── agent configs ───────────────────────────────────────────────────────────
+
+def _hooked(agent: str) -> bool:
+    """Without a machine-wide hook nothing would restart the proxy for it."""
+    from prismor.runtime.hooks import SYSTEM_HOOK_PATHS, hook_installed
+    return hook_installed(agent, "global", Path.home()) or (
+        agent in SYSTEM_HOOK_PATHS and hook_installed(agent, "system", Path.home()))
+
+
+def _configs(agent: str) -> List[Path]:
+    """Every config of this agent: the ones found from here, and the ones written
+    before. ``CODEX_HOME`` in one terminal names a folder no other process finds."""
+    from prismor.runtime.agent_accounts import account_homes, default_home
+    name = "settings.json" if agent == "claude" else "config.toml"
+    known = [Path(p) for p in (_read().get("paths") or {}).get(agent, [])]
+    found = [h / name for h in (default_home(agent), *account_homes(agent))]
+    return [p for p in dict.fromkeys([*found, *known]) if p.parent.is_dir()]
+
+
+def _edit_claude(text: str, url: Optional[str]) -> Tuple[str, str]:
+    """(new text, why it is not routed or ""). ``url`` None takes ours out."""
+    config = json.loads(text) if text.strip() else {}
+    if not isinstance(config, dict) or not isinstance(config.get("env", {}), dict):
+        return text, "unreadable"
+    env = config.get("env", {})
+    current = str(env.get("ANTHROPIC_BASE_URL") or "")
+    ours = bool(_OURS.match(current))
+    why = ""
+    if url is not None:
+        if any(str(env.get(k) or "").strip().lower() in ("1", "true", "yes", "on") for k in _CLOUD):
+            url, why = None, "cloud_provider"
+        elif current and not ours:
+            return text, "custom_url"
+    if url == current or (url is None and not ours):
+        return text, why
+    if url is None:
+        del env["ANTHROPIC_BASE_URL"]
+        if not env:
+            del config["env"]
+    else:
+        config.setdefault("env", env)["ANTHROPIC_BASE_URL"] = url
+    return json.dumps(config, indent=2, ensure_ascii=False) + "\n", why
+
+
+def _can_read_zstd() -> bool:
+    try:
+        import compression.zstd  # noqa: F401  (Python 3.14+)
+        return True
+    except ImportError:
+        import importlib.util
+        return importlib.util.find_spec("zstandard") is not None
+
+
+def _edit_codex(text: str, url: Optional[str]) -> Tuple[str, str]:
+    """Same for config.toml, edited by line so comments and layout survive."""
+    from prismor.runtime.hooks import _toml_loads
+    eol = "\r\n" if "\r\n" in text else "\n"
+
+    def ours(line: str) -> bool:
+        return line.rstrip().endswith(_MARK.strip()) or bool(
+            re.match(r"\s*openai_base_url\s*=\s*[\"']" + _OURS.pattern, line))
+    kept: List[str] = []
+    for ln in text.splitlines(keepends=True):
+        if not ours(ln):
+            kept.append(ln)
+        elif kept and not ln.endswith("\n"):
+            # Ours went in after a last line that had no newline (see below).
+            kept[-1] = kept[-1].rstrip("\r\n")
+    clean = "".join(kept)
+    config = _toml_loads(clean)
+    why = ""
+    if url is not None:
+        if "openai_base_url" in config:
+            why = "custom_url"
+        elif config.get("model_provider", "openai") != "openai":
+            why = "cloud_provider"
+    if url is None or why:
+        return clean, why
+    # Above everything: a key after the first [table] would belong to it.
+    top = f'openai_base_url = "{url}/v1"{_MARK}{eol}'
+    out = top + clean
+    pinned = (config.get("features") or {}).get("enable_request_compression")
+    if not _can_read_zstd() and pinned is not False:
+        # A ChatGPT login compresses its requests; this Python could not read them.
+        if pinned is not None:
+            return clean, "compressed"
+        line = f"enable_request_compression = false{_MARK}"
+        header = re.search(r"(?m)^[ \t]*\[[ \t]*features[ \t]*\][^\n]*(\n?)", clean)
+        if header:
+            at = header.end()
+            out = top + clean[:at] + (line + eol if header[1] else eol + line) + clean[at:]
+        else:
+            # Dotted, not a [features] header of our own: whatever Codex or the user
+            # put under that header would lose it when ours comes out.
+            out = f"{top}features.{line}{eol}{clean}"
+        try:
+            off = _toml_loads(out)["features"].get("enable_request_compression") is False
+        except ValueError:      # features = {...}: nothing can be added on a line of its own
+            off = False
+        if not off:
+            return clean, "compressed"
+    _toml_loads(out)            # never leave Codex a config it cannot parse
+    return out, ""
+
+
+_EDIT = {"claude": _edit_claude, "codex": _edit_codex}
+
+
+def set_routes(port: Optional[int], agents: Tuple[str, ...] = AGENTS) -> Dict[str, List[str]]:
+    """Point each agent's config folders at ``port``, or take ours out (None).
+    Returns per agent the reasons a folder is not routed ("" for one that is)."""
+    out: Dict[str, List[str]] = {}
+    for agent in agents:
+        hooked = port is not None and _hooked(agent)
+        # settings.json outranks the shell, so ours would replace a gateway
+        # exported there and send its login to the provider.
+        gateway = agent == "claude" and bool(_read().get("shell_url"))
+        reasons: List[str] = []
+        ours: List[str] = []
+        for path in _configs(agent):
+            url = f"http://127.0.0.1:{port}{PREFIX}{agent}" if hooked and not gateway else None
+            try:
+                # newline="" on both sides: a CRLF file stays one.
+                with open(path, encoding="utf-8", newline="") if path.exists() else _Empty() as fh:
+                    text = fh.read()
+                new, why = _EDIT[agent](text, url)
+                if url and not why:
+                    ours.append(str(path))
+                    _remember(agent, str(path))     # first, so it can always be undone
+                if new != text:
+                    _replace(path, new)
+            except Exception as exc:
+                sys.stderr.write(f"[prismor] proxy routing: {path} left as it is ({type(exc).__name__})\n")
+                why = "unreadable"
+                ours.append(str(path))              # still ours to undo, once it parses
+            reasons.append("no_hook" if port is not None and not hooked else
+                           "custom_url" if gateway and port is not None else why)
+        if (_read().get("paths") or {}).get(agent, []) != ours:
+            _remember(agent, *ours, replace=True)
+        if reasons:
+            out[agent] = reasons
+    return out
+
+
+def _remember(agent: str, *paths: str, replace: bool = False) -> None:
+    known = _read().get("paths") or {}
+    old = [] if replace else known.get(agent, [])
+    if replace or any(p not in old for p in paths):
+        _update(paths={**known, agent: list(dict.fromkeys([*old, *paths]))})
+
+
+class _Empty:
+    def __enter__(self) -> "_Empty":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        pass
+
+    def read(self) -> str:
+        return ""
+
+
+# ── the process ─────────────────────────────────────────────────────────────
+
+def _open(port: Any) -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", int(port)), timeout=0.2).close()
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def healthy(state: Optional[Dict[str, Any]] = None, timeout: float = 1.0) -> bool:
+    """Whether the listener on our port is our proxy. It proves so with the token
+    in our state file: agents send their logins there, so another program that
+    took the port must not pass."""
+    from http.client import HTTPConnection
+    state = _read() if state is None else state
+    port, token = state.get("port"), str(state.get("token") or "")
+    if not port or not token:
+        return False
+    nonce = secrets.token_hex(16)
+    conn = HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+    try:
+        conn.request("GET", f"{PREFIX}health?c={nonce}")
+        got = json.loads(conn.getresponse().read(4096)).get("proof")
+        return hmac.compare_digest(str(got), _proof(token, nonce))
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def _proof(token: str, nonce: str) -> str:
+    return hmac.new(token.encode(), nonce.encode(), hashlib.sha256).hexdigest()
+
+
+def _inside_warp() -> bool:
+    """Under `prismor proxy -- claude`, HTTPS_PROXY names a tunnel that ends with
+    that one agent; a proxy started from there would lose its way out with it."""
+    extra = os.environ.get("NODE_EXTRA_CA_CERTS") or ""
+    return bool(extra) and Path(extra).parent == _identity.prismor_home() / "warp"
+
+
+def _spawn() -> bool:
+    """Start the proxy in the background, one start per ``SPAWN_WINDOW``."""
+    if _inside_warp():
+        return False
+    from prismor.runtime.store import file_lock
+    with file_lock(_file()):
+        state = _read()
+        if time.time() - float(state.get("spawned_at") or 0) < SPAWN_WINDOW:
+            return True
+        state["spawned_at"] = time.time()
+        state.setdefault("token", secrets.token_urlsafe(24))
+        _replace(_file(), json.dumps(state))
+    # Not the agent's own session or base URL: this process outlives it.
+    env = {k: v for k, v in os.environ.items() if k not in (
+        "ANTHROPIC_BASE_URL", "PRISMOR_AGENT_KEY", "PRISMOR_SESSION_ID", "PRISMOR_WORKSPACE_SCOPE")}
+    code = (f"import sys; sys.path[:] = {[p for p in sys.path if p]!r}; "
+            "from prismor.runtime.enterprise.proxy_route import serve; serve()")
+    extra: Dict[str, Any] = ({"creationflags": 0x00000008 | 0x00000200}    # DETACHED_PROCESS, NEW_PROCESS_GROUP
+                             if os.name == "nt" else {"start_new_session": True})
+    log = os.open(_file().with_suffix(".log"), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        subprocess.Popen([sys.executable, "-I", "-c", code], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         close_fds=True, cwd=str(_identity.prismor_home()), env=env, **extra)
+    finally:
+        os.close(log)
+    return True
+
+
+def _wait(seconds: float) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if healthy(timeout=0.5):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def reconcile(session_id: str = "") -> None:
+    """Bring this device to what the org policy says. Called by hooks."""
+    want = desired()
+    state = _read()
+    if not want:
+        if not state:
+            return                      # never routed: the common case
+        if want is False:
+            _turn_off(state)
+        # Someone still holds our address: the configs, when the policy cannot be
+        # read, or a session that was open when routing went off. Keep it served.
+        held = (state.get("on") if want is None else
+                _OURS.match(os.environ.get("ANTHROPIC_BASE_URL") or "")
+                or any(session_id in (s or {}) for s in _read(".seen").values()))
+        if held and not healthy(state) and _spawn():
+            _wait(_budget())
+        return
+    if not state.get("wanted"):
+        state = _update(wanted=time.time())
+    up = healthy(state)
+    if not up and _spawn() and state.get("on"):
+        # Already routed (a reboot, a crash): the model call after this hook needs it.
+        up = _wait(_budget())
+        if not up:
+            sys.stderr.write("[prismor] your organization sends this agent's model traffic through the Prismor "
+                             f"proxy, and it is not running yet. Log: {_file().with_suffix('.log')}\n")
+    if up:
+        _apply()
+    _note_change()
+
+
+def _turn_off(state: Dict[str, Any]) -> None:
+    if state.get("on") or state.get("wanted") or any((state.get("paths") or {}).values()):
+        set_routes(None)
+        _update(on=False, wanted=0, shell_url=0)
+        _note_change()
+
+
+def _note_shell_url() -> None:
+    """Remember a gateway the user exports in the shell. Only a hook can see it, and
+    only before we route: afterwards the variable holds our own address."""
+    url = os.environ.get("ANTHROPIC_BASE_URL") or ""
+    if _OURS.match(url) or any(os.environ.get(k) for k in _HOST):
+        return      # ours, or the desktop app's own
+    known, now = float(_read().get("shell_url") or 0), time.time()
+    if url and now - known > 3600:
+        _update(shell_url=now)
+    elif not url and known and now - known > SHELL_URL_KEEP:
+        _update(shell_url=0)
+
+
+def _budget() -> float:
+    from prismor.runtime.hook_failclosed import time_left
+    left = time_left()
+    return 5.0 if left is None else max(0.0, min(5.0, left - 3.0))
+
+
+def _apply() -> None:
+    reasons = set_routes(int(_read()["port"]))
+    if not _read().get("on") or _read().get("reasons") != reasons:
+        _update(on=True, reasons=reasons)
+
+
+def on_hook(agent: str, event: str, session_id: str) -> None:
+    """The hook entry point. Tool events cost one small read when routing is on."""
+    if event in ("SessionStart", "UserPromptSubmit"):
+        if agent == "claude" and desired():
+            _note_shell_url()
+        reconcile(session_id)
+        return
+    if agent not in AGENTS or event != "PreToolUse" or not _file().exists():
+        return
+    state = _read()
+    if not state.get("on"):
+        return
+    if not _open(state.get("port")):
+        reconcile(session_id)     # the turn's next model call needs it
+    if session_id and session_id not in (_read(".seen").get(agent) or {}):
+        missed = _read(".missed").get(agent) or {}
+        if time.time() - float(missed.get(session_id) or 0) > 600:
+            _update(".missed", **{agent: _recent({**missed, session_id: time.time()})})
+
+
+def _recent(sessions: Dict[str, float], keep: float = SEEN_KEEP) -> Dict[str, float]:
+    cut = time.time() - keep
+    rows = sorted(((s, t) for s, t in sessions.items() if t > cut), key=lambda r: r[1])
+    return dict(rows[-_MAX_SESSIONS:])
+
+
+# ── what the console sees ───────────────────────────────────────────────────
+
+def status() -> Optional[Dict[str, Any]]:
+    """``{"up": bool, "agents": {name: state}}`` while routing is on, else None.
+
+    Per agent: ``routed`` its sessions go through the proxy (last 24 h),
+    ``partial`` some also went around it (last hour), ``bypassed`` they all did,
+    ``waiting`` configured but no session yet, ``not_started`` the proxy never came up so nothing was
+    changed, else why it is not configured."""
+    state = _read()
+    if not state.get("on"):
+        if not state.get("wanted") or time.time() - float(state["wanted"]) < START_GRACE:
+            return None
+        return {"up": False, "agents": {a: "not_started" for a in AGENTS if _configs(a)}}
+    seen, missed = _read(".seen"), _read(".missed")
+    agents: Dict[str, str] = {}
+    for agent, reasons in (state.get("reasons") or {}).items():
+        served = _recent(seen.get(agent) or {})
+        around = [s for s in _recent(missed.get(agent) or {}, MISSED_KEEP) if s not in served]
+        blocked = [r for r in reasons if r]
+        agents[agent] = (("partial" if served else "bypassed") if around
+                         else blocked[0] if len(blocked) == len(reasons)
+                         else "partial" if blocked
+                         else "routed" if served else "waiting")
+    return {"up": healthy(state), "agents": agents}
+
+
+def _note_change() -> None:
+    """Have the next heartbeat carry a status report when it would differ."""
+    now = status()
+    if now != _read().get("reported"):
+        _update(reported=now)
+        _request_status()
+
+
+def _request_status() -> None:
+    from prismor.runtime.enterprise import heartbeat
+    heartbeat.request_status()
+
+
+# ── inside the proxy ────────────────────────────────────────────────────────
+
+class _Service:
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.last = time.monotonic()
+        self.lock = threading.Lock()
+        self.seen: Dict[str, Dict[str, float]] = {
+            a: dict(_read(".seen").get(a) or {}) for a in AGENTS}
+
+    def route(self, handler: Any) -> bool:
+        """``ProxyHandler.route``: strip our prefix and note whose call it is."""
+        from prismor.runtime.proxy import client_session_of, generation_route
+        if not handler.path.startswith(PREFIX):
+            self.last = time.monotonic()
+            return False
+        name, _, rest = handler.path[len(PREFIX):].partition("/")
+        if name.startswith("health"):
+            nonce = name.partition("?c=")[2][:64]
+            handler._json({"proof": _proof(self.token, nonce)})
+            return True
+        self.last = time.monotonic()
+        handler.path = "/" + rest
+        if name in AGENTS and generation_route(handler.path):
+            sid = client_session_of(handler.headers)
+            now = time.time()
+            with self.lock:
+                # Saved before the reply, so the hook for the first tool call sees it.
+                if sid and now - self.seen[name].get(sid, 0) > 600:
+                    self.seen[name] = _recent({**self.seen[name], sid: now})
+                    try:
+                        _replace(_file(".seen"), json.dumps(self.seen))
+                    except OSError as exc:
+                        sys.stderr.write(f"[prismor-proxy] session not recorded: {exc}\n")
+        return False
+
+
+def _code_stamp() -> Optional[int]:
+    """The installed proxy's mtime; None when it is gone (uninstalled)."""
+    from prismor.runtime import proxy
+    try:
+        return os.stat(proxy.__file__).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _tick(service: _Service, stamp: Optional[int], gone: int) -> Tuple[bool, int]:
+    """One check from inside the proxy: (stop now, checks the code was missing)."""
+    idle = time.monotonic() - service.last
+    now = _code_stamp()
+    if now is None:
+        # Twice in a row, because an upgrade removes the files for a moment.
+        if gone:
+            set_routes(None)
+        return bool(gone), gone + 1
+    if now != stamp and idle > UPGRADE_IDLE:
+        return True, 0          # upgraded: serve() starts the new code on this port
+    from prismor.runtime.enterprise import remote_policy
+    remote_policy.check_and_refresh()
+    want = desired()
+    if want:
+        _apply()
+    elif want is False:
+        _turn_off(_read())
+        if idle > DRAIN_IDLE:
+            return True, 0
+    _note_change()
+    return False, 0
+
+
+def serve() -> None:
+    """The background proxy. Observe mode: secrets are masked either way, tool
+    calls are still blocked by the hooks, and an unlisted path or a body it cannot
+    read does not stop an agent nobody here set up. No virtual keys, so each agent
+    keeps its own login."""
+    from prismor.runtime.proxy import ProxyHandler, build_proxy_server, shutdown_proxy
+    state = _read()
+    if healthy(state):
+        return
+    token = str(state.get("token") or secrets.token_urlsafe(24))
+    port = int(state.get("port") or DEFAULT_PORT)
+    service = _Service(token)
+    ProxyHandler.route = lambda handler: service.route(handler)
+    end = time.monotonic() + 5      # an upgraded proxy waits for the old one to let go
+    while _open(port) and time.monotonic() < end:
+        time.sleep(0.2)
+    if _open(port):
+        if healthy():
+            return
+        port = 0                    # another program has it: any free one
+    server = build_proxy_server("127.0.0.1", port, config_path=_file(".upstreams"))[0]
+    _update(port=server.server_address[1], token=token, pid=os.getpid())
+    stamp, stop = _code_stamp(), threading.Event()
+
+    def watch() -> None:
+        gone, first = 0, True
+        while first or not stop.wait(TICK):
+            first = False
+            try:
+                done, gone = _tick(service, stamp, gone)
+            except Exception as exc:    # a bad tick must not end the proxy agents depend on
+                sys.stderr.write(f"[prismor-proxy] routing check failed: {exc}\n")
+                continue
+            if done:
+                break
+        server.shutdown()
+    threading.Thread(target=watch, daemon=True).start()
+    import signal
+
+    def _term(*_: Any) -> None:
+        stop.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, _term)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        shutdown_proxy()
+    if _code_stamp() not in (None, stamp) and desired():
+        _update(spawned_at=0)
+        _spawn()

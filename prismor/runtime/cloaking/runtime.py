@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -284,21 +285,73 @@ def is_scrubbable_secret(value: str) -> bool:
     return has_digit or has_symbol or has_mixed_case
 
 
+#: Every needle is at least this long: is_scrubbable_secret and encoded._MIN_VARIANT.
+_HEAD = 8
+
+
+@lru_cache(maxsize=4)
+def _needles(items: Tuple[Tuple[str, str], ...]) -> Tuple[Tuple[Tuple[str, str], ...], frozenset]:
+    """``(needle, name)`` pairs, the raw values longest first and then their
+    encoded forms (encoded.py), and the first ``_HEAD`` characters of each. Kept
+    per vault content: a proxied request scrubs thousands of strings."""
+    # A vault file often ends in a newline that the text being scrubbed lacks.
+    eligible = [(v.strip(), n) for n, v in items if is_scrubbable_secret(v.strip())]
+    encoded = [(form, n) for v, n in eligible for form in variants(v)]
+    by_length = {"key": lambda pair: len(pair[0]), "reverse": True}
+    pairs = tuple(sorted(eligible, **by_length) + sorted(encoded, **by_length))
+    return pairs, frozenset(needle[:_HEAD] for needle, _ in pairs)
+
+
+def _may_hold(text: str, heads: frozenset) -> bool:
+    """False when no needle can be in ``text``: one pass instead of one per needle."""
+    return not heads.isdisjoint(text[i:i + _HEAD] for i in range(len(text) - _HEAD + 1))
+
+
+def secret_names_in(text: str) -> List[str]:
+    """Names of the registered secrets whose value, raw or encoded, is in ``text``."""
+    pairs, heads = _needles(tuple(_read_secret_map().items()))
+    if not _may_hold(text, heads):
+        return []
+    return sorted({name for needle, name in pairs if needle in text})
+
+
 def scrub_text(text: str, *, secrets: Optional[Dict[str, str]] = None) -> str:
     """Replace registered raw secret values with placeholders."""
-    secrets = _read_secret_map() if secrets is None else secrets
+    pairs, heads = _needles(tuple((_read_secret_map() if secrets is None else secrets).items()))
     out = text
-    # A vault file often ends in a newline that the text being scrubbed lacks.
-    eligible = [(n, v.strip()) for n, v in secrets.items() if is_scrubbable_secret(v.strip())]
-    for name, value in sorted(eligible, key=lambda item: len(item[1]), reverse=True):
-        out = out.replace(value, f"@@SECRET:{name}@@")
-    # Then its base64 / hex / URL-encoded / reversed forms (encoded.py).
-    encoded = [(v, n) for n, value in eligible for v in variants(value)]
-    for variant, name in sorted(encoded, key=lambda item: len(item[0]), reverse=True):
-        if variant in out:
-            out = out.replace(variant, f"@@SECRET:{name}@@")
+    if _may_hold(out, heads):
+        for needle, name in pairs:
+            if needle in out:
+                out = out.replace(needle, f"@@SECRET:{name}@@")
     # The same forms split by line wraps or spacing (base64, xxd -p, od).
-    return scrub_wrapped(out, [(v, n) for n, v in eligible] + [(v, n) for v, n in encoded])
+    return scrub_wrapped(out, pairs) if _may_hold("".join(out.split()), heads) else out
+
+
+def mask_unregistered_keys(text: str) -> str:
+    """Mask private keys that are not in the vault whole. Goes before
+    :func:`scrub_text`: the guards vault a pasted key's header and first line,
+    and swapping those for a placeholder would leave the other lines readable."""
+    if "PRIVATE" not in text:
+        return text
+    from prismor.runtime.cloaking.patterns import mask_private_keys
+    return mask_private_keys(text, (v for v in _read_secret_map().values() if is_scrubbable_secret(v.strip())))
+
+
+def mask_response_main() -> None:
+    """For recloak-mcp.sh: a tool response as JSON on stdin, printed back with
+    unregistered private keys masked in every string."""
+    import json
+
+    def walk(x):
+        if isinstance(x, str):
+            return mask_unregistered_keys(x)
+        if isinstance(x, list):
+            return [walk(v) for v in x]
+        return {k: walk(v) for k, v in x.items()} if isinstance(x, dict) else x
+
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    json.dump(walk(json.load(sys.stdin)), sys.stdout, ensure_ascii=False, separators=(",", ":"))
 
 
 def _split_env_assignments(args: List[str]) -> tuple[Dict[str, str], List[str]]:
@@ -1378,7 +1431,7 @@ def schedule_transcript_scrub(
         import json as _json
 
         code = (
-            "import json, sys, time; "
+            f"import json, sys, time; sys.path.insert(0, {str(Path(__file__).resolve().parents[3])!r}); "
             "from prismor.runtime.cloaking.runtime import resolve_transcript_path, scrub_transcript_file; "
             "ag, sid, tp, names = sys.argv[1], sys.argv[2], (sys.argv[3] or None), json.loads(sys.argv[4]); "
             "\nfor d in (1.5, 2.5):\n"
@@ -1389,7 +1442,7 @@ def schedule_transcript_scrub(
         )
         try:
             subprocess.Popen(
-                [sys.executable, "-c", code, agent, session_id, str(path) if path else "", _json.dumps(names)],
+                [sys.executable, "-I", "-c", code, agent, session_id, str(path) if path else "", _json.dumps(names)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

@@ -165,6 +165,8 @@ LOOSEN = [
     ("POST", "/api/tool-policy", {"scope": "global", "tool": "shell", "action": "allow"}),
     ("POST", "/api/allow-rules", {"action": "on", "ids": ["x"]}),
     ("POST", "/api/mcp-config", {"override": False}),
+    ("POST", "/api/extensions/toggle", {"id": "x", "enabled": False}),
+    ("POST", "/api/extensions/toggle", {"id": "x", "enabled": True}),
     ("POST", "/api/agents/claude", {"enabled": False}),
     ("POST", "/api/agents/claude", {"mode": "observe"}),
     ("POST", "/api/agents/skills", {"id": "x", "remove": True}),

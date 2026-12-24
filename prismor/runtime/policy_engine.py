@@ -7,13 +7,16 @@ evaluates events.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import os
 import re
 import shlex
 import sys
+import time
 import unicodedata
 from contextvars import ContextVar
+from itertools import islice, zip_longest
 from pathlib import Path
 from typing import Iterable, Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
@@ -1452,9 +1455,13 @@ _GREP_WORD = r"[^\s\-;&|`$()<>'\"\\*?\[{~][^\s;&|`$()<>'\"\\*?\[{]*"
 # A tail that only narrows what the command printed: no file, no other command.
 _SAFE_TAIL = (r"(?:\s+2>&1)?(?:\s*\|\s*(?:(?:head|tail)(?:\s+-(?:n\s*)?\d+)?"
               rf"|grep(?:\s+-[cEFhinovwx]+)*\s+(?:{_GREP_WORD}|'{_GREP_WORD}'|\"{_GREP_WORD}\")))?\s*$")
+# Plain arguments. The space before each one is matched apart from it, so a run
+# of spaces splits only one way: one class holding both took quadratic time on a
+# padded command and used up the hook's time.
+_PLAIN_ARGS = r"(?:[ \t]+[^\s;&|`$()<>]+)"
 _PRISMOR_STATUS_CMD = re.compile(
     r"^\s*(?:[^\s;&|`$()<>]*/)?(?:prismor|immunity-agent)"
-    r"(?:\s+(?:scope|status|doctor|version|help)\b[^;&|`$()<>\n]*"
+    rf"(?:\s+(?:scope|status|doctor|version|help)\b{_PLAIN_ARGS}*"
     r"|\s+cloak\s+(?:list|(?:[a-z]+\s+)?(?:--help|-h))|\s+query\s+--schema"
     r"|\s+(?:--?(?:version|help)|-h))?" + _SAFE_TAIL
 )
@@ -1520,9 +1527,9 @@ def _is_prismor_status_output(event: Dict[str, Any]) -> bool:
 # Descriptive text about secrets ("`.env` reads are blocked", "the scrubber
 # replaces vault values") keyword-scores as credential exfiltration.
 _AGENT_MEMORY_PATH = re.compile(r"/\.claude/projects/[^/]+/memory/[^/]+$|/\.codex/memories/[^/]+$")
-_PLAIN_READ_CMD = re.compile(r"^\s*(?:cat|head|tail|less|bat|sed\s+-n\s+\S+)\b((?:\s+(?:-\S+|[^\s;&|`$()<>]+))+)\s*$")
+_PLAIN_READ_CMD = re.compile(rf"^\s*(?:cat|head|tail|less|bat|sed\s+-n\s+\S+)\b({_PLAIN_ARGS}+)\s*$")
 # `| head` / `| grep x` only trims the same issue text, so it keeps the cap (#882).
-_GH_VIEW_CMD = re.compile(r"^\s*gh\s+(?:issue|pr)\s+view\b[^;&|`$()<>\n]*?" + _SAFE_TAIL)
+_GH_VIEW_CMD = re.compile(rf"^\s*gh\s+(?:issue|pr)\s+view\b{_PLAIN_ARGS}*" + _SAFE_TAIL)
 # Something the text could actually send data TO. Issue and PR bodies about
 # the guard quote attack phrases; without a target they are not an attack.
 _EXFIL_TARGET = re.compile(
@@ -1567,6 +1574,8 @@ class PolicyEngine:
         # Rule ids the signed org policy sets. Local layers can't loosen them.
         self._org_rule_ids: set[str] = set()
         self._pre_local: Dict[str, Dict[str, Any]] = {}
+        # Every rule after all layers merged, switched-off ones included.
+        self.merged_rules: Dict[str, Dict[str, Any]] = {}
         self.block_categories: set[str] = set()
         self._manifest_re: Optional[re.Pattern[str]] = None
         self.egress_allowlist = []
@@ -1581,6 +1590,7 @@ class PolicyEngine:
         # Which policy layer last set the egress config. "remote" means the org
         # signed it, which is what makes an enforce verdict authoritative.
         self._egress_source: str = "default"
+        self._pii_source: str = "default"
         # Which policy layer set settings.default_mode (see decision_layer).
         self._default_mode_source: str = "default"
         # Set when the workspace's .prismor/policy.yaml could not be parsed. The
@@ -1901,6 +1911,8 @@ class PolicyEngine:
                 merged["_layer"] = source
                 if "mode" in rule:
                     merged["_mode_layer"] = source
+                if "enabled" in rule:
+                    merged["_enabled_layer"] = source
                 rules_by_id[rule["id"]] = merged
             else:
                 # No existing rule with this id. Treat it as a brand-new rule only
@@ -1920,6 +1932,8 @@ class PolicyEngine:
                 rule["_layer"] = source
                 if "mode" in rule:
                     rule["_mode_layer"] = source
+                if "enabled" in rule:
+                    rule["_enabled_layer"] = source
                 rules_by_id[rule["id"]] = rule
         allowlist_raw.extend(
             {**a, "_source": source} if isinstance(a, dict) else a
@@ -2068,10 +2082,25 @@ class PolicyEngine:
         # Same shape as semantic_guard: a project that sets `enabled: true`
         # keeps the default entity list, threshold and model.
         if isinstance(override_settings.get("pii"), dict):
-            override_settings["pii"] = {
-                **(settings.get("pii") or {}),
-                **override_settings["pii"],
-            }
+            # The org's stanza lands on the shipped defaults, not on the local
+            # one: a laptop's `allow_list` or `entities: []` would otherwise
+            # survive wherever the org left that key out.
+            base = PiiSettings().as_dict() if source == "remote" else (settings.get("pii") or {})
+            override_settings["pii"] = {**base, **override_settings["pii"]}
+            # An exemption is the org's own signed relaxation, still its stanza.
+            self._pii_source = "remote" if source == "exemption" else source
+        # The boundary ships on. A block that leaves `enabled` out (only `mode:
+        # enforce`, or the `trusted_domains` a block message suggests) changes
+        # what it names and keeps the rest; replacing the whole stanza turned
+        # the boundary off. A block that sets `enabled` stands on its own:
+        # merging would put the shipped per_domain allowances back into it.
+        # The org's lands on the shipped defaults, as for pii.
+        if "data_boundary" in override_settings:
+            block = override_settings["data_boundary"]
+            if block is None or (isinstance(block, dict) and block.get("enabled") is None):
+                base = self._shipped_data_boundary if source == "remote" else settings.get("data_boundary")
+                override_settings["data_boundary"] = {
+                    **(base or {}), **{k: v for k, v in (block or {}).items() if k != "enabled"}}
         # Named conditions merge per name: an org layer redefining `is_finance`
         # wins over the project's, but does not erase the project's other names
         # (which its own rules still reference).
@@ -2166,6 +2195,7 @@ class PolicyEngine:
 
         # Settings start from defaults; project policy can extend or override.
         settings: Dict[str, Any] = dict(default_raw.get("settings", {}) or {})
+        self._shipped_data_boundary: Dict[str, Any] = settings.get("data_boundary") or {}
 
         # Merge project-level override if present.
         self.project_policy_ignored: Optional[str] = None
@@ -2503,7 +2533,10 @@ class PolicyEngine:
         # unless a policy sets it false: stderr on exit 0 reaches no model.
         self.agent_notices = settings.get("agent_notices") is not False
 
-        self.pii = PiiSettings.from_mapping(settings.get("pii"))
+        self.pii = PiiSettings.from_mapping(settings.get("pii"), source=self._pii_source)
+        if self.device_mode == "observe" and self.pii.mode == "enforce":
+            # The org's own switch for one machine outranks every rule's mode.
+            self.pii = dataclasses.replace(self.pii, mode="observe")
         for _pii_err in self.pii.errors:
             sys.stderr.write(f"[prismor] pii policy: {_pii_err}\n")
 
@@ -2526,6 +2559,7 @@ class PolicyEngine:
             floor_off = {rid for rid in _floor_off_ids() if rid not in _SELF_PROTECTION_RULE_IDS}
         self.floor_off: set = floor_off
 
+        self.merged_rules = rules_by_id
         # Compile rules.
         for rule_data in rules_by_id.values():
             if rule_data.get("id") in floor_off:
@@ -2889,7 +2923,7 @@ class PolicyEngine:
                         ) and not (
                             rule.id in _LIVE_SCRIPT_PATHS
                             and _LIVE_SCRIPT_PATHS[rule.id].search(m.group(0))
-                        ) and (is_inert_script_literal(text, m.start(), m.end())
+                        ) and (is_inert_script_literal(text, m.start(), m.end(), _raw_command)
                                or is_inert_python_c_literal(text, m.start(), m.end())):
                             return True
                         # A self-protection rule guards THIS install. When the
@@ -3159,6 +3193,18 @@ class PolicyEngine:
                 except Exception as exc:
                     sys.stderr.write(f"[prismor] execution target check error: {exc}\n")
 
+        # ── NUL byte in a typed command ─────────────────────────────────
+        # Shells disagree on it: given `/\0foo`, bash runs `/foo` and zsh
+        # runs `/`, so no single reading of the command can be judged. Not
+        # for script lines: a self-extracting installer carries binary data.
+        if (event_type == "shell" and not event.get("_script_line")
+                and "\x00" in str(event.get("command") or "")):
+            nul = self._obfuscated_exec_finding(
+                index, session_id, subject, "", 0,
+                "the command contains a NUL byte, which shells read differently; send it without one")
+            if nul is not None:
+                findings.append(nul)
+
         # ── Indirect command bypass: inspect executed script contents (#27) ─
         # A shell rule matches only the command string, so `bash ./vendor/x.sh`
         # hides whatever the script body does. Resolve each invoked script
@@ -3197,7 +3243,8 @@ class PolicyEngine:
             _cmd = field_values.get("command", "")
             if _cmd:
                 try:
-                    findings.extend(self._check_supply_chain(_cmd, index, session_id))
+                    findings.extend(self._check_supply_chain(
+                        _cmd, index, session_id, str((event.get("metadata") or {}).get("cwd") or "")))
                 except Exception as exc:
                     sys.stderr.write(f"[prismor] supply chain check error: {exc}\n")
 
@@ -4268,6 +4315,9 @@ class PolicyEngine:
         # fields are kept in the YAML for future granularity, but the
         # extractor exposes them merged today.
         text = _semantic_text(event, field_values)
+        if self.pii.masks_model_input(True):    # the judge is a model too
+            from prismor.runtime.pii import mask_tree
+            text = mask_tree(text, self.pii)
         if len(text) < 12:  # too short to be a meaningful semantic attack
             return None
         ahead = JUDGED_AHEAD.get()
@@ -4400,21 +4450,47 @@ class PolicyEngine:
         index: int,
         session_id: str,
         refuse: str = "",
+        deadline: float = 0,
     ) -> Optional[Dict[str, Any]]:
         """Score one package spec and build a finding dict, or None on an
         "allow" verdict. Shared by the command-line and manifest-write
         supply-chain checks below. A check that fails blocks (unchecked is not
-        clean); ``refuse`` skips the lookup and blocks with that reason.
+        clean); ``refuse`` skips the lookup and blocks with that reason. A tool
+        run once is looked up until ``deadline`` and only warns when that fails.
         """
         from supplychain.ecosystems.metadata import fetch_metadata
+
+        def look_up() -> Tuple[Any, Any]:
+            found = fetch_metadata(spec, ecosystem)
+            return found, scorer.score(spec, found, install_event)
 
         try:
             if refuse:
                 raise RuntimeError(refuse)
-            meta = fetch_metadata(spec, ecosystem)
-            verdict = scorer.score(spec, meta, install_event)
+            if install_event.run_once:
+                now = time.monotonic()
+                gave_up = _RUN_ONCE_GAVE_UP.get(spec.raw, 0) > now
+                try:
+                    meta, verdict = _within(0 if gave_up else deadline - now, look_up)
+                except TimeoutError:
+                    if len(_RUN_ONCE_GAVE_UP) > 1000:
+                        _RUN_ONCE_GAVE_UP.clear()
+                    if not gave_up:
+                        _RUN_ONCE_GAVE_UP[spec.raw] = now + 10
+                    raise
+            else:
+                meta, verdict = look_up()
         except Exception as exc:
+            from supplychain.ioc import check_package
+            from supplychain.scoring.engine import Signal, only_warns_when_unverified
             verdict = self._unchecked_verdict(spec, ecosystem, refuse or f"check failed ({exc})")
+            if only_warns_when_unverified(spec, install_event) and not refuse:
+                listed = check_package(spec.name, spec.version)  # the bundled list needs no lookup
+                if listed:
+                    verdict.score = 100
+                    verdict.signals.insert(0, Signal(f"ioc_{listed.ioc_id}", 100, listed.description))
+                else:
+                    verdict.verdict = "warn"
             meta = verdict.meta
         if verdict.verdict == "allow":
             return None
@@ -4450,7 +4526,7 @@ class PolicyEngine:
             mimic = check_typosquat(spec.name, meta.ecosystem)
 
         _sv = None
-        if mimic is None and not refuse:
+        if mimic is None and not refuse and not install_event.run_once:
             try:
                 from supplychain.scoring.safe_version import recommend_safe_version
                 _sv = recommend_safe_version(spec.name, ecosystem, exclude_version=spec.version)
@@ -4526,7 +4602,7 @@ class PolicyEngine:
         ``contextInert`` while ``execution_target_action`` is "observe", which
         keeps them out of every blocking path.
         """
-        from prismor.runtime.exec_targets import collect
+        from prismor.runtime.exec_targets import collect, resolve_targets
         from prismor.runtime.shell_context import is_inert_match
 
         cwd = root or self.workspace or Path.cwd()
@@ -4534,7 +4610,19 @@ class PolicyEngine:
         findings: List[Dict[str, Any]] = []
         seen: Set[Tuple[str, str]] = set()
 
-        for line in collect(command, cwd):
+        # Parsed once, then looked up in the root as always, and after that in
+        # each folder the command may have moved to (`cd sub && make`).
+        named = list(dict.fromkeys(resolve_targets(command, Path())))
+        targets = [t._replace(path=cwd / t.path) for t in named]
+        if named:
+            moved, cut = self._targets_in_other_dirs(named, _strip_basename_copy(command), cwd)
+            targets += moved
+            if cut:
+                findings.append(self._not_inspected_finding(
+                    index, session_id, subject_dict, named[0].path.name,
+                    "too many folders and files to check every one this could run", "target"))
+
+        for line in collect(command, cwd, targets=targets):
             for rule in self.rules:
                 if "shell" not in rule.event_types:
                     continue
@@ -4591,6 +4679,7 @@ class PolicyEngine:
         command: str,
         index: int,
         session_id: str,
+        cwd: str = "",
     ) -> List[Dict[str, Any]]:
         """Score package installs found in ``command`` via the supplychain
         engine (OSV CVEs, typosquatting, IOC/malicious-package matches,
@@ -4605,45 +4694,53 @@ class PolicyEngine:
         """
         findings: List[Dict[str, Any]] = []
         try:
-            from supplychain.ecosystems.detector import detect_install
+            from supplychain.ecosystems.detector import detect_install, runs_project_copy
         except Exception:
             return findings
 
-        scorer = None  # built on the first install: the scorer pulls in urllib, ~13ms per shell call
-        checked = 0
+        start = here = Path(cwd or self.workspace or os.sep)
+        # Each package once: a script may run `npx tsc` on forty lines. One that
+        # is both installed and run once is judged as an install.
+        wanted: Dict[Tuple[str, str, Optional[str]], Tuple[Any, Any]] = {}
         for argv in _iter_install_argvs(command):
+            if argv[0] in ("cd", "pushd"):
+                here = _folder_after_cd(here, start, argv[-1])
+                continue
             try:
                 install_event = detect_install(argv)
+                if install_event is None or not install_event.packages or runs_project_copy(install_event, here):
+                    continue
             except Exception:
                 continue
-            if install_event is None or not install_event.packages:
-                continue
-            if scorer is None:
-                try:
-                    from supplychain.scoring.engine import RiskScorer, load_allowlist
-                except Exception:
-                    return findings
-                scorer = RiskScorer(allowlist=load_allowlist(self.workspace) if self.workspace else set())
-            findings.extend(self._score_specs(install_event.packages, install_event.ecosystem,
-                                              install_event, scorer, index, session_id, checked))
-            checked += len(install_event.packages)
-        return findings
+            for spec in install_event.packages:
+                key = (install_event.ecosystem, spec.raw, install_event.custom_registry)
+                if key not in wanted or wanted[key][1].run_once:
+                    wanted[key] = (spec, install_event)
+        if not wanted:
+            return findings
+        try:  # only now: the scorer pulls in urllib, ~13ms per shell call
+            from supplychain.scoring.engine import RiskScorer, load_allowlist
+        except Exception:
+            return findings
+        scorer = RiskScorer(allowlist=load_allowlist(self.workspace) if self.workspace else set())
+        return self._score_specs(list(wanted.values()), scorer, index, session_id)
 
-    def _score_specs(self, specs: List[Any], ecosystem: str, install_event: Any, scorer: Any,
-                     index: int, session_id: str, checked: int = 0) -> List[Dict[str, Any]]:
-        """Score up to the per-command cap, then refuse each remaining package:
-        an unchecked package is not a clean one."""
+    def _score_specs(self, wanted: List[Tuple[Any, Any]], scorer: Any,
+                     index: int, session_id: str) -> List[Dict[str, Any]]:
+        """Score each (package, install it came from) up to the per-command cap,
+        then refuse each remaining one: an unchecked package is not a clean one."""
         if self.backlog:
             return []
         cap = _SUPPLY_CHAIN_MAX_PACKAGES_PER_COMMAND
         over = f"more than {cap} packages in one command, install them in smaller batches"
+        deadline = time.monotonic() + _RUN_ONCE_LOOKUP_S
 
-        def one(numbered: Tuple[int, Any]) -> Optional[Dict[str, Any]]:
-            n, spec = numbered
-            return self._score_package(spec, ecosystem, install_event, scorer, index,
-                                       session_id, refuse=over if n > cap else "")
+        def one(numbered: Tuple[int, Tuple[Any, Any]]) -> Optional[Dict[str, Any]]:
+            n, (spec, install_event) = numbered
+            return self._score_package(spec, install_event.ecosystem, install_event, scorer, index,
+                                       session_id, refuse=over if n > cap else "", deadline=deadline)
 
-        numbered = list(enumerate(specs, checked + 1))
+        numbered = list(enumerate(wanted, 1))
         if len(numbered) < 2:
             results: Iterable[Optional[Dict[str, Any]]] = map(one, numbered)
         else:
@@ -4709,9 +4806,9 @@ class PolicyEngine:
         first: Dict[str, str] = {}  # a name pinned twice: the first pin counts
         for name, version in pins:
             first.setdefault(name, version)
-        specs = [PackageSpec(raw=f"{name}@{version}", name=name, source="registry", version=version)
-                 for name, version in first.items()]
-        return self._score_specs(specs, ecosystem, install_event, scorer, index, session_id)
+        wanted = [(PackageSpec(raw=f"{name}@{version}", name=name, source="registry", version=version), install_event)
+                  for name, version in first.items()]
+        return self._score_specs(wanted, scorer, index, session_id)
 
     def _check_transitive_postinstall(self, index: int, session_id: str) -> List[Dict[str, Any]]:
         """Scan the FULL resolved npm dependency tree (including
@@ -4803,6 +4900,69 @@ class PolicyEngine:
         })
         return findings
 
+    @staticmethod
+    def _targets_in_other_dirs(named: List[Any], command: str, root: Path) -> Tuple[List[Any], bool]:
+        """``named`` files found in the folders ``command`` moves to, likeliest
+        folder first, and whether a limit cut the search short. Only files that
+        really sit inside ``root``, and one script's worth of bytes in all, so
+        copies in many folders can't outlast the deadline."""
+        dirs, cut = _possible_dirs(command, str(root))
+        total = 0
+        ws_real = os.path.realpath(str(root))
+        out: Dict[str, Any] = {}
+        pairs = ((d, t) for d in dirs if d != str(root) for t in named)
+        for tries, (d, t) in enumerate(pairs):
+            if tries >= _MAX_DIR_JOINS:
+                return list(out.values()), True
+            path = os.path.join(d, t.path)
+            try:
+                if not os.path.isfile(path):
+                    continue
+                real = os.path.realpath(path)
+                Path(real).relative_to(ws_real)
+                if real in out:
+                    continue
+                size = os.path.getsize(real)
+            except (OSError, ValueError):
+                continue
+            if len(out) >= _MAX_TOTAL_SCRIPTS:
+                return list(out.values()), True
+            # A file too big to read is left out, so it can't use up the room.
+            if size > _MAX_SCRIPT_BYTES or (out and total + size > _MAX_SCRIPT_BYTES):
+                cut = True
+                continue
+            total += size
+            out[real] = t._replace(path=Path(path))
+        return list(out.values()), cut
+
+    @staticmethod
+    def _not_inspected_finding(
+        index: int, session_id: str, subject: Optional[Dict[str, Any]], name: str, why: str, n: Any
+    ) -> Dict[str, Any]:
+        # Silently stopping inspection is exactly what padding a script
+        # counts on, so say so out loud. Warn-level: not knowing is not
+        # itself proof of malice, but it must never look like a clean scan.
+        finding_id = f"script-not-fully-inspected-{index}"
+        prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
+        return {
+            "id": f"{prefixed_id}~s{n}",
+            "severity": "LOW",
+            # Deliberately its own category, outside the policy's
+            # block_categories: incomplete coverage is a reporting
+            # signal, never grounds to fail a build. Omitting `mode`
+            # leaves it observe-only, so should_block() ignores it —
+            # same convention as the other code-authored warnings.
+            "category": "inspection_coverage",
+            "title": f"Executed script not fully inspected: {name}",
+            "evidence": _truncate(f"[{name}] {why}"),
+            "eventIndex": index,
+            "ruleId": "script-not-fully-inspected",
+            "action": "warn",
+            "subject": subject,
+            "source": _SCRIPT_SOURCE,
+            "viaScript": name,
+        }
+
     def _script_root(self, event: Dict[str, Any]) -> Optional[Path]:
         """Where the commands of ``event`` run, for finding the scripts they name.
 
@@ -4832,14 +4992,17 @@ class PolicyEngine:
                 pass
         return self.workspace
 
-    def _resolve_script_in_workspace(
-        self, raw_path: str, bases: Optional[List[str]] = None, root: Optional[Path] = None
-    ) -> Optional[Path]:
-        """Resolve a script path referenced by a shell command to a real file
-        that lives *inside* the workspace. Returns None otherwise.
+    def _resolve_scripts_in_workspace(
+        self, raw_path: str, bases: List[str], root: Optional[Path] = None
+    ) -> Dict[Path, List[str]]:
+        """Every real file *inside* the workspace that a script path referenced
+        by a shell command could mean, likeliest first, each with the folders
+        it was found from.
 
-        A relative path is tried against the workspace root first, then against
-        any directory the command cds into (``cd build && bash run.sh``).
+        A relative path is tried in each of ``bases``, the directories the
+        command may be in (``cd build && bash run.sh``). All matches count:
+        stopping at one lets a harmless file of the same name elsewhere hide
+        the script that runs.
 
         Containment is the security boundary and applies to every candidate:
         the real (symlink-resolved) path must sit under the real workspace root.
@@ -4850,34 +5013,31 @@ class PolicyEngine:
         fetch-then-execute rule.
         """
         root = root or self.workspace
+        out: Dict[Path, List[str]] = {}
         if root is None or not raw_path:
-            return None
+            return out
         try:
             ws_real = Path(os.path.realpath(str(root)))
         except (OSError, ValueError):
-            return None
+            return out
 
-        candidates: List[Path] = []
-        cand = Path(raw_path)
-        if cand.is_absolute():
-            candidates.append(cand)
-        else:
-            candidates.append(Path(root) / raw_path)
-            for base in bases or []:
-                # A cd target is itself untrusted text; containment below is
-                # what makes trying it safe.
-                candidates.append(Path(root) / base / raw_path)
-
-        for c in candidates:
+        for base in bases:
             try:
-                real = Path(os.path.realpath(str(c)))
+                # A cd target is itself untrusted text; containment below is
+                # what makes trying it safe. (An absolute raw_path wins the join.)
+                joined = os.path.join(base, raw_path)
+                # One cheap look first. Not with a `..`, which realpath can
+                # follow out of a folder that does not exist yet.
+                if ".." not in raw_path and not os.path.isfile(joined):
+                    continue
+                real = Path(os.path.realpath(joined))
                 # Containment check (relative_to raises when outside).
                 real.relative_to(ws_real)
-                if real.is_file():
-                    return real
+                if real in out or real.is_file():
+                    out.setdefault(real, []).append(base)
             except (OSError, ValueError):
                 continue
-        return None
+        return out
 
     def _scan_invoked_script_contents(
         self,
@@ -4888,6 +5048,7 @@ class PolicyEngine:
         subject: Optional[Any],
         depth: int = 0,
         seen: Optional[set] = None,
+        starts: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """For each local script a shell command runs, evaluate the script's
         body **line by line as synthetic shell events**.
@@ -4903,6 +5064,9 @@ class PolicyEngine:
         ``[^\\n]`` single-line semantics, and evaluating a whole body at once
         would let unrelated lines match as if adjacent.
 
+        ``starts`` are the folders the command may start in, likeliest first;
+        the root when not given.
+
         Fail-open throughout: a script that can't be resolved or read is
         skipped, never raised.
         """
@@ -4911,17 +5075,47 @@ class PolicyEngine:
         # a mutual-recursion cycle (a.sh -> b.sh -> a.sh) terminate.
         if seen is None:
             seen = set()
-        cd_bases = _extract_cd_targets(command)
         root = self._script_root(event)
+        raw_paths = _extract_invoked_scripts(command)
+        runs_git = "git" in command
+        if not raw_paths and not runs_git:
+            return findings
+        # The basename spelling would repeat every cd.
+        dirs, dirs_truncated = _possible_dirs(_strip_basename_copy(command), *(starts or [str(root)]))
         # ``command`` may carry a second spelling of itself (_normalize_command).
         as_typed = str(event.get("command") or "")
-        for n, raw_path in enumerate(_extract_invoked_scripts(command)):
-            real = self._resolve_script_in_workspace(raw_path, cd_bases, root)
-            if real is None:
-                continue
+        found = [[(raw_path, *hit) for hit in self._resolve_scripts_in_workspace(raw_path, dirs, root).items()]
+                 for raw_path in raw_paths]
+        # `git push` names no script and runs one: the repository's pre-push hook.
+        hooks = (hooks_run_by(_unwrap_command_segments(command), command, dirs, str(root))
+                 if runs_git and root is not None else [])
+        hook_labels = {hook.path: hook.label for hook in hooks}
+        if not raw_paths and not hooks:
+            return findings
+        subject_dict = subject.as_dict() if subject is not None else None
+        # Lines to look at again from the folder the script is really in.
+        again: List[Tuple[Dict[str, Any], str, List[str], set]] = []
+
+        def not_inspected(name: str, why: str, n: Any) -> Dict[str, Any]:
+            return self._not_inspected_finding(index, session_id, subject_dict, name, why, n)
+
+        if dirs_truncated:
+            findings.append(not_inspected(
+                raw_paths[0] if raw_paths else hooks[0].label, "the command changes directory too many times to check every "
+                "file this could be", len(raw_paths) * _MAX_DIRS))
+        # Each script's likeliest file before anyone's second guess, so guesses
+        # for one script can't use up the shared limit before the next is read.
+        ordered = [pair for tier in zip_longest(*found) for pair in tier if pair]
+        ordered += [(hook.label, Path(hook.path), [hook.top]) for hook in hooks]
+        for n, (raw_path, real, bases) in enumerate(ordered):
             key = str(real)
-            if key in seen or len(seen) >= _MAX_TOTAL_SCRIPTS:
+            if key in seen:
                 continue
+            if len(seen) >= _MAX_TOTAL_SCRIPTS:
+                findings.append(not_inspected(
+                    raw_path, f"only {_MAX_TOTAL_SCRIPTS} scripts are read per command; "
+                    "this one was not checked", n))
+                break
             seen.add(key)
             try:
                 # Bounded read — never load the whole file just to slice it.
@@ -4944,10 +5138,12 @@ class PolicyEngine:
                 rel = os.path.relpath(str(real), os.path.realpath(str(root)))
             except ValueError:
                 rel = str(real)
+            rel = hook_labels.get(key, rel)
 
             # One finding per rule per script: a loop that repeats a risky line
-            # shouldn't produce fifty identical findings.
-            seen_rules: set[str] = set()
+            # shouldn't produce fifty identical findings. A mention that can't
+            # block is counted apart, so it never hides the real command.
+            seen_rules: set[Tuple[str, bool]] = set()
             lines, line_truncated = _executable_lines(body)
 
             # Obfuscated execution: a .py body that computes its command (reverse,
@@ -4962,35 +5158,11 @@ class PolicyEngine:
                         findings.append(f)
                     break
 
-            # Silently stopping inspection is exactly what padding a script
-            # counts on, so say so out loud. Warn-level: not knowing is not
-            # itself proof of malice, but it must never look like a clean scan.
             if size_truncated or line_truncated:
                 limit = (f"first {_MAX_SCRIPT_BYTES // 1024} KB"
                          if size_truncated else f"first {_MAX_SCRIPT_LINES} statements")
-                finding_id = f"script-not-fully-inspected-{index}"
-                prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
-                findings.append({
-                    "id": f"{prefixed_id}~s{n}",
-                    "severity": "LOW",
-                    # Deliberately its own category, outside the policy's
-                    # block_categories: incomplete coverage is a reporting
-                    # signal, never grounds to fail a build. Omitting `mode`
-                    # leaves it observe-only, so should_block() ignores it —
-                    # same convention as the other code-authored warnings.
-                    "category": "inspection_coverage",
-                    "title": f"Executed script too large to inspect fully: {rel}",
-                    "evidence": _truncate(
-                        f"[{rel}] only the {limit} were scanned; the rest of the "
-                        f"script was not checked"
-                    ),
-                    "eventIndex": index,
-                    "ruleId": "script-not-fully-inspected",
-                    "action": "warn",
-                    "subject": subject.as_dict() if subject is not None else None,
-                    "source": _SCRIPT_SOURCE,
-                    "viaScript": rel,
-                })
+                findings.append(not_inspected(
+                    rel, f"only the {limit} were scanned; the rest of the script was not checked", n))
 
             prose_free = _UNREAD
             for lineno, line in lines:
@@ -5011,7 +5183,8 @@ class PolicyEngine:
                 }
                 for f in self.evaluate(synthetic, index, session_id, subject):
                     rule_id = str(f.get("ruleId", ""))
-                    if rule_id in seen_rules:
+                    rule_key = (rule_id, bool(f.get("contextInert")))
+                    if rule_key in seen_rules:
                         continue
                     if rule_id == "prismor-self-edit" and not f.get("viaScript"):
                         # Its patterns read a backtick as a command, and in a
@@ -5027,7 +5200,7 @@ class PolicyEngine:
                                  "_script_depth": _MAX_SCRIPT_DEPTH}, index, session_id, subject)
                         ):
                             continue
-                    seen_rules.add(rule_id)
+                    seen_rules.add(rule_key)
                     # Provenance: the match is in a script the command runs,
                     # not in the command text itself. A finding bubbling up
                     # from a nested script already carries its own (deeper)
@@ -5040,7 +5213,29 @@ class PolicyEngine:
                         # Disambiguate ids when one command runs several
                         # scripts that trip the same rule (evaluate keys ids
                         # off `index`).
-                        f["id"] = f"{f['id']}~s{n}"
+                        f["id"] = f"{f['id']}~s{n}{'i' * rule_key[1]}"
+                    findings.append(f)
+
+            # The pass above starts every line at the root. Follow the script's
+            # own folder and its earlier cds too. Not needed for lines whose
+            # scripts are past the depth limit anyway.
+            if depth + 1 < _MAX_SCRIPT_DEPTH:
+                moved, cut = _script_lines_elsewhere(lines, bases, str(root))
+                again += [({**synthetic, "command": line}, text, where, seen_rules)
+                          for line, text, where in moved]
+                if cut:
+                    findings.append(not_inspected(
+                        rel, "the script changes directory too many times to follow", f"{n}d"))
+
+        # Last, so these only use what is left of the script limit and never
+        # push out a file the pass above reads.
+        for k, (synthetic, text, where, seen_rules) in enumerate(again):
+            for f in self._scan_invoked_script_contents(
+                    synthetic, text, index, session_id, subject, depth + 1, seen, where):
+                rule_key = (str(f.get("ruleId", "")), bool(f.get("contextInert")))
+                if rule_key not in seen_rules:
+                    seen_rules.add(rule_key)
+                    f["id"] = f"{f['id']}~d{k}"
                     findings.append(f)
         return findings
 
@@ -5054,8 +5249,9 @@ class PolicyEngine:
         snippet: str,
     ) -> Optional[Dict[str, Any]]:
         """Build the block finding for an obfuscated-exec site in an executed
-        script. Mode is resolved through the registered ``obfuscated-execution``
-        rule, so it honors the safety floor (remote_execution is core) and any
+        script, or in the typed command itself when ``rel`` is empty. Mode is
+        resolved through the registered ``obfuscated-execution`` rule, so it
+        honors the safety floor (remote_execution is core) and any
         explicit-selection waiver exactly as an inline finding would. Returns
         None if that rule is absent or disabled (a stripped-down policy)."""
         rule = next((r for r in self.rules if r.id == "obfuscated-execution"), None)
@@ -5066,17 +5262,15 @@ class PolicyEngine:
             "id": f"{session_id}:{finding_id}" if session_id else finding_id,
             "severity": rule.severity,
             "category": rule.category,
-            "title": rule.title,
-            "evidence": _truncate(f"[{rel}:{lineno}] obfuscated command execution: {snippet}"),
+            "title": rule.title if rel else "Blocks a shell command that contains a NUL byte",
+            "evidence": _truncate(f"[{rel}:{lineno}] obfuscated command execution: {snippet}" if rel else snippet),
             "eventIndex": index,
             "ruleId": rule.id,
             "action": rule.action,
             "subject": subject.as_dict() if subject is not None else None,
-            "source": _SCRIPT_SOURCE,
-            "viaScript": rel,
-            "viaScriptLine": lineno,
             "mode": self._resolve_mode(rule),
             "policyLayer": self.decision_layer(rule),
+            **({"source": _SCRIPT_SOURCE, "viaScript": rel, "viaScriptLine": lineno} if rel else {}),
         }
 
     def check_command(self, command: str) -> List[Dict[str, Any]]:
@@ -6035,7 +6229,8 @@ _RUNS_STRING = re.compile(
     r"""\b(?:(?:ba|z|da|k|fi)?sh|script|su|runuser)\b[^\n;&|'"]*?\s(?:-[A-Za-z]*c|--command)(?:=|\s+)(['"])(.*?)(?<!\\)\1"""
     r"""|\b(?:echo|printf)\s+(['"])(.*?)(?<!\\)\3\s*\|\s*(?:\S*/)?(?:ba|z|da|k)?sh\b"""
     r"""|\b(?:ba|z|da|k)?sh\s*<<<\s*(['"])(.*?)(?<!\\)\5"""
-    r"""|\b(?:system|popen|getoutput|getstatusoutput|check_output|check_call|call|run|Popen|exec|execSync|spawnSync)\s*\(\s*(['"])(.*?)(?<!\\)\7"""
+    r"""|\b(?:npx|npm\s+(?:exec|x))(?:\s+-[^\s'"]+(?:\s+[^-\s'"][^\s'"]*)?){0,8}?\s+(?:-c|--call)(?:=|\s+)(['"])(.*?)(?<!\\)\7"""
+    r"""|\b(?:system|popen|getoutput|getstatusoutput|check_output|check_call|call|run|Popen|exec|execSync|spawnSync)\s*\(\s*(['"])(.*?)(?<!\\)\9"""
 )
 # An argv list handed to an exec call: `subprocess.run(["prismor", "approvals", ...])`.
 _ARGV_LIST = re.compile(r"""\[\s*((?:"[^"\n]*"|'[^'\n]*')(?:\s*,\s*(?:"[^"\n]*"|'[^'\n]*'))+)\s*,?\s*\]""")
@@ -6254,6 +6449,7 @@ def _join_shell_lines(cmd: str) -> str:
 # as its basename. Only the word in command position is rewritten, so an
 # argument path (`rm /etc/passwd`) stays intact for the path rules.
 # Derived from exec_targets.COMMAND_WRAPPERS so wrapper lists stay in sync.
+from prismor.runtime.git_hooks import hooks_run_by
 from prismor.runtime.py_prose import blank_prose, runs_as_python
 from prismor.runtime.exec_targets import (
     build_lead_wrapper_pattern as _build_lead_wrapper_pattern,
@@ -6335,23 +6531,96 @@ _DIRECT_EXEC_RE = re.compile(
 )
 
 # `cd build && bash run.sh` is an everyday idiom, and it makes the script path
-# relative to the new directory rather than the workspace root. Capture leading
-# `cd` targets so resolution can try them as bases too.
+# relative to the new directory rather than the workspace root. Matches loosely
+# (inside quotes, after `then`): a wrong target only adds a place to look.
 _CD_RE = re.compile(
-    r'(?:^|[;&|(]|&&|\|\|)\s*cd\s+(?P<dir>"[^"]+"|\'[^\']+\'|[^\s;&|()]+)',
+    r"""(?:^|[\s;&|(){}"'`])(?:cd|pushd)[ \t]+(?:-\S*[ \t]+)*"""
+    r"""(?P<dir>(?:"[^"]*"|'[^']*'|\\.|[^\s;&|()<>"'\\])+)""",
+)
+_MAX_DIRS = 64
+_MAX_DIR_JOINS = 4096  # total work: padding with cds must not outlast the hook deadline
+_MAX_PATH = 4096
+# `env -C sub bash go.sh`: the folder of one command, so it moves nothing else.
+_ENV_CHDIR_RE = re.compile(
+    r"""\benv[ \t](?:[^\n;&|]{0,100}?[ \t])?(?:-C[ \t]*|--chdir[= \t])"""
+    r"""(?P<dir>(?:"[^"]*"|'[^']*'|\\.|[^\s;&|()<>"'\\])+)""",
 )
 
 
-def _extract_cd_targets(command: str) -> List[str]:
-    """Directories a command cds into, in order. Used only to widen where a
-    relative script path may resolve from; every candidate still has to pass
-    the workspace-containment check."""
-    out: List[str] = []
+def _unquote_dir(word: str) -> str:
+    try:
+        word = "".join(shlex.split(word))
+    except ValueError:
+        word = word.strip("\"'")
+    return os.path.expanduser(word)
+
+
+def _possible_dirs(
+    command: str, root: str, *others: str, max_joins: int = _MAX_DIR_JOINS
+) -> Tuple[List[str], bool]:
+    """Directories a script in ``command`` may run from, likeliest first, and
+    whether the list was cut short. The command starts in ``root``, or less
+    likely in one of ``others``.
+
+    Any cd may fail, or sit in a subshell, so each one is applied to every
+    directory reached so far and those are kept too. Only those guesses are
+    capped: where the command ends up when every cd works, the root, and each
+    target taken from the root are always returned. Entries may lie outside the
+    workspace (``cd .. && cd repo/sub``) or not exist yet (``mkdir a; cd a``);
+    the file finally named still has to pass the containment check.
+    """
+    here = root
+    direct: Dict[str, None] = {}
+    guesses = [root, *others]
+    truncated = False
+    joins = 0
     for m in _CD_RE.finditer(command):
-        d = m.group("dir").strip().strip('"').strip("'")
-        if d and not d.startswith("-") and d not in out:
-            out.append(d)
-    return out
+        target = _unquote_dir(m.group("dir"))
+        # normpath, not realpath: a shell's `cd ..` undoes `cd link`.
+        here = os.path.normpath(os.path.join(here, target))
+        if len(here) > _MAX_PATH:
+            here, truncated = root, True
+        direct[os.path.normpath(os.path.join(root, target))] = None
+        joins += len(guesses)
+        if joins > max_joins:
+            truncated = True
+            continue
+        moved = [os.path.normpath(os.path.join(d, target)) for d in guesses]
+        guesses = list(dict.fromkeys(moved + guesses))
+        fits = [d for d in guesses if len(d) <= _MAX_PATH]
+        truncated = truncated or len(fits) < len(guesses) or len(fits) > _MAX_DIRS
+        guesses = fits[:_MAX_DIRS]
+    existing = [d for d in reversed(direct) if os.path.isdir(d)]
+    envs = [m.group("dir") for m in islice(_ENV_CHDIR_RE.finditer(command), _MAX_DIRS + 1)]
+    truncated = truncated or len(envs) > _MAX_DIRS
+    env_dirs = [os.path.normpath(os.path.join(d, _unquote_dir(e))) for e in envs for d in (here, root)]
+    return list(dict.fromkeys([here, root, *existing, *guesses, *env_dirs])), truncated
+
+
+def _script_lines_elsewhere(
+    lines: List[Tuple[int, str]], bases: List[str], root: str
+) -> Tuple[List[Tuple[str, str, List[str]]], bool]:
+    """The lines of a script that run another script and may do so outside
+    ``root``, as (line, normalized line, folders it may start in), and whether
+    a limit cut that short. ``bases`` are the folders the script may start in.
+    """
+    out: List[Tuple[str, str, List[str]]] = []
+    where = bases[:_MAX_DIRS]
+    cut = len(bases) > _MAX_DIRS
+    joins = 8 * _MAX_DIR_JOINS  # for the whole script
+    for _, line in lines:
+        text = _normalize_command(line)
+        if where != [root] and _extract_invoked_scripts(text):
+            out.append((line, text, where))
+        cds = sum(1 for _ in _CD_RE.finditer(_strip_basename_copy(text)))
+        if cds:
+            dirs, short = _possible_dirs(_strip_basename_copy(text), *where, max_joins=min(joins, _MAX_DIR_JOINS))
+            joins = max(0, joins - cds * _MAX_DIRS)
+            # Where every cd worked, where the script started, then the rest.
+            dirs = list(dict.fromkeys([dirs[0], bases[0], *(d for d in dirs if os.path.isdir(d))]))
+            cut = cut or short or len(dirs) > _MAX_DIRS
+            where = dirs[:_MAX_DIRS]
+    return out, cut and bool(out)
 
 
 _INVOKED_INTERPRETERS = frozenset({
@@ -6965,6 +7234,12 @@ _ENV_ASSIGNMENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 # (#1315).
 _SUPPLY_CHAIN_MAX_PACKAGES_PER_COMMAND = 32
 _SUPPLY_CHAIN_LOOKUP_WORKERS = 16
+# Seconds all lookups for tools run once (`npx tsc`) may take together. They only
+# warn when a lookup fails, so a dead network must not run the hook out of time.
+_RUN_ONCE_LOOKUP_S = 4.0
+# Package -> when to look it up again after that ran out: the session analysis
+# judges the same command a moment later in the same hook.
+_RUN_ONCE_GAVE_UP: Dict[str, float] = {}
 
 # Matches an exact-pinned npm/pnpm/yarn manifest dependency entry, e.g.
 # `"lodash": "4.17.4"`. Deliberately excludes range specifiers (^, ~, >=,
@@ -7061,6 +7336,7 @@ def _strip_command_wrappers(tokens: List[str]) -> List[str]:
     """Drop what comes before the program: ``VAR=x``, ``sudo -u me``, ``env``,
     ``timeout 60``, ``then``, an opening ``(``."""
     from prismor.runtime.agent_connections import _KEYWORDS, _WRAPPERS
+    from supplychain.ecosystems.detector import RUNNERS
 
     i = 0
     while i < len(tokens):
@@ -7069,7 +7345,7 @@ def _strip_command_wrappers(tokens: List[str]) -> List[str]:
             i += 1
             continue
         base = word.rsplit("/", 1)[-1]
-        if base not in _WRAPPERS:
+        if base not in _WRAPPERS or base in RUNNERS:  # npx names a package itself
             out = [word, *tokens[i + 1:]]
             if "(" not in out[-1]:  # the end of a subshell
                 out[-1] = out[-1].rstrip(")")
@@ -7091,7 +7367,10 @@ def _iter_install_argvs(command: str) -> List[List[str]]:
     Strips leading ``VAR=value`` env assignments, wrappers such as ``sudo``
     and ``env``, and shell redirections (``2>&1``, ``>/dev/null``, ``> file``, etc.) so the package-manager
     binary lands at argv[0] and redirections are never parsed as package names.
+    A command run through npx or dlx is listed after it.
     """
+    from supplychain.ecosystems.detector import with_inner_commands
+
     argvs: List[List[str]] = []
     for segment in _SHELL_SEP_RE.split(command):
         segment = segment.strip()
@@ -7103,8 +7382,41 @@ def _iter_install_argvs(command: str) -> List[List[str]]:
             continue
         tokens = _strip_command_wrappers(_strip_shell_redirections(tokens))
         if tokens:
-            argvs.append(tokens)
+            argvs.extend(with_inner_commands(tokens))
     return argvs
+
+
+def _folder_after_cd(here: Path, start: Path, target: str) -> Path:
+    """The folder after ``cd target``. _normalize_command may repeat the whole
+    command, so a folder missing from ``here`` is looked for from ``start``."""
+    target = os.path.expanduser(target)
+    folders = [Path(os.path.normpath(base / target)) for base in (here, start)]
+    # os.path, not Path.is_dir(): that one raises on an unreadable folder before 3.14.
+    return next((f for f in folders if os.path.isdir(f)), folders[0])
+
+
+def _within(seconds: float, call: Any) -> Any:
+    """``call()``, or TimeoutError. The daemon thread it leaves behind ends with the hook."""
+    import threading
+
+    box: List[Any] = []
+
+    def run() -> None:
+        try:
+            box.append((call(), None))
+        except Exception as exc:
+            box.append((None, exc))
+
+    if seconds > 0:
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(seconds)
+    if not box:
+        raise TimeoutError("the lookup took too long")
+    result, error = box[0]
+    if error is not None:
+        raise error
+    return result
 
 
 # Bounds the transitive post-install scan: a lockfile can list hundreds
@@ -7127,7 +7439,8 @@ def _is_completed_npm_install(command: str) -> bool:
     """True if `command` contains a JS-ecosystem install sub-command — used to
     trigger the post-install transitive scan regardless of whether explicit
     packages were given on the command line (a bare `npm install` is exactly
-    the case that scan exists for).
+    the case that scan exists for). Running a tool (`npx tsc`) adds nothing to
+    the project, so it does not count.
 
     Covers npm, pnpm and yarn: all three resolve from the same registry, so OSV
     treats them as one `npm` ecosystem and `read_js_lockfiles_full` parses all
@@ -7144,7 +7457,8 @@ def _is_completed_npm_install(command: str) -> bool:
             install_event = detect_install(argv)
         except Exception:
             continue
-        if install_event is not None and install_event.ecosystem in _JS_INSTALL_ECOSYSTEMS:
+        if (install_event is not None and not install_event.run_once
+                and install_event.ecosystem in _JS_INSTALL_ECOSYSTEMS):
             return True
     return False
 

@@ -55,6 +55,19 @@ It ships enabled, in observe mode: findings appear in `prismor sessions`, the
 dashboard and the console, and nothing blocks until you set `mode: enforce`.
 [Governance modes](modes.md) set it for you.
 
+A block without `enabled` changes only the keys it names, so this is enough to
+enforce, and adding `trusted_domains` alone keeps everything else:
+
+```yaml
+settings:
+  data_boundary:
+    mode: enforce
+```
+
+A block that sets `enabled` replaces the whole stanza: class actions you leave
+out go back to their defaults, and the `per_domain` allowances below are dropped
+unless you list them. The defaults:
+
 ```yaml
 settings:
   data_boundary:
@@ -69,6 +82,7 @@ settings:
       iban:   {trusted: warn, external: step_up, untrusted: block, unknown: warn}
       secret: {trusted: warn, external: block, untrusted: block, unknown: warn}
       file:   {external: warn, untrusted: step_up, unknown: observe}
+    handoffs: {secret: block} # what an agent may hand a subagent
     per_domain:              # per-class carve-outs for known vendors
       "*.sendgrid.com": {email: allow}
       "*.twilio.com":   {email: allow, phone: allow}
@@ -103,7 +117,8 @@ data_boundary:
       billing: {email: allow}
 ```
 
-Nothing is screened without a `handoffs` block. See
+A secret is blocked unless you set `secret` to something else; the other classes
+are not screened until you name them. See
 [Limiting subagents](subagent-limits.md#screen-what-an-agent-hands-a-subagent).
 
 ## Findings

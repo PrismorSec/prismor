@@ -235,6 +235,8 @@ def _run_extensions(args) -> None:
             if info.get(key):
                 v = info[key]
                 print(f"  {label}: {', '.join(v) if isinstance(v, list) else v}")
+        for when, text in info.get("commands") or ():
+            print(f"  {when}: {json.dumps(text)}")
         for inv in info["invocations"][-5:]:
             print(f"  invoked: session {inv['session']} at {inv['ts']}")
         for url, ref in info["remote_refs"].items():
@@ -1006,6 +1008,8 @@ def _cmd_logout(args: argparse.Namespace, **_: Any) -> Any:
     from prismor.runtime.enterprise import identity as _identity, remote_policy as _remote
     had = _identity.clear_identity()
     _identity.clear_revoked()
+    from prismor.runtime.enterprise import proxy_route as _route
+    _route.reconcile()  # un-enrolled: agents stop using the org's proxy
     try:
         from prismor.runtime.enterprise import telemetry_spool as _spool
         _spool.clear()
@@ -1083,7 +1087,7 @@ def _cmd_pause(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     print()
     print(f"  {_color('⏸  Prismor paused', _YELLOW)} — policy enforcement is off; observe-mode screening keeps running.")
     if _floor:
-        print(f"  {_color(_pause.HARD_NOTE, _YELLOW)}")
+        print(f"  {_color(_pause.hard_note(_pause.active_state()), _YELLOW)}")
         if rec.get("floor_until") and rec.get("floor_until") != rec.get("until"):
             _fu = datetime.fromtimestamp(float(rec["floor_until"])).strftime("%H:%M")
             print(f"  {_color('Floor rules come back at ' + _fu + ' (24h at most); the pause itself stays.', _DIM)}")
@@ -1370,13 +1374,14 @@ def _cmd_check(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     if _cloak:
         raise SystemExit(2)
 
-    # Exit 2 if a finding would actually block, 1 for warn-only, 0 for
-    # log-only — keyed on the effective verdict, so a CI gate reflects what
-    # this policy does rather than what its rules would like to do.
+    # Exit 2 if a finding would actually block, 1 if one warns, asks for
+    # approval, defers or rewrites the call, 0 for log-only — keyed on the
+    # effective verdict, so a CI gate reflects what this policy does rather
+    # than what its rules would like to do.
     if any(_blocks(f) for f in findings):
         _report_agent_precheck(engine, findings, workspace, args.type, args.value)
         raise SystemExit(2)
-    if any(_effective_verdict(f) == "WARN" for f in findings):
+    if any(_effective_verdict(f) in ("WARN", "STEP_UP", "DEFER", "MODIFY") for f in findings):
         raise SystemExit(1)
     return
 
@@ -2047,10 +2052,12 @@ def _cmd_session(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
 
 
 def _cmd_explain(args: argparse.Namespace, **_: Any) -> Any:
-    from prismor.runtime.explain_event import explain, format_explain
+    from prismor.runtime.explain_event import explain, explain_last, format_explain
     ws = Path(args.workspace).resolve() if getattr(args, "workspace", None) else Path.cwd()
     try:
-        info = explain(ws, args.session_id, args.event)
+        if args.event is not None and not args.session_id:
+            raise LookupError("--event needs a session id")
+        info = explain(ws, args.session_id, args.event) if args.session_id else explain_last(ws)
     except LookupError as exc:
         print(f"prismor explain: {exc}", file=sys.stderr)
         raise SystemExit(1)
@@ -2065,7 +2072,9 @@ def _cmd_traces(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
 
 def _cmd_rca(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     from prismor.runtime import devlog
-    if args.command == "rca":
+    if args.command == "rca" and args.blocks:
+        emit(devlog.friction(None, args.days), as_json=args.json, formatter=devlog.format_stops)
+    elif args.command == "rca":
         sid = (devlog.resolve_session_id(args.session_id) if args.session_id
                else devlog.default_session_id(list_sessions(workspace, 50)))
         if not sid:
@@ -2733,6 +2742,16 @@ def _cmd_sweep(args: argparse.Namespace, **_: Any) -> Any:
                 + "        (non-interactive) or re-run from a terminal.\n"
             )
             raise SystemExit(1)
+
+    if getattr(args, "stop_hook", False):
+        from prismor.runtime.sweep import stop_hook_message
+        try:
+            message = stop_hook_message(json.loads(sys.stdin.read() or "{}"))
+        except Exception as exc:
+            message = f"Prismor: the transcript could not be checked for secrets ({exc.__class__.__name__})."
+        if message:
+            print(json.dumps({"systemMessage": message}))
+        return
 
     # Show vault contents
     if getattr(args, "show_vault", False):
@@ -4552,8 +4571,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ── traces (terminal browser, prismor/runtime/traces.py) ───────────
     explain_p = subparsers.add_parser(
-        "explain", help="Re-run a session's flagged events and show why each was blocked")
-    explain_p.add_argument("session_id", help="Session id (from the console or `prismor traces`)")
+        "explain", help="Show the last call Prismor blocked and why, or every flagged event of a session")
+    explain_p.add_argument("session_id", nargs="?",
+                           help="Session id (from the console or `prismor traces`); default: the last blocked call")
     explain_p.add_argument("--event", type=int, help="Explain only this event index")
     explain_p.add_argument("--json", action="store_true")
     explain_p.add_argument("--workspace", help="Workspace path")
@@ -4564,8 +4584,11 @@ def build_parser() -> argparse.ArgumentParser:
     traces_parser.add_argument("--limit", type=int, default=200, help="Max sessions to load (default: 200)")
 
     # ── rca / blame / friction (developer views, prismor/runtime/devlog.py) ──
-    rca_parser = subparsers.add_parser("rca", help="What went wrong in a session: first failure, retry loops, reverts")
+    rca_parser = subparsers.add_parser("rca", help="What went wrong in a session: calls Prismor blocked, first failure, retry loops, reverts")
     rca_parser.add_argument("session_id", nargs="?", help="Session ID (default: the latest session)")
+    rca_parser.add_argument("--blocks", action="store_true",
+                            help="List the calls Prismor blocked across the newest 40 sessions, in every workspace")
+    rca_parser.add_argument("--days", type=int, default=14, help="With --blocks: how far back to look (default: 14)")
     blame_parser = subparsers.add_parser("blame", help="Which agent session wrote this file or line, and what it was asked")
     blame_parser.add_argument("target", help="path or path:line")
     friction_parser = subparsers.add_parser("friction", help="Failures that recur across sessions, as AGENTS.md lines")
@@ -5050,7 +5073,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Stay paused until `prismor resume` (floor rules stay on). Same as the older `pause-hard`.")
     pause_p.add_argument("--hard", action="store_true",
                          help="Lift the floor rules too (destructive commands, secret exfiltration, ...), "
-                              "except Prismor's self-protection. Needs a terminal and the unlock password.")
+                              "and let agents edit Prismor itself. Needs a terminal and the unlock password.")
     pause_hard_p = subparsers.add_parser(
         "pause-hard",
         help="(alias of `pause --indefinite`) Pause local ENFORCEMENT until `prismor resume`",
@@ -5118,6 +5141,7 @@ def build_parser() -> argparse.ArgumentParser:
     sweep_parser.add_argument("--purge", action="store_true", help="With --redact: skip vault, no recovery possible")
     sweep_parser.add_argument("--all", action="store_true", help="With --restore: restore all entries")
     sweep_parser.add_argument("--file", help="With --restore: restore only this file")
+    sweep_parser.add_argument("--stop-hook", action="store_true", help=argparse.SUPPRESS)  # sweep-on-stop.sh
     sweep_parser.add_argument("paths", nargs="*", help="Directories to scan (default: AI tool config dirs)")
     sweep_parser.add_argument("--dirs", nargs="+", help="(deprecated) Same as positional paths")
 
@@ -5144,7 +5168,7 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Omit the PreToolUse hook that denies reading .env-style files whose entries "
                                 "are not yet imported into the vault (prismor cloak add --env-file)")
     t_install.add_argument("--sweep-on-stop", action="store_true",
-                           help="Also wire a Stop-hook dry-run sweep for residue detection")
+                           help="Also check the session transcript for secrets after each turn, and warn if one is there")
     t_install.add_argument("--exec-wrap", action="store_true",
                            help="Claude Code, macOS/Linux: scrub Bash output through CLAUDE_CODE_SHELL_PREFIX "
                                 "so calls are not rewritten (auto mode refuses some rewritten calls)")
@@ -5492,11 +5516,11 @@ def build_parser() -> argparse.ArgumentParser:
     # ── extensions ────────────────────────────────────────────────────────
     ext_parser = subparsers.add_parser(
         "extensions",
-        help="Ledger of everything that puts instructions or code into an agent: skills, plugins, hooks, MCP servers",
+        help="Ledger of everything that puts instructions or code into an agent: skills, plugins, hooks, MCP servers, repo files that run commands",
     )
     ext_subs = ext_parser.add_subparsers(dest="extensions_subcommand")
     _ext_list = ext_subs.add_parser("list", help="What is installed, where it came from, what it can do (exit 1 if new/changed)")
-    _ext_list.add_argument("--kind", choices=["skill", "plugin", "hook", "mcp"], default=None)
+    _ext_list.add_argument("--kind", choices=["skill", "plugin", "hook", "mcp", "command"], default=None)
     _ext_why = ext_subs.add_parser("why", help="One extension's chain: origin, installer, sessions that used it, documents it caused to be fetched")
     _ext_approve = ext_subs.add_parser("approve", help="Accept a NEW/CHANGED extension after review")
     for _p in (_ext_why, _ext_approve):
@@ -5561,13 +5585,15 @@ def _effective_verdict(finding: Dict[str, Any]) -> str:
     question it exists to answer.
     """
     action = str(finding.get("action") or "warn").lower()
-    if str(finding.get("mode") or "").lower() == "enforce":
+    from prismor.runtime.contract import VERDICTS, verdict_of
+    # hooks.should_block never blocks on a match inside inert text (a grep
+    # pattern, a commit message), whatever the mode.
+    if str(finding.get("mode") or "").lower() == "enforce" and not finding.get("contextInert"):
         # Same verdict the hook reaches (hooks.should_block → contract.verdict_of):
         # an enforce-mode finding stops the call whatever its declared action,
         # so `warn` there used to print WARN for what the hook blocked.
-        from prismor.runtime.contract import verdict_of
         return verdict_of(finding).upper()
-    if action == "block":
+    if action in VERDICTS:  # block, step_up, defer, modify: the hook does none of them here
         return "WARN"
     return action.upper()
 
@@ -5603,7 +5629,7 @@ def _pause_note() -> str:
         from prismor.runtime import pause as _pause
         if _pause.active_state() is not None:
             return _color("Paused:", _YELLOW) + " policy enforcement is suspended until `prismor resume` " \
-                f"(findings are still recorded). " + (_pause.HARD_NOTE if _pause.lifts_floor(_pause.active_state())
+                f"(findings are still recorded). " + (_pause.hard_note(_pause.active_state()) if _pause.lifts_floor(_pause.active_state())
                                                        else _pause.FLOOR_NOTE)
     except Exception:
         pass
@@ -6954,7 +6980,16 @@ def _print_status_overview(workspace: Path) -> None:
         if _pstate.get("reason"):
             _pmsg += f"  ({_pstate['reason']})"
         print(f"  {_color('Paused:', _YELLOW)}      {_color(_pmsg, _YELLOW)}")
-        print(f"               {_pause.HARD_NOTE if _pause.lifts_floor(_pstate) else _pause.FLOOR_NOTE}")
+        print(f"               {_pause.hard_note(_pstate) if _pause.lifts_floor(_pstate) else _pause.FLOOR_NOTE}")
+
+    try:
+        from prismor.runtime.enterprise import proxy_route as _route
+        _routing = _route.status()
+    except Exception:
+        _routing = None
+    if _routing is not None:
+        _up = "running" if _routing["up"] else _color("not running", _RED)
+        print(f"  Org proxy:   {_up}  ({', '.join(f'{a}: {v}' for a, v in _routing['agents'].items()) or 'no agents'})")
 
     # Cloaking — lazy import so the cloaking subsystem stays optional
     cloak_state = "unknown"
@@ -7224,7 +7259,7 @@ def _pause_refusal(command: str, workspace: Path, floor: bool = False,
         if not _unlock.is_configured():
             return ("prismor pause --hard needs the unlock password, and none is set.\n"
                     "Set one first: prismor unlock --set-password")
-        pw = getpass.getpass("Prismor unlock password (lifts floor rules): ")
+        pw = getpass.getpass("Prismor unlock password (lifts floor rules and lets agents edit Prismor): ")
         ok, msg = _unlock.verify(pw)
         if ok and typed is not None:
             typed["password"] = pw

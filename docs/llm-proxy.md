@@ -18,10 +18,11 @@ codex -c openai_base_url=http://127.0.0.1:7080/v1
 
 Codex does not read `OPENAI_BASE_URL`: started that way it talks to OpenAI
 directly and the proxy sees nothing. Pass `-c openai_base_url=...` (or set
-`openai_base_url` in `~/.codex/config.toml`). Codex first tries a WebSocket to
-`/v1/responses`; the proxy declines it, Codex retries a few times (printing
-`401 Unauthorized` errors) and then falls back to HTTPS on its own with
-"Falling back from WebSockets to HTTPS transport". Those errors are expected.
+`openai_base_url` in `~/.codex/config.toml`). An API key and a ChatGPT login both
+work: a request that names a ChatGPT account goes to `chatgpt.com`, the rest to
+the OpenAI API. Codex first tries a WebSocket to `/v1/responses`. The proxy
+answers `426 Upgrade Required` and Codex uses HTTPS instead; it may print one
+"failed to connect to Responses WebSocket" error, which is expected.
 
 ```python
 # Google Gen AI SDK -- Gemini API, Vertex, Gemini Enterprise Agent Platform
@@ -662,11 +663,88 @@ It is a long-lived server, so it wants a supervisor, a volume for
 it up beside n8n, and the sink and enrollment configuration that make its
 sessions visible in the console.
 
+## Turning it on for enrolled devices
+
+An org admin can route every enrolled laptop from the console: open the policy,
+tick **Route Claude Code and Codex through the local Prismor proxy** under Model
+proxy, and publish. In the policy file it is:
+
+```yaml
+settings:
+  llm_proxy:
+    enabled: true
+```
+
+It is read only from the signed org policy. A repo's or a user's own
+`policy.yaml` cannot turn it on or off.
+
+**On.** The next session start or prompt picks up the policy, starts a proxy in
+the background (port 7081, or a free one if that is taken) and, once the proxy
+has proved it is ours, sets `env.ANTHROPIC_BASE_URL` in Claude Code's
+`settings.json` and `openai_base_url` in Codex's `config.toml`, in every account
+folder. A session that is already open keeps its direct connection until it is
+restarted. That includes the session that picked up the policy.
+
+**Logins.** Nothing changes: the proxy passes on the login each agent sends,
+Claude and ChatGPT subscriptions included. It does not read
+`~/.prismor/proxy.json`, so your own upstreams and virtual keys stay separate.
+
+**What it does.** It runs in observe mode: secrets, and personal data
+when the org policy enforces [PII masking](pii.md), are masked on the way out, and
+org-signed blocks (a disabled agent, egress, data boundary) apply. Tool calls are
+still blocked by the hooks, as before.
+
+**If it stops.** The agents stop too. Their config still names the proxy, so model
+calls fail instead of going out unscreened. The next prompt or tool call starts it
+again, and `~/.prismor/proxy-route.log` says why if it cannot start.
+
+**Off.** Clearing the setting, revoking the device, `prismor logout` or removing
+the global hooks takes out only the values Prismor wrote and keeps any other edit
+made since. For Codex that is the base URL and, where this Python cannot read
+compressed requests, `enable_request_compression = false`. An idle device restores itself within about a minute. The proxy keeps
+serving sessions that still hold its address, and exits after 8 hours unused. If
+the cached policy cannot be verified, no config changes in either direction and a
+proxy already in use is kept running.
+
+**Which devices are routed.** The Devices page and `prismor status` show a state
+per agent. It comes from traffic: a tool call from a session the proxy never saw
+means that session went around it.
+
+| State | Meaning |
+|---|---|
+| `routed` | the proxy served its sessions in the last 24 hours |
+| `waiting` | set up, no session yet |
+| `partial` | in the last hour some sessions went around the proxy, or one account folder is not set up |
+| `bypassed` | every session it saw went around the proxy |
+| `custom_url`, `cloud_provider` | left alone: it has its own base URL, or uses Bedrock, Vertex, Foundry or another Codex provider |
+| `not_started` | the proxy never came up on this device, so nothing was changed and its agents still connect directly |
+| `no_hook` | no machine-wide Prismor hook, so nothing would restart the proxy |
+| `compressed` | this Python cannot read compressed requests (needs 3.14 or `zstandard`), and Codex's config pins `enable_request_compression` to true or writes `features = { ... }` on one line, which Prismor does not edit |
+| `unreadable` | its config file does not parse |
+
+**Limits.**
+
+- Claude Code turns off `/remote-control` and the claude.ai connectors when it has
+  a base URL.
+- OpenCode and Gemini CLI are not routed yet.
+- The Claude desktop app sets its own base URL and ignores this one; its sessions
+  show as `bypassed`.
+- A repo whose `.claude/settings.json` sets a base URL outranks the user's file for
+  sessions in that repo. They show as `bypassed` too.
+- A gateway exported in the shell (`ANTHROPIC_BASE_URL`) is left alone if it was
+  there before routing began. Exported later, it is overridden by Claude Code's own
+  settings file: put it in `settings.json` instead.
+- People can edit their own config files. The next session start or the proxy's own
+  check, every 30 seconds, puts the value back, unless they set another base URL.
+
 ## Modes and failure
 
 `--mode observe` (default) evaluates and logs but never blocks. `--mode enforce`
 blocks. An engine *error* refuses in enforce mode and forwards in observe mode,
-matching the MCP gateway: a broken engine must not become a silent allow.
+matching the MCP gateway: a broken engine must not become a silent allow. The same
+goes for masking: if the secrets in a request cannot be masked, enforce refuses it
+and observe forwards it with a line on stderr. A reply is passed on either way, since
+the provider already has that text.
 
 ## When to use it, and when not to
 

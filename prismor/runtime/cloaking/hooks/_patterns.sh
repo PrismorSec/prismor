@@ -125,7 +125,7 @@ prismor_sha8() {
   elif command -v openssl >/dev/null 2>&1; then h="$(printf '%s' "$1" | openssl dgst -sha256 | sed 's/.*= *//' | cut -c1-8)"
   else
     local py; py="$(command -v python3 || command -v python || command -v py)"
-    [[ -n "$py" ]] && h="$(printf '%s' "$1" | "$py" -c 'import sys,hashlib;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:8])' 2>/dev/null)"
+    [[ -n "$py" ]] && h="$(printf '%s' "$1" | "$py" -I -c 'import sys,hashlib;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:8])' 2>/dev/null)"
   fi
   [[ "$h" =~ ^[0-9a-f]{8}$ ]] || return 1
   printf '%s' "$h"

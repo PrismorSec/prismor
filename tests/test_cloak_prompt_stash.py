@@ -33,7 +33,8 @@ os.environ["PRISMOR_SECRETS_DIR"] = str(_SECRETS)
 os.environ["PRISMOR_PROMPT_STASH_DIR"] = str(_STASH)
 
 _GUARD = _REPO / "prismor" / "runtime" / "cloaking" / "hooks" / "userprompt-guard.sh"
-_GNU_STAT_SHIM = '#!/bin/sh\n# Mimic GNU coreutils stat: -c prints the mtime, -f means --file-system\n# (prints a report to stdout AND exits non-zero).\ncase "$1" in\n  -c) exec /usr/bin/stat -f %m "$3" ;;\n  -f) printf \'  File: "%s"\\n    ID: deadbeef Namelen: 255\\n\' "$3"\n      echo "stat: cannot read file system information" >&2\n      exit 1 ;;\nesac\nexit 1\n'
+# The -c branch asks the real stat, so it needs both forms: this runs on Linux too.
+_GNU_STAT_SHIM = '#!/bin/sh\n# Mimic GNU coreutils stat: -c prints the mtime, -f means --file-system\n# (prints a report to stdout AND exits non-zero).\ncase "$1" in\n  -c) /usr/bin/stat -c %Y "$3" 2>/dev/null || /usr/bin/stat -f %m "$3"; exit ;;\n  -f) printf \'  File: "%s"\\n    ID: deadbeef Namelen: 255\\n\' "$3"\n      echo "stat: cannot read file system information" >&2\n      exit 1 ;;\nesac\nexit 1\n'
 # Synthetic JWT-shaped canary, assembled at runtime so no literal token sits in
 # this file (the cloaking Write guard would otherwise vault it).
 _JWT = ".".join(["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJDQU5BUlkiLCJpYXQiOjB9",
@@ -52,6 +53,7 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     else:
         _failed += 1
         print(f"  FAIL  {name}  {detail}")
+    assert ok, f"{name} {detail}"  # else pytest passes a failed check
 
 
 _last_stderr = ""
@@ -95,6 +97,7 @@ def test_block_stashes_sanitized():
 
 
 def test_followup_reloads_and_clears():
+    run(_PROMPT, session="sess-A")  # not left to an earlier test: xdist may run it elsewhere
     res = run("go", session="sess-A")
     ctx = context_of(res)
     check("follow-up gets additionalContext", bool(ctx), str(res)[:200])
@@ -126,7 +129,7 @@ def test_reblock_overwrites_stash_without_reload():
 
 def test_pasted_sanitized_prompt_not_duplicated():
     res = run(_PROMPT, session="sess-E")
-    sanitized = res["reason"].split("---\n")[1].rstrip("\n-")
+    sanitized = (_STASH / "sess-E").read_text()
     res = run(sanitized, session="sess-E")
     check("pasting sanitized prompt passes clean", res is None, str(res)[:200])
     check("stash cleared after paste", not (_STASH / "sess-E").exists())

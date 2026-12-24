@@ -47,13 +47,17 @@ case "$tool_name" in Read|Bash|Monitor|Grep) ;; *) exit 0 ;; esac
 cwd="$(printf '%s' "$input" | jq -r '.cwd // empty')"
 [[ -n "$cwd" ]] || cwd="$PWD"
 
+# Set for a Bash command, with secret values masked: the part of it that could
+# be an env file, and the command itself.
+cause="" cmd_logged=""
+
 # Deny and record it in the cloak ledger. $1 = reason shown to the agent,
 # $2 = the short form logged (paths, key and vault names; never a value).
 _deny() {
   local name=""
   [[ "$2" =~ @@SECRET:([^@]+)@@ ]] && name="${BASH_REMATCH[1]}"
   prismor_cloak_event env_guard blocked "$(printf '%s' "$input" | jq -r '.session_id // empty')" \
-    "$name" "" "$tool_name" "$2"
+    "$name" "" "$tool_name" "$2" "$cmd_logged" "$cause"
   jq -n --arg r "$1" \
     '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$r}}'
   exit 0
@@ -76,6 +80,15 @@ _is_env_basename() {
   return 1
 }
 
+# $1 = interpreter, $2 = code, rest = its arguments. The hook starts in the
+# project, and a plain `-c` puts that folder on the module path, so a project
+# file named like a module would run here and could switch the guard off. -I
+# leaves out the folder and PYTHONPATH; only Prismor's own root is added.
+_guard_run() {
+  local py="$1" code="$2"; shift 2
+  "$py" -I -c "import sys; sys.path.insert(0, sys.argv.pop(1)); $code" "$_PKG_ROOT" "$@"
+}
+
 # The first interpreter that can import the checker. On Windows `python3` is
 # usually the Microsoft Store alias stub, which exits non-zero, so this check
 # failed and the read went through.
@@ -83,8 +96,7 @@ _guard_python() {
   local c
   for c in "${PRISMOR_PYTHON:-}" python3 python; do
     [[ -n "$c" ]] || continue
-    if PYTHONPATH="$_PKG_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$c" -c \
-        'import prismor.runtime.cloaking.env_guard' >/dev/null 2>&1; then printf '%s' "$c"; return; fi
+    if _guard_run "$c" 'import prismor.runtime.cloaking.env_guard' >/dev/null 2>&1; then printf '%s' "$c"; return; fi
   done
 }
 
@@ -97,6 +109,7 @@ _deny_report() {
   file="$(printf '%s' "$report" | jq -r '.files | keys[0]')"
   names="$(printf '%s' "$report" | jq -r --arg f "$file" '.files[$f] | join(", ")')"
   reason="Prismor cloaking: $how '$file', which holds $total value(s) not yet in the cloak vault ($names) — its contents would enter the model context unprotected. First run: prismor cloak add --env-file '$file' — this imports every entry as an @@SECRET:name@@ placeholder without exposing any value (only names and byte counts are printed). Then reference values by placeholder; if you only need to know whether a key exists, use a presence check like: grep -q '^KEY=' '$file'"
+  [[ -z "$cause" ]] || reason="Prismor cloaking: this command does not name an env file, but Prismor can't tell what $cause stands for before it runs, and it could be '$file', which holds $total value(s) not yet in the cloak vault ($names). Write the file name(s) out in the command instead, or import that file: prismor cloak add --env-file '$file'. The user can run \`prismor explain\` to see this block."
   [[ "$names" == *"line "[0-9]* ]] && reason+=" Entries named 'line N' are lines Prismor cannot parse as KEY=VALUE: ask the user to fix those lines, or to vault each value with prismor cloak add <name>."
   _deny "$reason" "$how '$file', which holds $total value(s) not in the cloak vault ($names)"
 }
@@ -108,7 +121,7 @@ _deny_if_unprotected() {
   local py report
   py="$(_guard_python)"
   [[ -n "$py" ]] || return 0
-  report="$(PYTHONPATH="$_PKG_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$py" -c \
+  report="$(_guard_run "$py" \
     'from prismor.runtime.cloaking.env_guard import main; main()' "$@" 2>/dev/null)" || return 0
   _deny_report "$how" "$report"
 }
@@ -124,7 +137,7 @@ if [[ "$tool_name" == "Read" ]]; then
   [[ "$_lc" == *env* || -L "$file_path" ]] || exit 0
   _py="$(_guard_python)"
   [[ -n "$_py" ]] || exit 0
-  report="$(PYTHONPATH="$_PKG_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$_py" -c \
+  report="$(_guard_run "$_py" \
     'from prismor.runtime.cloaking.env_guard import read_main; read_main()' "$file_path" "$cwd" 2>/dev/null)" || exit 0
   _deny_report "reading" "$report"
   exit 0
@@ -136,7 +149,7 @@ if [[ "$tool_name" == "Grep" ]]; then
   gpath="$(printf '%s' "$input" | jq -r '.tool_input.path // empty')"   # empty, relative, C:\x or /c/x: Python resolves it against cwd
   py="$(_guard_python)"
   [[ -n "$py" ]] || exit 0
-  report="$(PYTHONPATH="$_PKG_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$py" -c \
+  report="$(_guard_run "$py" \
     'from prismor.runtime.cloaking.env_guard import grep_main; grep_main()' "$gpath" \
     "$(printf '%s' "$input" | jq -r '.tool_input.glob // empty')" \
     "$(printf '%s' "$input" | jq -r '.tool_input.type // empty')" "$cwd" 2>/dev/null)" || exit 0
@@ -152,7 +165,12 @@ cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty')"
 # names the file but never prints values — allowed when it is the WHOLE
 # command. Anywhere-in-the-command matching let `prismor cloak list; cat .env`
 # through, and #440's `prismer` spelling exempted nothing real at all.
-if [[ "$cmd" =~ ^[[:space:]]*([/A-Za-z0-9_.~-]*/)?prismor[[:space:]]+cloak([[:space:]][^\;\&\|\`\$\<\>]*)?$ ]]; then
+# A line break starts another command, so a multi-line one is checked below. A
+# continued line is still one command, but not after a comment or a `\\`.
+nl=$'\n'
+one="$cmd"
+[[ "$cmd" == *'#'* ]] || one="${cmd//[[:space:]]\\$nl/ }"
+if [[ "$one" != *[$'\n\r']* && "$one" =~ ^[[:space:]]*([/A-Za-z0-9_.~-]*/)?prismor[[:space:]]+cloak([[:space:]][^\;\&\|\`\$\<\>]*)?$ ]]; then
   exit 0
 fi
 
@@ -189,8 +207,10 @@ fi
 # symlinks. A path inside `ssh host '<cmd>'` is a file on the other machine.
 _py="$(_guard_python)"
 [[ -n "$_py" ]] || exit 0
-report="$(printf '%s' "$cmd" | PYTHONPATH="$_PKG_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$_py" -c \
+report="$(printf '%s' "$cmd" | _guard_run "$_py" \
   'from prismor.runtime.cloaking.env_guard import bash_main; bash_main()' "$cwd" 2>/dev/null)" || exit 0
+cause="$(printf '%s' "$report" | jq -r '.cause // empty')"
+cmd_logged="$(printf '%s' "$report" | jq -r '.command // empty')"
 unknown_env="$(printf '%s' "$report" | jq -r '.unknown // empty')"
 if [[ -n "$unknown_env" ]]; then
   reason="Prismor cloaking: this command reads '$unknown_env' from a directory that can't be resolved before it runs (a variable or command substitution). Prismor can't check whether that file holds secrets missing from the cloak vault, so it is blocked. Use the file's absolute path, or import it first: prismor cloak add --env-file <absolute path>"
@@ -204,6 +224,10 @@ fi
 flow="$(printf '%s' "$report" | jq -r '.vaulted_flow // empty')"
 if [[ -n "$flow" ]]; then
   reason="Prismor cloaking: this command sends the contents of '$flow' somewhere other than the tool output. Its values are in the cloak vault, but the redaction only covers what is printed back to you: piped, redirected, uploaded, committed, sourced or re-encoded, the real values would leave. Only plain viewers (cat, head, grep ...) may read it. Pass a value by placeholder instead, e.g. curl -H \"Authorization: Bearer @@SECRET:NAME@@\" ..."
+  if [[ -n "$cause" ]]; then
+    reason="Prismor cloaking: this command does not name an env file, but Prismor can't tell what $cause stands for before it runs, and it could be '$flow'. The program that gets it could send that file's values on, where redaction can't reach them. Write the file name(s) out in the command instead of $cause, or have the program read the list itself. The user can run \`prismor explain\` to see this block."
+    _deny "$reason" "could be the vaulted env file '$flow'"
+  fi
   _deny "$reason" "sends the vaulted env file '$flow' somewhere other than the tool output"
 fi
 _deny_report "this command reads" "$report"

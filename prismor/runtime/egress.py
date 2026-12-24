@@ -628,7 +628,9 @@ def _segments(command: str, groups: bool = False) -> List[str]:
     query string or a commit message is not cut apart - unless something in the
     command can execute quoted text, or the quoting does not close.
     """
-    command = command.replace("\\\n", "")  # the shell joins continued lines
+    from prismor.runtime.shell_context import join_lines
+
+    command = join_lines(command, "")  # the shell joins continued lines
     soft = "&()`" if groups else "&"
 
     def cut(quotes_live: bool) -> Optional[List[str]]:

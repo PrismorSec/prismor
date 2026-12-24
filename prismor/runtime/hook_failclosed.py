@@ -293,6 +293,54 @@ def _record_timeout_timing(rest: List[str], data: str, ms: int, started: float) 
         pass
 
 
+#: How much of a timed-out call is scrubbed, and how much of that is kept. The
+#: call may be huge (that can be why it timed out) and the handler has 0.5 s. The
+#: cut to _CALL_KEEP comes after scrubbing, so a secret on it is not left half
+#: readable; `_call_window` sees to a secret on the first cut.
+_CALL_WINDOW = 8000
+_CALL_KEEP = 2000
+
+
+def _call_window(text: str) -> str:
+    """The start of ``text``, cut between words so no value is left in half,
+    and without key blocks, which can run past the cut."""
+    if len(text) > _CALL_WINDOW:
+        text = text[:_CALL_WINDOW]
+        text = text[:max(text.rfind(" "), text.rfind("\n"), 0)]
+    from prismor.runtime.cloaking.patterns import mask_private_keys
+    return mask_private_keys(text)
+
+
+def _timed_out_call(payload: dict) -> dict:
+    """``{"command"|"path"|"url": text}`` of the call that timed out, or ``{}``."""
+    inp = payload.get("tool_input") or payload.get("toolInput")
+    if isinstance(inp, dict):
+        for src, dst in (("command", "command"), ("file_path", "path"), ("path", "path"), ("url", "url")):
+            if isinstance(inp.get(src), str) and inp[src].strip():
+                return {dst: inp[src]}
+    return {}
+
+
+def _full_timeout_record(finding: dict, event: dict, extra: dict, ws: str) -> Optional[dict]:
+    """The record with the call's text, for an org on full capture. ``None``
+    unless every masking step the normal upload applies is available."""
+    from pathlib import Path
+    from prismor.runtime.cloaking.patterns import all_patterns
+    from prismor.runtime.enterprise import telemetry
+    from prismor.runtime.redaction import mask_pii
+
+    def mask(value: str) -> str:
+        return mask_pii(value, Path(ws))
+
+    mask("")  # raises when the policy cannot be read
+    rec = telemetry.build_record(finding, event, extra, full_capture=True,
+                                 scrub_patterns=all_patterns(), mask=mask)
+    for key, value in (rec.get("detail") or {}).items():
+        if isinstance(value, str):
+            rec["detail"][key] = value[:_CALL_KEEP]
+    return rec
+
+
 def _record_timeout_evidence(rest: List[str], data: str, ms: int, denied: bool) -> None:
     """Leave a trail record and a telemetry event for a timed-out call; until
     now a fail-closed deny left only a ``hook_timings`` row, so RCA saw nothing.
@@ -326,17 +374,37 @@ def _record_timeout_evidence(rest: List[str], data: str, ms: int, denied: bool) 
                      "agent_event": str(ctx.get("hook_event") or payload.get("hook_event_name")
                                         or payload.get("hookEventName") or flag("--event")),
                      "metadata": {"tool_name": str(payload.get("tool_name") or payload.get("toolName") or "")}}
-            from prismor.runtime.enterprise import audit_trail, identity
-            audit_trail.append_action_record(event=event, findings=[finding], blocking=finding if denied else None,
+            from prismor.runtime.enterprise import audit_trail, identity, telemetry
+            # The call's id folds this row into the call's others (a second hook, a rerun).
+            event["metadata"].update({k: payload[k] for k in telemetry._TOOL_USE_ID_KEYS if payload.get(k)})
+            call = _timed_out_call(payload)
+            shown = {**event, **{k: _call_window(v) for k, v in call.items()}}
+            audit_trail.append_action_record(event=shown, findings=[finding], blocking=finding if denied else None,
                                              workspace=Path(ws), agent=agent, session_id=sid, mode=mode)
             ident = identity.load_identity()
             if not ident:
                 return
-            from prismor.runtime.enterprise import capture, telemetry, telemetry_spool
+            from prismor.runtime.enterprise import capture, remote_policy, telemetry_spool
             from prismor.runtime.sinks import _seal
-            rec = telemetry.build_record(finding, event, {
-                "session_id": sid or None, "device_id": ident.get("device_id"),
-                "agent": agent, "mode": mode, "workspace": ws})
+            extra = {"session_id": sid or None, "device_id": ident.get("device_id"),
+                     "agent": agent, "mode": mode, "workspace": ws}
+            # Redacted: a hash of the whole call, none of its text.
+            rec = telemetry.build_record(finding, {**event, **call}, extra)
+            telemetry.assert_redacted(rec)
+            if call and remote_policy.current_full_capture():
+                full: List[dict] = []
+
+                def with_text() -> None:
+                    try:
+                        full.append(_full_timeout_record(finding, shown, extra, ws) or {})
+                    except BaseException:
+                        pass
+                # Its own short wait: the row without the text beats no row.
+                sub = threading.Thread(target=with_text, daemon=True)
+                sub.start()
+                sub.join(0.25)
+                if full and full[0]:
+                    rec = {**full[0], "call_hash": rec["call_hash"]}
             if capture.enabled():  # the decision fields ride only with extended capture
                 rec.update(capture.record_fields({
                     "decision": "blocked" if denied else "flagged", "decided_by": "policy",

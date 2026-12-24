@@ -169,6 +169,115 @@ def test_bundle_add_from_vcs_is_not_registry():
     assert [(p.name, p.source) for p in ev.packages] == [("mygem", "git")]
 
 
+@pytest.mark.parametrize("args, expected", [
+    # Without a crate name the URL or path is all there is to report: an empty
+    # list would run the install unchecked.
+    (["install", "--git", "https://github.com/x/y"], [("https://github.com/x/y", "git")]),
+    (["install", "--git=https://github.com/x/y"], [("https://github.com/x/y", "git")]),
+    (["add", "y", "--git", "https://github.com/x/y", "--branch", "main"], [("y", "git")]),
+    (["install", "--bin", "--git", "https://github.com/x/y", "y"], [("y", "git")]),
+    (["install", "--path", "crates/foo"], [("crates/foo", "local")]),
+    (["install", "--path=crates/foo"], [("crates/foo", "local")]),
+    (["add", "foo", "--path", "../foo"], [("foo", "local")]),
+])
+def test_cargo_git_and_path_are_reported_as_sources(args, expected):
+    ev = detect_install(["cargo", *args])
+    assert [(p.name, p.source) for p in ev.packages] == expected
+
+
+@pytest.mark.parametrize("args", [
+    ["add", "foo", "--registry", "corp"],
+    ["install", "--index", "corp", "foo"],
+    ["install", "--index=corp", "foo"],
+])
+def test_cargo_custom_registry(args):
+    ev = detect_install(["cargo", *args])
+    assert ev.custom_registry == "corp"
+    assert [p.name for p in ev.packages] == ["foo"]
+
+
+def test_cargo_config_value_is_not_skipped():
+    # `--config` can point crates.io somewhere else, so its value is still checked.
+    ev = detect_install(["cargo", "install", "foo", "--config", "source.crates-io.replace-with='x'"])
+    assert [p.name for p in ev.packages] == ["foo", "source.crates-io.replace-with='x'"]
+
+
+def test_cargo_install_version_flag_pins_every_crate():
+    ev = detect_install(["cargo", "install", "ripgrep", "--version", "13.0.0"])
+    assert [(p.name, p.version) for p in ev.packages] == [("ripgrep", "13.0.0")]
+    ev = detect_install(["cargo", "install", "a", "b", "--vers=1.0.0"])
+    assert [(p.name, p.version) for p in ev.packages] == [("a", "1.0.0"), ("b", "1.0.0")]
+    # A range stays on raw, so the scorer still sees that no exact version was asked for.
+    ev = detect_install(["cargo", "install", "ripgrep", "--version", "~13"])
+    assert [(p.raw, p.version) for p in ev.packages] == [("ripgrep@~13", "")]
+
+
+@pytest.mark.parametrize("argv", [
+    # These change what code is fetched or run, so their value is not skipped.
+    ["go", "install", "-toolexec", "VALUE", "ex.com/x"],
+    ["go", "get", "-modfile", "VALUE", "ex.com/x"],
+    ["go", "install", "-overlay", "VALUE", "ex.com/x"],
+    ["npm", "install", "--globalconfig", "VALUE", "x"],
+    ["npm", "install", "--proxy", "VALUE", "x"],
+    ["npm", "install", "--script-shell", "VALUE", "x"],
+    ["pnpm", "add", "--pnpmfile", "VALUE", "x"],
+    ["yarn", "add", "--use-yarnrc", "VALUE", "x"],
+    ["bun", "add", "--config", "VALUE", "x"],
+])
+def test_values_that_change_the_code_are_still_checked(argv):
+    assert [p.name for p in detect_install(argv).packages] == ["VALUE", argv[-1]]
+
+
+@pytest.mark.parametrize("argv", [
+    # The second flag can be the value of the first, so the last word is checked.
+    ["npm", "install", "--script-shell", "--omit", "x"],
+    ["npm", "install", "--omit", "--omit", "x"],
+    ["npm", "install", "--save-prefix", "--script-shell", "--omit", "x"],
+    ["npm", "install", "--unlisted", "--registry", "x"],
+    ["npm", "install", "--no-cpu", "--omit", "x"],
+    ["pnpm", "add", "--allow-build", "--filter", "x"],
+    ["yarn", "add", "--use-yarnrc", "--cwd", "x"],
+    ["bun", "add", "--env-file", "--cwd", "x"],
+    ["go", "install", "-toolexec", "-tags", "x"],
+    # Everything after `--` is a package.
+    ["npm", "install", "--", "y", "--omit", "x"],
+])
+def test_word_after_two_flags_is_still_checked(argv):
+    assert detect_install(argv).packages[-1].name == "x"
+
+
+@pytest.mark.parametrize("args, raw", [
+    # npm picks the version: --tag for a bare name, --before for any name without
+    # an exact version. Neither is an exact version, even when it looks like one.
+    ("--tag beta x", "x@beta"),
+    ("x --tag=1.2.3", "x@1.2.3"),
+    ("--tag beta x@latest", "x@latest"),
+    ("--tag beta x@1.2.3", "x@1.2.3"),
+    ("--before 2024-01-01 x", "x@before 2024-01-01"),
+    ("--before=2024-01-01 x@latest", "x@before 2024-01-01"),
+    ("--before 2024-01-01 --tag latest x", "x@before 2024-01-01"),
+    ("--tag=latest --before=2024-01-01 x", "x@before 2024-01-01"),
+    ("--before 2024-01-01 x@1.2.3", "x@1.2.3"),
+])
+def test_npm_tag_and_before(args, raw):
+    (spec,) = detect_install(["npm", "install", *args.split()]).packages
+    exact = "x@1.2.3" in args.split()
+    assert (spec.raw, spec.name, spec.version) == (raw, "x", "1.2.3" if exact else "")
+
+
+@pytest.mark.parametrize("argv", [
+    ["npm", "install", "--reg", "https://r.example", "x"],
+    ["npm", "install", "--ignore-scripts", "--registry", "https://r.example", "x"],
+    ["pnpm", "add", "-D", "--registry", "https://r.example", "x"],
+    ["yarn", "add", "--exact", "--registry", "https://r.example", "x"],
+    ["bun", "add", "--dev", "--registry", "https://r.example", "x"],
+])
+def test_js_custom_registry(argv):
+    ev = detect_install(argv)
+    assert ev.custom_registry == "https://r.example"
+    assert [p.name for p in ev.packages] == ["x"]
+
+
 def test_bundle_install_is_not_a_package_install():
     assert detect_install(["bundle", "install"]) is None
 

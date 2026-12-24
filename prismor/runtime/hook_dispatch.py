@@ -208,6 +208,23 @@ def _pending_memory_notice_path(session_id):
     return prismor_home() / "memory-notice" / f"{safe}.txt"
 
 
+def _hold_memory_notice(session_id, notices: List[str]) -> None:
+    """Keep project-memory notices for the session's next PostToolUse. Appended:
+    one tool call can load several instruction files."""
+    if not notices:
+        return
+    try:
+        pend = _pending_memory_notice_path(session_id)
+        pend.parent.mkdir(parents=True, exist_ok=True)
+        held = pend.read_text(encoding="utf-8") if pend.exists() else ""
+        new = [n for n in notices if n not in held]
+        if new:
+            with pend.open("a", encoding="utf-8") as fh:
+                fh.write(("\n\n" if held else "") + "\n\n".join(new))
+    except OSError:
+        pass
+
+
 def _carried_notice_path(session_id, payload: Dict[str, Any]) -> Path:
     """Where a PreToolUse notice waits for the same call's PostToolUse.
 
@@ -286,7 +303,7 @@ def _hook_claim_path(payload: Dict[str, Any], agent: str) -> Path:
     ident = (payload.get("tool_use_id") or payload.get("toolUseId")
              or json.dumps([payload.get("tool_name") or payload.get("toolName"),
                             payload.get("tool_input") or payload.get("toolArgs"),
-                            payload.get("prompt"), payload.get("source")],
+                            payload.get("prompt"), payload.get("source"), payload.get("file_path")],
                            sort_keys=True, default=str))
     key = hashlib.sha256("|".join([
         agent, str(payload.get("session_id") or payload.get("sessionId") or ""),
@@ -344,7 +361,8 @@ def _claim_hook_call(payload: Dict[str, Any], agent: str) -> bool:
     _event_name = str(payload.get("hook_event_name") or payload.get("hookEventName") or "")
     if _event_name in ("UserPromptSubmit", "userPromptSubmitted", "beforeSubmitPrompt"):
         return True
-    if not (payload.get("tool_use_id") or payload.get("toolUseId")) and _event_name not in ("SessionStart", "sessionStart"):
+    if not (payload.get("tool_use_id") or payload.get("toolUseId")) and _event_name not in (
+            "SessionStart", "sessionStart", "InstructionsLoaded"):
         return True
     # The warm server took this call and never answered (the watchdog killed its
     # fork), so this process is running it again. The dead run holds the claim;
@@ -521,7 +539,8 @@ def _auto_cloak_prompt_turn(
             "reason": (
                 f"Prismor auto-cloaked secret(s) in your prompt as {placeholders} so the "
                 "raw value never reached the model. Your sanitized prompt is stashed — "
-                "reply 'go' (or any follow-up) to continue with the cloaked prompt."
+                "reply 'go' (or any follow-up) to continue with the cloaked prompt. "
+                "Attach any images again; they were dropped."
             ),
         }
         return "", "", block_json
@@ -753,6 +772,25 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             pass
         return
 
+    # Claude loaded an instruction file SessionStart did not see (a subfolder's
+    # CLAUDE.md, a path-scoped rule, an @import). It is in the context already
+    # and Claude ignores this hook's answer, so: scan it, record it, and tell
+    # the model on its next tool result.
+    if str(payload.get("hook_event_name") or "") == "InstructionsLoaded":
+        try:
+            if payload.get("file_path") and _claim_hook_call(payload, args.agent):
+                _loaded = normalize_payload(agent=args.agent, payload=payload, workspace=workspace)
+                _scan = evaluate_tool_call(event=_loaded["event"], workspace=workspace, agent=args.agent,
+                                           mode="observe", session_id=_loaded["sessionId"], flush_at_exit=False)
+                _ctx, _said = _memory_notices(_scan.findings, "memory")
+                _hold_memory_notice(_loaded["sessionId"], _ctx)
+                from prismor.runtime import subagents as _subagents
+                for _line in _said:
+                    _subagents.queue_notice(_loaded["sessionId"], _line)
+        except Exception:
+            pass
+        return
+
     # The call already failed: nothing to block, but a retry loop to name,
     # and the failure itself is recorded (observe) so the trail does not
     # show a call that started and never ended. Its error text is screened
@@ -938,6 +976,13 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                     sys.stderr.write("[prismor] enforcement resumed by your organization.\n")
     except Exception:
         pass
+    # Org-managed proxy routing. After the refresh, so a switch the admin just
+    # flipped is acted on here. Never costs the agent its verdict.
+    try:
+        from prismor.runtime.enterprise import proxy_route as _route
+        _route.on_hook(args.agent, _hook_event or _agent_event, str(payload.get("session_id") or ""))
+    except Exception as _route_exc:
+        sys.stderr.write(f"[prismor] proxy routing error: {_route_exc}\n")
     _perf.lap("remote_policy", then="scope_synthesis")
 
     # (payload / normalized / event were read at the top of hook-dispatch,
@@ -1174,12 +1219,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                   and _hook_caps.supports_context(args.agent, "UserPromptSubmit"))
     if (_first_ctx and not _first_now and _hook_claimed
             and _hook_caps.supports_context(args.agent, "PostToolUse")):
-        try:
-            _pend = _pending_memory_notice_path(normalized["sessionId"])
-            _pend.parent.mkdir(parents=True, exist_ok=True)
-            _pend.write_text("\n\n".join(_first_ctx), encoding="utf-8")
-        except OSError:
-            pass
+        _hold_memory_notice(normalized["sessionId"], _first_ctx)
 
     # A repo setting that reroutes model traffic leaves these hooks running but
     # takes the proxy out of the path. (One that sets disableAllHooks stops
@@ -1340,7 +1380,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
         from prismor.runtime import claude_output as _claude_output
         _claude_tool_out = _claude_output.rewrite(
             payload, workspace, _current_engine,
-            enforce=args.mode == "enforce" and _pstate is None)
+            enforce=args.mode == "enforce" and _pstate is None, paused=_pstate is not None)
     if (((_post_ctx or _post_user) and _hook_claimed) or _scrubbed_out is not None
             or _scrubbed_meta is not None or _claude_tool_out is not None):
         _post_out = None
@@ -1360,25 +1400,29 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             _post_out = {**(_post_out or {}), "updatedMetadata": _scrubbed_meta}
         sys.stdout.write(json.dumps(_post_out) + "\n")
 
-    # A self-edit block lifts inside a password-verified unlock window: a
+    # A self-edit block lifts inside a password-verified unlock window (a
     # human ran `prismor unlock` and handed the agent a few minutes to fix
-    # the policy. It clears ONLY the self-protection rules — everything else
+    # the policy) or a password-signed `prismor pause --hard`. It clears ONLY the self-protection rules — everything else
     # blocks exactly as before — and records the use, so an unlocked window
     # is auditable rather than a hole nobody can see afterwards.
     if blocking is not None:
         try:
             from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS
             _rid = str(blocking.get("ruleId") or "")
+            from prismor.runtime import pause as _sp_pause
             from prismor.runtime import unlock as _unlock
+            _lift = ""
             if (_rid in _SELF_PROTECTION_RULE_IDS
                     and _unlock.may_lift(_rid, str(event.get("command") or ""), str(event.get("path") or ""),
-                                     str(blocking.get("evidence") or ""))
-                    and _unlock.is_open(_unlock_ws)):
-                _left = _unlock.remaining_seconds(_unlock_ws)
-                sys.stderr.write(
-                    f"[prismor] self-edit allowed: unlock window open "
-                    f"({_left}s left, rule: {_rid})\n"
-                )
+                                     str(blocking.get("evidence") or ""))):
+                if _unlock.is_open(_unlock_ws):
+                    _lift = "unlock_window"
+                    _why = f"inside unlock window ({_unlock.remaining_seconds(_unlock_ws)}s left)"
+                elif _sp_pause.lifts_self_edit(_pstate):
+                    _lift = "hard_pause"
+                    _why = "during `prismor pause --hard`"
+            if _lift:
+                sys.stderr.write(f"[prismor] self-edit allowed {_why}, rule: {_rid}\n")
                 # The action record for this call was signed as "blocked"
                 # before the lift; this record says it ran anyway.
                 if _hook_claimed:
@@ -1386,11 +1430,11 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                         from prismor.runtime.enterprise import audit_trail as _audit
                         if _audit.enabled():
                             _audit.append_approval_record(
-                                status="unlock_window",
+                                status=_lift,
                                 tool=str(event.get("tool_name") or event.get("type") or ""),
                                 rule_id=_rid,
                                 severity=str(blocking.get("severity") or ""),
-                                reason=f"self-edit allowed inside unlock window ({_left}s left)",
+                                reason=f"self-edit allowed {_why}",
                                 agent=args.agent,
                                 session_id=normalized["sessionId"],
                             )
@@ -1650,14 +1694,22 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                 + (f"\n\n{unblock_text}" if unblock_text else "")
             )
         if _pstate is not None:
-            # Only a floor rule reaches here while paused. unblock_text is the
-            # one part every agent's block message carries.
+            # Only a floor rule or a switched-off agent reaches here while
+            # paused. unblock_text is the one part every agent's block message
+            # carries.
             from prismor.runtime import pause as _pause_note_mod
             from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS as _SP_NOTE
-            if blocking.get("ruleId") in _SP_NOTE:
-                # No pause lifts these, not even --hard; only an unlock window.
-                _pnote = ("Prismor is paused, but this rule protects Prismor itself: no pause "
-                          "lifts it, not even `prismor pause --hard`. Only an unlock window does.")
+            if blocking.get("ruleId") == "agent-disabled":
+                _pnote = "Prismor is paused, but this agent is switched off, and a pause does not switch it back on."
+            elif blocking.get("ruleId") in _SP_NOTE:
+                if _pause_note_mod.lifts_floor(_pstate):
+                    # Its keys or trail, a pause without a signature, or an org
+                    # that turned self-edit off.
+                    _pnote = ("Prismor is hard-paused, but this call is still blocked: it touches "
+                              "something Prismor keeps protected during a hard pause.")
+                else:
+                    _pnote = ("Prismor is paused, but this rule protects Prismor itself: a plain "
+                              "pause does not lift it.")
             elif _unblock_locked(workspace):
                 # No local lift exists here; do not send the user to one.
                 _pnote = "This is a floor rule: it blocks even while Prismor is paused."
@@ -1990,8 +2042,10 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
     # Refuses on every install, paused or not: the masking it backstops
     # (claude_output.rewrite) runs on every install too.
     if _hook_event == "PreToolUse" and args.agent == "claude":
-        from prismor.runtime.claude_output import marker_write
+        from prismor.runtime.claude_output import marker_write, pii_mask_write
         _marker_reason = marker_write(payload)
+        if not _marker_reason and _current_engine is not None:
+            _marker_reason = pii_mask_write(payload, _current_engine.pii, args.mode == "enforce")
         if _marker_reason:
             _hook_deny(args.agent, _marker_reason)
 

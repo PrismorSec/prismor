@@ -54,7 +54,7 @@ def _parallel_handler(monkeypatch, tmp_path, block_when, mode="enforce", judge_s
         return real(event, subject)
 
     monkeypatch.setattr(screen, "evaluate", slow_evaluate)
-    monkeypatch.setattr(screen, "redact", lambda s: s.replace("sk-live-123", "[CLOAKED]"))
+    monkeypatch.setattr(screen, "redact_outbound", lambda s: s.replace("sk-live-123", "[CLOAKED]"))
     handler = proxy_mod.ProxyHandler.__new__(proxy_mod.ProxyHandler)
     _HANDLERS.append(handler)
     handler.screen = screen

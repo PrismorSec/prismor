@@ -66,6 +66,17 @@
         ]
       }
     ],
+    "InstructionsLoaded": [
+      {
+        "matcher": "nested_traversal|path_glob_match|include",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$CLAUDE_PROJECT_DIR/scripts/dev-hook.py\" hook-dispatch --agent claude --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'"
+          }
+        ]
+      }
+    ],
     "SubagentStop": [
       {
         "matcher": "*",

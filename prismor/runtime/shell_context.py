@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import fnmatch
+import functools
 import re
 import shlex
 import tempfile
@@ -162,6 +163,7 @@ def command_substitution_spans(value: str) -> List[Tuple[int, int]]:
     return spans
 
 
+@functools.lru_cache(maxsize=16)  # asked once per word; callers only read the result
 def quoted_spans(command: str) -> List[Tuple[int, int, bool, bool]]:
     """Return (start, end, is_payload, is_closed) for each quoted span.
 
@@ -935,6 +937,24 @@ _PY_EXEC = re.compile(
     r"|concurrent|pickle|marshal|shelve|code\s*\.\s*interact|InteractiveConsole|webbrowser)"
     r"|(?<![\w.])(?:exec|eval|compile|breakpoint)\b|(?<![\w.])sh\s*\."
 )
+# The same reach by a name _PY_EXEC does not spell: `from os import system`,
+# `import os as o`, `json.codecs.sys.modules[..]`, `f.__globals__`. Judged on the
+# syntax tree, whatever the name hangs off, because any module leads to `os`.
+_PY_EXEC_NAME = re.compile(
+    r"system|popen\d?|_?exec[lv]p?e?|spawn[lv]p?e?|posix_spawnp?|startfile|getoutput|getstatusoutput|subprocess"
+    r"|create_subprocess_\w+|subprocess_(?:shell|exec)|f_(?:globals|builtins|locals|back)"
+    # Turn a string into an attribute or run it as an expression.
+    r"|attrgetter|methodcaller|getmembers\w*|getattr_static|get_field|get_type_hints")
+_PY_LOOKUP_BUILTINS = frozenset({"getattr", "globals", "locals", "vars"})
+# Modules that run a string, or a program, through functions with everyday names.
+_PY_EXEC_MODULES = frozenset({
+    "pty", "commands", "sh", "timeit", "cProfile", "profile", "pdb", "bdb", "trace", "code", "codeop",
+    "doctest", "pkgutil", "pydoc", "_posixsubprocess", "_pickle",
+})
+_PY_PLAIN_DUNDERS = frozenset(
+    f"__{n}__" for n in "name file doc version author all init new post_init class module qualname annotations len str repr "
+    "int float bool enter exit iter next eq hash call getitem setitem delitem contains setattr mro bases wrapped "
+    "dataclass_fields".split())
 _PYTHON_BIN = re.compile(r"^python[0-9.]*$")
 # Shells and runners that would execute what the script prints.
 _STDOUT_EXECUTORS = frozenset({
@@ -943,6 +963,7 @@ _STDOUT_EXECUTORS = frozenset({
 })
 
 
+@functools.lru_cache(maxsize=16)  # asked once per match; callers only read the result
 def _python_tokens(source: str) -> Optional[Tuple[List[Tuple[int, int]], str]]:
     """``(inert_spans, code)`` for a Python source: the character spans of
     every string literal (f-strings whole) and comment, and the source with
@@ -951,8 +972,19 @@ def _python_tokens(source: str) -> Optional[Tuple[List[Tuple[int, int]], str]]:
     not tokenize; callers must then keep the match live."""
     import io
     import tokenize
+    # Python ends a line, and so a comment, at a lone carriage return.
+    if re.search(r"\r(?!\n)", source):
+        return None
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(source.encode("utf-8")).readline)
+    except (SyntaxError, ValueError):
+        return None
+    if encoding not in ("utf-8", "utf-8-sig"):
+        return None  # `# coding: utf-7` hides code in a comment
     line_starts = [0]
-    for line in source.splitlines(keepends=True):
+    # Not splitlines(): it also splits at a form feed or U+2028, tokenize does
+    # not, and offsets that drift blank real code.
+    for line in io.StringIO(source):
         line_starts.append(line_starts[-1] + len(line))
 
     def at(pos: Tuple[int, int]) -> int:
@@ -983,23 +1015,108 @@ def _python_tokens(source: str) -> Optional[Tuple[List[Tuple[int, int]], str]]:
     return spans, _blank(source, blank)
 
 
-def is_inert_script_literal(command: str, match_start: int, match_end: int) -> bool:
+@functools.lru_cache(maxsize=16)  # every match of every rule asks about the same body
+def _python_can_exec(body: str, code: str) -> bool:
+    """True when a Python script could start a program or run a string as code.
+    ``code`` is ``body`` with its literals blanked (:func:`_python_tokens`)."""
+    import unicodedata
+    code = unicodedata.normalize("NFKC", code)  # as Python reads its identifiers
+    if _PY_EXEC.search(code) and not _argv_only_subprocess(body, code):
+        return True
+    # Every name the tree check below can object to is a word of the code, so a
+    # script with none of them needs no parsing. That also clears the respelled
+    # copies of a command, which are not Python any more.
+    words = set(re.findall(r"\w+", code))
+    if not (words & (_PY_LOOKUP_BUILTINS | {"modules"}) or any(map(_risky_py_name, words))
+            or ("import" in words and words & _PY_EXEC_MODULES) or re.search(r"\bimport[\s\\]*\*", code)):
+        return False
+    return _names_exec(body)
+
+
+def _risky_py_name(name: str) -> bool:
+    return bool(_PY_EXEC_NAME.fullmatch(name)) or (
+        name.startswith("__") and name.endswith("__") and name not in _PY_PLAIN_DUNDERS)
+
+
+def _names_exec(body: str) -> bool:
+    """True when the syntax tree of ``body`` names a way to a program, or does
+    not parse here.
+
+    ponytail: a deny list, so a library that runs a string for its caller
+    (``logging.config``, ``unittest.mock``, a module of the project) is not
+    seen. Closing that takes an allow list of imports, as _only_edits_files
+    has, and stops every script that imports anything else."""
+    import ast
+    from prismor.runtime.command_facts import parse_python
+    tree = parse_python(body)
+    if tree is None:
+        return True
+    nodes = list(ast.walk(tree))
+    # `platform.system()` takes no command, `model.modules()` is not sys.modules,
+    # and testing or replacing an entry of sys.modules fetches no module.
+    harmless = set()
+    for n in nodes:
+        if isinstance(n, ast.Call) and not n.args and not n.keywords:
+            harmless.add(id(n.func))
+        elif isinstance(n, ast.Compare) and all(isinstance(op, (ast.In, ast.NotIn)) for op in n.ops):
+            harmless.update(id(c) for c in n.comparators)
+        elif isinstance(n, ast.Subscript) and not isinstance(n.ctx, ast.Load):
+            harmless.add(id(n.value))
+
+    risky = _risky_py_name
+    for n in nodes:
+        if isinstance(n, ast.Attribute):
+            if (risky(n.attr) or n.attr == "modules") and not (n.attr in ("system", "modules") and id(n) in harmless):
+                return True
+        elif isinstance(n, ast.Name):
+            # `system` and `subprocess` alone are a variable and the plain
+            # module; what binds them to a function is caught at its import.
+            if n.id in _PY_LOOKUP_BUILTINS or (n.id not in ("system", "subprocess") and risky(n.id)):
+                return True
+        elif isinstance(n, ast.Import):
+            if any(a.name.split(".")[0] in _PY_EXEC_MODULES for a in n.names):
+                return True
+        elif isinstance(n, ast.ImportFrom):
+            module, names = n.module or "", {a.name for a in n.names}
+            if module.split(".")[0] in _PY_EXEC_MODULES or "modules" in names and module == "sys":
+                return True
+            if "*" in names and re.fullmatch(r"os|posix|nt|sys|.*subprocess", module):
+                return True
+            if any(risky(name) for name in names if (module, name) != ("platform", "system")):
+                return True
+        elif any(risky(name) for name in getattr(n, "kwd_attrs", ())):  # case object(system=f)
+            return True
+    return False
+
+
+def is_inert_script_literal(command: str, match_start: int, match_end: int, raw: str = "") -> bool:
     """True when the match lies in a string literal of a Python heredoc
     script (``python3 - <<'EOF'``) that cannot execute strings.
 
     Agents edit files this way all day, and a ``s.replace(old, new)`` carries
     shell text as data. A shell-syntax rule matching that literal is reading
     Python source, not a command. Conservative: the script must contain no
-    process/exec primitive (:data:`_PY_EXEC`), its output must not feed a
+    process/exec primitive (:func:`_python_can_exec`), its output must not feed a
     shell, the match must sit wholly inside one literal, and in an unquoted
     body no ``$(...)`` may overlap the match. Callers apply this only to rules
     whose patterns describe shell syntax -- a path rule still fires on
     ``open('~/.ssh/id_rsa')``, which Python really does read.
+
+    ``raw`` is the command as written when ``command`` is a respelled copy.
+    Respelling requotes the words, so ``os.__dict__['system']('..')`` became one
+    string with the name inside it, and prose became bare words. So the names
+    are judged in the script as written.
     """
-    for h in heredocs(command):
+    hdocs = heredocs(command)
+    written = heredocs(raw) if raw and raw != command else []
+    for i, h in enumerate(hdocs):
         if not (h.body_start <= match_start and match_end <= h.body_end):
             continue
-        literals = _python_data_body(command, h)
+        same = [w for w in (written[i:i + 1] if len(written) == len(hdocs) else written)
+                if _opener_tokens(raw, w)[:1] == _opener_tokens(command, h)[:1]]
+        if any(_python_data_body(raw, w) is None for w in same):
+            return False
+        literals = _python_data_body(command, h, respelled=bool(same))
         if literals is None:
             return False
         body = command[h.body_start:h.body_end]
@@ -1035,7 +1152,7 @@ def is_inert_python_c_literal(command: str, match_start: int, match_end: int) ->
             return False
         body = command[start + 1:end]
         parsed = _python_tokens(body)
-        if parsed is None or (_PY_EXEC.search(parsed[1]) and not _argv_only_subprocess(body, parsed[1])):
+        if parsed is None or _python_can_exec(body, parsed[1]):
             return False
         rel_start, rel_end = match_start - start - 1, match_end - start - 1
         while rel_end > rel_start and body[rel_end - 1].isspace():
@@ -1044,14 +1161,15 @@ def is_inert_python_c_literal(command: str, match_start: int, match_end: int) ->
     return False
 
 
-def _python_data_body(command: str, h: Heredoc) -> Optional[List[Tuple[int, int]]]:
+def _python_data_body(command: str, h: Heredoc, respelled: bool = False) -> Optional[List[Tuple[int, int]]]:
     """The literal/comment spans of heredoc ``h`` when it is a Python script
     that cannot reach a shell, else None. Python here is ``python3 - <<EOF``,
     or ``cat > x.py <<EOF`` (whatever runs that file runs Python; a shebang
     naming anything else means it is not Python). Cannot reach a shell: no
     process/exec primitive in its code, no pipe on the opener line, and no
     shell or runner anywhere outside the heredoc bodies that could run what
-    it prints or the file it writes."""
+    it prints or the file it writes. ``respelled``: the script as written has
+    passed, so only the plain spellings are looked for in this copy."""
     tokens = _opener_tokens(command, h)
     argv0 = tokens[0].rsplit("/", 1)[-1] if tokens else ""
     body = command[h.body_start:h.body_end]
@@ -1071,7 +1189,8 @@ def _python_data_body(command: str, h: Heredoc) -> Optional[List[Tuple[int, int]
         if word.rsplit("/", 1)[-1] in _STDOUT_EXECUTORS:
             return None
     parsed = _python_tokens(body)
-    if parsed is None or (_PY_EXEC.search(parsed[1]) and not _argv_only_subprocess(body, parsed[1])):
+    if parsed is None or (_PY_EXEC.search(parsed[1]) and not _argv_only_subprocess(body, parsed[1])
+                          if respelled else _python_can_exec(body, parsed[1])):
         return None
     return parsed[0]
 
@@ -1146,7 +1265,8 @@ def _argv_only_subprocess(body: str, code: str) -> bool:
         if not (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name)
                 and f.value.id == "subprocess"):
             continue
-        if f.attr not in _SUBPROCESS_CALLS or not node.args:
+        # One positional argument: the third is `executable`, the ninth `shell`.
+        if f.attr not in _SUBPROCESS_CALLS or len(node.args) != 1:
             return False
         argv = node.args[0]
         if not (isinstance(argv, (ast.List, ast.Tuple)) and argv.elts):
@@ -1480,7 +1600,7 @@ def _only_readers_name(command: str, h: Heredoc, hdocs: List[Heredoc], target: s
     after = _unquoted_separators(command[h.op_end:h.body_start])
     cuts = [(x.body_start, x.end) for x in hdocs]
     cuts.append((line + before[-1] + 1 if before else line, h.op_end + after[0] if after else h.body_start))
-    rest = blank_keep_lines(command, cuts).replace("\\\n", "  ")
+    rest = join_lines(blank_keep_lines(command, cuts))
     bare = _outside_quotes(rest, quoted_spans(rest))
     if not _mentions(rest, bare, target):
         return True
@@ -1880,7 +2000,7 @@ def _only_passive_commands(command: str, hdocs: List[Heredoc]) -> bool:
     file: it only writes heredocs, or every simple command beside them is a
     reader or lister that cannot reach what was written."""
     cuts = [(h.start, h.op_end) for h in hdocs] + [(h.body_start, h.end) for h in hdocs]
-    outside = blank_keep_lines(command, cuts).replace("\\\n", "  ")
+    outside = join_lines(blank_keep_lines(command, cuts))
     bare = _outside_quotes(outside, quoted_spans(outside))
     edges = [0, *(i for m in re.finditer(r"&&|\|\||;|\n|(?<!>)\|", bare) for i in m.span()), len(outside)]
     spans = [(a, b) for a, b in zip(edges[0::2], edges[1::2]) if outside[a:b].strip()]
@@ -2046,6 +2166,53 @@ def _substitution_end(text: str, start: int) -> int:
     return min(i, n)
 
 
+def join_lines(text: str, gap: str = "  ", _depth: int = 0) -> str:
+    """``text`` with the lines the shell continues joined by ``gap``.
+
+    A comment ends at its newline even after a backslash, so its line never
+    joins the next; the backslash is blanked. The default ``gap`` is as long as
+    what it replaces, so offsets hold. Single-quoted text joins by the same
+    rules, for the shell that may read it.
+    """
+    if "\\\n" not in text:
+        return text
+    if _depth > _VIEW_DEPTH:
+        return text.replace("\\\n", gap)
+    out: List[str] = []
+    last = "\n"  # the character before this one, once joined
+    double = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        end = i + 1
+        if ch == "\\":
+            end = i + 2
+            piece = gap if text[i + 1:end] == "\n" else text[i:end]
+        elif ch == "'" and not double:
+            while end < n and text[end] != "'":
+                end += 2 if last == "$" and text[end] == "\\" else 1
+            piece = "'" + join_lines(text[i + 1:end], gap, _depth + 1)
+            if end < n:
+                piece += "'"
+            end += 1
+        elif double and (ch == "`" or text.startswith("$(", i)):
+            end = _substitution_end(text, i)
+            piece = join_lines(text[i:end], gap, _depth + 1)
+        elif ch == "#" and not double and (last.isspace() or last in ";&|()"):
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            piece = text[i:end]
+            if piece.endswith("\\") and end < n:
+                piece = piece[:-1] + " "
+        else:
+            double ^= ch == '"'
+            piece = ch
+        out.append(piece)
+        last = piece[-1:] or last
+        i = end
+    return "".join(out)
+
+
 def _substitution_body(text: str) -> str:
     """Inside of one `$(...)`, `<(...)` or backtick substitution."""
     return text[1:-1].replace("\\`", "`") if text[0] == "`" else text[2:-1]
@@ -2086,7 +2253,7 @@ def _statements(command: str, remote: bool, depth: int, out: List[str]) -> None:
         elif h.expands:
             for s, e in command_substitution_spans(body):
                 _statements(_substitution_body(body[s:e]), remote, depth + 1, out)
-    text = blank_keep_lines(command, [(h.body_start, h.end) for h in hdocs]).replace("\\\n", "  ")
+    text = join_lines(blank_keep_lines(command, [(h.body_start, h.end) for h in hdocs]))
 
     stages: List[str] = []
     cur: List[str] = []

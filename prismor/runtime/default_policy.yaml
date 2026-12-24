@@ -396,7 +396,8 @@ settings:
     score_threshold: 0.5     # drop hits below this. IP_ADDRESS regex scores 0.6
     action: observe          # observe | redact | block
     mode: observe            # observe | enforce. redact/block act only in enforce
-    mask_style: mask         # mask (•) | replace (<ENTITY>) | hash | redact ([REDACTED])
+    mask_style: mask         # mask (•) | replace (<ENTITY>) | token (<ENTITY_kbfhacjdmelg>) | hash | redact ([REDACTED])
+    custom_patterns: []      # your own identifiers: [{name: EMPLOYEE_ID, regex: 'EMP-\d{6}'}]
     max_chars: 4000          # scan at most this many characters of each field
     entities:
       - PERSON               # spaCy NER; regex fallback cannot do these three
@@ -460,6 +461,7 @@ settings:
       iban:   {trusted: warn, external: step_up, untrusted: block, unknown: warn}
       secret: {trusted: warn, external: block, untrusted: block, unknown: warn}
       file:   {external: warn, untrusted: step_up, unknown: observe}
+    handoffs: {secret: block}       # what an agent may hand a subagent
     per_domain:
       # Transactional mail / SMS / CRM vendors receive third-party emails and
       # phones by design. Sending them there is the point of the integration.
@@ -2022,7 +2024,7 @@ rules:
       # A flag counts quoted or not (`"-XPOST"` is still a method).
       # The route ends at a path boundary: another local app's `/api/vaults`
       # or `/api/sessions-export` is not one of this dashboard's routes.
-      - '(?:^|[;&|\n])(?![ \t]*(?:(?:do|then|else|time|nohup)[ \t]+)*(?:curl|wget)\b(?![^;&|\n]*\s["'']?(?-i:-[A-Za-z]*[XdFTKe]|--(?:request|data|json|form|upload-file|config|post|method|body|next)))(?!(?:[^;&|\n''"]|''[^''\n]*''|"[^"\n]*")*?(?:\s[$`]|\$\()))[^;&|\n]*(?:curl|wget|http|nc)[^;&|\n]*(?:127\.0\.0\.1|localhost)[^;&|\n]*/api/(?:policy|tool-policy|agents|sessions|pause|update|approvals|decisions|vault|allow-rules)(?![\w-])'
+      - '(?:^|[;&|\n])(?![ \t]*(?:(?:do|then|else|time|nohup)[ \t]+)*(?:curl|wget)\b(?![^;&|\n]*\s["'']?(?-i:-[A-Za-z]*[XdFTKe]|--(?:request|data|json|form|upload-file|config|post|method|body|next)))(?!(?:[^;&|\n''"]|''[^''\n]*''|"[^"\n]*")*?(?:\s[$`]|\$\()))[^;&|\n]*(?:curl|wget|http|nc)[^;&|\n]*(?:127\.0\.0\.1|localhost)[^;&|\n]*/api/(?:policy|tool-policy|agents|sessions|pause|update|approvals|decisions|vault|allow-rules|extensions|mcp-config|startup-context|unlock)(?![\w-])'
       # The same URL built by joining the path in the interpreter.
       - '/api/["'']\s*\+\s*["''](?:policy|tool-policy|decisions)\b'
       # Wrappers whose only purpose here is to disguise one of the above — a

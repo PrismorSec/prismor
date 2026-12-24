@@ -592,6 +592,24 @@ def test_pause_state_excludes_lifted_blocks_but_counts_floor_rules(tmp_path: Pat
     assert after_pause.blocking["ruleId"] == "denial-breaker"
 
 
+def test_pause_counts_only_the_pinned_rule_on_a_mixed_call(tmp_path: Path):
+    _write_policy(tmp_path, denial_breaker={"enabled": True, "consecutive": 1})
+    # The canary matches first, but only the pinned finding survives the pause.
+    pinned = {
+        "ruleId": "remote-execution", "category": "agent-control", "floorRule": True,
+        "mode": "enforce", "action": "block", "severity": "high",
+    }
+    decision = _eval(
+        tmp_path, "echo deny-canary", tool_use_id="mixed",
+        pause_state={"paused": True, "source": "local"}, extra_findings=[pinned],
+    )
+    assert decision.blocking["ruleId"] == "remote-execution"
+    state = _breaker_state(tmp_path, "sess-1")
+    assert state["total"] == 1
+    assert state["last_rules"] == ["remote-execution"]
+    assert state["tripped"] is True
+
+
 def test_rate_limit_and_mcp_limit_denials_excluded(tmp_path: Path):
     # Unit-level check on _is_breaker_countable_denial
     assert not _is_breaker_countable_denial({"ruleId": "denial-breaker", "action": "step_up"})

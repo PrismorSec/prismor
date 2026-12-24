@@ -81,14 +81,15 @@ token instead of getting a random one per start.
 |---|---|
 | `GET /` | The HTML dashboard |
 | `GET /health` | `{"status": "ok", "ts": …}` |
-| `GET /api/stats` | Aggregate stats for the KPIs / charts |
+| `GET /api/stats` | Aggregate stats for the KPIs / charts. This and the lists below answer 500 with the reason when the database cannot be read, never zeros |
 | `GET /api/sessions` | Paginated sessions (`?page&limit&sort&dir`). Each row carries `costUsd` (estimated, list prices; `null` when its model has no known price), `costKnown` (`false` when no usage is on this machine for it, not $0), `costTokens` and `costTurns`. The Sessions page shows the cost on each session's line |
 | `GET /api/findings` | Paginated findings (`?page&limit&agent&severity&category&q`) |
 | `GET /api/events` | Paginated events (`?page&limit&verdict&agent`) |
 | `GET /api/supply-chain` | Supply-chain enforcement stats |
+| `GET /api/top-mcp` | Busiest MCP servers and skills (`?days`) |
 | `GET /api/network-calls` | Destinations the recorded sessions reached, busiest first (`?days`) |
 | `GET /api/dependencies` | External dependencies used: secrets, MCP servers, skills, packages (`?days`) |
-| `GET /api/agents` | Agent registry merged with per-agent call stats |
+| `GET /api/agents` | Agent registry merged with per-agent call stats and the organization's controls (`disabled_by`, `org_mode`) |
 | `POST /api/agents/<name>` | Update per-agent controls: `{enabled?, mode?, iam_profile?, scope?}`. `scope: "device"` saves to `~/.prismor/agents.yaml`, for every project; without it, only the project the dashboard was started in |
 | `GET /api/get-started` | What the Get started page shows: each agent's switch and the suggestions (`?fresh=1` reads the sessions again) |
 | `POST /api/agents/skills` | Add (`{id}`) or remove (`{id, remove: true}`) one bundled security skill for every agent found. An edited copy is left alone |
@@ -130,8 +131,8 @@ token instead of getting a random one per start.
 
 Every request must come from the dashboard's own origin (no CORS); when the dashboard is bound off loopback it also needs the dashboard's token.
 
-Approving a call, and any change that can loosen policy, asks for your Prismor
-password. Set one with `prismor unlock --set-password`, or create it on the page
+Approving a call, turning an extension on or off, and any change that can loosen
+policy, asks for your Prismor password. Set one with `prismor unlock --set-password`, or create it on the page
 with this computer's password. It is not asked again for 30 minutes. Denying or
 tightening needs none.
 
@@ -172,6 +173,10 @@ sent anywhere and no site an old command named is contacted.
 Each one has an on/off switch. A limit only ever makes things stricter. Past
 sessions can contain an attack, so having done something before is never
 offered as a reason to allow it.
+
+The reading is kept until the dashboard restarts. If it found no sessions, or
+failed, **Check again** reads them again. On an enrolled device the
+organization's policy sets the ask and block limits, so none are offered here.
 
 **3. Give your agents security skills.** A skill is a short instruction file an
 agent reads when the situation comes up. Prismor ships these:
@@ -276,6 +281,17 @@ is read-only. To fix what it finds, run `prismor discover --fix`. Cloud agents
 
 ### Policy Control tab
 
+The precedence card lists each layer and which one governs this workspace. The
+organization policy counts only when its signature verifies and your
+organization manages this workspace, the same test the runtime uses; otherwise
+the card says why it is not in use. The Global policy (`~/.prismor/policy.yaml`)
+applies to every project on this computer. A project policy is applied after it,
+and an organization policy last.
+
+The **Rules** list shows every rule in force, custom ones included. A rule that a
+layer other than this project switched off says which one. Switching a rule here
+changes only this project's `.prismor/policy.yaml`.
+
 Shows the **effective** state, not the static file: the mode chip reflects what
 actually blocks (an explicit-selection install shows *N blocking / M total*
 with per-rule blocks/reports pills), and the YAML editor edits the project
@@ -298,8 +314,11 @@ workspace (Claude Code, Codex, Grok Build (Cursor) and others; they auto-registe
   `observe` (log only), or `enforce` (block in real time).
 - **IAM profile** — pin the agent to a least-privilege profile from `iam.yaml`.
 
-Changes are written to `.prismor/agents.yaml` and picked up by running
-agents within 30 s. The topbar also shows the **effective enforcement mode**
+The toggle and the mode apply in every project on this computer (saved in
+`~/.prismor/agents.yaml`). An IAM profile applies only to the folder the
+dashboard was started in (`.prismor/agents.yaml`). A control your organization
+set is shown and can't be changed here. Running agents pick up a change within
+30 s. The topbar also shows the **effective enforcement mode**
 (observe/enforce, merged across enterprise > project > global policy) at all
 times.
 

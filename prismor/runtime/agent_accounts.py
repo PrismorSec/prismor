@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Iterator, List
+from typing import Any, Iterator, List, Optional
 
 _ENV = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
 _T3_DRIVER = {"claude": "claudeAgent", "codex": "codex"}
@@ -27,9 +27,16 @@ def default_home(agent: str) -> Path:
     return Path.home() / f".{agent}"
 
 
+def t3_state(home: Optional[Path] = None) -> Path:
+    """T3 Code's data folder. ``home`` names another user's profile, where this
+    process's T3CODE_HOME does not apply."""
+    base = home / ".t3" if home else Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
+    return base / "userdata"
+
+
 def _t3_homes(agent: str) -> Iterator[Any]:
     """Account folders configured in T3 Code (https://github.com/pingdotgg/t3code)."""
-    state = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3") / "userdata"
+    state = t3_state()
     if agent == "codex":
         yield from sorted(state.glob("providers/codex/*/shadow"))
     try:

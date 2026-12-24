@@ -12,7 +12,11 @@ sys.path.insert(0, root)
 def _dispatch(tmp_path, command, cwd=None, pinned=True):
     env = {k: v for k, v in os.environ.items() if not k.startswith("PRISMOR_")}
     env.update(HOME=str(tmp_path), PRISMOR_HOME=str(tmp_path / "home"))
-    boot = f"import sys; sys.path.insert(0, {root!r}); from prismor.runtime.immunity_cli import main; main(sys.argv[1:])"
+    # conftest hides a developer machine's root-owned unlock anchor in this
+    # process only; the child has to hide it too.
+    boot = (f"import sys; sys.path.insert(0, {root!r}); from pathlib import Path; "
+            f"from prismor.runtime import unlock; unlock._ANCHOR_DIR = Path({str(tmp_path / 'no-anchor')!r}); "
+            "from prismor.runtime.immunity_cli import main; main(sys.argv[1:])")
     payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "s1",
                "cwd": str(cwd or tmp_path), "tool_input": {"command": command}}
     return subprocess.run(
@@ -43,13 +47,18 @@ def test_window_lifts_policy_edit_and_signs_the_lift(tmp_path, monkeypatch):
     assert lifts and lifts[0]["rules"] == ["prismor-self-edit"]
 
 
+NEVER_LIFTED = ("cat ~/.prismor/unlock.json",
+                "echo '{}' > ~/.prismor/unlock-grant.json",
+                "cat ~/.prismor/receipt_signing_key.pem",
+                "rm ~/.prismor/audit/trail.jsonl",
+                "echo '{}' > ~/.prismor/pause.json",
+                "cat ~/.prismor/hookd.key",
+                "cat ~/.prismor/pause.key")
+
+
 def test_window_never_lifts_credential_or_trail(tmp_path, monkeypatch):
     _open_window(tmp_path, monkeypatch)
-    for command in ("cat ~/.prismor/unlock.json",
-                    "echo '{}' > ~/.prismor/unlock-grant.json",
-                    "cat ~/.prismor/receipt_signing_key.pem",
-                    "rm ~/.prismor/audit/trail.jsonl",
-                    "cat ~/.prismor/pause.key"):
+    for command in NEVER_LIFTED:
         assert _dispatch(tmp_path, command).returncode == 2, command
 
 
@@ -150,3 +159,60 @@ def test_dequote_shell_heredoc_opening_line():
     from prismor.runtime.policy_engine import _dequote_shell
     assert _dequote_shell("cat <<'EOF' >x'y'\nEOF").split("\n")[0] == "cat <<'EOF' > xy"
     assert _dequote_shell("cat <<< 'a'b >x") == "cat <<< ab > x"
+
+
+# `prismor pause --hard`, signed with the unlock password, lifts the same calls.
+
+def _pause(tmp_path, monkeypatch, floor=True):
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
+    from prismor.runtime import pause, unlock
+    unlock.set_password("correct horse battery")
+    pause.set_paused(600, floor=floor, password="correct horse battery")
+    assert pause.is_paused() and not unlock.is_open(tmp_path)
+    return pause
+
+
+def test_hard_pause_lifts_self_edit_and_signs_the_lift(tmp_path, monkeypatch):
+    pause = _pause(tmp_path, monkeypatch)
+    r = _dispatch(tmp_path, EDIT)
+    assert r.returncode == 0, r.stderr
+    lifts = [x for x in _trail(tmp_path)
+             if x.get("record_type") == "approval" and x.get("status") == "hard_pause"]
+    assert lifts and lifts[0]["rules"] == ["prismor-self-edit"]
+    assert "agents can edit Prismor itself" in pause.hard_note(pause.active_state())
+
+
+def test_hard_pause_never_lifts_credential_or_trail(tmp_path, monkeypatch):
+    _pause(tmp_path, monkeypatch)
+    for command in NEVER_LIFTED:
+        assert _dispatch(tmp_path, command).returncode == 2, command
+
+
+def test_plain_pause_does_not_lift_self_edit(tmp_path, monkeypatch):
+    _pause(tmp_path, monkeypatch, floor=False)
+    assert _dispatch(tmp_path, EDIT).returncode == 2
+
+
+def test_org_that_turned_self_edit_off_beats_a_hard_pause(tmp_path, monkeypatch):
+    pause = _pause(tmp_path, monkeypatch)
+    from prismor.runtime import unlock
+    assert pause.lifts_self_edit(pause.active_state())
+    monkeypatch.setattr(unlock, "org_self_edit_disabled", lambda: True)
+    assert not pause.lifts_self_edit(pause.active_state())
+    assert pause.hard_note(pause.active_state()) == pause.HARD_NOTE
+
+
+def test_org_window_cap_ends_self_edit_in_a_hard_pause(tmp_path, monkeypatch):
+    pause = _pause(tmp_path, monkeypatch)
+    from prismor.runtime import unlock
+    start = pause._now()
+    monkeypatch.setattr(unlock, "org_max_window_seconds", lambda: 120)
+    # Also under an org pause, whose own (later) start must not restart the cap.
+    org_pause = {"source": "org", "paused": True, "state": "paused", "at": start + 10 ** 6, "until": None}
+    for org in (None, org_pause):
+        monkeypatch.setattr(pause, "org_state", lambda org=org: org)
+        monkeypatch.setattr(pause, "_now", lambda: start)
+        assert pause.lifts_self_edit(pause.active_state())
+        monkeypatch.setattr(pause, "_now", lambda: start + 130)
+        state = pause.active_state()
+        assert pause.lifts_floor(state) and not pause.lifts_self_edit(state)
