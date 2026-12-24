@@ -17,13 +17,15 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import Counter
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
+from prismor.runtime import refusals
 from prismor.runtime.inline_images import public, strip_images_deep
 from prismor.runtime.store import (
-    _absolute_time_store, _connect_ro, _relative_time_store,
-    _state_query_workspaces, get_db_path,
+    _SETTLED_PHASES, _absolute_time_store, _connect_ro, _epoch_of, _relative_time_store,
+    _state_query_workspaces, get_db_path, pct_change,
 )
 
 MAX_DAYS = 30
@@ -33,6 +35,7 @@ _LOCK = threading.Lock()
 _BUILD = threading.Lock()  # one full build at a time; never taken while holding _LOCK
 _IDX: Dict[str, Dict[str, Any]] = {}     # full, MAX_DAYS
 _RECENT: Dict[str, Dict[str, Any]] = {}  # stands in until the full one is ready
+_BLOCKS: Dict[int, Dict[str, int]] = {}  # days -> blocked calls per session, as last counted
 
 # Light rows only: no blobs kept, though the tool name is read out of one.
 _ROWS_SQL = """
@@ -72,6 +75,66 @@ def _status(findings: List[tuple]) -> str:
     if any(a == "step_up" for a, _ in acts):
         return "asked"
     return "flagged"
+
+
+def _settle(rows: List[tuple], cutoff: str) -> List[tuple]:
+    """(ws, row, findings on the call, findings on its result, result) -> `_all_rows` tuples.
+
+    Makes "blocked" mean stopped, as `store._settle_blocks` does for one session:
+    with a transcript, what it shows Prismor refused; without one, an enforced
+    match before the call. Any other match is `flagged`: the call ran."""
+    newest: Dict[str, int] = {}
+    for x in reversed(rows):  # oldest session first
+        newest[x[1][2]] = max(x[1][0], newest.get(x[1][2], 0))
+    calls, prompts, readable = refusals.read(newest)
+    asked: Dict[str, List[int]] = {p["session"]: [] for p in prompts}
+    done = set()  # calls that have a row
+    out = []
+    for wi, r, fs, on_result, res in rows:
+        status = _status(fs + on_result)
+        sid, phase, use = r[2], r[4], r[10]
+        pre = phase in ("PreToolUse", "UserPromptSubmit")
+        twin = bool(use) and use in done  # a hook installed at two scopes logs each call twice
+        if sid in readable:
+            stopped = pre and use in calls and not twin
+        else:
+            stopped = status == "blocked" and (
+                phase not in _SETTLED_PHASES or (pre and not twin and _status(fs) == "blocked"))
+        if stopped or status == "blocked":
+            status = "blocked" if stopped else "flagged"
+        if use and pre:
+            done.add(use)
+        if sid in asked and r[3] == "prompt":
+            asked[sid].append(len(out))
+        out.append((wi, r, status, fs + on_result, res))
+    missing = [c for i, c in calls.items() if i not in done]
+    for p in prompts:  # a refused prompt has no id: the prompt row nearest before the refusal
+        at = _epoch_of(p["ts"]) or 0
+        near = [i for i in asked[p["session"]] if out[i][2] != "blocked"
+                and -1 <= at - (_epoch_of(out[i][1][1]) or 0) <= 30]
+        if near:
+            i = near[0]  # newest first
+            out[i] = (*out[i][:2], "blocked", *out[i][3:])
+        else:
+            missing.append(p)
+    agents = {x[1][2]: (x[0], x[1][9]) for x in rows}
+    for c in missing:  # a timeout leaves no event, so these have no record to open
+        if c["ts"] < cutoff:
+            continue
+        wi, agent = agents[c["session"]]
+        tool = c["tool"]
+        server = _server(tool)
+        kind = "prompt" if not tool else "mcp" if server else "shell" if tool == "Bash" else "tool_result"
+        title = "Prismor's check timed out" if c["by"] == "timeout" else "Blocked by Prismor"
+        out.append((wi, (0, c["ts"], c["session"], kind, "PreToolUse" if tool else "UserPromptSubmit", tool, server,
+                         c["detail"][:300], -1, agent, c["id"]), "blocked",
+                    [("high", "runtime_policy", title, "block", "enforce", "")], None))
+    out.sort(key=lambda x: x[1][1], reverse=True)
+    return out
+
+
+def _server(tool: str) -> str:
+    return tool[5:].split("__", 1)[0] if tool.startswith("mcp__") and "__" in tool[5:] else ""
 
 
 def _new_index(recent: bool = False) -> Dict[str, Any]:
@@ -148,11 +211,11 @@ def _refresh(db, idx: Dict[str, Any]) -> bool:
                         idx["post"][pre] = (r["id"], r["ts"] or "", rn.get(r["id"], -1))
                         idx["merged"].add(r["id"])
             tool = r["tool"] or ""
-            server = tool[5:].split("__", 1)[0] if tool.startswith("mcp__") and "__" in tool[5:] else ""
+            server = _server(tool)
             # The store types every MCP call `tool_result`; call it what it is.
             etype = "mcp" if server else (r["type"] or "")
             idx["rows"].append((r["id"], r["ts"] or "", r["session_id"], etype, r["agent_event"] or "",
-                                tool, server, r["detail"] or "", rn.get(r["id"], -1), agents.get(r["session_id"]) or ""))
+                                tool, server, r["detail"] or "", rn.get(r["id"], -1), agents.get(r["session_id"]) or "", r["use_id"] or ""))
             idx["last_id"] = max(idx["last_id"], r["id"])
         if new:
             # Newest first; the id breaks ties, so both indexes give one order.
@@ -184,7 +247,8 @@ def _build_full() -> None:
 
 def warm() -> None:
     """Build the indexes ahead of the first request, the recent one first."""
-    for step in (lambda: _all_rows(1), _build_full):
+    # The last one reads the transcripts the comparison with the previous week needs.
+    for step in (lambda: _all_rows(RECENT_DAYS), _build_full, lambda: _all_rows(RECENT_DAYS * 2)):
         try:
             step()
         except Exception:
@@ -214,12 +278,60 @@ def _all_rows(days: int):
                 if r[0] in merged:
                     continue
                 res = post.get(r[0])
-                fs = fmap.get((r[2], r[8]), [])
-                if res and (r[2], res[2]) in fmap:
-                    fs = fs + fmap[(r[2], res[2])]
-                out.append((wi, r, _status(fs), fs, res))
+                out.append((wi, r, fmap.get((r[2], r[8]), []), fmap.get((r[2], res[2]), []) if res else [], res))
     out.sort(key=lambda x: x[1][1], reverse=True)
+    out = _settle(out, cutoff)  # reads transcripts, so not while holding _LOCK
+    _BLOCKS[days] = Counter(x[1][2] for x in out if x[2] == "blocked")
     return out
+
+
+def _with_previous(days: int) -> Tuple[List[tuple], Optional[int]]:
+    """The window's rows, and how many calls were blocked in the same number of days
+    before it: None while the full index is being built, or when it is too short."""
+    if days * 2 > MAX_DAYS or not all(str(get_db_path(ws)) in _IDX for ws in _state_query_workspaces()):
+        return _all_rows(days), None
+    wide, edge = _all_rows(days * 2), _cutoff(days)
+    rows = [x for x in wide if x[1][1] >= edge]
+    _BLOCKS[days] = Counter(x[1][2] for x in rows if x[2] == "blocked")
+    return rows, sum(x[2] == "blocked" for x in wide[len(rows):])
+
+
+def _blocks(rows: List[tuple], prev: Optional[int]) -> Dict[str, Any]:
+    """What the Overview and Sessions cards say about blocked calls."""
+    rows = [x for x in rows if x[2] == "blocked"]
+    last: Dict[str, tuple] = {}
+    for x in rows:
+        last.setdefault(x[1][2], x[1])  # newest first
+    return {"total": len(rows), "change": pct_change(len(rows), prev),
+            "agents": [{"agent": a or "unknown", "blocked": n}
+                       for a, n in Counter(x[1][9] for x in rows).most_common(10)],
+            "sessions": [{"sessionId": sid, "agent": last[sid][9] or "unknown", "blocked": n,
+                          "lastSeen": _relative_time_store(last[sid][1]),
+                          "lastSeenAbs": _absolute_time_store(last[sid][1])}
+                         for sid, n in Counter(x[1][2] for x in rows).most_common(10)]}
+
+
+def blocked_by_session(days: int) -> Optional[Dict[str, int]]:
+    """Blocked calls per session as last counted; None before the first count. Never waits."""
+    return _BLOCKS.get(max(1, min(days or MAX_DAYS, MAX_DAYS)))
+
+
+def stops(days: int, limit: int = 100) -> Dict[str, Any]:
+    """The newest blocked calls, for the "Stopped by Prismor" card: the same rows Logs lists."""
+    from prismor.runtime import devlog
+    days = max(1, min(days or RECENT_DAYS, MAX_DAYS))
+    rows = [x for x in _all_rows(days) if x[2] == "blocked"]
+    calls, prompts, readable = refusals.read({x[1][2]: x[1][0] for x in reversed(rows)})
+    why = {**{c["ts"]: c for c in prompts}, **calls}
+    out = []
+    for _, r, _s, fs, _res in rows[:limit]:
+        real = why.get(r[10]) or why.get(r[1]) or {}
+        out.append({"ts": r[1], "tool": r[5] or r[3], "detail": real.get("detail") or r[7], "sessionId": r[2],
+                    "by": real.get("by") or "prismor", "error": real.get("error") or next(
+                        (f[2] for f in fs if f[3] == "block"), fs[0][2] if fs else "Blocked by Prismor")})
+    return {"stops": devlog._redact(out), "stopsDays": days, "stopsTotal": len(rows),
+            # No transcript: if Prismor was paused at the time, the call ran.
+            "stopsUnsure": sum(x[1][2] not in readable for x in rows)}
 
 
 def _tool_label(r) -> str:
@@ -269,7 +381,8 @@ def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: in
     days = max(1, min(days or 7, MAX_DAYS))
     bucket_hours = max(0, min(bucket_hours or 0, 24))
     limit = max(1, min(limit, 200))
-    rows = _all_rows(days)
+    rows, prev = _with_previous(days) if fit else (_all_rows(days), None)
+    blocks = _blocks(rows, prev) if fit else None
     want = {k: set(v for v in (filters.get(k) or "").split(",") if v) for k in _FACETS}
     q = (filters.get("q") or "").strip().lower()
 
@@ -309,7 +422,8 @@ def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: in
         n = max(1, days * 24 // bucket_hours)
         step = timedelta(hours=bucket_hours)
         floor = now.replace(minute=0, second=0, microsecond=0)
-        start = floor.replace(hour=floor.hour - floor.hour % bucket_hours) - step * (n - 1)
+        start = floor.replace(hour=floor.hour - floor.hour % bucket_hours) - step * n
+        n += 1  # both ends are part bars; without this the oldest hours fell off the chart
     else:
         n = 24 if hourly else days
         step = timedelta(hours=1) if hourly else timedelta(days=1)
@@ -340,13 +454,14 @@ def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: in
     for wi, r, status, fs, res in hits[(page - 1) * limit: page * limit]:
         items.append({
             "post": f"{wi}:{res[0]}" if res else "", "ms": _ms(r[1], res[1]) if res else None,
-            "id": f"{wi}:{r[0]}", "ts": r[1], "rel": _relative_time_store(r[1]), "abs": _absolute_time_store(r[1]),
+            "id": f"{wi}:{r[0]}" if r[0] else "", "ts": r[1], "rel": _relative_time_store(r[1]), "abs": _absolute_time_store(r[1]),
             "session": r[2], "type": r[3], "event": r[4], "tool": _tool_label(r), "server": r[6],
             "detail": r[7], "agent": r[9], "status": status,
             "findings": [{"severity": f[0], "category": f[1], "title": f[2], "action": f[3], "mode": f[4], "rule": f[5]} for f in fs[:3]],
         })
     return {"items": items, "total": len(hits), "page": page, "pages": pages, "limit": limit,
-            "days": days, "hourly": hourly, "bucketHours": bucket_hours, "fitSeconds": fit_seconds, "stats": stats, "histogram": buckets, "facets": facets}
+            "days": days, "hourly": hourly, "bucketHours": bucket_hours, "fitSeconds": fit_seconds, "stats": stats, "histogram": buckets, "facets": facets,
+            **({"blocks": blocks} if fit else {})}
 
 
 def _ms(a: str, b: str):
@@ -413,9 +528,16 @@ def get_log_event(ident: str, post: str = "") -> Dict[str, Any]:
                 findings += [{**f, "on": "result"} for f in pf]
                 result = {"ts": pe["ts"], "abs": _absolute_time_store(pe["ts"] or ""), "event": pe["agent_event"],
                           "ms": _ms(e["ts"], pe["ts"]), "raw": praw, "images": pimages}
+        hook = (raw.get("metadata") or {}) if isinstance(raw, dict) else {}
+        use = str((hook.get("raw") or {}).get("tool_use_id") or "") if isinstance(hook.get("raw"), dict) else ""
+        on_call, on_result = ([(f["severity"], f["category"], f["title"], f["action"], f["mode"], f["rule"])
+                               for f in findings if (f.get("on") == "result") is late] for late in (False, True))
+        row = (eid, e["ts"] or "", e["session_id"], e["type"], e["agent_event"] or "", "", "", "", 0, "", use)
+        status = next(x[2] for x in _settle([(wi, row, on_call, on_result, None)], "~") if x[1][0] == eid)
+        stopped = refusals.read({e["session_id"]: eid})[0].get(use) or {}
         return {"id": ident, "session": e["session_id"], "ts": e["ts"], "abs": _absolute_time_store(e["ts"] or ""),
                 "type": e["type"], "event": e["agent_event"],
-                "status": _status([(0, 0, 0, f["action"], f["mode"]) for f in findings]),
+                "status": status, "refusal": stopped.get("error") or "",
                 "findings": findings, "raw": raw, "images": images, "result": result}
     finally:
         conn.close()

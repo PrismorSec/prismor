@@ -56,7 +56,7 @@ def test_result_folds_into_its_call(monkeypatch, tmp_path):
             ev(3, "PostToolUse", "Bash", '"b"'), ev(4, "PostToolUse", "Bash", '"a"'),
             ev(5, "PreToolUse", "Read", "null"), ev(6, "PostToolUse", "Read", "null")]
     c.executemany("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
-    # A finding on the result of call "b" (event index 2) blocks that call's row.
+    # A finding on the result of call "b" (event index 2) marks that call's row. It ran, so it was not blocked.
     c.execute("INSERT INTO findings VALUES ('f','s',2,'HIGH','x','t','', '{\"action\": \"block\", \"mode\": \"enforce\"}')")
     c.commit(); c.close()
     monkeypatch.setattr(logs, "_IDX", {})
@@ -67,13 +67,13 @@ def test_result_folds_into_its_call(monkeypatch, tmp_path):
     by = {i["id"]: i for i in d["items"]}
     assert set(by) == {"0:1", "0:2", "0:5"}
     assert by["0:1"]["post"] == "0:4" and by["0:2"]["post"] == "0:3" and by["0:5"]["post"] == "0:6"
-    assert by["0:2"]["status"] == "blocked" and by["0:1"]["status"] == "allowed"
+    assert by["0:2"]["status"] == "flagged" and by["0:1"]["status"] == "allowed"
 
 
 def test_bucket_hours_gives_finer_histogram(monkeypatch, tmp_path):
     monkeypatch.setattr(logs, "_all_rows", lambda days: [])
     d = logs.query_logs({}, days=7, bucket_hours=6)
-    assert len(d["histogram"]) == 28 and d["bucketHours"] == 6 and not d["hourly"]
+    assert len(d["histogram"]) == 29 and d["bucketHours"] == 6 and not d["hourly"]
     assert len(logs.query_logs({}, days=7)["histogram"]) == 7
 
 
@@ -120,7 +120,7 @@ def test_fit_leaves_activity_spread_over_the_window_alone(monkeypatch):
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(logs, "_all_rows", lambda days: _rows_at([now - timedelta(hours=9 * i) for i in range(12)]))
     d = logs.query_logs({}, days=7, bucket_hours=3, fit=True)
-    assert d["fitSeconds"] == 0 and len(d["histogram"]) == 56
+    assert d["fitSeconds"] == 0 and len(d["histogram"]) == 57
 
 
 def test_fit_is_off_unless_asked_for(monkeypatch):

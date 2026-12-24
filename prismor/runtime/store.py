@@ -2015,6 +2015,11 @@ def get_hook_latency_ms(limit: int = 5000) -> List[int]:
     return samples
 
 
+def pct_change(current: int, prior: Optional[int]) -> Optional[float]:
+    """None when there is nothing to compare with: 0% would say "no change"."""
+    return round((current - prior) / prior * 100, 1) if prior else None
+
+
 def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
     """Query all registered workspace DBs and return dashboard-shaped data.
 
@@ -2316,11 +2321,6 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             conn.close()
 
     # ── Deltas ────────────────────────────────────────────────────────────────
-    def _pct_delta(current: int, prior: int) -> float:
-        if prior == 0:
-            return 0.0
-        return round((current - prior) / prior * 100, 1)
-
     # ── Block rate timeseries — fill 30-day window ────────────────────────────
     today = datetime.now(timezone.utc).date()
     timeseries: List[Dict[str, Any]] = []
@@ -2372,9 +2372,9 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             "toolCallsInspected24h": tool_calls_24h,
             "dangerousCommandsPrevented24h": dangerous_prevented_24h,
             "deltas": {
-                "threats": _pct_delta(sum(threats_out.values()), threats_prev_acc[0]),
-                "tools": _pct_delta(tool_calls_24h, tool_calls_prev),
-                "dangerous": _pct_delta(dangerous_prevented_24h, dangerous_prev),
+                "threats": pct_change(sum(threats_out.values()), threats_prev_acc[0]),
+                "tools": pct_change(tool_calls_24h, tool_calls_prev),
+                "dangerous": pct_change(dangerous_prevented_24h, dangerous_prev),
             },
         },
         "threatsByCategory": threats_out,
@@ -2534,7 +2534,7 @@ def get_sessions_page(
     needle = (search or "").strip().lower()
     rows = [
         r for r in rows
-        if (not agent or r["agent"] == agent)
+        if (not agent or agent in (r["agent"], r["agentName"]))
         and (not workspace or r["workspace"] == workspace)
         and (findings != "with" or r["findingsCount"] > 0)
         and (findings != "clean" or r["findingsCount"] == 0)
@@ -2554,6 +2554,7 @@ def get_sessions_page(
 
     rows.sort(key=lambda x: x["_sortRaw"], reverse=reverse)
     total = len(rows)
+    findings_total = sum(r["findingsCount"] for r in rows)
     limit = max(1, min(limit, 200))
     pages = max(1, (total + limit - 1) // limit)
     page = max(1, min(page, pages))
@@ -2573,6 +2574,7 @@ def get_sessions_page(
         "pages": pages,
         "limit": limit,
         "facets": facets,
+        "findingsTotal": findings_total,
         "hiddenMcpHandshakes": hidden_mcp_handshakes,
     }
 

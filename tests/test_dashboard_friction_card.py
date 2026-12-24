@@ -15,7 +15,7 @@ const out = {}, els = { frictionOut: out, stopsOut: {}, stopsNote: {} };
 global.extWhen = String;
 global.window = global; global.safe = String; global.windowDays = () => 7;
 global.document = { getElementById: id => els[id] };
-const late = Object.assign(new Error('took too long'), { name: 'AbortError' }), data = { sessions: 2, patterns: [
+const late = Object.assign(new Error('took too long'), { name: 'AbortError' }), data = { sessions: 2, stopsDays: 7, patterns: [
   { command: 'npm test', sessions: 2, failures: 3, error: 'no module', agentsMd: '- x' }] };
 const run = async (...answers) => {
   let n = 0; out.innerHTML = '';
@@ -26,8 +26,8 @@ const run = async (...answers) => {
   assert.equal(await run(new Error('HTTP 500')), 1); assert.match(els.stopsOut.innerHTML, /HTTP 500/);
   assert.equal(await run(data), 1); assert.match(out.innerHTML, /npm test/);
   assert.match(els.stopsOut.innerHTML, /No rule or guard stopped a call/);
-  await run({ ...data, stopsUnread: 3 });
-  assert.match(els.stopsOut.innerHTML, /in the sessions Prismor could read.*3 of these sessions left no transcript/s);
+  await run({ ...data, stopsUnsure: 3 });
+  assert.match(els.stopsOut.innerHTML, /3 of these come from Prismor.s own record/);
   const stop = (by, detail) => ({ by, detail, tool: 'Bash', ts: 't', sessionId: 's1', error: 'PreToolUse:Bash hook error: [command hook 1]: Prismor blocked this action: r' });
   await run({ ...data, stopsTotal: 2, stops: [stop('prismor', 'rm x'), stop('timeout', 'slow y')] });
   assert.match(els.stopsOut.innerHTML, /rm x.*">Prismor blocked this action: r<.*1 more refused.*slow y/s);
