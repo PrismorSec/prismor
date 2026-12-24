@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+- **MCP servers added in T3 Code are in the inventory:** `prismor discover`, `prismor extensions` and the device report read them from T3 Code's settings, including servers set for one project. `prismor mcp-gateway install --all` leaves that file alone.
+- **Repository files that run commands by themselves are listed for review.** `prismor extensions list` shows the commands in `t3.json`, `.vscode/tasks.json` and dev container files that start without anyone typing them, and asks again when their text or a script they name changes. Prismor reports them; it cannot stop an editor from running them. See [Extension Ledger](docs/extensions.md#repository-files-that-run-commands).
+
 ### Changed
 - **`prismor explain` with no arguments shows the last call Prismor blocked,** with the command and the reason. It also works for calls the env guard stopped; naming their session used to fail with "has no event -1".
 - **The env guard says when it is guessing.** If a command names no env file but has a part Prismor can't read ahead of time, such as `$(cat files.txt)`, the message now names that part and how to rewrite it. Before, it said the command "sends the contents" of `.env`. What gets blocked is the same.
