@@ -4001,7 +4001,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 
 <div id="page-extensions" class="page">
   <div class="section"><h2><svg class="icon sec-ico"><use href="#i-puzzle"/></svg>Extensions</h2><div class="rule"></div>
-    <span class="hint">Skills, MCP servers, plugins and hooks installed here. Flagged again if their files change.</span>
+    <span class="hint">Skills, MCP servers, plugins and hooks installed here, and repo files that run commands. Flagged again if their files change.</span>
   </div>
   <div class="ext-views ext-kinds" id="extKinds"></div>
   <div id="mcpPane" style="display:none">
@@ -6562,7 +6562,7 @@ function renderExtensions() {
     .map(([k, l, n]) => '<button class="ext-view' + (_extView === k ? ' on' : '') + '" onclick="_extView=\'' + k + '\';renderExtensions()">' + l + '<small>' + n + '</small></button>').join('');
   const agentPick = _extView === 'agents' ? '' : '<select class="fsel" style="margin-right:6px" onchange="_extAgent=this.value;renderExtensions()"><option value="">All agents</option>' +
     (d.agents || []).filter(a => a.agent !== 'any').map(a => '<option value="' + safeAttr(a.agent) + '"' + (_extAgent === a.agent ? ' selected' : '') + '>' + safe(a.agent) + '</option>').join('') + '</select>';
-  const filters = [['review','Needs review (' + review + ')'],['all','All'],['never_used','Never used (' + idle + ')'],['remote_instructions','Reads remote instructions'],['runs_code','Runs code'],['network','Talks to the network']];
+  const filters = [['review','Needs review (' + review + ')'],['all','All'],['never_used','Never used (' + idle + ')'],['remote_instructions','Reads remote instructions'],['runs_code','Runs code'],['network','Talks to the network'],['command','Repo commands']];
   document.getElementById('extFilters').innerHTML = agentPick + (_extView !== 'installed' ? '' : filters.map(([k, l]) =>
     '<button class="ext-filter' + (_extFilter === k ? ' on' : '') + '" onclick="_extFilter=\'' + k + '\';renderExtensions()">' + safe(l) + '</button>').join(''));
   if (_extView !== 'installed') {
@@ -6572,7 +6572,7 @@ function renderExtensions() {
   const rows = d.rows.filter(r => !_extAgent || (r.agents || ['any']).some(x => x === _extAgent || x === 'any')).filter(r => _extFilter === 'all' ? true
     : _extFilter === 'never_used' ? r.never_used
     : _extFilter === 'review' ? r.needs_review
-    : ['skill','plugin','hook','mcp'].includes(_extFilter) ? r.kind === _extFilter
+    : ['skill','plugin','hook','mcp','command'].includes(_extFilter) ? r.kind === _extFilter
     : (r.capabilities || []).includes(_extFilter))
     .sort((a, b) => (b.needs_review - a.needs_review) || a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
   const pg = clientPage('extListPager', rows, 50, renderExtensions, [_extAgent, _extFilter, rows.length].join('|'));
@@ -6673,7 +6673,7 @@ function extItems(kind) {
   }).sort((a, b) => b.sessions - a.sessions || b.calls - a.calls || a.name.localeCompare(b.name));
 }
 function extItemById(id) {
-  for (const [k] of EXT_KINDS) {
+  for (const [k] of [...EXT_KINDS, ['command']]) {  // repo commands have no usage, so no tab
     const it = extItems(k).find(x => x.id === id || x.ledger.some(r => r.id === id));
     if (it) return it;
   }

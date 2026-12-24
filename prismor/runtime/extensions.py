@@ -15,6 +15,8 @@ the questions around it, for every kind at once:
   PreToolUse) or nobody we saw ("out-of-band": a human, a script, another tool).
 * **what can it do** - static capabilities: runs code, declares hooks, names
   remote hosts, tells the agent to go read remote instructions.
+* **what runs by itself** - commands a repository's own files start when a folder
+  is opened, a dev container starts or a worktree is made (``repo_commands``).
 * **what did it cause** - which sessions invoked it, which remote documents
   those sessions then fetched, and whether those documents changed since.
 
@@ -44,7 +46,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
-from prismor.runtime import safe_git
+from prismor.runtime import repo_commands, safe_git
 
 __all__ = [
     "discover_extensions", "sync", "approve", "session_notice", "registry_changed",
@@ -193,7 +195,8 @@ def _registry_files(workspace: Path) -> List[Path]:
            # not ~/.claude.json: Claude rewrites it every session. SessionStart
            # always syncs, and an agent-run `mcp add` forces one (note_install_command).
            workspace / ".mcp.json",
-           home / ".codex" / "config.toml", home / ".gemini" / "settings.json"]
+           home / ".codex" / "config.toml", home / ".gemini" / "settings.json", _t3_settings()]
+    out += [p for p, _, _ in repo_commands.files(workspace)]
     out += _claude_settings_files(workspace)
     # goose, OpenHands, Hermes, OpenClaw: their configs, plugin and skill folders.
     out += [_goose_config_path(), _openhands_mcp_path(), workspace / ".openhands" / "hooks.json",
@@ -280,6 +283,11 @@ def _openclaw_config() -> Dict[str, Any]:
 
 def _goose_config_path() -> Path:
     return Path(os.environ.get("GOOSE_CONFIG_DIR") or Path.home() / ".config" / "goose") / "config.yaml"
+
+
+def _t3_settings() -> Path:
+    from prismor.runtime.agent_accounts import t3_state
+    return t3_state() / "settings.json"
 
 
 def _openhands_mcp_path() -> Path:
@@ -620,6 +628,12 @@ def _mcp_rows(workspace: Path) -> List[Dict[str, Any]]:
     oh = _openhands_mcp_path()
     if oh.is_file():
         _walk(_read_json(oh), str(oh))
+    # T3 Code gives its own servers to every agent it runs.
+    from prismor.runtime.scanner import parse_config
+    for entry in parse_config(_t3_settings(), agent="t3code"):
+        _walk({"mcpServers": {entry["name"]: entry["config"]}}, str(_t3_settings()))
+        if entry["project"]:
+            rows[-1]["id"] += f"@{entry['project']}"  # a project can reuse a name
     # goose calls MCP servers "extensions" in its YAML config.
     for name, spec in (_yaml(_goose_config_path()).get("extensions") or {}).items():
         if isinstance(spec, dict) and spec.get("type") in ("stdio", "sse", "streamable_http"):
@@ -644,6 +658,18 @@ def _mcp_rows(workspace: Path) -> List[Dict[str, Any]]:
     return list(dedup.values())
 
 
+def _command_rows(workspace: Path) -> List[Dict[str, Any]]:
+    """Repository files that run commands by themselves, one row per file."""
+    return [{
+        "id": f"command:{e['path']}", "kind": "command", "name": e["name"], "path": str(e["path"]),
+        "sha256": _sha(e["content"]), "origin": None, "capabilities": ["runs_code"],
+        "hosts": _hosts("\n".join(text for _, text in e["commands"] or ())),
+        # For the person who reviews it; never sent to the console or the model.
+        "commands": [list(c) for c in e["commands"] or ()],
+        "command": "\n".join(f"{when}: {text}" for when, text in e["commands"] or ()),
+    } for e in repo_commands.discover(workspace)]
+
+
 # Where an extension lives says which agent loads it. `.agents/` is the shared
 # convention several agents read, so it counts for all of them ("any").
 _AGENT_DIRS = ((".claude", "claude"), (".codex", "codex"), (".gemini", "gemini"), (".cursor", "cursor"),
@@ -661,7 +687,8 @@ def _agents_for(path: str) -> List[str]:
 
 
 def discover_extensions(workspace: Path) -> List[Dict[str, Any]]:
-    """Every skill, plugin, third-party hook and MCP server this workspace's agents load."""
+    """Every skill, plugin, third-party hook and MCP server this workspace's agents
+    load, and the workspace files that run commands by themselves."""
     plugins = _plugins()
     codex_plugins = _codex_plugins()
     rows = list(plugins) + codex_plugins + _hermes_plugins() + _openclaw_plugins() + _skill_rows(workspace, plugins + codex_plugins)
@@ -671,7 +698,7 @@ def discover_extensions(workspace: Path) -> List[Dict[str, Any]]:
             # Prismor's shim, so checking it would hide every wrapped hook.
             if not _is_own(_unwrap(h["command"])):
                 rows.append(_hook_row(source, event, h["command"], plugin))
-    rows += _mcp_rows(workspace)
+    rows += _mcp_rows(workspace) + _command_rows(workspace)
     dedup: Dict[str, Dict[str, Any]] = {}
     for r in rows:
         r["agents"] = _agents_for(str(r.get("path") or ""))
@@ -1363,6 +1390,9 @@ def set_enabled(workspace: Path, ref: str, enabled: bool) -> Dict[str, Any]:
     if row is None:
         raise ValueError(f"no extension {ref!r}")
     kind = row["kind"]
+    if kind == "command":
+        raise ValueError("an editor, dev container or T3 Code runs these commands, so Prismor cannot turn "
+                         f"them off. Edit {row['path']} instead.")
     if kind == "plugin" and row.get("agent") == "codex":
         _set_codex_plugin(str(row["name"]), enabled)
     elif kind == "plugin" and row.get("agent") == "hermes":
@@ -1695,9 +1725,9 @@ def _usage(rows: List[Dict[str, Any]], sessions: Dict[str, Any]) -> Dict[str, An
     sess_out.sort(key=lambda x: str(x["ts"] or ""), reverse=True)
     agents: Dict[str, Dict[str, Any]] = {}
     for r in rows:
-        # Hooks run whether or not anything uses them, so "never used" is about
+        # Hooks and repo commands run whether or not anything uses them, so "never used" is about
         # what an agent chooses to load: skills, plugins, MCP servers.
-        r["never_used"] = r["kind"] != "hook" and not r["used_in"]
+        r["never_used"] = r["kind"] not in ("hook", "command") and not r["used_in"]
         for a in r.get("agents") or ["any"]:
             agg = agents.setdefault(a, {"agent": a, "installed": 0, "used": 0, "never_used": 0, "review": 0,
                                         "sessions": 0, "unreviewed_sessions": 0})
@@ -1769,11 +1799,11 @@ def send_report(workspace: Path, *, timeout: int = 5, force: bool = False) -> bo
 
 def format_rows(rows: List[Dict[str, Any]]) -> str:
     if not rows:
-        return "No extensions found (looked at plugin registries, settings hooks, skills dirs and MCP configs)."
+        return "No extensions found (looked at plugin registries, settings hooks, skills dirs, MCP configs and repo files that run commands)."
     badge = {"new": "NEW", "changed": "CHANGED", "approved": "ok", "unchanged": "seen"}
     lines = [f"{len(rows)} extension(s):", ""]
     for r in sorted(rows, key=lambda r: (r["kind"], r["name"])):
-        lines.append(f"  [{badge.get(r['status'], r['status']):>7}] {r['kind']:<6} {r['name']}")
+        lines.append(f"  [{badge.get(r['status'], r['status']):>7}] {r['kind']:<7} {r['name']}")
         lines.append(f"            id: {r['id']}")
         if r.get("origin"):
             lines.append(f"            origin: {r['origin']}")
@@ -1782,6 +1812,9 @@ def format_rows(rows: List[Dict[str, Any]]) -> str:
             lines.append(f"            installed by: {by if isinstance(by, str) else 'session ' + by.get('session', '?')}")
         if r["capabilities"]:
             lines.append(f"            can: {', '.join(r['capabilities'])}")
+        # json.dumps: a control character in the file must not hide text from the reviewer.
+        for when, text in r.get("commands") or ():
+            lines.append(f"            {when}: {json.dumps(text)}")
         if r["hosts"]:
             lines.append(f"            hosts: {', '.join(r['hosts'][:6])}")
     lines += ["", "prismor extensions why <id>       # origin, sessions that used it, documents it caused to be fetched",

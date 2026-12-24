@@ -415,12 +415,55 @@ def discover_configs(
 
 # ── Config parsing ──────────────────────────────────────────────────────────
 
+def is_t3_settings(path: Path) -> bool:
+    """T3 Code's settings.json, in its default folder or a T3CODE_HOME one."""
+    return Path(path).name == "settings.json" and Path(path).parent.name == "userdata"
+
+
+def t3_mcp_servers(data: Dict[str, Any]) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """(name, project id or "", entry) for the servers T3 Code hands to its agents.
+
+    T3 saves ``{"enabled", "transport": {"type", "command", "args", "env": [{"name",
+    "value"}]}}`` and also accepts the plain mcpServers shape. Entries come back in
+    the plain shape. A project's entry without a transport only switches a server
+    on or off, so it declares nothing.
+    """
+    def named(values: Any) -> Any:
+        if not isinstance(values, list):
+            return values
+        return {str(v["name"]): str(v.get("value") or "") for v in values if isinstance(v, dict) and v.get("name")}
+
+    blocks = [("", data.get("mcpServers"))]
+    projects = data.get("projectSettingsOverrides")
+    for project, settings in projects.items() if isinstance(projects, dict) else ():
+        blocks.append((str(project), settings.get("mcpServers") if isinstance(settings, dict) else None))
+    out = []
+    for project, block in blocks:
+        for name, cfg in block.items() if isinstance(block, dict) else ():
+            if not isinstance(cfg, dict):
+                continue
+            wire = cfg.get("transport")
+            entry = {**cfg, **wire} if isinstance(wire, dict) else dict(cfg)
+            entry.pop("transport", None)
+            for key in ("env", "headers"):
+                if key in entry:
+                    entry[key] = named(entry[key])
+            if not entry.get("url") and entry.get("serverUrl"):
+                entry["url"] = entry["serverUrl"]
+            if entry.get("command") or entry.get("url"):
+                out.append((str(name), project, entry))
+    return out
+
+
 def _extract_mcp_servers(data: Dict[str, Any], agent: str) -> List[Dict[str, Any]]:
     """Extract MCP server entries from a parsed config.
 
     Returns a list of dicts, each with at least {name, raw} where raw is the
     full server config object as a string for pattern matching.
     """
+    if agent == "t3code":
+        return [{"name": name, "config": cfg, "raw": json.dumps(cfg, indent=2), "project": project}
+                for name, project, cfg in t3_mcp_servers(data)]
     servers: List[Dict[str, Any]] = []
 
     # Claude Code: {"mcpServers": {"name": {...}}}
@@ -500,7 +543,7 @@ def parse_config(config_path: Path, agent: Optional[str] = None, *,
             text = decode_bytes(config_path.read_bytes())
             if config_path.suffix == ".toml":
                 data = tomllib.loads(text)
-            elif config_path.suffix == ".jsonc" or agent == "opencode":
+            elif config_path.suffix == ".jsonc" or agent in ("opencode", "t3code"):
                 data = loads_jsonc(text)
             else:
                 data = json.loads(text)

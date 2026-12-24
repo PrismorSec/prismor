@@ -19,7 +19,7 @@ answered per entry:
 
 ```bash
 prismor extensions list                 # everything, exit 1 if anything is NEW or CHANGED
-prismor extensions list --kind hook     # skill | plugin | hook | mcp
+prismor extensions list --kind hook     # skill | plugin | hook | mcp | command
 prismor extensions why vendor-ai       # the chain for one extension
 prismor extensions approve <id>         # accept after review
 ```
@@ -36,9 +36,33 @@ prismor extensions approve <id>         # accept after review
 The first sync on a machine records what is already there as the baseline.
 After that, every new or changed extension is written once to the [signed audit trail](audit-trail.md) as a `record_type: "extension"` record. A changed one, or a new one that runs code, declares hooks, uses the network or gives remote instructions, is named to the agent at session start until a human approves it, with `prismor extensions approve` or in the console. The command asks for your Prismor password when one is set, and refuses to run under an agent when none is.
 
+## Repository files that run commands
+
+Some files in a repository run commands without anyone typing them. Prismor
+lists each such file as kind `command`, with only the commands that start by
+themselves:
+
+| File | Commands listed |
+|---|---|
+| `t3.json` (T3 Code) | `worktreeLayout.create` and `remove`, and scripts with `runOnWorktreeCreate` or `runOnSettle` |
+| `.vscode/tasks.json` | Tasks with `"runOn": "folderOpen"`, the tasks they depend on, and their per-system variants |
+| `.devcontainer/devcontainer.json`, `.devcontainer.json`, `.devcontainer/*/devcontainer.json` | `initializeCommand` (runs on your machine) and the container's create, start and attach commands |
+
+`prismor extensions list` and `why` print the exact commands. Approving a file
+approves that text and the workspace scripts it names; a change to either asks
+again. A file that cannot be parsed is listed as unread instead of skipped. The
+command text stays on the machine: the notice to the agent and the report to
+the console carry only the file's path.
+
+Limits: your editor, dev container or T3 Code runs these commands, so Prismor
+reports them and cannot stop them or turn them off. Scripts called by a named
+script are not followed, and `.code-workspace` files are not read. Entries are
+kept per path, so a new worktree shows its files as new. The console does not
+show this kind yet.
+
 ## Turning an extension off
 
-Every plugin, skill, MCP server and third-party hook has an **On** switch in the
+Every plugin, skill, MCP server and third-party hook (not a repository file) has an **On** switch in the
 dashboard (Extensions, on each kind's tab and on the extension's own page).
 Each kind is switched off where it can really be switched off:
 
