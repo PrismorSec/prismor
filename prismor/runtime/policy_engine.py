@@ -4976,7 +4976,8 @@ class PolicyEngine:
             seen = set()
         root = self._script_root(event)
         raw_paths = _extract_invoked_scripts(command)
-        if not raw_paths:
+        runs_git = "git" in command
+        if not raw_paths and not runs_git:
             return findings
         # The basename spelling would repeat every cd.
         dirs, dirs_truncated = _possible_dirs(_strip_basename_copy(command), *(starts or [str(root)]))
@@ -4984,6 +4985,12 @@ class PolicyEngine:
         as_typed = str(event.get("command") or "")
         found = [[(raw_path, *hit) for hit in self._resolve_scripts_in_workspace(raw_path, dirs, root).items()]
                  for raw_path in raw_paths]
+        # `git push` names no script and runs one: the repository's pre-push hook.
+        hooks = (hooks_run_by(_unwrap_command_segments(command), command, dirs, str(root))
+                 if runs_git and root is not None else [])
+        hook_labels = {hook.path: hook.label for hook in hooks}
+        if not raw_paths and not hooks:
+            return findings
         subject_dict = subject.as_dict() if subject is not None else None
         # Lines to look at again from the folder the script is really in.
         again: List[Tuple[Dict[str, Any], str, List[str], set]] = []
@@ -4993,11 +5000,12 @@ class PolicyEngine:
 
         if dirs_truncated:
             findings.append(not_inspected(
-                raw_paths[0], "the command changes directory too many times to check every "
+                raw_paths[0] if raw_paths else hooks[0].label, "the command changes directory too many times to check every "
                 "file this could be", len(raw_paths) * _MAX_DIRS))
         # Each script's likeliest file before anyone's second guess, so guesses
         # for one script can't use up the shared limit before the next is read.
         ordered = [pair for tier in zip_longest(*found) for pair in tier if pair]
+        ordered += [(hook.label, Path(hook.path), [hook.top]) for hook in hooks]
         for n, (raw_path, real, bases) in enumerate(ordered):
             key = str(real)
             if key in seen:
@@ -5029,6 +5037,7 @@ class PolicyEngine:
                 rel = os.path.relpath(str(real), os.path.realpath(str(root)))
             except ValueError:
                 rel = str(real)
+            rel = hook_labels.get(key, rel)
 
             # One finding per rule per script: a loop that repeats a risky line
             # shouldn't produce fifty identical findings. A mention that can't
@@ -6338,6 +6347,7 @@ def _join_shell_lines(cmd: str) -> str:
 # as its basename. Only the word in command position is rewritten, so an
 # argument path (`rm /etc/passwd`) stays intact for the path rules.
 # Derived from exec_targets.COMMAND_WRAPPERS so wrapper lists stay in sync.
+from prismor.runtime.git_hooks import hooks_run_by
 from prismor.runtime.py_prose import blank_prose, runs_as_python
 from prismor.runtime.exec_targets import (
     build_lead_wrapper_pattern as _build_lead_wrapper_pattern,
