@@ -131,8 +131,8 @@ token instead of getting a random one per start.
 
 Every request must come from the dashboard's own origin (no CORS); when the dashboard is bound off loopback it also needs the dashboard's token.
 
-Approving a call, and any change that can loosen policy, asks for your Prismor
-password. Set one with `prismor unlock --set-password`, or create it on the page
+Approving a call, turning an extension on or off, and any change that can loosen
+policy, asks for your Prismor password. Set one with `prismor unlock --set-password`, or create it on the page
 with this computer's password. It is not asked again for 30 minutes. Denying or
 tightening needs none.
 

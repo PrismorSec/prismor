@@ -1622,6 +1622,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             try:
                 body = json.loads(self.rfile.read(length)) if length else {}
+                if self._person_refused(body):
+                    return
                 from prismor.runtime.extensions import set_enabled
                 ws_str = body.get("workspace")
                 workspace = Path(ws_str) if ws_str else (_SERVER_WORKSPACE or Path.cwd())
