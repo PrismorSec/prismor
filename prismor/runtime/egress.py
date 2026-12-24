@@ -684,32 +684,18 @@ _CODE_RUNNER_RE = re.compile(
     r"podman|kubectl|nsenter|chroot|timeout|gtimeout|nice|nohup|watch|parallel|awk|gawk|"
     r"make|npx|uvx|env|sudo|doas|command|time|script|expect|unbuffer)$"
 )
-_HEREDOC_OPEN_RE = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 # `gh <noun> <verb>` forms whose flags carry prose: a URL in a PR body is not
 # a destination, and gh itself only ever talks to GitHub.
 _GH_TEXT_VERBS = frozenset({"create", "edit", "comment", "review", "close", "merge", "view", "list"})
 
 
 def _strip_heredoc_bodies(command: str) -> str:
-    out: List[str] = []
-    lines = command.split("\n")
-    i = 0
-    while i < len(lines):
-        out.append(lines[i])
-        m = _HEREDOC_OPEN_RE.search(lines[i])
-        i += 1
-        if m:
-            # A backslash-continued opener line is still command, not body.
-            while i < len(lines) and (len(out[-1]) - len(out[-1].rstrip("\\"))) % 2:
-                out.append(lines[i])
-                i += 1
-            word = m.group(2)
-            while i < len(lines) and lines[i].strip() != word:
-                i += 1
-            if i < len(lines):
-                out.append(lines[i])
-                i += 1
-    return "\n".join(out)
+    from prismor.runtime.shell_context import heredocs
+    out, pos = [], 0
+    for h in heredocs(command):
+        out.append(command[pos:h.body_start])
+        pos = h.body_end
+    return "".join(out) + command[pos:]
 
 
 def _is_text_sink(argv0: str, args: List[str], seg: str) -> bool:

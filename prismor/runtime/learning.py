@@ -412,7 +412,6 @@ _GENERIC_BASENAMES = {"", "a.out", "main", "index.js", "setup.py", "__init__.py"
                       "manage.py", "app.py", "run.py", "main.py"}
 
 
-_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
 _SHELL_BEFORE = re.compile(r"(?:^|[|;&(]\s*)(?:\S*/)?(?:bash|sh|zsh|dash|ksh|ssh)\b[^|;&\n]*$")
 
 
@@ -420,10 +419,14 @@ def _strip_heredocs(command: str) -> str:
     """Drop heredoc bodies: `cat > f <<EOF` data and `python3 - <<EOF` code are
     not shell commands, so `Run: python3 x.py` inside one runs nothing. A body
     fed to a shell (`bash <<EOF`, `ssh h <<EOF`) is kept: it does run."""
-    def sub(m: "re.Match[str]") -> str:
-        line = command[:m.start()].rsplit("\n", 1)[-1]
-        return m.group(0) if _SHELL_BEFORE.search(line) else "<<" + m.group(2)
-    return _HEREDOC.sub(sub, command)
+    from prismor.runtime.shell_context import heredocs
+    out, pos = [], 0
+    for h in heredocs(command):
+        if h.start < pos or _SHELL_BEFORE.search(command[:h.start].rsplit("\n", 1)[-1]):
+            continue
+        out.append(command[pos:h.start] + "<<" + re.sub(r"^<<-?[ \t]*|['\"\\]", "", command[h.start:h.op_end]))
+        pos = h.end
+    return "".join(out) + command[pos:]
 
 
 def _clean_token(tok: str) -> str:

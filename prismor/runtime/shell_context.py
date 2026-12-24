@@ -177,8 +177,20 @@ def quoted_spans(command: str) -> List[Tuple[int, int, bool, bool]]:
     token = ""
     i = 0
     n = len(command)
+    tick = -1  # where the open backtick closes
     while i < n:
         ch = command[i]
+        if ch == "`":
+            tick = -1 if i == tick else _substitution_end(command, i) - 1
+        if ch == "\\":  # `echo \"` opens nothing
+            token += command[i:i + 2].replace("\\\n", "")  # a joined line adds nothing
+            i += 2
+            continue
+        if ch == "#" and not token and (i == 0 or command[i - 1] in " \t\n;&|()"):
+            i = command.find("\n", i)  # nor does the quote in `# don't`
+            if i < 0:
+                break
+            continue
         if ch in _QUOTES:
             j = i + 1
             # POSIX: a single-quoted string has no escapes; a double-quoted one does.
@@ -188,6 +200,15 @@ def quoted_spans(command: str) -> List[Tuple[int, int, bool, bool]]:
             else:
                 while j < n and command[j] != ch:
                     j += 2 if command[j] == chr(92) else 1
+                # The `"` in `"$(echo '"')"` belongs to the inner command.
+                if _has_double_quote_command_substitution(command[i + 1:min(j, n)]):
+                    from prismor.runtime.shell_vars import _double_quote_end
+                    whole = _double_quote_end(command, i)
+                    j = whole if whole >= 0 else j
+            if i < tick < j:  # no quote outlives the backticks it opened in
+                spans.append((i, tick, True, False))
+                i = tick
+                continue
             if token:
                 words.append(token)
                 token = ""
@@ -223,10 +244,6 @@ def _outside_quotes(command: str, spans) -> str:
     return "".join(chars)
 
 
-# `<<EOF`, `<<-EOF`, `<< "EOF"`, `<<\EOF`; not the `<<<` of a here-string.
-_HEREDOC_OPEN = re.compile(
-    r"(?<!<)(?P<op><<-?\s*(?P<q>['\"\\]?)(?P<d>[A-Za-z_][A-Za-z0-9_]*)['\"]?)[^\n]*\n"
-)
 # Commands whose heredoc body is data: written to a file or printed, never run.
 _HEREDOC_SINKS = frozenset({"cat", "tee"})
 
@@ -240,6 +257,7 @@ class Heredoc(NamedTuple):
     body_end: int  # start of the closing delimiter line
     end: int  # end of the closing delimiter line
     expands: bool  # unquoted delimiter: the shell expands the body
+    owner: int = 0  # start of the `$(..)`, `(..)` or backticks it sits in, else 0
 
 
 def _continues(line: str) -> bool:
@@ -248,28 +266,151 @@ def _continues(line: str) -> bool:
 
 
 def heredocs(command: str) -> List[Heredoc]:
-    """Every closed heredoc, left to right. A ``<<`` inside another's body
-    is body text, not an opener. This is the one heredoc grammar; the
-    provenance scanner reads it too."""
+    """Every closed heredoc, left to right, as a shell reads them. This is the
+    one heredoc grammar; the provenance scanner reads it too."""
+    return list(_heredocs(command)) if "<<" in command else []
+
+
+# Where the reader below has to look; everything between these is a plain word.
+_SHELL_MARK_RE = re.compile(r"[\\'\"`$(){}#<\n]")
+# Only a space, a tab or a newline ends a delimiter: in a CRLF file it is `EOF\r`.
+_DELIMITER_RE = re.compile(r"(?:[^ \t\n\\'\"`$();&|<>]|\\[^\n]|'[^'\n]*'|\"[^\"\n\\$`]*\")+")
+
+
+def _closes_early(body: str, kind: str) -> bool:
+    """True when a heredoc body inside ``$(..)``, ``<(..)`` or backticks can end it. A
+    backtick always does. A ``)`` with no ``(`` before it does in bash 3.2, the
+    one macOS ships, which then runs the rest of the body."""
+    if kind == "tick":
+        return "`" in body
+    if kind != "sub" or ")" not in body:
+        return False
+    for text in (body, _outside_quotes(body, quoted_spans(body))):
+        depth = 0
+        for m in re.finditer(r"[()]", text):
+            depth += 1 if m.group() == "(" else -1
+            if depth < 0:
+                return True
+    return False
+
+
+@functools.lru_cache(maxsize=256)
+def _heredocs(command: str) -> Tuple[Heredoc, ...]:
+    """A ``<<`` in a comment, in quotes, in ``$((1<<2))`` or in ``${x:-<<}``
+    opens nothing, so the lines below it are commands, and a body ends only at
+    a line that is exactly the delimiter. Text this cannot follow ends the
+    list: a heredoc that is not reported keeps its body live."""
     out: List[Heredoc] = []
-    pos = 0
-    for m in _HEREDOC_OPEN.finditer(command):
-        if m.start() < pos:
-            continue
-        body = m.end()
-        while _continues(command[:body - 1]):
-            body = command.find("\n", body) + 1 or len(command)
-        close = re.compile(
-            r"^\s*" + re.escape(m.group("d")) + r"\s*$", re.M
-        ).search(command, body)
-        if close is None:
-            continue
-        out.append(Heredoc(
-            m.start(), m.end("op"), body, close.start(), close.end(),
-            not m.group("q"),
-        ))
-        pos = close.end()
-    return out
+    pending: List[Tuple[int, int, str, bool, bool, int, int]] = []
+    stack: List[Tuple[str, int]] = [("cmd", 0)]  # (kind, where its text starts)
+    i, n = 0, len(command)
+    glued = -1  # here a word goes on, whatever the character before it
+    while i < n:
+        m = _SHELL_MARK_RE.search(command, i)
+        if m is None:
+            break
+        i, ch = m.start(), m.group()
+        kind, _ = stack[-1]
+        shell = kind in ("cmd", "sub", "group", "tick")
+        new_word = i != glued and (i == 0 or command[i - 1] in " \t\n;&|()<>`")
+        quotes = kind not in ("dq", "arith")
+        if ch == "'" and kind == "param" and any(k == "dq" for k, _ in stack):
+            break  # shells disagree on the quote in `"${x:-'}"`
+        if ch == "\\":
+            if command[i + 1:i + 2] != "\n" or not new_word:
+                glued = i + 2
+            i += 2
+        elif command.startswith("$$", i):
+            i += 2
+        elif quotes and (ch == "'" or command.startswith("$'", i)):
+            ansi = ch == "$"
+            j = i + 1 + ansi
+            while j < n and command[j] != "'":
+                j += 2 if ansi and command[j] == "\\" else 1
+            if "`" in command[i:j] and any(k == "tick" for k, _ in stack):
+                break  # the backtick ends it first
+            i = j + 1
+        elif ch == '"':
+            if kind == "dq":
+                stack.pop()
+            else:
+                stack.append(("dq", i + 1))
+            i += 1
+        elif ch == "`":
+            if any(k == "tick" for k, _ in stack):
+                if kind != "tick" or any(p[6] >= len(stack) for p in pending):
+                    break
+                stack.pop()
+                glued = i + 1
+            else:
+                stack.append(("tick", i + 1))
+            i += 1
+        elif ch == "$" and command.startswith("$((", i):
+            stack.append(("arith", i + 3))
+            i += 3
+        elif ch == "$" and command[i + 1:i + 2] in ("(", "{"):
+            stack.append(("sub" if command[i + 1] == "(" else "param", i + 2))
+            i += 2
+        elif ch == "(" and kind != "dq":
+            double = shell and command.startswith("((", i)
+            stack.append(("arith" if double else "paren" if kind == "arith"
+                          else "sub" if command[i - 1:i] in ("<", ">") else "group", i + (2 if double else 1)))
+            i += 2 if double else 1
+        elif ch == ")" and kind in ("sub", "group", "paren"):
+            if any(p[6] >= len(stack) for p in pending):
+                break  # closed before the body began
+            stack.pop()
+            i += 1
+            glued = i if kind == "sub" else glued
+        elif ch == ")" and kind == "arith":
+            if not command.startswith("))", i):
+                break  # `$((a) | b)`: a subshell after all
+            _, start = stack.pop()
+            i += 2
+            glued = i if command[start - 3:start] == "$((" else glued
+        elif ch == "}" and kind == "param":
+            stack.pop()
+            i += 1
+        elif ch == "#" and shell and new_word:
+            j = command.find("\n", i)
+            j = n if j < 0 else j
+            if kind == "tick":  # the backtick ends the comment too
+                close = command.find("`", i)
+                j = min(j, close) if close >= 0 else j
+            i = j
+        elif ch == "<" and shell and command.startswith("<<<", i):
+            i += 3
+        elif ch == "<" and shell and command.startswith("<<", i):
+            j = i + 2
+            dash = command[j:j + 1] == "-"
+            j += dash
+            while command[j:j + 1] in (" ", "\t"):
+                j += 1
+            word = _DELIMITER_RE.match(command, j)
+            if word is None or command[word.end():word.end() + 1] in ("'", '"', "`", "$", "\\"):
+                break
+            raw = word.group()
+            name = re.sub(r"\\(.)|['\"]", r"\1", raw)
+            pending.append((i, word.end(), name, dash, not re.search(r"['\"\\]", raw),
+                            stack[-1][1] if len(stack) > 1 else 0, len(stack)))
+            i = word.end()
+        elif ch == "\n" and pending:
+            if not shell:
+                break  # an open quote runs over the line where the body starts
+            i += 1
+            for start, op_end, name, dash, expands, owner, _depth in pending:
+                close = re.compile(("^\t*" if dash else "^") + re.escape(name) + r"$", re.M).search(command, i)
+                if close is None:
+                    return tuple(out)
+                if any(_closes_early(command[i:close.start()], k) for k, _ in stack):
+                    return tuple(out)
+                if re.fullmatch(r"[A-Za-z_]\w*", name.rstrip("\r")):
+                    out.append(Heredoc(start, op_end, i, close.start(), close.end(), expands, owner))
+                i = min(close.end() + 1, n)
+            pending = []
+        else:
+            i += 1
+    return tuple(out)
 
 
 def _blank(text: str, spans) -> str:
@@ -1355,7 +1496,12 @@ def _opener_tokens(command: str, h: Heredoc) -> List[str]:
     A separator inside quotes is a word, not a separator: a PR title such as
     ``--title "a; b"`` must not cut ``gh pr create`` off, and
     ``bash -c "sh; gh pr create --body-file -"`` is owned by bash, not gh."""
-    before = command[:h.start].rsplit("\n", 1)[-1]
+    line = command.rfind("\n", 0, h.start) + 1
+    before = command[line:h.start]
+    # `cat $(bash <<'EOF'`: bash reads the body. `--body "$(cat <<'EOF'` hands
+    # it on, so there the command around it is the one that matters.
+    if h.owner > line and command[h.owner:h.start].strip() != "cat":
+        before = command[h.owner:h.start]
     seps = _unquoted_separators(before)
     if seps:
         before = before[seps[-1] + 1:]
@@ -2140,8 +2286,9 @@ _VIEW_DEPTH = 4
 _LOOP_HEADER = re.compile(r"(?:for|select)\s+\w+(?:\s+in\b|$)")  # a word list, not a command
 
 
-def _substitution_end(text: str, start: int) -> int:
+def _substitution_end(text: str, start: int, _depth: int = 0) -> int:
     """Index just past the `$(...)`, `<(...)`, `=(...)` or backtick opening at ``start``."""
+    from prismor.runtime.shell_vars import _double_quote_end
     n = len(text)
     i = start + 1
     if text[start] == "`":
@@ -2155,9 +2302,13 @@ def _substitution_end(text: str, start: int) -> int:
             i += 2
             continue
         if c in _QUOTES:
-            i += 1
-            while i < n and text[i] != c:
-                i += 2 if c == '"' and text[i] == "\\" else 1
+            if c == '"' and _depth < _VIEW_DEPTH:
+                close = _double_quote_end(text, i, _depth + 1)
+                i = close if close >= 0 else n
+            else:
+                i += 1
+                while i < n and text[i] != c:
+                    i += 2 if c == '"' and text[i] == "\\" else 1
         elif c == "(":
             depth += 1
         elif c == ")":

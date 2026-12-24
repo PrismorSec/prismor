@@ -5751,7 +5751,7 @@ def _evidence_around(text: str, start: int, end: int, width: int = 220) -> str:
 # A heredoc operator and its delimiter, in any form bash takes (`<<\\EOF`,
 # `<<'E-F'`); not `<<<`, whose word is re-spelled like any other.
 _HEREDOC_OPEN_RE = re.compile(
-    r"""(?<!<)<<(?!<)-?[ \t]*(?:'[^'\n]*'|"[^"\n]*"|\\?[^\s<>|&;]+)""")
+    r"""(?<![<\\])<<(?!<)-?[ \t]*(?:'[^'\n]*'|"[^"\n]*"|\\?[^\s<>|&;]+)""")
 
 
 def _dequote_shell(cmd: str) -> Optional[str]:
