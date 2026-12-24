@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+## [1.94.7] — 2026-12-24
+
+### Security
+- **GHSA-j5g9-fx5f-9cv7: some commands were taken for the text of a note and not checked.** Prismor now finds heredoc text the way a shell reads it. Where it can't tell, it checks the lines as commands. One unfinished heredoc also left the hook without an answer. Affects 1.58.0 to 1.94.2. Found internally.
+
 ### Added
 - **What Prismor blocked is easy to find.** `prismor rca` and the session page list Prismor's blocks first, then its timeouts, and say who stopped every other refused call: auto mode, you, or something else. `prismor rca --blocks` and the dashboard's Sessions page list the blocks across recent sessions.
 - **A hook timeout records which call it refused.** The local audit trail keeps the command. The console gets the call's ID and a hash, and the command itself, with secrets masked, only under full capture.

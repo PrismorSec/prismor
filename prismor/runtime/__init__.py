@@ -1,6 +1,6 @@
 """Prismor local session-security utility."""
 
-__version__ = "1.94.2"
+__version__ = "1.94.7"
 
 # Loaded on first use: every hook process imports this package, and the two
 # guard modules cost ~25ms there before any work starts.
