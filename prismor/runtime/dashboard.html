@@ -9515,8 +9515,13 @@ function sessionStatusMarkup(s) {
 function ssFillStats() {
   const k = (window._stats && window._stats.kpis) || {}, set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
   set('ssTotal', fmtNum(k.activeSessions || 0)); set('ssTotalSub', 'with a call in this window');
-  set('ssCalls', fmtNum(k.toolCallsInspected24h || 0)); set('ssCallsSub', vsPrevious((k.deltas || {}).tools));
+  const calls = fmtNum(callsShown()); set('ssCalls', calls); set('kpiToolCalls', calls); set('stepReq', calls + ' inspected'); set('ssCallsSub', vsPrevious((k.deltas || {}).tools));
   set('ssAwait', fmtNum((typeof _approvals !== 'undefined' ? _approvals : []).filter(r => r.status === 'pending').length));
+}
+// Calls screened: the chart's total, so it is the number Allow rate is a share of. The stats
+// count stands in until the chart is in, and past the 30 days the chart covers.
+function callsShown() {
+  return window._blocks && !_ccCapped ? window._blocks.calls : ((window._stats || {}).kpis || {}).toolCallsInspected24h || 0;
 }
 // The change against the same number of days before, or nothing when there is nothing to compare with.
 function vsPrevious(pct) {
@@ -9646,7 +9651,7 @@ async function loadCallsChart(days) {
     if (req !== _ccReq) return;  // the window changed while this one was loading
     renderCallsChart(d.histogram || [], bh, d.fitSeconds || 0);
     _ccDays = picked;
-    renderBlocks({ ...d.blocks, calls: d.stats.total }); renderHeadline();
+    renderBlocks({ ...d.blocks, calls: d.stats.total }); ssFillStats(); renderHeadline();
     loadBlockRate();
   } catch (e) {
     if (req !== _ccReq) return;
@@ -10036,7 +10041,7 @@ async function loadTopMcp(){
 function renderHeadline(){
   const k=(window._stats||{}).kpis, b=window._blocks;
   if(!k||!b||window._stats.window.hours!==windowDays()*24) return;
-  const severe=b.severe||0, total=k.toolCallsInspected24h||0, blocked=b.total, sess=k.activeSessions||0;
+  const severe=b.severe||0, total=callsShown(), blocked=b.total, sess=k.activeSessions||0;
   const days=_ccCapped?CC_MAX_DAYS:windowDays(), winTxt=days===1?'the last 24 hours':'the last '+days+' days';
   renderAttention({blocked, total, severe, days});
   // The whole window in one sentence a newcomer can read without the charts.
@@ -10062,7 +10067,6 @@ async function loadStats(){
     }
     const k=data.kpis||{};
     auiTicker(document.getElementById('kpiSessions'), fmtNum(k.activeSessions||0));
-    auiTicker(document.getElementById('kpiToolCalls'), fmtNum(k.toolCallsInspected24h||0));
     markLiveCalls(data.lastEventAbs);
     const d=k.deltas||{};
     document.getElementById('kpiToolsDelta').textContent=vsPrevious(d.tools);
@@ -10071,10 +10075,8 @@ async function loadStats(){
     document.getElementById('sevHigh').textContent=fmtNum(sv.high||0);
     document.getElementById('sevMedium').textContent=fmtNum(sv.medium||0);
     document.getElementById('sevLow').textContent=fmtNum(sv.low||0);
-    const total=k.toolCallsInspected24h||0;
     const findings=(sv.critical||0)+(sv.high||0)+(sv.medium||0)+(sv.low||0);
     auiTicker(document.getElementById('kpiFindings'), fmtNum(findings));
-    document.getElementById('stepReq').textContent=fmtNum(total)+' inspected';
     document.getElementById('stepEv').textContent=fmtNum(findings)+' findings';
     _navSessions=k.activeSessions||0;
     syncNavCounts();

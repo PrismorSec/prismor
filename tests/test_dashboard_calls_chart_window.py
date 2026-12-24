@@ -15,7 +15,7 @@ CHART_JS = HTML[HTML.index("const CC_SERIES"):HTML.index("function updateSessHea
 
 BLOCKS_JS = "\n".join(re.search(p, HTML, re.S).group(0) for p in (
     r"function vsPrevious\(pct\) \{.*?\n\}", r"function renderBlocks\(b\) \{.*?\n\}"))
-STUB = """global.window = global; global.addEventListener = () => {}; global.renderHeadline = () => {};
+STUB = """global.window = global; global.addEventListener = () => {}; global.renderHeadline = global.ssFillStats = () => {};
 const chart = () => ({ data: { labels: [], datasets: [{}, {}] }, update() {} });
 global.agentBarChart = chart(); global.ringChart = chart(); global.lineChart = chart(); global.windowDays = () => 7;
 """
