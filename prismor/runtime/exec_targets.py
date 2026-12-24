@@ -607,18 +607,20 @@ def collect(
     cwd: Path,
     _depth: int = 0,
     _seen: Optional[Set[str]] = None,
+    targets: Optional[List[Target]] = None,
 ) -> List[Line]:
     """Runnable lines reachable from ``command``, following nested scripts.
 
     Recursion is bounded by ``_MAX_DEPTH`` and guarded against cycles by real
-    path, so a script that sources itself terminates.
+    path, so a script that sources itself terminates. ``targets`` replaces the
+    files looked up from ``command`` in ``cwd``.
     """
     if _depth >= _MAX_DEPTH:
         return []
     seen = _seen if _seen is not None else set()
 
     lines: List[Line] = []
-    for target in resolve_targets(command, cwd):
+    for target in resolve_targets(command, cwd) if targets is None else targets:
         try:
             key = str(target.path.resolve())
         except (OSError, ValueError):  # ValueError: a NUL byte in the path
