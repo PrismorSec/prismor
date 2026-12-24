@@ -233,12 +233,17 @@ _DEFAULT_DURATION_SECONDS = 86400  # `prismor pause` auto-resumes after 24h unle
 def lifts_block(state: Optional[Dict[str, Any]], blocking: Dict[str, Any]) -> bool:
     """Whether an active pause lets this block through. Pause silences policy,
     not the floor: a forged or stale pause marker must never let an agent run
-    ``rm -rf /`` or rewrite Prismor itself."""
+    ``rm -rf /`` or rewrite Prismor itself. The floor is the one the Rules page
+    pins, by rule id or core category (``floorRule`` marks a finding whose
+    category an "ask" decision changed). An agent someone switched off stays
+    off in every pause."""
     if state is None:
         return False
-    from prismor.runtime.policy_engine import _NON_OVERRIDABLE_RULE_IDS, _SELF_PROTECTION_RULE_IDS
+    from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS, is_floor_protected_rule
     rid = str(blocking.get("ruleId") or "")
-    if rid in _NON_OVERRIDABLE_RULE_IDS:
+    if rid == "agent-disabled":
+        return False
+    if blocking.get("floorRule") or is_floor_protected_rule(rid, blocking):
         # The rules guarding Prismor need the call itself: see lifts_self_edit.
         return lifts_floor(state) and rid not in _SELF_PROTECTION_RULE_IDS
     return True

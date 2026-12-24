@@ -1078,6 +1078,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             workspace, args.agent,
             ratelimit.hook_call_id(payload, args.agent, normalized["sessionId"])),
         outcome_hint=_outcome_hint,
+        pause_state=_pstate,
     )
     _perf.lap("decision", then="hook_trace")
     _current_engine = decision.engine
@@ -1598,11 +1599,14 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                 + (f"\n\n{unblock_text}" if unblock_text else "")
             )
         if _pstate is not None:
-            # Only a floor rule reaches here while paused. unblock_text is the
-            # one part every agent's block message carries.
+            # Only a floor rule or a switched-off agent reaches here while
+            # paused. unblock_text is the one part every agent's block message
+            # carries.
             from prismor.runtime import pause as _pause_note_mod
             from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS as _SP_NOTE
-            if blocking.get("ruleId") in _SP_NOTE:
+            if blocking.get("ruleId") == "agent-disabled":
+                _pnote = "Prismor is paused, but this agent is switched off, and a pause does not switch it back on."
+            elif blocking.get("ruleId") in _SP_NOTE:
                 if _pause_note_mod.lifts_floor(_pstate):
                     # Its keys or trail, a pause without a signature, or an org
                     # that turned self-edit off.
