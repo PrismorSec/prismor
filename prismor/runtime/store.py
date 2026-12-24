@@ -5558,6 +5558,99 @@ def _attach_refusals(events: List[Dict[str, Any]], transcript: str) -> None:
             artifacts["refused"] = by_text[text]
 
 
+#: Phases the Problems row reads in a session with no transcript. A refusal in
+#: any other phase is left as it was recorded.
+_SETTLED_PHASES = frozenset(("PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit",
+                             "Stop", "SubagentStop"))
+
+
+def _settle_blocks(events: List[Dict[str, Any]], session_id: str) -> bool:
+    """Make "blocked" mean what the Problems row (`devlog.rca`) means, so the two
+    show one number: with a transcript, what it shows Prismor refused. A finding
+    is saved before a pause or an unlock window lets its call run, and one about
+    a command's output cannot stop it, so on its own it says only that a rule
+    matched. Without a transcript, a match before the call still counts.
+
+    A refusal with no row here (its timeout left none, or it is older than the
+    trail) gets one. Returns False, changing nothing, when there is nothing to
+    compare with."""
+    from prismor.runtime import devlog
+    calls, meta = devlog.session_calls(session_id, links=False)
+    prompts = meta.get("refusedPrompts") or []
+    if not calls and not prompts:
+        return False
+    seen = meta.get("source") == "transcript"
+    by_key = {c["id"] or c["ts"]: c for c in calls}
+    refused = {k: c for k, c in by_key.items() if c["denied"] and c.get("by") in ("prismor", "timeout")}
+
+    def key(ev: Dict[str, Any]) -> Any:
+        return ev.get("toolUseId") or ev.get("_tsRaw")
+
+    rows: Dict[Any, Dict[str, Any]] = {}  # the row that stands for each refused call: its pre-call one
+    for ev in events:
+        if key(ev) in refused and (key(ev) not in rows or ev.get("agentEvent") == "PreToolUse"):
+            rows[key(ev)] = ev
+    stand_in = {id(ev): refused[k] for k, ev in rows.items()}
+    missing = [c for k, c in refused.items() if k not in rows]
+    for p in prompts:  # a refused prompt has no id: the prompt row nearest before the refusal
+        at = _epoch_of(p["ts"]) or 0
+        near = [ev for ev in events if ev.get("type") == "prompt" and id(ev) not in stand_in
+                and -1 <= at - (_epoch_of(ev.get("_tsRaw")) or 0) <= 30]
+        call = {**p, "tool": "", "detail": "(prompt not sent)"}
+        if near:
+            stand_in[id(max(near, key=lambda ev: _epoch_of(ev.get("_tsRaw")) or 0))] = call
+        else:
+            missing.append(call)
+    for ev in events:
+        call, policy = stand_in.get(id(ev)), ev["policy"]
+        if call:
+            if ev.get("verdict") != "blocked":  # a guard or a timeout, which saves no finding of its own
+                ev["severity"] = "high"
+                policy.update(ruleId="", id="", category="runtime_policy", pattern="", when="",
+                              title=_refusal_title(call), evidence=_refusal_text(call)["error"])
+            ev["verdict"] = "blocked"
+            policy.update(action="block", mode="enforce")
+        elif ev.get("verdict") == "blocked" and (seen or (
+                ev.get("agentEvent") in _SETTLED_PHASES
+                # worked out from the session's scope, so there is no finding to compare with
+                and policy.get("source") != "inferred-scoped")):
+            real = by_key.get(key(ev)) or {}
+            ev["verdict"] = "warned"
+            ev["outcome"] = ("refused" if real.get("denied")
+                             else "ran" if real.get("done") or ev.get("agentEvent") not in ("PreToolUse", "")
+                             else "unknown")
+    for call in missing:
+        text = _refusal_text(call)
+        kind = ("prompt" if not call["tool"] else "shell" if call["tool"] == "Bash"
+                else "mcp_call" if call["tool"].startswith("mcp__") else "tool_result")
+        sub = str(call.get("agent") or "")  # a subagent's transcript is named agent-<id>.jsonl
+        events.append({
+            "_tsRaw": call["ts"], "ts": _relative_time_store(call["ts"]) if call["ts"] else "",
+            "tsAbs": _absolute_time_store(call["ts"]), "type": kind,
+            "agentEvent": "PreToolUse" if call["tool"] else "UserPromptSubmit",
+            "hookMs": None, "lane": event_lane(kind), "toolTag": call["tool"], "toolUseId": call.get("id"),
+            "extension": None, "hookInput": "", "action": f"{kind}: {text['detail']}",
+            "artifacts": {"command" if call["tool"] else "prompt": text["detail"],
+                          **({"subagent_id": sub[len("agent-"):]} if sub.startswith("agent-") else {})},
+            "verdict": "blocked", "severity": "high",
+            "policy": {"id": "", "ruleId": "", "category": "runtime_policy", "title": _refusal_title(call),
+                       "evidence": text["error"], "action": "block", "mode": "enforce",
+                       "source": "transcript", "pattern": "", "when": ""},
+        })
+    events.sort(key=lambda e: e.get("tsAbs") or "", reverse=True)
+    return True
+
+
+def _refusal_text(call: Dict[str, Any]) -> Dict[str, Any]:
+    """The call's text and why it was refused. Masked: a transcript is the agent's own file."""
+    from prismor.runtime import devlog
+    return devlog._redact(devlog._public(call))
+
+
+def _refusal_title(call: Dict[str, Any]) -> str:
+    return "Prismor's check timed out" if call.get("by") == "timeout" else "Blocked by Prismor"
+
+
 def _attach_task_durations(
     events: List[Dict[str, Any]], tool_calls: Dict[str, Dict[str, str]]
 ) -> None:
@@ -5862,6 +5955,8 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
             _attach_matched_patterns(recent_events, workspace)
             _attach_prechecks(recent_events)
             _attach_edit_diffs(recent_events)
+            if _settle_blocks(recent_events, session_id):
+                recent_blocked = []  # read from the findings, so it lists calls that ran
             _slim_old_trail(recent_events)
             # Dedupe on the raw timestamp: recent_blocked carries it, while an
             # event's "ts" is relative ("1m ago"), so the two never matched and
