@@ -2,7 +2,10 @@
 their own filter (so a ticked box never hides its siblings)."""
 from datetime import datetime, timezone
 
+import pytest
+
 from prismor.runtime import logs
+from prismor.runtime.store import StoreReadError
 
 
 def _f(action, mode):
@@ -252,7 +255,9 @@ def test_failed_full_build_is_retried(monkeypatch, tmp_path):
     ro = logs._connect_ro
     monkeypatch.setattr(logs, "_connect_ro", lambda p: None)
     logs.warm()
-    assert logs.query_logs({}, days=30)["total"] == 0 and not logs._IDX
+    with pytest.raises(StoreReadError):  # not "0 events"
+        logs.query_logs({}, days=30)
+    assert not logs._IDX
     monkeypatch.setattr(logs, "_connect_ro", ro)
     assert logs.query_logs({}, days=7)["total"] == 1
     assert logs.query_logs({}, days=30)["total"] == 2

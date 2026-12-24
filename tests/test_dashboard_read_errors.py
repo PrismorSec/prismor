@@ -113,7 +113,8 @@ def test_severe_matches_that_were_not_stopped(home, tmp_path):
         _finding("stopped", 1, "HIGH", "enforce"),
         _finding("same-call", 1, "HIGH", "observe"),  # the call was stopped by the other rule
         _finding("minor", 2, "MEDIUM", "observe")])
-    assert store.get_aggregate_stats()["kpis"]["severeNotStopped"] == 1
+    from prismor.runtime import logs
+    assert logs.query_logs({}, days=1, fit=True)["blocks"]["severe"] == 1
 
 
 ATTENTION = r"""
@@ -124,14 +125,14 @@ let _attn = {ext: {review: 0}};
 %s
 renderAttention({blocked: 0, total: 50, severe: 3, days: 7});
 assert.notEqual(els.attnTitle.textContent, 'All clear');
-assert.match(els.attnList.innerHTML, /3 <?.*critical or high matches/);
-assert.match(els.attnList.innerHTML, /not stopped/);
+assert.match(els.attnList.innerHTML, /3 calls with a critical or high match ran/);
 renderAttention({blocked: 0, total: 50, severe: 0, days: 7});
 assert.equal(els.attnTitle.textContent, 'All clear');
+const _ccCapped = false;
 const line = (blocked, severe) => { const total = 50, sess = 2, winTxt = 'the last 7 days'; %s; return els.attnSub.textContent; };
 assert.match(line(0, 0), /Nothing needed stopping/);
 assert.doesNotMatch(line(0, 3), /Nothing needed stopping/);
-assert.match(line(0, 3), /3 critical or high matches/);
+assert.match(line(0, 3), /3 calls with a critical or high match ran/);
 """
 
 
@@ -141,5 +142,5 @@ def test_overview_is_not_all_clear_with_severe_matches():
         pytest.skip("node not installed")
     attention = HTML[HTML.index("function renderAttention(k){"):HTML.index("async function loadTopMcp")]
     sentence = HTML[HTML.index("document.getElementById('attnSub').textContent = total"):]
-    sentence = sentence[:sentence.index("ringChart.data")]
+    sentence = sentence[:sentence.index("\n}")]
     subprocess.run([node, "-e", ATTENTION % (attention, sentence)], check=True)
