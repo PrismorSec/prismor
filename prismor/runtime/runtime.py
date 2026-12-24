@@ -1506,6 +1506,7 @@ def evaluate_tool_call(
                 agent=agent,
                 agent_name=_agent_name if _agent_name != agent else "",
                 session_id=session_id,
+                calls=1 if heartbeat.is_call(event) else 0,
             )
             _flush_heartbeat = True
             if flush_at_exit:
