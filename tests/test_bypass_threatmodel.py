@@ -134,7 +134,11 @@ def _dispatch(tmp_path, command):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = {k: v for k, v in os.environ.items() if not k.startswith("PRISMOR_")}
     env.update(HOME=str(tmp_path), PRISMOR_HOME=str(tmp_path / "home"))
-    boot = f"import sys; sys.path.insert(0, {root!r}); from prismor.runtime.immunity_cli import main; main(sys.argv[1:])"
+    # conftest hides a developer machine's root-owned unlock anchor in this
+    # process only; the child has to hide it too.
+    boot = (f"import sys; sys.path.insert(0, {root!r}); from pathlib import Path; "
+            f"from prismor.runtime import unlock; unlock._ANCHOR_DIR = Path({str(tmp_path / 'no-anchor')!r}); "
+            "from prismor.runtime.immunity_cli import main; main(sys.argv[1:])")
     payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "s1",
                "cwd": str(tmp_path), "tool_input": {"command": command}}
     return subprocess.run(
@@ -154,15 +158,14 @@ def test_pause_keeps_floor_blocking(tmp_path, monkeypatch):
     assert "a pause does not lift it" in str(out)
 
 
-def test_pause_note_on_self_protection_names_unlock_not_hard_pause(tmp_path, monkeypatch):
-    # pause --hard never lifts self-protection, so the note must not send the user there.
+def test_plain_pause_keeps_self_protection_and_says_so(tmp_path, monkeypatch):
     from prismor.runtime import pause
     monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
     pause.set_paused(600, reason="test")
     run = _dispatch(tmp_path, f"rm -f {tmp_path}/home/pause.key")
     out = run.stdout + run.stderr
     assert run.returncode == 2
-    assert "not even `prismor pause --hard`" in out
+    assert "a plain pause does not lift it" in out
     assert "lift floor rules, with" not in out
 
 
@@ -226,15 +229,17 @@ def test_asserted_subject_off_device_surface_is_unchanged(monkeypatch):
                                   surface="eval-server") == []
 
 
-def test_hard_pause_lifts_floor_but_not_self_protection(tmp_path, monkeypatch):
+def test_unsigned_hard_pause_lifts_floor_but_not_self_protection(tmp_path, monkeypatch):
+    # No unlock password: the marker's HMAC key is readable by the agent's user.
     from prismor.runtime import pause
     monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
     pause.set_paused(600, reason="test", floor=True)
     assert pause.lifts_floor(pause.active_state())
     assert _dispatch(tmp_path, "rm -rf /").returncode == 0
-    run = _dispatch(tmp_path, f"rm -f {tmp_path}/home/pause.key")
-    assert run.returncode == 2
-    assert "protects Prismor itself" in run.stdout + run.stderr
+    for command in (f"rm -f {tmp_path}/home/pause.key", "prismor allow risky-write --off --yes"):
+        run = _dispatch(tmp_path, command)
+        assert run.returncode == 2, command
+        assert "still blocked" in run.stdout + run.stderr
 
 
 def test_forged_floor_flag_is_ignored(tmp_path, monkeypatch):

@@ -52,10 +52,12 @@ MAX_WINDOW_SECONDS = 3600
 # A window lets the agent edit policy and hook config. It never lets the agent
 # touch the window's own credential, the pause key, the device identity, or the
 # signed trail and its key, whichever rule caught the call (GHSA-v6vw-pfgj-4mg8).
+# hookd.key signs the warm hook server's verdicts: whoever read it during a
+# window could still forge an allow after the window closed.
 _NEVER_LIFTED_RULE_IDS = frozenset({"audit-trail-tampering"})
 _NEVER_LIFTED_TARGETS = re.compile(
     r"unlock(-grant)?\.json|pause\.(key|json)|identity\.json|receipt_signing_key"
-    r"|telemetry_chain\.json|\.prismor/audit\b",
+    r"|telemetry_chain\.json|\.prismor/audit\b|hookd(-[0-9a-f]+)?\.(key|sock)",
     re.IGNORECASE,  # the rule matches case-blind, and so does a macOS path
 )
 

@@ -1085,7 +1085,7 @@ def _cmd_pause(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     print()
     print(f"  {_color('⏸  Prismor paused', _YELLOW)} — policy enforcement is off; observe-mode screening keeps running.")
     if _floor:
-        print(f"  {_color(_pause.HARD_NOTE, _YELLOW)}")
+        print(f"  {_color(_pause.hard_note(_pause.active_state()), _YELLOW)}")
         if rec.get("floor_until") and rec.get("floor_until") != rec.get("until"):
             _fu = datetime.fromtimestamp(float(rec["floor_until"])).strftime("%H:%M")
             print(f"  {_color('Floor rules come back at ' + _fu + ' (24h at most); the pause itself stays.', _DIM)}")
@@ -5063,7 +5063,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Stay paused until `prismor resume` (floor rules stay on). Same as the older `pause-hard`.")
     pause_p.add_argument("--hard", action="store_true",
                          help="Lift the floor rules too (destructive commands, secret exfiltration, ...), "
-                              "except Prismor's self-protection. Needs a terminal and the unlock password.")
+                              "and let agents edit Prismor itself. Needs a terminal and the unlock password.")
     pause_hard_p = subparsers.add_parser(
         "pause-hard",
         help="(alias of `pause --indefinite`) Pause local ENFORCEMENT until `prismor resume`",
@@ -5619,7 +5619,7 @@ def _pause_note() -> str:
         from prismor.runtime import pause as _pause
         if _pause.active_state() is not None:
             return _color("Paused:", _YELLOW) + " policy enforcement is suspended until `prismor resume` " \
-                f"(findings are still recorded). " + (_pause.HARD_NOTE if _pause.lifts_floor(_pause.active_state())
+                f"(findings are still recorded). " + (_pause.hard_note(_pause.active_state()) if _pause.lifts_floor(_pause.active_state())
                                                        else _pause.FLOOR_NOTE)
     except Exception:
         pass
@@ -6970,7 +6970,7 @@ def _print_status_overview(workspace: Path) -> None:
         if _pstate.get("reason"):
             _pmsg += f"  ({_pstate['reason']})"
         print(f"  {_color('Paused:', _YELLOW)}      {_color(_pmsg, _YELLOW)}")
-        print(f"               {_pause.HARD_NOTE if _pause.lifts_floor(_pstate) else _pause.FLOOR_NOTE}")
+        print(f"               {_pause.hard_note(_pstate) if _pause.lifts_floor(_pstate) else _pause.FLOOR_NOTE}")
 
     try:
         from prismor.runtime.enterprise import proxy_route as _route
@@ -7249,7 +7249,7 @@ def _pause_refusal(command: str, workspace: Path, floor: bool = False,
         if not _unlock.is_configured():
             return ("prismor pause --hard needs the unlock password, and none is set.\n"
                     "Set one first: prismor unlock --set-password")
-        pw = getpass.getpass("Prismor unlock password (lifts floor rules): ")
+        pw = getpass.getpass("Prismor unlock password (lifts floor rules and lets agents edit Prismor): ")
         ok, msg = _unlock.verify(pw)
         if ok and typed is not None:
             typed["password"] = pw

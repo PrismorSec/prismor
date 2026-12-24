@@ -1,6 +1,10 @@
 ## [Unreleased]
 
+### Changed
+- **`prismor pause --hard` also lets agents edit Prismor itself** (its policy, hooks and settings), and warns you that it does. Before, only `prismor unlock` did. The unlock password, signing keys, pause marker and audit trail stay protected. An org that turned self-edit off keeps it off, and its limit on unlock windows applies here too. The pause has to be signed with the unlock password. A hard pause that is already active when you update gains this as well; run `prismor resume` first if you don't want that. See [Pause and resume](docs/pause-and-login.md).
+
 ### Fixed
+- **An unlock window no longer lets an agent read the warm hook server's key** (`hookd.key`). With it, an agent could have forged an allow after the window closed.
 - **`prismor acp` applies the project's policy to resumed and forked sessions.** After `session/resume` or `session/fork` it used the policy of the folder it was launched from and did not scan the project's instruction files.
 - **`prismor acp` screens ACP v2 permission requests.** v2 (beta) moves the call from `toolCall` to `subject`, so a request policy would refuse was put to the human with no check. A request that carries only a call's ID is now screened with what the agent already reported about that call. A request with no call to judge loses its "Always allow" option in enforce mode. See [ACP proxy](docs/acp.md).
 - **`prismor acp`: a forked session keeps its source's risk history,** so a session that read an injected page is still treated that way after a fork.

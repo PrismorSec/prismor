@@ -1340,25 +1340,29 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             _post_out = {**(_post_out or {}), "updatedMetadata": _scrubbed_meta}
         sys.stdout.write(json.dumps(_post_out) + "\n")
 
-    # A self-edit block lifts inside a password-verified unlock window: a
+    # A self-edit block lifts inside a password-verified unlock window (a
     # human ran `prismor unlock` and handed the agent a few minutes to fix
-    # the policy. It clears ONLY the self-protection rules — everything else
+    # the policy) or a password-signed `prismor pause --hard`. It clears ONLY the self-protection rules — everything else
     # blocks exactly as before — and records the use, so an unlocked window
     # is auditable rather than a hole nobody can see afterwards.
     if blocking is not None:
         try:
             from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS
             _rid = str(blocking.get("ruleId") or "")
+            from prismor.runtime import pause as _sp_pause
             from prismor.runtime import unlock as _unlock
+            _lift = ""
             if (_rid in _SELF_PROTECTION_RULE_IDS
                     and _unlock.may_lift(_rid, str(event.get("command") or ""), str(event.get("path") or ""),
-                                     str(blocking.get("evidence") or ""))
-                    and _unlock.is_open(_unlock_ws)):
-                _left = _unlock.remaining_seconds(_unlock_ws)
-                sys.stderr.write(
-                    f"[prismor] self-edit allowed: unlock window open "
-                    f"({_left}s left, rule: {_rid})\n"
-                )
+                                     str(blocking.get("evidence") or ""))):
+                if _unlock.is_open(_unlock_ws):
+                    _lift = "unlock_window"
+                    _why = f"inside unlock window ({_unlock.remaining_seconds(_unlock_ws)}s left)"
+                elif _sp_pause.lifts_self_edit(_pstate):
+                    _lift = "hard_pause"
+                    _why = "during `prismor pause --hard`"
+            if _lift:
+                sys.stderr.write(f"[prismor] self-edit allowed {_why}, rule: {_rid}\n")
                 # The action record for this call was signed as "blocked"
                 # before the lift; this record says it ran anyway.
                 if _hook_claimed:
@@ -1366,11 +1370,11 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                         from prismor.runtime.enterprise import audit_trail as _audit
                         if _audit.enabled():
                             _audit.append_approval_record(
-                                status="unlock_window",
+                                status=_lift,
                                 tool=str(event.get("tool_name") or event.get("type") or ""),
                                 rule_id=_rid,
                                 severity=str(blocking.get("severity") or ""),
-                                reason=f"self-edit allowed inside unlock window ({_left}s left)",
+                                reason=f"self-edit allowed {_why}",
                                 agent=args.agent,
                                 session_id=normalized["sessionId"],
                             )
@@ -1599,9 +1603,14 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             from prismor.runtime import pause as _pause_note_mod
             from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS as _SP_NOTE
             if blocking.get("ruleId") in _SP_NOTE:
-                # No pause lifts these, not even --hard; only an unlock window.
-                _pnote = ("Prismor is paused, but this rule protects Prismor itself: no pause "
-                          "lifts it, not even `prismor pause --hard`. Only an unlock window does.")
+                if _pause_note_mod.lifts_floor(_pstate):
+                    # Its keys or trail, a pause without a signature, or an org
+                    # that turned self-edit off.
+                    _pnote = ("Prismor is hard-paused, but this call is still blocked: it touches "
+                              "something Prismor keeps protected during a hard pause.")
+                else:
+                    _pnote = ("Prismor is paused, but this rule protects Prismor itself: a plain "
+                              "pause does not lift it.")
             elif _unblock_locked(workspace):
                 # No local lift exists here; do not send the user to one.
                 _pnote = "This is a floor rule: it blocks even while Prismor is paused."

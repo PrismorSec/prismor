@@ -77,12 +77,13 @@ More: [Making exceptions](cli-reference.md#making-exceptions) and
 Pause it. Pausing stops blocking but keeps checking and recording, so your
 history has no gaps. The floor (destructive commands, secret exfiltration,
 reverse shells, Prismor self-protection) keeps blocking. `prismor pause --hard`
-lifts the floor too, except self-protection; it needs your unlock password.
+lifts the floor too and lets agents edit Prismor itself; it needs your unlock
+password.
 
 ```bash
 prismor pause                                     # stop blocking for 24 hours (floor rules stay on)
 prismor pause --for 2h --reason "release hotfix"  # pick the length
-prismor pause --hard                              # also lift floor rules (needs unlock password; self-protection stays on)
+prismor pause --hard                              # also lift floor rules and allow self-edit (needs unlock password)
 prismor pause --indefinite                        # stop blocking until you resume (floor rules stay on)
 prismor resume                                    # start blocking again
 ```
