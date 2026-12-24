@@ -645,6 +645,15 @@ class TestFetchVulnsBatch:
     (["pip", "install", "--constraint", "c.txt", "--target", "out", "flask"], ["flask"]),
     # npm keeps its own meaning: `-f` is --force, so the package is still scored.
     (["npm", "install", "-f", "lodash"], ["lodash"]),
+    # `--features preserve_order` was refused as a crate called preserve_order.
+    (["cargo", "add", "serde_json", "--features", "preserve_order"], ["serde_json"]),
+    (["cargo", "add", "--features", "derive", "serde"], ["serde"]),
+    (["cargo", "add", "-F", "derive", "serde", "-p", "app", "--rename", "s"], ["serde"]),
+    (["cargo", "add", "-m", "app/Cargo.toml", "--target", "cfg(unix)", "libc"], ["libc"]),
+    (["cargo", "install", "--root", "out", "--bin", "rg", "--profile", "dev", "-j", "4", "ripgrep"], ["ripgrep"]),
+    # cargo's `-v` is --verbose, and `--bin` may come without a name.
+    (["cargo", "install", "-v", "ripgrep"], ["ripgrep"]),
+    (["cargo", "install", "--bin", "--locked", "ripgrep"], ["ripgrep"]),
 ])
 def test_value_flags_are_not_scored_as_packages(argv, expected):
     from supplychain.ecosystems.detector import detect_install
