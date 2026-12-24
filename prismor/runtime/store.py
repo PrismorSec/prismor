@@ -2883,7 +2883,9 @@ _DEP_SQL = """
         raw_json LIKE '%mcp__%' OR raw_json LIKE '%"Skill"%'
         OR command_text LIKE '%@@SECRET:%' OR url_text LIKE '%@@SECRET:%'
         OR command_text LIKE '%install%' OR command_text LIKE '%add %'
-        OR command_text LIKE '% get %')
+        OR command_text LIKE '% get %'
+        OR command_text LIKE '%npm i%' OR command_text LIKE '%npm up%'
+        OR command_text LIKE '%yarn up%' OR command_text LIKE '%bun %')
     ORDER BY id DESC
     LIMIT 40000
 """.replace("{one_row_per_call}", _ONE_ROW_PER_CALL_SQL)  # constant splice  # nosec B608
@@ -2892,7 +2894,8 @@ _DEP_SQL = """
 def _installed_packages(command: str) -> List[Tuple[str, str, str]]:
     """``(ecosystem, name, version)`` for every registry install in a shell
     command. Reuses the parser the supply-chain rule gates installs with, so
-    this view and that verdict always agree on what counts as an install."""
+    this view and that verdict always agree on what counts as an install.
+    A tool run once (`npx jest`) is left out: it may be the project's own copy."""
     try:
         from prismor.runtime.policy_engine import _iter_install_argvs
         from supplychain.ecosystems.detector import detect_install
@@ -2904,7 +2907,7 @@ def _installed_packages(command: str) -> List[Tuple[str, str, str]]:
             event = detect_install(argv)
         except Exception:
             continue
-        for spec in (event.packages if event else []):
+        for spec in (event.packages if event and not event.run_once else []):
             # A redirection or a log path parses as an argument; only a
             # registry name with a plausible shape is a dependency.
             if spec.source == "registry" and _PKG_NAME_RE.match(spec.name):
