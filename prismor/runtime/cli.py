@@ -2070,7 +2070,9 @@ def _cmd_traces(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
 
 def _cmd_rca(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     from prismor.runtime import devlog
-    if args.command == "rca":
+    if args.command == "rca" and args.blocks:
+        emit(devlog.friction(None, args.days), as_json=args.json, formatter=devlog.format_stops)
+    elif args.command == "rca":
         sid = (devlog.resolve_session_id(args.session_id) if args.session_id
                else devlog.default_session_id(list_sessions(workspace, 50)))
         if not sid:
@@ -4580,8 +4582,11 @@ def build_parser() -> argparse.ArgumentParser:
     traces_parser.add_argument("--limit", type=int, default=200, help="Max sessions to load (default: 200)")
 
     # ── rca / blame / friction (developer views, prismor/runtime/devlog.py) ──
-    rca_parser = subparsers.add_parser("rca", help="What went wrong in a session: first failure, retry loops, reverts")
+    rca_parser = subparsers.add_parser("rca", help="What went wrong in a session: calls Prismor blocked, first failure, retry loops, reverts")
     rca_parser.add_argument("session_id", nargs="?", help="Session ID (default: the latest session)")
+    rca_parser.add_argument("--blocks", action="store_true",
+                            help="List the calls Prismor blocked across the newest 40 sessions, in every workspace")
+    rca_parser.add_argument("--days", type=int, default=14, help="With --blocks: how far back to look (default: 14)")
     blame_parser = subparsers.add_parser("blame", help="Which agent session wrote this file or line, and what it was asked")
     blame_parser.add_argument("target", help="path or path:line")
     friction_parser = subparsers.add_parser("friction", help="Failures that recur across sessions, as AGENTS.md lines")

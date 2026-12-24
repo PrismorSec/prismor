@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+- **What Prismor blocked is easy to find.** `prismor rca` and the session page list Prismor's blocks first, then its timeouts, and say who stopped every other refused call: auto mode, you, or something else. `prismor rca --blocks` and the dashboard's Sessions page list the blocks across recent sessions.
+- **A hook timeout records which call it refused.** The local audit trail keeps the command. The console gets the call's ID and a hash, and the command itself, with secrets masked, only under full capture.
+
 ### Changed
 - **`prismor explain` with no arguments shows the last call Prismor blocked,** with the command and the reason. It also works for calls the env guard stopped; naming their session used to fail with "has no event -1".
 - **The env guard says when it is guessing.** If a command names no env file but has a part Prismor can't read ahead of time, such as `$(cat files.txt)`, the message now names that part and how to rewrite it. Before, it said the command "sends the contents" of `.env`. What gets blocked is the same.

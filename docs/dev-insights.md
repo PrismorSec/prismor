@@ -35,11 +35,15 @@ table: the calls are known, the failures aren't, and `rca` says so.
 
 What went wrong in one session. Without an id it uses the latest session.
 
+- **Blocked by Prismor**: the calls a rule or a secret guard stopped, with the
+  reason. Calls refused because the check timed out are listed separately.
 - **First failure**, with the three calls before it.
 - **Retry loops**: the same call failing 3 or more times, with the time span and
   tokens spent.
 - **Reverted edits**: an edit that restores exactly what an earlier edit
   replaced.
+- **Stopped by something else**: calls refused by auto mode, by you, or by
+  another hook or permission rule.
 
 ```
 $ prismor rca d0c441fc…
@@ -51,6 +55,11 @@ Loop: failed 4× (09:38:08–09:38:16)
 ```
 
 Flags: `--workspace`, `--json`.
+
+`prismor rca --blocks` lists what Prismor blocked across the newest 40 sessions
+of the last 14 days, in every workspace (`--days` changes the window). The
+dashboard's **Sessions** page shows the same list under **Stopped by Prismor**.
+Sessions without a transcript Prismor can read are counted, not listed.
 
 ![Retry loop in the session panel](dev-insights/session-retry-loop.jpg)
 
