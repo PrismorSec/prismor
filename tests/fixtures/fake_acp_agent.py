@@ -62,7 +62,8 @@ def do_prompt(req_id, params):
     kind = op.get("op")
     if kind == "run":
         reply = call("terminal/create", {"sessionId": sid, "command": op["command"],
-                                         "args": op.get("args", []), "env": op.get("env", [])})
+                                         "args": op.get("args", []), "env": op.get("env", []),
+                                         **({"cwd": op["cwd"]} if "cwd" in op else {})})
         if "error" in reply:
             report(sid, reply)
         else:

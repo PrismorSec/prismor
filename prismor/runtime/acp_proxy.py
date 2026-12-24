@@ -85,6 +85,8 @@ _CAPABILITY_OF = {"terminal/create": "terminal", "fs/write_text_file": "fs.write
                   "fs/read_text_file": "fs.readTextFile"}
 #: Client → agent requests that reopen a session under the ``cwd`` they carry.
 _REOPENS = frozenset({"session/load", "session/resume"})
+#: What a tool call update says about the call, as :func:`permission_event` reads it.
+_CALL_FIELDS = ("kind", "title", "rawInput", "_meta", "locations", "content")
 #: Agent → client requests whose *result* (client → agent) is scanned.
 _SCANNED_RESULTS = frozenset({"fs/read_text_file", "terminal/output"})
 
@@ -165,21 +167,34 @@ def permission_call(params: Dict[str, Any]) -> Dict[str, Any]:
     """The v1-shaped tool call a ``session/request_permission`` is about.
 
     v1 puts it in ``toolCall``. v2 has an optional ``subject`` instead: a
-    ``tool_call``, a ``command``, or a type this proxy does not know. Those, and
-    a request with no subject, come back as text for the generic payload scan.
+    ``tool_call``, a ``command``, or a type this proxy does not know. An unknown
+    type is read by the fields it carries. What is left, and a request with no
+    subject, comes back as text for the generic payload scan, marked ``opaque``.
     """
     call = params.get("toolCall")
     if isinstance(call, dict):
         return call
     subject = params.get("subject")
     if isinstance(subject, dict):
-        if subject.get("type") == "tool_call" and isinstance(subject.get("toolCall"), dict):
+        if isinstance(subject.get("toolCall"), dict):
             return subject["toolCall"]
-        if subject.get("type") == "command" and isinstance(subject.get("command"), str):
+        if isinstance(subject.get("command"), str):
             return {"toolCallId": subject.get("toolCallId"), "kind": "execute",
-                    "title": subject["command"], "rawInput": {"command": subject["command"]}}
+                    "title": subject["command"], "rawInput": {"command": subject["command"]},
+                    "cwd": subject.get("cwd")}
     rest = {k: params[k] for k in ("description", "subject") if params.get(k)}
-    return {"title": str(params.get("title") or ""), "rawInput": rest}
+    return {"toolCallId": subject.get("toolCallId") if isinstance(subject, dict) else None,
+            "title": str(params.get("title") or ""), "rawInput": rest, "opaque": True}
+
+
+def _call_paths(call: Dict[str, Any]) -> List[str]:
+    """Every file a tool call names: its ``locations``, then its diffs (v1 puts
+    one ``path`` on a diff, v2 a ``changes`` list with ``path`` and ``oldPath``)."""
+    def dicts(value: Any) -> List[Dict[str, Any]]:
+        return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+    diffs = [c for c in dicts(call.get("content")) if c.get("type") == "diff"]
+    named = [*dicts(call.get("locations")), *diffs, *(c for d in diffs for c in dicts(d.get("changes")))]
+    return list(dict.fromkeys(str(n[k]) for n in named for k in ("path", "oldPath") if n.get(k)))
 
 
 def permission_event(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -205,10 +220,7 @@ def permission_event(params: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(v, dict) and v.get("toolName"):
             tool_name = str(v["toolName"])
             break
-    locations = call.get("locations") or []
-    loc_path = ""
-    if isinstance(locations, list) and locations and isinstance(locations[0], dict):
-        loc_path = str(locations[0].get("path") or "")
+    loc_path = next(iter(_call_paths(call)), "")
 
     native_by_kind = {"execute": "Bash", "edit": "Edit", "delete": "Write",
                       "move": "Write", "read": "Read", "search": "Grep",
@@ -238,10 +250,7 @@ def permission_events(params: Dict[str, Any]) -> List[Dict[str, Any]]:
     first = permission_event(params)
     out = [first]
     if first["type"] in ("file_read", "file_write"):
-        locations = permission_call(params).get("locations")
-        paths = [str(loc.get("path") or "") for loc in locations if isinstance(loc, dict)] \
-            if isinstance(locations, list) else []
-        out += [{**first, "path": p} for p in dict.fromkeys(paths) if p and p != first.get("path")]
+        out += [{**first, "path": p} for p in _call_paths(permission_call(params)) if p != first.get("path")]
     return out
 
 
@@ -249,6 +258,17 @@ def _resolve_known(text: str, secrets: Dict[str, str]) -> str:
     """Resolve the placeholders named in ``secrets``; leave every other one literal."""
     from prismor.runtime.cloaking.runtime import _PLACEHOLDER_RE
     return _PLACEHOLDER_RE.sub(lambda m: secrets.get(m.group(1), m.group(0)), text)
+
+
+def _once_only(msg: Dict[str, Any], params: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """The permission request without "always allow", if another allow is left."""
+    opts = params.get("options")
+    if isinstance(opts, list):
+        narrowed = [o for o in opts if not (isinstance(o, dict) and o.get("kind") == "allow_always")]
+        if any(isinstance(o, dict) and str(o.get("kind", "")).startswith("allow") for o in narrowed):
+            params = {**params, "options": narrowed}
+            msg = {**msg, "params": params}
+    return msg, params
 
 
 def _reject_option(options: Any) -> Optional[str]:
@@ -560,6 +580,7 @@ class AcpProxy:
             return
         session_id = params.get("sessionId")
         tool, body = client_call_event(method, params)
+        body = self._at_cwd(body, params.get("cwd"), session_id)
         event = self._event(session_id, "PreToolUse", tool, method, body)
         decision, err = self._evaluate(event, session_id)
         if err is not None:
@@ -738,16 +759,21 @@ class AcpProxy:
     def _guard_permission(self, msg: Dict[str, Any], params: Dict[str, Any]) -> None:
         session_id = params.get("sessionId")
         from prismor.runtime.contract import verdict_of
-        call = permission_call(params)
+        call = dict(permission_call(params))
+        opaque = bool(call.pop("opaque", False))
         # The request may carry only the call's id, or part of it: fill in what
         # the agent already reported about that call.
         with self._state_lock:
             seen = self._observed.get((str(session_id or ""), str(call.get("toolCallId") or "")), {})
-            call = {**{k: seen[k] for k in ("kind", "title", "rawInput", "_meta", "locations") if k in seen},
-                    **{k: v for k, v in call.items() if v}}
+            seen = {k: seen[k] for k in _CALL_FIELDS if k in seen}
+        if opaque and seen.get("rawInput"):
+            call, opaque = {**call, **seen}, False
+        else:
+            call = {**seen, **{k: v for k, v in call.items() if v}}
         tool_name, decision, err = "tool", None, None
         for shaped in permission_events({"toolCall": call}):
             tool_name = shaped.pop("tool_name", "tool")
+            shaped = self._at_cwd(shaped, call.get("cwd"), session_id)
             got, failed = self._evaluate(self._event(session_id, "PermissionRequest", tool_name,
                                                      "session/request_permission", shaped), session_id)
             err = err or failed
@@ -768,6 +794,10 @@ class AcpProxy:
             _log(f"would have refused permission ({blocking.get('ruleId')}) — prismor is paused")
             blocking = None
         if blocking is None:
+            if opaque and self.mode == "enforce" and not self._passthrough():
+                # Nothing here to judge, so a lasting yes would cover calls
+                # no policy has seen. The person is asked each time instead.
+                msg, params = _once_only(msg, params)
             self._forward_agent_request(msg, params)
             return
         verdict = verdict_of(blocking)
@@ -775,13 +805,8 @@ class AcpProxy:
             # Step-up is exactly what this request is: let the human decide —
             # but only this once. "Always allow" would let every later call of
             # the kind skip both the human and the policy.
-            opts = params.get("options")
-            if verdict == "step_up" and isinstance(opts, list):
-                narrowed = [o for o in opts if not (isinstance(o, dict) and o.get("kind") == "allow_always")]
-                if narrowed and any(isinstance(o, dict) and str(o.get("kind", "")).startswith("allow")
-                                    for o in narrowed):
-                    params = {**params, "options": narrowed}
-                    msg = {**msg, "params": params}
+            if verdict == "step_up":
+                msg, params = _once_only(msg, params)
             self._forward_agent_request(msg, params)
             return
         option = _reject_option(params.get("options"))
@@ -820,7 +845,7 @@ class AcpProxy:
                 if len(self._observed) > 2000:  # an agent that never completes calls
                     self._observed.clear()
                 rec = self._observed[key] = {"covered": False}
-            for name in ("kind", "title", "locations"):
+            for name in ("kind", "title", "locations", "content"):
                 if update.get(name):
                     rec[name] = update[name]
             if isinstance(update.get("rawInput"), dict) and update["rawInput"]:
@@ -851,7 +876,7 @@ class AcpProxy:
     def _audit_call(self, session_id: str, rec: Dict[str, Any]) -> None:
         """Screen a completed in-process call (observe only) and its output."""
         try:
-            call = {k: rec[k] for k in ("kind", "title", "rawInput", "_meta", "locations") if k in rec}
+            call = {k: rec[k] for k in _CALL_FIELDS if k in rec}
             if not call.get("rawInput") and not call.get("title"):
                 return
             shaped = permission_event({"toolCall": call})
@@ -945,9 +970,24 @@ class AcpProxy:
         elif method in _REOPENS and "result" in msg and params.get("sessionId"):
             session_id = str(params["sessionId"])
         if session_id:
-            self._scan_session_memory(session_id)
+            if method == "session/fork":
+                self._inherit_risk(str(params.get("sessionId") or ""), session_id)
+            self._scan_session_memory(session_id, params.get("additionalDirectories"))
 
-    def _scan_session_memory(self, session_id: str) -> None:
+    def _inherit_risk(self, source: str, fork: str) -> None:
+        """A fork starts with its source's conversation, so with its risk too:
+        injection taint, tags, labels and the untrusted text it has read."""
+        try:
+            from prismor.runtime.trifecta import inherit_session
+            with self._state_lock:
+                known = source in self._session_cwd
+            into = self._workspace_for(fork)
+            inherit_session(self._workspace_for(source) if known else into, self._sid(source),
+                            into, self._sid(fork))
+        except Exception as exc:
+            _log(f"could not carry the source session's risk into the fork: {exc}")
+
+    def _scan_session_memory(self, session_id: str, extra_dirs: Any = None) -> None:
         """The SessionStart scan, at the moment ACP actually starts a session.
 
         Without it the runtime piggy-backs the project-memory scan on the
@@ -957,10 +997,22 @@ class AcpProxy:
         hook does, and the person in the editor is told what was found.
         """
         try:
-            from prismor.runtime.hooks import _read_project_memory
+            from prismor.runtime.hooks import _discover_memory_files, _read_project_memory
             from prismor.runtime.instruction_text import strip_prismor_managed
             root = self._workspace_for(session_id)
             memory = _read_project_memory(root)
+            for d in extra_dirs if isinstance(extra_dirs, list) else []:
+                if not (isinstance(d, str) and os.path.isabs(d) and os.path.isdir(d)):
+                    continue
+                for path in _discover_memory_files(Path(d)):
+                    if str(path) in memory["files"]:
+                        continue
+                    more = _read_project_memory(root, only=path)
+                    memory["content"] += "\n\n" + more["content"]
+                    memory["files"] += more["files"]
+                    memory["digests"].update(more["digests"])
+                    for flag in ("truncated", "has_invisible_controls"):
+                        memory[flag] = memory[flag] or more[flag]
             body: Dict[str, Any] = {"type": "memory",
                                     "content": strip_prismor_managed(memory["content"])}
             event = self._event(session_id, "SessionStart", "__session__", "session/new", body)
@@ -1124,6 +1176,14 @@ class AcpProxy:
             },
             **body,
         }
+
+    def _at_cwd(self, body: Dict[str, Any], cwd: Any, session_id: Optional[str]) -> Dict[str, Any]:
+        """A command that runs outside the session's own folder, as the shell
+        would have it: ``cd <cwd> && …``, so relative paths mean what they will."""
+        if body.get("type") != "shell" or not isinstance(cwd, str) or not os.path.isabs(cwd) \
+                or os.path.realpath(cwd) == os.path.realpath(str(self._workspace_for(session_id))):
+            return body
+        return {**body, "command": f"cd {shlex.quote(cwd)} && {body['command']}"}
 
     def _evaluate(self, event: Dict[str, Any], session_id: Optional[str], *,
                   quiet: bool = False, fail_open: bool = False, mode: Optional[str] = None):

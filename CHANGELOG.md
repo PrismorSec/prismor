@@ -2,7 +2,9 @@
 
 ### Fixed
 - **`prismor acp` applies the project's policy to resumed and forked sessions.** After `session/resume` or `session/fork` it used the policy of the folder it was launched from and did not scan the project's instruction files.
-- **`prismor acp` screens ACP v2 permission requests.** v2 (beta) moves the call from `toolCall` to `subject`, so a request policy would refuse was put to the human with no check. A request that carries only a call's ID is now screened with what the agent already reported about that call. See [ACP proxy](docs/acp.md).
+- **`prismor acp` screens ACP v2 permission requests.** v2 (beta) moves the call from `toolCall` to `subject`, so a request policy would refuse was put to the human with no check. A request that carries only a call's ID is now screened with what the agent already reported about that call. A request with no call to judge loses its "Always allow" option in enforce mode. See [ACP proxy](docs/acp.md).
+- **`prismor acp`: a forked session keeps its source's risk history,** so a session that read an injected page is still treated that way after a fork.
+- **`prismor acp` scans the instruction files in a session's additional folders,** checks a command in the folder it will run in, and checks every file named in a proposed diff.
 
 ## [1.94.2] — 2026-12-23
 
