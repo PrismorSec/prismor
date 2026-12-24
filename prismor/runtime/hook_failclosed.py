@@ -12,7 +12,6 @@ import functools
 import io
 import json
 import os
-import re
 import sys
 from contextlib import contextmanager
 from typing import Callable, Iterator, List, Optional
@@ -302,16 +301,14 @@ _CALL_WINDOW = 8000
 _CALL_KEEP = 2000
 
 
-_PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----.*?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|\Z)", re.S)
-
-
 def _call_window(text: str) -> str:
     """The start of ``text``, cut between words so no value is left in half,
     and without key blocks, which can run past the cut."""
     if len(text) > _CALL_WINDOW:
         text = text[:_CALL_WINDOW]
         text = text[:max(text.rfind(" "), text.rfind("\n"), 0)]
-    return _PRIVATE_KEY.sub("[REDACTED]", text)
+    from prismor.runtime.cloaking.patterns import mask_private_keys
+    return mask_private_keys(text)
 
 
 def _timed_out_call(payload: dict) -> dict:

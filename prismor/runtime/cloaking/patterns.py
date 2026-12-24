@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import List
+from typing import Iterable, List, Tuple
 
 # builtin_patterns.txt lives one directory up from this module.
 _BUILTIN_FILE = Path(__file__).resolve().parent / "builtin_patterns.txt"
@@ -108,6 +108,121 @@ def find_credentials(text: str) -> List[str]:
 
 
 _MASK = "[REDACTED:secret]"
+
+# ── Private key blocks ───────────────────────────────────────────────────────
+# Not a line in builtin_patterns.txt: that list also decides what the guards
+# vault and block, and one grep pattern sees only the first line of a key.
+#
+# A PEM or PGP marker, also with the spaces URL-encoded. Every label counts, so
+# a certificate next to a key ends the key.
+_KEY_MARK = re.compile(
+    r"-{4,5}(?:[ +]|%20)?(BEGIN|END)((?:(?:[ +]|%20)[A-Z0-9]{1,20}){1,7})(?:[ +]|%20)?-{4,5}")
+_KEY_RUN = re.compile(r"[A-Za-z0-9+/=%]+")
+# What may stand between two runs of a key body: line breaks, the backslash of
+# a literal \\n, and what quoting, diffs, `cat -n` or `grep -n` put around a
+# line. No letters: a command placed after a fake BEGIN line must stay readable.
+_KEY_GAP = re.compile(r"""[\s\\'",:>|()\-]*""")
+_KEY_HEADERS = re.compile(
+    r"""(?:[\s\\'",:>|()\-]|[nrt0-9])*(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID)"""
+    r""":[^\n\\'"]{0,200}""")
+_KEY_FILLER = re.compile(r"[0-9]{1,6}|[+nrt]")   # a line number, a joining +, a lone \\n
+
+
+def _keyish(run: str) -> bool:
+    """Looks like base64 of random bytes, and not like a word or a path."""
+    return (len(run) >= 16 and any(c.islower() for c in run)
+            and any(c.isupper() for c in run) and any(c.isdigit() for c in run))
+
+
+def _key_body(text: str, start: int, stop: int, forward: bool, closed: bool) -> Tuple[int, int]:
+    """The base64 runs that follow ``start`` (or, backward, precede ``stop``)
+    with nothing but separators between them; ``(0, 0)`` when there is no key."""
+    runs: Iterable["re.Match[str]"] = _KEY_RUN.finditer(text, start, stop)
+    if not forward:
+        runs = reversed(list(runs))
+    edge = start if forward else stop
+    lo = hi = shorts = 0
+    longs = found = False
+    for m in runs:
+        gap = (edge, m.start()) if forward else (m.end(), edge)
+        if not _KEY_GAP.fullmatch(text, *gap):
+            break
+        edge = m.end() if forward else m.start()
+        run = m.group(0)
+        if len(run) >= 16:
+            if forward and not longs and not _keyish(run):
+                break
+            longs, found = True, found or _keyish(run)
+        elif _KEY_FILLER.fullmatch(run):
+            continue
+        else:
+            # The short last line of a body and a PGP checksum, nothing else:
+            # any other word may be a command.
+            # ponytail: up to 15 characters of a key cut off mid-line and then
+            # followed by other text stay; they do not help rebuild the key.
+            shorts += 1
+            last = run[0] == "=" or run[-1] == "=" or (
+                (closed or stop == len(text)) and _KEY_GAP.fullmatch(text, edge, stop))
+            if shorts > 2 or longs != forward or (forward and not last):
+                break
+        lo, hi = (lo if hi else m.start(), m.end()) if forward else (m.start(), hi or m.end())
+    if lo and text[lo - 1] == "\\" and text[lo] in "nrt":
+        lo += 1  # the letter of a literal \\n: without it the JSON around the key breaks
+    return (lo, hi) if found else (0, 0)
+
+
+def private_key_spans(text: str) -> List[Tuple[int, int]]:
+    """``(start, end)`` of the body of every PEM or PGP private key in ``text``.
+
+    Also of a block cut off before its END line, of the rest of one whose start
+    is gone (the guards vault the header and first line as one value), and of
+    keys with literal ``\\n`` as in JSON. The BEGIN/END lines and any headers are
+    left out, as are public keys and certificates. One pass over the text.
+    """
+    if "PRIVATE" not in text:
+        return []
+    marks = [(m.start(), m.end(), m.group(1) == "BEGIN", "PRIVATE" in m.group(2) and "KEY" in m.group(2))
+             for m in _KEY_MARK.finditer(text)]
+    spans: List[Tuple[int, int]] = []
+    for i, (start, end, begin, private) in enumerate(marks):
+        if not private:
+            continue
+        if begin:
+            stop = marks[i + 1][0] if i + 1 < len(marks) else len(text)
+            closed = i + 1 < len(marks) and not marks[i + 1][2]
+            head = _KEY_HEADERS.match(text, end, stop)
+            while head:
+                end, head = head.end(), _KEY_HEADERS.match(text, head.end(), stop)
+            span = _key_body(text, end, stop, True, closed)
+        else:
+            span = _key_body(text, marks[i - 1][1] if i else 0, start, False, True)
+        if span[1]:
+            spans.append(span)
+    return spans
+
+
+def mask_private_keys(text: str, registered: Iterable[str] = ()) -> str:
+    """``text`` with the body of every private key replaced by a marker.
+
+    Run it before any other masking: a pattern or a vault entry that takes only
+    the first line leaves the rest with no BEGIN line to find it by. A key that
+    is in ``registered`` whole is left for the caller to swap for its name.
+    """
+    spans = private_key_spans(text)
+    if not spans:
+        return text
+    whole = [m.span() for v in (r.strip() for r in registered) if "PRIVATE" in v and "END" in v and v in text
+             for m in re.finditer(re.escape(v), text)]
+    out, pos = [], 0
+    for lo, hi in sorted(spans):
+        if hi <= pos or any(a <= lo and hi <= b for a, b in whole):
+            continue
+        if lo >= pos:
+            out += [text[pos:lo], _MASK]
+        pos = hi
+    return "".join(out) + text[pos:]
+
+
 _mask_cache: tuple = ((), [])
 
 
@@ -139,7 +254,8 @@ def mask_credentials(text: str) -> tuple:
     """
     if not text:
         return text, 0
-    n = 0
+    masked = mask_private_keys(text)
+    n, text = int(masked != text), masked
     for r in _mask_res():
         text, k = r.subn(_MASK, text)
         n += k

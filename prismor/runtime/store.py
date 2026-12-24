@@ -255,16 +255,17 @@ def mask_secret_patterns(text: str) -> str:
     if not isinstance(text, str) or not text:
         return text
     try:
-        from prismor.runtime.cloaking.patterns import all_patterns
+        from prismor.runtime.cloaking.patterns import all_patterns, private_key_spans
+        keys = private_key_spans(text)
         rx = _compile_secret_patterns(tuple(all_patterns()))
     except Exception:
-        rx = None
+        keys, rx = [], None
     # Spans from both pattern sets are taken on the original text, then merged:
     # masking in sequence would hide the key id the AWS id+secret pattern
     # anchors on. The data_boundary set is what the proxy uses toward the
     # upstream (URL passwords, AWS secret keys, PEM bodies) and goes beyond the
     # cloak set, so the log never keeps what the upstream was spared.
-    spans = [m.span() for m in rx.finditer(text)] if rx else []
+    spans = keys + ([m.span() for m in rx.finditer(text)] if rx else [])
     # A key in a URL parameter (``?exaApiKey=<uuid>``) has no recognisable
     # shape, only a recognisable name. MCP servers put keys there routinely.
     if "://" in text:
@@ -306,12 +307,14 @@ def _recloak_event(event: Dict[str, Any], secret_map: Optional[List[tuple[str, s
 
     Pass ``secret_map`` when scrubbing many events: loading it reads every
     vault file."""
+    from prismor.runtime.cloaking.patterns import mask_private_keys
     if secret_map is None:
         secret_map = _load_secret_map()
 
     def scrub(obj: Any) -> Any:
         if isinstance(obj, str):
-            s = obj
+            # Before the vault values: one of them can be a key's first line only.
+            s = mask_private_keys(obj, (real for real, _ in secret_map))
             for real, placeholder in secret_map:
                 if real in s:
                     s = s.replace(real, placeholder)
