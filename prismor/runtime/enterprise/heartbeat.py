@@ -1,8 +1,8 @@
 """Per-tool-call volume heartbeat — makes "tool calls inspected" a real number.
 
 Findings-only telemetry tells the org what was *flagged*; it says nothing about
-how much the agent actually did. This module counts every hook-dispatched tool
-call locally and, at most once per ``FLUSH_INTERVAL`` seconds, uploads one
+how much the agent actually did. This module counts every tool call once (see
+``is_call``) locally and, at most once per ``FLUSH_INTERVAL`` seconds, uploads one
 ``agent_activity`` record *per agent instance* carrying the accumulated count.
 The control plane sums the ``count`` column for the "tool calls inspected" KPI.
 
@@ -249,13 +249,51 @@ def _load(path: Path) -> Dict[str, Any]:
     return {"v": 2, "last_flush": float(data.get("last_flush", time.time())), "counters": counters}
 
 
+# What an event is about when it is not a tool call. The console has a similar
+# list for the rows it receives (NOT_A_CALL in its lib/extended-capture.ts).
+_NOT_CALL_TYPES = frozenset({
+    "prompt", "assistant_response", "assistant_interim", "model_refusal", "memory",
+    "subagent_stop", "cloak", "decision_outcome", "hook_decision", "config",
+    "skill_manifest", "rate_limit", "mcp_repeat", "mcp_tools", "spend_budget",
+    "model_policy", "mcp_allowlist",
+})
+_NOT_CALL_EVENTS = frozenset({
+    "permissionrequest", "subagentstart", "subagentstop", "sessionstart", "sessionend",
+    "stop", "notification", "precompact", "sandboxdenied", "sandboxegress",
+})
+# Text a transcript surface screens again on every turn.
+_NOT_CALL_SOURCES = frozenset({"assistant", "user_message", "previous_tool_output", "tool_result"})
+
+
+def is_call(event: Dict[str, Any]) -> bool:
+    """Whether this event is the one that counts its tool call.
+
+    Agents report a call before it runs and again after it, and prompts and
+    replies come through the same evaluation. Counting every event showed about
+    twice the calls. Every hook set Prismor installs reports before the call, so
+    only an event known to be something else is left out: an agent that names no
+    event keeps its count.
+    ponytail: a Cursor hook file older than its preToolUse entry reports edits
+    only afterwards, and those are missed until the hooks are reinstalled."""
+    meta = event.get("metadata")
+    meta = meta if isinstance(meta, dict) else {}
+    if event.get("type") in _NOT_CALL_TYPES or str(meta.get("source") or "") in _NOT_CALL_SOURCES:
+        return False
+    if meta.get("provider_side") or meta.get("acp_observed"):
+        return True  # ran where Prismor could not see it start; this is its one report
+    name = str(event.get("agent_event") or "").lower().replace("_", "")
+    return not (name.startswith(("post", "after")) or name.endswith(".after") or name in _NOT_CALL_EVENTS)
+
+
 def record_call(
     agent: Optional[str] = None,
     session_id: Optional[str] = None,
     agent_name: Optional[str] = None,
+    calls: int = 1,
 ) -> None:
-    """Count one inspected tool call for one agent instance. Never raises; no-op
-    when not enrolled."""
+    """Count one inspected tool call for one agent instance. ``calls=0`` notes
+    that the session was active without one. Never raises; no-op when not
+    enrolled."""
     if not _identity.is_enrolled():
         return
     path = _counter_path()
@@ -271,7 +309,7 @@ def record_call(
             if key not in counters and len(counters) >= MAX_COUNTER_KEYS:
                 key = _counter_key(agent, "")
             slot = counters.setdefault(key, {"count": 0, "session_id": None})
-            slot["count"] = int(slot.get("count", 0)) + 1
+            slot["count"] = int(slot.get("count", 0)) + calls
             if session_id:
                 slot["session_id"] = session_id
                 # Per-session counts: one instance can run two sessions in the
@@ -280,7 +318,7 @@ def record_call(
                 # land on the last session as before.
                 per = slot.setdefault("sessions", {})
                 if session_id in per or len(per) < 50:
-                    per[session_id] = int(per.get(session_id, 0)) + 1
+                    per[session_id] = int(per.get(session_id, 0)) + calls
             data.setdefault("last_flush", time.time())
             data["v"] = 2
             path.write_text(json.dumps(data), encoding="utf-8")
@@ -295,14 +333,15 @@ def record_call(
 def _session_counts(slot: Dict[str, Any]) -> list:
     """[(session_id, count)] for one counter slot. Calls not in the per-session
     map (older counter files, sessions past the cap, calls with no session)
-    go to the slot's last session, as before."""
+    go to the slot's last session, as before. A session that only had prompts is
+    reported with 0, so it still counts as an active session."""
     total = int(slot.get("count", 0) or 0)
-    per = {k: int(v) for k, v in (slot.get("sessions") or {}).items() if int(v) > 0}
+    per = {k: int(v) for k, v in (slot.get("sessions") or {}).items()}
     rest = total - sum(per.values())
     if rest > 0:
         last = slot.get("session_id")
         per[last] = per.get(last, 0) + rest
-    return [(sid, n) for sid, n in per.items() if n > 0]
+    return list(per.items())
 
 
 def maybe_flush(now: Optional[float] = None, force: bool = False, timeout: float = 6.0,

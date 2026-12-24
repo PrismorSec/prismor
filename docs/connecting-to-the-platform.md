@@ -185,7 +185,7 @@ upload elsewhere.
 
 ## 4. Heartbeat
 
-`heartbeat` counts inspected tool calls locally and uploads one `agent_activity`
+`heartbeat` counts each inspected tool call once, locally, and uploads one `agent_activity`
 record per ≤60s carrying *only a count* + agent/session enums — volume, not
 detail — gated to managed workspaces. Powers the "tool calls inspected" KPI. Once an hour it also sends a device status
 record: Prismor version and install kind, platform, bash version and locale, and
