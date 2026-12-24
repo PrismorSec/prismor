@@ -1472,6 +1472,8 @@ def persist_runtime_findings(
                     "pattern": finding.get("pattern"),
                     "when": finding.get("when"),
                     **({"matchedText": finding["matchedText"]} if finding.get("matchedText") else {}),
+                    # A call a bash cloak hook stopped has no event row to look it up in.
+                    **({"call": _recloak_event(finding["call"])} if finding.get("call") else {}),
                     # Same id as the console's event row (see runtime.py).
                     "eventId": finding.get("eventId"),
                     "source": "runtime",

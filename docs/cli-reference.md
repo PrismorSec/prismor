@@ -120,6 +120,7 @@ prismor
     ├─ wsl-sync               Windows system install: install Prismor inside running WSL2 distros (task)
     ├─ workspace <action>     Show/set whether this workspace is org-managed or personal
     ├─ exempt <action>        Request an admin exemption for this repo
+    ├─ explain [session]      Show the last blocked call and why
     ├─ report-fp <event-id>   Ask a reviewer to check a block as a false positive
     └─ logout                 Un-enroll (remove device identity + cached policy)
 ```
@@ -646,6 +647,7 @@ Deep dive: [Learning](learning.md).
 | `prismor wsl-sync` | `--force`, `--json`, `--quiet` | Windows system installs only, run as the signed-in user: install or repair Prismor inside each running WSL2 distro (`wsl -u root`), skipping WSL1 and container-engine distros. Run every 10 minutes by the `Prismor WSL Sync` task. See [System install](system-install.md#wsl-windows). |
 | `prismor workspace [managed\|personal\|auto]` | — | With no argument, shows whether this workspace is org-managed (org policy + telemetry) or personal (local-only). Pass `managed`/`personal`/`auto` to set it. Org-claimed repos can't be downgraded, and `personal` is ignored entirely when the org policy sets `allow_personal_workspaces: false`. |
 | `prismor exempt request` | `--reason` | Ask an org admin to relax specific non-floor rules for this repo; served back in the signed policy. |
+| `prismor explain [session-id]` | `--event`, `--json`, `--workspace` | Show the last call Prismor blocked in this folder (or on this machine, if none here): the command, the part that caused the block, and why. With a session ID, every flagged event of that session, judged again under today's policy. |
 | `prismor report-fp <event-id>` | `--reason` | Report a block as a likely false positive. Only asks: a reviewer labels it on the console, nothing is unblocked. |
 | `prismor logout` | — | Un-enroll: removes the device identity and cached remote policy. Local protection stays on. |
 

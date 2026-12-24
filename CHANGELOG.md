@@ -1,6 +1,8 @@
 ## [Unreleased]
 
 ### Changed
+- **`prismor explain` with no arguments shows the last call Prismor blocked,** with the command and the reason. It also works for calls the env guard stopped; naming their session used to fail with "has no event -1".
+- **The env guard says when it is guessing.** If a command names no env file but has a part Prismor can't read ahead of time, such as `$(cat files.txt)`, the message now names that part and how to rewrite it. Before, it said the command "sends the contents" of `.env`. What gets blocked is the same.
 - **`prismor pause --hard` also lets agents edit Prismor itself** (its policy, hooks and settings), and warns you that it does. Before, only `prismor unlock` did. The unlock password, signing keys, pause marker and audit trail stay protected. An org that turned self-edit off keeps it off, and its limit on unlock windows applies here too. The pause has to be signed with the unlock password. A hard pause that is already active when you update gains this as well; run `prismor resume` first if you don't want that. See [Pause and resume](docs/pause-and-login.md).
 
 ### Fixed

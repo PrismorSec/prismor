@@ -10,7 +10,10 @@
 # vault NAME (never the value), the static pattern that matched, and a deny's
 # reason (paths, key and vault names).
 #
-#   prismor_cloak_event <source> <action> <session_id> [name] [pattern] [tool] [reason]
+#   prismor_cloak_event <source> <action> <session_id> [name] [pattern] [tool] [reason] [command] [cause]
+#
+# command: what was stopped, already masked by the caller, and cause: the part of
+# it that led to the block. Both stay in the local store, for `prismor explain`.
 #
 # source: prompt | prompt_file | tool_input | read | env_guard | mcp_output | command | output
 # action: redacted | blocked | used
@@ -35,10 +38,13 @@ prismor_cloak_event() {
   # One short line per append, so concurrent hooks do not interleave.
   jq -cn --arg source "$1" --arg action "$2" --arg session "${3:-}" \
     --arg name "${4:-}" --arg pattern "${5:-}" --arg tool "${6:-}" --arg reason "${7:-}" \
+    --arg command "${8:-}" --arg cause "${9:-}" \
     --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     '{ts: $ts, source: $source, action: $action, session_id: $session,
       name: $name, pattern: ($pattern | .[0:200]), tool: $tool,
-      reason: ($reason | .[0:500])}' \
+      reason: ($reason | .[0:500])}
+     + (if $command == "" then {} else {command: ($command | .[0:1500])} end)
+     + (if $cause == "" then {} else {cause: ($cause | .[0:300])} end)' \
     >> "$file" 2>/dev/null || true
 }
 
