@@ -3,7 +3,11 @@ drawn from past sessions. Every control is checked against the real decision on
 a watch-only hook, because that is what a new install runs."""
 
 import json
+import re
+import shutil
+import subprocess
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -125,6 +129,45 @@ def test_no_history_claims_nothing_about_it(home, tmp_path):
     assert [s["id"] for s in items] == ["block"]
     agents_on = [{**WATCHED[0], "state": "block"}]
     assert suggestions.suggest(home, agents_on, suggestions.Scan(home)) == []
+
+
+def test_an_empty_reading_is_kept_until_asked_for_again(home, tmp_path, monkeypatch):
+    monkeypatch.setattr(suggestions, "_scans", {})
+
+    def calls(**kw):
+        found = suggestions.scan(home, **kw)
+        found.thread.join(60)
+        return found.calls
+
+    assert calls() == 0
+    _history(tmp_path, ["ls"])
+    assert calls() == 0
+    assert calls(fresh=True) == 1
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_the_limits_step_offers_check_again_only_when_it_would_help():
+    html = (Path(suggestions.__file__).parent / "dashboard.html").read_text(encoding="utf-8")
+    step = re.search(r"function gsStepLimits\(\) \{.*?\n\}", html, re.S).group(0)
+    js = "let _gs;" + step + r"""
+const assert = require('assert');
+const gsItems = () => [], gsIsOn = () => false, fmtNum = String, gsPlural = (n, w) => n + w;
+const gsBtn = (label, call) => label + '|' + call, gsCard = c => c;
+const draw = (status, calls, managed) => {
+  _gs = {managed, scan: {status, calls, sessions: calls, total: calls, oldest: ''}};
+  return gsStepLimits();
+};
+const again = 'Check again|loadGetStarted(true)';
+assert.equal(draw('done', 0).action, again);
+assert.equal(draw('failed', 0).action, again);
+assert.equal(draw('reading', 0).action, '');
+assert.equal(draw('done', 5).action, '');
+assert.match(draw('done', 5, true).rows, /Your organization sets these limits/);
+assert.match(draw('done', 5, false).rows, /Nothing to suggest from your history/);
+assert.match(draw('reading', 0, true).rows, /Still reading/);
+"""
+    r = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
 
 
 def test_every_suggested_rule_exists_and_can_be_asked_about():
