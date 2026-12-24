@@ -960,7 +960,7 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             result = {
                 "global": read_policy_layer("global"),
                 "project": read_policy_layer("project", workspace),
-                "enterprise": read_policy_layer("enterprise"),
+                "enterprise": read_policy_layer("enterprise", workspace),
                 "precedence": get_policy_precedence(workspace),
                 "enrollment": enrollment,
                 "workspace": str(workspace) if workspace else None,
@@ -1050,6 +1050,10 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 data["updating"] = refresh_in_background(
                     qint("since_hours", 0), sessions=[(it.get("workspace") or "", it["sessionId"]) for it in rows])
                 _add_session_costs(rows)
+                from prismor.runtime.logs import blocked_by_session
+                blocked = blocked_by_session(-(-qint("since_hours", 0) // 24))
+                for it in rows:  # unknown until Logs has counted once
+                    it["blockCount"] = None if blocked is None else blocked.get(it["sessionId"], 0)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
                 return
@@ -1311,7 +1315,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 elif path == "/api/blame":
                     data = devlog.blame(qstr("path"), qint("line", 0) or None)
                 else:
-                    data = devlog.friction(qstr("workspace") or None, qint("days", 14))
+                    from prismor.runtime.logs import stops
+                    data = {**devlog.friction(qstr("workspace") or None, qint("days", 14)), **stops(qint("days", 14))}
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
                 return
