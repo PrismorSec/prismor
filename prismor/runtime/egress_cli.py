@@ -69,6 +69,12 @@ def _save_policy_file(workspace: Path, data: Dict[str, Any]) -> None:
     import yaml
 
     path = _policy_path(workspace)
+    if path.exists():  # _load_policy_file read a broken file as empty
+        from prismor.runtime.policy_engine import _read_policy_text, policy_layer_error
+        problem = policy_layer_error(_read_policy_text(path))
+        if problem:
+            print(_c(f"Not saved: {path} is invalid ({problem}). Fix it first.", _RED))
+            sys.exit(1)
     path.parent.mkdir(parents=True, exist_ok=True)
     data.setdefault("version", "1.0")
     data.setdefault("rules", [])
@@ -76,15 +82,13 @@ def _save_policy_file(workspace: Path, data: Dict[str, Any]) -> None:
 
 
 def _egress_block(data: Dict[str, Any]) -> Dict[str, Any]:
-    settings = data.setdefault("settings", {})
-    if not isinstance(settings, dict):
-        settings = {}
-        data["settings"] = settings
-    block = settings.setdefault("egress", {})
-    if not isinstance(block, dict):
-        block = {}
-        settings["egress"] = block
-    return block
+    from prismor.runtime.store import _egress_settings_block
+
+    try:
+        return _egress_settings_block(data)
+    except ValueError as exc:
+        print(_c(str(exc), _RED))
+        sys.exit(1)
 
 
 def _org_ships_egress(workspace: Path) -> bool:

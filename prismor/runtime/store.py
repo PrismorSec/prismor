@@ -4673,15 +4673,43 @@ def write_policy_layer(scope: str, content: str, workspace: Optional[Path] = Non
 # makes the org-managed refusal apply here too.
 
 def _egress_settings_block(data: Dict[str, Any]) -> Dict[str, Any]:
+    """The project's egress block, for editing. A project without one starts
+    from the settings in force there, not from nothing."""
     settings = data.setdefault("settings", {})
     if not isinstance(settings, dict):
         settings = {}
         data["settings"] = settings
-    block = settings.setdefault("egress", {})
+    block = settings.get("egress")
     if not isinstance(block, dict):
-        block = {}
-        settings["egress"] = block
+        block = settings["egress"] = _inherited_egress(settings)
     return block
+
+
+def _inherited_egress(project_settings: Dict[str, Any]) -> Dict[str, Any]:
+    """The egress settings that apply to a project with no block of its own.
+
+    The engine takes ``settings.egress`` whole from the last layer that sets
+    it, so a new project block has to repeat what the user's (or, on a system
+    install, the machine's) policy says. Empty when egress is off. Raises
+    ValueError when that policy can't be read: there is nothing to repeat.
+    """
+    from prismor.runtime.policy_engine import _load_yaml, _read_policy_text, policy_layer_error
+    path = _global_policy_path()
+    raw: Dict[str, Any] = {}
+    if path.exists():
+        problem = policy_layer_error(_read_policy_text(path))
+        if problem:
+            raise ValueError(f"Not saved: {path} is invalid ({problem}). Fix it first.")
+        raw = _load_yaml(path) or {}
+    lower = raw.get("settings") or {}
+    block = lower.get("egress")
+    if isinstance(block, dict) and block.get("enabled"):
+        return block  # _load_yaml hands out a copy
+    # The deprecated flat list, as EgressPolicy.from_settings reads it.
+    legacy = {**lower, **project_settings}.get("egress_allowlist")
+    if legacy and isinstance(legacy, (list, tuple)):
+        return {"enabled": True, "mode": "observe", "default": "deny", "allow": list(legacy)}
+    return {}
 
 
 def _entry_to_dict(entry: Any) -> Dict[str, Any]:
@@ -4766,8 +4794,10 @@ def _load_project_policy(workspace: Path) -> Dict[str, Any]:
     ppath = _project_policy_path(workspace)
     if not ppath.exists():
         return {"version": "1.0"}
-    loaded = _load_yaml(ppath)
-    return loaded if isinstance(loaded, dict) else {"version": "1.0"}
+    loaded = _load_yaml(ppath) or {"version": "1.0"}
+    if not isinstance(loaded, dict):  # saving would replace all of it
+        raise ValueError(f"Not saved: {ppath} is invalid (the top level must be a mapping). Fix it first.")
+    return loaded
 
 
 def set_egress_option(workspace: Path, field: str, value: Any) -> Dict[str, Any]:
