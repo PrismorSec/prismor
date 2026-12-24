@@ -81,7 +81,7 @@ token instead of getting a random one per start.
 |---|---|
 | `GET /` | The HTML dashboard |
 | `GET /health` | `{"status": "ok", "ts": …}` |
-| `GET /api/stats` | Aggregate stats for the KPIs / charts |
+| `GET /api/stats` | Aggregate stats for the KPIs / charts. This and the lists below answer 500 with the reason when the database cannot be read, never zeros |
 | `GET /api/sessions` | Paginated sessions (`?page&limit&sort&dir`). Each row carries `costUsd` (estimated, list prices; `null` when its model has no known price), `costKnown` (`false` when no usage is on this machine for it, not $0), `costTokens` and `costTurns`. The Sessions page shows the cost on each session's line |
 | `GET /api/findings` | Paginated findings (`?page&limit&agent&severity&category&q`) |
 | `GET /api/events` | Paginated events (`?page&limit&verdict&agent`) |
@@ -276,6 +276,17 @@ is read-only. To fix what it finds, run `prismor discover --fix`. Cloud agents
 (`discover aws`, `discover entra`, `discover m365`) are not on this page.
 
 ### Policy Control tab
+
+The precedence card lists each layer and which one governs this workspace. The
+organization policy counts only when its signature verifies and your
+organization manages this workspace, the same test the runtime uses; otherwise
+the card says why it is not in use. The Global policy (`~/.prismor/policy.yaml`)
+applies to every project on this computer. A project policy is applied after it,
+and an organization policy last.
+
+The **Rules** list shows every rule in force, custom ones included. A rule that a
+layer other than this project switched off says which one. Switching a rule here
+changes only this project's `.prismor/policy.yaml`.
 
 Shows the **effective** state, not the static file: the mode chip reflects what
 actually blocks (an explicit-selection install shows *N blocking / M total*

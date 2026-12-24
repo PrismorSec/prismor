@@ -4947,11 +4947,12 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 
   <!-- Global policy -->
   <div id="pscope-global" class="policy-scope-pane">
-    <div class="banner banner-warn">
+    <div class="banner banner-info">
       <span class="banner-icon"><svg class="icon"><use href="#i-globe"/></svg></span>
       <div class="banner-text">
-        <strong>Global policy: not applied by the runtime yet</strong>
-        Edits here do not change what agents may do. Use the <strong>Project</strong> tab.
+        <strong>Global policy</strong>
+        Applies to every project on this computer. A project policy can change it for one project,
+        and an organization policy overrides both. Neither file can switch off the pinned safety rules.
         Path: <code id="globalPolicyPath">~/.prismor/policy.yaml</code>
       </div>
     </div>
@@ -7884,18 +7885,16 @@ function renderPolicyPrecedenceHtml(precedence, opts = {}) {
       '<div style="font-size: 12px;color:var(--gray-500);margin-top:4px">' + safe(intro) + '</div>' +
       '<div style="font-size: 12px;color:var(--gray-400);margin-top:8px">No policy layers loaded yet.</div>';
   }
-  const seenWinner = chain.findIndex(e => e.winning);
   return '<div class="drawer-section-title">' + safe(title) + '</div>' +
     '<div style="font-size: 12px;color:var(--gray-500);margin-top:4px;margin-bottom:10px">' + safe(intro) + '</div>' +
     '<div class="prec-table">' +
     chain.map((entry, idx) => {
       // One status per layer instead of a row of badges that contradict each other.
       const status = entry.winning ? ['governs', 'Governs']
-        : !entry.exists ? ['unset', 'Not set']
+        : !entry.exists ? ['unset', entry.status || 'Not set']
         : entry.scope === 'default' ? ['fallback', 'Fallback']
-        // The engine never reads the global file (see _policy_layer_summary).
-        : entry.scope === 'global' ? ['unset', 'Not merged']
-        : idx > seenWinner && seenWinner >= 0 ? ['over', 'Overridden'] : ['over', 'Present'];
+        // Layers merge rule by rule, so what the one above leaves out still counts.
+        : ['over', 'Also applies'];
       const mode = entry.exists && entry.mode
         ? '<span class="prec-mode ' + (entry.mode === 'enforce' ? 'enf' : '') + '">' + safe(entry.mode) + '</span>' : '<span class="prec-mode">-</span>';
       const action = entry.scope === 'session'
@@ -7962,6 +7961,8 @@ async function apiFetch(url, opts) {
   }
   return res.json();
 }
+// Some stores could not be read (store._reports_failed_reads): the numbers leave them out.
+function unreadNote(d) { return d.unreadable ? ' · incomplete: could not read ' + d.unreadable.join(', ') : ''; }
 // Every read that follows the top-bar window goes through here. 90 days of a
 // multi-GB store can take most of a minute, so it waits longer than apiFetch.
 // A poll that asks for what is already loading joins that read: starting it
@@ -8570,7 +8571,7 @@ async function openSessionView(sessionId, workspace, isBack){
     renderSessionExtensions();
     loadSessionCost(sessionId);
   } catch(e){
-    document.getElementById('sessFlowCanvas').innerHTML = '<div class="flow-empty" style="color:var(--tone-danger-fg)">Failed to load session: '+safe(e.message)+'</div>';
+    document.getElementById('sessFlowCanvas').innerHTML = '<div class="flow-empty" style="color:var(--tone-danger-fg)">Could not load session: '+safe(e.message)+' <a class="link" onclick="openSessionView(_sessionViewState.sessionId,_sessionViewState.workspace,true)">Try again</a></div>';
   }
 }
 function sessBlockCount(data){ return ((data && data.recent_events) || []).filter(e => flowVerdict(e) === 'block').length; }
@@ -9730,7 +9731,7 @@ async function loadFindings(){
     }
     renderFindings(data.items);
     buildPager('findPager',findState,loadFindings);
-    document.getElementById('findCount').textContent=fmtNum(data.total)+' findings';
+    document.getElementById('findCount').textContent=fmtNum(data.total)+' findings'+unreadNote(data);
   }catch(e){
     if(e.stale) return;
     console.error('[prismor] findings:',e);
@@ -9808,11 +9809,11 @@ async function loadEvents(){
     }
     renderEvents(data.items);
     buildPager('evtPager',evtState,loadEvents);
-    document.getElementById('evtCount').textContent=fmtNum(data.total)+' events';
+    document.getElementById('evtCount').textContent=fmtNum(data.total)+' events'+unreadNote(data);
   }catch(e){
     if (e.stale) return;
     console.error('[prismor] events:',e);
-    if (reqId === _eventsReqId && container) container.innerHTML='<div class="empty">Failed to load events. Retry the filter.</div>';
+    if (reqId === _eventsReqId && container) container.innerHTML='<div class="empty">Could not load events: '+safe(e.message)+' <a class="link" onclick="loadEvents()">Try again</a></div>';
   }
 }
 // Hook wall time as the harness saw it: process start to exit.
@@ -9985,6 +9986,7 @@ function renderAttention(k){
   const items = [];
   const win = String(k.days)==='1' ? 'last 24 hours' : 'last '+k.days+' days';
   if (k.blocked) items.push({n:k.blocked, t:'call'+(k.blocked===1?'':'s')+' blocked in the '+win, d:'See which rule stopped each one.', go:"document.querySelector('.tab-btn[data-tab=\\'sessions\\']')?.click()"});
+  if (k.severe) items.push({n:k.severe, t:'call'+(k.severe===1?'':'s')+' with a critical or high match ran in the '+win, d:'Prismor recorded the match and let the call'+(k.severe===1?'':'s')+' through. See what matched.', go:"document.getElementById('ovMore').open=true;document.getElementById('findBody')?.scrollIntoView({behavior:'smooth',block:'center'})"});
   const ext = _attn.ext;
   if (ext && ext.review) items.push({n:ext.review, t:'extension'+(ext.review===1?'':'s')+' waiting for review', d:'New or changed skills, servers and hooks. Review once.', go:"_extView='installed';_extFilter='review';document.querySelector('.tab-btn[data-tab=\\'extensions\\']')?.click()"});
   if (!k.total) items.push({n:'', t:'No calls screened yet', d:'Run an agent in a hooked workspace, or run `prismor setup` to install the hooks.', go:''});
@@ -10017,13 +10019,13 @@ async function loadTopMcp(){
 function renderHeadline(){
   const k=(window._stats||{}).kpis, b=window._blocks;
   if(!k||!b||window._stats.window.hours!==windowDays()*24) return;
-  const sv=window._stats.severityBreakdown||{}, total=k.toolCallsInspected24h||0, blocked=b.total, sess=k.activeSessions||0;
+  const severe=b.severe||0, total=k.toolCallsInspected24h||0, blocked=b.total, sess=k.activeSessions||0;
   const days=_ccCapped?CC_MAX_DAYS:windowDays(), winTxt=days===1?'the last 24 hours':'the last '+days+' days';
-  renderAttention({blocked, total, findings:(sv.critical||0)+(sv.high||0)+(sv.medium||0)+(sv.low||0), days});
+  renderAttention({blocked, total, severe, days});
   // The whole window in one sentence a newcomer can read without the charts.
   document.getElementById('attnSub').textContent = total
     ? 'Prismor checked '+fmtNum(total)+' agent action'+(total===1?'':'s')+' across '+fmtNum(sess)+' session'+(sess===1?'':'s')+
-      (blocked ? '. '+fmtNum(blocked)+(blocked===1?' was':' were')+' blocked'+(_ccCapped?' in '+winTxt:'')+'.' : ' in '+winTxt+'. Nothing needed stopping.')
+      (blocked ? '. '+fmtNum(blocked)+(blocked===1?' was':' were')+' blocked'+(_ccCapped?' in '+winTxt:'')+'.' : ' in '+winTxt+'. '+(severe ? 'Nothing was blocked, but '+fmtNum(severe)+' call'+(severe===1?'':'s')+' with a critical or high match ran.' : 'Nothing needed stopping.'))
     : 'Prismor checks every action an agent takes (commands, file edits, web requests) before it runs.';
 }
 async function loadStats(){
@@ -10034,7 +10036,7 @@ async function loadStats(){
     const hasData=data.kpis&&data.kpis.toolCallsInspected24h>0;
     badge.className='badge '+(hasData?'badge-live':'badge-demo');
     badge.innerHTML='<span class="badge-dot"></span> '+(hasData?'live':'no data');
-    document.getElementById('lastUpdated').textContent='updated '+new Date().toLocaleTimeString();
+    document.getElementById('lastUpdated').textContent='updated '+new Date().toLocaleTimeString()+unreadNote(data);
     if(data.window){
       const fmt=d=>new Date(d).toLocaleDateString(undefined,{month:'short',day:'numeric'});
       const r=fmt(data.window.from)+' – '+fmt(data.window.to);
@@ -10224,7 +10226,7 @@ async function loadNetworkCalls(){
     renderNetworkCalls();
   }catch(e){
     if(e.stale) return;
-    document.getElementById('netBody').innerHTML='<tr><td colspan="7" class="empty">Failed to load: '+safe(e.message)+'</td></tr>';
+    document.getElementById('netBody').innerHTML='<tr><td colspan="7" class="empty">Could not load network calls: '+safe(e.message)+' <a class="link" onclick="loadNetworkCalls()">Try again</a></td></tr>';
   }
 }
 // Overview tables open short so the page reads top to bottom; the rest is a click away.
@@ -11341,11 +11343,13 @@ function renderPolicyTab(data) {
   const enrolled = data.enterprise_enrolled;
   const enBanner = document.getElementById('enterpriseBanner');
   const enText = document.getElementById('enterpriseBannerText');
+  // What the layer is doing here, in the same words as the precedence card.
+  const enNote = (((data.precedence || {}).chain || []).find(x => x.scope === 'enterprise') || {}).summary || '';
   if (enrolled) {
     enBanner.className = 'banner banner-enterprise';
     enText.innerHTML = '<strong>Enterprise enrolled</strong>' +
       'Org: <code>' + safeAttr((data.enrollment||{}).org_id||'') + '</code> · Device: <code>' + safeAttr((data.enrollment||{}).device_id||'') + '</code>. ' +
-      'This policy is pushed by your org admin. To change it, go to <a href="https://prismor.dev/admin" target="_blank" style="color:inherit">prismor.dev/admin</a>.';
+      safe(enNote) + ' Your org admin sets this policy. To change it, go to <a href="https://prismor.dev/admin" target="_blank" style="color:inherit">prismor.dev/admin</a>.';
   } else if (data.revoked) {
     // "Not enrolled" is the wrong story for a device that WAS enrolled and got
     // rejected: the identity is still on disk, the cached org policy is still
@@ -11364,7 +11368,7 @@ function renderPolicyTab(data) {
   }
   document.getElementById('enterprisePolicyEditor').value = e.yaml || (
     enrolled
-      ? '# Enrolled in org ' + ((data.enrollment||{}).org_id||'') + ': no policy has been pushed to this device yet.\n# Your org admin can push a policy from prismor.dev/admin.'
+      ? '# ' + enNote
       : '# No enterprise policy: device is not enrolled.\n# Run: prismor enroll <token>'
   );
 
@@ -11479,6 +11483,17 @@ function _rulesDirty() {
   return _rulesCatalog.some(r => _rulesState[r.id] !== r.enabled);
 }
 
+// Which layer switched a rule off, and where a rule that is not built in comes from.
+const RULE_OFF_BY = {global: 'Off in the Global policy.', system: "Off in this computer's system policy.",
+  org: "Off in your organization's policy.", exemption: 'Off here by an exemption from your organization.'};
+const RULE_ORIGIN = {global: 'the Global policy', system: "this computer's system policy", project: 'this project\'s policy',
+  org: "your organization's policy", exemption: 'an exemption from your organization', pack: 'a policy pack'};
+function ruleNote(r, on, managed) {
+  return [RULE_ORIGIN[r.origin] ? 'Custom rule from ' + RULE_ORIGIN[r.origin] + '.' : '',
+    !on && RULE_OFF_BY[r.offBy] ? RULE_OFF_BY[r.offBy] + (r.offBy === 'global' && !managed ? ' Turning it on here changes this project only.' : '') : '',
+  ].filter(Boolean).join(' ');
+}
+
 let _rulesFilter = 'all';
 function renderRules() {
   const q = (document.getElementById('rulesSearch').value || '').toLowerCase();
@@ -11527,16 +11542,17 @@ function renderRules() {
     const fixed = (locked && !floorSwitch) || _policyLocked;
     // What this rule does right now. Without it every row is an identical
     // green toggle whether it stops a call or merely notes it.
+    const modeBy = r.modeBy === 'local' ? '. Set in the Global policy' : '', note = ruleNote(r, on, _policyLocked);
     const verdict = !on ? ''
       : r.blocks
-        ? '<span class="rule-verdict blocks" title="Stops the call">blocks</span>'
+        ? '<span class="rule-verdict blocks" title="Stops the call' + modeBy + '">blocks</span>'
         : r.mode
-          ? '<span class="rule-verdict reports" title="Detected and recorded, but the call proceeds">reports</span>'
+          ? '<span class="rule-verdict reports" title="Detected and recorded, but the call proceeds' + modeBy + '">reports</span>'
           : '';
     return '<div class="rule-row ' + (on ? '' : 'off') + (locked ? ' locked' : '') + '">'
       + '<span class="rule-sev ' + safeAttr(r.severity) + '">' + safe(String(r.severity || '').toLowerCase()) + '</span>'
       + '<div class="rule-main"><div class="rule-meta"><div class="rule-id">' + safe(r.id) + '</div>' + verdict + lockBadge + '</div>'
-      + '<div class="rule-title">' + safe(r.title) + '</div></div>'
+      + '<div class="rule-title">' + safe(r.title) + '</div>' + (note ? '<div class="rule-title">' + safe(note) + '</div>' : '') + '</div>'
       + '<label class="rule-toggle' + (fixed ? ' locked' : '') + '"><input type="checkbox" aria-label="' + safeAttr(r.id) + '" data-rid="' + safeAttr(r.id) + '"'
       + (floorSwitch ? ' data-floor="1"' : '') + (on ? ' checked' : '') + (fixed ? ' disabled' : '') + '><span class="rule-track"></span></label>'
       + '</div>'

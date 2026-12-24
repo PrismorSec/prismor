@@ -960,7 +960,7 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             result = {
                 "global": read_policy_layer("global"),
                 "project": read_policy_layer("project", workspace),
-                "enterprise": read_policy_layer("enterprise"),
+                "enterprise": read_policy_layer("enterprise", workspace),
                 "precedence": get_policy_precedence(workspace),
                 "enrollment": enrollment,
                 "workspace": str(workspace) if workspace else None,

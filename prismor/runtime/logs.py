@@ -24,8 +24,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from prismor.runtime import refusals
 from prismor.runtime.inline_images import public, strip_images_deep
 from prismor.runtime.store import (
-    _SETTLED_PHASES, _absolute_time_store, _connect_ro, _epoch_of, _relative_time_store,
-    _state_query_workspaces, get_db_path, pct_change,
+    _SETTLED_PHASES, _absolute_time_store, _connect_ro, _epoch_of, _read_failed, _relative_time_store,
+    _reports_failed_reads, _state_query_workspaces, get_db_path, pct_change,
 )
 
 MAX_DAYS = 30
@@ -153,6 +153,7 @@ def _refresh(db, idx: Dict[str, Any]) -> bool:
     """Add what is new in the store to `idx`. False if the store can't be opened."""
     conn = _connect_ro(db)
     if conn is None:
+        _read_failed(db)
         return False
     try:
         conn.execute("BEGIN")  # every read below sees the same store
@@ -298,11 +299,13 @@ def _with_previous(days: int) -> Tuple[List[tuple], Optional[int]]:
 
 def _blocks(rows: List[tuple], prev: Optional[int]) -> Dict[str, Any]:
     """What the Overview and Sessions cards say about blocked calls."""
+    # So the page does not say "all clear" over a serious match that ran.
+    severe = sum(x[2] == "flagged" and any(str(f[0]).lower() in ("critical", "high") for f in x[3]) for x in rows)
     rows = [x for x in rows if x[2] == "blocked"]
     last: Dict[str, tuple] = {}
     for x in rows:
         last.setdefault(x[1][2], x[1])  # newest first
-    return {"total": len(rows), "change": pct_change(len(rows), prev),
+    return {"total": len(rows), "change": pct_change(len(rows), prev), "severe": severe,
             "agents": [{"agent": a or "unknown", "blocked": n}
                        for a, n in Counter(x[1][9] for x in rows).most_common(10)],
             "sessions": [{"sessionId": sid, "agent": last[sid][9] or "unknown", "blocked": n,
@@ -316,6 +319,7 @@ def blocked_by_session(days: int) -> Optional[Dict[str, int]]:
     return _BLOCKS.get(max(1, min(days or MAX_DAYS, MAX_DAYS)))
 
 
+@_reports_failed_reads
 def stops(days: int, limit: int = 100) -> Dict[str, Any]:
     """The newest blocked calls, for the "Stopped by Prismor" card: the same rows Logs lists."""
     from prismor.runtime import devlog
@@ -376,6 +380,7 @@ def _fit_buckets(stamps: List[tuple]) -> tuple:
     return buckets, sec
 
 
+@_reports_failed_reads
 def query_logs(filters: Dict[str, str], page: int = 1, limit: int = 50, days: int = 7, bucket_hours: int = 0,
                fit: bool = False) -> Dict[str, Any]:
     days = max(1, min(days or 7, MAX_DAYS))
