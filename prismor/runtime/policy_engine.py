@@ -15,6 +15,7 @@ import shlex
 import sys
 import unicodedata
 from contextvars import ContextVar
+from itertools import zip_longest
 from pathlib import Path
 from typing import Iterable, Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
@@ -4815,14 +4816,16 @@ class PolicyEngine:
                 pass
         return self.workspace
 
-    def _resolve_script_in_workspace(
-        self, raw_path: str, bases: Optional[List[str]] = None, root: Optional[Path] = None
-    ) -> Optional[Path]:
-        """Resolve a script path referenced by a shell command to a real file
-        that lives *inside* the workspace. Returns None otherwise.
+    def _resolve_scripts_in_workspace(
+        self, raw_path: str, bases: List[str], root: Optional[Path] = None
+    ) -> List[Path]:
+        """Every real file *inside* the workspace that a script path referenced
+        by a shell command could mean, likeliest first.
 
-        A relative path is tried against the workspace root first, then against
-        any directory the command cds into (``cd build && bash run.sh``).
+        A relative path is tried in each of ``bases``, the directories the
+        command may be in (``cd build && bash run.sh``). All matches count:
+        stopping at one lets a harmless file of the same name elsewhere hide
+        the script that runs.
 
         Containment is the security boundary and applies to every candidate:
         the real (symlink-resolved) path must sit under the real workspace root.
@@ -4833,34 +4836,26 @@ class PolicyEngine:
         fetch-then-execute rule.
         """
         root = root or self.workspace
+        out: List[Path] = []
         if root is None or not raw_path:
-            return None
+            return out
         try:
             ws_real = Path(os.path.realpath(str(root)))
         except (OSError, ValueError):
-            return None
+            return out
 
-        candidates: List[Path] = []
-        cand = Path(raw_path)
-        if cand.is_absolute():
-            candidates.append(cand)
-        else:
-            candidates.append(Path(root) / raw_path)
-            for base in bases or []:
-                # A cd target is itself untrusted text; containment below is
-                # what makes trying it safe.
-                candidates.append(Path(root) / base / raw_path)
-
-        for c in candidates:
+        for base in bases:
             try:
-                real = Path(os.path.realpath(str(c)))
+                # A cd target is itself untrusted text; containment below is
+                # what makes trying it safe. (An absolute raw_path wins the join.)
+                real = Path(os.path.realpath(os.path.join(base, raw_path)))
                 # Containment check (relative_to raises when outside).
                 real.relative_to(ws_real)
-                if real.is_file():
-                    return real
+                if real not in out and real.is_file():
+                    out.append(real)
             except (OSError, ValueError):
                 continue
-        return None
+        return out
 
     def _scan_invoked_script_contents(
         self,
@@ -4894,17 +4889,56 @@ class PolicyEngine:
         # a mutual-recursion cycle (a.sh -> b.sh -> a.sh) terminate.
         if seen is None:
             seen = set()
-        cd_bases = _extract_cd_targets(command)
         root = self._script_root(event)
+        # The basename spelling would repeat every cd.
+        dirs, dirs_truncated = _possible_dirs(_strip_basename_copy(command), str(root))
         # ``command`` may carry a second spelling of itself (_normalize_command).
         as_typed = str(event.get("command") or "")
-        for n, raw_path in enumerate(_extract_invoked_scripts(command)):
-            real = self._resolve_script_in_workspace(raw_path, cd_bases, root)
-            if real is None:
-                continue
+        raw_paths = _extract_invoked_scripts(command)
+        found = [[(raw_path, real) for real in self._resolve_scripts_in_workspace(raw_path, dirs, root)]
+                 for raw_path in raw_paths]
+
+        def not_inspected(name: str, why: str, n: int) -> Dict[str, Any]:
+            # Silently stopping inspection is exactly what padding a script
+            # counts on, so say so out loud. Warn-level: not knowing is not
+            # itself proof of malice, but it must never look like a clean scan.
+            finding_id = f"script-not-fully-inspected-{index}"
+            prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
+            return {
+                "id": f"{prefixed_id}~s{n}",
+                "severity": "LOW",
+                # Deliberately its own category, outside the policy's
+                # block_categories: incomplete coverage is a reporting
+                # signal, never grounds to fail a build. Omitting `mode`
+                # leaves it observe-only, so should_block() ignores it —
+                # same convention as the other code-authored warnings.
+                "category": "inspection_coverage",
+                "title": f"Executed script not fully inspected: {name}",
+                "evidence": _truncate(f"[{name}] {why}"),
+                "eventIndex": index,
+                "ruleId": "script-not-fully-inspected",
+                "action": "warn",
+                "subject": subject.as_dict() if subject is not None else None,
+                "source": _SCRIPT_SOURCE,
+                "viaScript": name,
+            }
+
+        if dirs_truncated and raw_paths:
+            findings.append(not_inspected(
+                raw_paths[0], "the command changes directory too many times to check every "
+                "file this could be", len(raw_paths) * _MAX_DIRS))
+        # Each script's likeliest file before anyone's second guess, so guesses
+        # for one script can't use up the shared limit before the next is read.
+        ordered = [pair for tier in zip_longest(*found) for pair in tier if pair]
+        for n, (raw_path, real) in enumerate(ordered):
             key = str(real)
-            if key in seen or len(seen) >= _MAX_TOTAL_SCRIPTS:
+            if key in seen:
                 continue
+            if len(seen) >= _MAX_TOTAL_SCRIPTS:
+                findings.append(not_inspected(
+                    raw_path, f"only {_MAX_TOTAL_SCRIPTS} scripts are read per command; "
+                    "this one was not checked", n))
+                break
             seen.add(key)
             try:
                 # Bounded read — never load the whole file just to slice it.
@@ -4945,35 +4979,11 @@ class PolicyEngine:
                         findings.append(f)
                     break
 
-            # Silently stopping inspection is exactly what padding a script
-            # counts on, so say so out loud. Warn-level: not knowing is not
-            # itself proof of malice, but it must never look like a clean scan.
             if size_truncated or line_truncated:
                 limit = (f"first {_MAX_SCRIPT_BYTES // 1024} KB"
                          if size_truncated else f"first {_MAX_SCRIPT_LINES} statements")
-                finding_id = f"script-not-fully-inspected-{index}"
-                prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
-                findings.append({
-                    "id": f"{prefixed_id}~s{n}",
-                    "severity": "LOW",
-                    # Deliberately its own category, outside the policy's
-                    # block_categories: incomplete coverage is a reporting
-                    # signal, never grounds to fail a build. Omitting `mode`
-                    # leaves it observe-only, so should_block() ignores it —
-                    # same convention as the other code-authored warnings.
-                    "category": "inspection_coverage",
-                    "title": f"Executed script too large to inspect fully: {rel}",
-                    "evidence": _truncate(
-                        f"[{rel}] only the {limit} were scanned; the rest of the "
-                        f"script was not checked"
-                    ),
-                    "eventIndex": index,
-                    "ruleId": "script-not-fully-inspected",
-                    "action": "warn",
-                    "subject": subject.as_dict() if subject is not None else None,
-                    "source": _SCRIPT_SOURCE,
-                    "viaScript": rel,
-                })
+                findings.append(not_inspected(
+                    rel, f"only the {limit} were scanned; the rest of the script was not checked", n))
 
             prose_free = _UNREAD
             for lineno, line in lines:
@@ -6317,23 +6327,55 @@ _DIRECT_EXEC_RE = re.compile(
 )
 
 # `cd build && bash run.sh` is an everyday idiom, and it makes the script path
-# relative to the new directory rather than the workspace root. Capture leading
-# `cd` targets so resolution can try them as bases too.
+# relative to the new directory rather than the workspace root. Matches loosely
+# (inside quotes, after `then`): a wrong target only adds a place to look.
 _CD_RE = re.compile(
-    r'(?:^|[;&|(]|&&|\|\|)\s*cd\s+(?P<dir>"[^"]+"|\'[^\']+\'|[^\s;&|()]+)',
+    r"""(?:^|[\s;&|(){}"'`])(?:cd|pushd)[ \t]+(?:-\S*[ \t]+)*"""
+    r"""(?P<dir>(?:"[^"]*"|'[^']*'|\\.|[^\s;&|()<>"'\\])+)""",
 )
+_MAX_DIRS = 64
+_MAX_DIR_JOINS = 4096  # total work: padding with cds must not outlast the hook deadline
+_MAX_PATH = 4096
 
 
-def _extract_cd_targets(command: str) -> List[str]:
-    """Directories a command cds into, in order. Used only to widen where a
-    relative script path may resolve from; every candidate still has to pass
-    the workspace-containment check."""
-    out: List[str] = []
+def _possible_dirs(command: str, root: str) -> Tuple[List[str], bool]:
+    """Directories a script in ``command`` may run from, likeliest first, and
+    whether the list was cut short.
+
+    Any cd may fail, or sit in a subshell, so each one is applied to every
+    directory reached so far and those are kept too. Only those guesses are
+    capped: where the command ends up when every cd works, the root, and each
+    target taken from the root are always returned. Entries may lie outside the
+    workspace (``cd .. && cd repo/sub``) or not exist yet (``mkdir a; cd a``);
+    the file finally named still has to pass the containment check.
+    """
+    here = root
+    direct: Dict[str, None] = {}
+    guesses = [root]
+    truncated = False
+    joins = 0
     for m in _CD_RE.finditer(command):
-        d = m.group("dir").strip().strip('"').strip("'")
-        if d and not d.startswith("-") and d not in out:
-            out.append(d)
-    return out
+        try:
+            target = "".join(shlex.split(m.group("dir")))
+        except ValueError:
+            target = m.group("dir").strip("\"'")
+        target = os.path.expanduser(target)
+        # normpath, not realpath: a shell's `cd ..` undoes `cd link`.
+        here = os.path.normpath(os.path.join(here, target))
+        if len(here) > _MAX_PATH:
+            here, truncated = root, True
+        direct[os.path.normpath(os.path.join(root, target))] = None
+        joins += len(guesses)
+        if joins > _MAX_DIR_JOINS:
+            truncated = True
+            continue
+        moved = [os.path.normpath(os.path.join(d, target)) for d in guesses]
+        guesses = list(dict.fromkeys(moved + guesses))
+        fits = [d for d in guesses if len(d) <= _MAX_PATH]
+        truncated = truncated or len(fits) < len(guesses) or len(fits) > _MAX_DIRS
+        guesses = fits[:_MAX_DIRS]
+    existing = [d for d in reversed(direct) if os.path.isdir(d)]
+    return list(dict.fromkeys([here, root, *existing, *guesses])), truncated
 
 
 _INVOKED_INTERPRETERS = frozenset({
