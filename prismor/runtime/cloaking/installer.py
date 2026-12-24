@@ -17,6 +17,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -292,9 +293,9 @@ def install(
             vault, directing the model to ``prismor cloak add --env-file``
             first. Closes the bootstrap gap where an unimported ``.env`` is
             unprotected by the registration-based guards.
-        enable_sweep_on_stop: Wire the Stop-hook dry-run sweep. Off by
-            default because it runs ``prismor sweep`` against ``~/.claude``
-            on every session end, which is noisy for quick sessions.
+        enable_sweep_on_stop: Wire the Stop hook that checks what each turn
+            added to the session transcript and warns the user when a secret is
+            there. Off by default: it adds a scan to every turn.
         enable_exec_wrap: Also set ``CLAUDE_CODE_SHELL_PREFIX`` so Bash output
             is scrubbed at execution time and calls without placeholders are
             not rewritten (auto mode refuses some rewritten calls). Off by
@@ -379,8 +380,13 @@ def install(
         )
         installed.append("UserPromptSubmit (guard)")
 
-    # Stop: dry-run sweep for residue.
+    # Stop: check what the turn added to the transcript.
     if enable_sweep_on_stop:
+        # The hook needs an interpreter that has Prismor installed, and the PATH
+        # a desktop app gives a hook often lacks one.
+        meta = sdir / ".meta"
+        meta.mkdir(mode=0o700, exist_ok=True)
+        (meta / "sweep-python").write_text(sys.executable, encoding="utf-8")
         hooks["Stop"] = _merge_claude_entries(
             hooks.get("Stop", []),
             {"hooks": [_hook_entry(_SWEEP_ON_STOP)]},

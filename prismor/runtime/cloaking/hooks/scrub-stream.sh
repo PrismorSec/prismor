@@ -103,21 +103,21 @@ order=()
 while read -r _ i; do order+=("$i"); done \
   < <(for i in ${reals[@]+"${!reals[@]}"}; do printf '%d %d\n' "${#reals[i]}" "$i"; done | sort -rn)
 
-# Encoded forms (base64 at each offset, hex, URL-encoded, reversed): otherwise
+# Encoded forms (base64, base32, hex, URL, HTML, \u, reversed): otherwise
 # `printf %s @@SECRET:X@@ | base64` prints the value in a form the loop above
 # misses. encoded.py writes them to a 0600 cache inside the vault; it is
 # rebuilt only when the set of names changed or a secret file is newer, so an
 # unchanged vault costs no fork. No python3, or a failed rebuild: exact-match
 # scrubbing still runs.
 cache="$SECRETS_DIR/.meta/encoded"
-vnames=() vvals=() needles=""
+vnames=() vvals=() needles="" forms_loaded=""
 if (( ${#reals[@]} )); then
   stale=0
   if [[ ! -f "$cache" ]]; then
     stale=1
   else
     IFS= read -r header < "$cache" || header=""
-    [[ "$header" == "#names$all_names" ]] || stale=1
+    [[ "$header" == "#names2$all_names" ]] || stale=1
     for secret_file in "$SECRETS_DIR"/*; do
       [[ -f "$secret_file" && "$secret_file" -nt "$cache" ]] && { stale=1; break; }
     done
@@ -127,6 +127,14 @@ if (( ${#reals[@]} )); then
     _py="$(cat "$SECRETS_DIR/.meta/python" 2>/dev/null)"; [[ -x "$_py" ]] || _py=python3
     "$_py" -I "$_here/../encoded.py" "$SECRETS_DIR" >/dev/null 2>&1 || true
   fi
+fi
+}
+# The forms and the needles, read only when _scrub needs them: 262 secrets have
+# ~6,800 forms, and this loop alone took 0.6 s on every command.
+_load_forms() {
+  [[ -z "$forms_loaded" ]] || return 0
+  forms_loaded=1
+  (( ${#reals[@]} )) || return 0
   if [[ -f "$cache" ]]; then
     {
       IFS= read -r _header
@@ -145,7 +153,6 @@ if (( ${#reals[@]} )); then
       (( ${#real} >= 16 )) && [[ "$real" != *[[:space:]]* ]] && printf '%s\n' "${real:0:1024}"
     done
   )"
-fi
 }
 _load
 _refresh() {
@@ -156,11 +163,11 @@ _refresh() {
 }
 
 # Scrub $data in place.
-# ponytail: one bash substring test per secret and per encoded variant is
-# linear but slow on bash 3.2 (~1,650 needles: 2 MB of output ~80 s on a loaded
-# Mac). If big outputs matter, prefilter candidates in one C pass (python `in`).
+# ponytail: one bash substring test per secret, and per encoded form once the
+# probe finds one, is slow on bash 3.2 (macOS). If a hit in a big output is too
+# slow, have encoded.py do the replacing too.
 _scrub() {
-  local i real name
+  local i real name _here _py
   # `${a[@]+...}`: bash 3.2 under `set -u` calls an empty array unbound.
   for i in ${order[@]+"${order[@]}"}; do
     real="${reals[i]}" name="${names[i]}"
@@ -168,6 +175,17 @@ _scrub() {
     data="${data//"$real"/@@SECRET:${name}@@}"
     prismor_cloak_event output redacted "${PRISMOR_CLOAK_SESSION:-}" "$name" "" Bash
   done
+  # Encoded and split forms. Python looks for all of them in one pass, and nearly
+  # every output ends here. Only its "ran, none there" (10) skips the rest; no
+  # python, or an error, means the loop and the checks below.
+  (( ${#reals[@]} && ${#data} >= 8 )) || return 0
+  if [[ "${PRISMOR_CLOAK_LINES:-}" != 1 ]]; then
+    _here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    _py="$(cat "$SECRETS_DIR/.meta/python" 2>/dev/null)"; [[ -x "$_py" ]] || _py=python3
+    printf '%s' "$data" | "$_py" -I "$_here/../encoded.py" --probe "$SECRETS_DIR" >/dev/null 2>&1
+    [[ "${PIPESTATUS[1]}" == 10 ]] && return 0
+  fi
+  _load_forms
   for i in ${vvals[@]+"${!vvals[@]}"}; do
     real="${vvals[i]}" name="${vnames[i]}"
     [[ "$data" == *"$real"* ]] || continue
@@ -188,7 +206,7 @@ _scrub() {
   # `tr` and a hit would read as a miss. LC_ALL=C: in a UTF-8 locale macOS `tr`
   # and `grep` stop at the first invalid byte. Only "both ran, no match" skips
   # python; an error from either counts as a hit.
-  local scrubbed _here _py
+  local scrubbed
   printf '%s' "$data" | LC_ALL=C tr -d '[:space:]' | LC_ALL=C grep -F -f <(printf '%s\n' "$needles") >/dev/null
   [[ "${PIPESTATUS[1]} ${PIPESTATUS[2]}" == "0 1" ]] && return 0
   _here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

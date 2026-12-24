@@ -88,6 +88,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from prismor.runtime.canary import agent_view
 from prismor.runtime.http_gate import browser_gate
+from prismor.runtime.redaction import MaskingError
 from prismor.runtime.sigv4 import _canonical_query, aws_canonical_path, sigv4_headers  # noqa: F401  (re-exported)
 
 PROXY_AGENT = "prismor-proxy"
@@ -2287,14 +2288,21 @@ class Screen:
         Cloak masking runs in both modes for the same reason the gateway does
         it while paused: `pause` suspends *policy*, and a suspended policy must
         still not push a live credential into a third party's logs.
+
+        For replies: the provider already has this text, and a refusal halfway
+        through a stream breaks the client, so a broken pass only warns.
         """
-        try:
-            from prismor.runtime.redaction import redact_text
-            out, _ = redact_text(text, workspace=self.workspace,
-                                 data_boundary=self.mode == "enforce")
-            return out
-        except Exception:
-            return text
+        from prismor.runtime.redaction import redact_text
+        return redact_text(text, workspace=self.workspace,
+                           data_boundary=self.mode == "enforce")[0]
+
+    def redact_outbound(self, text: str) -> str:
+        """:meth:`redact` for a request. In enforce mode a broken pass raises
+        ``MaskingError`` and the request is not sent; observe forwards it."""
+        if self.mode != "enforce":
+            return self.redact(text)
+        from prismor.runtime.redaction import redact_text
+        return redact_text(text, workspace=self.workspace, strict=True)[0]
 
 
 
@@ -3878,7 +3886,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             parallel = ((self.headers.get("x-prismor-screening") or "").strip().lower() == "parallel"
                         and streaming and provider in ("openai", "anthropic"))
             if parallel:
-                self._start_parallel_screen(provider, model, body, subject)
+                try:
+                    self._start_parallel_screen(provider, model, body, subject)
+                except MaskingError as exc:
+                    self._refuse(provider, _masking_refusal(exc))
+                    return
             else:
                 refusal = self._screen_request(provider, model, body, subject)
                 if refusal:
@@ -3896,7 +3908,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self._refuse(provider, "Blocked by Prismor: request body could not be "
                                        "decoded to mask secrets (fail-closed)")
                 return
-            raw_body = _mask_raw(raw_body, self.screen.redact)
+            try:
+                raw_body = _mask_raw(raw_body, self.screen.redact_outbound)
+            except MaskingError as exc:
+                self._refuse(provider, _masking_refusal(exc))
+                return
             body = _loads_object(raw_body)
         # Personal data, on every path that reaches a provider: judged or not,
         # screened in parallel, or observed. Last, so nothing can put it back.
@@ -4013,7 +4029,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             for msg in _turns(body):
                 if _message_fingerprint(msg) in blocked:
                     msg["content"] = SCRUBBED_MESSAGE
-        _mask_in_place(body, self.screen.redact)
+        _mask_in_place(body, self.screen.redact_outbound)
         threading.Thread(target=_judge, name="prismor-proxy-verdict", daemon=True).start()
         # _session_id is set by _screen_request on the judge thread; the stream
         # needs it now, and session_for is deterministic for the same input.
@@ -4103,7 +4119,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if blocking is not None:
             sys.stderr.write(f"[prismor-proxy] {refusal_reason(blocking)}\n")
             return refusal_reason(blocking, getattr(self, "_spoken", False))
-        _mask_in_place(body, self.screen.redact)
+        try:
+            _mask_in_place(body, self.screen.redact_outbound)
+        except MaskingError as exc:
+            return _masking_refusal(exc)
         return None
 
     def _a2a_url(self) -> str:
@@ -4806,6 +4825,10 @@ def _eventstream_relay(stream: "StreamScreen", resp: Any) -> Iterator[bytes]:
     tail = stream.flush()
     if tail:
         yield wrap(tail)
+
+
+def _masking_refusal(exc: MaskingError) -> str:
+    return f"Blocked by Prismor: {exc}, so the request was not sent (fail-closed)"
 
 
 def _loads_object(raw: bytes) -> Optional[Dict[str, Any]]:

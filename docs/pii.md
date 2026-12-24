@@ -105,7 +105,7 @@ settings:
     score_threshold: 0.5
     action: observe            # observe | redact | block
     mode: observe              # observe | enforce
-    mask_style: mask           # mask | replace | hash | redact
+    mask_style: mask           # mask | replace | token | hash | redact
     max_chars: 4000
     entities: [PERSON, EMAIL_ADDRESS, PHONE_NUMBER, UK_NHS]
     fields: [prompt, response, content, stdout, stderr, command, mcp_args, outbound_payload, typed_text]
@@ -132,11 +132,20 @@ stanza merges like `semantic_guard`.
 |---|---|
 | `mask` | the span, every character a `•` |
 | `replace` | `<PERSON>`, `<EMAIL_ADDRESS>`, … |
+| `token` | `<EMAIL_ADDRESS_kbfhacjdmelg>`: the same value gets the same letters |
 | `redact` | `[REDACTED]` |
 | `hash` | 16 hex characters of SHA-256 |
 
 `hash` is not a secret. A short identifier (SSN, NHS number, phone) can be
-guessed from it. Use `mask` or `replace` for those.
+guessed from it. Use `token`, `mask` or `replace` for those.
+
+Use `token` when the agent has to tell two people apart. The letters come from an
+HMAC with a key Prismor makes on first use and keeps in the vault, so they cannot
+be guessed without it. Case and spacing are ignored: `Ana@x.com` and `ana@x.com` get one
+token. Each machine has its own key, so tokens from two machines do not match.
+If the key cannot be read or written, the value is masked as `replace` does.
+Prismor 1.94.2 and older do not know `token`: they mask with `•` and print a policy
+warning.
 
 `max_chars` is the size of each detector call (default 4000, maximum 50000).
 A longer field is scanned in overlapping windows of that size, so the whole

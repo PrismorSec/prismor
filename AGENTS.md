@@ -198,7 +198,7 @@ The cloaking subsystem in [`prismor/runtime/cloaking/`](./prismor/runtime/cloaki
 | `prismor/runtime/cloaking/hooks/decloak.sh` | PreToolUse:Bash — substitutes `@@SECRET:name@@` + wraps with `sed` to scrub stdout |
 | `prismor/runtime/cloaking/hooks/recloak-mcp.sh` | PostToolUse:mcp__.* — scrubs real values from MCP responses |
 | `prismor/runtime/cloaking/hooks/userprompt-guard.sh` | UserPromptSubmit soft-block — detects pasted secrets, auto-cloaks, asks user to resubmit |
-| `prismor/runtime/cloaking/hooks/sweep-on-stop.sh` | Stop hook — opt-in dry-run sweep for residue |
+| `prismor/runtime/cloaking/hooks/sweep-on-stop.sh` | Stop hook — opt-in transcript check, warns the user when a secret got there |
 
 **The convention:** real secret values live under `$PRISMOR_SECRETS_DIR`; the model references them as `@@SECRET:<name>@@`. The `PreToolUse` hook substitutes the placeholder with the real value right before the local tool runs, and wraps the command so its captured stdout is scrubbed back to the placeholder before Claude Code records it. The real value is resident only inside the hook process and the local subprocess — never in model context, the JSONL transcript, or any upstream API request.
 

@@ -19,9 +19,12 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import hmac
 import ipaddress
+import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -69,7 +72,7 @@ DEFAULT_FIELDS: Tuple[str, ...] = (
 
 ACTIONS = ("observe", "redact", "block")
 MODES = ("observe", "enforce")
-MASK_STYLES = ("mask", "replace", "hash", "redact")
+MASK_STYLES = ("mask", "replace", "token", "hash", "redact")
 BACKENDS = ("presidio", "regex")
 
 # Structured identifiers outrank a name or a street in the finding severity.
@@ -470,14 +473,14 @@ def install_analyzer_for_tests(factory: Optional[Callable[[PiiSettings], Any]]) 
         _analyzer_factory = factory
 
 
-def _warn_once(message: str) -> None:
+def _warn_once(message: str, degrade: str = "pii:regex-fallback") -> None:
     if message in _WARNED:
         return
     _WARNED.add(message)
     sys.stderr.write(f"[prismor] pii: {message}\n")
     try:
         from prismor.runtime.perf import degraded
-        degraded("pii:regex-fallback")
+        degraded(degrade)
     except Exception:
         pass
 
@@ -802,15 +805,61 @@ def public_mask(value: str) -> str:
     return "••••"
 
 
+@functools.lru_cache(maxsize=4)
+def _token_key(secrets_dir: Path) -> bytes:
+    """This machine's key for the ``token`` style, made on first use.
+
+    Kept in the vault, whose read guard covers it: with the key, a phone number
+    could be guessed from its token.
+    """
+    path = secrets_dir / ".meta" / "pii-token.key"
+    if not path.is_file():
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent)     # 0600
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(os.urandom(32))
+            try:
+                os.link(tmp, path)      # first process wins, always a whole key
+            except FileExistsError:
+                pass
+        finally:
+            os.unlink(tmp)
+    key = path.read_bytes()
+    if len(key) != 32:
+        raise ValueError("pii token key is damaged")
+    return key
+
+
+_LETTERS = str.maketrans("0123456789", "ghijklmnop")
+
+
+def _keyed_token(value: str, entity: str) -> str:
+    """``<EMAIL_ADDRESS_kbfhacjdmelg>``: the same person reads the same all through
+    a session, and nobody without the key can guess who it is. Letters only, so
+    the next scan does not take a token for a phone number."""
+    from prismor.runtime.cloaking.secrets_store import secrets_dir
+    try:
+        key = _token_key(secrets_dir())
+    except (OSError, ValueError) as exc:
+        _warn_once(f"no key for mask_style token ({exc.__class__.__name__}); using replace", "pii:token-key")
+        return f"<{entity}>"
+    same = " ".join(value.split()).casefold()
+    digest = hmac.new(key, same.encode("utf-8"), hashlib.sha256).hexdigest()[:12]
+    return f"<{entity}_{digest.translate(_LETTERS)}>"
+
+
 def _local_token(value: str, entity: str, style: str) -> str:
     if style == "replace":
         return f"<{entity}>"
     if style == "redact":
         return "[REDACTED]"
+    if style == "token":
+        return _keyed_token(value, entity)
     if style == "hash":
         # Truncated so a finding-sized string cannot be the value itself.
         # Short identifiers can still be guessed from a hash; mask or replace
-        # is the style to use for SSN, NHS and phone numbers.
+        # is the style to use for SSN, NHS and phone numbers, or token.
         return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
     return "•" * max(len(value), 1)
 
@@ -845,9 +894,10 @@ def _anonymizer():
 
 def _anonymize_presidio(text: str, hits: Sequence[PiiHit], style: str) -> Optional[str]:
     """Run presidio-anonymizer. ``None`` when it is missing or declines."""
-    if style == "hash":
+    if style in ("hash", "token"):
         # The anonymizer's hash operator emits a full digest. The local
-        # truncation is the documented contract, so hash stays local.
+        # truncation is the documented contract, so hash stays local. It has
+        # no operator for a token.
         return None
     engine = _anonymizer()
     if engine is None:
