@@ -2038,9 +2038,6 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
     threats_prev_acc = [0]  # boxed so nested scopes can mutate
     agent_blocks: Counter = Counter()
     tool_breakdown: Counter = Counter()
-    mcp_acc: Dict[str, Dict[str, Any]] = {}    # real MCP servers
-    skill_acc: Dict[str, Dict[str, Any]] = {}  # claude skills
-    mcp_rows = 0
 
     # keyed by date string → [total, flagged]
     timeseries_acc: Dict[str, List[int]] = {}
@@ -2073,25 +2070,23 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             row = conn.execute(
                 f"SELECT COUNT(*) FROM sessions s "  # nosec B608
                 f"WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
-                f"AND s.updated_at < datetime('now', ?) "
+                f"AND s.updated_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
                 f"AND NOT ({_MCP_HANDSHAKE_SESSION_SQL})",
                 (f"-{hours * 2} hours", f"-{hours} hours"),
             ).fetchone()
             active_prev += (row[0] or 0)
 
-            row = conn.execute(
-                f"SELECT COUNT(*) FROM events e WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
-                f"AND {_ONE_ROW_PER_CALL_SQL}",  # module constant  # nosec B608
-                (f"-{hours} hours",),
-            ).fetchone()
-            tool_calls_24h += (row[0] or 0)
-
-            row = conn.execute(
-                f"SELECT COUNT(*) FROM events e WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
-                f"AND ts < datetime('now', ?) AND {_ONE_ROW_PER_CALL_SQL}",  # module constant  # nosec B608
-                (f"-{hours * 2} hours", f"-{hours} hours"),
-            ).fetchone()
-            tool_calls_prev += (row[0] or 0)
+            from prismor.runtime import event_facts
+            counted = event_facts.count_calls(db_path, conn, hours)
+            if counted is None:  # not read into memory yet
+                counted = tuple(conn.execute(
+                    f"SELECT COALESCE(SUM(ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)), 0), "  # nosec B608
+                    f"COALESCE(SUM(ts < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)), 0) FROM events e "
+                    f"WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) AND {_ONE_ROW_PER_CALL_SQL}",  # module constant
+                    (f"-{hours} hours", f"-{hours} hours", f"-{hours * 2} hours"),
+                ).fetchone())
+            tool_calls_24h += counted[0]
+            tool_calls_prev += counted[1]
 
             row = conn.execute(
                 f"""
@@ -2110,7 +2105,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE {_ENFORCED_SQL}
                   AND s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
-                  AND s.updated_at < datetime('now', ?)
+                  AND s.updated_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
                 """,  # _ENFORCED_SQL is a module constant  # nosec B608
                 (f"-{hours * 2} hours", f"-{hours} hours"),
             ).fetchone()
@@ -2140,7 +2135,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
                 FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
-                  AND s.updated_at <  datetime('now', ?)
+                  AND s.updated_at <  strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
                 """,
                 (f"-{hours * 2} hours", f"-{hours} hours"),
             ):
@@ -2301,41 +2296,6 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
                     top_users_acc[sid]["lastSeen"] = _relative_time_store(ts) if ts else ""
                     top_users_acc[sid]["lastSeenAbs"] = _absolute_time_store(ts) if ts else ""
 
-            # ── Top MCP servers + skills (parse raw_json — hook events
-            #    like Pre/PostToolUse are filtered out so the chart shows
-            #    real server / skill names instead of hook noise) ────────
-            for row in conn.execute(
-                f"""
-                SELECT e.raw_json, s.agent, (f.finding_id IS NOT NULL AND {_ENFORCED_SQL}) as blocked
-                FROM events e INDEXED BY idx_events_ts
-                JOIN sessions s ON s.session_id = e.session_id
-                LEFT JOIN findings f ON f.session_id = e.session_id
-                                    AND f.event_index = (
-                                      SELECT COUNT(*) FROM events e2
-                                      WHERE e2.session_id = e.session_id
-                                        AND e2.id < e.id
-                                    )
-                WHERE e.type != 'supply_chain'
-                  AND e.ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
-                  -- Only MCP and Skill calls are counted here; skip parsing the rest.
-                  AND (instr(e.raw_json, 'mcp__') > 0 OR instr(e.raw_json, 'mcp_server') > 0
-                       OR instr(e.raw_json, '"Skill"') > 0)
-                ORDER BY e.ts DESC LIMIT 20000
-                """,  # _ENFORCED_SQL is a module constant  # nosec B608
-                (f"-{hours} hours",),
-            ):
-                mcp_rows += 1
-                info = _extract_mcp_or_tool(row["raw_json"] or "")
-                if info is None or info["kind"] == "tool":
-                    continue
-                acc = mcp_acc if info["kind"] == "mcp" else skill_acc
-                key = info["name"]
-                if key not in acc:
-                    acc[key] = {"name": key, "type": info["kind"], "calls": 0, "blocked": 0}
-                acc[key]["calls"] += 1
-                if row["blocked"]:
-                    acc[key]["blocked"] += 1
-
             # ── Severity breakdown (24h, gated on the finding's event ts) ─
             for row in conn.execute(
                 """
@@ -2386,14 +2346,6 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
     for u in top_users:
         u.pop("lastSeenTs", None)
 
-    # MCP + skills merged for the chart — MCP first (typically higher signal),
-    # then skills, capped at 15 entries.
-    combined = (
-        sorted(mcp_acc.values(),   key=lambda x: x["calls"], reverse=True) +
-        sorted(skill_acc.values(), key=lambda x: x["calls"], reverse=True)
-    )
-    top_mcp_and_skills = combined[:15]
-
     # Deduplicate live events (same ts+agent+action), keep 50
     seen = set()
     live_events_deduped = []
@@ -2438,9 +2390,6 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
         "topPatterns": top_patterns,
         "liveEvents": live_events_deduped,
         "topSessionsByBlocks": top_users,
-        "topMcpAndSkills": top_mcp_and_skills,
-        # The query reads the newest 20,000 matching rows; the card says so.
-        "topMcpAndSkillsCapped": mcp_rows >= 20000,
         "severityBreakdown": {
             "critical": severity_breakdown.get("critical", 0),
             "high": severity_breakdown.get("high", 0),
@@ -2688,6 +2637,73 @@ def _first_prompts(session_ids: List[str], workspaces: List[Path]) -> Dict[str, 
     return out
 
 
+# What each event row called, by row id: ("mcp"|"skill"|"tool"|"", name), or
+# None for a row that names no MCP server or skill. Finding out means reading and
+# parsing its JSON, but a stored row never changes and AUTOINCREMENT never
+# reuses an id, so each row is read once per dashboard run (event_facts.calls).
+_MCP_ROWS = 20000
+
+
+def get_top_mcp_and_skills(hours: int = 24) -> Dict[str, Any]:
+    """The busiest MCP servers and skills. Reads the newest ``_MCP_ROWS``
+    calls in the window; ``capped`` says when that left some out."""
+    from prismor.runtime.event_facts import facts_for
+    acc: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    matched = 0
+    for ws in _state_query_workspaces():
+        db_path = get_db_path(ws)
+        conn = _connect_ro(db_path)
+        if conn is None:
+            continue
+        seen = facts_for(db_path).calls
+        try:
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM events WHERE type != 'supply_chain' "
+                "AND ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) ORDER BY ts DESC", (f"-{hours} hours",))]
+            # findings.event_index is the event's position in its whole session.
+            blocked = {r[0] for r in conn.execute(
+                f"""
+                WITH stopped AS (
+                    SELECT f.session_id, f.event_index FROM findings f
+                    WHERE {_ENFORCED_SQL} AND f.event_index IS NOT NULL
+                ), numbered AS (
+                    SELECT id, session_id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY id) - 1 AS rn
+                    FROM events WHERE session_id IN (SELECT session_id FROM stopped)
+                )
+                SELECT n.id FROM numbered n
+                WHERE (n.session_id, n.rn) IN (SELECT session_id, event_index FROM stopped)
+                """)}  # _ENFORCED_SQL is a module constant  # nosec B608
+            for at in range(0, len(ids), 500):
+                if matched >= _MCP_ROWS:
+                    break
+                chunk = ids[at:at + 500]
+                new = [i for i in chunk if i not in seen]
+                if new:
+                    found = {r[0]: r[1] for r in conn.execute(
+                        "SELECT id, raw_json FROM events WHERE id IN (" + ",".join("?" * len(new)) + ") "  # nosec B608
+                        "AND (instr(raw_json, 'mcp__') > 0 OR instr(raw_json, 'mcp_server') > 0 "
+                        "OR instr(raw_json, '\"Skill\"') > 0)", new)}
+                    for i in new:
+                        info = _extract_mcp_or_tool(found[i]) if i in found else None
+                        seen[i] = (info["kind"], info["name"]) if info else ("", "") if i in found else None
+                for i in chunk:
+                    call = seen.get(i)
+                    if call is None or matched >= _MCP_ROWS:
+                        continue
+                    matched += 1
+                    if call[0] in ("mcp", "skill"):
+                        row = acc.setdefault(call, {"name": call[1], "type": call[0], "calls": 0, "blocked": 0})
+                        row["calls"] += 1
+                        row["blocked"] += i in blocked
+        except Exception:
+            pass
+        finally:
+            conn.close()
+    # MCP first (typically higher signal), then skills.
+    items = sorted(acc.values(), key=lambda x: (x["type"] != "mcp", -x["calls"]))[:15]
+    return {"items": items, "capped": matched >= _MCP_ROWS}
+
+
 def get_mcp_usage(hours: int = 24 * 7) -> Dict[str, Dict[str, Any]]:
     """Per-MCP-server usage over the window: calls, blocked calls, distinct
     sessions, last call, and the same per tool. Keyed by server name as the
@@ -2757,36 +2773,23 @@ def get_mcp_usage(hours: int = 24 * 7) -> Dict[str, Dict[str, Any]]:
 # The finding join is narrowed to network decisions: an event can carry a
 # finding about something else entirely (a secret in the command, say), and
 # counting that as a blocked network call would overstate the number.
-
+#
 # `findings.event_index` is an event's position in its WHOLE session, so the
 # numbering must not be windowed: filtering by ts first restarts it at 0 and
 # silently joins a session's findings onto the wrong events whenever that
-# session began before the cutoff. Number everything, then filter.
-# Only the window's events are read, through the ts index; each one's
-# position in its session (what findings key on) is counted from the
-# (session_id, id) index. Numbering every event in the store instead read
-# the whole table and took seconds on a large one.
-_NET_SQL = """
-SELECT x.session_id, x.ts, x.type, x.command_text, x.url_text, f.enrichment_json
-FROM (
-    SELECT e.id, e.session_id, e.ts, e.type, e.command_text, e.url_text,
-           (SELECT COUNT(*) FROM events e2
-             WHERE e2.session_id = e.session_id AND e2.id < e.id) AS rn
-    FROM events e INDEXED BY idx_events_ts
-    WHERE e.ts >= ? AND {one_row_per_call}
-      AND ((e.url_text IS NOT NULL AND e.url_text != '')
-       OR e.command_text LIKE '%://%' OR e.command_text LIKE '%curl%'
-       OR e.command_text LIKE '%wget%' OR e.command_text LIKE '%git %'
-       OR e.command_text LIKE '%ssh %' OR e.command_text LIKE '%scp %'
-       OR e.command_text LIKE '%nc %')
-    ORDER BY e.id DESC
-    LIMIT 40000
-) x
-LEFT JOIN findings f
-       ON f.session_id = x.session_id AND f.event_index = x.rn
-      AND (f.category = 'network_isolation' OR f.enrichment_json LIKE '%egressHost%')
-ORDER BY x.id DESC
-""".replace("{one_row_per_call}", _ONE_ROW_PER_CALL_SQL)  # constant splice  # nosec B608
+# session began before the cutoff.
+_NET_VERDICT_SQL = """
+WITH decided AS (
+    SELECT session_id, event_index, enrichment_json FROM findings
+    WHERE event_index IS NOT NULL
+      AND (category = 'network_isolation' OR enrichment_json LIKE '%egressHost%')
+), numbered AS (
+    SELECT id, session_id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY id) - 1 AS rn
+    FROM events WHERE session_id IN (SELECT session_id FROM decided)
+)
+SELECT n.id, d.enrichment_json FROM numbered n
+JOIN decided d ON d.session_id = n.session_id AND d.event_index = n.rn
+"""
 
 
 def get_network_calls(hours: int = 24 * 7, limit: int = 50) -> Dict[str, Any]:
@@ -2799,44 +2802,37 @@ def get_network_calls(hours: int = 24 * 7, limit: int = 50) -> Dict[str, Any]:
     """
     from datetime import datetime, timedelta, timezone
 
-    from prismor.runtime.egress import extract_destinations
+    from prismor.runtime.event_facts import network_calls
 
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
     hosts: Dict[str, Dict[str, Any]] = {}
     total = 0
 
     for workspace in _state_query_workspaces():
-        conn = _connect_ro(get_db_path(workspace))
+        db_path = get_db_path(workspace)
+        conn = _connect_ro(db_path)
         if conn is None:
             continue
         try:
             agents = {r["session_id"]: (r["agent"] or "unknown")
                       for r in conn.execute("SELECT session_id, agent FROM sessions")}
-            for row in conn.execute(_NET_SQL, (cutoff,)):
-                event = {"type": row["type"] or "", "command": row["command_text"] or "",
-                         "url": row["url_text"] or ""}
+            verdicts: Dict[int, str] = {}
+            for event_id, enrichment in conn.execute(_NET_VERDICT_SQL):
                 try:
-                    destinations = extract_destinations(event)
-                except Exception:
-                    continue
-                if not destinations:
-                    continue
-                verdict = ""
-                if row["enrichment_json"]:
-                    try:
-                        verdict = "blocked" if _enforced(json.loads(row["enrichment_json"])) else "warned"
-                    except ValueError:
-                        verdict = "blocked"
-                session, ts = row["session_id"], row["ts"] or ""
-                for dest in destinations:
-                    if dest.origin == "dynamic":
-                        continue  # a shell expression, not a host
-                    entry = hosts.get(dest.host)
+                    stopped = not enrichment or _enforced(json.loads(enrichment))
+                except ValueError:
+                    stopped = True
+                if stopped or event_id not in verdicts:
+                    verdicts[event_id] = "blocked" if stopped else "warned"
+            for event_id, session, ts, destinations in network_calls(db_path, conn, cutoff, 40000):
+                verdict = verdicts.get(event_id, "")
+                for host, private in destinations:
+                    entry = hosts.get(host)
                     if entry is None:
-                        entry = hosts[dest.host] = {
-                            "host": dest.host, "calls": 0, "blocked": 0, "warned": 0,
+                        entry = hosts[host] = {
+                            "host": host, "calls": 0, "blocked": 0, "warned": 0,
                             "sessions": set(), "agents": set(), "lastTs": ts,
-                            "private": dest.is_private,
+                            "private": private,
                         }
                     total += 1
                     entry["calls"] += 1
@@ -2876,7 +2872,7 @@ _PKG_NAME_RE = re.compile(r"^(?:@[a-z0-9._-]+/)?[A-Za-z][A-Za-z0-9._-]{1,100}$")
 
 # Narrow the scan in SQL: a dependency always leaves one of these marks, and
 # the alternative is a json.loads() of every tool call ever recorded.
-# Pinned to the ts index like _NET_SQL: left to itself SQLite walks the id
+# Pinned to the ts index: left to itself SQLite walks the id
 # order for the ORDER BY and reads the whole table (8s vs 1.6s on a 3GB store).
 _DEP_SQL = """
     SELECT session_id, ts, raw_json, command_text, url_text

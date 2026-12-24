@@ -86,6 +86,7 @@ token instead of getting a random one per start.
 | `GET /api/findings` | Paginated findings (`?page&limit&agent&severity&category&q`) |
 | `GET /api/events` | Paginated events (`?page&limit&verdict&agent`) |
 | `GET /api/supply-chain` | Supply-chain enforcement stats |
+| `GET /api/top-mcp` | Busiest MCP servers and skills (`?days`) |
 | `GET /api/network-calls` | Destinations the recorded sessions reached, busiest first (`?days`) |
 | `GET /api/dependencies` | External dependencies used: secrets, MCP servers, skills, packages (`?days`) |
 | `GET /api/agents` | Agent registry merged with per-agent call stats |
