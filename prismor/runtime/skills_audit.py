@@ -23,6 +23,7 @@ state dir as taint and tag ledgers.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -151,13 +152,42 @@ def _scan_cache_path(workspace: Path) -> Path:
     return get_data_dir(workspace) / "skills_scan_cache.json"
 
 
+_MAX_CACHED_SCANS = 4096
+
+
+def _scan_mac(scans: Dict[str, Any]) -> str:
+    # The pause key: the rules already refuse an agent that reads or writes a
+    # file of that name, wherever PRISMOR_HOME is. The prefix keeps a MAC made
+    # here from passing as a pause marker's.
+    from prismor.runtime import pause
+    key = pause._ensure_key(pause.prismor_home() / pause._key_path().name)
+    return hmac.new(key, b"skills-scan-cache\0" + json.dumps(scans, sort_keys=True).encode(), hashlib.sha256).hexdigest()
+
+
+def _load_scan_cache(workspace: Path) -> Dict[str, Any]:
+    """Cached findings, or {} when the file was not written by Prismor: an
+    agent could otherwise record a skill as clean before installing it."""
+    data = _load_json(_scan_cache_path(workspace))
+    scans, mac = data.get("scans"), data.get("mac")
+    try:
+        if isinstance(scans, dict) and isinstance(mac, str) and hmac.compare_digest(mac.encode(), _scan_mac(scans).encode()):
+            return scans
+    except Exception:  # any doubt about the file means scan again
+        pass
+    return {}
+
+
 def _rules_fingerprint(engine: Any) -> str:
-    """Changes whenever a rule that can fire on a skill manifest changes."""
+    """Changes whenever a rule that can fire on a skill manifest, or an exception to one, changes."""
     rules = sorted(
         (r.id, r.severity, r.action, r.enabled, r.mode, list(r.raw_patterns))
         for r in getattr(engine, "rules", []) if "skill_manifest" in r.event_types
     )
-    return hashlib.sha256(json.dumps(rules, default=str).encode()).hexdigest()[:16]
+    # An exception allowed in one project must not read as "clean" in the next.
+    ids = [r[0] for r in rules]
+    allows = sorted((e.id, e.type, e.match, sorted(e.rule_ids), e.raw_patterns)
+                    for e in getattr(engine, "allowlists", []) if any(e.applies_to(i) for i in ids))
+    return hashlib.sha256(json.dumps([rules, allows], default=str).encode()).hexdigest()[:16]
 
 
 def _load_baseline(workspace: Path) -> Dict[str, Any]:
@@ -298,7 +328,7 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
     # Evaluating every rule over every SKILL.md takes tens of seconds on a
     # machine with a few plugin marketplaces, on the SessionStart path. A
     # skill's findings only change when its bytes or the skill rules do.
-    cache = _load_json(_scan_cache_path(workspace))
+    cache = _load_scan_cache(workspace)
     fresh_cache: Dict[str, Any] = {}
     rules_fp = _rules_fingerprint(engine)
     now = datetime.now(timezone.utc).isoformat()
@@ -380,10 +410,17 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
 
     if record and changed_baseline:
         _save_baseline(workspace, baseline)
-    if fresh_cache != cache:
+    # One file serves every workspace: keep what other projects and policies
+    # scanned, or switching between two of them rescans both every session.
+    # ponytail: past the cap only this run's entries stay; evict by age if a
+    # machine really rotates through that many.
+    merged = {**cache, **fresh_cache}
+    if len(merged) > _MAX_CACHED_SCANS:
+        merged = fresh_cache
+    if merged != cache:
         try:
-            _save_json(_scan_cache_path(workspace), fresh_cache)
-        except OSError:
+            _save_json(_scan_cache_path(workspace), {"mac": _scan_mac(merged), "scans": merged})
+        except Exception:
             pass
     return rows
 
