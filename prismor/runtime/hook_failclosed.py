@@ -102,7 +102,7 @@ def handle_crash(rest: List[str], crash: BaseException, data: Optional[str] = No
     tool = str(payload.get("tool_name") or payload.get("toolName") or "")
     msg = f"Prismor hook failed ({type(crash).__name__}: {crash}); "
     if (mode != "enforce" or tool in READ_ONLY_TOOLS
-            or any(k in event for k in ("stop", "prompt", "session", "post", "after", "notification"))):
+            or any(k in event for k in ("stop", "prompt", "preinvocation", "session", "post", "after", "notification"))):
         # Observe, a read, or not a pre-tool event: denying here would swallow
         # a prompt or loop a Stop hook ("keep going") forever.
         sys.stderr.write(msg + "this call was not screened.\n")
