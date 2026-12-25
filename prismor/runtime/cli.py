@@ -66,7 +66,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 if __package__ in {None, ""}:
     # Run as a standalone script (prismor/runtime/cli.py): put the repo root
@@ -197,7 +197,8 @@ def _run_skills(args) -> None:
         try:
             target = resolve_skill(workspace, args.file)
             # After the lookup, so a typo is an error, not a password prompt.
-            _confirm_person(f"prismor skills approve {args.file}", f"approve skill {args.file}")
+            _confirm_person(f"prismor skills approve {args.file}", f"approve skill {args.file}",
+                            show=lambda: _skill_shown(workspace, target))
             entry = approve_skill(workspace, target)
         except OSError as exc:
             print(mark("err", f"prismor skills approve: {exc}", sys.stderr), file=sys.stderr)
@@ -221,7 +222,8 @@ def _run_extensions(args) -> None:
     sub = getattr(args, "extensions_subcommand", None) or "list"
     as_json = getattr(args, "json", False)
     if sub == "approve":
-        _confirm_person(f"prismor extensions approve {args.ref}", f"approve extension {args.ref}")
+        _confirm_person(f"prismor extensions approve {args.ref}", f"approve extension {args.ref}",
+                        show=lambda: _extensions_shown(workspace, args.ref))
         for eid in ext.approve(workspace, args.ref)["approved"]:
             print(mark("ok", f"approved: {eid}"))
     elif sub == "why":
@@ -280,7 +282,8 @@ def _run_memory(args) -> None:
 
     if sub in ("trust", "approve", "sign", "unsign"):
         # Re-baselining is how a poisoned instruction file would be made to look clean.
-        _confirm_person(f"prismor memory {sub} {args.file}", f"{sub} {args.file}")
+        _confirm_person(f"prismor memory {sub} {args.file}", f"{sub} {args.file}",
+                        show=lambda: _memory_shown(workspace, Path(args.file)))
 
     if sub in ("trust", "approve"):
         file_path = Path(args.file)
@@ -6487,7 +6490,7 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
                 else "Claude Code applies this over your own hooks and base URL"
                      + (", and Copilot CLI runs no hooks either" if _bypass.endswith("disableAllHooks") else ""))
             + "; only managed settings outrank it (docs/system-install.md)")
-    hook_checks = hook_health(workspace, self_test=self_test)
+    hook_checks = hook_health(workspace, self_test=self_test, check_client=True)
     for check in hook_checks:
         if check["configured"]:
             _hooked[check["scope"]].append(check["agent"])
@@ -6876,7 +6879,7 @@ def _print_status_overview(workspace: Path) -> None:
     from prismor.runtime.hooks import hook_health
     hooks_by_scope: Dict[str, List[str]] = {"project": [], "global": []}
     modes_by_scope: Dict[str, Optional[str]] = {"project": None, "global": None}
-    hook_checks = hook_health(workspace)
+    hook_checks = hook_health(workspace, check_client=True)
     for check in hook_checks:
         if check["configured"]:
             scope_name = check["scope"]
@@ -7234,8 +7237,9 @@ def _pause_refusal(command: str, workspace: Path, floor: bool = False,
     Pausing turns enforcement off for every agent on the machine, so it gets
     the same gate as `prismor unlock`: a person at a terminal, and the unlock
     password when one is set. An agent whose hooks never fire (nothing screens
-    its shell) could otherwise switch Prismor off for all the others. An open
-    unlock window already lets the agent edit policy, so it may pause too.
+    its shell) could otherwise switch Prismor off for all the others. An unlock
+    window opened from the home folder covers the user-wide settings, so inside
+    one an agent may pause too; a window for one project does not reach this.
     """
     import getpass
     from prismor.runtime import system_install as _sys
@@ -7268,13 +7272,13 @@ def _pause_refusal(command: str, workspace: Path, floor: bool = False,
             typed["password"] = pw
         return None if ok else msg
     try:
-        if _unlock.remaining_seconds(workspace):
+        if _unlock.remaining_seconds(Path.home()):
             return None
     except Exception:
         pass
     if not sys.stdin.isatty():
         return (f"prismor {command} needs a terminal — run it yourself, not through an agent.\n"
-                "(An agent may pause only inside an open `prismor unlock` window.)")
+                "(An agent may pause only inside a `prismor unlock` window opened from your home folder.)")
     if _unlock.is_configured():
         pw = getpass.getpass("Prismor unlock password: ")
         ok, msg = _unlock.verify(pw)
@@ -7285,29 +7289,102 @@ def _pause_refusal(command: str, workspace: Path, floor: bool = False,
     return None
 
 
-def _confirm_person(command: str, purpose: str) -> str:
-    """A person, not an agent, must run ``command``. Returns how they confirmed.
+_Shown = Tuple[List[str], Any]  # see unlock.confirm_person
 
-    prismor-self-edit blocks an agent running it through its hooks; this is
-    the wall behind that, and the only one a wrapper can't step around. A pty
-    wrapper (`script -c`, `unbuffer`, `expect`) gives the agent a terminal,
-    and a script can clear its environment, but neither tells it the Prismor
-    password. Without a password nothing here can tell a person from an agent,
-    so it refuses, as the dashboard does (server._person_refused).
-    """
-    import getpass
-    from prismor.runtime import unlock as _unlock
 
-    if not sys.stdin.isatty():
-        raise SystemExit(f"This needs a person at the keyboard. Run it yourself in a terminal:\n  {command}")
-    if not _unlock.is_configured():
-        raise SystemExit("No Prismor password is set, so this can't tell you from an agent.\n"
-                         "Set one in your own terminal:  prismor unlock --set-password\n"
-                         f"then run:  {command}")
-    ok, msg = _unlock.verify(getpass.getpass(f"Prismor password (to {purpose}): "))
-    if not ok:
-        raise SystemExit(msg)
-    return "password"
+def _plain(text: Any) -> str:
+    """Agent-sourced text for the approval summary: no secrets, no terminal tricks."""
+    from prismor.runtime.cloaking.runtime import scrub_text
+    from prismor.runtime.store import mask_secret_patterns
+    return safe_text(mask_secret_patterns(scrub_text(str(text))))
+
+
+def _one_line(text: Any) -> str:
+    return _plain(text).replace("\n", "\\n")
+
+
+def _quoted(text: Any) -> List[str]:
+    """One bar per line, so a command with line breaks can't pass for our own lines."""
+    return ["    | " + line for line in _plain(text).split("\n")]
+
+
+def _approval_shown(rid: str, for_seconds: int) -> _Shown:
+    """The blocked call behind ``rid``. Empty when there is none waiting: the
+    command itself then says why."""
+    from prismor.runtime import approvals_local as _appr
+    try:
+        rec = next((r for r in _appr.list_requests() if r["id"] == rid.strip().lower()), None)
+    except PermissionError:
+        rec = None
+    if rec is None or rec.get("status") != "pending":
+        return [], None
+    call, evidence = str(rec.get("summary") or ""), str(rec.get("evidence") or "")
+    whole = bool(rec.get("whole_command"))
+    lines = [f"  Agent:   {_one_line(rec.get('agent') or '?')}" + (f" ({_one_line(rec['tool'])})" if rec.get("tool") else ""),
+             f"  Folder:  {_one_line(rec.get('workspace') or '?')}",
+             f"  Blocked: [{_one_line(rec.get('severity'))}] {_one_line(rec.get('title'))} (rule: {_one_line(rec.get('rule'))})",
+             "  Allows:  this exact call, " + (f"every time for {_human_duration(for_seconds)}" if for_seconds else
+                                             f"once, within {_appr.APPROVED_TTL // 60} minutes"),
+             "  Command:" if whole else "  Call:"]
+    lines += _quoted(call or "(not saved)")
+    if not whole:
+        lines.append(f"  Cut at {len(call)} characters. The rest is not shown." if len(call) >= _appr._SUMMARY_MAX else
+                     "  This may not be the whole call: for a file write, Prismor saves the path, not the new text.")
+    if evidence and evidence.rstrip(".") not in call:  # long evidence ends in "..."
+        lines += ["  Matched:"] + _quoted(evidence)
+    return lines, rec["id"]
+
+
+def _human_duration(seconds: int) -> str:
+    parts = [f"{n}{u}" for n, u in ((seconds // 3600, "h"), (seconds % 3600 // 60, "m"), (seconds % 60, "s")) if n]
+    return " ".join(parts)
+
+
+def _skill_shown(workspace: Path, path: Path) -> _Shown:
+    from prismor.runtime import skills_audit as sk
+    old = sk._load_baseline(workspace).get(str(path)) or {}
+    now = (sk._sha256(path), sk._tree_sha256(path))
+    # Same comparison as audit_skills: the hash before line endings were
+    # normalised still counts, and an old record may lack the folder's hash.
+    same = (old.get("sha256") in (now[0], sk._sha256(path, False))
+            and old.get("tree_sha256", now[1]) in (now[1], sk._tree_sha256(path, False)))
+    # Prismor records a skill when it first sees it; that is not a review.
+    status = ("not reviewed before" if not old.get("approved") else
+              "same as the version you reviewed" if same else "changed since you reviewed it")
+    return [f"  Skill:   {_one_line(path)}", f"  Status:  {status}",
+            "  Covers:  this file and every other file in its folder"], now
+
+
+def _memory_shown(workspace: Path, path: Path) -> _Shown:
+    from prismor.runtime.memory_guard import compute_file_hash, load_trust_store
+    full = path.resolve()
+    old = (load_trust_store(workspace)["files"].get(str(full)) or {}).get("sha256")
+    now = compute_file_hash(path)
+    status = ("could not be read" if not now else "no version on record" if not old else
+              "same as the version on record" if old in (now, compute_file_hash(path, False)) else
+              "changed since the version on record")
+    return [f"  File:    {_one_line(full)}", f"  Status:  {status}"], now
+
+
+def _extensions_shown(workspace: Path, ref: str) -> _Shown:
+    """Every extension ``ref`` matches, since approving accepts all of them."""
+    from prismor.runtime import extensions as ext
+    rows = ext._resolve(ext.sync(workspace), ref)
+    lines: List[str] = []
+    for r in rows:
+        lines.append(f"  {_one_line(r['kind'])} {_one_line(r['name'])}  [{r['status']}]")
+        for label, val in (("id", r["id"]), ("path", r.get("path")), ("from", r.get("origin")),
+                           ("can", ", ".join(r.get("capabilities") or [])), ("hosts", ", ".join(r.get("hosts") or []))):
+            if val:
+                lines.append(f"    {label}: {_one_line(val)}")
+        # json.dumps: a control character in the file must not hide text from the reviewer.
+        lines += [f"    {_one_line(when)}: {_one_line(json.dumps(text))}" for when, text in r.get("commands") or ()]
+    return lines, [(r["id"], r["sha256"]) for r in rows]
+
+
+def _confirm_person(command: str, purpose: str, show: Optional[Callable[[], _Shown]] = None) -> str:
+    from prismor.runtime.unlock import confirm_person
+    return confirm_person(command, purpose, show)
 
 
 def _confirm_public_share() -> str:
@@ -7438,9 +7515,6 @@ def _approvals_cmd(args: Any) -> int:
         print(mark("ask", f"Usage: prismor approvals {args.action} <id>   (ids: prismor approvals)", sys.stderr),
               file=sys.stderr)
         return 2
-    if args.action == "approve":
-        # Still holds inside an unlock window, where the self-edit rule is lifted.
-        _confirm_person(f"prismor approvals approve {args.id}", "approve a blocked call")
     for_s = 0
     if getattr(args, "for_", None):
         if args.action != "approve":
@@ -7456,6 +7530,10 @@ def _approvals_cmd(args: Any) -> int:
         if for_s > _appr.MAX_GRANT:
             print(mark("err", f"--for is at most {_appr.MAX_GRANT // 3600}h.", sys.stderr), file=sys.stderr)
             return 2
+    if args.action == "approve":
+        # Still holds inside an unlock window, where the self-edit rule is lifted.
+        _confirm_person(f"prismor approvals approve {args.id}", "approve a blocked call",
+                        show=lambda: _approval_shown(args.id, for_s))
     try:
         rec = _appr.decide(args.id, approve=args.action == "approve", for_seconds=for_s)
     except PermissionError:
@@ -7480,7 +7558,7 @@ def _approvals_cmd(args: Any) -> int:
     verb = f"Approved until {until}" if until else ("Approved once" if approved else "Denied")
     print(mark("ok" if approved else "err", f"{verb}: "
                + safe_text(f"[{rec.get('severity')}] {rec.get('title')}")))
-    if rec.get("summary"):
+    if rec.get("summary") and not approved:  # an approval showed it in full, above the password
         print(f"  {safe_text(rec['summary'][:200])}")
     if rec["status"] == "denied":
         print(f"It stays blocked. {agent} was already told no; nothing else to do.")

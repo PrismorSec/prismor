@@ -342,9 +342,12 @@ def request(fp: str, *, agent: str, session_id: str, finding: Dict[str, Any],
 def wait(rid: str, seconds: float, call_id: str = "", hook_scope: str = "") -> bool:
     """Hold the hook until the request is decided. True only on approval, and
     the approval is spent by this call."""
+    from prismor.runtime import hook_failclosed
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         time.sleep(0.5)
+        if hook_failclosed.caller_gone():
+            break  # the agent dropped the call: an answer now would be for nothing
         now = time.time()
         with _locked() as state:
             _expire(state["requests"])

@@ -1323,7 +1323,7 @@ def _python_data_body(command: str, h: Heredoc, respelled: bool = False) -> Opti
             return None
     elif not _PYTHON_BIN.match(argv0):
         return None
-    if "|" in command[h.start:h.body_start].replace("||", ""):
+    if "|" in command[h.start:h.body_start].replace("||", "") or argv0 != "cat" and _output_is_read(command, h):
         return None
     outside = _blank(command, [(x.body_start, x.body_end) for x in heredocs(command)])
     for word in re.split(r"[\s;&|()]+", outside):
@@ -1534,6 +1534,60 @@ def _sink_target(tokens: List[str]) -> Optional[str]:
     return targets[0] if len(targets) == 1 else None
 
 
+# What is piped through these alone still ends on the screen.
+_PRINT_FILTERS = frozenset({"cat", "head", "tail", "wc", "cut", "grep", "egrep", "fgrep", "tr", "nl", "jq"})
+
+
+# git and gh keep a message and print it again on request, unlike these.
+_GIT_USE_RE = re.compile(r"(?<![\w.-])(?:git|gh)(?:\s+(?:-[Cc]\s+\S+|-\S+))*\s+([\w-]+)")
+_SILENT_GIT = frozenset("add push fetch status diff rm mv rev-parse ls-files remote config".split())
+# The file a message is kept in, a program git opens it with, a copy of it, or
+# a way to make any file run.
+_MESSAGE_REREAD_RE = re.compile(
+    r"COMMIT_EDITMSG|(?<![\w*])\.git(?![\w-])|editor|\bvisual\b|(?<!no-)pager|\bchmod\b|hookspath|--output\b|\b(?:format-patch|bundle|fast-export)\b", re.I)
+
+
+def _output_is_read(command: str, h: Heredoc, message: bool = False) -> bool:
+    """True unless the command of heredoc ``h`` stands alone, so that what it
+    prints ends on the screen. ``tee n.md`` prints the body it saves, git prints
+    the subject of a commit and a Python script prints what it likes:
+    ``( tee n.md <<E ) | sh``. A closed rule on purpose: a group, a loop, a
+    substitution, a pipe or a file it is redirected to can each hand it on.
+    Only a pipe through :data:`_PRINT_FILTERS` is let by. With ``message``,
+    the body is a commit or PR message, which git keeps: no shell may run beside
+    it, and no other git or gh command may hand it on
+    (``git commit -F - <<E ...; git log -1 --format=%B | sh``)."""
+    note = re.match(r"[ \t]+#[^\n]*", command[h.op_end:h.body_start])  # `<<'EOF' # a; b`
+    if note:
+        command = _blank(command, [(h.op_end, h.op_end + note.end())])
+    layout = _layout(command, heredocs(command))
+    if layout is None or not layout.contained:
+        return True
+
+    def handed_on(at: int) -> bool:
+        for i, (start, end, _) in enumerate(layout.statements[at:]):
+            words = layout.text[start:end].split()
+            if ">" in _HARMLESS_REDIRECT_RE.sub(" ", layout.bare[start:end]) or (i and words[:1] and words[0] not in _PRINT_FILTERS):
+                return True
+            if not re.match(r"\|(?!\|)", layout.bare[end:end + 2]):
+                return False
+        return True
+
+    own = next((i for i, s in enumerate(layout.statements) if s[0] <= h.start < s[1]), None)
+    if own is None or handed_on(own):
+        return True
+    if not message:
+        return False
+    if _MESSAGE_REREAD_RE.search(layout.text):
+        return True
+    for i, (start, end, _) in enumerate(layout.statements):
+        text = layout.text[start:end]
+        prints = text.lstrip()[:1] == "$" or any(m.group(1) not in _SILENT_GIT for m in _GIT_USE_RE.finditer(text))
+        if i != own and (_TEXT_RUNNER_RE.search(text) or prints and handed_on(i)):
+            return True
+    return False
+
+
 def _is_text_heredoc(command: str, h: Heredoc) -> bool:
     """True when heredoc ``h`` is prose by where it goes, whatever else the
     command runs: ``cat > notes.md`` / ``tee NOTES.txt`` (a text file the rest
@@ -1551,9 +1605,9 @@ def _is_text_heredoc(command: str, h: Heredoc) -> bool:
         if len(tokens) < 2 or tokens[1] not in texty:
             return False
         # Body is stdin (`-F -`, `--body-file -`) or the `$(cat` of an argument.
-        return tokens[-1].endswith("$(cat") or (
+        return (tokens[-1].endswith("$(cat") or (
             "-" in tokens and any(t in ("-F", "--file", "--body-file") for t in tokens)
-        )
+        )) and not _output_is_read(command, h, message=True)
     if argv0 not in _HEREDOC_SINKS:
         return False
     # `tee notes.md <<EOF | bash`: the body also goes down the pipe.
@@ -1562,6 +1616,8 @@ def _is_text_heredoc(command: str, h: Heredoc) -> bool:
         return False
     target = _sink_target(tokens)
     if not target:
+        return False
+    if (argv0 == "tee" or target in _TEXT_DEVICES - {"/dev/null"}) and _output_is_read(command, h):
         return False
     if target in _TEXT_DEVICES:
         return True
