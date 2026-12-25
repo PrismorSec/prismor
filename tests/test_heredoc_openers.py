@@ -67,7 +67,8 @@ ATTACKS = {
     "script printing to a file, glued": "python3 - >x <<'EOF'\nprint('{}')\nEOF\n. ./x",
     "commit message read back": "git init -q . && git config user.name t && git config user.email t@t && git commit -q --allow-empty -F - <<'EOF'" + BODY + "\ngit log -1 --format=%B | sh",
     "PR body piped to a filter, then a shell": "gh() {{ echo \"$4\"; }}\ngh pr create --body \"$(cat <<'EOF'" + BODY + "\n)\" | cat | sh",
-    "commit subject, filter to a file": "git init -q . && git config user.name t && git config user.email t@t && git commit --allow-empty -m \"$(cat <<'EOF'\nx; {}\nEOF\n)\" | cat > y; sh y",
+    # The first commit prints `(root-commit)`, a syntax error, so these make two.
+    "commit subject, filter to a file": "git init -q . && git config user.name t && git config user.email t@t && git commit -q --allow-empty -m a && git commit --allow-empty -m \"$(cat <<'EOF'\nx; {}\nEOF\n)\" | cat > y; sh y",
     "hash that is no comment": "tee n.md <<'EOF' '#' | sh" + BODY,
     "message file by a glob": "git init -q . && git config user.name t && git config user.email t@t && git commit -q --allow-empty -m \"$(cat <<'EOF'" + BODY + "\n)\"; sh .g*/COMMIT_E*",
     "message file by find": "git init -q . && git config user.name t && git config user.email t@t && git commit -q --allow-empty -m \"$(cat <<'EOF'" + BODY + "\n)\"; find . -name 'COMMIT_E*' -exec sh {{}} +",
@@ -83,7 +84,7 @@ ATTACKS = {
     "message opened by an editor": "git init -q . && git config user.name t && git config user.email t@t && git commit -q --allow-empty -m \"$(cat <<'EOF'" + BODY + "\n)\"; GIT_EDITOR=sh git commit --amend --allow-empty",
     "message written by git": "git init -q . && git config user.name t && git config user.email t@t && git commit -q --allow-empty -m \"$(cat <<'EOF'" + BODY + "\n)\"; git log -1 --format=%B --output=y; sh y",
     "message in a patch": "git init -q . && git config user.name t && git config user.email t@t && git commit -q --allow-empty -m \"$(cat <<'EOF'\nx\n" + BODY + "\n)\"; git format-patch -1 --root --stdout | grep -v From | sh",
-    "commit subject piped": "git init -q . && git config user.name t && git config user.email t@t && git commit --allow-empty -F - <<'EOF' | sh\nx; {}\nEOF",
+    "commit subject piped": "git init -q . && git config user.name t && git config user.email t@t && git commit -q --allow-empty -m a && git commit --allow-empty -F - <<'EOF' | sh\nx; {}\nEOF",
     "print device": "( cat > /dev/stdout <<'EOF'" + BODY + "\n) | sh",
     "script that prints": "$(python3 - <<'EOF'\nprint('{}')\nEOF\n)",
     "script that prints, in a group": "( python3 - <<'EOF'\nprint('{}')\nEOF\n) | env sh",
