@@ -3,17 +3,29 @@
 ### Security
 - **Plain installs are checked for known malware.** `npm install`, `npm ci` and `pip install -r` name no package, so Prismor checked nothing in them, and `prismor deps` passed a project with malware behind an open range such as `"*"`. The hook, `prismor supplychain` and `prismor deps` now read the manifest and the lockfile, transitive packages included, for npm, pnpm, yarn, bun, and `pip` / `uv pip install -r`. Only known malware blocks; if OSV does not answer, the install goes on with a warning. The check sends the project's full dependency list, private package names included, to `api.osv.dev`. See [Bare installs](docs/supply-chain.md#bare-installs-npm-install-npm-ci-pip-install--r) for what is not covered yet.
 - **Malware is no longer reported as harmless in large projects.** With more than 60 advisories in one lookup, `prismor deps` and the check after an install read the details of the first 60 only, and malware records came last.
+- **A secret from your vault is caught when you type it in a prompt, in every agent that reports prompts.** Outside Claude Code, Prismor only recognised the shapes of common keys, so a registered database password typed in Codex or Antigravity reached the model with no message. It is now swapped for its own placeholder: enforce mode stops the prompt, observe mode tells the model. To send a prompt unchecked, start it with `!!allow `.
+
+### Added
+- **Cloaked secrets work behind the proxy without hooks.** When an agent behind a local `prismor proxy` is allowed a shell command that names a secret in your vault, the proxy hands it over wrapped in `prismor cloak run`, which fills in the value and masks the output. Before, the shell got the placeholder. The model never sees the wrapper. Claude Code with cloak hooks is left as it was.
+
+### Changed
+- **Block messages say what matched, and are about half as long for shell commands.** They name the words that set the rule off, and `prismor explain` does too. They say when a step needs the Prismor password. With no password set, they lead with a 30-minute exception for that exact command, which works right away.
+- **Approval questions show the reason and the command, not the ways around a block.** In Claude Code they also explain the longer command in the box: it is the same command inside the wrapper that masks secrets in its output.
+- **`prismor setup` in enforce mode starts with the recommended rules on.** Pressing Enter through the rule screen used to select none, so nothing was blocked. Turn off any you don't want.
+- **The wizard's password step is on by default in enforce mode,** because approving a single blocked call needs that password.
+- **Setup and `status` say that the cloaking hooks are for Claude Code.** Setup used to print `cloak=yes` for Codex and Antigravity too, though it installs no cloaking hooks there. OpenCode still masks through its own plugin.
 
 ### Fixed
 - **A doc may show the secret placeholder with a made-up name.** Writing a note, a PR body or an edit script that mentions `@@SECRET:NAME@@` in a quoted heredoc was refused because no secret has that name. The text now stays as written and the agent is told so. A name used anywhere else in the command is still refused.
 - **Notes and edits that mention Prismor's own commands or files stop less often.** A search for such a name, a commit message, a PR body and a script that only edits a note were refused by the rules that protect Prismor, because the text looked like the act. They pass when nothing in the same call can run or open what the text names. A script that opens a protected file, or a call that runs what it wrote, is still refused.
 - **Words that are only printed or recorded stop fewer calls.** A comment, an `echo` and a commit message were already skipped under a mode. The other rules that read a shell command now skip them too, when nothing in the call can run or read back the text. Rules your organization set do not get this.
 - **Words in a Python script's strings no longer count as commands under a mode.** `python3 check.py` was refused under Development Safe when the script held a word list or a regex with `sudo`. A script that can start a program, or whose output reaches a shell, is judged as before.
-### Added
-- **Cloaked secrets work behind the proxy without hooks.** When an agent behind a local `prismor proxy` is allowed a shell command that names a secret in your vault, the proxy hands it over wrapped in `prismor cloak run`, which fills in the value and masks the output. Before, the shell got the placeholder. The model never sees the wrapper. Claude Code with cloak hooks is left as it was.
-
-### Fixed
 - **`prismor cloak run -- bash -c '...'` passes a secret's value through exactly.** A value holding quotes, a backslash or `$(...)` was read as part of the script.
+- **`prismor pause` shows the day and time zone it ends,** not only `05:15`.
+- **Importing an env file prints one line for values that are not masked,** such as `DB_HOST=localhost`, instead of a long warning for each.
+- **Claude Code no longer repeats a stopped prompt with the secret in it** under Prismor's message.
+- **The message for an unprotected env file says that importing it does not open it.** Agents followed the advice, read the file again and were blocked a second time.
+- **The wizard's judge descriptions fit an 80-column terminal.**
 
 ## [1.94.8] — 2026-12-24
 

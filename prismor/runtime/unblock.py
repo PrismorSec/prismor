@@ -79,6 +79,84 @@ def _call_command(rule_id: str, request: Optional[Dict[str, Any]]) -> Optional[s
     return allow_command(rule_id, request["id"])
 
 
+def matched_text(finding: Dict[str, Any], command: str = "") -> str:
+    """The words that set the rule off, or "" when that is unknown or is all of
+    the evidence. The evidence is cut short on a long command, so ``command`` is
+    searched next, with secrets masked: that part was not shown before.
+
+    Worked out when shown, never stored: `pattern` is policy text telemetry may
+    carry, but this is the user's own."""
+    evidence, pattern = str(finding.get("evidence") or ""), str(finding.get("pattern") or "")
+    if not (evidence and pattern) or finding.get("source") == "project_memory":
+        return ""
+
+    def find(text: str) -> str:
+        hit = re.search(pattern, text) or re.search(pattern, text, re.IGNORECASE)
+        return " ".join(hit.group(0).split()) if hit else ""
+
+    try:
+        words = find(evidence)
+        if not words and command:
+            from prismor.runtime.cloaking.runtime import scrub_text
+            from prismor.runtime.store import mask_secret_patterns
+            words = find(mask_secret_patterns(scrub_text(command)))
+    except re.error:
+        return ""
+    if words == " ".join(evidence.split()):
+        return ""
+    return words if len(words) <= 80 else words[:80] + "..."
+
+
+def _password_set() -> bool:
+    try:
+        from prismor.runtime import unlock as _unlock
+        return _unlock.is_configured()
+    except Exception:
+        return False
+
+
+RETRY_ONCE = ("Agent: ask the user to run that, wait for them to say it is done, then retry this exact "
+              "call once. Do not try a different way around the block.")
+_RETRY = "then retry this exact call once. Do not try a different way around the block."
+
+
+def approve_lines(request: Dict[str, Any]) -> List[str]:
+    """The narrowest way out: this call, once. It takes the Prismor password, so
+    say so before the person runs it."""
+    from prismor.runtime.approvals_local import approve_command
+    return [
+        "To run just this once, the user approves it in their own terminal "
+        + ("(it asks for the Prismor password):" if _password_set() else
+           "(this needs a Prismor password and none is set; first run prismor unlock --set-password):"),
+        f"  {approve_command(request['id'])}",
+        "(add --for 1h to let this same call run again for an hour)",
+    ]
+
+
+def _short_steps(rule_id: str, finding: Dict[str, Any], by_call: str, request: Dict[str, Any]) -> List[str]:
+    """The ways out of an ordinary or floor rule when Prismor holds the whole
+    command, narrowest first. Without a password the timed exception leads: it
+    is the one that works right away."""
+    floor = is_floor(finding)
+    confirm = " --yes" if floor else ""
+    if _password_set():
+        lines = approve_lines(request) + [f"Or always allow this exact command:  {by_call}{confirm}"]
+    else:
+        lines = [
+            "To let this exact command run for 30 minutes, the user runs this in their own terminal:"
+            f"  {by_call} --expires 30m{confirm}",
+            "(leave out --expires 30m to always allow it)",
+        ] + approve_lines(request)
+    lines.append(
+        f"{rule_id} is a floor rule: it can't be switched off, only this command can be allowed."
+        if floor else
+        f"Or change the rule in this folder:  prismor allow {rule_id} --observe  "
+        "(still reported; --off --yes turns it off)")
+    # Live, Codex passed on only the approve command, which could not work without a password.
+    which = "one of these" if _password_set() else "the first command (it needs no password)"
+    return lines + [f"Agent: ask the user to run {which}, wait for them to say it is done, " + _RETRY]
+
+
 def package_steps(finding: Dict[str, Any], workspace: Optional[Path]) -> List[str]:
     """The install check scores packages; its exceptions are package names."""
     m = re.match(r"(@?[\w./-]+)\S* \[([\w.-]+)\]", str(finding.get("evidence") or ""))
@@ -712,8 +790,9 @@ def format_unblock(
         unlock_workspace=unlock_workspace,
         request=request,
     )
+    once = approve_lines(request) + [RETRY_ONCE, ""] if request else []
     if not steps:
-        return "\n".join(_review_lines(finding, session_id, enrolled)).lstrip("\n")
+        return "\n".join(once + _review_lines(finding, session_id, enrolled)).strip("\n")
     # An unlock window only lets the agent edit LOCAL policy, which cannot lift
     # a block the org's egress policy owns — offering it there is a dead end,
     # and the one step that works (a request) is open to the agent too.
@@ -725,6 +804,12 @@ def format_unblock(
     is_egress = rule_id in ("egress-allowlist", "egress-deny")
     is_built_in = steps == _built_in_steps(rule_id, org_managed)
     locked = policy_locked(workspace, org_managed) and rule_id not in _SELF_PROTECTION_RULE_IDS
+    by_call = _call_command(rule_id, request)
+    if (by_call and request and not (locked or is_built_in or rule_id == PACKAGE_CHECK
+                                     or rule_id in _SELF_PROTECTION_RULE_IDS)
+            and _subsystem_steps(rule_id, finding, workspace, session_id, enrolled) is None):
+        return "\n".join(_short_steps(rule_id, finding, by_call, request)
+                         + _review_lines(finding, session_id, enrolled))
     header = (
         "To unblock (tell the user — only an org admin can allow this):"
         if org_egress else
@@ -736,7 +821,7 @@ def format_unblock(
         "blocked unless `prismor unlock` is open):"
     )
     return "\n".join(
-        [header] + steps
+        once + [header] + steps
         + ([] if is_egress or locked or is_built_in else _delegate_steps(rule_id, workspace))
         # A managed floor block already makes the report its step 2.
         + ([] if locked and is_floor(finding) else _review_lines(finding, session_id, enrolled))

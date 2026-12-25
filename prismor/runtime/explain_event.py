@@ -92,6 +92,7 @@ def explain_last(workspace: Path) -> Dict[str, Any]:
 def explain(workspace: Path, session_id: str, event: Optional[int] = None) -> Dict[str, Any]:
     from prismor.runtime.store import get_session
     from prismor.runtime.policy_engine import PolicyEngine
+    from prismor.runtime.unblock import matched_text
     from prismor.runtime.cloaking.runtime import _DECLOAK_TAIL_RE, unwrap_decloak
     from prismor.runtime.enterprise.heartbeat import shell_info
 
@@ -129,6 +130,10 @@ def explain(workspace: Path, session_id: str, event: Optional[int] = None) -> Di
                             for f in recorded.get(i, [])]
         step["now"] = [{k: f.get(k) for k in ("ruleId", "action", "severity", "title", "evidence", "guidance")
                         if f.get(k) is not None} for f in now]
+        for shown, f in zip(step["now"], now):
+            words = matched_text(f, str(raw.get("command") or ""))
+            if words:
+                shown["matched"] = words
         step["rules_matched"] = trace
         out.append(step)
     return {"session": session_id, "shell": shell_info(), "events": out + by_hook}
@@ -167,6 +172,8 @@ def format_explain(info: Dict[str, Any]) -> str:
             lines.append(f"  now:      {f.get('action')} by {f.get('ruleId')}: {f.get('title')}")
             if f.get("evidence"):
                 lines.append(f"            matched: {_one_line(f['evidence'])}")
+            if f.get("matched"):
+                lines.append(f"            on the words: {f['matched']}")
             if f.get("guidance"):
                 lines.append(f"            why: {f['guidance']}")
         if not ev["now"] and ev["index"] is not None:

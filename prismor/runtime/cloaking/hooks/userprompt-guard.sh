@@ -189,7 +189,7 @@ while IFS= read -r real_value; do
   # Deterministic placeholder name from value hash (first 8 hex chars).
   # Same value → same placeholder across sessions (no duplicate registration).
   hash="$(prismor_sha8 "$real_value")" || {
-    jq -n '{decision: "block", reason: "Prismor cloaking: a secret was detected in your prompt but no sha256 tool (sha256sum, shasum, openssl, python) is available to vault it, so the prompt was blocked. Install one and resubmit."}'
+    jq -n '{decision: "block", reason: "Prismor cloaking: a secret was detected in your prompt but no sha256 tool (sha256sum, shasum, openssl, python) is available to vault it, so the prompt was blocked. Install one and resubmit.", hookSpecificOutput: {hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true}}'
     exit 0
   }
   placeholder_name="auto_${hash}"
@@ -232,4 +232,5 @@ ${stash_hint}
 Images attached to that prompt were dropped; attach them again.
 To send a prompt unchecked, start it with '!!allow '."
 
-jq -n --arg r "$reason" '{decision: "block", reason: $r}'
+# Claude Code repeats a blocked prompt under the reason, secret included.
+jq -n --arg r "$reason" '{decision: "block", reason: $r, hookSpecificOutput: {hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true}}'

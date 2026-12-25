@@ -429,6 +429,20 @@ def test_prompt_with_a_raw_secret_is_stopped_and_stays_stopped(tmp_path):
     assert _turn(tmp_path, ("USER_INPUT", "hello"), conv="conv-other") == {}
 
 
+def test_prompt_with_a_registered_value_of_no_known_shape_is_stopped(tmp_path, monkeypatch):
+    value = "plum-Harbor-7731-quiet"
+    assert _turn(tmp_path, ("USER_INPUT", f"use {value}"), conv="before") == {}
+    from prismor.runtime.cloaking import secrets_store
+    monkeypatch.delenv("PRISMOR_SECRETS_DIR", raising=False)
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "phome"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    secrets_store.add_secret("DB_PASS", value)
+    out = _turn(tmp_path, ("USER_INPUT", f"use {value}"), conv="after")
+    message = out["injectSteps"][0]["errorMessage"]["userMessage"]
+    assert out["terminationBehavior"] == "terminate"
+    assert "DB_PASS" in message and "!!allow" in message and value not in message
+
+
 def test_observe_warns_about_a_prompt_secret_and_lets_it_run(tmp_path):
     out = _turn(tmp_path, ("USER_INPUT", f"push with {SECRET}"), mode=("--mode", "observe"))
     assert "terminationBehavior" not in out
