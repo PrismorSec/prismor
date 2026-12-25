@@ -111,8 +111,9 @@ a subagent does after a later prompt stays with the turn that launched it.
 
 Above the list, a map draws who started whom, left to right and at any depth.
 Each line shows how many messages went each way. Click a line to read both
-sides of it, or an agent to see its messages and only its calls. Other sessions
-this one exchanged messages with hang off the main agent on a dashed line.
+sides of it, or an agent to read its messages; "Show only its calls" there
+narrows the list below to that agent. Other sessions this one exchanged
+messages with hang off the main agent on a dashed line.
 Hide the map from its header; the dashboard remembers that. Claude Code's own
 short helper runs are counted, not drawn. Codex encrypts the messages between
 its agents, so only its subagents' reports show, all under the main agent.

@@ -6,7 +6,7 @@
 - **A secret from your vault is caught when you type it in a prompt, in every agent that reports prompts.** Outside Claude Code, Prismor only recognised the shapes of common keys, so a registered database password typed in Codex or Antigravity reached the model with no message. It is now swapped for its own placeholder: enforce mode stops the prompt, observe mode tells the model. To send a prompt unchecked, start it with `!!allow `.
 
 ### Added
-- **The dashboard's session page shows a map of the session's agents.** It draws who started whom at any depth, with how many messages went each way on every line. Click a line to read both sides of it, or an agent to see its messages and only its calls. Other sessions it exchanged messages with are on it too. Messages between Codex agents are encrypted by Codex, so only their launches and reports show.
+- **The dashboard's session page shows a map of the session's agents.** It draws who started whom at any depth, with how many messages went each way on every line. Click a line to read both sides of it, or an agent to read its messages and list only its calls. Other sessions it exchanged messages with are on it too. Messages between Codex agents are encrypted by Codex, so only their launches and reports show.
 - **Cloaked secrets work behind the proxy without hooks.** When an agent behind a local `prismor proxy` is allowed a shell command that names a secret in your vault, the proxy hands it over wrapped in `prismor cloak run`, which fills in the value and masks the output. Before, the shell got the placeholder. The model never sees the wrapper. Claude Code with cloak hooks is left as it was.
 
 ### Changed

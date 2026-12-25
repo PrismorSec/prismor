@@ -101,12 +101,13 @@ const cut = (a, b) => h.slice(h.indexOf(a), h.indexOf(b));
 const el = {hidden:true, innerHTML:'', querySelector:()=>null, querySelectorAll:()=>[]};
 const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
 const run = new Function('document','safe','safeAttr','fmtNum','flowVerdict','_sessionViewState','data',
-  cut('// ── Agent map ──', 'function pickAgent') + '; _amap = data; renderAgentMap();');
-run({getElementById:()=>el}, esc, esc, String, ev => ev.v,
+  cut('// ── Agent map ──', '// The dialog is native') + "; _amap = data; _amapSay = 'edge:a'; renderAgentMap();");
+const box = {innerHTML:''};
+run({getElementById:id => id === 'amapSay' ? box : el}, esc, esc, String, ev => ev.v,
   {data:{recent_events:[{v:'block', toolUseId:'s1', artifacts:{}}]}},
   {main:{calls:1}, helpers:0, outside:[], agents:[{id:'a', parent:'main', name:'<img src=x>', type:'', state:'done', calls:2}],
    messages:[{ts:'', from:'main', to:'a', text:'<script>', state:'unknown', call:'s1'}]});
-console.log(el.innerHTML);
+console.log(el.innerHTML + box.innerHTML);
 """
     out = subprocess.run([shutil.which("node"), "-e", driver, str(_HTML)], capture_output=True, text=True, check=True).stdout
     assert "<img" not in out and "<script" not in out
@@ -121,14 +122,15 @@ const h = require('fs').readFileSync(process.argv[1], 'utf8');
 const cut = (a, b) => h.slice(h.indexOf(a), h.indexOf(b));
 const el = {hidden:true, innerHTML:'', querySelector:()=>null, querySelectorAll:()=>[]};
 const run = new Function('document','safe','safeAttr','fmtNum','flowVerdict','_sessionViewState','data',
-  cut('// ── Agent map ──', 'function pickAgent') + "; _amap = data; _amapSel = 'edge:b'; renderAgentMap();");
+  cut('// ── Agent map ──', '// The dialog is native') + "; _amap = data; _amapSay = 'edge:b'; renderAgentMap();");
+const box = {innerHTML:''};
 const agent = (id, parent) => ({id, parent, name:id.toUpperCase(), type:'', state:'done', calls:1});
 const say = (from, to, text) => ({ts:'', from, to, text, state:'sent', call:''});
-run({getElementById:()=>el}, String, String, String, () => 'allow', {data:null},
+run({getElementById:id => id === 'amapSay' ? box : el}, String, String, String, () => 'allow', {data:null},
   {main:{calls:1}, helpers:0, outside:[], agents:[agent('a','main'), agent('b','a')],
    messages:[say('main','a','elsewhere'), say('a','b','ask one'), say('a','b','ask two'), say('b','a','answer')]});
-const said = [...el.innerHTML.matchAll(/<details class="am-said( back)?">.*?class="am-clip">(.*?)</g)].map(m => [!!m[1], m[2]]);
-console.log(JSON.stringify({said, title: el.innerHTML.includes('2 messages sent, 1 back')}));
+const said = [...box.innerHTML.matchAll(/<details class="am-said( back)?">.*?class="am-clip">(.*?)</g)].map(m => [!!m[1], m[2]]);
+console.log(JSON.stringify({said, title: box.innerHTML.includes('2 messages sent, 1 back')}));
 """
     out = json.loads(subprocess.run([shutil.which("node"), "-e", driver, str(_HTML)], capture_output=True, text=True, check=True).stdout)
     assert out == {"said": [[False, "ask one"], [False, "ask two"], [True, "answer"]], "title": True}
