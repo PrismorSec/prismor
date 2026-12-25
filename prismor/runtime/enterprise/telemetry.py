@@ -456,6 +456,14 @@ def build_record(
             val = event.get(fld)
             if isinstance(val, str) and val:
                 detail[fld] = clean(strip_images(val, keep=False)[0])
+        # A launch and a finish are about another agent: what it was called, and
+        # which one it is. The launch's own subagent_id is whoever launched it.
+        if event.get("type") in ("subagent_spawn", "subagent_stop") and isinstance(event.get("description"), str) and event["description"]:
+            detail["description"] = clean(event["description"])[:200]
+        from prismor.runtime.enterprise.capture import started_agent
+        started = started_agent(event)
+        if started:
+            detail["started_agent_id"] = started
         if detail:
             record["detail"] = detail
 

@@ -175,10 +175,30 @@ def resolve_session_id(session_id: str) -> str:
 
 
 def _redact(obj: Any) -> Any:
-    from prismor.runtime.query import _redact_rows
-    rows = [{"v": json.dumps(obj, default=str)}]
-    _redact_rows(rows, None)
-    return json.loads(rows[0]["v"])
+    from prismor.runtime.query import _redactor
+    redact = _redactor(None)
+
+    def walk(x: Any) -> Any:
+        # Whole first: a pattern may need the key beside the value to match.
+        try:
+            return json.loads(redact(json.dumps(x, default=str)))
+        except ValueError:
+            pass
+        # A match ran across a quote or a bare number and broke the JSON. Go
+        # smaller; a value that still breaks it is hidden, never shown as it was.
+        if isinstance(x, dict) and len(x) > 1:
+            return {k: v for key, val in x.items() for k, v in walk({key: val}).items()}
+        if isinstance(x, dict):
+            return {str(k): walk(v) if isinstance(v, (dict, list)) else masked(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [walk(v) for v in x]
+        return masked(x)
+
+    def masked(v: Any) -> str:
+        clean = redact(str(v))
+        return clean if clean != str(v) else "[redacted]"
+
+    return walk(obj)
 
 
 def _detail(tool: str, inp: Dict[str, Any]) -> str:

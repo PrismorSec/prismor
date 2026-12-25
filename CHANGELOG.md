@@ -6,6 +6,7 @@
 - **A secret from your vault is caught when you type it in a prompt, in every agent that reports prompts.** Outside Claude Code, Prismor only recognised the shapes of common keys, so a registered database password typed in Codex or Antigravity reached the model with no message. It is now swapped for its own placeholder: enforce mode stops the prompt, observe mode tells the model. To send a prompt unchecked, start it with `!!allow `.
 
 ### Added
+- **The dashboard's session page shows a map of the session's agents.** It draws who started whom at any depth, with how many messages went each way on every line. Click a line to read both sides of it, or an agent to read its messages and list only its calls. Other sessions it exchanged messages with are on it too. Messages between Codex agents are encrypted by Codex, so only their launches and reports show.
 - **`prismor setup --system` covers GitHub Copilot CLI.** It writes a policy hook file where Copilot reads the machine administrator's hooks (`/etc/github-copilot/policy.d/50-prismor.json`, on Windows `C:\ProgramData\GitHub\Copilot\policy.d\50-prismor.json`). It keeps running when the company allows managed hooks only, and user and repository settings cannot turn it off. Other files in that folder are left alone. `prismor doctor` fails when Copilot would skip the file because of its owner or permissions, or because it is a symlink.
 - **Cloaked secrets work behind the proxy without hooks.** When an agent behind a local `prismor proxy` is allowed a shell command that names a secret in your vault, the proxy hands it over wrapped in `prismor cloak run`, which fills in the value and masks the output. Before, the shell got the placeholder. The model never sees the wrapper. Claude Code with cloak hooks is left as it was.
 
@@ -17,6 +18,7 @@
 - **Setup and `status` say that the cloaking hooks are for Claude Code.** Setup used to print `cloak=yes` for Codex and Antigravity too, though it installs no cloaking hooks there. OpenCode still masks through its own plugin.
 
 ### Fixed
+- **The dashboard's 30-day log view no longer fails when masking a secret breaks the data around it.** One such call made the whole view return an error. Only that value is hidden now.
 - **`prismor doctor` and `prismor status` list machine-wide hooks.** On a machine with only a system install they said no hooks were installed.
 - **The first skill scan takes about half as long.** Each skill's text was checked twice, and a skill installed for several agents was scanned once per copy. With many skills the first scan is spread over several session starts, so there are now fewer slow ones.
 - **Session start no longer scans the same skills again each time you change project.** The saved scan results held only the last project's skills, so going back and forth between two projects scanned them all every time. Results for other projects are now kept, and the saved file is signed: if anything else writes to it, Prismor ignores it and scans again. A changed skill is still reported.
