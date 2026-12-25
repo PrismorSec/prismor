@@ -1,11 +1,20 @@
 ## [Unreleased]
 
+### Security
+- **An unlock window covers only the folder it names.** `prismor unlock` said the agent may edit policy in one folder, but an agent working there could also change another project's policy and the user-wide one. The window is now checked against the files a call would change. To let an agent edit the user-wide settings, or pause Prismor, run `prismor unlock` from your home folder. A command whose target can't be read for certain stays blocked, and the message says why.
+- **A question Claude Code may skip is now a refusal.** With permission prompts off, Claude Code 2.1.358 ran a write to `~/.bashrc` without showing Prismor's question. In that mode Prismor now refuses calls that name a file Claude Code lists as protected, and gives an id for `prismor approvals approve`. Other questions still show.
+
 ### Added
 - **Antigravity: the model is warned about injected text.** When a tool result looks like a prompt injection, Prismor adds a notice to the conversation before the model's next step. Before, it only recorded the finding.
 - **Antigravity: a prompt with a raw secret is stopped before the model sees it,** in enforce mode. Prismor saves the value in its vault and the message names the placeholder to use. agy keeps a stopped prompt in the conversation and would send it with the next message, so that conversation stays stopped and the message asks you to start a new one. Observe mode warns the model instead. Set `PRISMOR_CLOAK_SOFT_BLOCK=0` to only warn in enforce mode. Run `prismor install-hooks --agent antigravity` again to turn both on; an older install still gets the injection notice.
 
+### Changed
+- **Approve commands show what you are approving before they ask for your password.** `prismor approvals approve` prints the agent, folder, rule, how long the approval lasts and the whole command, with secrets masked. `prismor skills approve`, `prismor extensions approve` and `prismor memory` do the same for the files they accept. They stop if a file changed while you were typing. Ctrl+C stops without approving.
+- **`prismor mcp-gateway approve` asks for your Prismor password.** It first prints each tool definition it is about to accept, as `prismor mcp-gateway tools` does, and accepts only those versions. Before, it accepted them without asking. It needs a terminal and a password (`prismor unlock --set-password`), so a script can no longer run it.
+
 ### Fixed
 - **Prismor says when a snap-packaged `agy` can't run its hook.** The community `antigravity-cli` snap can't read `~/.gemini`, `~/.prismor` or the system Python. The hook then never starts, and agy runs every call unscreened without saying so. `prismor install-hooks`, `setup`, `status` and `doctor` now start the hook inside the snap and report a failure; before, they showed the install as fine.
+- **A held approval lasts as long as you set.** With `PRISMOR_APPROVAL_WAIT=30` the call was refused after about 8 seconds, because the wait counted against the hook's own time limit. An approval given later now lets the call run, as `approvals approve` says.
 
 ## [1.94.7] — 2026-12-24
 
