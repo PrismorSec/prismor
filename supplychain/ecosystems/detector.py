@@ -68,6 +68,13 @@ _INSTALL_MAP.update({("npm", word): "npm" for word in (
     "in ins inst insta instal isnt isnta isntal isntall "
     "it install-test install-t install-te install-tes installtest").split()})
 _INSTALL_MAP.update({("bun", "a"): "bun", ("bun", "i"): "bun"})
+# Installs that name no package: all of it comes from the manifest and lockfile.
+_MANIFEST_ONLY: Dict[tuple, str] = {
+    **{("npm", word): "npm" for word in (
+        "ci clean-install ic install-clean isntall-clean cit clean-install-test sit install-ci-test").split()},
+    ("pnpm", "ci"): "pnpm", ("pnpm", "clean-install"): "pnpm", ("yarn", "install"): "yarn", ("bun", "ci"): "bun",
+}
+_INSTALL_MAP.update(_MANIFEST_ONLY)
 
 # Updates fetch new code for the packages they name.
 _UPDATE_MAP: Dict[tuple, str] = {
@@ -461,7 +468,7 @@ def _find_install(binary: str, args: List[str]) -> Optional[tuple]:
             # "=" closes the flag, so it cannot swallow the first package later.
             flags.append(arg if "=" in arg else f"{arg}=")
             maybe_value = "=" not in arg
-        elif (binary, word) in _INSTALL_MAP and not (is_value and (binary, word) in _LINK_MAP):
+        elif (binary, word) in _INSTALL_MAP and not (is_value and (binary, word) in {**_LINK_MAP, **_MANIFEST_ONLY}):
             return (binary, word), flags + args[i + 1:]
         elif (binary, word) in _RUN_ONCE and not is_value:
             return (binary, word), flags + args[i + 1:]
@@ -710,6 +717,13 @@ def runs_project_copy(event: InstallEvent, folder: Path) -> bool:
     return any(os.path.isfile(d / "node_modules" / ".bin" / raw) for d in (folder, *folder.parents))
 
 
+def _is_bare_yarn(argv: List[str]) -> bool:
+    """`yarn`, with flags at most: the same as `yarn install`."""
+    if not argv or argv[0] != "yarn" or {"-v", "--version", "-h", "--help"} & set(argv):
+        return False
+    return all(word.startswith("-") or before in _ECO_VALUE_FLAGS["yarn"] for before, word in zip(argv, argv[1:]))
+
+
 def detect_install(argv: List[str]) -> Optional[InstallEvent]:
     """Parse argv (e.g. ['npm', 'install', 'express']) → InstallEvent or None.
 
@@ -718,6 +732,8 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
     (e.g. bare 'npm install' with no package names specified).
     """
     argv = _canonical_argv(argv)
+    if _is_bare_yarn(argv):
+        return InstallEvent(ecosystem="yarn", argv=argv, packages=[])
     if len(argv) < 2:
         return None
 
@@ -733,6 +749,8 @@ def detect_install(argv: List[str]) -> Optional[InstallEvent]:
         return None
     subcommand, rest = found
     eco = _INSTALL_MAP[subcommand]
+    if subcommand in _MANIFEST_ONLY:
+        return InstallEvent(ecosystem=eco, argv=argv, packages=[])
 
     # The newer ecosystems get only their own value flags: pip's `-r`/`-i`
     # mean something else to gem (`-r` is --remote and takes no value).

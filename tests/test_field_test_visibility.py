@@ -32,7 +32,8 @@ def test_deps_matches_exact_versions_against_osv(tmp_path):
         return {k: ([{"id": "GHSA-x", "severity": "high", "title": "GHSA-x: proto pollution", "malicious": False}]
                     if k[0] == "lodash" else []) for k in keys}
 
-    with patch("supplychain.scoring.osv_lookup.fetch_vulns_batch", side_effect=fake_batch):
+    with patch("supplychain.scoring.osv_lookup.fetch_vulns_batch", side_effect=fake_batch), \
+         patch("supplychain.scoring.osv_lookup._post_raw", return_value={}):
         result = scan_workspace(tmp_path, {"advisories": []}, osv=True)
     # Only exact versions are asked about; ranges are left to the floating-range check.
     assert asked["keys"] == [("lodash", "npm", "4.17.4"), ("requests", "pip", "2.19.0")]

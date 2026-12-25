@@ -3187,7 +3187,8 @@ class PolicyEngine:
             if _cmd:
                 try:
                     findings.extend(self._check_supply_chain(
-                        _cmd, index, session_id, str((event.get("metadata") or {}).get("cwd") or "")))
+                        _cmd, index, session_id, str((event.get("metadata") or {}).get("cwd") or ""),
+                        project=_is_pre_action_event(event)))
                 except Exception as exc:
                     sys.stderr.write(f"[prismor] supply chain check error: {exc}\n")
 
@@ -4623,6 +4624,7 @@ class PolicyEngine:
         index: int,
         session_id: str,
         cwd: str = "",
+        project: bool = False,
     ) -> List[Dict[str, Any]]:
         """Score package installs found in ``command`` via the supplychain
         engine (OSV CVEs, typosquatting, IOC/malicious-package matches,
@@ -4630,10 +4632,8 @@ class PolicyEngine:
         clean "allow" verdict. Fails open: any import or lookup error
         yields no findings rather than blocking the command.
 
-        Only catches installs with an explicit package@version on the
-        command line. An agent that pins a version by editing the manifest
-        directly and then runs a bare `npm install` is caught instead by
-        ``_check_manifest_write`` below.
+        With ``project``, what the manifest and lockfile add to the install is
+        checked too, for known malware only (``_check_project_malware``).
         """
         findings: List[Dict[str, Any]] = []
         try:
@@ -4645,12 +4645,15 @@ class PolicyEngine:
         # Each package once: a script may run `npx tsc` on forty lines. One that
         # is both installed and run once is judged as an install.
         wanted: Dict[Tuple[str, str, Optional[str]], Tuple[Any, Any]] = {}
+        projects: List[Tuple[Any, Path]] = []
         for argv in _iter_install_argvs(command):
             if argv[0] in ("cd", "pushd"):
                 here = _folder_after_cd(here, start, argv[-1])
                 continue
             try:
                 install_event = detect_install(argv)
+                if install_event is not None and project:
+                    projects.append((install_event, here))
                 if install_event is None or not install_event.packages or runs_project_copy(install_event, here):
                     continue
             except Exception:
@@ -4659,14 +4662,59 @@ class PolicyEngine:
                 key = (install_event.ecosystem, spec.raw, install_event.custom_registry)
                 if key not in wanted or wanted[key][1].run_once:
                     wanted[key] = (spec, install_event)
-        if not wanted:
-            return findings
-        try:  # only now: the scorer pulls in urllib, ~13ms per shell call
-            from supplychain.scoring.engine import RiskScorer, load_allowlist
-        except Exception:
-            return findings
-        scorer = RiskScorer(allowlist=load_allowlist(self.workspace) if self.workspace else set())
-        return self._score_specs(list(wanted.values()), scorer, index, session_id)
+        if wanted:
+            try:  # only now: the scorer pulls in urllib, ~13ms per shell call
+                from supplychain.scoring.engine import RiskScorer, load_allowlist
+            except Exception:
+                return findings
+            scorer = RiskScorer(allowlist=load_allowlist(self.workspace) if self.workspace else set())
+            findings = self._score_specs(list(wanted.values()), scorer, index, session_id)
+        if projects and not self.backlog:
+            try:
+                findings += self._check_project_malware(projects, index, session_id)
+            except Exception as exc:  # keep what the named packages gave
+                sys.stderr.write(f"[prismor] manifest not checked for known malware: {exc}\n")
+        return findings
+
+    def _check_project_malware(self, projects: List[Tuple[Any, Path]], index: int, session_id: str) -> List[Dict[str, Any]]:
+        """Known malware in the manifest or lockfile an install reads. A lookup
+        that fails warns: an offline `npm ci` is ordinary, unlike a named install."""
+        from prismor.runtime.hook_failclosed import time_left
+        from supplychain.manifest import files_for, find_malware
+
+        left = time_left()
+        deadline = time.monotonic() + min(_MANIFEST_CHECK_S, _MANIFEST_CHECK_S if left is None else left - 2.5)
+        findings: Dict[str, Dict[str, Any]] = {}
+
+        def add(name: str, title: str, evidence: str, malware: bool) -> None:
+            finding_id = f"pkg-install-vulnerable-version-{index}-project-{name}"
+            findings.setdefault(finding_id, {
+                "id": f"{session_id}:{finding_id}" if session_id else finding_id,
+                "severity": "CRITICAL" if malware else "MEDIUM",
+                "category": "dependency_risk",
+                "title": title,
+                "evidence": _truncate(evidence),
+                "eventIndex": index,
+                "ruleId": "pkg-install-vulnerable-version",
+                "action": "block" if malware else "warn",
+                "safe_version": None,
+                "remediation": f"Remove {name} from the manifest and the lockfile" if malware else None,
+                "mode": "enforce" if malware else (self.device_mode or self.default_mode),
+            })
+
+        for install_event, here in projects:
+            wanted = files_for(install_event, here)
+            if wanted is None:
+                continue
+            eco = install_event.ecosystem
+            report = find_malware(wanted, eco, deadline - time.monotonic())
+            for name, version, advisory, source in report.malware[:10]:
+                add(name, f"Known malicious {eco} package in {source}: {name}@{version} ({advisory})",
+                    f"{name}@{version} [{eco}] in {source}: {advisory}", True)
+            if report.unchecked:
+                why = "; ".join(report.unchecked[:3])
+                add("unchecked", f"{eco} install not checked for known malware: {why}", why, False)
+        return list(findings.values())
 
     def _score_specs(self, wanted: List[Tuple[Any, Any]], scorer: Any,
                      index: int, session_id: str) -> List[Dict[str, Any]]:
@@ -7180,6 +7228,9 @@ _SUPPLY_CHAIN_LOOKUP_WORKERS = 16
 # Seconds all lookups for tools run once (`npx tsc`) may take together. They only
 # warn when a lookup fails, so a dead network must not run the hook out of time.
 _RUN_ONCE_LOOKUP_S = 4.0
+# The same for the project's own packages on a bare install. 2,500 of them take
+# about 2 s; the hook has 8 s in all, and going over refuses the call.
+_MANIFEST_CHECK_S = 4.0
 # Package -> when to look it up again after that ran out: the session analysis
 # judges the same command a moment later in the same hook.
 _RUN_ONCE_GAVE_UP: Dict[str, float] = {}
