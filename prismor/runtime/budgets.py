@@ -166,6 +166,9 @@ def budget_report(budgets: Optional[List[Dict[str, Any]]], *, session_id: str,
     """The tightest applicable budget: {scope, seat, period, limit, used,
     remaining, error}. None when no budget applies.
 
+    Tightest is the fewest dollars left, since that is the one a reply in
+    flight reaches first; between spent budgets, the one furthest over.
+
     Without a verified user id, ``scope: user`` counts the device's spend: on
     a hooked machine the device is the user."""
     if not budgets:
@@ -192,16 +195,16 @@ def budget_report(budgets: Optional[List[Dict[str, Any]]], *, session_id: str,
             report = {"scope": scope, "seat": seats[scope], "period": period, "limit": limit,
                       "used": round(used, 6), "remaining": round(max(0.0, limit - used), 6),
                       "error": None}
-            ratio = used / limit if limit else float("inf")
-            if worst is None or ratio > worst["_ratio"]:
-                worst = {**report, "_ratio": ratio}
+            rank = (max(0.0, limit - used), -(used / limit if limit else float("inf")))
+            if worst is None or rank < worst["_rank"]:
+                worst = {**report, "_rank": rank}
     except Exception as exc:
         return {"scope": applicable[0]["scope"], "seat": seats[applicable[0]["scope"]],
                 "period": None, "limit": float(applicable[0]["usd"]), "used": 0.0,
                 "remaining": 0.0, "error": f"spend accounting failed: {exc}"}
     finally:
         conn.close()
-    worst.pop("_ratio")
+    worst.pop("_rank")
     return worst
 
 

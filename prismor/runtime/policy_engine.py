@@ -353,6 +353,7 @@ _DEFAULT_FIELDS: Dict[str, List[str]] = {
     "mcp_repeat": ["content"],
     "mcp_tools": ["content"],
     "spend_budget": ["content"],
+    "stream_spend_budget": ["content"],
     "model_policy": ["content"],
     "mcp_allowlist": ["content"],
     "shell": ["command"],
