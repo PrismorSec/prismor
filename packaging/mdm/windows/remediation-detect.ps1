@@ -11,12 +11,13 @@ $checks = @(
     (Join-Path $sys "system.json"),
     (Join-Path $sys "hook-dispatch.py"),
     (Join-Path $env:ProgramFiles "ClaudeCode\managed-settings.d\50-prismor.json"),
-    $codexReq
+    $codexReq,
+    (Join-Path $env:ProgramData "GitHub\Copilot\policy.d\50-prismor.json")
 )
 foreach ($f in $checks) {
     if (-not (Test-Path $f)) { Write-Output "missing: $f"; exit 1 }
 }
-foreach ($f in $checks[2..3]) {
+foreach ($f in $checks[2..4]) {
     if (-not (Select-String -Path $f -Pattern "hook-dispatch" -Quiet)) { Write-Output "no Prismor hook in $f"; exit 1 }
 }
 Write-Output "Prismor system install intact"

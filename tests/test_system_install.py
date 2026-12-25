@@ -23,7 +23,9 @@ def sysdir(tmp_path, monkeypatch):
         "claude": tmp_path / "etc-claude-code" / "managed-settings.d" / "50-prismor.json",
         "cursor": tmp_path / "etc-cursor" / "hooks.json",
         "gemini": tmp_path / "etc-gemini-cli" / "settings.json",
+        "copilot": tmp_path / "etc-github-copilot" / "policy.d" / "50-prismor.json",
     })
+    monkeypatch.setattr(hooks, "_ROOT_UID", os.getuid() if hasattr(os, "getuid") else 0)
     return d
 
 
@@ -89,7 +91,7 @@ def test_system_hooks_install_readable_and_uninstall(sysdir, tmp_path):
     repo_root = Path(__file__).resolve().parent.parent
     res = hooks.install_hooks(repo_root=repo_root, workspace=Path("/"), agent="all",
                               scope="system", mode="enforce")
-    assert {r["agent"] for r in res} == {"claude", "cursor", "gemini"}
+    assert {r["agent"] for r in res} == {"claude", "cursor", "gemini", "copilot"}
     claude = hooks.SYSTEM_HOOK_PATHS["claude"]
     cfg = json.loads(claude.read_text())
     cmd = cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
@@ -100,6 +102,177 @@ def test_system_hooks_install_readable_and_uninstall(sysdir, tmp_path):
     hooks.uninstall_hooks(repo_root=repo_root, workspace=Path("/"), agent="all", scope="system")
     assert not hooks.hook_installed("claude", "system", tmp_path)
     assert not claude.exists()  # Prismor's own drop-in goes away entirely
+
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def _copilot(action, **kw):
+    return action(repo_root=REPO, workspace=Path("/"), agent="copilot", scope="system", **kw)
+
+
+@pytest.mark.parametrize("windows, mac, expected", [
+    (False, False, "/etc/github-copilot/policy.d/50-prismor.json"),
+    (False, True, "/etc/github-copilot/policy.d/50-prismor.json"),  # not /Library
+    (True, False, "/pd/GitHub/Copilot/policy.d/50-prismor.json"),
+])
+def test_copilot_policy_file_location(monkeypatch, windows, mac, expected):
+    monkeypatch.setattr(system_install, "IS_WINDOWS", windows)
+    monkeypatch.setattr(system_install, "IS_MAC", mac)
+    monkeypatch.setattr(system_install, "PROGRAM_DATA", Path("/pd"))
+    monkeypatch.setattr(system_install, "PROGRAM_FILES", Path("/pf"))
+    monkeypatch.setattr(hooks, "_codex_windows_requirements", lambda pd: pd)
+    assert hooks._system_hook_paths()["copilot"].as_posix() == expected
+
+
+def test_copilot_policy_hook_install_reinstall_uninstall(sysdir):
+    _manage(sysdir)
+    ours = hooks.SYSTEM_HOOK_PATHS["copilot"]
+    ours.parent.mkdir(parents=True)
+    vendor = ours.parent / "10-vendor.json"
+    vendor.write_text('{"version": 1, "hooks": {"PreToolUse": [{"command": "/opt/vendor/check"}]}}', encoding="utf-8")
+    before = vendor.read_bytes()
+
+    _copilot(hooks.install_hooks, mode="observe")
+    _copilot(hooks.install_hooks, mode="enforce")  # an upgrade or a mode change
+    cfg = json.loads(ours.read_text(encoding="utf-8"))
+    assert cfg["version"] == 1
+    assert set(cfg["hooks"]) == {"PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"}
+    for entries in cfg["hooks"].values():
+        [entry] = entries  # one each, not one per install
+        assert "--agent copilot" in entry["command"] and "--mode enforce" in entry["command"]
+        assert str(sysdir / "hook-dispatch.py") in entry["command"] and "--workspace" not in entry["command"]
+        # Live on 1.0.129: with "command" alone in a policy file, Copilot denies every call.
+        assert entry["powershell" if os.name == "nt" else "bash"] == entry["command"]
+    if os.name != "nt":
+        assert stat.S_IMODE(ours.stat().st_mode) == 0o644
+    assert vendor.read_bytes() == before
+
+    _copilot(hooks.uninstall_hooks)
+    assert not ours.exists()
+    assert vendor.read_bytes() == before
+    assert _copilot(hooks.uninstall_hooks)[0]["removed"] is False
+
+
+def test_copilot_uninstall_keeps_a_hook_someone_added_to_our_file(sysdir):
+    _manage(sysdir)
+    ours = hooks.SYSTEM_HOOK_PATHS["copilot"]
+    _copilot(hooks.install_hooks, mode="enforce")
+    cfg = json.loads(ours.read_text(encoding="utf-8"))
+    theirs = {"type": "command", "command": "/opt/vendor/check"}
+    cfg["hooks"]["PreToolUse"].append(theirs)
+    ours.write_text(json.dumps(cfg), encoding="utf-8")
+    _copilot(hooks.uninstall_hooks)
+    left = json.loads(ours.read_text(encoding="utf-8"))["hooks"]
+    assert [e for entries in left.values() for e in entries] == [theirs]
+
+
+def _doctor(ws, capsys):
+    from prismor.runtime import cli
+    try:
+        cli._run_doctor(ws, as_json=True)
+    except SystemExit:
+        pass
+    return {c["name"]: c for c in json.loads(capsys.readouterr().out)["checks"]}
+
+
+def test_doctor_and_status_see_a_machine_wide_install(sysdir, tmp_path, monkeypatch, capsys):
+    """With nothing but a system install, doctor said no hooks were installed."""
+    from prismor.runtime import cli
+    _manage(sysdir)
+    home, ws = tmp_path / "home", tmp_path / "ws"
+    home.mkdir()
+    ws.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
+    monkeypatch.setitem(hooks.SYSTEM_HOOK_PATHS, "codex", tmp_path / "etc-codex" / "requirements.toml")
+    hooks.install_hooks(repo_root=REPO, workspace=Path("/"), agent="all", scope="system", mode="enforce")
+    rows = _doctor(ws, capsys)
+    for agent in hooks.SYSTEM_HOOK_PATHS:
+        assert rows[f"hook {agent} (system)"]["state"] == "ok", rows[f"hook {agent} (system)"]
+    assert "copilot" in rows["hooks"]["detail"] and "system:" in rows["hooks"]["detail"]
+    cli._print_status_overview(ws)
+    out = capsys.readouterr().out
+    assert "enforce" in out and "system:" in out and "copilot" in out
+
+
+def test_managed_hooks_only_is_fine_once_copilot_has_the_policy_hook(sysdir, tmp_path, monkeypatch):
+    """The org setting unloads the per-user hook; the machine-wide one stays, and
+    needs no folder trust either."""
+    from prismor.runtime import cli
+    home, ws, lib = tmp_path / "home", tmp_path / "ws", tmp_path / "lib"
+    for d in (home, ws, lib / "GitHubCopilot"):
+        d.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    monkeypatch.setattr(system_install, "IS_WINDOWS", False)
+    monkeypatch.setattr(system_install, "IS_MAC", True)
+    monkeypatch.setattr(system_install, "MAC_SUPPORT", lib)
+    (lib / "GitHubCopilot" / "managed-settings.json").write_text('{"allowManagedHooksOnly": true}', encoding="utf-8")
+    for scope in ("global", "project"):
+        hooks.install_hooks(repo_root=REPO, workspace=ws, agent="copilot", scope=scope, mode="enforce")
+
+    def user_row():
+        return next(r for r in hooks.hook_health(ws) if r["agent"] == "copilot" and r["scope"] == "global")
+    assert user_row()["state"] == "fail" and "setup --system" in user_row()["detail"]
+    assert cli.copilot_trust_line(ws)
+    _copilot(hooks.install_hooks, mode="enforce")
+    assert user_row()["state"] != "fail"
+    assert cli.copilot_trust_line(ws) is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Copilot checks ownership on Linux and macOS")
+def test_doctor_reports_a_policy_file_copilot_would_not_accept(sysdir, tmp_path, monkeypatch):
+    _manage(sysdir)
+    ours = hooks.SYSTEM_HOOK_PATHS["copilot"]
+    _copilot(hooks.install_hooks, mode="enforce")
+
+    def row():
+        [r] = [r for r in hooks.hook_health(tmp_path, scopes=("system",)) if r["agent"] == "copilot"]
+        return r
+    assert row()["state"] == "ok"
+    ours.chmod(0o664)
+    assert row()["state"] == "fail" and str(ours) in row()["detail"]
+    _copilot(hooks.install_hooks, mode="enforce")  # re-running setup repairs it
+    assert row()["state"] == "ok"
+    elsewhere = tmp_path / "elsewhere.json"
+    ours.rename(elsewhere)
+    ours.symlink_to(elsewhere)
+    assert row()["state"] == "fail" and "symlink" in row()["detail"]
+    _copilot(hooks.install_hooks, mode="enforce")
+    assert row()["state"] == "ok" and not ours.is_symlink()
+    monkeypatch.setattr(hooks, "_ROOT_UID", os.getuid() + 1)  # someone else owns it
+    assert row()["state"] == "fail"
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs folder permissions to apply")
+def test_doctor_reports_a_policy_folder_the_user_cannot_enter(sysdir, tmp_path):
+    """Path.exists() raises here before Python 3.14, which crashed doctor and status."""
+    _manage(sysdir)
+    folder = hooks.SYSTEM_HOOK_PATHS["copilot"].parent
+    _copilot(hooks.install_hooks, mode="enforce")
+    folder.chmod(0)
+    try:
+        [row] = [r for r in hooks.hook_health(tmp_path, scopes=("system",)) if r["agent"] == "copilot"]
+        assert row["state"] == "fail" and "cannot be read" in row["detail"]
+        (sysdir / "system.json").unlink()  # no system install: another product's folder is not our news
+        assert not [r for r in hooks.hook_health(tmp_path, scopes=("system",)) if r["agent"] == "copilot"]
+    finally:
+        folder.chmod(0o755)
+
+
+@pytest.mark.parametrize("settings, managed_only", [
+    ({"strictPluginOnlyCustomization": ["hooks"]}, True),
+    ({"strictPluginOnlyCustomization": True}, True),
+    ({"strictPluginOnlyCustomization": ["mcp"]}, False),
+    ({"allowManagedHooksOnly": False}, False),
+])
+def test_copilot_strict_setting_counts_as_managed_hooks_only(tmp_path, monkeypatch, settings, managed_only):
+    monkeypatch.setattr(system_install, "IS_WINDOWS", False)
+    monkeypatch.setattr(system_install, "IS_MAC", True)
+    monkeypatch.setattr(system_install, "MAC_SUPPORT", tmp_path)
+    (tmp_path / "GitHubCopilot").mkdir()
+    (tmp_path / "GitHubCopilot" / "managed-settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    assert bool(hooks._managed_hooks_only("copilot")) is managed_only
 
 
 def test_system_scope_rejects_agents_without_a_machine_location(sysdir):
