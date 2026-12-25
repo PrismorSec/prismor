@@ -214,6 +214,27 @@ def started_agent(event: Dict[str, Any]) -> Optional[str]:
     return agent if isinstance(agent, str) and _ID.fullmatch(agent) else None
 
 
+def peer_session(event: Dict[str, Any]) -> Optional[str]:
+    """The session at the other end of a message between two sessions. The
+    message names it by the desktop app's own id (``local_…``), which means
+    nothing off this machine; this is the id its events are recorded under."""
+    meta = event.get("metadata")
+    if not isinstance(meta, dict):
+        return None
+    app_id = meta.get("from_session")
+    if not app_id:
+        raw = meta.get("raw")
+        given = raw.get("tool_input") if isinstance(raw, dict) else None
+        tool = str(meta.get("tool_name") or "")
+        if isinstance(given, dict) and (tool == "SendMessage" or tool.endswith("__send_message")):
+            app_id = given.get("to") or given.get("recipient") or given.get("session_id")
+    if not isinstance(app_id, str) or not app_id.startswith("local_"):
+        return None
+    from prismor.runtime.attribution import claude_session_for
+    found = claude_session_for(app_id)
+    return found if _ID.fullmatch(found) else None
+
+
 def record_fields(cap: Dict[str, Any]) -> Dict[str, Any]:
     """The wire fields. Enums, ids and rule ids only: safe in redacted mode."""
     out = {key: str(cap[key])[:cap_len] for key, cap_len in _FIELDS if cap.get(key)}

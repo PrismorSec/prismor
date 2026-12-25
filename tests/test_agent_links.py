@@ -51,3 +51,33 @@ def test_redacted_capture_sends_neither():
     rec = _record(_launch("PostToolUse", {"agentId": "a1b2c3"}), full=False)
     assert "detail" not in rec
     telemetry.assert_redacted(rec)
+
+
+@pytest.fixture
+def app_store(tmp_path, monkeypatch):
+    root = tmp_path / "org" / "acct"
+    root.mkdir(parents=True)
+    (root / "local_b.json").write_text('{"sessionId": "local_b", "cliSessionId": "cli-b", "title": "Help pages"}')
+    monkeypatch.setenv("PRISMOR_CLAUDE_APP_SESSIONS", str(tmp_path))
+
+
+def _sent(tool, given):
+    return {"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": "/tmp", "tool_name": tool, "tool_input": {"message": "hi", **given}}
+
+
+def _got(sender):
+    return {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": "/tmp",
+            "prompt": f'<cross-session-message from="{sender}" from-name="Help pages">hi</cross-session-message>'}
+
+
+@pytest.mark.parametrize("payload", [_sent("SendMessage", {"to": "local_b"}), _got("local_b"),
+                                     _sent("mcp__ccd_session_mgmt__send_message", {"session_id": "local_b"})])
+def test_a_message_names_the_session_at_the_other_end(app_store, payload):
+    assert _record(payload)["detail"]["peer_session_id"] == "cli-b"
+    assert "detail" not in _record(payload, full=False)
+
+
+@pytest.mark.parametrize("payload", [_sent("SendMessage", {"to": "local_gone"}), _sent("SendMessage", {"to": "a1b2c3"}),
+                                     _sent("SendMessage", {"to": 7}), _sent("Bash", {"to": "local_b"}), _got("local_gone")])
+def test_no_known_session_sends_no_id(app_store, payload):
+    assert "peer_session_id" not in _record(payload).get("detail", {})
