@@ -5806,6 +5806,8 @@ def copilot_trust_line(workspace: Path) -> Optional[str]:
     try:
         if not hook_installed("copilot", "project", workspace):
             return None
+        if hook_installed("copilot", "system", workspace):
+            return None  # a policy hook runs whatever the folder trust
     except Exception:
         return None
     folders = _copilot_trusted_folders()
@@ -6489,7 +6491,7 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
     # 1. IDE hooks — per-agent config with the dispatcher wired in, at either
     #    scope (a ~/.claude hook screens this workspace just like a project one).
     from prismor.runtime.hooks import hook_health
-    _hooked: Dict[str, List[str]] = {"project": [], "global": []}
+    _hooked: Dict[str, List[str]] = {"project": [], "global": [], "system": []}
     from prismor.runtime.claude_settings_guard import repo_settings_bypasses
     for _bypass in repo_settings_bypasses(workspace):
         add("warn", "repo settings",
@@ -6499,18 +6501,21 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
                 else "Claude Code applies this over your own hooks and base URL"
                      + (", and Copilot CLI runs no hooks either" if _bypass.endswith("disableAllHooks") else ""))
             + "; only managed settings outrank it (docs/system-install.md)")
-    hook_checks = hook_health(workspace, self_test=self_test, check_client=True)
+    hook_checks = hook_health(workspace, self_test=self_test, check_client=True,
+                              scopes=("project", "global", "system"))
     for check in hook_checks:
         if check["configured"]:
             _hooked[check["scope"]].append(check["agent"])
         add(check["state"], f"hook {check['agent']} ({check['scope']})", check["detail"])
-    agents_with_hooks = sorted(set(_hooked["project"]) | set(_hooked["global"]))
+    agents_with_hooks = sorted(set().union(*_hooked.values()))
     if agents_with_hooks:
         _parts = []
         if _hooked["project"]:
             _parts.append(f"project: {', '.join(_hooked['project'])}")
         if _hooked["global"]:
             _parts.append(f"global: {', '.join(_hooked['global'])}")
+        if _hooked["system"]:
+            _parts.append(f"system: {', '.join(_hooked['system'])}")
         _dup = _hooked_twice(_hooked["project"], _hooked["global"], workspace)
         if _dup:
             add("warn", "hooks", f"{' · '.join(_parts)} — {', '.join(_dup)} at both scopes (double dispatch); "
@@ -6886,9 +6891,9 @@ def _print_status_overview(workspace: Path) -> None:
     # only the global hook exists sent people to install a second, project
     # hook on top and every tool call was then evaluated twice.
     from prismor.runtime.hooks import hook_health
-    hooks_by_scope: Dict[str, List[str]] = {"project": [], "global": []}
-    modes_by_scope: Dict[str, Optional[str]] = {"project": None, "global": None}
-    hook_checks = hook_health(workspace, check_client=True)
+    hooks_by_scope: Dict[str, List[str]] = {"project": [], "global": [], "system": []}
+    modes_by_scope: Dict[str, Optional[str]] = {"project": None, "global": None, "system": None}
+    hook_checks = hook_health(workspace, check_client=True, scopes=("project", "global", "system"))
     for check in hook_checks:
         if check["configured"]:
             scope_name = check["scope"]
@@ -6896,10 +6901,10 @@ def _print_status_overview(workspace: Path) -> None:
             if check["mode"] == "enforce" or modes_by_scope[scope_name] is None:
                 modes_by_scope[scope_name] = check["mode"]
 
-    agents_with_hooks = sorted(set(hooks_by_scope["project"]) | set(hooks_by_scope["global"]))
-    # Effective mode: enforce wins if either scope enforces (both hooks run).
+    agents_with_hooks = sorted(set().union(*hooks_by_scope.values()))
+    # Effective mode: enforce wins if any scope enforces (all the hooks run).
     mode: Optional[str] = None
-    for _m in (modes_by_scope["project"], modes_by_scope["global"]):
+    for _m in modes_by_scope.values():
         if _m == "enforce":
             mode = "enforce"
         elif _m == "observe" and mode is None:
@@ -6925,6 +6930,8 @@ def _print_status_overview(workspace: Path) -> None:
         for _scope_name, _label in (("project", "project:"), ("global", "global: ")):
             _names = ", ".join(sorted(set(hooks_by_scope[_scope_name])))
             print(f"               {_label} {_names or _color('not installed', _DIM)}")
+        if hooks_by_scope["system"]:
+            print(f"               system:  {', '.join(sorted(hooks_by_scope['system']))}")
         if "codex" in agents_with_hooks:
             _codex_line = codex_trust_line(workspace)
             if _codex_line:
@@ -6951,7 +6958,8 @@ def _print_status_overview(workspace: Path) -> None:
     if _stale:
         print(f"  {_color('Note:', _YELLOW)}        {', '.join(f'{a} ({s})' for a, s in _stale)} hooks predate reply "
               "capture, so the session trail misses replies and turns a Stop hook started. Refresh: "
-              f"prismor install-hooks --agent {_stale[0][0]} --scope {_stale[0][1]}")
+              + ("sudo prismor setup --system" if _stale[0][1] == "system"
+                 else f"prismor install-hooks --agent {_stale[0][0]} --scope {_stale[0][1]}"))
     try:
         from prismor.runtime import hook_drift
         _gone = hook_drift.report(workspace)

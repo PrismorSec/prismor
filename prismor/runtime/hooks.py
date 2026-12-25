@@ -162,6 +162,8 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
             # An MDM shell can run with umask 077, and a managed file the
             # user's agent can't read leaves that agent with no hooks.
             config_path.chmod(0o644)
+            if current_agent == "copilot" and hasattr(os, "geteuid") and os.geteuid() == 0:
+                os.chown(config_path, 0, 0)  # writing over an existing file keeps its owner
         results.append({"agent": current_agent, "configPath": str(config_path)})
         if current_agent == "antigravity":
             problem = agy_snap_problem(scope, config_path)
@@ -591,7 +593,20 @@ def agy_snap_problem(scope: str, config: Path) -> Optional[Tuple[str, str]]:
                     "Fix: use an agy that is not a snap (https://antigravity.google)")
 
 
-def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool = False) -> List[Dict[str, Any]]:
+def _copilot_policy_problem(path: Path) -> Optional[str]:
+    """Why Copilot CLI would not accept this policy hook file, or None. It wants
+    one owned by root that nobody else can write (Linux and macOS)."""
+    if _IS_WINDOWS:
+        return None
+    st = path.stat()
+    if st.st_uid == _ROOT_UID and not st.st_mode & 0o022:
+        return None
+    return (f"{path} must be owned by root and writable by nobody else, or Copilot CLI does not accept it. "
+            "Fix: sudo prismor setup --system")
+
+
+def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool = False,
+                scopes: Tuple[str, ...] = ("project", "global")) -> List[Dict[str, Any]]:
     """Inspect configured hooks; optionally probe recognized generated shims.
 
     A passing check proves only that a recognized launcher has accessible
@@ -616,9 +631,11 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
 
     results: List[Dict[str, Any]] = []
     probes: Dict[Tuple[str, str], Tuple[str, str]] = {}
-    for scope in ("project", "global"):
+    for scope in scopes:
         for entry in load_registry():
             if entry.kind != "coding-agent" or entry.id not in _SUPPORTED_AGENTS:
+                continue
+            if scope == "system" and entry.id not in SYSTEM_HOOK_PATHS:
                 continue
             path = _config_path(entry.id, scope, workspace)
             if not path.exists():
@@ -657,7 +674,9 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
                 results.append(row)
                 continue
             try:
-                config = json.loads(path.read_text(encoding="utf-8"))
+                text = path.read_text(encoding="utf-8")
+                toml = scope == "system" and entry.id == "codex"  # requirements.toml
+                config = _toml_loads(text) if toml else json.loads(text)
                 if not isinstance(config, dict):
                     raise ValueError("expected an object")
             except (OSError, ValueError):
@@ -686,6 +705,12 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
                 row.update(state="fail", detail=detail)
                 results.append(row)
                 continue
+            if scope == "system" and entry.id == "copilot":
+                problem = _copilot_policy_problem(path)
+                if problem:
+                    row.update(state="fail", detail=problem)
+                    results.append(row)
+                    continue
             managed = _managed_hooks_only(entry.id)
             # With our own machine-wide install in place, that is what is loaded.
             if managed and not (entry.id in SYSTEM_HOOK_PATHS and hook_installed(entry.id, "system", workspace)):
@@ -1131,7 +1156,9 @@ def uninstall_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str)
             # and any installed by an older build (which used a prismor/runtime/cli.py path).
             marker = "hook-dispatch"
             config, removed = _strip_for_agent(current_agent, config, marker)
-            if removed:
+            if removed and scope == "system" and current_agent == "copilot" and not any(config["hooks"].values()):
+                config_path.unlink()  # our own policy file, with nothing of anyone else's in it
+            elif removed:
                 config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         if scope != "project" and current_agent in ("claude", "codex"):
             from prismor.runtime.enterprise import proxy_route
@@ -1512,6 +1539,7 @@ def _system_hook_paths() -> Dict[str, Path]:
             "claude": pf / "ClaudeCode" / "managed-settings.d" / "50-prismor.json",
             "cursor": pd / "Cursor" / "hooks.json",
             "gemini": pd / "gemini-cli" / "settings.json",
+            "copilot": pd / "GitHub" / "Copilot" / "policy.d" / "50-prismor.json",
             "codex": _codex_windows_requirements(pd),
         }
     if _si.IS_MAC:
@@ -1522,12 +1550,15 @@ def _system_hook_paths() -> Dict[str, Path]:
             "gemini": lib / "GeminiCli" / "settings.json",
             # Codex reads /etc/codex/requirements.toml on every Unix, macOS included.
             "codex": Path("/etc/codex/requirements.toml"),
+            # Copilot too, unlike its managed-settings.json, which is under /Library.
+            "copilot": Path("/etc/github-copilot/policy.d/50-prismor.json"),
         }
     return {
         "claude": Path("/etc/claude-code/managed-settings.d/50-prismor.json"),
         "cursor": Path("/etc/cursor/hooks.json"),
         "gemini": Path("/etc/gemini-cli/settings.json"),
         "codex": Path("/etc/codex/requirements.toml"),
+        "copilot": Path("/etc/github-copilot/policy.d/50-prismor.json"),
     }
 
 
@@ -1839,6 +1870,7 @@ def _dispatcher_command(*, repo_root: Path, workspace: Path, agent: str, mode: s
 # exit code back unchanged. cmd.exe agents keep the plain form: there `;` is
 # not a separator and the suffix would reach argparse.
 _IS_WINDOWS = os.name == "nt"
+_ROOT_UID = 0
 _POWERSHELL_HOOK_AGENTS = frozenset({"codex", "copilot", "gemini"})
 _POWERSHELL_PREFIX = "& "
 _POWERSHELL_SUFFIX = "; exit $LASTEXITCODE"
