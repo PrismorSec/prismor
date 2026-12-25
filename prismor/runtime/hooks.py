@@ -620,6 +620,7 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
     neither mode proves that the agent invokes it. ``check_client`` also starts
     the launcher the way a snap-packaged agy would (about a second; agy only).
     """
+    from prismor.runtime import system_install
     from prismor.runtime.integrations.registry import load_registry
 
     def commands(value: Any) -> List[str]:
@@ -644,10 +645,19 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
             if scope == "system" and entry.id not in SYSTEM_HOOK_PATHS:
                 continue
             path = _config_path(entry.id, scope, workspace)
-            if not path.exists():
-                continue
             row: Dict[str, Any] = {"agent": entry.id, "scope": scope,
                                    "state": "ok", "mode": None, "configured": False}
+            try:
+                path.stat()  # exists() raises or says False on a locked folder, by Python version
+            except PermissionError:
+                # The agent runs as this user, so it can't read the file either.
+                if scope == "system" and system_install.is_system_managed():
+                    row.update(state="fail", detail=f"{path} cannot be read by this user, so {entry.name} may load no "
+                               f"machine-wide hook. Fix: an admin makes {path.parent} readable by everyone")
+                    results.append(row)
+                continue
+            except OSError:
+                continue
             if entry.id in _PLUGIN_FILE_AGENTS:
                 # A generated plugin module, not a JSON hook config.
                 # Do not execute or claim schema/runtime validation of it.
@@ -1014,6 +1024,10 @@ def _managed_hooks_only(agent: str) -> Optional[Path]:
             continue
         if isinstance(data, dict) and isinstance(data.get("allowManagedHooksOnly"), bool):
             found = path if data["allowManagedHooksOnly"] else None
+        # Copilot's other way to say it, seen live on 1.0.129.
+        strict = data.get("strictPluginOnlyCustomization") if agent == "copilot" and isinstance(data, dict) else None
+        if strict is True or (isinstance(strict, list) and "hooks" in strict):
+            found = path
     return found
 
 

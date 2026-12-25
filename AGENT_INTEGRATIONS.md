@@ -257,7 +257,7 @@ Prismor integrates with Hermes at two layers, both Python plugins Hermes loads i
   - With `allowManagedHooksOnly` or `strictPluginOnlyCustomization: ["hooks"]` in `managed-settings.json`, the policy hook runs and the per-user hook does not. `disableAllHooks` does not stop it either.
   - Prismor's deny wins over a managed `permissions.allow` rule for the same command.
   - **An entry needs `bash` (or `powershell`).** GitHub's reference says `command` alone will do, but in a policy file the CLI then denies every call with "Neither 'bash' nor 'powershell' specified". Prismor writes both.
-  - A file that root does not own, that others can write, or that is a symlink is **skipped, and calls run unscreened**. Only the debug log says so. `prismor doctor` fails on all three.
+  - A file that root does not own, that others can write, or that is a symlink is **skipped, and calls run unscreened**. Only Copilot's log file says so. `prismor doctor` fails on all three.
   - With `--plugin-dir`, the plugin's own hooks do not load under `allowManagedHooksOnly`, but its MCP tools do. Their calls reach Prismor as `<server>-<tool>`; nothing in the payload names the plugin or its folder.
   - From the reference, not run: a policy hook that times out lets the call through. The macOS and Windows paths have not been run live.
 - **Static layer:** `--allow-tool` / `--deny-tool` / `--allow-all-tools` CLI flags apply before the hook fires (deny beats allow). Useful as defense-in-depth.

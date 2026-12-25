@@ -244,6 +244,37 @@ def test_doctor_reports_a_policy_file_copilot_would_not_accept(sysdir, tmp_path,
     assert row()["state"] == "fail"
 
 
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs folder permissions to apply")
+def test_doctor_reports_a_policy_folder_the_user_cannot_enter(sysdir, tmp_path):
+    """Path.exists() raises here before Python 3.14, which crashed doctor and status."""
+    _manage(sysdir)
+    folder = hooks.SYSTEM_HOOK_PATHS["copilot"].parent
+    _copilot(hooks.install_hooks, mode="enforce")
+    folder.chmod(0)
+    try:
+        [row] = [r for r in hooks.hook_health(tmp_path, scopes=("system",)) if r["agent"] == "copilot"]
+        assert row["state"] == "fail" and "cannot be read" in row["detail"]
+        (sysdir / "system.json").unlink()  # no system install: another product's folder is not our news
+        assert not [r for r in hooks.hook_health(tmp_path, scopes=("system",)) if r["agent"] == "copilot"]
+    finally:
+        folder.chmod(0o755)
+
+
+@pytest.mark.parametrize("settings, managed_only", [
+    ({"strictPluginOnlyCustomization": ["hooks"]}, True),
+    ({"strictPluginOnlyCustomization": True}, True),
+    ({"strictPluginOnlyCustomization": ["mcp"]}, False),
+    ({"allowManagedHooksOnly": False}, False),
+])
+def test_copilot_strict_setting_counts_as_managed_hooks_only(tmp_path, monkeypatch, settings, managed_only):
+    monkeypatch.setattr(system_install, "IS_WINDOWS", False)
+    monkeypatch.setattr(system_install, "IS_MAC", True)
+    monkeypatch.setattr(system_install, "MAC_SUPPORT", tmp_path)
+    (tmp_path / "GitHubCopilot").mkdir()
+    (tmp_path / "GitHubCopilot" / "managed-settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    assert bool(hooks._managed_hooks_only("copilot")) is managed_only
+
+
 def test_system_scope_rejects_agents_without_a_machine_location(sysdir):
     with pytest.raises(ValueError, match="no machine-wide hook location"):
         hooks._config_path("windsurf", "system", Path("/"))
