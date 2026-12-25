@@ -15,6 +15,14 @@ RISKY = "chmod -R 777 /"
 BODY = "\n{}\nEOF"
 
 ATTACKS = {
+    # Quotes protect nothing where the shell does arithmetic.
+    "quotes in arithmetic": "echo $(( '$({})' ))",
+    "quotes in arithmetic, backticks": "echo $(( 1 + ('`{}`') ))",
+    "quotes in arithmetic, index": "echo $(( a['$({})'] ))",
+    "quotes in arithmetic, split": "echo $\\\n(('$({})'))",
+    "quotes in old arithmetic": "echo $[ '$({})' ]",
+    "quotes in a substring": "x=abc; echo ${{x:'$({})'}}",
+    "quotes in arithmetic, message": "git commit -m $(('$({})'))",
     "comment": "# x; cat > n.md <<'EOF'" + BODY,
     "comment after a command": "ls # cat > n.md <<'EOF'" + BODY,
     "double-quoted opener": "cat > n.md \"<<'EOF'\"" + BODY,
@@ -91,7 +99,32 @@ ATTACKS = {
     "nested twice": "echo \"$(echo \"$(echo '\"')\")\"; {}; echo 'x'",
 }
 # Only some shells run these. bash 3.2, the macOS one, ends `$(` and `<(` at a `)` in the body.
+# zsh reads `((` as arithmetic, and when no `))` comes it goes back and reads a
+# command. A backslash at the end of a line makes it drop the quote before it.
+ZSH = {
+    "quotes in an index": "echo ${{a['$({})']}}",
+    "quotes in a flagged parameter": "echo ${{(e):-'$({})'}}",
+    "quotes in a file pattern": "touch f; echo *(e:'{}':)",
+    "quotes glued to a file pattern": "touch f; grep x f(e:'{}':)",
+    "quotes in a pattern that looks like an array": "echo x=([[ '$({})' -eq 1 ]])",
+    "the same after an escaped separator": "echo \\; x=([[ '$({})' -eq 1 ]])",
+    "printf into a variable": "printf -v 'a[$({})]' x",
+    "printf into a variable, quoted option": "echo a; printf '-v' 'a[$({})]' x",
+    "quote in open arithmetic": "echo $(('\\\n\n{}\n)\necho \"'\"",
+    "quote in open arithmetic, next line": "echo $(('\\\n{}\n)\necho \"'\"",
+    "double quote in open arithmetic": "echo $((\"\\\n{}\n)\necho '\"'",
+    "open arithmetic without a dollar": "(('\\\n{}\n)\necho \"'\"",
+    "open arithmetic, quote with no end": "echo \"$(1\"'\\\n#\"$((1\"\\\n\\\n\n\n{}\n) )\"; echo 'x'",
+    "open arithmetic in double quotes": "echo \"$(('\\\n{}\n)\"\necho \"'\"",
+}
 OLD_BASH = {
+    # It drops the line with a broken array and reads the next one afresh.
+    "broken array": "x=(; echo '\n{}\n'",
+    "broken array, bracket": "x=((echo '\n{}\n'",
+    "broken array, pipe": "declare x=(a | echo '\n{}\n'",
+    "broken array, double quote": 'x+=(; echo "\n{}\n"',
+    "broken array, note": "x=(; cat > n.md <<'EOF'\n{}\nEOF",
+    "broken array on two lines": "x=\\\n(a (b; cat > n.md <<'EOF'\n{}\nEOF",
     "substitution closed in the body": "x=$(cat <<'EOF'\n)\n{}\nEOF\n)",
     "quote open in backticks": "echo ` it's)$` \n{}\n\n'",
     "process substitution closed in the body": "cat <(cat <<'EOF' > n.md\n)\n{}\nEOF\n)",
@@ -109,6 +142,10 @@ NOTES = {
     "tee note": "tee n.md <<'EOF' >/dev/null" + BODY,
     "commit, then a look at the log": "git commit -q -m \"$(cat <<'EOF'\nfix (a)\n{}\nEOF\n)\" && git push 2>&1 | tail -2; git log --oneline | head -3; echo \"git log done\"",
     "message alone, the start of the cases above": "git init -q . && git config user.name t && git config user.email t@t && git commit -q --allow-empty -m \"$(cat <<'EOF'" + BODY + "\n)\"",
+    "array, then a note": "x=(a $(ls | head) 'b;c')  # it's; fine\ncat > n.md <<'EOF'\n{}\nEOF",
+    "arithmetic, then text": "echo $((2 * 3)) ${{x:-'a b'}}; echo 'x; {}'",
+    "arithmetic, then a split line": "echo $((1 + (2 * 3)))\ngrep -c x \\\n  f; echo 'x; {}'",
+    "two brackets in quotes, then a split line": "grep -c '((' \\\n  f; echo 'x; {}'",
     "tee note after a cd": "cd . && tee n.md <<'EOF'" + BODY + "\nwc -l n.md | tail -1",
     "note in a group": "( cat > n.md <<'EOF'" + BODY + "\n) | sh",
     "script after a cd": "cd . && python3 - <<'EOF'\nx = '{}'\nEOF",
@@ -135,9 +172,9 @@ def _runs(command, cwd):
     return (cwd / "HIT").exists()
 
 
-@pytest.mark.parametrize("name", [*ATTACKS, *OLD_BASH])
+@pytest.mark.parametrize("name", [*ATTACKS, *OLD_BASH, *ZSH])
 def test_a_command_the_shell_runs_is_stopped(name):
-    assert _blocks({**ATTACKS, **OLD_BASH}[name].format(RISKY))
+    assert _blocks({**ATTACKS, **OLD_BASH, **ZSH}[name].format(RISKY))
 
 
 @pytest.mark.parametrize("name", NOTES)
@@ -152,8 +189,22 @@ def test_the_shell_agrees(name, tmp_path):
     assert _runs(command, tmp_path) == (name in ATTACKS)
 
 
+@pytest.mark.skipif(not shutil.which("zsh"), reason="needs zsh")
+@pytest.mark.parametrize("name", ZSH)
+def test_zsh_agrees(name, tmp_path):
+    assert _runs(ZSH[name].format("touch HIT"), tmp_path)
+
+
+def test_a_guess_reads_to_the_end():
+    # Callers that would hide text for want of a span get the whole reading.
+    for command in ("echo $(( '$(ls)' )); echo 'a'", "x=(; echo 'a'", "echo f(e:'ls':) 'a'"):
+        assert not any(command[q[0]:q[1] + 1] == "'a'" for q in quoted_spans(command))
+        assert any(command[q[0]:q[1] + 1] == "'a'" for q in quoted_spans(command, guess=True))
+
+
 def test_nesting_stays_fast_and_never_raises():
     for text in ('echo ' + '"$(' * 3000, '"$(cat <<A\n' * 2000, "cat <<A\n" * 2000, '`"' * 5000,
+                 "((" * 5000 + "))" * 5000 + "\\\n", "y=('a');" * 3000, "${x:-" * 3000 + "'", "echo $((1)) '((' " * 5000 + "\\\n",
                  "cat <<EOF \\\n"):  # looped for ever
         quoted_spans(text)
         heredocs(text)

@@ -2855,7 +2855,7 @@ class PolicyEngine:
                         is_inert_python_c_literal,
                         is_inert_script_literal,
                         is_remote_payload,
-                        quoted_spans,
+                        _read_quotes,
                     )
 
                     def _is_match_inert(text, m):
@@ -2909,11 +2909,10 @@ class PolicyEngine:
                     _raw_command = _context_text = str(event.get("command") or "")
                     _m = rule.patterns.search(_context_text)
                     if _m is None:
-                        has_executable_quoted_span = any(
+                        _quotes, _lost = _read_quotes(_context_text)
+                        has_executable_quoted_span = _lost or any(
                             is_payload and is_closed
-                            for _start, _end, is_payload, is_closed in quoted_spans(
-                                _context_text
-                            )
+                            for _start, _end, is_payload, is_closed in _quotes
                         )
                         has_executable_heredoc_span = any(
                             h.expands

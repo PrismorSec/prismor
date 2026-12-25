@@ -163,20 +163,115 @@ def command_substitution_spans(value: str) -> List[Tuple[int, int]]:
     return spans
 
 
+_ARITH_OPEN_RE = re.compile(r"\((?:\\\n)*(?=\()")
+_QUOTED_RE = r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|"
+
+
+_ARRAY_START_RE = re.compile(
+    r"(?:\s|-\w+(?=\s)|\w+=[^\s'\"]*(?=\s)|(?:then|do|else|declare|local|typeset|export|readonly)(?=\s))*"
+    r"[\w\[\]$]+\+?=")
+
+
+def _starts_array(command: str, i: int) -> bool:
+    """True when ``x=(`` at ``i`` stands where an assignment can. In
+    ``echo x=(`` zsh reads a file pattern. When in doubt, False."""
+    at = i
+    while True:
+        at = max(command.rfind(c, 0, max(at, 0)) for c in "\n;&|(")
+        if at < 1 or command[at - 1:at + 1] != "\\\n":
+            return command[max(at - 1, 0):max(at, 0)] not in ("\\", "<", ">") and bool(
+                _ARRAY_START_RE.fullmatch(command[at + 1:i].replace("\\\n", "")))
+
+
+def _bracket_text(command: str, i: int) -> Tuple[str, bool]:
+    """The text from the bracket at ``i`` to the one that closes it, and
+    whether that end is sure. Shells differ on whether a quoted bracket counts,
+    so the longer reading wins and a difference is not sure."""
+    ends = []
+    close = {"(": ")", "{": "}", "[": "]"}[command[i]]
+    for skip in ("", _QUOTED_RE):
+        depth, end = 0, -1
+        for m in re.compile(skip + r"[(){}\[\]]", re.S).finditer(command, i):
+            depth += {command[i]: 1, close: -1}.get(m.group(), 0)
+            if depth == 0:
+                end = m.end()
+            if not 0 < depth <= _LAYOUT_LIMIT:
+                break
+        ends.append(end)
+    if -1 in ends:
+        return command[i:], False
+    return command[i:max(ends)], ends[0] == ends[1]
+
+
+def _loses_quotes(command: str, i: int, token: str) -> bool:
+    """True when quotes stop protecting text at the bracket at ``i``. Shells run
+    ``$(..)`` inside them in arithmetic: ``$(( '$(ls)' ))``, ``$[..]``,
+    ``${x:'$(ls)'}``. zsh runs the string in ``*(e:'ls':)``, and it can lose
+    track of quotes in a ``((`` that holds a split line and has no ``))``."""
+    glob = False
+    if command[i] == "(":
+        if not _ARITH_OPEN_RE.match(command, i):
+            before = token[-1:] or command[max(i - 1, 0)]
+            glob = before not in " \t\n;&|<>=$({`" or before == "=" and not _starts_array(command, i)
+            if not glob:
+                return False
+    elif not token.endswith("$"):
+        return False
+    text, sure = _bracket_text(command, i)
+    return ("'" in text or '"' in text) and (
+        glob or not sure or "\\\n" in text or "$(" in text or "`" in text)
+
+
+_ARRAY_MARK_RE = re.compile(
+    r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|(?<![^\s(])#[^\n]*|\$\(|[`();&|<>]", re.S)
+
+
+def _broken_array(command: str, i: int) -> bool:
+    """True when the ``(`` at ``i`` opens an array, ``x=(``, with something bash
+    rejects in it, like ``x=(;``. Bash drops that line and goes on with the
+    next one, whatever quote was open."""
+    j = i
+    while command[j - 2:j] == "\\\n":  # `x=\\` and the bracket on the next line
+        j -= 2
+    if j < 2 or command[j - 1] != "=" or not re.match(r"[\w\]+]", command[j - 2]):
+        return False
+    j = i + 1
+    while True:
+        m = _ARRAY_MARK_RE.search(command, j)
+        if m is None:
+            return True
+        mark = m.group()
+        if mark in ("$(", "`"):
+            j = max(_substitution_end(command, m.start()), m.end())
+        elif mark in "();&|<>":
+            return mark != ")"
+        else:
+            j = m.end()
+
+
 @functools.lru_cache(maxsize=16)  # asked once per word; callers only read the result
-def quoted_spans(command: str) -> List[Tuple[int, int, bool, bool]]:
+def quoted_spans(command: str, guess: bool = False) -> List[Tuple[int, int, bool, bool]]:
     """Return (start, end, is_payload, is_closed) for each quoted span.
 
     ``start``/``end`` are the indices of the opening and closing quote. A span is
     a *payload* when it is the argument of an interpreter (so its contents are
     executed); ``is_closed`` is False for an unterminated quote, which callers
-    must treat as unparseable rather than inert.
+    must treat as unparseable rather than inert. Where quotes stop meaning much
+    (:func:`_loses_quotes`) the list ends, so the rest counts as live. A caller
+    for which a missing span would hide text asks for a ``guess`` to the end.
     """
+    return list(_read_quotes(command, guess)[0])
+
+
+@functools.lru_cache(maxsize=16)
+def _read_quotes(command: str, guess: bool = False) -> Tuple[Tuple[Tuple[int, int, bool, bool], ...], bool]:
+    """The spans of :func:`quoted_spans`, and whether they end early."""
     spans: List[Tuple[int, int, bool, bool]] = []
     words: List[str] = []
     token = ""
     i = 0
     n = len(command)
+    last = max(command.rfind("'"), command.rfind('"'))
     tick = -1  # where the open backtick closes
     while i < n:
         ch = command[i]
@@ -186,6 +281,9 @@ def quoted_spans(command: str) -> List[Tuple[int, int, bool, bool]]:
             token += command[i:i + 2].replace("\\\n", "")  # a joined line adds nothing
             i += 2
             continue
+        if not guess and ch in "({[" and i < last and (
+                _loses_quotes(command, i, token) or ch == "(" and _broken_array(command, i)):
+            return tuple(spans), True
         if ch == "#" and not token and (i == 0 or command[i - 1] in " \t\n;&|()"):
             i = command.find("\n", i)  # nor does the quote in `# don't`
             if i < 0:
@@ -204,7 +302,12 @@ def quoted_spans(command: str) -> List[Tuple[int, int, bool, bool]]:
                 if _has_double_quote_command_substitution(command[i + 1:min(j, n)]):
                     from prismor.runtime.shell_vars import _double_quote_end
                     whole = _double_quote_end(command, i)
+                    if whole < 0 and not guess:  # it has no end to be found
+                        return tuple(spans), True
                     j = whole if whole >= 0 else j
+            if not guess and ch == '"' and any(_loses_quotes(command, m.start(), "")
+                                               for m in _ARITH_OPEN_RE.finditer(command, i, j)):
+                return tuple(spans), True
             if i < tick < j:  # no quote outlives the backticks it opened in
                 spans.append((i, tick, True, False))
                 i = tick
@@ -232,7 +335,7 @@ def quoted_spans(command: str) -> List[Tuple[int, int, bool, bool]]:
         else:
             token += ch
         i += 1
-    return spans
+    return tuple(spans), False
 
 
 def _outside_quotes(command: str, spans) -> str:
@@ -285,7 +388,7 @@ def _closes_early(body: str, kind: str) -> bool:
         return "`" in body
     if kind != "sub" or ")" not in body:
         return False
-    for text in (body, _outside_quotes(body, quoted_spans(body))):
+    for text in (body, _outside_quotes(body, quoted_spans(body, guess=True))):
         depth = 0
         for m in re.finditer(r"[()]", text):
             depth += 1 if m.group() == "(" else -1
@@ -351,6 +454,8 @@ def _heredocs(command: str) -> Tuple[Heredoc, ...]:
         elif ch == "$" and command[i + 1:i + 2] in ("(", "{"):
             stack.append(("sub" if command[i + 1] == "(" else "param", i + 2))
             i += 2
+        elif ch == "(" and shell and _broken_array(command, i):
+            break
         elif ch == "(" and kind != "dq":
             double = shell and command.startswith("((", i)
             stack.append(("arith" if double else "paren" if kind == "arith"
@@ -542,6 +647,8 @@ def _emits_text(tokens: List[str], raw: str) -> bool:
         return len(tokens) > 1 and tokens[1] in ("check", "semantic-check")
     if argv0 in ("rg", "ag", "ack") and _SINK_EXEC_OPTION.search(raw):
         return False
+    if argv0 == "printf":  # `printf -v 'a[$(ls)]' x` runs ls
+        return not re.match(r"\s*\S*printf\s+-v", re.sub(r"['\"\\]", "", raw))
     return argv0 in _INERT_SINKS
 
 
@@ -578,7 +685,10 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
     # Blank heredoc bodies before quote scanning: an apostrophe inside a
     # script body would otherwise open a span that swallows the rest of the
     # command, hiding a trailing ``; python3 x.py`` from the interpreter check.
-    spans = quoted_spans(_blank(command, hspans))
+    text = _blank(command, hspans)
+    spans, lost = _read_quotes(text)
+    if lost:
+        return False
     bare = _unwrap(_blank(_outside_quotes(command, spans), hspans), spans)
 
     lead, trimmed = match_start, match_end
@@ -1908,8 +2018,8 @@ def _layout(command: str, hdocs: List[Heredoc]) -> Optional[_Layout]:
     if len(hdocs) > _LAYOUT_LIMIT:
         return None
     text = blank_keep_lines(command, [(h.body_start, h.end) for h in hdocs])
-    spans = quoted_spans(text)
-    if len(spans) > _LAYOUT_LIMIT:
+    spans, lost = _read_quotes(text)
+    if lost or len(spans) > _LAYOUT_LIMIT:
         return None
     # `\'` and `$'..'` open and close differently from a plain quote.
     if any(not closed or text[max(start - 1, 0):start] in ("\\", "$")
@@ -2262,7 +2372,9 @@ def own_state_text_spans(command: str, patterns, path_like, scripts_run) -> List
     hdocs = heredocs(command)
     outside = blank_keep_lines(command, [(h.body_start, h.end) for h in hdocs])
     folders = ["", *(m.group(1).strip("'\"").rstrip("/") + "/" for m in _CD_TO_RE.finditer(outside))]
-    quotes = quoted_spans(outside)
+    quotes, lost = _read_quotes(outside)
+    if lost:
+        return []
     for h in hdocs:
         # A shell must read `<<` as a heredoc for its body to be text.
         line_at = command.rfind("\n", 0, h.start) + 1
