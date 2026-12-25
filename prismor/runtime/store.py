@@ -5292,6 +5292,19 @@ def _attach_edit_diffs(events: List[Dict[str, Any]]) -> None:
             ev["diffTruncated"] = len(lines) > _EDIT_DIFF_LINES
 
 
+def _fill_hook_input(conn: sqlite3.Connection, events: List[Dict[str, Any]]) -> None:
+    """The JSON every hook of an event got on stdin, for the rows that still
+    carry it after ``_slim_old_trail``. A payload can hold a whole screenshot, so
+    writing out every row only to trim most of them was the slowest step."""
+    for ev in events[:_TRAIL_FULL]:
+        for field in ("hookInput", "postHookInput"):
+            if not isinstance(ev.get(field), int):
+                continue
+            row = conn.execute("SELECT raw_json FROM events WHERE id = ?", (ev[field],)).fetchone()
+            payload = json.loads(row[0])["metadata"]["raw"] if row else {}
+            ev[field] = _strip_images(json.dumps(payload, indent=1, default=str), keep=False)[0][:6000]
+
+
 def _slim_old_trail(events: List[Dict[str, Any]]) -> None:
     """Rows past the newest _TRAIL_FULL keep what a summary needs (when, what,
     verdict, which subagent) and lose the raw hook payloads and long output."""
@@ -5917,7 +5930,7 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
                     FROM events e
                     WHERE e.session_id = ?
                 )
-                SELECT e.ts, e.type, e.agent_event, e.command_text, e.path_text,
+                SELECT e.id, e.ts, e.type, e.agent_event, e.command_text, e.path_text,
                        e.url_text, e.raw_json, e.rn,
                        f.finding_id, f.severity, f.category, f.title, f.evidence,
                        f.enrichment_json
@@ -5994,9 +6007,8 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
                     "toolTag": tool_tag or "",
                     "extension": meta.get("extension") if isinstance(meta, dict) else None,
                     "toolUseId": hook_payload.get("tool_use_id") if isinstance(hook_payload, dict) else None,
-                    # The JSON every hook of this event got on stdin.
-                    "hookInput": _strip_images(json.dumps(hook_payload, indent=1, default=str), keep=False)[0][:6000]
-                    if isinstance(hook_payload, dict) else "",
+                    # The event's row id until _fill_hook_input writes the text.
+                    "hookInput": row["id"] if isinstance(hook_payload, dict) else "",
                     # Full tool_input for _attach_edit_diffs; dropped before the response.
                     "_toolInput": (hook_payload.get("tool_input") or antigravity_input(hook_payload)
                                    if isinstance(hook_payload, dict) else None),
@@ -6031,6 +6043,7 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
             if _settle_blocks(recent_events, session_id):
                 recent_blocked = []  # read from the findings, so it lists calls that ran
             _slim_old_trail(recent_events)
+            _fill_hook_input(conn, recent_events)
             # Dedupe on the raw timestamp: recent_blocked carries it, while an
             # event's "ts" is relative ("1m ago"), so the two never matched and
             # every block was listed twice.

@@ -1334,7 +1334,7 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
         if len(parts) == 5 and parts[1] == "api" and parts[2] == "sessions" and parts[4] == "dev":
             from prismor.runtime import devlog
             try:
-                self._send_json({"rca": devlog.rca(parts[3]), "changes": devlog.changes(parts[3])})
+                self._send_json(devlog.session_dev(parts[3]))
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
             return

@@ -438,3 +438,28 @@ def test_a_session_without_a_transcript_is_never_reported_clean(tmp_path):
     r = devlog.rca("s-ev")
     assert r["stops"] == {"prismor": 1}
     assert "if Prismor was paused" in devlog.format_rca(r)
+
+
+def test_session_dev_reads_the_session_once_and_says_the_same(tmp_path, monkeypatch):
+    target = tmp_path / "mod.py"
+    target.write_text("x = 0\na = 2\n")
+    _seed(tmp_path, target)
+    apart = {"rca": devlog.rca(SID), "changes": devlog.changes(SID)}
+
+    reads, real = [], devlog.session_calls
+    monkeypatch.setattr(devlog, "session_calls", lambda sid: reads.append(sid) or real(sid))
+    assert devlog.session_dev(SID) == apart
+    assert reads == [SID]
+    assert apart["rca"]["calls"] and apart["changes"]["files"]
+
+
+def test_a_shell_write_is_scanned_once(monkeypatch):
+    from prismor.runtime import provenance
+    scanned, real = [], provenance.shell_scan
+    monkeypatch.setattr(provenance, "shell_scan", lambda cmd, cwd=None: scanned.append(cmd) or real(cmd, cwd))
+    cmd = "cat > /r/a.py <<EOF\nx = 1\nEOF\necho hi > /r/b.txt; rm /r/old.py"
+    got = {path: diff[-1] for path, diff in devlog._shell_write_diffs(cmd, "/r")}
+    assert got["/r/a.py"] == "+x = 1"
+    assert got["/r/b.txt"].startswith("@@ written from the shell")
+    assert got["/r/old.py"].startswith(devlog._DELETED)
+    assert scanned.count(cmd) == 1

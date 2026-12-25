@@ -566,9 +566,18 @@ def _removed(stats: Dict[str, Any]) -> str:
     return "~" if stats.get("removedUnknown") and not stats["removed"] else str(stats["removed"])
 
 
-def rca(session_id: str) -> Dict[str, Any]:
+_Session = Tuple[List[Dict[str, Any]], Dict[str, Any]]  # what session_calls returns
+
+
+def session_dev(session_id: str) -> Dict[str, Any]:
+    """Both halves of the session view, from one read of the session."""
+    session = session_calls(session_id)
+    return {"rca": rca(session_id, session), "changes": changes(session_id, session)}
+
+
+def rca(session_id: str, session: Optional[_Session] = None) -> Dict[str, Any]:
     """What went wrong in one session: first failure, loops, reverts, churn."""
-    calls, meta = session_calls(session_id)
+    calls, meta = session or session_calls(session_id)
     failed = [c for c in calls if c["error"] and not c["denied"]]
     denied = [c for c in calls if c["denied"]]
     stops = Counter(c["by"] for c in denied)
@@ -636,9 +645,9 @@ def _runs_tests(cmd: str) -> str:
     return next((seg.strip() for seg in re.split(r"&&|\|\||;|\||\n", cmd) if _TEST_RUNNER.match(seg.strip())), "")
 
 
-def changes(session_id: str) -> Dict[str, Any]:
+def changes(session_id: str, session: Optional[_Session] = None) -> Dict[str, Any]:
     """What a session did to the repo, plus a PR description drafted from it."""
-    calls, meta = session_calls(session_id)
+    calls, meta = session or session_calls(session_id)
     root = (meta.get("cwd") or "").rstrip("/") + "/"
     files: Counter = Counter()
     diffs: Dict[str, List[str]] = defaultdict(list)
@@ -790,8 +799,8 @@ def _shell_write_diffs(cmd: str, cwd: Optional[str]) -> List[Tuple[str, List[str
     from prismor.runtime.provenance import shell_scan
     base = Path(cwd) if cwd else None
     try:
-        written = shell_paths(cmd, base)[1]
-        gone = shell_scan(cmd, base).deleted
+        scan = shell_scan(cmd, base)
+        written, gone = scan.writes, scan.deleted
         docs = heredocs(cmd)
     except Exception:
         return []
