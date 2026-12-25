@@ -7234,8 +7234,9 @@ def _pause_refusal(command: str, workspace: Path, floor: bool = False,
     Pausing turns enforcement off for every agent on the machine, so it gets
     the same gate as `prismor unlock`: a person at a terminal, and the unlock
     password when one is set. An agent whose hooks never fire (nothing screens
-    its shell) could otherwise switch Prismor off for all the others. An open
-    unlock window already lets the agent edit policy, so it may pause too.
+    its shell) could otherwise switch Prismor off for all the others. An unlock
+    window opened from the home folder covers the user-wide settings, so inside
+    one an agent may pause too; a window for one project does not reach this.
     """
     import getpass
     from prismor.runtime import system_install as _sys
@@ -7268,13 +7269,13 @@ def _pause_refusal(command: str, workspace: Path, floor: bool = False,
             typed["password"] = pw
         return None if ok else msg
     try:
-        if _unlock.remaining_seconds(workspace):
+        if _unlock.remaining_seconds(Path.home()):
             return None
     except Exception:
         pass
     if not sys.stdin.isatty():
         return (f"prismor {command} needs a terminal — run it yourself, not through an agent.\n"
-                "(An agent may pause only inside an open `prismor unlock` window.)")
+                "(An agent may pause only inside a `prismor unlock` window opened from your home folder.)")
     if _unlock.is_configured():
         pw = getpass.getpass("Prismor unlock password: ")
         ok, msg = _unlock.verify(pw)

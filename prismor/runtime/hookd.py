@@ -197,12 +197,18 @@ def _call(data: bytes, enc: str, errs: str):
         conn.settimeout(_reply_timeout())
         SENT = True
         conn.sendall(_frame(_mac(key, payload), payload))
-        mac, reply = _read_frame(conn)
+        while True:
+            mac, reply = _read_frame(conn)
+            if not _compare_digest(mac, _mac(key, nonce + reply)):
+                return None
+            answer = marshal.loads(reply)  # nosec B302 - only after its HMAC verified
+            if answer[0] != "waiting":
+                break
+            # A person is being asked (hook_failclosed.person_wait): that long on top.
+            conn.settimeout(float(answer[1]) + _reply_timeout())
     finally:
         conn.close()
-    if not _compare_digest(mac, _mac(key, nonce + reply)):
-        return None
-    code, out, err = marshal.loads(reply)  # nosec B302 - only after its HMAC verified
+    code, out, err = answer
     if type(code) is not int or type(out) is not bytes or type(err) is not bytes:
         return None
     for fd, chunk in ((1, out), (2, err)):
@@ -449,14 +455,19 @@ def _child(conn, key: bytes) -> None:
         def send(result: tuple) -> None:
             reply = marshal.dumps(result)
             conn.sendall(_frame(_mac(key, nonce + reply), reply))
-        send(_run(argv0, argv, env, cwd, umask, data, enc, errs, send))
+
+        def hung_up() -> bool:
+            import select
+            import socket  # the client sends nothing after its request
+            return bool(select.select([conn], [], [], 0)[0]) and conn.recv(1, socket.MSG_PEEK) == b""
+        send(_run(argv0, argv, env, cwd, umask, data, enc, errs, send, hung_up))
     except BaseException:  # noqa: BLE001 - no reply: the client runs the call itself
         pass
     finally:
         os._exit(0)
 
 
-def _run(argv0, argv, env, cwd, umask, data, enc, errs, send=None) -> tuple:
+def _run(argv0, argv, env, cwd, umask, data, enc, errs, send=None, hung_up=None) -> tuple:
     """Become the hook process the client would have been, run it, and
     return (exit code, stdout bytes, stderr bytes)."""
     import atexit
@@ -490,6 +501,8 @@ def _run(argv0, argv, env, cwd, umask, data, enc, errs, send=None) -> tuple:
         # The watchdog ends this process without returning here: its answer is
         # the call's answer, sent before the timeout is recorded (#1328).
         hook_failclosed.ANSWER = lambda code: send(output(code))
+        hook_failclosed.WAITING = lambda seconds: send(("waiting", seconds))
+        hook_failclosed.CALLER_GONE = hung_up
     try:
         cli._HOOK_T0 = float(env.get("PRISMOR_HOOK_T0") or 0) or cli._HOOK_T0
     except ValueError:
