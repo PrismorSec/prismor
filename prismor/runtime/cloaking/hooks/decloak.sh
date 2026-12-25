@@ -48,7 +48,21 @@ cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty')"
 # Resolution itself happens in decloak-exec.sh, in the child process. Doing it
 # here would put the real value into the command string that Claude Code
 # records verbatim in ~/.claude/projects/*.jsonl.
+# The command without the bodies of quoted-delimiter heredocs that cat, tee or
+# Python reads: a doc or an edit script, where a name nobody registered is an
+# example. A misread `<<` can only leave such a name as the literal text it is.
+outside_docs() {
+  printf '%s\n' "$cmd" | awk '
+    end != "" { t = $0; if (dash) sub(/^\t+/, "", t); if (t != end) next; end = "" }
+    { print }
+    match($0, /<<-?[ \t]*[\047"\\][A-Za-z_][A-Za-z0-9_]*/) {
+      before = substr($0, 1, RSTART - 1); word = substr($0, RSTART, RLENGTH); after = substr($0, RSTART + RLENGTH)
+      if (before !~ /(^|[ \t;&|(\/])(cat|tee|python[0-9.]*)([ \t][^;&|]*)?$/ || after ~ /[|]|<</) next
+      dash = (word ~ /^<<-/); sub(/^<<-?[ \t]*[\047"\\]/, "", word); end = word
+    }'
+}
 placeholders="$(printf '%s' "$cmd" | grep -oE '@@SECRET:[a-zA-Z0-9_-]+@@' | sort -u || true)"
+literal="" known="" outside=""
 if [[ -n "$placeholders" ]]; then
   while IFS= read -r placeholder; do
     [[ -z "$placeholder" ]] && continue
@@ -56,6 +70,11 @@ if [[ -n "$placeholders" ]]; then
     name="${name%@@}"
     secret_file="$SECRETS_DIR/$name"
     if [[ ! -f "$secret_file" && ! -f "$SECRETS_DIR/.meta/mint/$name" ]]; then  # no value, no mint recipe
+      [[ -n "$outside" ]] || outside="$(outside_docs)"
+      if [[ "$outside" != *"$placeholder"* ]]; then
+        literal="$literal${literal:+, }$name"
+        continue
+      fi
       # Fail closed: deny rather than leaving a dangling placeholder that would
       # confuse the downstream command. The escaped form (backslash before the
       # colon) is deliberately NOT matched by the grep above, so it reaches the
@@ -65,7 +84,9 @@ if [[ -n "$placeholders" ]]; then
         '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$reason}}'
       exit 0
     fi
+    known="$known${known:+$'\n'}$placeholder"
   done <<< "$placeholders"
+  placeholders="$known"
 fi
 
 # The LLM proxy's wrapper (proxy_placeholders.py) around one quoted word fills
@@ -184,5 +205,6 @@ lines=""
 wrapped="$runner 2>&1 | PRISMOR_SECRETS_DIR=$(q "$SECRETS_DIR") PRISMOR_CLOAK_SESSION=$(q "$session_id")$lines $(q "$SCRUBBER"); exit \${PIPESTATUS[0]}"
 
 new_input="$(printf '%s' "$input" | jq --arg c "$wrapped" '.tool_input | .command = $c')"
-jq -n --argjson ni "$new_input" \
-  '{hookSpecificOutput:{hookEventName:"PreToolUse",updatedInput:$ni}}'
+jq -n --argjson ni "$new_input" --arg names "$literal" \
+  '{hookSpecificOutput:({hookEventName:"PreToolUse",updatedInput:$ni} + if $names == "" then {} else
+    {additionalContext:("Prismor cloaking: no secret is registered as " + $names + ", so that placeholder stayed as written in the heredoc. If you meant a real secret, register it with prismor cloak add.")} end)}'

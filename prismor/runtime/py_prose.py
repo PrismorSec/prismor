@@ -140,3 +140,24 @@ def _label(node: ast.AST) -> str:
     if isinstance(node, ast.alias):
         return node.name
     return ""
+
+
+def blank_strings(body: str, command: str, script: str, others: List[str]) -> Optional[str]:
+    """``body`` with its strings and comments blanked, or None when one of them
+    could still run: the script can start a program or run a string, or
+    ``command`` hands what ``script`` prints or writes to a shell. ``others``
+    are the other scripts the command runs. Same standard as a script given
+    inline (shell_context._python_data_body)."""
+    from prismor.runtime.shell_context import (
+        _HARMLESS_REDIRECT_RE, _STDOUT_EXECUTORS, _python_can_exec, _python_tokens, blank_keep_lines)
+    words = re.split(r"[\s;&|(){}'\"]+", command)
+    if "`" in command or "$(" in command or "<(" in command or any(
+            re.split(r"[/\\]", w)[-1] in _STDOUT_EXECUTORS | {"."} for w in words):
+        return None
+    written = body + " ".join(re.findall(r">[^;&|]*", _HARMLESS_REDIRECT_RE.sub(" ", command)))
+    if any(re.split(r"[/\\]", o)[-1] in written for o in others if o != script):
+        return None  # it may be what writes the next script
+    parsed = _python_tokens(body)
+    if parsed is None or _python_can_exec(body, parsed[1]):
+        return None
+    return blank_keep_lines(body, parsed[0])

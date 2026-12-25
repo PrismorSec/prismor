@@ -2986,8 +2986,8 @@ class PolicyEngine:
                     # for a text file, a commit message or a Python script that
                     # cannot reach one. Blank those bodies and look again with
                     # every rewrite: nothing left means only data matched.
-                    # Self-protection rules stay out: their paths are files a
-                    # Python script really opens.
+                    # Self-protection rules blank less: their paths are files a
+                    # Python script really opens. See own_state_text_spans.
                     # A mode controls commands, not the contents of a file write.
                     mode_command = rule.category == "mode_command_control"
                     suppress_data_heredoc = (
@@ -2995,8 +2995,8 @@ class PolicyEngine:
                         and len(check_fields) == 1 and check_fields[0] == "command"
                         and not rule.match_all
                     )
-                    if ((not context_inert or suppress_data_heredoc) and _shell_syntax_rule(rule.id)
-                            and rule.id not in _SELF_PROTECTION_RULE_IDS
+                    config_script = rule.id == "agent-config-tampering-heredoc"
+                    if ((not context_inert or suppress_data_heredoc) and (_shell_syntax_rule(rule.id) or config_script)
                             # ponytail: any mention keeps it live, even in a
                             # .md body; narrow to Python bodies if that bites.
                             and not (rule.id in _LIVE_SCRIPT_PATHS and _LIVE_SCRIPT_PATHS[rule.id].search(
@@ -3006,6 +3006,7 @@ class PolicyEngine:
                             data_heredoc_spans,
                             edit_script_spans,
                             mode_file_heredoc_spans,
+                            own_state_text_spans,
                             printed_text_spans,
                         )
                         _raw = str(event.get("command") or "")
@@ -3013,14 +3014,17 @@ class PolicyEngine:
                         # Keep the existing inert verdict for other data sinks.
                         # Only a confirmed single write drops a mode finding.
                         _data = mode_file_heredoc_spans(_raw, self.workspace, _cwd) if mode_command else []
-                        if not _data:
+                        if config_script or rule.id in _SELF_PROTECTION_RULE_IDS:
+                            _data = [] if rule.id in self._org_rule_ids else own_state_text_spans(
+                                _raw, rule.patterns, _SELF_PROTECTION_PATH_MATCH, _extract_invoked_scripts)
+                        elif not _data:
                             suppress_data_heredoc = suppress_data_heredoc and not mode_command
                             _data = data_heredoc_spans(_raw)
                             if rule.id not in self._org_rule_ids:
                                 _data = _data + edit_script_spans(_raw)
-                            # The word in a comment, an echo or a commit message
-                            # runs nothing. A mode the org set stays as it was.
-                            if mode_command and rule.id not in self._org_rule_ids:
+                            # The words of a comment, an echo or a commit message
+                            # run nothing. A rule the org set stays as it was.
+                            if rule.id not in self._org_rule_ids:
                                 _data = _data + printed_text_spans(_raw)
                         if _data:
                             _rest = blank_keep_lines(_raw, _data)
@@ -5155,7 +5159,7 @@ class PolicyEngine:
                 findings.append(not_inspected(
                     rel, f"only the {limit} were scanned; the rest of the script was not checked", n))
 
-            prose_free = _UNREAD
+            prose_free = string_free = _UNREAD
             for lineno, line in lines:
                 synthetic = {
                     "type": "shell",
@@ -5188,6 +5192,20 @@ class PolicyEngine:
                         if prose_free is not None and not any(
                             g.get("ruleId") == rule_id for g in self.evaluate(
                                 {**synthetic, "command": prose_free.get(lineno, ""),
+                                 "_script_depth": _MAX_SCRIPT_DEPTH}, index, session_id, subject)
+                        ):
+                            continue
+                    if (rule_id.startswith("mode-") and rule_id.endswith("-commands")
+                            and rule_id not in self._org_rule_ids and not f.get("viaScript")):
+                        # A mode's list of commands, met in a word list, a regex
+                        # or a table of a Python script that runs no program.
+                        if string_free is _UNREAD:
+                            blanked = (blank_strings(body, as_typed, raw_path, raw_paths) if not size_truncated
+                                       and all(runs_as_python(as_typed, raw_path, Path(b)) for b in bases) else None)
+                            string_free = None if blanked is None else dict(_executable_lines(blanked)[0])
+                        if string_free is not None and not any(
+                            g.get("ruleId") == rule_id for g in self.evaluate(
+                                {**synthetic, "command": string_free.get(lineno, ""),
                                  "_script_depth": _MAX_SCRIPT_DEPTH}, index, session_id, subject)
                         ):
                             continue
@@ -6441,7 +6459,7 @@ def _join_shell_lines(cmd: str) -> str:
 # argument path (`rm /etc/passwd`) stays intact for the path rules.
 # Derived from exec_targets.COMMAND_WRAPPERS so wrapper lists stay in sync.
 from prismor.runtime.git_hooks import hooks_run_by
-from prismor.runtime.py_prose import blank_prose, runs_as_python
+from prismor.runtime.py_prose import blank_prose, blank_strings, runs_as_python
 from prismor.runtime.exec_targets import (
     build_lead_wrapper_pattern as _build_lead_wrapper_pattern,
     is_python_stdin_data as _is_python_stdin_data,
