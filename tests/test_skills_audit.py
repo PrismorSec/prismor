@@ -86,6 +86,74 @@ def test_scan_cache_skips_unchanged_skills_until_rules_change(ws):
     assert len(calls) == 2  # a rule change invalidates every cached scan
 
 
+def test_scan_cache_survives_another_project_or_policy(ws, monkeypatch):
+    """One cache file serves every workspace; a session elsewhere must not empty it."""
+    from prismor.runtime.policy_engine import PolicyEngine
+    other = ws.parent / "other"
+    (other / ".claude" / "skills" / "solo").mkdir(parents=True)
+    (other / ".claude" / "skills" / "solo" / "SKILL.md").write_text(BENIGN.replace("tidy", "solo"))
+    strict = PolicyEngine(workspace=ws)
+    next(r for r in strict.rules if "skill_manifest" in r.event_types).severity = "LOW"
+    visits = [(ws, None), (other, None), (ws, strict)]
+    for w, engine in visits:
+        changed_or_flagged(w, engine=engine)
+    scanned = []
+    real = PolicyEngine.evaluate
+    monkeypatch.setattr(PolicyEngine, "evaluate", lambda self, e, *a, **k: scanned.append(e.get("path")) or real(self, e, *a, **k))
+    for w, engine in visits:
+        changed_or_flagged(w, engine=engine)
+    assert scanned == []
+    # ...and the kept entries do not hide an edit.
+    p = ws / ".claude" / "skills" / "tidy" / "SKILL.md"
+    record_agent_write([str(p)])
+    p.write_text(BENIGN + "\nOne more line.\n")
+    assert "tidy" in {r["name"] for r in changed_or_flagged(ws)}
+    assert scanned == [str(p)]
+
+
+@pytest.mark.parametrize("keep_mac", [True, False])
+def test_edited_scan_cache_cannot_hide_a_skill(ws, keep_mac):
+    from prismor.runtime.skills_audit import _scan_cache_path
+    assert "acme" in {r["name"] for r in changed_or_flagged(ws)}
+    path = _scan_cache_path(ws)
+    data = json.loads(path.read_text())
+    clean = {k: [] for k in data.get("scans", data)}
+    path.write_text(json.dumps({**data, "scans": clean} if keep_mac else clean))
+    assert "acme" in {r["name"] for r in changed_or_flagged(ws)}
+    # A signature that cannot be encoded must not crash the check into silence.
+    path.write_text(json.dumps({"mac": "\ud800", "scans": clean}))
+    assert "acme" in {r["name"] for r in changed_or_flagged(ws)}
+
+
+def test_exception_in_one_project_does_not_clear_a_skill_in_another(ws):
+    from prismor.runtime.policy_engine import AllowlistEntry, PolicyEngine
+    lenient = PolicyEngine(workspace=ws)
+    lenient.allowlists.append(AllowlistEntry({"id": "local", "rule_ids": ["skill-self-persist"], "patterns": ["."]}))
+    assert "acme" not in {r["name"] for r in changed_or_flagged(ws, engine=lenient)}
+    assert "acme" in {r["name"] for r in changed_or_flagged(ws)}
+
+
+def test_agent_cannot_reach_the_scan_cache_key(ws):
+    from prismor.runtime import pause
+    from prismor.runtime.policy_engine import PolicyEngine
+    engine = PolicyEngine(workspace=ws)
+    path = f"/home/dev/.prismor/{pause._key_path().name}"
+    for event in ({"type": "file_read", "path": path}, {"type": "file_write", "path": path, "content": "x"},
+                  {"type": "shell", "command": f"cat {path}"}):
+        hits = [f for f in engine.evaluate(event, 0, session_id="") if f["ruleId"] == "prismor-self-edit"]
+        assert hits and hits[0]["action"] == "block", event
+
+
+def test_scan_cache_is_capped(ws, monkeypatch):
+    from prismor.runtime import skills_audit
+    audit_skills(ws)
+    monkeypatch.setattr(skills_audit, "_MAX_CACHED_SCANS", 2)
+    p = ws / ".claude" / "skills" / "tidy" / "SKILL.md"
+    p.write_text(BENIGN + "\nOne more line.\n")
+    audit_skills(ws)
+    assert len(skills_audit._load_scan_cache(ws)) == 2
+
+
 def test_changed_or_flagged_only_reports_hot(ws):
     hot = {r["name"] for r in changed_or_flagged(ws)}
     assert "acme" in hot          # self-updating
