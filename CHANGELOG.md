@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+### Security
+- **An agent can no longer accept a learned rule by itself.** `prismor learn --apply` changes policy, and the self-edit rule did not cover it.
+
+### Added
+- **A reviewer's false-positive label becomes a tested exception.** `prismor learn --console` drafts an exception for that exact command, checks that the known attacks its rule catches are still caught, and `prismor learn --apply <id>` adds it after your Prismor password. Where your organization enforces the rule, the report links the event on the console instead.
+
+### Changed
+- **Rules suggested by `prismor learn` match the command that recurred.** They matched the bare command name, so one learned from `npm run build` warned on every npm call. Running it again no longer saves copies, and old suggestions of that kind are retired.
+
 ## [1.95.0] — 2026-12-25
 
 ### Security

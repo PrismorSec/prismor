@@ -10,6 +10,7 @@ Usage:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from prismor.runtime import provenance
 from prismor.runtime.store import get_db_path, initialize_database
+from prismor.runtime.tui_format import safe_text
 
 
 # ── Schema migration ───────────────────────────────────────────────────────
@@ -782,6 +784,20 @@ _SENSITIVE_COMMANDS = {
 }
 
 
+_MAX_VARIANTS = 5
+
+
+def _command_patterns(commands: List[str]) -> List[str]:
+    """One pattern per distinct spelling, each matching that whole command (or
+    one whole statement of a longer one). Commands holding a masked secret are
+    left out: the mask never matches the real command."""
+    spellings = dict.fromkeys(_WHITESPACE.sub(" ", c).strip() for c in commands if "[REDACTED" not in c)
+    return [
+        r"(?:^|[;&|\n]\s*)" + r"\s+".join(re.escape(w) for w in c.split(" ")) + r"(?=\s*(?:$|[;&|\n]))"
+        for c in list(spellings)[:_MAX_VARIANTS] if c
+    ]
+
+
 def mine_patterns(workspace: Path, min_support: int = 3) -> List[Dict[str, Any]]:
     """Find recurring command patterns across sessions that have no rule coverage.
 
@@ -833,17 +849,23 @@ def mine_patterns(workspace: Path, min_support: int = 3) -> List[Dict[str, Any]]
         if base not in _SENSITIVE_COMMANDS:
             continue
 
-        # Build a candidate rule
+        # The rule matches the commands that recurred, as they were typed. It
+        # used to match the bare command name, so a rule learned from
+        # `npm run build` warned on every npm call.
         sample = entries[0][0]
-        escaped = re.escape(base)
+        patterns = _command_patterns([cmd for cmd, _ in entries])
+        if not patterns:
+            continue
+        digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:8]
         candidate = {
-            "id": f"learned-{base}-{len(candidates)}",
+            # From the command itself, so the next run finds the same id.
+            "id": f"learned-{base}-{digest}",
             "severity": "MEDIUM",
             "category": "learned_pattern",
             "title": f"Recurring uncovered pattern: {base} (seen {len(entries)} times)",
             "event_types": ["shell"],
             "fields": ["command"],
-            "patterns": [f"(?:^|\\s|;|&|\\|){escaped}\\b"],
+            "patterns": patterns,
             "action": "warn",
             "enabled": True,
         }
@@ -1090,8 +1112,16 @@ def propose_rule_refinements(workspace: Path) -> List[Dict[str, Any]]:
 
 # ── Candidate rule persistence ─────────────────────────────────────────────
 
+# What mined rules looked like before they matched the whole command.
+_BROAD_PATTERN = re.compile(r"\(\?:\^\|\\s\|;\|&\|\\\|\)[^\s()]+\\b")
+
+
 def save_candidate_rules(workspace: Path, candidates: List[Dict[str, Any]]) -> int:
-    """Persist mined candidate rules to the database. Returns count saved."""
+    """Persist mined candidate rules to the database. Returns how many are new.
+
+    A rule already saved is updated while it is pending, and left alone once
+    someone accepted or rejected it.
+    """
     if not candidates:
         return 0
 
@@ -1100,18 +1130,36 @@ def save_candidate_rules(workspace: Path, candidates: List[Dict[str, Any]]) -> i
     try:
         initialize_learning_tables(conn)
         now = datetime.now(timezone.utc).isoformat()
+        saved: Dict[str, Tuple[int, str]] = {}
+        for row_id, status, raw in conn.execute(
+                "SELECT id, status, rule_json FROM candidate_rules WHERE source = 'pattern_mining' ORDER BY id"
+        ).fetchall():
+            rule = json.loads(raw)
+            if any(_BROAD_PATTERN.fullmatch(str(p)) for p in rule.get("patterns") or []):
+                # Written before the fix above: accepting it would warn on
+                # every use of the command.
+                if status == "pending":
+                    conn.execute("UPDATE candidate_rules SET status = 'superseded' WHERE id = ?", (row_id,))
+                continue
+            saved[str(rule.get("id"))] = (row_id, status)
         count = 0
         for c in candidates:
-            conn.execute(
-                """
-                INSERT INTO candidate_rules
-                    (proposed_at, status, rule_json, source, confidence, support_count, sample_evidence)
-                VALUES (?, 'pending', ?, ?, ?, ?, ?)
-                """,
-                (now, json.dumps(c["rule"]), c["source"],
-                 c["confidence"], c["support_count"], c.get("sample_evidence", "")),
-            )
-            count += 1
+            values = (json.dumps(c["rule"]), c["confidence"], c["support_count"], c.get("sample_evidence", ""))
+            row_id, status = saved.get(c["rule"]["id"], (None, ""))
+            if row_id is None:
+                conn.execute(
+                    """
+                    INSERT INTO candidate_rules
+                        (rule_json, confidence, support_count, sample_evidence, source, proposed_at, status)
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending')
+                    """,
+                    (*values, c["source"], now),
+                )
+                count += 1
+            elif status == "pending":
+                conn.execute(
+                    "UPDATE candidate_rules SET rule_json = ?, confidence = ?, support_count = ?, "
+                    "sample_evidence = ? WHERE id = ?", (*values, row_id))
         conn.commit()
         return count
     finally:
@@ -1216,10 +1264,32 @@ _GREEN = _ansi("\033[0;32m")
 _DIM = _ansi("\033[37m")
 
 
+def format_exception(draft: Dict[str, Any]) -> List[str]:
+    """One drafted exception: the whole command, how it was tested, what to do next."""
+    lines = [f"  Rule {draft['rule_id']}: allow this exact command"]
+    lines += ["    | " + safe_text(ln) for ln in draft["command"].splitlines()]
+    lines.append(f"       Stopped {draft['repeats']} time(s) here.")
+    n = draft["attacks_by_rule"]
+    lines.append(f"       This rule catches {n} of the {draft['attacks']} known attacks in the test pack, and still "
+                 "does, alone or chained to this command." if n else
+                 f"       None of the {draft['attacks']} known attacks in the test pack depends on this rule, "
+                 "so they say little here. Read the command.")
+    if draft.get("other_rules"):
+        lines.append(f"       Still stopped by: {', '.join(draft['other_rules'])}")
+    if draft.get("editable"):
+        lines.append(f"       Approve: prismor learn --apply {draft['id']}   "
+                     f"Reject: prismor learn --reject {draft['id']}")
+    else:
+        lines.append("       Your organization enforces this rule. An admin can allow this exact call on the console:")
+        lines.append(f"       {draft.get('url') or 'open the event under Sessions'}")
+    return lines
+
+
 def format_learning_report(
     candidates: List[Dict[str, Any]],
     false_positives: List[Dict[str, Any]],
     refinements: List[Dict[str, Any]],
+    exceptions: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> str:
     """Format learning results for terminal display."""
     lines: List[str] = []
@@ -1257,6 +1327,18 @@ def format_learning_report(
         lines.append(f"  {_DIM}No false positive patterns detected.{_NC}")
         lines.append("")
 
+    # Exceptions drafted from reviewer labels (fp_exceptions.propose)
+    drafts = (exceptions or {}).get("drafts") or []
+    skipped = (exceptions or {}).get("skipped") or []
+    if drafts or skipped:
+        lines.append(f"{_CYAN}Exceptions Drafted From Reviewer Labels{_NC}")
+        for d in drafts:
+            lines += format_exception(d) + [""]
+        for sk in skipped:
+            lines.append(f"  No draft for {sk['event_id']} ({sk['rule_id']}): {safe_text(sk['reason'])}")
+        if skipped:
+            lines.append("")
+
     # Evasion refinements
     lines.append(f"{_CYAN}Evasion-Based Refinements{_NC}")
     if refinements:
@@ -1273,7 +1355,7 @@ def format_learning_report(
         lines.append("")
 
     # Summary
-    total = len(candidates) + len(false_positives) + len(refinements)
+    total = len(candidates) + len(false_positives) + len(refinements) + len(drafts)
     if total > 0:
         lines.append(f"{_GREEN}Total insights: {total}{_NC}")
         lines.append(f"Use {_BOLD}prismor learn --apply ID{_NC} to accept a candidate rule.")
