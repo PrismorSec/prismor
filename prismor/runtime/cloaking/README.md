@@ -175,6 +175,10 @@ prismor cloak status
 prismor cloak run -- curl https://api.example.com -H "Authorization: Bearer @@SECRET:api_key@@"
 ```
 
+A `bash -c` or `sh -c` script goes through `decloak-exec.sh`, so a value is never
+parsed as shell. The model proxy hands commands over in this form when the agent
+has no hook to fill them ([docs](../../../docs/llm-proxy.md)).
+
 Secrets live under `$PRISMOR_HOME/secrets/` (default `~/.prismor/secrets/`) with the directory at `0700` and each file at `0600`. The directory should be **excluded from backups and sync** (Time Machine, iCloud, Dropbox). Override the location with `PRISMOR_SECRETS_DIR`.
 
 ### Minted credentials (`mint.py`)

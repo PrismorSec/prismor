@@ -4,6 +4,12 @@
 - **Plain installs are checked for known malware.** `npm install`, `npm ci` and `pip install -r` name no package, so Prismor checked nothing in them, and `prismor deps` passed a project with malware behind an open range such as `"*"`. The hook, `prismor supplychain` and `prismor deps` now read the manifest and the lockfile, transitive packages included, for npm, pnpm, yarn, bun, and `pip` / `uv pip install -r`. Only known malware blocks; if OSV does not answer, the install goes on with a warning. The check sends the project's full dependency list, private package names included, to `api.osv.dev`. See [Bare installs](docs/supply-chain.md#bare-installs-npm-install-npm-ci-pip-install--r) for what is not covered yet.
 - **Malware is no longer reported as harmless in large projects.** With more than 60 advisories in one lookup, `prismor deps` and the check after an install read the details of the first 60 only, and malware records came last.
 
+### Added
+- **Cloaked secrets work behind the proxy without hooks.** When an agent behind a local `prismor proxy` is allowed a shell command that names a secret in your vault, the proxy hands it over wrapped in `prismor cloak run`, which fills in the value and masks the output. Before, the shell got the placeholder. The model never sees the wrapper. Claude Code with cloak hooks is left as it was.
+
+### Fixed
+- **`prismor cloak run -- bash -c '...'` passes a secret's value through exactly.** A value holding quotes, a backslash or `$(...)` was read as part of the script.
+
 ## [1.94.8] — 2026-12-24
 
 ### Security
