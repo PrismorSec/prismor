@@ -51,3 +51,16 @@ def test_keep_false_only_names_images():
     assert images == [] and text.startswith("shot [image: jpeg") and "incomplete" not in text
     clipped = strip_images("shot " + _jpeg()[:600] + "\n… [9000 more characters]", keep=False)[0]
     assert clipped.startswith("shot [image: jpeg, 1 KB, incomplete]")
+
+
+def test_only_text_that_can_hold_an_image_is_searched(monkeypatch):
+    """The pattern is slow on long text, and a session page strips every payload."""
+    from prismor.runtime import inline_images
+
+    for magic, kind in zip(inline_images._MAGIC, ("png", "jpeg", "gif", "webp")):
+        for lead in ("", "data:image/x;base64,"):
+            out = strip_images("shot " + lead + magic + "A" * 300, keep=False)[0]
+            assert out.startswith(f"shot [image: {kind}, "), (magic, lead)
+    monkeypatch.setattr(inline_images, "_IMAGE_RE", None)  # searching would now raise
+    plain = json.dumps({"stdout": "no picture here " * 500})
+    assert strip_images(plain) == (plain, [])

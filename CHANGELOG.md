@@ -18,6 +18,7 @@
 - **Setup and `status` say that the cloaking hooks are for Claude Code.** Setup used to print `cloak=yes` for Codex and Antigravity too, though it installs no cloaking hooks there. OpenCode still masks through its own plugin.
 
 ### Fixed
+- **Long sessions open faster in the dashboard.** The session page prepared every step's full hook input, screenshots included, and then kept only the newest 250. It also read the session twice for the problems and changes. On a session with 5,450 events, the first load of the steps took 2.1 s instead of 4.6 s.
 - **The dashboard's 30-day log view no longer fails when masking a secret breaks the data around it.** One such call made the whole view return an error. Only that value is hidden now.
 - **`prismor doctor` and `prismor status` list machine-wide hooks.** On a machine with only a system install they said no hooks were installed.
 - **The first skill scan takes about half as long.** Each skill's text was checked twice, and a skill installed for several agents was scanned once per copy. With many skills the first scan is spread over several session starts, so there are now fewer slow ones.

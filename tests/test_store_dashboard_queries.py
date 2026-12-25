@@ -691,5 +691,40 @@ class TestNetworkCalls(unittest.TestCase):
     def test_window_excludes_anything_older_than_the_window(self):
         self.assertEqual(get_network_calls(hours=0)["hosts"], [])
 
+def test_hook_input_is_written_only_for_rows_that_keep_it(tmp_path, monkeypatch):
+    """A long session wrote out every row's payload, screenshots included, and
+    then threw all but the newest rows' text away."""
+    import json
+
+    from prismor.runtime import store
+
+    calls = store._TRAIL_FULL + 50
+    events = []
+    for n in range(calls):
+        ts = f"2026-01-01T{n // 60:02d}:{n % 60:02d}:"
+        hook = {"tool_use_id": f"t{n}", "tool_name": "Bash", "tool_input": {"command": f"run {n}"}}
+        shot = {"tool_response": {"data": "iVBORw0KGgo" + "A" * 400, "n": n}}
+        for phase, sec, raw in (("PreToolUse", "00", hook), ("PostToolUse", "01", {**hook, **shot})):
+            events.append({"ts": ts + sec + "+00:00", "type": "shell", "agent_event": phase, "command": f"run {n}",
+                           "metadata": {"tool_name": "Bash", "raw": raw}})
+    save_session_snapshot(
+        workspace=tmp_path, session_id="long", agent="claude", source="hook", repo_url=None, events=events,
+        analysis={"summary": {"riskScore": 0, "totalFindings": 0}, "findings": []})
+
+    written, real = [], store._strip_images
+    monkeypatch.setattr(store, "_strip_images",
+                        lambda text, **kw: (text.startswith("{\n") and written.append(text)) or real(text, **kw))
+    rows = get_session_scoped_detail(tmp_path, "long")["recent_events"]
+
+    assert len(rows) == calls
+    for n, row in zip(range(calls - 1, -1, -1), rows[:store._TRAIL_FULL]):  # newest first
+        before, after = json.loads(row["hookInput"]), json.loads(row["postHookInput"])
+        assert before["tool_use_id"] == after["tool_use_id"] == f"t{n}"
+        assert "tool_response" not in before
+        assert after["tool_response"] == {"data": "[image: png, 1 KB]", "n": n}
+    assert not any("hookInput" in r or "postHookInput" in r for r in rows[store._TRAIL_FULL:])
+    assert len(written) == 2 * store._TRAIL_FULL
+
+
 if __name__ == "__main__":
     unittest.main()

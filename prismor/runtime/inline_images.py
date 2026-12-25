@@ -15,9 +15,10 @@ from typing import Any, Dict, List, Tuple
 
 # Matched by the file's own magic bytes as base64, so the shape of the payload
 # (Read's file.base64, a content block's source.data, MCP's data) never matters.
+_MAGIC = ("iVBORw0KGgo", "/9j/", "R0lGOD", "UklGR")
 _IMAGE_RE = re.compile(
     r"(?:data:image/[\w.+-]+;base64,)?"
-    r"((?:iVBORw0KGgo|/9j/|R0lGOD|UklGR)[A-Za-z0-9+/]{200,}={0,2})"
+    r"((?:" + "|".join(_MAGIC) + r")[A-Za-z0-9+/]{200,}={0,2})"
 )
 _MAX_IMAGES = 12
 _MAX_BYTES = 8 * 1024 * 1024
@@ -68,6 +69,10 @@ def strip_images(text: str, images: List[Dict[str, Any]] | None = None, keep: bo
     """
     images = [] if images is None else images
     if not isinstance(text, str) or len(text) < 200:
+        return text, images
+    # The pattern starts with an optional group, so it is tried at every
+    # character. Most payloads hold no image: a substring check says so at once.
+    if not any(magic in text for magic in _MAGIC):
         return text, images
 
     def swap(m: "re.Match[str]") -> str:
