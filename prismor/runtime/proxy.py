@@ -2626,6 +2626,8 @@ class StreamScreen:
         self._chars_per_token: int = 4
         self._responses: bool = False
         self.cut_off: bool = False
+        self._metered: bool = False
+        self.request: bytes = b""   # the request body: prices a cut reply's input
         if track_spend:
             self._init_spend()
 
@@ -2677,7 +2679,9 @@ class StreamScreen:
         self._spend_chars += chars
         try:
             if self._spend_rate is None:
-                rate = self._pricing_mod.price_for(self.model, fetch=False) or self._budgets_mod.UNKNOWN_RATE
+                # The model the cut reply is recorded under, or the two would disagree.
+                model = _billed_model(self.model, self._served.get("model"))
+                rate = self._pricing_mod.price_for(model, fetch=False) or self._budgets_mod.UNKNOWN_RATE
                 output_rate = float(rate["output"]) / 1_000_000
                 if not math.isfinite(output_rate) or output_rate < 0:
                     raise ValueError(f"invalid output price: {rate.get('output')!r}")
@@ -2706,9 +2710,26 @@ class StreamScreen:
                 "remaining": 0.0,
                 "error": f"spend accounting failed: {exc}",
             }
-        return self._trip_spend(report)
+        return self._trip_spend(report, event)
 
-    def _trip_spend(self, report: Dict[str, Any]) -> Optional[bytes]:
+    def _estimate_cut_usage(self) -> None:
+        """Fill in what the provider never got to report for a reply cut short.
+
+        The budgets read the usage store, so without this a cut reply is free
+        and the client's retry is let through again. The exact count can never
+        arrive later: this proxy closed the stream."""
+        per = self._chars_per_token
+        if not any(k in self._usage for k in _INPUT_COUNTS):
+            self._usage["input_tokens"] = -(-_request_chars(self.request) // per)
+        # Anthropic opens with a placeholder count of 1, so take the larger one.
+        # Gemini's thoughts are billed on top of the candidates count.
+        key = next((k for k in _OUTPUT_COUNTS if k in self._usage), "output_tokens")
+        thoughts = self._usage.get("thoughtsTokenCount") or 0
+        self._usage[key] = max(self._usage.get(key) or 0,
+                               -(-self._spend_chars // per) - thoughts)
+
+    def _trip_spend(self, report: Dict[str, Any],
+                    event: Optional[Dict[str, Any]] = None) -> Optional[bytes]:
         """Evaluate stream-spend-budget-exceeded through the normal pipeline."""
         self._spend_checked = True
         gate_event = {
@@ -2740,12 +2761,20 @@ class StreamScreen:
         self._held.clear()
         self._holding = False
         self._carry.buf = ""
+        # Before the client hears of it: Claude Code retries within milliseconds,
+        # and that request must already see this reply's cost.
+        try:
+            self._estimate_cut_usage()
+        except Exception as exc:        # a malformed count must not cost the client its error
+            sys.stderr.write(f"[prismor-proxy] cut reply not priced: {exc}\n")
+        self.meter()
         reason = refusal_reason(blocking, self.spoken)
         self.blocked.append(reason)
         sys.stderr.write(f"[prismor-proxy] {reason} (model={self.model})\n")
+        if self._responses:
+            return _responses_failed_frame(reason, self._usage_id, self.model, event or {})
         return _sse_error_frame(self.provider, reason,
-                                status=500 if report.get("error") else 403,
-                                responses=self._responses)
+                                status=500 if report.get("error") else 403)
 
     def _clean(self, text: str) -> str:
         """Reply text as the client may have it: secrets masked, denied images out."""
@@ -2865,8 +2894,9 @@ class StreamScreen:
 
     def meter(self) -> None:
         """Record the accumulated usage once the stream is done. Best-effort."""
-        if not self._usage:
+        if not self._usage or getattr(self, "_metered", False):
             return
+        self._metered = True
         try:
             import uuid
             from prismor.runtime.token_usage import record_llm_usage
@@ -3775,67 +3805,77 @@ def _sse_text_frames(provider: str, message: str, index: int = 0) -> bytes:
     return f"data: {json.dumps(payload)}\n\n".encode()
 
 
+_INPUT_COUNTS = ("input_tokens", "prompt_tokens", "promptTokenCount")
+_OUTPUT_COUNTS = ("output_tokens", "completion_tokens", "candidatesTokenCount")
+#: Where the dialects put generated text in a delta. Named, because every small
+#: frame also repeats ids, roles and types that nobody is billed for.
+_REPLY_TEXT = frozenset({"text", "thinking", "partial_json", "content", "reasoning",
+                         "reasoning_content", "refusal", "arguments", "input", "args"})
+#: Fields that hold a file or an image, and the most one is counted as (about 1,600 tokens).
+_BLOB_FIELDS = frozenset({"data", "file_data", "url", "image_url"})
+_BLOB_CHARS = 6400
+
+
 def _delta_chars(event: Dict[str, Any]) -> int:
-    """Output characters carried by one streaming SSE event (text + tool deltas)."""
-    total = 0
+    """Characters of generated text, thinking and tool arguments in one stream event.
+
+    ponytail: a model that reasons without showing it (OpenAI) sends nothing to count."""
+    def count(node: Any, name: str = "") -> int:
+        if isinstance(node, str):
+            return len(node) if name in _REPLY_TEXT else 0
+        if name in ("args", "input") and node:          # arguments sent as an object
+            return len(json.dumps(node, default=str))
+        if isinstance(node, dict):
+            return sum(count(v, k) for k, v in node.items()
+                       if k != "reasoning_details")     # OpenRouter's second copy of ``reasoning``
+        if isinstance(node, list):
+            return sum(count(v, name) for v in node)
+        return 0
     delta = event.get("delta")
-    if isinstance(delta, dict):
-        for key in ("text", "thinking", "partial_json"):
-            val = delta.get(key)
-            if isinstance(val, str):
-                total += len(val)
-    elif isinstance(delta, str) and event.get("type") in (
-        "response.output_text.delta",
-        "response.function_call_arguments.delta",
-        "response.reasoning_text.delta",
-        "response.reasoning_summary_text.delta",
-    ):
-        total += len(delta)
-    for choice in event.get("choices") or ():
-        if not isinstance(choice, dict):
-            continue
-        if isinstance(choice.get("text"), str):
-            total += len(choice["text"])
-        cd = choice.get("delta")
-        if not isinstance(cd, dict):
-            continue
-        if isinstance(cd.get("content"), str):
-            total += len(cd["content"])
-        fc = cd.get("function_call")
-        if isinstance(fc, dict):
-            for key in ("name", "arguments"):
-                if isinstance(fc.get(key), str):
-                    total += len(fc[key])
-        for tc in cd.get("tool_calls") or ():
-            if not isinstance(tc, dict):
-                continue
-            fn = tc.get("function")
-            if isinstance(fn, dict):
-                for key in ("name", "arguments"):
-                    if isinstance(fn.get(key), str):
-                        total += len(fn[key])
-            custom = tc.get("custom")
-            if isinstance(custom, dict):
-                for key in ("name", "input"):
-                    if isinstance(custom.get(key), str):
-                        total += len(custom[key])
-    for cand in event.get("candidates") or ():
-        parts = ((cand or {}).get("content") or {}).get("parts") or ()
-        for part in parts:
-            if not isinstance(part, dict):
-                continue
-            if isinstance(part.get("text"), str):
-                total += len(part["text"])
-            if isinstance(part.get("functionCall"), dict):
-                total += len(json.dumps(part["functionCall"], default=str))
-    return total
+    if isinstance(delta, str):                          # Responses API; audio is base64
+        return 0 if "audio" in str(event.get("type")) else len(delta)
+    candidates = event.get("candidates")
+    return count(delta) + count(event.get("choices")) + sum(
+        count(c.get("content")) for c in (candidates if isinstance(candidates, list) else ())
+        if isinstance(c, dict))
 
 
-def _sse_error_frame(provider: str, message: str, status: int = 403,
-                     responses: bool = False) -> bytes:
+def _request_chars(raw: bytes) -> int:
+    """Characters of a request the model reads as text; an attached file counts as one image.
+
+    ponytail: cached input counts at the full price, since only the provider
+    knows what it had cached, and a long PDF counts as one image."""
+    def count(node: Any, name: str = "") -> int:
+        if isinstance(node, str):
+            return min(len(node), _BLOB_CHARS) if name in _BLOB_FIELDS else len(node)
+        if isinstance(node, dict):
+            return sum(count(v, k) for k, v in node.items())
+        if isinstance(node, list):
+            return sum(count(v, name) for v in node)
+        return 0
+    body = _loads_object(raw)
+    return len(raw) if body is None else count(body)
+
+
+def _responses_failed_frame(message: str, response_id: str, model: str,
+                            event: Dict[str, Any]) -> bytes:
+    """The Responses API's own terminal failure.
+
+    Codex takes any other ending for a dropped connection and sends the request
+    five more times. It also retries on an error code it does not know, so this
+    uses one it treats as final."""
+    payload = {"type": "response.failed", "sequence_number": event.get("sequence_number") or 0,
+               "response": {"id": response_id or "resp_prismor", "object": "response",
+                            "created_at": int(time.time()), "status": "failed", "model": model,
+                            "error": {"code": "invalid_prompt", "message": message},
+                            "incomplete_details": None, "output": [], "usage": None}}
+    return f"event: response.failed\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
+
+
+def _sse_error_frame(provider: str, message: str, status: int = 403) -> bytes:
     """Terminal SSE error frame reusing ``error_body`` in the provider's dialect."""
     body = error_body(provider, message, status=status).decode("utf-8")
-    if provider == "anthropic" or responses:
+    if provider == "anthropic":
         return f"event: error\ndata: {body}\n\n".encode("utf-8")
     if provider == "google":
         return f"data: {body}\n\n".encode("utf-8")
@@ -4549,6 +4589,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             raise _Retryable(f"{upstream_name}: HTTP {resp.status}")
 
         done = False
+        self._sent = raw_body
         self._discard_upstream = False
         try:
             if streaming:
@@ -4773,6 +4814,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         stream.fills = getattr(self, "_fills", None)
         stream.t0 = getattr(self, "_t0", None)
         stream.on_cost = self._charge_cb()
+        stream.request = getattr(self, "_sent", b"")
         try:
             if is_eventstream(urlsplit(self.path).path):
                 converse = normalized_path(self.path).endswith("/converse-stream")

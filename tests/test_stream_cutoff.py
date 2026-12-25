@@ -488,5 +488,68 @@ def test_responses_api_cutoff_emits_event_error(tmp_path):
     stream = StreamScreen(screen, "openai", "gpt-5-mini", None)
     ev = {"type": "response.output_text.delta", "delta": "R" * 240}
     out = stream.feed(f"event: response.output_text.delta\ndata: {json.dumps(ev)}\n\n".encode())
-    assert stream.cut_off is True and out.startswith(b"event: error\ndata: ")
-    assert b"stream-spend-budget-exceeded" in out
+    # Codex 0.177.1 sends the request five more times after any other ending.
+    assert stream.cut_off is True and out.startswith(b"event: response.failed\ndata: ")
+    failed = json.loads(out.split(b"data: ", 1)[1])
+    assert failed["type"] == "response.failed" and failed["response"]["status"] == "failed"
+    assert failed["response"]["error"]["code"] == "invalid_prompt"
+    assert "stream-spend-budget-exceeded" in failed["response"]["error"]["message"]
+
+
+def _spent(sid):
+    return budgets.budget_report([{"scope": "session", "usd": 0.02}], session_id=sid,
+                                 agent="proxy", user="")["used"]
+
+
+@pytest.mark.parametrize("provider,opening,frame", [
+    ("openai", b"", _openai_text_frame),
+    ("anthropic", b'event: message_start\ndata: {"type": "message_start", "message": {"id": "msg_1", '
+                  b'"usage": {"input_tokens": 10, "output_tokens": 1}}}\n\n', _anthropic_text_frame),
+])
+def test_cut_reply_is_recorded_before_the_client_hears_of_it(tmp_path, monkeypatch, provider, opening, frame):
+    ws, sid = _make_ws(tmp_path), "sess-recorded"
+    _write_policy(ws, spend_budgets=[{"scope": "session", "usd": 0.02}])
+    _seed_spend(ws, sid, usd=0.015)
+    at_write, write = [], proxy_mod.ProxyHandler._write_chunk
+
+    def spy(self, data):
+        if b"stream-spend-budget-exceeded" in data:
+            at_write.append(_spent(sid))
+        write(self, data)
+    monkeypatch.setattr(proxy_mod.ProxyHandler, "_write_chunk", spy)
+    _run_relay(Screen(ws, "enforce", sid), provider, "gpt-5-mini", [opening, frame("A" * 160), frame("B" * 160)])
+    # 320 characters = 80 tokens = $0.008 on top of $0.015
+    assert at_write == [pytest.approx(0.023)] and _spent(sid) == pytest.approx(0.023)
+
+
+def test_cut_reply_estimates_the_input_and_charges_once(tmp_path):
+    ws, sid, costs = _make_ws(tmp_path), "sess-input", []
+    _write_policy(ws, spend_budgets=[{"scope": "session", "usd": 0.001}])
+    stream = StreamScreen(Screen(ws, "enforce", sid), "openai", "gpt-5-mini", None)
+    stream.request, stream.on_cost = json.dumps({"messages": [{"content": "q" * 400}]}).encode(), costs.append
+    stream.feed(_openai_text_frame("A" * 80))
+    stream.meter()
+    with sqlite3.connect(store.get_db_path(ws)) as conn:
+        rows = conn.execute("SELECT input_tokens, output_tokens FROM token_usage").fetchall()
+    assert stream.cut_off and rows == [(100, 20)] and len(costs) == 1
+
+
+def test_budget_with_fewest_dollars_left_cuts_first(tmp_path):
+    ws = _make_ws(tmp_path)
+    _write_policy(ws, spend_budgets=[{"scope": "session", "usd": 0.01}, {"scope": "device", "usd": 500}])
+    _seed_spend(ws, "another-session", usd=250)       # device 50% used, this session 0%
+    stream = StreamScreen(Screen(ws, "enforce", "sess-new"), "openai", "gpt-5-mini", None)
+    stream.feed(_openai_text_frame("Q" * 440))
+    assert stream.cut_off
+
+
+@pytest.mark.parametrize("event,chars", [
+    ({"choices": [{"delta": {"reasoning_content": "x" * 50}}]}, 50),
+    ({"choices": [{"delta": {"reasoning": "x" * 50, "reasoning_details": [{"text": "x" * 50}]}}]}, 50),
+    ({"choices": [{"delta": {"refusal": "x" * 50}}]}, 50),
+    ({"type": "response.custom_tool_call_input.delta", "delta": "x" * 50}, 50),
+    ({"type": "response.audio.delta", "delta": "x" * 50}, 0),
+    ({"candidates": [None, {"content": {"parts": [{"text": "x" * 50}, {"inlineData": {"data": "y" * 99}}]}}]}, 50),
+])
+def test_delta_chars_counts_billed_text_only(event, chars):
+    assert proxy_mod._delta_chars(event) == chars

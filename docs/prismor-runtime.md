@@ -348,8 +348,10 @@ Where each check runs:
   A streamed reply is also priced as its output arrives. Once the tightest budget
   is reached, `stream-spend-budget-exceeded` (CRITICAL) ends the stream with an
   error in the provider's format in enforce mode; observe mode records it once
-  and lets the stream finish. The estimate counts output only; the request's
-  input is priced when the stream ends.
+  and lets the stream finish. The running estimate counts output only (4
+  characters per token). A reply that is cut is recorded as spend before the
+  error is sent, with an estimate for the counts the provider had not reported
+  yet, so `spend-budget-exceeded` in enforce mode refuses the retry. Reasoning the provider hides cannot be counted.
 - **Hooks.** They check before each tool call and each prompt. A turn is priced
   only when it ends, so a budget that a turn crosses blocks the next call, not
   the turn itself. Hooks do not see the model on each call, so the model check
