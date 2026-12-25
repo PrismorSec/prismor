@@ -65,6 +65,7 @@ import hashlib
 from collections import OrderedDict
 import hmac
 import json
+import math
 import os
 import posixpath
 import queue
@@ -2552,7 +2553,8 @@ class StreamScreen:
 
     def __init__(self, screen: Screen, provider: str, model: str,
                  subject: Optional[str], session_id: str = "",
-                 spoken: bool = False, thread: str = "") -> None:
+                 spoken: bool = False, thread: str = "",
+                 track_spend: bool = True) -> None:
         self.screen = screen
         self.thread = thread
         # CloudCode's outer fields (traceId, metadata) once a frame showed them.
@@ -2613,6 +2615,137 @@ class StreamScreen:
         self._partial: Dict[Any, _GeminiCall] = {}
         self._whole: List[_GeminiCall] = []
         self._held: List[Tuple[bytes, Dict[str, Any]]] = []
+        self._spend_budgets: Optional[List[Dict[str, Any]]] = None
+        self._spend_error: Optional[str] = None
+        self._spend_base: Optional[Dict[str, Any]] = None
+        self._spend_rate: Optional[float] = None
+        self._spend_chars: int = 0
+        self._spend_checked: bool = False
+        self._budgets_mod: Any = None
+        self._pricing_mod: Any = None
+        self._chars_per_token: int = 4
+        self._responses: bool = False
+        self.cut_off: bool = False
+        if track_spend:
+            self._init_spend()
+
+    def _init_spend(self) -> None:
+        """Snapshot the tightest applicable spend budget at stream start."""
+        try:
+            engine = self.screen._policy()
+        except Exception as exc:
+            if self.screen.mode == "enforce":
+                self._spend_error = f"policy unavailable: {exc}"
+            return
+        if not engine.spend_budgets and not engine.spend_error:
+            return
+        self._spend_budgets = engine.spend_budgets
+        self._spend_error = engine.spend_error
+        if self._spend_error:
+            return
+        try:
+            from prismor.runtime import budgets, pricing
+            from prismor.runtime.token_usage import _CHARS_PER_TOKEN
+            self._budgets_mod = budgets
+            self._pricing_mod = pricing
+            self._chars_per_token = _CHARS_PER_TOKEN
+            self._spend_base = budgets.budget_report(
+                self._spend_budgets,
+                session_id=self.session_id,
+                agent=self.screen.agent_name or PROXY_AGENT,
+                user=_subject_id(self.subject),
+            )
+        except Exception as exc:
+            self._spend_error = f"spend accounting failed: {exc}"
+
+    def _check_spend(self, event: Dict[str, Any]) -> Optional[bytes]:
+        """Price this delta against the snapshotted spend budget. Fail closed."""
+        if self._spend_checked or (not self._spend_budgets and not self._spend_error):
+            return None
+        if self._spend_error:
+            return self._trip_spend({
+                "scope": "session", "seat": self.session_id, "period": None,
+                "limit": 0.0, "used": 0.0, "remaining": 0.0, "error": self._spend_error,
+            })
+        if self._spend_base is None:
+            return None
+        if self._spend_base.get("error"):
+            return self._trip_spend(self._spend_base)
+        chars = _delta_chars(event)
+        if chars <= 0:
+            return None
+        self._spend_chars += chars
+        try:
+            if self._spend_rate is None:
+                rate = self._pricing_mod.price_for(self.model, fetch=False) or self._budgets_mod.UNKNOWN_RATE
+                output_rate = float(rate["output"]) / 1_000_000
+                if not math.isfinite(output_rate) or output_rate < 0:
+                    raise ValueError(f"invalid output price: {rate.get('output')!r}")
+                self._spend_rate = output_rate
+            in_flight = (self._spend_chars / self._chars_per_token) * self._spend_rate
+            base_used = float(self._spend_base["used"])
+            used = base_used + in_flight
+            limit = float(self._spend_base["limit"])
+            if (not (math.isfinite(base_used) and math.isfinite(in_flight)
+                     and math.isfinite(used) and math.isfinite(limit))
+                    or used < 0 or limit < 0):
+                raise ValueError("non-finite or negative spend accounting value")
+            if used < limit:
+                return None
+            report = {
+                **self._spend_base,
+                "used": round(used, 6),
+                "remaining": 0.0,
+                "in_flight": round(in_flight, 6),
+                "tokens": self._spend_chars // self._chars_per_token,
+                "error": None,
+            }
+        except Exception as exc:
+            report = {
+                **self._spend_base,
+                "remaining": 0.0,
+                "error": f"spend accounting failed: {exc}",
+            }
+        return self._trip_spend(report)
+
+    def _trip_spend(self, report: Dict[str, Any]) -> Optional[bytes]:
+        """Evaluate stream-spend-budget-exceeded through the normal pipeline."""
+        self._spend_checked = True
+        gate_event = {
+            "type": "stream_spend_budget",
+            "agent_event": "PostToolUse",
+            "session_id": self.session_id,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "metadata": {"surface": SURFACE_ID, "model": self.model},
+        }
+        try:
+            decision = self.screen.evaluate(
+                gate_event, self.subject, stream_spend=report, rate_accounting=False)
+            self.screen.log(decision, f"llm__{self.provider}__{self.model or 'unknown'}")
+            blocking = self.screen.blocking(decision)
+        except Exception as exc:
+            if self.screen.mode != "enforce":
+                return None
+            blocking = {
+                "ruleId": "stream-spend-budget-exceeded",
+                "reason": f"spend check failed (fail-closed): {exc}",
+            }
+        if blocking is None:
+            return None
+        self.cut_off = True
+        self._pending.clear()
+        self._calls.clear()
+        self._partial.clear()
+        self._whole.clear()
+        self._held.clear()
+        self._holding = False
+        self._carry.buf = ""
+        reason = refusal_reason(blocking, self.spoken)
+        self.blocked.append(reason)
+        sys.stderr.write(f"[prismor-proxy] {reason} (model={self.model})\n")
+        return _sse_error_frame(self.provider, reason,
+                                status=500 if report.get("error") else 403,
+                                responses=self._responses)
 
     def _clean(self, text: str) -> str:
         """Reply text as the client may have it: secrets masked, denied images out."""
@@ -2652,7 +2785,14 @@ class StreamScreen:
 
     def feed(self, chunk: bytes) -> bytes:
         """One SSE frame in, zero-or-more frames out."""
-        return b"".join(self._feed_one(part) for part in _sse_data_frames(chunk))
+        if self.cut_off:
+            return b""
+        out = []
+        for part in _sse_data_frames(chunk):
+            if self.cut_off:
+                break
+            out.append(self._feed_one(part))
+        return b"".join(out)
 
     def _feed_one(self, chunk: bytes) -> bytes:
         try:
@@ -2673,6 +2813,8 @@ class StreamScreen:
         A held tool call was never judged. In enforce mode it is dropped, not
         released: a truncated call is unusable anyway, and releasing it is
         a bypass (cut the stream before the stop frame, skip the policy)."""
+        if self.cut_off:
+            return b""
         text = self._flush_text()
         out, self._pending = b"".join(self._pending), []
         holding, self._holding, self._calls = self._holding, False, {}
@@ -2794,6 +2936,11 @@ class StreamScreen:
             chunk, event = _sse_reframe(chunk, inner), inner
 
         self._capture_usage(event)
+        if str(event.get("type") or "").startswith("response."):
+            self._responses = True
+        cut = self._check_spend(event)
+        if cut is not None:
+            return cut
         if self.strip_usage and event.get("usage") and not event.get("choices"):
             return b""  # usage-only chunk the client never asked for
 
@@ -3035,7 +3182,8 @@ class StreamScreen:
             if child is None:
                 child = self._choices[index] = StreamScreen(
                     self.screen, self.provider, self.model, self.subject,
-                    self.session_id, spoken=self.spoken, thread=self.thread)
+                    self.session_id, spoken=self.spoken, thread=self.thread,
+                    track_spend=False)
                 child._choices = None            # it screens this one choice itself
                 child.fills = self.fills
             seen = len(child.blocked)
@@ -3118,6 +3266,7 @@ class StreamScreen:
         is stripped the way the buffered path strips a whole body).
         """
         etype = event.get("type")
+        self._responses = True
         item = event.get("item") if isinstance(event.get("item"), dict) else {}
         call = _response_item_call(item)
         is_call = call is not None
@@ -3624,6 +3773,73 @@ def _sse_text_frames(provider: str, message: str, index: int = 0) -> bytes:
     payload = {"choices": [{"index": 0, "delta": {"content": message},
                             "finish_reason": "stop"}]}
     return f"data: {json.dumps(payload)}\n\n".encode()
+
+
+def _delta_chars(event: Dict[str, Any]) -> int:
+    """Output characters carried by one streaming SSE event (text + tool deltas)."""
+    total = 0
+    delta = event.get("delta")
+    if isinstance(delta, dict):
+        for key in ("text", "thinking", "partial_json"):
+            val = delta.get(key)
+            if isinstance(val, str):
+                total += len(val)
+    elif isinstance(delta, str) and event.get("type") in (
+        "response.output_text.delta",
+        "response.function_call_arguments.delta",
+        "response.reasoning_text.delta",
+        "response.reasoning_summary_text.delta",
+    ):
+        total += len(delta)
+    for choice in event.get("choices") or ():
+        if not isinstance(choice, dict):
+            continue
+        if isinstance(choice.get("text"), str):
+            total += len(choice["text"])
+        cd = choice.get("delta")
+        if not isinstance(cd, dict):
+            continue
+        if isinstance(cd.get("content"), str):
+            total += len(cd["content"])
+        fc = cd.get("function_call")
+        if isinstance(fc, dict):
+            for key in ("name", "arguments"):
+                if isinstance(fc.get(key), str):
+                    total += len(fc[key])
+        for tc in cd.get("tool_calls") or ():
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            if isinstance(fn, dict):
+                for key in ("name", "arguments"):
+                    if isinstance(fn.get(key), str):
+                        total += len(fn[key])
+            custom = tc.get("custom")
+            if isinstance(custom, dict):
+                for key in ("name", "input"):
+                    if isinstance(custom.get(key), str):
+                        total += len(custom[key])
+    for cand in event.get("candidates") or ():
+        parts = ((cand or {}).get("content") or {}).get("parts") or ()
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            if isinstance(part.get("text"), str):
+                total += len(part["text"])
+            if isinstance(part.get("functionCall"), dict):
+                total += len(json.dumps(part["functionCall"], default=str))
+    return total
+
+
+def _sse_error_frame(provider: str, message: str, status: int = 403,
+                     responses: bool = False) -> bytes:
+    """Terminal SSE error frame reusing ``error_body`` in the provider's dialect."""
+    body = error_body(provider, message, status=status).decode("utf-8")
+    if provider == "anthropic" or responses:
+        return f"event: error\ndata: {body}\n\n".encode("utf-8")
+    if provider == "google":
+        return f"data: {body}\n\n".encode("utf-8")
+    return f"data: {body}\n\ndata: [DONE]\n\n".encode("utf-8")
 
 
 # ── HTTP surface ─────────────────────────────────────────────────────────────
@@ -4562,14 +4778,23 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 converse = normalized_path(self.path).endswith("/converse-stream")
                 for out in (_converse_relay if converse else _eventstream_relay)(stream, resp):
                     self._write_chunk(out)
+                    if stream.cut_off:
+                        self._discard_upstream = True
+                        resp.close()
+                        break
             else:
                 for frame in _sse_frames(resp, head):
                     out = stream.feed(frame)
                     if out:
                         self._write_chunk(out)
-                tail = stream.flush()
-                if tail:
-                    self._write_chunk(tail)
+                    if stream.cut_off:
+                        self._discard_upstream = True
+                        resp.close()
+                        break
+                if not stream.cut_off:
+                    tail = stream.flush()
+                    if tail:
+                        self._write_chunk(tail)
             stream.meter()
         finally:
             try:
@@ -4749,6 +4974,14 @@ def _es_header(name: str, value: str) -> bytes:
 _ES_CHUNK_HEADERS = (_es_header(":event-type", "chunk")
                      + _es_header(":content-type", "application/json")
                      + _es_header(":message-type", "event"))
+_ES_EXCEPTION_HEADERS = (_es_header(":exception-type", "AccessDeniedException")
+                         + _es_header(":content-type", "application/json")
+                         + _es_header(":message-type", "exception"))
+
+
+def _es_exception_frame(message: str) -> bytes:
+    """AWS EventStream exception frame for a mid-stream cutoff."""
+    return _es_encode(_ES_EXCEPTION_HEADERS, json.dumps({"message": message}).encode("utf-8"))
 
 
 def _es_encode(headers: bytes, payload: bytes) -> bytes:
@@ -4887,13 +5120,18 @@ def _converse_relay(stream: "StreamScreen", resp: Any) -> Iterator[bytes]:
             yield (wrap(tail) if tail else b"") + _es_encode(message[0], masked)
             continue
         out = stream.feed(b"data: " + json.dumps(event).encode() + b"\n\n")
+        if stream.cut_off:
+            yield _es_exception_frame(
+                stream.blocked[-1] if stream.blocked else "Blocked by Prismor")
+            break
         if out:
             framed = wrap(out)
             if framed:
                 yield framed
-    tail = stream.flush()
-    if tail:
-        yield wrap(tail)
+    if not stream.cut_off:
+        tail = stream.flush()
+        if tail:
+            yield wrap(tail)
 
 
 def _eventstream_relay(stream: "StreamScreen", resp: Any) -> Iterator[bytes]:
@@ -4951,12 +5189,17 @@ def _eventstream_relay(stream: "StreamScreen", resp: Any) -> Iterator[bytes]:
                 continue
             if event is not None:
                 inner = json.dumps(event).encode()
-        out = wrap(stream.feed(b"data: " + inner + b"\n\n"))
+        out = stream.feed(b"data: " + inner + b"\n\n")
+        if stream.cut_off:
+            yield _es_exception_frame(
+                stream.blocked[-1] if stream.blocked else "Blocked by Prismor")
+            break
         if out:
-            yield out
-    tail = stream.flush()
-    if tail:
-        yield wrap(tail)
+            yield wrap(out)
+    if not stream.cut_off:
+        tail = stream.flush()
+        if tail:
+            yield wrap(tail)
 
 
 def _masking_refusal(exc: MaskingError) -> str:

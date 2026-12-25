@@ -567,6 +567,24 @@ def judged_ahead(engine: PolicyEngine, event: Dict[str, Any], *, agent_name: str
         JUDGED_AHEAD.reset(token)
 
 
+def _format_spend_finding(finding: Dict[str, Any], report: Dict[str, Any],
+                          event_type: str) -> None:
+    """Populate spend metadata and human-readable refusal text on a finding."""
+    finding["spend"] = report
+    if report.get("error"):
+        finding["evidence"] = str(report["error"])
+    elif event_type == "model_policy":
+        finding["evidence"] = f"model {report['model']} {report['reason']}"
+    else:
+        period = f" this {report['period'][:-2].replace('dai', 'day')}" if report.get("period") else ""
+        usd = lambda v: f"${v:.2f}" if v >= 0.01 or v == 0 else f"${v:.4f}"  # noqa: E731
+        finding["evidence"] = (f"{report.get('scope', 'session')} {report.get('seat', '')}: "
+                               f"{usd(report['used'])} of {usd(report['limit'])}{period}")
+    finding["reason"] = f"{finding.get('title') or 'Spend limit'}: {finding['evidence']}"
+    finding["remediation"] = ("Inspect `prismor spend status`; ask the operator to raise the "
+                              "budget or allow the model.")
+
+
 def evaluate_tool_call(
     *,
     event: Dict[str, Any],
@@ -592,6 +610,7 @@ def evaluate_tool_call(
     rate_scope: Optional[ratelimit.Scope] = None,
     mcp_repeat_call: Optional[tuple[str, str, str]] = None,
     mcp_session_tools: Optional[tuple[str, str, set]] = None,
+    stream_spend: Optional[Dict[str, Any]] = None,
     extra_findings: Sequence[Dict[str, Any]] = (),
     mcp_spec: Optional[Any] = None,
     outcome_hint: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
@@ -890,9 +909,20 @@ def evaluate_tool_call(
             seen.add((server, tool))
         event["type"] = "mcp_tools"
         event["content"] = json.dumps(_repeat, sort_keys=True)
+    if stream_spend is not None:
+        event["type"] = "stream_spend_budget"
+        event["content"] = json.dumps(stream_spend, sort_keys=True, default=str)
     try:
-        findings = engine.evaluate(event, _session_seq, session_id=session_id, subject=subject,
-                                   trace=_trace, **({"rate_context": _repeat} if _repeat is not None else {}))
+        findings = engine.evaluate(
+            event, _session_seq, session_id=session_id, subject=subject,
+            trace=_trace,
+            **({"rate_context": stream_spend} if stream_spend is not None
+               else {"rate_context": _repeat} if _repeat is not None else {}),
+        )
+        if stream_spend is not None:
+            for finding in findings:
+                finding["streamSpend"] = True
+                _format_spend_finding(finding, stream_spend, "stream_spend_budget")
         if _repeat is not None:
             for finding in findings:
                 if finding.get("category") == "rate_limit":
@@ -1045,19 +1075,7 @@ def evaluate_tool_call(
                            "content": json.dumps(_report, sort_keys=True, default=str)}
             for _f in engine.evaluate(_gate_event, _session_seq, session_id=session_id,
                                       subject=subject, rate_context=_report, trace=_trace):
-                _f["spend"] = _report
-                if _report.get("error"):
-                    _f["evidence"] = str(_report["error"])
-                elif _gtype == "model_policy":
-                    _f["evidence"] = f"model {_report['model']} {_report['reason']}"
-                else:
-                    _per = f" this {_report['period'][:-2].replace('dai', 'day')}" if _report.get("period") else ""
-                    _usd = lambda v: f"${v:.2f}" if v >= 0.01 or v == 0 else f"${v:.4f}"  # noqa: E731
-                    _f["evidence"] = (f"{_report['scope']} {_report['seat']}: {_usd(_report['used'])} of "
-                                      f"{_usd(_report['limit'])}{_per}")
-                _f["reason"] = f"{_f.get('title') or 'Spend limit'}: {_f['evidence']}"  # proxy refusal text
-                _f["remediation"] = ("Inspect `prismor spend status`; ask the operator to raise the "
-                                     "budget or allow the model.")
+                _format_spend_finding(_f, _report, _gtype)
                 findings.append(_f)
 
     # Allowed MCP servers (mcp_allowlist.py). ``mcp_spec`` is the gateway's own
@@ -1484,7 +1502,7 @@ def evaluate_tool_call(
     # Stateful rate decisions cannot be reconstructed from that history, so
     # preserve them as runtime findings before a proxy rebuilds its snapshot.
     _to_persist = findings if persist else (
-        [f for f in findings if "rateLimit" in f] if record else [])
+        [f for f in findings if "rateLimit" in f or f.get("streamSpend")] if record else [])
     if _to_persist:
         if _budget_allows(1.0):
             try:

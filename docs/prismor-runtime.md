@@ -315,6 +315,8 @@ rules:
     mode: enforce
   - id: spend-budget-unavailable
     mode: enforce
+  - id: stream-spend-budget-exceeded
+    mode: enforce
 ```
 
 Model globs match the model id as sent and its normalized name
@@ -343,6 +345,11 @@ Where each check runs:
 
 - **LLM proxy.** It checks each request before the request goes to the
   provider. In enforce mode the proxy refuses the request (403) with the reason.
+  A streamed reply is also priced as its output arrives. Once the tightest budget
+  is reached, `stream-spend-budget-exceeded` (CRITICAL) ends the stream with an
+  error in the provider's format in enforce mode; observe mode records it once
+  and lets the stream finish. The estimate counts output only; the request's
+  input is priced when the stream ends.
 - **Hooks.** They check before each tool call and each prompt. A turn is priced
   only when it ends, so a budget that a turn crosses blocks the next call, not
   the turn itself. Hooks do not see the model on each call, so the model check
