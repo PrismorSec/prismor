@@ -104,6 +104,11 @@ address, device, user or organization. This is on for everyone and has no
 setting of its own; `prismor deps --offline` and an offline machine make no
 lookup at all.
 
+The malware check on a plain project install (`npm install`, `npm ci`,
+`pip install -r`) is different: it sends the project's full dependency list,
+private package names included, straight to `api.osv.dev`, and Prismor neither
+sees nor counts it. See [Bare installs](#bare-installs-npm-install-npm-ci-pip-install--r).
+
 **Malicious packages block in every mode.** An install that matches the IOC
 list or an OSV/GitHub malware advisory (`MAL-*`, CWE-506 "is malware") is the
 safety floor, like `curl | bash`: the hook blocks it whatever `default_mode`
@@ -173,8 +178,9 @@ same check runs there.
   npm never had that name or that version.
 
 Not checked before install: the dependencies of a package that no lockfile lists
-yet, bun's binary `bun.lockb`, and installs by `uv sync`, `poetry install`,
-`pip install .`, `cargo`, `go`, `bundle install`, `composer install` and `mvn`.
+yet, bun's binary `bun.lockb`, and installs by `uv sync`, `uv pip sync`,
+`poetry install`, `pip install .`, `cargo`, `go`, `bundle install`,
+`composer install` and `mvn`.
 `prismor deps` makes the same malware check over all npm-family lockfiles and
 requirements files in the workspace.
 
