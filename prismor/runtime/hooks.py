@@ -163,6 +163,10 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
             # user's agent can't read leaves that agent with no hooks.
             config_path.chmod(0o644)
         results.append({"agent": current_agent, "configPath": str(config_path)})
+        if current_agent == "antigravity":
+            problem = agy_snap_problem(scope, config_path)
+            if problem and problem[0] == "fail":
+                results[-1]["loadWarning"] = problem[1]
         if current_agent == "codex":
             # Codex only reads [features].hooks from the USER-level config.toml
             # -- verified live: with a project-scoped .codex/config.toml setting
@@ -525,12 +529,75 @@ def _dispatcher_self_test(executable: str, shim: Path) -> Tuple[str, str]:
     return "ok", "imports and synthetic Claude-protocol allow/block verified; client invocation and active policy not verified"
 
 
-def hook_health(workspace: Path, *, self_test: bool = False) -> List[Dict[str, Any]]:
+def _agy_snap() -> Optional[str]:
+    """The snap command `agy` starts, or None when agy is not a snap.
+
+    A snap's command is a link to the snapd launcher (/usr/bin/snap), and the
+    link's name picks the app: agy -> antigravity-cli -> /usr/bin/snap.
+    """
+    path = shutil.which("agy") if os.name == "posix" else None
+    for _ in range(8):
+        if not path or not os.path.islink(path):
+            return None
+        target = os.path.join(os.path.dirname(path), os.readlink(path))
+        if os.path.basename(target) == "snap":
+            return os.path.basename(path)
+        path = target
+    return None
+
+
+# Runs inside the snap, as `sh -c PROBE sh <config> <interpreter> <launcher>`.
+# An empty config means "the global one", under the home folder the snap sees.
+# Only `--version` runs: nothing is screened and no session is recorded.
+_AGY_SNAP_PROBE = (
+    'c=${1:-$HOME/.gemini/config/hooks.json}; '
+    'grep -q hook-dispatch "$c" 2>/dev/null || { echo probe:config; exit 0; }; '
+    '"$2" -I "$3" --version 2>/dev/null | grep -q "^prismor " && echo probe:ok || echo probe:launcher'
+)
+
+
+def agy_snap_problem(scope: str, config: Path) -> Optional[Tuple[str, str]]:
+    """``(state, why)`` when the agy on PATH is a snap that cannot run this hook.
+
+    A confined snap has its own home folder and system files and cannot read
+    hidden folders in the real home, so the hook file or the Python it names can
+    be out of reach. agy 1.5.30 then runs the call and tells nobody (seen live
+    2026-12-24). None when agy is not a snap or the hook starts inside it.
+    """
+    snap = _agy_snap()
+    if not snap:
+        return None
+    try:
+        spec = json.loads(config.read_text(encoding="utf-8"))["prismor"]["PreToolUse"]
+        argv = shlex.split(spec[0]["hooks"][0]["command"])
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        return None  # hook_health reports an unreadable or unusual config itself
+    if len(argv) < 3 or argv[1] != "-I" or Path(argv[2]).name != _SHIM_NAME:
+        return None  # portable or custom launcher: already reported as unverified
+    where = str(config) if scope == "project" else ""  # install calls global "user"
+    probe = " ".join(["sh", "-c"] + [shlex.quote(a) for a in (_AGY_SNAP_PROBE, "sh", where, argv[0], argv[2])])
+    try:
+        out = subprocess.run(["snap", "run", "--shell", snap, "-c", probe], cwd="/", capture_output=True,
+                             text=True, encoding="utf-8", errors="replace", timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    if "probe:ok" in out:
+        return None
+    why = {"probe:config": "it cannot read this hook file",
+           "probe:launcher": "the hook cannot start inside it"}.get(out.strip())
+    if not why:
+        return "warn", f"agy is the confined snap {snap}; could not check whether the hook starts inside it"
+    return "fail", (f"agy is the confined snap {snap} and {why}, so this hook screens nothing and agy runs the calls anyway. "
+                    "Fix: use an agy that is not a snap (https://antigravity.google)")
+
+
+def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool = False) -> List[Dict[str, Any]]:
     """Inspect configured hooks; optionally probe recognized generated shims.
 
     A passing check proves only that a recognized launcher has accessible
     files. Self-tests check imports and dispatcher verdicts in disposable state;
-    neither mode proves that the agent invokes it.
+    neither mode proves that the agent invokes it. ``check_client`` also starts
+    the launcher the way a snap-packaged agy would (about a second; agy only).
     """
     from prismor.runtime.integrations.registry import load_registry
 
@@ -707,6 +774,10 @@ def hook_health(workspace: Path, *, self_test: bool = False) -> List[Dict[str, A
                         row.update(state=state, detail=detail)
                     if state == "fail":
                         break
+            if check_client and entry.id == "antigravity" and row["state"] != "fail":
+                problem = agy_snap_problem(scope, path)
+                if problem:
+                    row.update(state=problem[0], detail=problem[1])
             # Hooks installed before reply capture (#850) miss the reply event,
             # so the trail never shows what the agent said or that a Stop hook
             # sent it back to work. Upgrading the package does not rewrite them.
