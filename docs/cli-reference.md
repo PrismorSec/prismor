@@ -352,7 +352,14 @@ prismor approvals approve 4c3e28 --for 2h   # that exact call, for up to 24h
 prismor approvals deny 4c3e28
 ```
 
-Approving asks for your Prismor password. With none set it refuses; set one with
+Approving first shows what you are about to allow: the agent, the folder, the
+rule that blocked the call, how long the approval lasts, and the whole command
+with secrets masked. It says so when part of the call isn't shown. Then it asks
+for your Prismor password; Ctrl+C leaves the call blocked. `prismor skills
+approve`, `prismor extensions approve` and `prismor memory approve` do the same
+for the files they accept, and stop if a file changed while you were typing.
+
+With no password set, approving refuses; set one with
 `prismor unlock --set-password`.
 
 The approval covers the same agent making the same tool call with the same
@@ -463,7 +470,7 @@ outside all of this, the same as every other Prismor control.
 | `prismor mcp-gateway [serve]` | `--config` (default `~/.prismor/mcp-gateway.json`), `--upstream`, `--server name=<url\|command>`, `--mode <observe\|enforce>` (default observe), `--namespace <plain\|none>`, `--mirror`, `--idle-timeout SECONDS`, `--workspace`, `--session-id`, `--identity-issuer`/`--identity-audience`/`--identity-jwks`/`--identity-mode`/`--identity-user-claim`/`--identity-team-claim`/`--identity-roles-claim` | One stdio MCP server in front of every server in `--config`. Each `tools/call` is policy-evaluated before it is forwarded, and each response is injection-scanned before the model sees it. Tools are namespaced `<server>__<tool>`. `--idle-timeout` stops a stdio server after that many seconds without a call and starts it again on the next one. See [MCP Gateway](mcp-gateway.md#stopping-idle-servers). |
 | `prismor mcp-gateway install` | `--all`, `--mode` (default enforce) | Move this workspace's `.mcp.json` servers behind the gateway (backup kept). The entry it writes pins `--mode enforce` unless you pass `--mode observe`. `--all` migrates every MCP config on the machine (Claude Desktop, Grok Build (Cursor), VS Code, …). `uninstall` restores the backup. |
 | `prismor mcp-gateway <login\|logout> <server>` | `--no-browser`, `--callback-port` | Sign in to, or out of, an upstream MCP server. `prismor mcp-gateway auth` shows sign-in status. |
-| `prismor mcp-gateway tools [server]` | — | Tool definitions held because they changed. `prismor mcp-gateway approve` accepts them. |
+| `prismor mcp-gateway tools [server]` | — | Tool definitions held because they changed. `prismor mcp-gateway approve` shows them, asks for your Prismor password, then accepts them. |
 | `prismor acp -- <agent command…>` | `--mode <enforce\|observe>` (default enforce), `--workspace`, `--no-audit` | Stdio proxy for Agent Client Protocol editors (Zed, JetBrains, CodeCompanion, agent-shell). Put it in front of the agent in the editor's `agent_servers` entry. It screens `terminal/create`, `fs/*` and `session/request_permission` before the editor carries them out, redacts and scans what comes back, resolves `@@SECRET:…@@` placeholders, and turns `step_up` into the editor's own permission prompt. Tools the agent runs in-process are audited after the fact but can only be enforced by its native hooks. See [ACP proxy](acp.md). |
 | `prismor egress migrate` | `--workspace` | Convert a legacy warn-only `settings.egress_allowlist` into an enforceable `settings.egress`. |
 | `prismor egress request <host>` | `--reason` (required), `--workspace` | Enrolled devices: ask your org's admins to allow a host. Lands in the console under Policy → Requests; approving adds it to the egress allowlist of the policy governing your device. See [Network Isolation](network-isolation.md#when-your-agent-is-blocked-request-access). |

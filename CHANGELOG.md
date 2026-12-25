@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+- **Approve commands show what you are approving before they ask for your password.** `prismor approvals approve` prints the agent, folder, rule, how long the approval lasts and the whole command, with secrets masked. `prismor skills approve`, `prismor extensions approve` and `prismor memory` do the same for the files they accept. They stop if a file changed while you were typing. Ctrl+C stops without approving.
+- **`prismor mcp-gateway approve` asks for your Prismor password.** It first prints each tool definition it is about to accept, as `prismor mcp-gateway tools` does, and accepts only those versions. Before, it accepted them without asking. It needs a terminal and a password (`prismor unlock --set-password`), so a script can no longer run it.
+
 ### Fixed
 - **Prismor says when a snap-packaged `agy` can't run its hook.** The community `antigravity-cli` snap can't read `~/.gemini`, `~/.prismor` or the system Python. The hook then never starts, and agy runs every call unscreened without saying so. `prismor install-hooks`, `setup`, `status` and `doctor` now start the hook inside the snap and report a failure; before, they showed the install as fine.
 
