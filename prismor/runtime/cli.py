@@ -1649,8 +1649,11 @@ def _cmd_deps(args: argparse.Namespace, workspace: Path, repo_root: Path, **_: A
     _src_label = {"feed": "advisory feed", "ioc": "IOC list", "osv": "OSV.dev"}
     integrity_issues = result.get("integrity_issues", [])
 
+    for why in result.get("unchecked", []):
+        print(f"  {_color('WARN', _YELLOW)}  not checked for known malware: {why}")
+
     if not feed_matches and not lockfile_issues and not integrity_issues:
-        if not result.get("parse_errors"):
+        if not result.get("parse_errors") and not result.get("unchecked"):
             print(f"  {_color('PASS', _GREEN)}  No known vulnerabilities or lockfile issues found.")
             print()
         raise SystemExit(_deps_exit)

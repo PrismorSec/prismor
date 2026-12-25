@@ -281,13 +281,34 @@ def run_supply(argv: Optional[List[str]] = None) -> None:
             "expected npm, pnpm, yarn, bun, pip, uv, poetry, cargo, go, gem, bundle, composer or mvn "
             "(or `harden`).\n")
         sys.exit(2)
-    # Nothing to check in other commands, a bare manifest install (`npm install`
-    # with no packages) or a tool the project already has: hand off transparently.
-    events = [e for e in map(detect_install, with_inner_commands(argv))
-              if e and e.packages and not runs_project_copy(e, Path.cwd())]
+    # Nothing to check in other commands or a tool the project already has: hand
+    # off transparently. An install also fetches what the manifest and lockfile list.
+    detected = [e for e in map(detect_install, with_inner_commands(argv)) if e]
+    events = [e for e in detected if e.packages and not runs_project_copy(e, Path.cwd())]
     for event in events:
         _check(event)
+    for event in detected:
+        _check_project(event)
     _exec(argv, scored=bool(events))
+
+
+def _check_project(event) -> None:
+    """Exits when the project this installs lists known malware."""
+    from supplychain.manifest import files_for, find_malware
+
+    wanted = files_for(event, Path.cwd())
+    if wanted is None:
+        return
+    report = find_malware(wanted, event.ecosystem, seconds=20)
+    for why in report.unchecked:
+        print(f"  {_c('Warning:', _YELLOW)} not checked for known malware: {why}")
+    if report.malware:
+        for name, version, advisory, source in report.malware:
+            print(f"  {_c('BLOCK', _RED)}  {name}@{version} in {source} is known malware ({advisory})")
+        print(f"\n  {_c('Blocked:', _RED)} remove it from the manifest and the lockfile, then install again.\n")
+        sys.stdout.flush()
+        sys.exit(1)
+    sys.stdout.flush()
 
 
 def _check(event) -> None:

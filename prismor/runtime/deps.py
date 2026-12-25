@@ -1019,6 +1019,40 @@ def check_against_osv(deps: List[Dict[str, str]]) -> List[Dict[str, Any]]:
     return matches
 
 
+def check_for_malware(manifests: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Known malware in every JS lockfile entry, transitive ones included, and in
+    unpinned npm and pip dependencies, which ``check_against_osv`` has no version
+    to ask about. Returns (matches, what could not be checked)."""
+    from supplychain.manifest import Wanted, _read_requirements, find_malware, read_project
+
+    js, py = Wanted(), Wanted()
+    folders = {m["path"].parent for m in manifests if m["ecosystem"] == "npm"}
+    for folder in sorted(folders):
+        found = read_project(folder)
+        js.pins.update(found.pins)
+        js.ranges.update(found.ranges)
+        js.unread += [why for why in found.unread if why not in js.unread]
+    seen: set = set()
+    for m in manifests:
+        if m["ecosystem"] == "pip" and m["path"].suffix == ".txt":
+            _read_requirements(m["path"], py, seen)
+    matches: List[Dict[str, Any]] = []
+    unchecked: List[str] = []
+    for wanted, eco in ((js, "npm"), (py, "pip")):
+        report = find_malware(wanted, eco, seconds=30)
+        unchecked += report.unchecked
+        matches += [{
+            "advisory_id": advisory,
+            "severity": "critical",
+            "title": f"known malware, listed in {source}",
+            "affected": f"{name}@{version}",
+            "action": "Remove this package: it is a known malicious release.",
+            "matched_deps": [{"name": name, "version": version, "ecosystem": eco}],
+            "source": "osv",
+        } for name, version, advisory, source in report.malware]
+    return matches, unchecked
+
+
 def scan_workspace(
     workspace: Path,
     feed: Dict[str, Any],
@@ -1027,7 +1061,7 @@ def scan_workspace(
     """Full workspace dependency scan.
 
     Returns {manifests, dependencies, feed_matches, lockfile_issues,
-    integrity_issues, floating_ranges}. Each feed match carries a ``source``:
+    integrity_issues, floating_ranges, unchecked}. Each feed match carries a ``source``:
     ``feed`` (signed advisory feed), ``ioc`` (bundled IOC list) or ``osv``
     (OSV.dev, only when ``osv=True``; needs the network).
     """
@@ -1068,6 +1102,14 @@ def scan_workspace(
             if key not in _seen:
                 feed_matches.append(m)
                 _seen.add(key)
+    unchecked: List[str] = []
+    if osv:
+        malware, unchecked = check_for_malware(manifests)
+        for m in malware:
+            key = (m["advisory_id"], m["matched_deps"][0]["name"])
+            if key not in _seen:
+                feed_matches.append(m)
+                _seen.add(key)
     lockfile_issues = check_lockfile_presence(workspace)
     integrity_issues = check_lockfile_integrity(workspace)
     floating_ranges = check_floating_ranges(workspace, lockfile_map)
@@ -1080,4 +1122,5 @@ def scan_workspace(
         "integrity_issues": integrity_issues,
         "floating_ranges": floating_ranges,
         "parse_errors": parse_errors,
+        "unchecked": unchecked,
     }
