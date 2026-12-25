@@ -126,7 +126,7 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
         elif current_agent == "codex":
             config = _merge_codex(config, command)
         elif current_agent == "copilot":
-            config = _merge_copilot(config, command)
+            config = _merge_copilot(config, command, policy=system)
         elif current_agent == "grok":
             config = _merge_grok(config, command)
         elif current_agent == "kiro":
@@ -155,6 +155,8 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
 
         if system:
             system_install.mkdir_public(config_path.parent)
+            if current_agent == "copilot" and config_path.is_symlink():
+                config_path.unlink()  # Copilot skips a symlinked policy file
         else:
             config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
@@ -162,6 +164,8 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
             # An MDM shell can run with umask 077, and a managed file the
             # user's agent can't read leaves that agent with no hooks.
             config_path.chmod(0o644)
+            if current_agent == "copilot" and hasattr(os, "geteuid") and os.geteuid() == 0:
+                os.chown(config_path, 0, 0)  # writing over an existing file keeps its owner
         results.append({"agent": current_agent, "configPath": str(config_path)})
         if current_agent == "antigravity":
             problem = agy_snap_problem(scope, config_path)
@@ -591,7 +595,24 @@ def agy_snap_problem(scope: str, config: Path) -> Optional[Tuple[str, str]]:
                     "Fix: use an agy that is not a snap (https://antigravity.google)")
 
 
-def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool = False) -> List[Dict[str, Any]]:
+def _copilot_policy_problem(path: Path) -> Optional[str]:
+    """Why Copilot CLI would skip this policy hook file, or None. On Linux and
+    macOS it wants a regular file owned by root that nobody else can write, and
+    runs every call unscreened otherwise (seen live on Linux, 1.0.129)."""
+    if _IS_WINDOWS:
+        return None
+    if path.is_symlink():
+        return (f"{path} is a symlink, so Copilot CLI skips it and this hook screens nothing. "
+                "Fix: put a regular file there, owned by root with mode 644")
+    st = path.stat()
+    if st.st_uid == _ROOT_UID and not st.st_mode & 0o022:
+        return None
+    return (f"Copilot CLI skips {path}, so this hook screens nothing: root must own the file and nobody "
+            f"else may write it. Fix: sudo chown root '{path}' && sudo chmod 644 '{path}'")
+
+
+def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool = False,
+                scopes: Tuple[str, ...] = ("project", "global")) -> List[Dict[str, Any]]:
     """Inspect configured hooks; optionally probe recognized generated shims.
 
     A passing check proves only that a recognized launcher has accessible
@@ -599,6 +620,7 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
     neither mode proves that the agent invokes it. ``check_client`` also starts
     the launcher the way a snap-packaged agy would (about a second; agy only).
     """
+    from prismor.runtime import system_install
     from prismor.runtime.integrations.registry import load_registry
 
     def commands(value: Any) -> List[str]:
@@ -616,15 +638,26 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
 
     results: List[Dict[str, Any]] = []
     probes: Dict[Tuple[str, str], Tuple[str, str]] = {}
-    for scope in ("project", "global"):
+    for scope in scopes:
         for entry in load_registry():
             if entry.kind != "coding-agent" or entry.id not in _SUPPORTED_AGENTS:
                 continue
-            path = _config_path(entry.id, scope, workspace)
-            if not path.exists():
+            if scope == "system" and entry.id not in SYSTEM_HOOK_PATHS:
                 continue
+            path = _config_path(entry.id, scope, workspace)
             row: Dict[str, Any] = {"agent": entry.id, "scope": scope,
                                    "state": "ok", "mode": None, "configured": False}
+            try:
+                path.stat()  # exists() raises or says False on a locked folder, by Python version
+            except PermissionError:
+                # The agent runs as this user, so it can't read the file either.
+                if scope == "system" and system_install.is_system_managed():
+                    row.update(state="fail", detail=f"{path} cannot be read by this user, so {entry.name} may load no "
+                               f"machine-wide hook. Fix: an admin makes {path.parent} readable by everyone")
+                    results.append(row)
+                continue
+            except OSError:
+                continue
             if entry.id in _PLUGIN_FILE_AGENTS:
                 # A generated plugin module, not a JSON hook config.
                 # Do not execute or claim schema/runtime validation of it.
@@ -657,7 +690,9 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
                 results.append(row)
                 continue
             try:
-                config = json.loads(path.read_text(encoding="utf-8"))
+                text = path.read_text(encoding="utf-8")
+                toml = scope == "system" and entry.id == "codex"  # requirements.toml
+                config = _toml_loads(text) if toml else json.loads(text)
                 if not isinstance(config, dict):
                     raise ValueError("expected an object")
             except (OSError, ValueError):
@@ -686,6 +721,12 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
                 row.update(state="fail", detail=detail)
                 results.append(row)
                 continue
+            if scope == "system" and entry.id == "copilot":
+                problem = _copilot_policy_problem(path)
+                if problem:
+                    row.update(state="fail", detail=problem)
+                    results.append(row)
+                    continue
             managed = _managed_hooks_only(entry.id)
             # With our own machine-wide install in place, that is what is loaded.
             if managed and not (entry.id in SYSTEM_HOOK_PATHS and hook_installed(entry.id, "system", workspace)):
@@ -983,6 +1024,10 @@ def _managed_hooks_only(agent: str) -> Optional[Path]:
             continue
         if isinstance(data, dict) and isinstance(data.get("allowManagedHooksOnly"), bool):
             found = path if data["allowManagedHooksOnly"] else None
+        # Copilot's other way to say it, seen live on 1.0.129.
+        strict = data.get("strictPluginOnlyCustomization") if agent == "copilot" and isinstance(data, dict) else None
+        if strict is True or (isinstance(strict, list) and "hooks" in strict):
+            found = path
     return found
 
 
@@ -1131,7 +1176,9 @@ def uninstall_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str)
             # and any installed by an older build (which used a prismor/runtime/cli.py path).
             marker = "hook-dispatch"
             config, removed = _strip_for_agent(current_agent, config, marker)
-            if removed:
+            if removed and scope == "system" and current_agent == "copilot" and not any(config["hooks"].values()):
+                config_path.unlink()  # our own policy file, with nothing of anyone else's in it
+            elif removed:
                 config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         if scope != "project" and current_agent in ("claude", "codex"):
             from prismor.runtime.enterprise import proxy_route
@@ -1512,6 +1559,7 @@ def _system_hook_paths() -> Dict[str, Path]:
             "claude": pf / "ClaudeCode" / "managed-settings.d" / "50-prismor.json",
             "cursor": pd / "Cursor" / "hooks.json",
             "gemini": pd / "gemini-cli" / "settings.json",
+            "copilot": pd / "GitHub" / "Copilot" / "policy.d" / "50-prismor.json",
             "codex": _codex_windows_requirements(pd),
         }
     if _si.IS_MAC:
@@ -1522,12 +1570,15 @@ def _system_hook_paths() -> Dict[str, Path]:
             "gemini": lib / "GeminiCli" / "settings.json",
             # Codex reads /etc/codex/requirements.toml on every Unix, macOS included.
             "codex": Path("/etc/codex/requirements.toml"),
+            # Copilot too, unlike its managed-settings.json, which is under /Library.
+            "copilot": Path("/etc/github-copilot/policy.d/50-prismor.json"),
         }
     return {
         "claude": Path("/etc/claude-code/managed-settings.d/50-prismor.json"),
         "cursor": Path("/etc/cursor/hooks.json"),
         "gemini": Path("/etc/gemini-cli/settings.json"),
         "codex": Path("/etc/codex/requirements.toml"),
+        "copilot": Path("/etc/github-copilot/policy.d/50-prismor.json"),
     }
 
 
@@ -1839,6 +1890,7 @@ def _dispatcher_command(*, repo_root: Path, workspace: Path, agent: str, mode: s
 # exit code back unchanged. cmd.exe agents keep the plain form: there `;` is
 # not a separator and the suffix would reach argparse.
 _IS_WINDOWS = os.name == "nt"
+_ROOT_UID = 0
 _POWERSHELL_HOOK_AGENTS = frozenset({"codex", "copilot", "gemini"})
 _POWERSHELL_PREFIX = "& "
 _POWERSHELL_SUFFIX = "; exit $LASTEXITCODE"
@@ -2790,8 +2842,13 @@ def _remove_legacy_plugin_registration(agent: str, scope: str, workspace: Path) 
     return removed
 
 
-def _merge_copilot(config: Dict[str, Any], command: str) -> Dict[str, Any]:
+def _merge_copilot(config: Dict[str, Any], command: str, policy: bool = False) -> Dict[str, Any]:
     hooks = dict(config.get("hooks", {}))
+    # A policy file must name the shell. GitHub documents "command" as the
+    # fallback for both, but there Copilot 1.0.129 answers "Neither 'bash' nor
+    # 'powershell' specified" and denies every call. "command" stays, for doctor
+    # and uninstall, which find our entries by it.
+    shell = {"type": "command", "powershell" if _IS_WINDOWS else "bash": command} if policy else {}
     # PascalCase names: Copilot then sends Claude-shaped payloads and honours
     # the flat permissionDecision deny on PreToolUse (verified live, #481).
     # "UserPromptSubmitted" never fires, so drop our entry from older installs.
@@ -2802,7 +2859,7 @@ def _merge_copilot(config: Dict[str, Any], command: str) -> Dict[str, Any]:
     # Stop carries transcript_path (the session's events.jsonl), where replies.py
     # reads the turn's reply; no Copilot hook carries the reply itself.
     for event_name in ["PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"]:
-        hooks[event_name] = _merge_simple_command_entries(hooks.get(event_name, []), command)
+        hooks[event_name] = _merge_simple_command_entries(hooks.get(event_name, []), command, **shell)
     return {**config, "version": config.get("version", 1), "hooks": hooks}
 
 

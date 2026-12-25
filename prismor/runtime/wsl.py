@@ -196,6 +196,7 @@ LINUX_HOOK_FILES = {
     "cursor": "/etc/cursor/hooks.json",
     "gemini": "/etc/gemini-cli/settings.json",
     "codex": "/etc/codex/requirements.toml",
+    "copilot": "/etc/github-copilot/policy.d/50-prismor.json",
 }
 
 
