@@ -3515,7 +3515,7 @@ html[data-theme="dark"]{--ink:var(--sui-fg);--ink-2:var(--sui-fg-muted);--muted:
 .btn-primary,.btn-ok,.prismor-cta-btn,.aui-btn-pri,html[data-theme="dark"] :is(.btn-primary,.prismor-cta-btn),
 .btn-line,.fbtn,.sess-act-btn,.ext-filter,.ext-approve,.upgrade-btn,.theme-toggle,.pg-btn,.view-back,.aui-btn-sec,.ref-cbtn,.btn-ghost,.inline-link-btn{
   display:inline-flex;align-items:center;justify-content:center;gap:6px;height:28px;padding:0 10px;border-radius:6px;font:500 12px/16px var(--font-ui);letter-spacing:0;white-space:nowrap;cursor:pointer;
-  transition:background-color .12s var(--aui-ease),color .12s var(--aui-ease),border-color .12s var(--aui-ease)}
+  transition:background-color .12s var(--aui-ease),color .12s var(--aui-ease),border-color .12s var(--aui-ease),scale var(--press-t)}
 :is(.btn-primary,.btn-ok,.btn-line,.fbtn,.sess-act-btn,.ext-filter,.ext-approve,.upgrade-btn,.pg-btn,.view-back,.btn-ghost,.inline-link-btn)[hidden]{display:none}
 .btn-primary,.btn-ok,.prismor-cta-btn,.aui-btn-pri,html[data-theme="dark"] :is(.btn-primary,.prismor-cta-btn){background:var(--blue);color:var(--blue-fg);border:1px solid transparent;box-shadow:none}
 .btn-primary:hover,.btn-ok:hover,.prismor-cta-btn:hover,.aui-btn-pri:hover,html[data-theme="dark"] .btn-primary:hover{background:var(--blue-hover);box-shadow:none;opacity:1}
@@ -3559,7 +3559,7 @@ html .ov-search input,html .docs-search input{background:none !important;box-sha
 /* ── Switches: blue when on, a ring that holds 3:1 when off ── */
 .gs-sw,html[data-theme="dark"] .gs-sw,.aui-switch,.rule-track{box-sizing:border-box;position:relative;flex:none;width:28px;height:16px;padding:0;border:1px solid var(--edge);border-radius:8px;background:var(--sui-selected);cursor:pointer;transition:background-color .12s}
 .rule-toggle{width:28px;height:16px}.rule-track{display:block}
-.gs-sw::after,.aui-switch i,.rule-track::before,html[data-theme="dark"] .rule-toggle input:checked + .rule-track::before{content:"";position:absolute;top:1px;left:1px;width:12px;height:12px;border-radius:50%;background:#fff;box-shadow:0 1px 1px rgb(0 0 0/.2);transition:transform .12s var(--aui-ease)}
+.gs-sw::after,.aui-switch i,.rule-track::before,html[data-theme="dark"] .rule-toggle input:checked + .rule-track::before{content:"";position:absolute;top:1px;left:1px;width:12px;height:12px;border-radius:50%;background:#fff;box-shadow:0 1px 1px rgb(0 0 0/.2);transition:transform var(--knob-t),translate .1s var(--aui-ease),width .1s var(--aui-ease)}
 .gs-sw:checked,html[data-theme="dark"] .gs-sw:checked,.aui-switch.on,.rule-toggle input:checked + .rule-track{background:var(--blue);border-color:transparent}
 .gs-sw:checked::after,.aui-switch.on i,.rule-toggle input:checked + .rule-track::before{transform:translateX(12px);background:#fff}
 
@@ -3812,6 +3812,49 @@ html .page .sess-act-btn:is(.pause,.resume,.clear):hover{background:var(--sui-ho
 
 /* Scrollbars: a thin thumb, no track */
 *{scrollbar-width:thin;scrollbar-color:var(--sui-border-emph) transparent}
+
+/* ── Touch: small motions that answer a press ──
+   Only what the pointer is on, or what just happened, moves. Lists, cards and numbers never animate in: this page
+   redraws them on a timer, so an entrance would replay. `scale`, `translate` and `rotate` are used on their own
+   because they add to an existing `transform` instead of replacing it. */
+:root{--press-t:0s;--knob-t:.12s var(--aui-ease)}
+@media (prefers-reduced-motion:no-preference){
+  :root{--spring:linear(0,.36 10%,.82 22%,1.06 35%,1.09 43%,1.03 58%,.985 74%,1);--press-t:.32s var(--spring);--knob-t:.32s var(--spring)}
+  /* Buttons dip under the finger and spring back. */
+  :is(.ov-x,.ov-ok,.vault-act,.pg-num,.en-toggle,button.mode-chip,.seg button,.gs-seg button,.tp-btn,.aui-tcg-pill,.ext-view,.page input[type=checkbox]:not([role=switch])){transition:background-color .12s,color .12s,scale var(--press-t)}
+  :is(.btn-primary,.btn-ok,.prismor-cta-btn,.aui-btn-pri,.btn-line,.fbtn,.sess-act-btn,.ext-filter,.ext-approve,.upgrade-btn,.theme-toggle,.pg-btn,.view-back,.aui-btn-sec,.ref-cbtn,.btn-ghost,.inline-link-btn,
+    .ov-x,.ov-ok,.vault-act,.pg-num,.en-toggle,button.mode-chip,.seg button,.gs-seg button,.tp-btn,.aui-tcg-pill,.ext-view):active:not(:disabled){--press-t:.06s ease-out;scale:.95}
+  .page input[type=checkbox]:not([role=switch]):active:not(:disabled){--press-t:.06s ease-out;scale:.8}
+  /* The switch knob squashes toward the side it is about to leave for. */
+  .gs-sw:active:not(:disabled)::after,.aui-switch:active:not(:disabled) i,.rule-toggle:not(.locked):active input:not(:disabled)+.rule-track::before{width:15px !important}
+  .gs-sw:checked:active:not(:disabled)::after,.aui-switch.on:active:not(:disabled) i,.rule-toggle:not(.locked):active input:checked:not(:disabled)+.rule-track::before{translate:-3px 0}
+  /* Sidebar icons lean when you point at them, every other one the other way, and duck when pressed. */
+  .tab-nav .tab-btn .icon,.topbar-brand .topbar-logo{transition:rotate var(--press-t),scale var(--press-t)}
+  @media (hover:hover){   /* a tap leaves :hover on, which would leave the icon tilted */
+    .tab-nav .tab-btn:hover .icon{rotate:-9deg}
+    .tab-nav .tab-btn:nth-of-type(even):hover .icon{rotate:9deg}
+    .topbar-brand:hover .topbar-logo{rotate:14deg}
+  }
+  .tab-nav .tab-btn:active .icon{scale:.78}
+  .topbar-brand:active .topbar-logo{scale:.85}
+  /* Sun and moon roll in on hover, and again when a click swaps them. */
+  .theme-toggle:is(:hover,:focus-visible) .theme-ico{animation:tapRoll .42s var(--spring)}
+  #refreshBtn:disabled .icon{animation:winSpin .7s linear infinite}
+  #prismorToast{animation:tapRise .34s var(--spring)}
+  #prismorToast.err{animation:tapRise .18s var(--aui-ease),tapNo .36s .12s ease-out}
+  .tap-pop{animation:tapPop .34s var(--spring)}
+  /* A flip that redraws its row gets a new switch, already in place: slide the new knob over from the other side. */
+  .tap-slide:not(:checked)+.rule-track::before,.aui-switch.tap-slide:not(.on) i{animation:tapSlideOff var(--knob-t)}
+  .tap-slide:checked+.rule-track::before,.aui-switch.tap-slide.on i{animation:tapSlideOn var(--knob-t)}
+  .tap-nudge{animation:tapNudge .6s ease-out}
+}
+@keyframes tapRoll{from{rotate:-80deg;scale:.6}}
+@keyframes tapRise{from{opacity:0;translate:0 14px}}
+@keyframes tapNo{20%,60%{translate:-5px 0}40%,80%{translate:5px 0}}
+@keyframes tapPop{from{scale:.86}}
+@keyframes tapSlideOn{from{transform:none}}
+@keyframes tapSlideOff{from{transform:translateX(12px)}}
+@keyframes tapNudge{15%,55%{rotate:-4deg}35%,75%{rotate:4deg}}
 
 /* ═══ Responsive (last, so it wins) ═══════════════════════════════════════ */
 html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body a scroll box and the sticky topbar scrolls away */
@@ -6089,7 +6132,7 @@ function devRca(r) {
   if (!h) h = '<div class="empty">Nothing went wrong that the record shows.</div>';
   return {dot: mine || asked || r.loops.length || r.failures ? 'bad' : r.denied || r.reverts.length || r.churn.length ? 'warn' : 'ok', line: line, body: h};
 }
-function devCopy(text, btn) { navigator.clipboard.writeText(text).then(() => { btn.textContent = 'Copied'; setTimeout(() => btn.textContent = 'Copy', 1200); }); }
+function devCopy(text, btn) { navigator.clipboard.writeText(text).then(() => { btn.textContent = 'Copied'; tap(btn, 'tap-pop'); setTimeout(() => btn.textContent = 'Copy', 1200); }); }
 async function loadSessionDev(sessionId) {
   const el = document.getElementById('sessDev');
   el.hidden = true; el.innerHTML = '';
@@ -7275,9 +7318,17 @@ function toast(msg, isErr) {
   if (!t) { t = document.createElement('div'); t.id = 'prismorToast'; document.body.appendChild(t); }
   t.className = isErr ? 'err' : '';
   t.textContent = msg;
+  t.style.display = 'none'; void t.offsetWidth;   // a second toast plays its motion again
   t.style.display = 'block';
   clearTimeout(_toastTimer);
   _toastTimer = setTimeout(() => { t.style.display = 'none'; }, 3200);
+}
+
+// Play a one-shot motion class again, even if it is still on the element.
+function tap(el, cls) {
+  if (!el) return;
+  el.classList.remove(cls); void el.offsetWidth;
+  el.classList.add(cls);
 }
 
 async function refreshDashboard() {
@@ -10519,6 +10570,9 @@ async function agentSet(name, fields) {
       fillPolicyAgents();
       if (_pcAgent === name) renderAgentControls(name);
       if (document.getElementById('page-agent')?.classList.contains('active')) { renderAgentHero(name); renderAgentControls(name); }
+      if (result.enabled === fields.enabled) document.querySelectorAll('.aui-switch').forEach(b => {
+        if ((b.getAttribute('onclick') || '').startsWith("agentToggleBtn('" + safeJsArg(name) + "',")) tap(b, 'tap-slide');
+      });
     }
     if (fields.enabled === false)      toast(name + ' blocked in every project on this computer');
     else if (fields.enabled === true)  toast(name + (result.enabled ? ' unblocked' : ' is still stopped by your organization'), !result.enabled);
@@ -11014,12 +11068,14 @@ const _apprOpen = new Set();   // commands the person expanded; kept across the 
 const _APPR_RANK = {critical: 0, high: 1, medium: 2, low: 3};
 const apprHeld = r => !!(r.waiting_until && r.waiting_until * 1000 > Date.now());
 async function loadApprovals() {
+  const known = new Set(_approvals.map(r => r.id));
   try {
     _approvals = (await apiFetch('/api/approvals')).requests || [];
   } catch (e) { return; }
   const btn = document.getElementById('apprBtn');
   btn.hidden = !_approvals.length;
   btn.textContent = _approvals.length + ' waiting';
+  if (_approvals.some(r => !known.has(r.id))) tap(btn, 'tap-nudge');   // only for a request not seen before
   // Redraw only when something changed, so an open command and the scroll position stay put.
   const sig = _approvals.map(r => r.id + (apprHeld(r) ? '!' : '')).join(',');
   if (sig !== _apprSig && document.getElementById('apprOverlay').classList.contains('open')) renderApprovals();
@@ -11589,6 +11645,7 @@ function renderRules() {
       }
       _rulesState[cb.dataset.rid] = cb.checked;
       renderRules();
+      tap([...list.querySelectorAll('input[data-rid]')].find(x => x.dataset.rid === cb.dataset.rid), 'tap-slide');
     });
   });
   const pw = document.getElementById('floorPw');
@@ -12492,7 +12549,7 @@ function auiWireCodeFades(root) {
 }
 function auiCopyText(text, btn) {
   navigator.clipboard.writeText(String(text || '')).then(() => {
-    if (btn) { const prev = btn.textContent; btn.textContent = 'Copied ✓'; setTimeout(() => { btn.textContent = prev; }, 1400); }
+    if (btn) { const prev = btn.textContent; btn.textContent = 'Copied ✓'; tap(btn, 'tap-pop'); setTimeout(() => { btn.textContent = prev; }, 1400); }
   }, () => toast('Copy failed', true));
 }
 </script>
