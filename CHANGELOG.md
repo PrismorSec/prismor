@@ -9,6 +9,11 @@
 - **Notes and edits that mention Prismor's own commands or files stop less often.** A search for such a name, a commit message, a PR body and a script that only edits a note were refused by the rules that protect Prismor, because the text looked like the act. They pass when nothing in the same call can run or open what the text names. A script that opens a protected file, or a call that runs what it wrote, is still refused.
 - **Words that are only printed or recorded stop fewer calls.** A comment, an `echo` and a commit message were already skipped under a mode. The other rules that read a shell command now skip them too, when nothing in the call can run or read back the text. Rules your organization set do not get this.
 - **Words in a Python script's strings no longer count as commands under a mode.** `python3 check.py` was refused under Development Safe when the script held a word list or a regex with `sudo`. A script that can start a program, or whose output reaches a shell, is judged as before.
+### Added
+- **Cloaked secrets work behind the proxy without hooks.** When an agent behind a local `prismor proxy` is allowed a shell command that names a secret in your vault, the proxy hands it over wrapped in `prismor cloak run`, which fills in the value and masks the output. Before, the shell got the placeholder. The model never sees the wrapper. Claude Code with cloak hooks is left as it was.
+
+### Fixed
+- **`prismor cloak run -- bash -c '...'` passes a secret's value through exactly.** A value holding quotes, a backslash or `$(...)` was read as part of the script.
 
 ## [1.94.8] — 2026-12-24
 

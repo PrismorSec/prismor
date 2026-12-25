@@ -151,6 +151,8 @@ def decloak_exec_wrap(command: str) -> Optional[str]:
     if os.name == "nt" or not placeholder_names(command) or unwrap_decloak_exec(command) != command:
         return None
     from prismor.runtime.egress import _only_prismor_dry_runs
+    if _is_cloak_run_command(command):
+        return None  # fills them itself; a value put in its `bash -c` text would be parsed as shell
     if _only_prismor_dry_runs(command):
         return None  # `prismor check "<cmd>"` judges the placeholder; it needs no value
     return (f"{_DIR_ENV}{shlex.quote(str(secrets_dir()))} {_CMD_ENV}{shlex.quote(command)} "
@@ -964,6 +966,21 @@ def _refusal_help(rule_id: str, argv: List[str], secrets: Dict[str, str]) -> str
         return ""  # the refusal never depends on its help text
 
 
+def _shell_script(argv: List[str]) -> Optional[str]:
+    """The script of a ``bash -c`` call whose placeholders decloak-exec.sh can
+    fill, or None. That resolver reads bash, so a zsh script is left alone."""
+    if (os.name == "nt" or len(argv) not in (3, 4) or os.path.basename(argv[0]) not in ("bash", "sh")
+            or argv[1] not in ("-c", "-lc", "-cl", "-ic") or not placeholder_names(argv[2])
+            or placeholder_names(argv[0]) or placeholder_names("".join(argv[3:]))):
+        return None
+    from prismor.runtime.cloaking import mint
+    # ponytail: the resolver revokes and forgets a minted value before its output
+    # could be masked here, so minted names keep the old path. They are plain tokens.
+    if set(placeholder_names(argv[2])) & mint.stand_ins().keys():
+        return None
+    return argv[2]
+
+
 def run_decloaked_command(argv: Iterable[str]) -> int:
     """Run a command with placeholders resolved locally and output scrubbed."""
     args = list(argv)
@@ -1001,6 +1018,7 @@ def run_decloaked_command(argv: Iterable[str]) -> int:
                          f"{' / '.join(me) or 'this agent'} (Vault in the dashboard)\n")
         return 2
 
+    script = _shell_script(command_args)
     from prismor.runtime.cloaking import bindings
     bound = bindings.load(secrets_dir())
     if bound:
@@ -1009,7 +1027,8 @@ def run_decloaked_command(argv: Iterable[str]) -> int:
             sys.stderr.write("error: prismor cloak run refused: a secret bound to its hosts "
                              "can't go into an environment variable\n")
             return 2
-        why = bindings.check_argv(command_args, bound, {**os.environ, **env_updates})
+        why = (bindings.check_argv(command_args, bound, {**os.environ, **env_updates})
+               if script is None else None)  # decloak-exec.sh checks a script
         if why:
             sys.stderr.write(f"error: prismor cloak run refused: {why}\n")
             return 2
@@ -1031,6 +1050,12 @@ def run_decloaked_command(argv: Iterable[str]) -> int:
                 secrets.update(fresh)
                 resolved_env = {k: decloak_text(v, secrets=secrets) for k, v in env_updates.items()}
                 resolved = [decloak_text(arg, secrets=secrets) for arg in command_args]
+            if script is not None:
+                # Pasted into the script, a value is parsed as shell: `$(...)` in
+                # one ran, and a dropped backslash got past the output masking.
+                resolved_env.update(PRISMOR_CLOAK_CMD=script, PRISMOR_SECRETS_DIR=str(secrets_dir()))
+                resolved = (["bash", str(_DECLOAK_EXEC)] if command_args[1] == "-c" else
+                            [*command_args[:2], f"exec bash {shlex.quote(str(_DECLOAK_EXEC))}"])
             proc = subprocess.run(resolved, capture_output=True, check=False, env={**os.environ, **resolved_env})
     except SourceError as exc:
         sys.stderr.write(f"error: prismor cloak run refused: no credential could be minted: {exc}\n")
