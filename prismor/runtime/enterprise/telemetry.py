@@ -460,10 +460,13 @@ def build_record(
         # which one it is. The launch's own subagent_id is whoever launched it.
         if event.get("type") in ("subagent_spawn", "subagent_stop") and isinstance(event.get("description"), str) and event["description"]:
             detail["description"] = clean(event["description"])[:200]
-        from prismor.runtime.enterprise.capture import started_agent
+        from prismor.runtime.enterprise.capture import peer_session, started_agent
         started = started_agent(event)
         if started:
             detail["started_agent_id"] = started
+        peer = peer_session(event)
+        if peer:
+            detail["peer_session_id"] = peer
         if detail:
             record["detail"] = detail
 

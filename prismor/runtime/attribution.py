@@ -155,7 +155,19 @@ def claude_session_for(app_id: str) -> str:
 
 def app_session(app_id: str) -> Dict[str, str]:
     """``{"session": <Claude session id or "">, "title"}`` of a desktop app id, or ``{}``."""
-    rec = next((r for r in _app_records() if r[0] == app_id), None)
+    root = _app_sessions_root()
+    if root is None or not re.fullmatch(r"local_[\w-]+", app_id):
+        return {}
+    # The record's file is named after its id: read that one, not all of them.
+    rec = None
+    for p in root.glob(f"*/*/{app_id}.json"):
+        try:
+            rec = _app_record_at(str(p), p.stat().st_mtime_ns)
+        except OSError:
+            continue
+        if rec[0] == app_id:
+            break
+        rec = None
     return {"session": rec[1][0] if rec[1] else "", "title": rec[3]} if rec else {}
 
 
