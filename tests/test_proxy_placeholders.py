@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -28,7 +29,8 @@ def vault(monkeypatch, tmp_path):
     monkeypatch.setenv("PRISMOR_HOME", str(home / ".prismor"))
     monkeypatch.delenv("PRISMOR_SECRETS_DIR", raising=False)
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    monkeypatch.setattr(pp.shutil, "which", lambda _name: "/usr/bin/prismor")
+    # Only in this module: the tests below ask the real which() for their shell.
+    monkeypatch.setattr(pp, "shutil", SimpleNamespace(which=lambda _name: "/usr/bin/prismor"))
     return secrets
 
 
