@@ -6484,7 +6484,7 @@ def _run_doctor(workspace: Path, as_json: bool = False, self_test: bool = False)
                 else "Claude Code applies this over your own hooks and base URL"
                      + (", and Copilot CLI runs no hooks either" if _bypass.endswith("disableAllHooks") else ""))
             + "; only managed settings outrank it (docs/system-install.md)")
-    hook_checks = hook_health(workspace, self_test=self_test)
+    hook_checks = hook_health(workspace, self_test=self_test, check_client=True)
     for check in hook_checks:
         if check["configured"]:
             _hooked[check["scope"]].append(check["agent"])
@@ -6873,7 +6873,7 @@ def _print_status_overview(workspace: Path) -> None:
     from prismor.runtime.hooks import hook_health
     hooks_by_scope: Dict[str, List[str]] = {"project": [], "global": []}
     modes_by_scope: Dict[str, Optional[str]] = {"project": None, "global": None}
-    hook_checks = hook_health(workspace)
+    hook_checks = hook_health(workspace, check_client=True)
     for check in hook_checks:
         if check["configured"]:
             scope_name = check["scope"]

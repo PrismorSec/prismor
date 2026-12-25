@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Fixed
+- **Prismor says when a snap-packaged `agy` can't run its hook.** The community `antigravity-cli` snap can't read `~/.gemini`, `~/.prismor` or the system Python. The hook then never starts, and agy runs every call unscreened without saying so. `prismor install-hooks`, `setup`, `status` and `doctor` now start the hook inside the snap and report a failure; before, they showed the install as fine.
+
 ## [1.94.7] — 2026-12-24
 
 ### Security
