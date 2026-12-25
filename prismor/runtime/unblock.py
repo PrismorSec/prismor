@@ -163,9 +163,16 @@ def _other_window_note(rule_id: str, finding: Dict[str, Any],
             return []
     except Exception:
         return []
+    from prismor.runtime.unlock_scope import UNPLACED
+    if unlock_workspace == UNPLACED:
+        return [
+            f"An unlock window is open, but it covers {grant.get('workspace')} only, and Prismor "
+            "cannot tell from this command whose settings it changes. Agent: edit the file "
+            "directly, or name it by its full path.",
+        ]
     return [
         f"An unlock window is open, but it covers {grant.get('workspace')} and this call "
-        f"is in {unlock_workspace}. Agent: do not change folder to use it; tell the user. "
+        f"changes {unlock_workspace}. Agent: do not work around it; tell the user. "
         f"If they want this folder unlocked, they run  prismor unlock  from {unlock_workspace}.",
     ]
 

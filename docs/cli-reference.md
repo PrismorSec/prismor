@@ -372,8 +372,8 @@ lapses after 30 minutes if nothing uses it. `approve` tells you whether the
 agent is still waiting (it carries on by itself) or you have to go back and tell
 it to retry. Set `PRISMOR_APPROVAL_WAIT=30` to make Claude Code and Codex hold
 the blocked call open for that many seconds (at most 45, which keeps it under
-the hook timeout). Approving inside that window lets the original call run,
-with no retry. Not offered for self-protection rules or on org-managed
+the hook timeout). That wait does not count against the hook's own 8-second
+limit. Approving inside that window lets the original call run, with no retry. Not offered for self-protection rules or on org-managed
 workspaces. `approve` needs a terminal, so an agent cannot approve its own
 call, even inside an unlock window.
 
@@ -429,7 +429,17 @@ Then ask the agent for what you want ("block curl to anything but our API",
 `.prismor/policy.yaml`, run `prismor policy init` to scaffold one, and run
 `prismor allow`. Every change is logged. It still cannot relax the
 self-protection rules, read or change the unlock password, or extend its own
-window. `prismor lock` closes the window early; `prismor unlock --status` shows
+window.
+
+The window covers the folder you ran `prismor unlock` in, and nothing else. An
+agent working there cannot use it to change another project's settings or the
+user-wide ones (`~/.prismor/policy.yaml`, `~/.claude/settings.json`), or to pause
+or remove Prismor. To let an agent do those, open the window from your home
+folder: `cd ~ && prismor unlock`.
+If Prismor can't tell which folder a command would change (a path held in a
+variable, a script), it stays blocked and the message says so.
+
+`prismor lock` closes the window early; `prismor unlock --status` shows
 how long is left. Check the result with `prismor policy show`.
 
 An unhooked agent — one running through a framework Prismor does not see — is

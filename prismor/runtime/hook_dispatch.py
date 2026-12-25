@@ -616,8 +616,9 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
     # to the repo the agent is actually running in (payload cwd → git root),
     # not to whichever directory `setup --scope global` happened to run
     # from. An explicit --workspace / PRISMOR_WORKSPACE still wins.
-    # An unlock window is scoped to a folder, so it must be read with the
-    # same resolver `prismor unlock` used to name it, not the git root.
+    # An unlock window is scoped to a folder. This is the one the agent is in,
+    # read with the same resolver `prismor unlock` used to name it, not the git
+    # root; `_window_ws` below turns it into the folder a call would change.
     _unlock_ws = workspace
     if not ws_value:
         _cwd = (payload.get("cwd") or payload.get("workspace")
@@ -1039,14 +1040,23 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
     _hook_claimed = _claim_hook_call(payload, args.agent)
     _record_call = _hook_claimed and not _first_run_recorded(payload, args.agent)
 
+    from prismor.runtime import hook_caps
+    _ask_skipped = args.agent == "claude" and hook_caps.claude_skips_ask(payload, event)
+
     def _can_ask() -> bool:
         """Whether this hook can put a step-up to the person in the agent's own dialog."""
         if args.agent == "antigravity":
             from prismor.runtime.agy_run import unattended
             return not unattended()
-        return not (args.agent == "claude" and payload.get("agent_id")) and (
+        return not (args.agent == "claude" and (payload.get("agent_id") or _ask_skipped)) and (
             args.agent in ("claude", "qwen", "copilot")
             or (args.agent == "cursor" and _agent_event in _CURSOR_ASK_EVENTS))
+
+    def _window_ws(_blocked: Dict[str, Any]) -> Path:
+        from prismor.runtime import policy_engine, unlock_scope
+        if str(_blocked.get("ruleId") or "") not in policy_engine._SELF_PROTECTION_RULE_IDS:
+            return _unlock_ws
+        return unlock_scope.window_folder(event, _blocked, payload.get("cwd"), _unlock_ws)
 
     def _outcome_hint(_blocked: Dict[str, Any]) -> Dict[str, Any]:
         return _hook_trace.predict(
@@ -1054,7 +1064,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             dry_run=args.mode == "observe" and os.environ.get("PRISMOR_LOCAL_DRY_RUN", "").lower() in {"1", "true", "yes", "on"},
             can_ask=_can_ask(),
             can_rewrite=_hook_caps.supports_rewrite(args.agent, payload) and _hook_event == "PreToolUse",
-            unlock_workspace=_unlock_ws,
+            unlock_workspace=_window_ws(_blocked),
             approval=lambda: _hook_trace.local_approval(
                 _blocked, agent=args.agent, workspace=workspace, payload=payload, event=event,
                 hook_event=str(_hook_event or ""), pinned=bool(getattr(args, "workspace", None)),
@@ -1356,9 +1366,10 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             if (_rid in _SELF_PROTECTION_RULE_IDS
                     and _unlock.may_lift(_rid, str(event.get("command") or ""), str(event.get("path") or ""),
                                      str(blocking.get("evidence") or ""))):
-                if _unlock.is_open(_unlock_ws):
+                _changes = _window_ws(blocking)
+                if _unlock.is_open(_changes):
                     _lift = "unlock_window"
-                    _why = f"inside unlock window ({_unlock.remaining_seconds(_unlock_ws)}s left)"
+                    _why = f"inside unlock window ({_unlock.remaining_seconds(_changes)}s left)"
                 elif _sp_pause.lifts_self_edit(_pstate):
                     _lift = "hard_pause"
                     _why = "during `prismor pause --hard`"
@@ -1461,7 +1472,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS as _SP_IDS
             from prismor.runtime.enterprise import workspace_scope as _ws_scope
             _v0 = _verdict_of(blocking)
-            _inline_ask = _v0 == "step_up" and not payload.get("agent_id") and (
+            _inline_ask = _v0 == "step_up" and not payload.get("agent_id") and not _ask_skipped and (
                 args.agent in ("claude", "qwen", "muse", "copilot", "antigravity")
                 or (args.agent == "cursor" and _agent_event in _CURSOR_ASK_EVENTS))
             from prismor.runtime import approvals_local as _appr
@@ -1499,7 +1510,9 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                                      f"{blocking.get('title')} - {_appr_cmd}")
                         sys.stderr.write(
                             f"[prismor] waiting {_wait}s for approval: {_appr_cmd}\n")
-                        if _appr.wait(_approval_req["id"], _wait, _call_id, hook_scope=_hook_appr_scope):
+                        with _hook_failclosed.person_wait(_wait):
+                            _said_yes = _appr.wait(_approval_req["id"], _wait, _call_id, hook_scope=_hook_appr_scope)
+                        if _said_yes:
                             _granted = _approval_req
                             _approval_req = None
                             _note_outcome("approved", "user", "local_approval", blocking.get("ruleId"))
@@ -1581,7 +1594,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                 session_id=normalized["sessionId"],
                 org_managed=_scope.is_managed(workspace),
                 enrolled=_identity.is_enrolled(),
-                unlock_workspace=_unlock_ws,
+                unlock_workspace=_window_ws(blocking),
                 request=_approval_req,
             )
         except Exception:
@@ -1659,12 +1672,14 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             # `prismor approvals approve <id>` command) so the human can approve
             # it once and let the subagent or main agent retry — or hold open
             # inline via PRISMOR_SUBAGENT_APPROVAL_WAIT.
-            if payload.get("agent_id"):
+            if payload.get("agent_id") or _ask_skipped:
                 _sub_reason = (
-                    "Prismor: this needs the user's OK, and a subagent cannot show an "
-                    "inline approval prompt. Report back to the main agent so the user "
-                    "can approve it once (then retry this exact call) or run it in the "
-                    "main conversation.\n\n"
+                    ("Prismor: this needs the user's OK, and a subagent cannot show an "
+                     "inline approval prompt. Report back to the main agent so the user "
+                     "can approve it once (then retry this exact call) or run it in the "
+                     "main conversation.\n\n" if payload.get("agent_id") else
+                     "Prismor: this needs the user's OK, and Claude Code may not show the "
+                     "question for this file while permission prompts are off. Tell the user.\n\n")
                     + reason
                     + (f"\n\n{unblock_text}" if unblock_text else "")
                 )
