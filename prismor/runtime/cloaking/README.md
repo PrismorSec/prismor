@@ -234,6 +234,8 @@ string — in Python, `"@@" + "SECRET:" + name + "@@"` never reaches the hook.
 
 The original prompt was *not* transmitted to the upstream API. Image attachments on the blocked prompt are not carried over — re-attach them on the follow-up.
 
+In other agents whose hooks report prompts, `hook-dispatch` does the same check: the shapes of common keys, and every value already in the vault. Codex, Gemini and Qwen stop the prompt this way in enforce mode; Antigravity stops the whole conversation.
+
 **Bypass:** prefix any prompt with `!!allow ` to skip detection for a single message (useful when you are deliberately discussing a secret format in prose).
 
 ---

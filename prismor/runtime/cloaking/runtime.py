@@ -1137,6 +1137,22 @@ def auto_cloak_prompt_with_sanitized(prompt: str) -> Tuple[List[str], str]:
     if not prompt or prompt.lstrip().startswith("!!allow "):
         return [], prompt
 
+    # A value already in the vault, typed as is. The patterns only know the shapes
+    # of common keys; a registered database password has none (userprompt-guard.sh
+    # does the same for Claude Code). Longest first, so a value inside another
+    # one does not break it up, and never inside a placeholder.
+    names: List[str] = []
+    existing = _read_secret_map()
+    for name, value in sorted(existing.items(), key=lambda item: len(item[1]), reverse=True):
+        value = value.strip()
+        if not is_scrubbable_secret(value) or value not in prompt:
+            continue
+        parts = re.split(f"({_PLACEHOLDER_SPAN_RE.pattern})", prompt)
+        if any(value in part for part in parts[::2]):
+            names.append(name)
+            prompt = "".join(part if i % 2 else part.replace(value, f"@@SECRET:{name}@@")
+                             for i, part in enumerate(parts))
+
     placeholder_spans = [m.span() for m in _PLACEHOLDER_SPAN_RE.finditer(prompt)]
 
     def _in_placeholder(start: int, end: int) -> bool:
@@ -1158,12 +1174,10 @@ def auto_cloak_prompt_with_sanitized(prompt: str) -> Tuple[List[str], str]:
             continue
 
     if not found_values:
-        return [], prompt
+        return names, prompt
 
-    existing = _read_secret_map()
     by_value = {v.strip(): k for k, v in existing.items() if v.strip()}
 
-    names: List[str] = []
     val_to_name: List[Tuple[str, str]] = []
     for val in found_values:
         name = by_value.get(val)

@@ -274,6 +274,13 @@ def _shown_evidence(finding: Dict[str, Any]) -> str:
     return str(finding["evidence"])
 
 
+def _matched_line(finding: Dict[str, Any], event: Dict[str, Any]) -> str:
+    """Names the words that set the rule off, when they are only part of the command."""
+    from prismor.runtime.unblock import matched_text
+    text = matched_text(finding, str(event.get("command") or "") if event.get("type") == "shell" else "")
+    return f"\nMatched: {text}" if text else ""
+
+
 _HOOK_CLAIM_WINDOW_S = 30
 
 
@@ -520,9 +527,12 @@ def _auto_cloak_prompt_turn(
                 f"Prismor auto-cloaked secret(s) in your prompt as {placeholders} so the "
                 "raw value never reached the model. Your sanitized prompt is stashed — "
                 "reply 'go' (or any follow-up) to continue with the cloaked prompt. "
-                "Attach any images again; they were dropped."
+                "Attach any images again; they were dropped. "
+                "To send a prompt unchecked, start it with '!!allow '."
             ),
         }
+        if agent == "claude":  # it repeats a blocked prompt under the reason, secret included
+            block_json["hookSpecificOutput"] = {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True}
         return "", "", block_json
 
     agent_ctx = (
@@ -588,8 +598,8 @@ def _antigravity_turn(args: Any, payload: Dict[str, Any], workspace: Path, event
             stopped.write_text(
                 "Prismor stopped this prompt before the model saw it: it contains a raw secret, now saved as "
                 f"{marks}. This conversation keeps the original text and would send it with your next message, so it "
-                "stays stopped. Start a new conversation and write the placeholder instead. agy's own files still "
-                "hold the raw value.", encoding="utf-8")
+                "stays stopped. Start a new conversation and write the placeholder instead. If it is not a secret, "
+                "start that prompt with '!!allow ' to send it unchecked. agy's own files still hold the raw value.", encoding="utf-8")
         if may_stop and stopped.exists():
             return {"injectSteps": [{"errorMessage": {"userMessage": stopped.read_text(encoding="utf-8")}}],
                     "terminationBehavior": "terminate"}
@@ -1644,8 +1654,9 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             # — is keyed on. Without it here the human has to go hunting at
             # exactly the moment they need it.
             reason += f" (rule: {blocking['ruleId']})"
+        _matched = _matched_line(blocking, event)
         if _shown_evidence(blocking):
-            reason += f"\n{_shown_evidence(blocking)}"
+            reason += f"\n{_shown_evidence(blocking)}{_matched}"
         if blocking.get("remediation"):
             reason += f"\nRecommended fix: {blocking['remediation']}"
         if blocking.get("guidance"):
@@ -1668,19 +1679,11 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                 request=_approval_req,
             )
         except Exception:
-            pass  # best-effort — a block must never depend on its own help text
-        if _approval_req is not None:
-            # Narrowest way out first: this call, once. Addressed to the
-            # agent too, since it is the one that has to relay it and retry.
-            from prismor.runtime import approvals_local as _appr_fmt
-            unblock_text = (
-                f"To run just this once, the user approves it in their own terminal:\n"
-                f"  {_appr_fmt.approve_command(_approval_req['id'])}\n"
-                f"(add --for 1h to let this same call run again for an hour)\n"
-                "Agent: ask the user to run that, wait for them to say it is done, then retry "
-                "this exact call once. Do not try a different way around the block."
-                + (f"\n\n{unblock_text}" if unblock_text else "")
-            )
+            # Best-effort: a block must never depend on its own help text. The
+            # approval is already open, so still say how to give it.
+            if _approval_req is not None:
+                unblock_text = "\n".join(_unblock.approve_lines(_approval_req) + [_unblock.RETRY_ONCE])
+        _pnote = ""
         if _pstate is not None:
             # Only a floor rule or a switched-off agent reaches here while
             # paused. unblock_text is the one part every agent's block message
@@ -1709,6 +1712,21 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                           "`prismor pause --hard` and the unlock password.")
             unblock_text = (_pnote
                             + (f"\n\n{unblock_text}" if unblock_text else ""))
+        # An approval dialog is answered with yes or no, so it gets the reason and
+        # the command, not the ways around a block.
+        ask_reason = reason
+        _asked = str(event.get("command") or "") if event.get("type") == "shell" else ""
+        if _asked and _asked.strip() != _shown_evidence(blocking).strip():
+            from prismor.runtime.cloaking.runtime import scrub_text as _scrub_ask
+            from prismor.runtime.store import mask_secret_patterns as _mask_ask
+            _masked = _mask_ask(_scrub_ask(_asked))
+            ask_reason += "\nCommand: " + (_masked if len(_masked) <= 1000 else _masked[:1000] + "... (cut)")
+        if args.agent == "claude" and _asked:
+            # The cloak hook runs next to this one and rewrites the command, and
+            # Claude Code shows the rewritten one in the dialog.
+            ask_reason += ("\nIf the box shows a longer command with __prismor_cmd in it, that is this same "
+                           "command inside the wrapper that masks secrets in its output.")
+        ask_reason = safe_text(ask_reason + (f"\n\n{_pnote}" if _pnote else ""))
         if unblock_text:
             reason += f"\n\n{unblock_text}"
         # The host shows this to the human: no raw ESC/bidi from tool input.
@@ -1751,7 +1769,6 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                      "Prismor: this needs the user's OK, and Claude Code may not show the "
                      "question for this file while permission prompts are off. Tell the user.\n\n")
                     + reason
-                    + (f"\n\n{unblock_text}" if unblock_text else "")
                 )
                 if args.agent in ("claude", "qwen", "muse"):
                     sys.stdout.write(json.dumps({
@@ -1784,12 +1801,12 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
                         "permissionDecision": "ask",
-                        "permissionDecisionReason": reason,
+                        "permissionDecisionReason": ask_reason,
                     }
                 }) + "\n")
                 return
             if args.agent == "copilot":
-                sys.stdout.write(_hook_failclosed.copilot_decision("ask", reason))
+                sys.stdout.write(_hook_failclosed.copilot_decision("ask", ask_reason))
                 return
             if args.agent == "antigravity":
                 # force_ask ignores Antigravity's "Always Allow" cache, so a
@@ -1801,7 +1818,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                         "Prismor: this needs the user's OK, and an unattended agy run "
                         "cannot ask for it. Report back to the user.\n\n" + reason)}) + "\n")
                     return
-                sys.stdout.write(json.dumps({"decision": "force_ask", "reason": reason}) + "\n")
+                sys.stdout.write(json.dumps({"decision": "force_ask", "reason": ask_reason}) + "\n")
                 return
             if args.agent == "cursor":
                 if _agent_event in _CURSOR_ASK_EVENTS:
@@ -1809,7 +1826,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                     sys.stdout.write(json.dumps(_cursor_decision(
                         _agent_event, "ask",
                         "Prismor requires approval for this action: " + _block_header(blocking).strip(),
-                        reason,
+                        ask_reason,
                     )) + "\n")
                     return
                 # beforeReadFile / preToolUse / beforeSubmitPrompt cannot ask: fail closed.
@@ -1870,7 +1887,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                 _note_outcome("blocked", "policy", "rewrite_failed", blocking.get("ruleId"))
             _mod_reason = f"Prismor could not safely modify this action (blocked): {reason}"
             if args.agent == "antigravity":
-                _ag_reason = _block_header(blocking)
+                _ag_reason = _block_header(blocking).rstrip("\n") + _matched + "\n"
                 if blocking.get("remediation"):
                     _ag_reason += f"Recommended fix: {blocking['remediation']}\n"
                 if blocking.get("guidance"):
@@ -1927,7 +1944,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             elif args.agent == "antigravity":
                 # Antigravity reads {"decision": "deny", "reason"} from stdout
                 # and shows the reason to the model (verified live, 2.19.1).
-                _ag_reason = _block_header(blocking)
+                _ag_reason = _block_header(blocking).rstrip("\n") + _matched + "\n"
                 if blocking.get("remediation"):
                     _ag_reason += f"Recommended fix: {blocking['remediation']}\n"
                 if blocking.get("guidance"):
@@ -1964,7 +1981,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                     }) + "\n")
                 sys.stderr.write(_block_header(blocking))
                 if blocking.get("evidence"):
-                    sys.stderr.write(f"{safe_text(blocking['evidence'])}\n")
+                    sys.stderr.write(safe_text(str(blocking["evidence"]) + _matched) + "\n")
                 if blocking.get("remediation"):
                     sys.stderr.write(f"Recommended fix: {safe_text(blocking['remediation'])}\n")
                 if blocking.get("guidance"):

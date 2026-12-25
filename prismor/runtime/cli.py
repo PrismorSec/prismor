@@ -1043,6 +1043,11 @@ def _cmd_approvals(args: argparse.Namespace, **_: Any) -> Any:
     raise SystemExit(_approvals_cmd(args))
 
 
+def _local_time(ts: Any) -> str:
+    """`Fri 25 Dec 05:15 IST`: a bare 05:15 does not say which day, or whose clock."""
+    return datetime.fromtimestamp(float(ts)).astimezone().strftime("%a %d %b %H:%M %Z")
+
+
 def _cmd_pause(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     from prismor.runtime import pause as _pause
     _floor = bool(getattr(args, "hard", False))
@@ -1092,13 +1097,12 @@ def _cmd_pause(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     if _floor:
         print(f"  {_color(_pause.hard_note(_pause.active_state()), _YELLOW)}")
         if rec.get("floor_until") and rec.get("floor_until") != rec.get("until"):
-            _fu = datetime.fromtimestamp(float(rec["floor_until"])).strftime("%H:%M")
+            _fu = _local_time(rec["floor_until"])
             print(f"  {_color('Floor rules come back at ' + _fu + ' (24h at most); the pause itself stays.', _DIM)}")
     else:
         print(f"  {_pause.FLOOR_NOTE} To lift them too: prismor pause --hard")
     if rec.get("until"):
-        until_local = datetime.fromtimestamp(float(rec["until"])).strftime("%H:%M")
-        print(f"  {_color('Auto-resumes at ' + until_local, _DIM)}" + (f" (in {raw_duration})." if raw_duration else " (24h)."))
+        print(f"  {_color('Auto-resumes at ' + _local_time(rec['until']), _DIM)}" + (f" (in {raw_duration})." if raw_duration else " (24h)."))
     else:
         print(f"  {_color('Stays paused until you run', _DIM)} prismor resume.")
     print(f"  {_color('Resume anytime:', _GREEN)} prismor resume")
@@ -2977,14 +2981,19 @@ def _cmd_cloak(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
                 raise SystemExit(1)
             print(f"Imported {len(created)} secret(s) from {args.env_file}:")
             print()
+            from prismor.runtime.cloaking.runtime import is_scrubbable_secret
+            config: list = []
             for entry in created:
                 placeholder = f"@@SECRET:{entry['name']}@@"
                 print(f"  {_color(placeholder, _CYAN)} ({entry['bytes']} bytes)")
                 try:
-                    _warn_unscrubbable(entry["name"], Path(entry["path"]).read_text(encoding="utf-8"))
+                    if not is_scrubbable_secret(Path(entry["path"]).read_text(encoding="utf-8")):
+                        config.append(entry["name"])
                 except OSError:
                     pass
             print()
+            if config:
+                print(f"Not masked in output, they look like settings or are too short: {', '.join(config)}")
             if skipped:
                 print(f"Skipped {len(skipped)} entry(ies) with an empty value: {', '.join(skipped)}")
             print("The model can now reference these values by placeholder name.")
@@ -7010,7 +7019,7 @@ def _print_status_overview(workspace: Path) -> None:
             cloak_state = "installed for Claude Code" + ("" if _cl_scopes == ["project"] else
                                          " (global)" if _cl_scopes == ["user"] else " (project + global)")
         else:
-            cloak_state = "not installed for Claude Code"
+            cloak_state = "not installed (these hooks are for Claude Code)"
         cloak_secret_count = len(list_secrets())
     except Exception:
         cloak_state = "not installed"
@@ -7531,6 +7540,13 @@ def _approvals_cmd(args: Any) -> int:
             print(mark("err", f"--for is at most {_appr.MAX_GRANT // 3600}h.", sys.stderr), file=sys.stderr)
             return 2
     if args.action == "approve":
+        # Without a password this command can't go on, and on a machine whose
+        # account has none either, one can't be set. Name the way that works.
+        from prismor.runtime import unlock as _unlock
+        saved = None if _unlock.is_configured() else _appr.saved_command(args.id)
+        if saved:
+            print("To let this exact command run for 30 minutes without a password:\n  "
+                  f"{_appr.allow_command(saved['rule'], args.id)} --expires 30m --yes\n", file=sys.stderr)
         # Still holds inside an unlock window, where the self-edit rule is lifted.
         _confirm_person(f"prismor approvals approve {args.id}", "approve a blocked call",
                         show=lambda: _approval_shown(args.id, for_s))
