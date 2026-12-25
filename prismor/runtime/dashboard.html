@@ -1404,6 +1404,7 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .flow-head-title { font-size:12px; font-weight: 600; color:var(--gray-800); }
   /* ── Session tree: turns -> lanes -> events ── */
   .tree-toolbar { display:flex; gap:6px; align-items:center; }
+  .tree-toolbar[hidden] { display:none; }
   .tree-btn { font-size: 12px; font-weight:600; color:var(--gray-700); background:var(--surface);
     border:1px solid var(--gray-300); border-radius:6px; padding:4px 9px; cursor:pointer; }
   .tree-btn:hover { background:var(--gray-50); }
@@ -1446,6 +1447,108 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .sa-calls.hidden { display:none; }
   .sa-minor { margin:-4px 8px 10px 30px; } .sa-minor-calls { margin:0 8px 10px 30px; }
   .sa-calls { border-top:1px solid var(--gray-100); padding-top:4px; }
+  /* Agent map: who started whom, left to right, and what they said below. */
+  .am { flex:none; container-type:inline-size; margin-bottom:8px; background:var(--surface); border:1px solid var(--gray-200); border-radius:8px; overflow:hidden; }
+  .am[hidden] { display:none; }
+  .am-head { display:flex; flex-wrap:wrap; gap:4px 14px; padding:9px 14px; font-size:12px; color:var(--gray-600); cursor:pointer; list-style:none; }
+  .am-head::-webkit-details-marker { display:none; }
+  .am-head:focus-visible { outline:2px solid var(--blue); outline-offset:-2px; border-radius:8px; }
+  .am-fold[open] > .am-head { border-bottom:1px solid var(--gray-200); }
+  .am-fold:not([open]) .am-hint { display:none; }
+  .am-head b { color:var(--gray-900); font-weight:600; }
+  .am-bad { color:var(--danger-ink); } .am-warn { color:#b45309; } html[data-theme="dark"] .am-warn { color:var(--warn); }
+  .am-scroll { overflow:auto; max-height:340px; background:var(--surface-muted); border-radius:0 0 8px 8px; }
+  .am-tree, .am-tree ul { list-style:none; margin:0; padding:0; }
+  .am-tree { --mid:50%; --line:1.5px solid var(--gray-400); width:max-content; min-width:100%; padding:12px 16px; box-sizing:border-box; }
+  .am-tree li { position:relative; display:flex; align-items:center; }
+  .am-card { display:block; flex:none; box-sizing:border-box; width:208px; padding:7px 12px; text-align:left; font:inherit; color:inherit; background:var(--surface); border:1px solid var(--gray-200); border-radius:8px; }
+  button.am-card { cursor:pointer; } button.am-card:hover { border-color:var(--gray-400); }
+  .am-card[aria-current="true"] { border-color:var(--blue); box-shadow:0 0 0 1px var(--blue); }
+  .am-card:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+  .am-card.never { border-style:dashed; }
+  .am-name { display:block; font-size:13px; font-weight:600; color:var(--gray-900); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .am-line { display:flex; justify-content:space-between; gap:8px; margin-top:2px; font-size:12px; color:var(--gray-600); white-space:nowrap; }
+  .am-st { display:inline-flex; align-items:center; gap:6px; min-width:0; }
+  .am-st i { flex:none; width:6px; height:6px; border-radius:50%; background:var(--gray-400); }
+  .am-st i.ok { background:var(--ok); } .am-st i.bad { background:var(--bad); } .am-st i.warn { background:var(--warn); } .am-st i.blue { background:var(--blue); }
+  .am-tree ul { position:relative; padding-left:28px; }
+  .am-tree ul::before { content:""; position:absolute; left:0; top:var(--mid); width:28px; border-top:var(--line); }
+  .am-tree ul > li { padding:4px 0 4px 108px; }
+  .am-tree ul > li::before { content:""; position:absolute; left:0; top:var(--mid); width:108px; border-top:var(--line); }
+  .am-tree ul > li::after { content:""; position:absolute; left:0; top:0; bottom:0; border-left:var(--line); }
+  .am-tree ul > li:first-child::after { top:var(--mid); }
+  .am-tree ul > li:last-child::after { bottom:calc(100% - var(--mid)); }
+  .am-tree ul > li:only-child::after { display:none; }
+  /* The line between two agents: how many went each way, and a button for them. */
+  .am-edge { display:flex; justify-content:center; align-items:flex-start; gap:10px; box-sizing:border-box; padding:3px 0 0; border:0; background:none; font:inherit; font-size:12px; color:var(--gray-600); cursor:pointer; white-space:nowrap; }
+  .am-tree ul > li > .am-edge { position:absolute; z-index:1; left:2px; top:calc(var(--mid) - 24px); width:104px; height:34px; }
+  .am-edge > span::before { margin-right:4px; }
+  .am-go::before { content:"\2192"; } .am-back::before { content:"\2190"; }
+  .am-edge:hover, .on > .am-edge { color:var(--blue-text); }
+  .on > .am-edge { font-weight:600; }
+  .am-edge:focus-visible { outline:2px solid var(--blue); outline-offset:-1px; border-radius:6px; }
+  .am-tree ul > li.on::before { border-top:2px solid var(--blue); }
+  /* Equal rows above and below the main card keep it level with its line. */
+  .am-root { display:grid; grid-template-rows:1fr auto 1fr; }
+  .am-root > .am-card { grid-row:2; } .am-out { grid-row:3; }
+  .am-dash { display:flex; height:36px; margin-left:104px; border-left:1.5px dashed var(--gray-400); }
+  .am-dash.on { border-left:2px dashed var(--blue); }
+  .am-dash > .am-edge { align-items:center; padding:0 10px; }
+  .am-dash .am-go::before { content:"\2193"; } .am-dash .am-back::before { content:"\2191"; }
+  .am-tree.tall { --mid:34px; }
+  .am-tree.tall li { align-items:flex-start; }
+  .am-tree.tall > li { padding-top:4px; }
+  .am-tree.tall .am-root { grid-template-rows:0 auto auto; }
+  .am-dialog { box-sizing:border-box; width:min(960px, calc(100vw - 32px)); max-width:none; max-height:85vh; margin:auto; padding:0; border:0; border-radius:8px; overflow:hidden; color:var(--gray-900); background:var(--surface); box-shadow:var(--sui-shadow-overlay); }
+  .am-dialog::backdrop { background:rgba(17,24,39,0.45); }
+  .am-dialog > .up-modal-close { z-index:2; }
+  .am-msgs { container-type:inline-size; max-height:85vh; overflow:auto; overscroll-behavior:contain; }
+  .am-title { position:sticky; top:0; z-index:1; display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px; min-height:28px; padding:10px 48px 8px 14px; font-size:12px; color:var(--gray-600); background:var(--surface); }
+  .am-title b { font-size:13px; font-weight:600; color:var(--gray-900); }
+  .am-msg { border-top:1px solid var(--gray-100); font-size:12px; }
+  .am-msg > summary { display:grid; grid-template-columns:64px 210px minmax(0,1fr) auto; gap:12px; align-items:center; padding:7px 14px; cursor:pointer; list-style:none; color:var(--gray-600); }
+  .am-msg > summary::-webkit-details-marker { display:none; }
+  .am-msg > summary:hover { background:var(--gray-50); }
+  .am-msg > summary:focus-visible { outline:2px solid var(--blue); outline-offset:-2px; }
+  .am-msg > summary > span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .am-msg > summary b { font-weight:600; color:var(--gray-900); }
+  .am-who { display:none; }
+  .am-msg[open] .am-text { visibility:hidden; }
+  .am-full { padding:0 14px 12px 90px; color:var(--gray-800); line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
+  /* One line's messages: each side keeps to its own column, in time order. */
+  .am-duo { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:8px 24px; align-items:start; padding:4px 14px 14px; }
+  .am-side { padding-bottom:4px; font-size:12px; color:var(--gray-600); border-bottom:1px solid var(--gray-200); }
+  .am-side b { color:var(--gray-900); font-weight:600; }
+  .am-said { grid-column:1; padding:8px 12px; border:1px solid var(--gray-200); border-radius:8px; font-size:12px; }
+  .am-said.back { grid-column:2; }
+  .am-said > summary { display:block; cursor:pointer; list-style:none; } .am-said > summary::-webkit-details-marker { display:none; }
+  .am-said > summary:focus-visible { outline:2px solid var(--blue); outline-offset:4px; border-radius:4px; }
+  .am-meta { display:flex; justify-content:space-between; gap:12px; color:var(--gray-600); }
+  .am-clip { display:-webkit-box; -webkit-line-clamp:6; -webkit-box-orient:vertical; overflow:hidden; margin-top:4px; color:var(--gray-800); line-height:1.5; overflow-wrap:anywhere; }
+  .am-said[open] .am-clip { display:none; }
+  .am-said > .am-full { padding:4px 0 0; }
+  .am-none { padding:4px 14px 14px; font-size:12px; color:var(--gray-600); }
+  /* Narrow: an indented list, the same lines down the left. */
+  @container (max-width:640px) {
+    .am-tree { width:auto; padding:14px; }
+    .am-tree li, .am-tree.tall li { flex-direction:column; align-items:stretch; }
+    .am-card { width:100%; } .am-root { grid-template-rows:0 auto auto; }
+    .am-tree ul { padding-left:14px; } .am-tree ul::before { display:none; }
+    .am-tree ul > li { padding:24px 0 0 18px; }
+    .am-tree ul > li::before { top:54px; width:18px; }
+    .am-tree ul > li::after, .am-tree ul > li:first-child::after, .am-tree ul > li:only-child::after { display:block; top:0; bottom:0; }
+    .am-tree ul > li:last-child::after { bottom:auto; height:54px; }
+    .am-tree ul > li > .am-edge { left:18px; top:0; width:auto; height:24px; padding-top:4px; }
+    .am-tree .am-go::before { content:"\2193"; } .am-tree .am-back::before { content:"\2191"; }
+    /* Another session goes above the main agent, or it would seem to have started the subagents. */
+    .am-out { grid-row:1; display:flex; flex-direction:column-reverse; } .am-root, .am-tree.tall .am-root { grid-template-rows:auto auto; }
+    .am-tree .am-dash .am-go::before { content:"\2191"; } .am-tree .am-dash .am-back::before { content:"\2193"; }
+    .am-duo { gap:8px; } .am-side { display:none; } .am-said { grid-column:1/-1; margin-right:28px; } .am-said.back { grid-column:1/-1; margin:0 0 0 28px; }
+    .am-msg > summary { grid-template-columns:minmax(0,1fr) auto; gap:2px 12px; }
+    .am-who { display:inline !important; }
+    .am-msg > summary > span:first-child { display:none; } .am-msg .am-text { grid-row:2; grid-column:1/-1; }
+    .am-msg[open] .am-text { display:none; } .am-full { padding-left:14px; }
+  }
   /* A turn is the unit people scan for, so it gets the separator and the
      breathing room; lanes and rows inside it stay quiet. */
   .tree-turn { margin-bottom:2px; padding-bottom:2px; }
@@ -1943,9 +2046,10 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
      just clicked -- off the top of the screen. */
   #page-session.page.active {
     display: flex; flex-direction: column; gap: 0;
-    height: calc(100vh - var(--topbar-h)); overflow: hidden;
+    height: calc(100vh - var(--topbar-h)); overflow: hidden auto;
   }
-  #page-session .session-layout { flex: 1; min-height: 0; align-items: stretch; }
+  /* Never less than this: with the sections above open, the page scrolls instead. */
+  #page-session .session-layout { flex: 1 0 0; min-height: min(480px, 60vh); align-items: stretch; }
   #page-session .session-layout > div { display: flex; flex-direction: column; min-height: 0; }
   #page-session .flow-card { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   #page-session #sessFlowCanvas { flex: 1; min-height: 0; overflow-y: auto; }
@@ -4836,12 +4940,14 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     <div id="sessRanUnder" class="sess-ran-under" hidden></div>
   </div>
 
+  <section id="sessAgents" class="am" aria-label="Agents in this session" hidden></section>
+
   <div class="session-layout">
     <div>
       <div class="flow-card">
         <div class="flow-head">
-          <span class="flow-head-title">Session: click any row for details</span>
-          <div class="tree-toolbar">
+          <span class="flow-head-title" id="sessFlowTitle">Session: click any row for details</span>
+          <div class="tree-toolbar" id="sessTreeToggles">
             <button class="tree-btn" onclick="treeToggleAll(false)">Expand all</button>
             <button class="tree-btn" onclick="treeToggleAll(true)">Collapse all</button>
           </div>
@@ -5189,6 +5295,12 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     </div>
   </div>
 </div>
+
+<!-- ═══ AGENT MAP MESSAGES ══════════════════════════════════════════════ -->
+<dialog class="am-dialog" id="amapDialog" aria-labelledby="amapTitle" onclick="if(event.target===this)this.close()" onclose="amapClosed()">
+  <button type="button" class="up-modal-close" onclick="this.parentNode.close()" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+  <div class="am-msgs" id="amapSay"></div>
+</dialog>
 
 <!-- ═══ APPROVALS ═══════════════════════════════════════════════════════ -->
 <div class="up-modal-overlay" id="apprOverlay" onclick="if(event.target===this)this.classList.remove('open')">
@@ -8197,7 +8309,7 @@ function applyViewState(st){
     _restoringView = false;
   }
 }
-window.addEventListener('popstate', (e)=> applyViewState(e.state || parseHash() || {view:'tab', tab:'sessions'}));
+window.addEventListener('popstate', (e)=> { closeAgentSay(); applyViewState(e.state || parseHash() || {view:'tab', tab:'sessions'}); });
 
 function goBack(){
   const fn=_backStack.pop(); if (fn) return fn();
@@ -8620,6 +8732,7 @@ async function openSessionView(sessionId, workspace, isBack){
 
   loadSessionExtensions(sessionId, ws);
   loadSessionDev(sessionId);
+  loadSessionAgents(sessionId);
   await ensureAllSessions(false);
   const sess = _allSessionsCache.find(s=>s.sessionId===sessionId);
   const agent = sess ? sess.agent : '';
@@ -8630,10 +8743,11 @@ async function openSessionView(sessionId, workspace, isBack){
 
   try {
     const params = ws ? '?workspace='+encodeURIComponent(ws) : '';
-    const data = await apiFetch('/api/sessions/'+encodeURIComponent(sessionId)+'/control'+params);
+    const data = await apiFetch('/api/sessions/'+encodeURIComponent(sessionId)+'/control'+params, {timeoutMs: 30000});
     if (_sessionViewState.sessionId !== sessionId) return;
     _sessionViewState.data = data;
     renderSessionView(data);
+    renderAgentMap();
     renderSessionExtensions();
     loadSessionCost(sessionId);
   } catch(e){
@@ -8992,6 +9106,124 @@ function subagentCards(turn, lanes){
   }
   return wrap;
 }
+// ── Agent map ── the session's agents as a tree, the picked one's messages, and
+// its calls in the trail below. Verdicts come from the trail already loaded.
+// _amapSel: whose calls the list below holds. _amapSay: whose messages the dialog shows.
+let _amap = null, _amapSel = 'main', _amapSay = null, _amapOpen = true;
+try { _amapOpen = localStorage.getItem('prismor_agent_map') !== 'closed'; } catch(e) {}
+const AM_STATE = {running:['blue','Running'], done:['ok','Done'], never_ran:['','Never ran'], unknown:['','No finish recorded']};
+const AM_MSG = {started:['ok','Started'], reported:['ok','Reported'], sent:['ok','Sent'], queued:['blue','Queued'], woken:['blue','Woke it up'],
+  failed:['bad','Failed'], blocked:['bad','Blocked'], never_ran:['','Never ran'], unknown:['','No result recorded']};
+function amState(pair){ return '<span class="am-st"><i class="'+pair[0]+'"></i>'+safe(pair[1])+'</span>'; }
+async function loadSessionAgents(sessionId){
+  const el = document.getElementById('sessAgents');
+  _amap = null; _amapSel = 'main'; closeAgentSay(); el.hidden = true; el.innerHTML = '';
+  let d;
+  try { d = await apiFetch('/api/sessions/'+encodeURIComponent(sessionId)+'/agents', {timeoutMs: 30000}); } catch(e) { return; }
+  if (!_sessionViewState || _sessionViewState.sessionId !== sessionId || !(d.agents||[]).length) return;
+  _amap = d;
+  renderAgentMap();
+}
+// The calls of one agent; the main agent stands for the whole session.
+function agentTrail(trail, id){
+  return id === 'main' ? trail : trail.filter(ev => ((ev.artifacts||{}).subagent_id || '') === id);
+}
+// What stands between an agent and the one that started it.
+function amBetween(messages, a, b){ return messages.filter(m => (m.from === a && m.to === b) || (m.from === b && m.to === a)); }
+function amMessages(d, trail){
+  const blocked = new Set(trail.filter(ev => flowVerdict(ev) === 'block' && ev.toolUseId).map(ev => ev.toolUseId));
+  return d.messages.map(m => m.call && blocked.has(m.call) ? Object.assign({}, m, {state:'blocked'}) : m);
+}
+function renderAgentMap(){
+  const el = document.getElementById('sessAgents'), d = _amap;
+  if (!d) return;
+  const trail = (_sessionViewState.data && _sessionViewState.data.recent_events || []);
+  const messages = amMessages(d, trail);
+  const counts = {}, tally = (id, v) => { const c = counts[id] || (counts[id] = {block:0, warn:0}); if (c[v] !== undefined) c[v]++; };
+  trail.forEach(ev => tally((ev.artifacts||{}).subagent_id || 'main', flowVerdict(ev)));
+  const many = (n, word) => fmtNum(n)+' '+word+(n === 1 ? '' : 's');
+  const right = a => { const c = counts[a.id] || {block:0, warn:0};
+    return c.block ? '<span class="am-bad">'+c.block+' blocked</span>' : c.warn ? '<span class="am-warn">'+c.warn+' warned</span>' : '<span>'+many(a.calls, 'call')+'</span>'; };
+  const stOf = a => a.state === 'never_ran' && messages.some(m => m.to === a.id && m.state === 'blocked') ? ['bad','Launch blocked'] : AM_STATE[a.state] || ['bad', a.state.charAt(0).toUpperCase()+a.state.slice(1)];
+  const card = (a, st) => '<button type="button" class="am-card'+(a.state === 'never_ran' ? ' never' : '')+'" data-agent="'+safeAttr(a.id)+'" aria-haspopup="dialog"'+(a.id === _amapSel && a.id !== 'main' ? ' aria-current="true"' : '')+' title="'+safeAttr(a.name)+'">'+
+    '<span class="am-name">'+safe(a.name)+'</span><span class="am-line">'+(st ? amState(st) : '<span>Started the session</span>')+right(a)+'</span></button>';
+  // A line and its two ends: near is the agent on the left, far the one it leads to.
+  const edge = (far, near, list) => { const back = list.filter(m => m.from === far).length;
+    const says = nameOf(near)+' and '+nameOf(far)+': '+many(list.length - back, 'message')+' sent, '+back+' back';
+    return '<button type="button" class="am-edge" data-edge="'+safeAttr(far)+'" aria-haspopup="dialog" title="'+safeAttr(says)+'" aria-label="'+safeAttr(says)+'">'+
+      '<span class="am-go">'+fmtNum(list.length - back)+'</span><span class="am-back">'+fmtNum(back)+'</span></button>'; };
+  const withOutside = id => messages.filter(m => m.from === id || m.to === id);
+  const kids = id => { const k = d.agents.filter(a => a.parent === id);
+    return k.length ? '<ul>'+k.map(a => '<li'+(_amapSay === 'edge:'+a.id ? ' class="on"' : '')+'>'+edge(a.id, a.parent, amBetween(messages, a.id, a.parent))+card(a, stOf(a))+kids(a.id)+'</li>').join('')+'</ul>' : ''; };
+  const main = {id:'main', name:'Main agent', calls:d.main.calls};
+  const nameOf = id => id === 'main' ? 'Main agent' : ((d.agents.find(a => a.id === id) || d.outside.find(o => o.id === id) || {}).name || 'Another session');
+  const outside = d.outside.map(o => '<div class="am-dash'+(_amapSay === 'edge:'+o.id ? ' on' : '')+'">'+edge(o.id, 'main', withOutside(o.id))+'</div>'+
+    (o.link ? '<button type="button" class="am-card" data-session="'+safeAttr(o.link)+'">' : '<div class="am-card">')+
+    '<span class="am-name">'+safe(o.name || 'Another session')+'</span><span class="am-line">'+(!o.session ? 'Not in this session' : o.name ? 'Another session' : 'Title not recorded')+'</span>'+(o.link ? '</button>' : '</div>')).join('');
+  const depth = a => { let n = 1, p = a; while (p && p.parent !== 'main') { n++; p = d.agents.find(x => x.id === p.parent); } return n; };
+  const levels = Math.max(...d.agents.map(depth)), running = d.agents.filter(a => a.state === 'running').length, never = d.agents.filter(a => a.state === 'never_ran').length;
+  const say = _amapSay || '', sel = d.agents.find(a => a.id === say) || main;
+  const list = sel.id === 'main' ? messages.filter(m => m.from === 'main' || m.to === 'main') : messages.filter(m => m.from === sel.id || m.to === sel.id);
+  const clock = ts => { const t = new Date(ts); return isNaN(t) ? '' : t.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false}); };
+  const far = say.startsWith('edge:') ? say.slice(5) : '';
+  const full = m => '<div class="am-full">'+safe(m.text || 'No text recorded')+'</div>';
+  const flat = m => safe(m.text.replace(/\s+/g,' ').slice(0,600) || 'No text recorded');
+  const stateOf = m => amState(AM_MSG[m.state] || ['', m.state]);
+  // One line: what went out on the left, what came back on the right.
+  const duo = () => { const a = d.agents.find(x => x.id === far), near = a ? a.parent : 'main';
+    const all = a ? amBetween(messages, far, near) : withOutside(far), back = all.filter(m => m.from === far).length;
+    const other = m => m.from !== far && m.from !== near ? ' from '+safe(nameOf(m.from)) : m.to !== far && m.to !== near ? ' to '+safe(nameOf(m.to)) : '';
+    return '<div class="am-title"><b id="amapTitle">'+safe(nameOf(near))+' and '+safe(nameOf(far))+'</b><span>'+many(all.length - back, 'message')+' sent, '+back+' back</span></div>'+
+      '<div class="am-duo"><div class="am-side"><b>'+safe(nameOf(near))+'</b> sent</div><div class="am-side"><b>'+safe(nameOf(far))+'</b> sent back</div>'+
+      all.map(m => '<details class="am-said'+(m.from === far ? ' back' : '')+'"><summary><span class="am-meta"><span><span class="am-who">'+safe(nameOf(m.from))+' </span>'+clock(m.ts)+other(m)+'</span>'+stateOf(m)+'</span>'+
+        '<span class="am-clip">'+flat(m)+'</span></summary>'+full(m)+'</details>').join('')+'</div>'; };
+  // One agent: every row says which way it went, seen from that agent.
+  const agentList = () => '<div class="am-title"><b id="amapTitle">'+safe(sel.name)+'</b><span>'+(sel.id === 'main' ? 'Everything it sent or received' : 'What it sent or received'+(sel.type && sel.type !== sel.name ? ' · '+safe(sel.type) : ''))+'</span>'+
+      (sel.id !== 'main' && sel.calls ? '<button type="button" class="tree-btn" onclick="showAgentCalls()">Show only its calls</button>' : '')+'</div>'+
+    (list.map(m => { const out = m.from === sel.id, who = nameOf(out ? m.to : m.from);
+      return '<details class="am-msg"><summary><span>'+clock(m.ts)+'</span><span title="'+safeAttr((out ? 'To ' : 'From ')+who)+'">'+(out ? '\u2192 To ' : '\u2190 From ')+'<b>'+safe(who)+'</b></span>'+
+        '<span class="am-text">'+flat(m)+'</span>'+stateOf(m)+'</summary>'+full(m)+'</details>'; }).join('') || '<div class="am-none">No messages recorded.</div>');
+  // Kept across a redraw, so picking a card does not jump the map.
+  const old = el.querySelector('.am-scroll'), at = old ? [old.scrollLeft, old.scrollTop] : null;
+  el.innerHTML = '<details class="am-fold"'+(_amapOpen ? ' open' : '')+'><summary class="am-head"><span><b>'+d.agents.length+'</b> subagent'+(d.agents.length === 1 ? '' : 's')+(levels > 1 ? ', '+levels+' levels' : '')+'</span>'+
+      (running ? '<span>'+running+' running</span>' : '')+(never ? '<span>'+never+' never ran</span>' : '')+
+      '<span class="am-hint">Click a line or an agent to read its messages</span>'+
+      (d.helpers ? '<span title="Short runs Claude Code starts for itself. They made no calls.">'+many(d.helpers, 'helper run')+' not shown</span>' : '')+'<span class="sess-ext-toggle"></span></summary>'+
+    '<div class="am-scroll"><ul class="am-tree'+(d.agents.length > 8 ? ' tall' : '')+'"><li><div class="am-root">'+card(main)+(outside ? '<div class="am-out">'+outside+'</div>' : '')+'</div>'+kids('main')+'</li></ul></div></details>';
+  if (say) document.getElementById('amapSay').innerHTML = far ? duo() : agentList();
+  el.hidden = false;
+  if (at) { const now = el.querySelector('.am-scroll'); now.scrollLeft = at[0]; now.scrollTop = at[1]; }
+  const fold = el.querySelector('.am-fold');
+  if (fold) fold.ontoggle = () => { _amapOpen = fold.open; try { localStorage.setItem('prismor_agent_map', fold.open ? 'open' : 'closed'); } catch(e) {} };
+  el.querySelectorAll('[data-agent]').forEach(b => b.onclick = () => openAgentSay(b.dataset.agent));
+  el.querySelectorAll('[data-edge]').forEach(b => b.onclick = () => openAgentSay('edge:'+b.dataset.edge));
+  el.querySelectorAll('[data-session]').forEach(b => b.onclick = () => openSessionView(b.dataset.session, _sessionViewState.workspace));
+}
+// The dialog is native: it traps focus and closes on Escape by itself.
+function openAgentSay(id){
+  _amapSay = id;
+  renderAgentMap();
+  const box = document.getElementById('amapDialog');
+  if (!box.open) box.showModal();
+  document.getElementById('amapSay').scrollTop = 0;
+}
+function closeAgentSay(){ const box = document.getElementById('amapDialog'); if (box.open) box.close(); }
+function amapClosed(){
+  const id = _amapSay; _amapSay = null;
+  renderAgentMap();   // the redraw replaced the button that opened it, so focus goes back by name
+  const b = [...document.querySelectorAll('#sessAgents [data-agent], #sessAgents [data-edge]')].find(x => (x.dataset.agent || 'edge:'+x.dataset.edge) === id);
+  if (b) b.focus({preventScroll:true});
+}
+function showAgentCalls(){
+  pickAgent(_amapSay);
+  closeAgentSay();
+  document.querySelector('#page-session .session-layout').scrollIntoView({block:'nearest'});
+}
+function pickAgent(id){
+  _amapSel = id; _flowVerdictFilter = 'all';
+  renderAgentMap();
+  if (_sessionViewState.data) renderSessionFlow(_flowTrail || []);  // else it draws itself when it lands
+}
 let _flowVerdictFilter = 'all', _flowVisible = null;
 // A call that wrote a file: the "Changed" filter and the diff in the panel.
 function isEditEvent(ev) { return ev.type === 'file_write' || !!(ev.diff && ev.diff.length); }
@@ -9006,9 +9238,15 @@ function renderSessionFlow(trail){
   const bar = document.getElementById('sessToolGroupBar');
   if (_flowTrail !== trail) _flowVerdictFilter = 'all';
   _flowTrail = trail;
+  const picked = _amap && _amapSel !== 'main' && _amap.agents.find(a => a.id === _amapSel);
+  document.getElementById('sessFlowTitle').innerHTML = picked
+    ? 'Calls by '+safe(picked.name)+' <button type="button" class="tree-btn" style="margin-left:8px" onclick="pickAgent(\'main\')">Show the whole session</button>'
+    : 'Session: click any row for details';
+  document.getElementById('sessTreeToggles').hidden = !!picked;   // a plain list has nothing to fold
+  if (picked) trail = agentTrail(trail, picked.id);
   if (!trail.length){
     if (bar) bar.innerHTML = '';
-    canvas.innerHTML = '<div class="flow-empty">Nothing recorded for this session yet.</div>';
+    canvas.innerHTML = '<div class="flow-empty">'+(!picked ? 'Nothing recorded for this session yet.' : picked.calls ? 'Its calls are older than the latest 2,000 events, which is all this list holds.' : 'It made no calls.')+'</div>';
     return;
   }
   const counts = {all: trail.length, allow: 0, warn: 0, block: 0, edit: trail.filter(isEditEvent).length};
@@ -9046,7 +9284,9 @@ function renderSessionFlow(trail){
     return;
   }
   const tree = document.createElement('div'); tree.className='sess-tree';
-  groupTrail(visible).forEach(turn=>{
+  // One agent's calls read as a plain list: the turns belong to the main agent.
+  if (picked) visible.forEach((ev, i) => tree.appendChild(treeLeafEl(ev, i)));
+  else groupTrail(visible).forEach(turn=>{
     const box = document.createElement('div'); box.className='tree-turn';
     const kids = document.createElement('div'); kids.className='tree-children';
     const head = treeRowEl({cls:'turn', caret:true, label:turn.label, sub:turn.sub, count:turn.count,

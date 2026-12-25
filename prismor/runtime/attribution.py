@@ -150,8 +150,13 @@ def spawn_links(session_id: str) -> Dict[str, Any]:
 
 def claude_session_for(app_id: str) -> str:
     """The Claude session id behind a desktop app id (``local_…``), or ``""``."""
+    return app_session(app_id).get("session", "")
+
+
+def app_session(app_id: str) -> Dict[str, str]:
+    """``{"session": <Claude session id or "">, "title"}`` of a desktop app id, or ``{}``."""
     rec = next((r for r in _app_records() if r[0] == app_id), None)
-    return rec[1][0] if rec and rec[1] else ""
+    return {"session": rec[1][0] if rec[1] else "", "title": rec[3]} if rec else {}
 
 
 def hook_name(command: str) -> str:

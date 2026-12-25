@@ -201,6 +201,19 @@ def call_facts(event: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def started_agent(event: Dict[str, Any]) -> Optional[str]:
+    """The id of the agent a launch started. Only the result says it (Claude
+    Code's ``agentId``), so the check before the launch has none. Read from the
+    payload: the event's ``response`` is cut, and a long result loses the id."""
+    meta = event.get("metadata")
+    raw = meta.get("raw") if isinstance(meta, dict) else None
+    result = raw.get("tool_response") if isinstance(raw, dict) else None
+    if event.get("type") != "subagent_spawn" or not isinstance(result, dict):
+        return None
+    agent = result.get("agentId")
+    return agent if isinstance(agent, str) and _ID.fullmatch(agent) else None
+
+
 def record_fields(cap: Dict[str, Any]) -> Dict[str, Any]:
     """The wire fields. Enums, ids and rule ids only: safe in redacted mode."""
     out = {key: str(cap[key])[:cap_len] for key, cap_len in _FIELDS if cap.get(key)}

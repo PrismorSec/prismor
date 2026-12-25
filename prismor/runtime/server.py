@@ -34,6 +34,7 @@ Read endpoints:
     GET /metrics           → Prometheus text exposition (see docs/observability.md)
     GET /api/sessions/:id/control → scoped rules + recent blocks for a session
     GET /api/sessions/:id/dev → what went wrong + what changed (devlog.py)
+    GET /api/sessions/:id/agents → subagents and their messages (agent_map.py)
     GET /api/files         → files agents wrote (?q=… path filter)
     GET /api/blame         → agent sessions that wrote ?path=…[&line=N], with diffs
     GET /api/hooks         → every hook run across Claude Code sessions: runs, timing, failures, sessions (?days=7)
@@ -1334,6 +1335,15 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             from prismor.runtime import devlog
             try:
                 self._send_json({"rca": devlog.rca(parts[3]), "changes": devlog.changes(parts[3])})
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
+            return
+
+        # /api/sessions/<id>/agents → who started whom, and their messages
+        if len(parts) == 5 and parts[1] == "api" and parts[2] == "sessions" and parts[4] == "agents":
+            from prismor.runtime.agent_map import session_agents
+            try:
+                self._send_json(session_agents(parts[3]))
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
             return

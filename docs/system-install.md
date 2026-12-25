@@ -28,7 +28,7 @@ one token, a use limit and an expiry, redeemed by every machine the script
 runs on.
 
 No user needs to run anything. The next time anyone on the machine starts
-Claude Code, Codex, Grok Build (Cursor) or Gemini CLI, its tool calls go through Prismor.
+Claude Code, Codex, Grok Build (Cursor), Gemini CLI or Copilot CLI, its tool calls go through Prismor.
 
 ## What it writes
 
@@ -38,6 +38,7 @@ Claude Code, Codex, Grok Build (Cursor) or Gemini CLI, its tool calls go through
 | `/etc/codex/requirements.toml` | `/etc/codex/requirements.toml` | `C:\ProgramData\OpenAI\Codex\requirements.toml` | Codex managed hooks, with `[features].hooks = true` pinned. Added as a marked block, so an org's own requirements stay as they are. |
 | `/etc/cursor/hooks.json` | `/Library/Application Support/Cursor/hooks.json` | `C:\ProgramData\Cursor\hooks.json` | Grok Build (Cursor) enterprise hooks (merged with any already there) |
 | `/etc/gemini-cli/settings.json` | `/Library/Application Support/GeminiCli/settings.json` | `C:\ProgramData\gemini-cli\settings.json` | Gemini CLI system settings (merged) |
+| `/etc/github-copilot/policy.d/50-prismor.json` | `/etc/github-copilot/policy.d/50-prismor.json` | `C:\ProgramData\GitHub\Copilot\policy.d\50-prismor.json` | Copilot CLI policy hooks. A file of our own, so other policy files in the folder are left alone. |
 | `/etc/prismor/` | `/Library/Application Support/Prismor/` | `C:\ProgramData\Prismor\` | Marker (`system.json`), rule selection (`policy.yaml`), the hook launcher, the device identity and the org policy cache |
 | systemd `prismor-sync.timer` | launchd `/Library/LaunchDaemons/dev.prismor.system-sync.plist` | scheduled task `Prismor System Sync` (SYSTEM) | Runs `prismor system-sync` every minute |
 | | | scheduled task `Prismor WSL Sync` (signed-in user) | Installs Prismor inside running WSL2 distros every 10 minutes ([WSL](#wsl-windows)) |
@@ -60,13 +61,22 @@ repointing `%ProgramData%` changes nothing.
   that against the real managed path. `prismor doctor` and Claude's
   SessionStart notice name such a repo file, and `prismor proxy -- claude`
   refuses to start in enforce when one reroutes the model traffic.
-- **Copilot CLI** has no machine-wide Prismor install yet, so it needs a
-  per-user one. A repo can turn that off: Copilot reads `disableAllHooks` from
-  `.github/copilot/settings.json`, `.github/copilot/settings.local.json` and
-  the two `.claude/` files. `prismor doctor` names the file.
+- **Copilot CLI** loads policy hooks before all others, in every folder,
+  trusted or not. `disableAllHooks`, which a repo can set in
+  `.github/copilot/settings.json`, `.github/copilot/settings.local.json` or
+  the two `.claude/` files, turns off a per-user hook but not this one. A deny
+  from Prismor wins over a managed `permissions.allow` rule. On Linux and
+  macOS root must own the file, nobody else may write it, and it can't be a
+  symlink. Otherwise Copilot skips it without a message and calls run
+  unscreened, so check with `prismor doctor`, which fails on all three.
+  GitHub's limit to know about: a policy hook that times out (30 seconds) lets
+  the call through. Only Copilot CLI reads this folder, not the Copilot cloud
+  agent. Tested live on Linux (CLI 1.0.129); the macOS and Windows paths are
+  from [GitHub's hooks reference](https://docs.github.com/en/copilot/reference/hooks-reference#policy-hooks).
 - **Admin settings that load managed hooks only** (`allowManagedHooksOnly` for
   Claude Code and Copilot CLI, `allow_managed_hooks_only` for Codex) stop a
-  per-user Prismor hook from loading. `prismor doctor` reports this when the
+  per-user Prismor hook from loading. The machine-wide hooks on this page are
+  the managed ones. `prismor doctor` reports this when the
   setting is in a file on the machine; settings pushed from a vendor's server
   are not on disk, so it cannot see those.
 - **Codex** treats hooks from its system `requirements.toml` as managed:
@@ -80,7 +90,7 @@ repointing `%ProgramData%` changes nothing.
 - **Gemini CLI** ranks system settings above user and project settings; its
   docs don't say whether hook lists merge across levels.
 
-Other agents (Copilot CLI, Windsurf, …) have no machine-wide hook location
+Other agents (Windsurf, OpenCode, …) have no machine-wide hook location
 that Prismor writes yet; they still need a per-user `prismor setup --scope global`.
 
 ## WSL (Windows)
