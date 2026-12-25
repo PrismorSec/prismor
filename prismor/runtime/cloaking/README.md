@@ -195,8 +195,9 @@ name it. The entry is dropped once the credential is dead. See
 
 `decloak.sh` runs over the whole Bash command string and fails closed on any
 `@@SECRET:name@@` it cannot resolve. That is correct for execution, but it also
-fires when you are merely *writing about* the syntax — a doc, a commit message,
-or a test fixture. To write the literal placeholder, escape the colon with a
+fires when you are merely *writing about* the syntax — a commit message or a
+test fixture. (An unregistered name inside a quoted heredoc that `cat`, `tee` or
+Python reads is left as written.) To write the literal placeholder, escape the colon with a
 backslash:
 
 ```bash

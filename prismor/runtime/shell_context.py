@@ -534,6 +534,8 @@ def _emits_text(tokens: List[str], raw: str) -> bool:
     if argv0 == "gh":
         return len(tokens) > 1 and tokens[1] in _GH_TEXT_SUBCOMMANDS
     if argv0 == "git":
+        if tokens[1:2] == ["grep"]:  # -O names a program to open the files with
+            return not re.search(r"\s-(?:-op|\w*O)", re.sub(r"['\"\\]", "", raw))
         return len(tokens) > 1 and tokens[1] in _GIT_MESSAGE_SUBCOMMANDS
     if argv0 in ("prismor", "immunity"):
         # `prismor check "<cmd>"` evaluates the text; it never runs it.
@@ -1498,10 +1500,16 @@ def _opener_tokens(command: str, h: Heredoc) -> List[str]:
     ``bash -c "sh; gh pr create --body-file -"`` is owned by bash, not gh."""
     line = command.rfind("\n", 0, h.start) + 1
     before = command[line:h.start]
+    while line and _continues(command[:line - 1]):  # gh pr create \<newline> --body "$(cat <<
+        line = command.rfind("\n", 0, line - 1) + 1
+        joined = command[line:h.start].replace("\\\n", "  ")
+        if _COMMENT_START_RE.search(joined):
+            break  # a comment ends at its line, backslash or not
+        before = joined
     # `cat $(bash <<'EOF'`: bash reads the body. `--body "$(cat <<'EOF'` hands
     # it on, so there the command around it is the one that matters.
-    if h.owner > line and command[h.owner:h.start].strip() != "cat":
-        before = command[h.owner:h.start]
+    if h.owner > line and command[h.owner:h.start].replace("\\\n", "  ").strip() != "cat":
+        before = command[h.owner:h.start].replace("\\\n", "  ")
     seps = _unquoted_separators(before)
     if seps:
         before = before[seps[-1] + 1:]
@@ -1744,7 +1752,7 @@ def _is_unexecuted_file_heredoc(command: str, hdocs: List[Heredoc]) -> bool:
 
 
 # One word that substitutes nothing but a plain variable.
-_PASSIVE_WORD = r"""(?:[^\s;&|<>()`$'"\\]|\$\{?[A-Za-z_]\w*\}?|'[^']*'|"(?:[^"$`\\]|\$\{?[A-Za-z_]\w*\}?)*")+"""
+_PASSIVE_WORD = r"""(?:[^\s;&|<>()`$'"\\]|\$\{?[A-Za-z_]\w*\}?|'[^']*'|"(?:[^"$`\\]|\\.|\$\{?[A-Za-z_]\w*\}?)*")+"""
 _PASSIVE_REDIRECT = r"(?:\d*>&\d|&>{1,2}[ \t]*" + _PASSIVE_WORD + r"|\d*>{1,2}[ \t]*" + _PASSIVE_WORD + r")"
 # Commands that read, move or list files and never run one. Bare names only:
 # `./cat` is whatever was just written. PATH and friends change what a name means.
@@ -1768,6 +1776,13 @@ _READER_UNSAFE_RE = re.compile(
     r"|(?<![\w-])(?:PATH|ENV|BASH_ENV|HOME|SHELL|(?:LD|DYLD|GIT|GH|XDG)_\w*)="
 )
 _HARMLESS_REDIRECT_RE = re.compile(r"\d*>&\d|(?:\d*|&)>{1,2}[ \t]*/dev/null(?![^\s;&|])")
+# What is piped through these alone ends on the screen.
+_FILTER_RE = re.compile(r"(?:head|tail|wc|cut|grep|tr|nl)(?:[ \t]+" + _PASSIVE_WORD + r")*")
+_PIPE_RE = re.compile(r"\|(?!\|)")
+
+
+def _is_filter(text: str) -> bool:
+    return bool(_FILTER_RE.fullmatch(_HARMLESS_REDIRECT_RE.sub(" ", text).strip()))
 
 
 def _mentions(text: str, bare: str, target: str) -> bool:
@@ -1809,13 +1824,17 @@ def _only_readers_name(command: str, h: Heredoc, hdocs: List[Heredoc], target: s
     # `$_` is the last word of the command before it, inside double quotes too.
     if re.search(r"\$\{?_", rest) or _READER_UNSAFE_RE.search(re.sub(r"\$\{[A-Za-z]\w*\}", " ", bare)):
         return False
-    start = 0
+    start, printed = 0, False
     for m in re.finditer(r"&&|\|\||;|\n|(?<!>)\|&?|(?<![<>&])&(?![>&])|$", bare):
         seg, seg_bare = rest[start:m.start()].strip(), bare[start:m.start()]
         start = m.end()
-        if not _mentions(seg, seg_bare, target):
+        if printed and not _is_filter(seg):
+            return False
+        named = _mentions(seg, seg_bare, target)
+        printed = (named or printed) and m.group() in ("|", "|&")
+        if not named:
             continue
-        if (m.group() in ("|", "|&") or "=" in seg.split()[0]
+        if ("=" in seg.split()[0]
                 or ">" in _HARMLESS_REDIRECT_RE.sub(" ", seg_bare)
                 or not _PASSIVE_COMMAND_RE.fullmatch(seg)):
             return False
@@ -1943,49 +1962,64 @@ _FIXED_SSH_RE = re.compile(r"ssh(?: -[46CnqTtx]+| -p \d+)* (?:\w[\w.-]*@)?\w[\w.
 
 
 def _only_edits_files(body: str) -> bool:
-    """True when a Python script reads and writes plain files it names as
-    literals (``open('tests/cases.py')``) and otherwise only handles strings.
-    It may run a fixed ``git diff --stat`` or ``ls`` afterwards. An allow list
-    of syntax, names and methods: anything else could reach a program."""
+    """See :func:`_edited_files`."""
+    return _edited_files(body) is not None
+
+
+def _edited_files(body: str) -> Optional[List[str]]:
+    """The files a Python script opens, when it reads and writes plain files it
+    names as literals (``open('tests/cases.py')``) and otherwise only handles
+    strings, else None. It may run a fixed ``git diff --stat`` or ``ls``
+    afterwards, whose words are in the list too. An allow list of syntax, names
+    and methods: anything else could reach a program."""
     import ast
     import sys
     # Python reads a `coding:` line and control characters its own way.
     if re.search(r"coding[:=]|[^\S \n\t]|[\x00-\x08\x0e-\x1f]", body):
-        return False
+        return None
     try:
         nodes = list(ast.walk(ast.parse(body)))
     except (SyntaxError, ValueError, RecursionError):
-        return False
+        return None
     if not all(type(n).__name__ in _EDIT_NODES for n in nodes):
-        return False
+        return None
     stored: dict = {}
     for n in nodes:
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             stored[n.id] = stored.get(n.id, 0) + 1
     if any(name in _EDIT_BUILTINS or name in _EDIT_MODULES for name in stored):
-        return False
-    text = {n.targets[0].id: n.value.value for n in nodes
-            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
-            and stored[n.targets[0].id] == 1 and isinstance(n.value, ast.Constant)}
+        return None
+    # What each name can hold, for names only ever given a value by `name = value`.
+    values: dict = {}
+    for n in nodes:
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            values.setdefault(n.targets[0].id, []).append(n.value)
+    values = {name: v for name, v in values.items() if len(v) == stored[name]}
     # Before 3.10 there is no list of modules, so every top name counts as one.
     modules = getattr(sys, "stdlib_module_names", None)
+
+    def plain(path) -> bool:
+        # An extension: `config` and `pre-commit` are files git itself reads.
+        # Not a module Python would load from this folder (`traceback.py`).
+        return (isinstance(path, str) and bool(re.fullmatch(_PLAIN_PATH + r"\.\w+", path))
+                and not (path.endswith((".py", ".pyc", ".pyd", ".so")) and (modules is None or re.split(r"[./]", path)[0] in {
+                    *modules, "sitecustomize", "usercustomize"})))
+
+    files: List[str] = []
     checked = set()
     for n in nodes:
         if isinstance(n, ast.Import) and any(a.name not in _EDIT_MODULES or a.asname for a in n.names):
-            return False
+            return None
         if not isinstance(n, ast.Call):
             continue
         f = n.func
         if isinstance(f, ast.Name) and f.id == "open":
             arg = n.args[0] if n.args else None
-            path = arg.value if isinstance(arg, ast.Constant) else text.get(getattr(arg, "id", ""))
-            # An extension: `config` and `pre-commit` are files git itself reads.
-            # Not a module Python would load from this folder (`traceback.py`).
-            if (not isinstance(path, str) or not re.fullmatch(_PLAIN_PATH + r"\.\w+", path)
-                    or (path.endswith((".py", ".pyc", ".pyd", ".so")) and (modules is None or re.split(r"[./]", path)[0] in {
-                        *modules, "sitecustomize", "usercustomize"}))
-                    or any(k.arg not in ("mode", "encoding", "newline", "errors") for k in n.keywords)):
-                return False
+            given = values.get(arg.id, [None]) if isinstance(arg, ast.Name) else [arg]
+            paths = [getattr(v, "value", None) if isinstance(v, ast.Constant) else None for v in given]
+            if not all(map(plain, paths)) or any(k.arg not in ("mode", "encoding", "newline", "errors") for k in n.keywords):
+                return None
+            files += paths
             checked.add(id(f))
         elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "subprocess":
             argv = n.args[0].elts if len(n.args) == 1 and isinstance(n.args[0], ast.List) else []
@@ -1993,16 +2027,17 @@ def _only_edits_files(body: str) -> bool:
                     or not all(isinstance(a, ast.Constant) and isinstance(a.value, str) and " " not in a.value for a in argv)
                     or not _REPORT_ARGV_RE.fullmatch(" ".join(a.value for a in argv))
                     or any(k.arg not in ("check", "text", "capture_output") for k in n.keywords)):
-                return False
+                return None
+            files += [a.value for a in argv]
             checked.update((id(f), id(f.value)))
     for n in nodes:
         if isinstance(n, ast.Attribute) and id(n) not in checked and n.attr not in _EDIT_METHODS:
-            return False
+            return None
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in checked:
             # open and subprocess only as the calls checked above, never as values.
             if n.id in ("open", "subprocess") or not (n.id in stored or n.id in _EDIT_BUILTINS or n.id in _EDIT_MODULES):
-                return False
-    return True
+                return None
+    return files
 
 
 def _fixed_ssh(part: str) -> bool:
@@ -2101,11 +2136,16 @@ def printed_text_spans(command: str) -> List[Tuple[int, int]]:
     messages: List[Tuple[int, int]] = []
     if not layout.contained:
         return _never_runs(command, layout, out, messages)
-    for start, end, piped in layout.statements:
+    for i, (start, end, _) in enumerate(layout.statements):
         bare = layout.bare[start:end]
-        if piped or "<" in bare or ">" in _HARMLESS_REDIRECT_RE.sub(" ", bare) or re.search(r"\bprintf\s+-v", bare):
+        last = i  # what it prints may go through filters to the screen, nowhere else
+        while _PIPE_RE.match(layout.bare, layout.statements[last][1]):
+            last += 1
+        if not all(_is_filter(layout.text[a:b]) for a, b, _ in layout.statements[i + 1:last + 1]):
             continue
-        message_only = re.search(r"(?:^|[\s/])(?:git|gh)\s", bare)
+        if "<" in bare or ">" in _HARMLESS_REDIRECT_RE.sub(" ", bare) or re.search(r"\bprintf\s+-v", bare):
+            continue
+        message_only = re.search(r"(?:^|[\s/])(?:git(?!\s+grep\s)|gh)\s", bare)
         for s, e, *_ in layout.spans:
             if (start <= s and e < end and is_inert_match(command[start:end], s - start, e + 1 - start)
                     and (not message_only or _MESSAGE_HEAD_RE.fullmatch(layout.bare[start:s]))):
@@ -2113,6 +2153,173 @@ def printed_text_spans(command: str) -> List[Tuple[int, int]]:
                 if message_only:
                     messages.append((s, e + 1))
     return _never_runs(command, layout, out, messages)
+
+
+# Options of a search that take the next word, which is then no pattern.
+_SEARCH_VALUE_RE = re.compile(r"-\w*[fABCmdDgtT]|--\S+")
+_MESSAGE_OPENER_RE = re.compile(r"\"\$\(cat\s*$")
+_CD_TO_RE = re.compile(r"\b(?:cd|pushd)\s+(?:--\s+)?([^\s;&|]+)")
+_MESSAGE_WORD_RE = re.compile(r"(?:git|gh)[ \t].*[ \t](?:-\w*m|--(?:message|title|body|notes))(?:[ \t]*|=)", re.S)
+
+
+def _names_no_file(head: str) -> bool:
+    """True when the quoted word after ``head``, the start of a statement, is
+    printed, searched for or a message: not a file the command opens."""
+    if _MESSAGE_WORD_RE.fullmatch(head):
+        return True
+    try:
+        words = shlex.split(head)
+    except ValueError:
+        return False
+    if words[:1] in (["echo"], ["printf"]):
+        return True
+    if words[:2] == ["git", "grep"]:
+        words = words[1:]
+    if not head[-1:].isspace() or words[:1] not in (["grep"], ["egrep"], ["fgrep"], ["rg"], ["ag"], ["ack"]):
+        return False
+    if re.fullmatch(r"-\w*e|--regexp", words[-1]):
+        return True
+    # The first plain word is the pattern, unless an option gave one already.
+    return (all(re.fullmatch(r"-\w+|--[\w-]+(?:=.*)?", w, re.S) for w in words[1:])
+            and not any(re.match(r"-\w*[ef]|--(?:regexp|file)", w) for w in words[1:])
+            and not (_SEARCH_VALUE_RE.fullmatch(words[-1]) and "=" not in words[-1]))
+
+
+def _output_is_used(outside: str) -> bool:
+    """True when something in ``outside`` can act on what a command prints or a
+    note lists: ``cat $(python3 x.py)``, ``| while read f``, ``wc --files0-from``."""
+    text = join_lines(outside)
+    if _NESTING_RE.search(text) or "files0-from" in text:
+        return True
+    bare = _outside_quotes(text, quoted_spans(text))
+    if "<" in re.sub(r"<<-?", " ", bare):  # read f < x.py
+        return True
+    start, piped = 0, False
+    for m in _STATEMENT_END_RE.finditer(bare):
+        if piped and not _is_filter(text[start:m.start()]):
+            return True
+        start, piped = m.end(), m.group() in ("|", "|&")
+    return False
+
+
+def _nothing_reads(outside: str, at: int, files: Optional[List[str]]) -> bool:
+    """True when the statements beside the script at ``at`` (heredoc bodies are
+    blank) only print, change folder or report, and none names one of ``files``."""
+    text = join_lines(outside)
+    bare = _outside_quotes(text, quoted_spans(text))
+    if _output_is_used(outside) or any(name.rsplit("/", 1)[-1] in text for name in files or ()):
+        return False
+    start = 0
+    for m in _STATEMENT_END_RE.finditer(bare):
+        part, start, first = text[start:m.start()].strip(), m.end(), start
+        if first <= at <= m.start() or not part or part.startswith("#"):
+            continue  # the script's own line, or a comment
+        if not (re.fullmatch(r"cd[ \t]+[\w~./-]+", part) or _is_filter(part)
+                or _REPORT_COMMAND_RE.fullmatch(part) or _REPORT_ARGV_RE.fullmatch(part)):
+            return False
+    return True
+
+
+def _is_note(command: str, h: Heredoc, hdocs: List[Heredoc], name: str, outside: str) -> bool:
+    """A text file the script in heredoc ``h`` opens and nothing else here runs."""
+    ext = "." + name.rsplit(".", 1)[-1].lower()
+    return (ext in _TEXT_FILE_EXTS and not _pytest_collects(name.rsplit("/", 1)[-1], outside)
+            and not re.search(r"\*[^\s;&|]*" + re.escape(ext) + r"\b", outside, re.I)
+            and _only_readers_name(command, h, hdocs, name))
+
+
+def own_state_text_spans(command: str, patterns, path_like, scripts_run) -> List[Tuple[int, int]]:
+    """Text of ``command`` that only talks about Prismor's own state, for the
+    rules that guard it. Their patterns match a command (`` `prismor pause` ``)
+    and also a bare file name.
+
+    data_heredoc_spans blanks a whole Python body, and with it the files the
+    script opens and what it imports. Here a text file or a message counts
+    whole. In a Python script only the literal that holds the match counts, if
+    it is shell-shaped (``path_like`` tells the two apart). When the script only
+    edits notes, none of them guarded (:func:`_edited_files`), all its literals
+    count. ``scripts_run`` lists the scripts a command runs: a body that names
+    one may have just written it, so it stays live."""
+    hits = []
+    for m in patterns.finditer(command):
+        s, e = m.span()  # an anchor may take the space around its text
+        while s < e and command[s].isspace():
+            s += 1
+        while e > s and command[e - 1].isspace():
+            e -= 1
+        hits.append((s, e))
+
+    def inside(a: int, b: int) -> Optional[List[str]]:
+        """The matches in ``[a, b)``, or None when one reaches outside it."""
+        near = [(s, e) for s, e in hits if s < b and e > a]
+        if any(s < a or e > b for s, e in near):
+            return None
+        return [command[s:e].strip(" \t\n'\"") for s, e in near]
+
+    if not hits:
+        return []
+    out: List[Tuple[int, int]] = []
+    hdocs = heredocs(command)
+    outside = blank_keep_lines(command, [(h.body_start, h.end) for h in hdocs])
+    folders = ["", *(m.group(1).strip("'\"").rstrip("/") + "/" for m in _CD_TO_RE.finditer(outside))]
+    quotes = quoted_spans(outside)
+    for h in hdocs:
+        # A shell must read `<<` as a heredoc for its body to be text.
+        line_at = command.rfind("\n", 0, h.start) + 1
+        line = command[line_at:h.start]
+        if (h.expands or not _plain_heredoc(command, h) or _COMMENT_START_RE.search(line)
+                or _NESTING_RE.search(_MESSAGE_OPENER_RE.sub("", line)) or "<(" in line
+                or any(q[0] <= h.start < q[1] for q in quotes) and not _MESSAGE_OPENER_RE.search(line)):
+            continue
+        if _is_text_heredoc(command, h):
+            out.append((h.body_start, h.body_end))
+            continue
+        literals = _python_data_body(command, h)
+        if literals is None:
+            continue
+        literals = [(h.body_start + a, h.body_start + b) for a, b in literals]
+        body = command[h.body_start:h.body_end]
+        # A script written here may be named again only where Python runs it.
+        target = (_sink_target(_opener_tokens(command, h)) or "").rsplit("/", 1)[-1]
+        if target and re.sub(r"\bpython[\d.]*(?:[ \t]+-[A-Za-z]+)*[ \t]+\S*" + re.escape(target), " ", outside).count(target) > 1:
+            continue
+        # What a script prints must not land in a file. `cat > x.py <<` is no print.
+        prints = _HARMLESS_REDIRECT_RE.sub(" ", outside[:line_at] + re.sub(r"^(.*\b(?:cat|tee)[ \t]+)>{1,2}", r"\1", line) + outside[h.start:])
+        if ">" in _outside_quotes(prints, quoted_spans(prints)):
+            continue
+        files = _edited_files(body)
+        if files is not None and not _output_is_used(outside):
+            # The opener in front, for a rule that looks for a script and a file name.
+            if any(patterns.search(f"{opener}{folder}{name}") for name in files for folder in folders
+                   for opener in ("", "python3 - <<'E'\n")):
+                continue
+            if all(_is_note(command, h, hdocs, name, outside) for name in files) or edit_script_spans(command):
+                out += literals
+                continue
+        # Not known to be notes, so nothing here may read back what it wrote.
+        if not _nothing_reads(outside, h.start, files):
+            continue
+        # The script may write something that the rest of the command runs.
+        if (any(p.rsplit("/", 1)[-1] in body for p in scripts_run(outside))
+                or (re.search(r"\bgit\b", outside) and re.search(r"\.git\b|hookspath|\.husky", body, re.I))):
+            continue
+        for a, b in literals:
+            near = inside(a, b)
+            if near and (command[a] == "#" or not any(map(path_like.search, near))):
+                out.append((a, b))
+
+    printed = printed_text_spans(command)
+    layout = _layout(command, hdocs) if printed else None
+    for a, b in printed:
+        near = inside(a, b)
+        if not near or layout is None:
+            continue
+        if any(map(path_like.search, near)) and not command[a:b].lstrip().startswith("#"):
+            start = max(s for s, *_ in layout.statements if s <= a)
+            if not _names_no_file(layout.text[start:a].lstrip()):
+                continue
+        out.append((a, b))
+    return out
 
 
 def written_text_spans(command: str) -> List[Tuple[int, int]]:
