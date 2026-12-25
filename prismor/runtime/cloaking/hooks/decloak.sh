@@ -68,6 +68,12 @@ if [[ -n "$placeholders" ]]; then
   done <<< "$placeholders"
 fi
 
+# The LLM proxy's wrapper (proxy_placeholders.py) around one quoted word fills
+# its placeholders itself. Filled here, a value would land in the text its inner
+# `bash -c` parses. The word must be exactly one: nothing may follow it.
+proxy_re="^prismor cloak run -- bash -c '([^']|'\"'\"')*' prismor-proxy\$"
+[[ -n "$placeholders" && "$cmd" =~ $proxy_re ]] && placeholders=""
+
 session_id="$(printf '%s' "$input" | jq -r '.session_id // empty' | tr -cd 'A-Za-z0-9._-')"
 if [[ -n "$placeholders" ]]; then
   # shellcheck source=_ledger.sh

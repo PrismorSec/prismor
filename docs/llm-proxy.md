@@ -212,6 +212,32 @@ the refusal. An agent handed a silent no-op simply tries again; one told why
 stops. For Claude Code the call is instead renamed `Blocked_by_Prismor__<rule>` with
 the reason as its input, so the agent reads the refusal and carries on with the turn.
 
+**Commands that name a cloaked secret.** The model only ever sees the placeholder,
+so that is what its command holds. A shell never fills one in, and an agent with no
+Prismor hook has nothing else that would. When policy allows such a call, the proxy
+hands it over as
+
+```bash
+prismor cloak run -- bash -c '<the command>' prismor-proxy
+```
+
+which fills in the values as the command starts, screens the filled-in command, and
+masks its output. It works in both modes, for shell calls in every API above and for
+the `cmd` strings in a Codex code-mode script. When the agent sends the conversation
+back, the proxy restores the original command, so the model never sees the wrapper.
+
+- It needs the proxy on the agent's machine (a loopback address), `prismor` on the
+  agent's `PATH`, and the secret in that machine's vault (`prismor cloak add`).
+  Anything else is passed on unchanged, so the hosted proxy never does this.
+- Claude Code with Prismor's cloak hooks is left alone: its hook does the same job.
+- The agent asks permission for, and shows, the wrapped command. A rule in its own
+  settings such as `Bash(curl:*)`, allow or deny, does not match it. Prismor's
+  policy has already judged the command inside.
+- The output arrives when the command ends, also for one sent to the background.
+- Not covered: Windows, Claude Code's `Monitor`, an argument list that is not a
+  shell's `-c`, a command a code-mode script builds from pieces, and requests the
+  client signed for AWS itself.
+
 This holds for every call type the client is expected to run, including the
 Responses API's `shell_call`, `apply_patch_call`, `computer_call` and
 `mcp_approval_request`, and chat `custom` tools. An unknown `*_call` type is
