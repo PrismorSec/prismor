@@ -142,6 +142,8 @@ def test_copilot_policy_hook_install_reinstall_uninstall(sysdir):
         [entry] = entries  # one each, not one per install
         assert "--agent copilot" in entry["command"] and "--mode enforce" in entry["command"]
         assert str(sysdir / "hook-dispatch.py") in entry["command"] and "--workspace" not in entry["command"]
+        # Live on 1.0.129: with "command" alone in a policy file, Copilot denies every call.
+        assert entry["powershell" if os.name == "nt" else "bash"] == entry["command"]
     if os.name != "nt":
         assert stat.S_IMODE(ours.stat().st_mode) == 0o644
     assert vendor.read_bytes() == before
@@ -232,6 +234,12 @@ def test_doctor_reports_a_policy_file_copilot_would_not_accept(sysdir, tmp_path,
     assert row()["state"] == "fail" and str(ours) in row()["detail"]
     _copilot(hooks.install_hooks, mode="enforce")  # re-running setup repairs it
     assert row()["state"] == "ok"
+    elsewhere = tmp_path / "elsewhere.json"
+    ours.rename(elsewhere)
+    ours.symlink_to(elsewhere)
+    assert row()["state"] == "fail" and "symlink" in row()["detail"]
+    _copilot(hooks.install_hooks, mode="enforce")
+    assert row()["state"] == "ok" and not ours.is_symlink()
     monkeypatch.setattr(hooks, "_ROOT_UID", os.getuid() + 1)  # someone else owns it
     assert row()["state"] == "fail"
 

@@ -126,7 +126,7 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
         elif current_agent == "codex":
             config = _merge_codex(config, command)
         elif current_agent == "copilot":
-            config = _merge_copilot(config, command)
+            config = _merge_copilot(config, command, policy=system)
         elif current_agent == "grok":
             config = _merge_grok(config, command)
         elif current_agent == "kiro":
@@ -155,6 +155,8 @@ def install_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str, m
 
         if system:
             system_install.mkdir_public(config_path.parent)
+            if current_agent == "copilot" and config_path.is_symlink():
+                config_path.unlink()  # Copilot skips a symlinked policy file
         else:
             config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
@@ -594,15 +596,19 @@ def agy_snap_problem(scope: str, config: Path) -> Optional[Tuple[str, str]]:
 
 
 def _copilot_policy_problem(path: Path) -> Optional[str]:
-    """Why Copilot CLI would not accept this policy hook file, or None. It wants
-    one owned by root that nobody else can write (Linux and macOS)."""
+    """Why Copilot CLI would skip this policy hook file, or None. On Linux and
+    macOS it wants a regular file owned by root that nobody else can write, and
+    runs every call unscreened otherwise (seen live on Linux, 1.0.129)."""
     if _IS_WINDOWS:
         return None
+    if path.is_symlink():
+        return (f"{path} is a symlink, so Copilot CLI skips it and this hook screens nothing. "
+                "Fix: put a regular file there, owned by root with mode 644")
     st = path.stat()
     if st.st_uid == _ROOT_UID and not st.st_mode & 0o022:
         return None
-    return (f"{path} must be owned by root and writable by nobody else, or Copilot CLI does not accept it. "
-            "Fix: sudo prismor setup --system")
+    return (f"Copilot CLI skips {path}, so this hook screens nothing: root must own the file and nobody "
+            f"else may write it. Fix: sudo chown root '{path}' && sudo chmod 644 '{path}'")
 
 
 def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool = False,
@@ -2822,8 +2828,13 @@ def _remove_legacy_plugin_registration(agent: str, scope: str, workspace: Path) 
     return removed
 
 
-def _merge_copilot(config: Dict[str, Any], command: str) -> Dict[str, Any]:
+def _merge_copilot(config: Dict[str, Any], command: str, policy: bool = False) -> Dict[str, Any]:
     hooks = dict(config.get("hooks", {}))
+    # A policy file must name the shell. GitHub documents "command" as the
+    # fallback for both, but there Copilot 1.0.129 answers "Neither 'bash' nor
+    # 'powershell' specified" and denies every call. "command" stays, for doctor
+    # and uninstall, which find our entries by it.
+    shell = {"type": "command", "powershell" if _IS_WINDOWS else "bash": command} if policy else {}
     # PascalCase names: Copilot then sends Claude-shaped payloads and honours
     # the flat permissionDecision deny on PreToolUse (verified live, #481).
     # "UserPromptSubmitted" never fires, so drop our entry from older installs.
@@ -2834,7 +2845,7 @@ def _merge_copilot(config: Dict[str, Any], command: str) -> Dict[str, Any]:
     # Stop carries transcript_path (the session's events.jsonl), where replies.py
     # reads the turn's reply; no Copilot hook carries the reply itself.
     for event_name in ["PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"]:
-        hooks[event_name] = _merge_simple_command_entries(hooks.get(event_name, []), command)
+        hooks[event_name] = _merge_simple_command_entries(hooks.get(event_name, []), command, **shell)
     return {**config, "version": config.get("version", 1), "hooks": hooks}
 
 

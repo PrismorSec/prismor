@@ -6958,7 +6958,7 @@ def _print_status_overview(workspace: Path) -> None:
     if _stale:
         print(f"  {_color('Note:', _YELLOW)}        {', '.join(f'{a} ({s})' for a, s in _stale)} hooks predate reply "
               "capture, so the session trail misses replies and turns a Stop hook started. Refresh: "
-              + ("sudo prismor setup --system" if _stale[0][1] == "system"
+              + ("an admin re-runs prismor setup --system with the same options" if _stale[0][1] == "system"
                  else f"prismor install-hooks --agent {_stale[0][0]} --scope {_stale[0][1]}"))
     try:
         from prismor.runtime import hook_drift

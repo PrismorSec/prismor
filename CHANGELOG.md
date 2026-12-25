@@ -6,6 +6,7 @@
 - **A secret from your vault is caught when you type it in a prompt, in every agent that reports prompts.** Outside Claude Code, Prismor only recognised the shapes of common keys, so a registered database password typed in Codex or Antigravity reached the model with no message. It is now swapped for its own placeholder: enforce mode stops the prompt, observe mode tells the model. To send a prompt unchecked, start it with `!!allow `.
 
 ### Added
+- **`prismor setup --system` covers GitHub Copilot CLI.** It writes a policy hook file where Copilot reads the machine administrator's hooks (`/etc/github-copilot/policy.d/50-prismor.json`, on Windows `C:\ProgramData\GitHub\Copilot\policy.d\50-prismor.json`). It keeps running when the company allows managed hooks only, and user and repository settings cannot turn it off. Other files in that folder are left alone. `prismor doctor` fails when Copilot would skip the file because of its owner or permissions, or because it is a symlink.
 - **Cloaked secrets work behind the proxy without hooks.** When an agent behind a local `prismor proxy` is allowed a shell command that names a secret in your vault, the proxy hands it over wrapped in `prismor cloak run`, which fills in the value and masks the output. Before, the shell got the placeholder. The model never sees the wrapper. Claude Code with cloak hooks is left as it was.
 
 ### Changed
@@ -16,6 +17,7 @@
 - **Setup and `status` say that the cloaking hooks are for Claude Code.** Setup used to print `cloak=yes` for Codex and Antigravity too, though it installs no cloaking hooks there. OpenCode still masks through its own plugin.
 
 ### Fixed
+- **`prismor doctor` and `prismor status` list machine-wide hooks.** On a machine with only a system install they said no hooks were installed.
 - **A doc may show the secret placeholder with a made-up name.** Writing a note, a PR body or an edit script that mentions `@@SECRET:NAME@@` in a quoted heredoc was refused because no secret has that name. The text now stays as written and the agent is told so. A name used anywhere else in the command is still refused.
 - **Notes and edits that mention Prismor's own commands or files stop less often.** A search for such a name, a commit message, a PR body and a script that only edits a note were refused by the rules that protect Prismor, because the text looked like the act. They pass when nothing in the same call can run or open what the text names. A script that opens a protected file, or a call that runs what it wrote, is still refused.
 - **Words that are only printed or recorded stop fewer calls.** A comment, an `echo` and a commit message were already skipped under a mode. The other rules that read a shell command now skip them too, when nothing in the call can run or read back the text. Rules your organization set do not get this.
