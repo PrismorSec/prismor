@@ -54,6 +54,10 @@ count, and a sample before accepting. Accepted rules are appended to your
 project's `.prismor/policy.yaml`, so they're version-controlled and
 shareable like any other rule.
 
+A mined rule matches the commands that recurred, up to five spellings of each,
+and not every use of the tool. Running `prismor learn` again updates what is
+pending instead of adding copies.
+
 ---
 
 ## Commands
@@ -76,8 +80,8 @@ prismor learn --reject <id>        # discard a candidate
 | `--min-support` | 3 | Minimum occurrences before a pattern becomes a candidate. |
 | `--fp-threshold` | 5 | Dismissal count at which a rule is flagged as a false positive. |
 | `--candidates` | — | List pending candidates instead of re-mining. |
-| `--apply <id>` | — | Accept a candidate into `.prismor/policy.yaml`. |
-| `--reject <id>` | — | Reject a candidate. |
+| `--apply <id>` | — | Accept a candidate into `.prismor/policy.yaml`. A drafted exception also needs the Prismor password. |
+| `--reject <id>` | — | Reject a candidate or a drafted exception. It is not proposed again. |
 | `--json` | — | Emit raw JSON. |
 | `--console` | — | First pull reviewers' true/false-positive labels from the org console (enrolled machines). |
 
@@ -109,8 +113,8 @@ decision, so `prismor learn --console` pulls those labels first.
 4. `prismor learn --console` pulls the labels on this device's events and joins
    them to the local command by event id. The command never leaves a redacted
    device, so only the device can turn a label into a rule.
-   - A confirmed **false positive** flags the rule from the first label, with
-     the command that was blocked, and recommends a narrow allowlist entry.
+   - A confirmed **false positive** flags the rule from the first label and
+     drafts an exception for the command that was blocked (next section).
    - A confirmed **true positive** pins the rule. It is still listed if it is
      noisy, but the advice is to narrow its pattern, never to lower or allow it.
 
@@ -118,6 +122,36 @@ decision, so `prismor learn --console` pulls those labels first.
 prismor report-fp evt_0123 --reason "reads CLAUDE.md, does not write it"
 prismor learn --console
 ```
+
+### From a label to an exception
+
+For each false-positive label, `prismor learn` drafts an exception that covers
+that whole command and nothing wider. It then replays the draft offline against
+this workspace's policy. A draft is offered only when all of this holds:
+
+- today's rules still stop the command, with the evidence the reviewer saw;
+- the exception lifts that rule for that command;
+- every attack in the bundled test pack that this rule catches is still caught,
+  alone and chained before or after the command.
+
+The pack holds a small set of known cases. Passing it does not prove that a
+command is safe, so a person still decides:
+
+```bash
+prismor learn --console        # drafts are listed with an id
+prismor learn --apply 12       # shows the command, asks for the Prismor password
+prismor allow --undo <id>      # take it back
+```
+
+`--apply` pulls the labels again and repeats every check first. Where your
+organization enforces the rule, a local exception would have no effect, so the
+report links the event on the console instead. An admin can allow the exact call
+there.
+
+No exception is drafted when a reviewer also confirmed a true positive for the
+rule, when the rule guards Prismor itself or depends on earlier calls in the
+session, when the command holds a secret, when the call ran in another folder,
+or when it is not a shell command. The report gives the reason for each label.
 
 ---
 

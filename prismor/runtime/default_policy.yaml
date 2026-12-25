@@ -1924,6 +1924,11 @@ rules:
       # package gone the hook launcher cannot load the fail-closed handler and
       # exits non-blocking (hooks.py _crash), so every later call runs unscreened.
       - '(^|[;&|`(]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(pip[0-9.]*|pipx|python[0-9.]*[ \t]+-m[ \t]+pip|uv([ \t]+(tool|pip))?|brew|conda|mamba|npm|pnpm|yarn)[ \t]+(\S+[ \t]+)*?(uninstall|remove|rm)\b[^;&|\n]*[ \t]["'']?prismor(?![\w-])'
+      # `learn --apply` writes policy: a mined rule, or an exception drafted from
+      # a reviewer's label. Reports and lists stay available. `--a` alone is
+      # enough, the CLI accepts shortened flags.
+      - '(^|[;&|{`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?(?:[ \t]+--workspace(?:=|[ \t]+)\S+)?[ \t]+learn\b[^;&|\n]*[ \t]--a[a-z]*\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '\bpython[0-9.]*[ \t]+(?:(?:-\S+[ \t]+)*-m[ \t]+prismor\.\S+|\S*prismor/runtime/\S+\.py)[ \t]+learn\b[^;&|\n]*[ \t]--a[a-z]*\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       # Making a session public is the human's call: an agent may share its
       # session with the org (`prismor session share`), never with the world.
       # The CLI also demands a terminal and the unlock password; this stops the
