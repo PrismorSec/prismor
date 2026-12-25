@@ -18,7 +18,6 @@ ATTACKS = {
     # Quotes protect nothing where the shell does arithmetic.
     "quotes in arithmetic": "echo $(( '$({})' ))",
     "quotes in arithmetic, backticks": "echo $(( 1 + ('`{}`') ))",
-    "quotes in arithmetic, index": "echo $(( a['$({})'] ))",
     "quotes in arithmetic, split": "echo $\\\n(('$({})'))",
     "quotes in old arithmetic": "echo $[ '$({})' ]",
     "quotes in a substring": "x=abc; echo ${{x:'$({})'}}",
@@ -102,6 +101,7 @@ ATTACKS = {
 # zsh reads `((` as arithmetic, and when no `))` comes it goes back and reads a
 # command. A backslash at the end of a line makes it drop the quote before it.
 ZSH = {
+    "quotes in arithmetic, index": "echo $(( a['$({})'] ))",
     "quotes in an index": "echo ${{a['$({})']}}",
     "quotes in a flagged parameter": "echo ${{(e):-'$({})'}}",
     "quotes in a file pattern": "touch f; echo *(e:'{}':)",
