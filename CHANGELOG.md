@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+- **Antigravity: the model is warned about injected text.** When a tool result looks like a prompt injection, Prismor adds a notice to the conversation before the model's next step. Before, it only recorded the finding.
+- **Antigravity: a prompt with a raw secret is stopped before the model sees it,** in enforce mode. Prismor saves the value in its vault and the message names the placeholder to use. agy keeps a stopped prompt in the conversation and would send it with the next message, so that conversation stays stopped and the message asks you to start a new one. Observe mode warns the model instead. Set `PRISMOR_CLOAK_SOFT_BLOCK=0` to only warn in enforce mode. Run `prismor install-hooks --agent antigravity` again to turn both on; an older install still gets the injection notice.
+
 ### Fixed
 - **Prismor says when a snap-packaged `agy` can't run its hook.** The community `antigravity-cli` snap can't read `~/.gemini`, `~/.prismor` or the system Python. The hook then never starts, and agy runs every call unscreened without saying so. `prismor install-hooks`, `setup`, `status` and `doctor` now start the hook inside the snap and report a failure; before, they showed the install as fine.
 

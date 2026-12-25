@@ -702,7 +702,7 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
                          for event, spec in group.items() if commands(spec)}
                 unknown = wired - set(entry.events)
                 pre_events = {event for event in entry.events if _is_pre_action(event)
-                              and "prompt" not in event.lower() and event != "PermissionRequest"}
+                              and "prompt" not in event.lower() and event not in ("PermissionRequest", "PreInvocation")}
                 if unknown:
                     row.update(state="fail", detail="dispatcher under unsupported hook events: "
                                + ", ".join(sorted(unknown)))
@@ -4853,7 +4853,9 @@ def _normalize_gemini(payload: Dict[str, Any], session_id: str, workspace: Path)
 # PostToolUse carries no output, and its transcript row is not written until it
 # returns, so it is not registered: PostInvocation and Stop (flat handler lists,
 # answered with {}) read prompts, replies and tool output from the transcript
-# instead (replies.antigravity_events).
+# instead (replies.antigravity_events). PreInvocation runs before every model
+# call: it carries Prismor's notices to the model and can stop a prompt
+# (hook_dispatch._antigravity_turn).
 
 
 def _strip_antigravity(config: Dict[str, Any], marker: str) -> tuple[Dict[str, Any], bool]:
@@ -4888,7 +4890,8 @@ def _strip_antigravity(config: Dict[str, Any], marker: str) -> tuple[Dict[str, A
 
 def _merge_antigravity(config: Dict[str, Any], command: str) -> Dict[str, Any]:
     """Register Prismor as the `prismor` named hook: PreToolUse screens each
-    call, PostInvocation and Stop pick up tool output."""
+    call, PreInvocation can stop a prompt or warn the model, PostInvocation and
+    Stop pick up tool output."""
     def handler(cmd: str) -> Dict[str, Any]:
         # Antigravity's default is 30s; a cold dispatcher plus a judge call can
         # exceed that, and a timed-out hook does not block.
@@ -4904,7 +4907,7 @@ def _merge_antigravity(config: Dict[str, Any], command: str) -> Dict[str, Any]:
         **config,
         "prismor": {
             "PreToolUse": [{"matcher": "*", "hooks": [handler(command)]}],
-            **{event: [handler(named(event))] for event in ("PostInvocation", "Stop")},
+            **{event: [handler(named(event))] for event in ("PreInvocation", "PostInvocation", "Stop")},
         },
     }
 
