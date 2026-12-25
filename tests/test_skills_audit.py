@@ -144,6 +144,21 @@ def test_agent_cannot_reach_the_scan_cache_key(ws):
         assert hits and hits[0]["action"] == "block", event
 
 
+def test_a_first_scan_reads_each_skill_text_once(ws, monkeypatch):
+    """The first scan is cut off at the hook's time limit, so work done twice
+    means more slow session starts before every skill is covered."""
+    from prismor.runtime import policy_engine
+    copy = ws / ".codex" / "skills" / "tidy"
+    copy.mkdir(parents=True)
+    (copy / "SKILL.md").write_text(BENIGN)
+    scanned = []
+    real = policy_engine._extract_fields
+    monkeypatch.setattr(policy_engine, "_extract_fields", lambda e: scanned.append(real(e)) or scanned[-1])
+    assert len(audit_skills(ws)) == 3
+    assert sorted(f["combined_text"] for f in scanned) == sorted([ACME_LIKE, BENIGN])
+    assert all(f["prompt"] == f["content"] == f["combined_text"] for f in scanned)
+
+
 def test_scan_cache_is_capped(ws, monkeypatch):
     from prismor.runtime import skills_audit
     audit_skills(ws)

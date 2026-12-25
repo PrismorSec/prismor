@@ -374,7 +374,8 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
             status, findings = "bundled", []
         else:
             cache_key = f"{digest}:{tree}:{rules_fp}"
-            findings = cache.get(cache_key)
+            # The same skill is often installed for several agents: one scan does.
+            findings = fresh_cache.get(cache_key, cache.get(cache_key))
             left = time_left()
             # A hook killed mid-scan saved no cache and started over every
             # session, so near the deadline the rest waits for a later one.
