@@ -6940,7 +6940,9 @@ def _extract_fields(event: Dict[str, Any]) -> Dict[str, str]:
     combined_parts = []
     for key in ("prompt", "response", "content", "stdout", "stderr"):
         val = event.get(key)
-        if val:
+        # Skill and MCP tool scans send the same text as prompt and content;
+        # joining both made every rule read it twice.
+        if val and str(val) not in combined_parts:
             combined_parts.append(str(val))
 
     raw_command = str(event.get("command", ""))
