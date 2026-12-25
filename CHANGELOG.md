@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.94.8] — 2026-12-24
+
 ### Security
 - **Text that a command also prints is checked more strictly.** 1.94.7 could take a command for the text of a note when another part of the same line went on to run it. The text of `tee`, `git`, `gh` and Python heredocs is now skipped only when nothing else in the command can use it. Update if you run 1.94.7.
 - **An unlock window covers only the folder it names.** `prismor unlock` said the agent may edit policy in one folder, but an agent working there could also change another project's policy and the user-wide one. The window is now checked against the files a call would change. To let an agent edit the user-wide settings, or pause Prismor, run `prismor unlock` from your home folder. A command whose target can't be read for certain stays blocked, and the message says why.
