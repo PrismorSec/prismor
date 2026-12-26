@@ -289,6 +289,28 @@ prismor sweep --redact --purge             # redact with no vault backup (no rec
 Run `prismor sweep` dry first; if something looks like a false positive, check
 the cloak pattern list before reaching for `--purge`.
 
+Sweep sorts what it finds:
+
+- **Known vendor keys**, such as `sk-ant-…`, `ghp_…`, `AKIA…`, signed tokens
+  (JWTs) and private keys. `--redact` and `--clean` act on these.
+- **Possible secrets**, such as a random value after the word "key". An AWS
+  secret access key and a password are in this group. Sweep lists them and
+  changes them only with `--include-weak`. Look at the list first.
+- **Names, ids, hashes and dates** are ignored. Sweep prints how many.
+
+What sweep leaves alone:
+
+- **Live config files**, such as `settings.json`, `settings.local.json`,
+  `.credentials.json`, `config.toml` and `mcp.json`. The tools need the keys in
+  them. Sweep lists them; `--redact` and `--clean` do not touch them.
+- **SQLite databases** (`.db`, `.sqlite`, `.vscdb`). Sweep reports common vendor
+  keys in them but does not edit them. Rotate those keys.
+
+Each mask is as long as the key it covers and is written over it in place, so
+lines an agent adds to a transcript during a redact are kept. Sweep exits 1 if a
+file could not be changed, a path does not exist or the passphrase is wrong. If
+gitleaks fails, it says so and uses its basic patterns.
+
 ### Forgot the vault passphrase?
 
 Once a vault exists, `--redact` and `--clean` ask for its passphrase:

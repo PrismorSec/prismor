@@ -19,6 +19,15 @@ tags        = ["anthropic", "claude", "llm", "ai"]
   [rules.allowlist]
   regexes = ['''sk-ant-[*x]{4,}''']   # already masked/redacted
 
+# Its own id: a rule that reuses a built-in id keeps the built-in keyword
+# (sk-ant-api03), so login and refresh tokens never reached the regex above.
+[[rules]]
+id          = "anthropic-oauth-token"
+description = "Claude login or refresh token"
+regex       = '''sk-ant-o[ar]t[0-9]{2}-[A-Za-z0-9\-_]{80,}'''
+keywords    = ["sk-ant-oat", "sk-ant-ort"]
+tags        = ["anthropic", "claude", "llm", "ai"]
+
 [[rules]]
 id          = "openai-api-key-v2"
 description = "OpenAI API key (sk-proj- / sk-svcacct- formats)"
@@ -40,7 +49,7 @@ tags        = ["replicate", "llm", "ai"]
 [[rules]]
 id          = "cohere-api-key"
 description = "Cohere API key"
-regex       = '''(?i)(?:cohere[_\-\s]*(?:api[_\-\s]*)?key|co-[A-Za-z0-9]{40})'''
+regex       = '''(?i)(?:cohere[_\-\s]*(?:api[_\-\s]*)?key["'\s:=]{1,10}([A-Za-z0-9]{40})|co-[A-Za-z0-9]{40})'''
 tags        = ["cohere", "llm", "ai"]
 
 [[rules]]
@@ -95,12 +104,13 @@ keywords    = [".claude", "mcp_servers", "claude_desktop_config"]
 tags        = ["claude", "mcp", "env"]
 
 [allowlist]
-# Ignore test fixtures and already-masked values across all rules
+# Ignore placeholders and already-masked values across all rules. Paths are
+# matched whole, so never skip a word like "test" here: it hid every session of a
+# project called "latest-app", and everything under /Users/spectre.
 regexes = [
   '''(?i)(?:example|placeholder|changeme|your[_-]?(?:api[_-]?)?key|<[^>]+>)''',
   '''\*{4,}''',
 ]
 paths = [
   '''(?:^|\/)\.git\/''',
-  '''(?i)(?:test|spec|fixture|mock)''',
 ]

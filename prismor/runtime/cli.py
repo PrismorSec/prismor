@@ -2744,6 +2744,9 @@ def _cmd_sweep(args: argparse.Namespace, **_: Any) -> Any:
         CI / hook contexts."""
         try:
             return _prompt_passphrase(confirm=confirm)
+        except (KeyboardInterrupt, EOFError):
+            sys.stderr.write("\n" + _color("[sweep] ", _RED) + "Cancelled. No files were changed.\n")
+            raise SystemExit(1)
         except RuntimeError as exc:
             sys.stderr.write(
                 _color("[sweep] ", _RED)
@@ -2762,6 +2765,10 @@ def _cmd_sweep(args: argparse.Namespace, **_: Any) -> Any:
         if message:
             print(json.dumps({"systemMessage": message}))
         return
+
+    if (getattr(args, "show_vault", False) or getattr(args, "restore", False)) and not _vault_exists():
+        sys.stderr.write(_color("[sweep] ", _RED) + "No vault found: nothing has been redacted on this machine.\n")
+        raise SystemExit(1)
 
     # Show vault contents
     if getattr(args, "show_vault", False):
@@ -2782,16 +2789,20 @@ def _cmd_sweep(args: argparse.Namespace, **_: Any) -> Any:
     # Scan first (needed for redact, clean, and dry-run)
     findings = scan(custom_dirs=custom_dirs)
     if not findings:
+        report_findings(findings)
         return
+    weak = getattr(args, "include_weak", False)
 
     # Clean mode (delete residue files)
     if getattr(args, "clean", False):
+        report_findings(findings)
+        print()
         sweep_info("Passphrase required to authorize deletion and update vault.")
         if _vault_exists():
             passphrase = _need_passphrase()
         else:
             passphrase = _need_passphrase(confirm=True)
-        clean(findings, passphrase)
+        clean(findings, passphrase, include_weak=weak)
         return
 
     # Redact mode
@@ -2813,7 +2824,7 @@ def _cmd_sweep(args: argparse.Namespace, **_: Any) -> Any:
             sweep_info("First-time vault setup — creating encrypted vault for secret recovery.")
             passphrase = _need_passphrase(confirm=True)
 
-        count = redact(findings, passphrase, purge=purge)
+        count = redact(findings, passphrase, purge=purge, include_weak=weak)
         if count:
             print()
             sweep_ok(f"Redacted {count} secret(s)")
@@ -5153,6 +5164,8 @@ def build_parser() -> argparse.ArgumentParser:
     sweep_parser.add_argument("--clean", action="store_true", help="Delete residue files containing secrets (vault backup first)")
     sweep_parser.add_argument("--restore", action="store_true", help="Restore secrets from the encrypted vault")
     sweep_parser.add_argument("--show-vault", action="store_true", help="Show vault contents (requires passphrase)")
+    sweep_parser.add_argument("--include-weak", action="store_true",
+                              help="With --redact or --clean: also act on possible secrets that are not in a known vendor's key format")
     sweep_parser.add_argument("--purge", action="store_true", help="With --redact: skip vault, no recovery possible")
     sweep_parser.add_argument("--all", action="store_true", help="With --restore: restore all entries")
     sweep_parser.add_argument("--file", help="With --restore: restore only this file")
