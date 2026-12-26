@@ -41,6 +41,8 @@ def _delivery(result: Dict[str, Any]) -> str:
 
 def build(events: List[Dict[str, Any]], now: Optional[datetime] = None) -> Dict[str, Any]:
     """``events``: ``{"ts", "phase", "raw"}`` of one session, oldest first."""
+    from prismor.runtime.attribution import coordinator_relay
+
     agents: Dict[str, Dict[str, Any]] = {}
     launches: Dict[str, Dict[str, Any]] = {}
     sends: Dict[str, Dict[str, Any]] = {}
@@ -105,6 +107,12 @@ def build(events: List[Dict[str, Any]], now: Optional[datetime] = None) -> Dict[
             handed_back.discard(who)
         elif kind == "prompt" and who == "main":
             prompt = str(raw.get("prompt") or "")
+            relay = coordinator_relay(prompt)
+            if relay:       # it can quote the tags below
+                sender = "outside:" + relay[0]["session"]
+                outside[sender] = "Coordinator"
+                say(ts, sender, "main", relay[1], "sent")
+                continue
             for m in _NOTE.finditer(prompt):
                 found = _RESULT.search(m[2])
                 status = _STATUS.search(m[2])

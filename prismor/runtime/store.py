@@ -2653,7 +2653,7 @@ def _first_prompts(session_ids: List[str], workspaces: List[Path]) -> Dict[str, 
     """What each session was started to do: its first real prompt, one line.
     A person recognises "fix the login bug" where a session id says nothing.
     Slash-command wrappers and pasted tags are skipped."""
-    from prismor.runtime.attribution import prompt_origin
+    from prismor.runtime.attribution import prompt_label
     want, out = set(session_ids), {}
     for ws in workspaces:
         if not want:
@@ -2674,7 +2674,7 @@ def _first_prompts(session_ids: List[str], workspaces: List[Path]) -> Dict[str, 
                         continue
                     # An app wrapper (<system-reminder>…) can fill the first KBs;
                     # the title is what the person typed after it.
-                    line = re.sub(r"<[^>]+>", " ", prompt_origin(text or "")[1])
+                    line = re.sub(r"<[^>]+>", " ", prompt_label(text or ""))
                     # Rows stored before patterned masking still hold raw keys.
                     line = " ".join(mask_secret_patterns(line).split())
                     if line and not line.startswith("/") and not line.lower().startswith(("caveat:", "clear")):
@@ -5638,9 +5638,14 @@ def _attach_refusals(events: List[Dict[str, Any]], transcript: str) -> None:
     by_text = {r["prompt"]: r["category"] for r in transcript_refusals(transcript) if r["prompt"]}
     for ev in events:
         artifacts = ev.get("artifacts") or {}
-        text = str(artifacts.get("user_message") or artifacts.get("prompt") or "").strip()
-        if ev.get("type") == "prompt" and text in by_text:
-            artifacts["refused"] = by_text[text]
+        if ev.get("type") != "prompt":
+            continue
+        # The transcript has the prompt as sent; user_message is it unwrapped.
+        for key in ("prompt", "user_message"):
+            text = str(artifacts.get(key) or "").strip()
+            if text in by_text:
+                artifacts["refused"] = by_text[text]
+                break
 
 
 #: Phases the Problems row reads in a session with no transcript. A refusal in
@@ -5878,6 +5883,7 @@ def get_hook_calls(session_ids: List[str], matcher: str, limit: int = 200) -> Li
 @_reports_failed_reads
 def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any]:
     """Return scoped rules + recent blocked findings for a session."""
+    from prismor.runtime.attribution import prompt_label
     from prismor.runtime.devlog import antigravity_input
     from prismor.runtime.replies import antigravity_outcome
     from prismor.runtime.scoped_agent import load_scoped_rules, check_scoped_rules
@@ -5994,6 +6000,7 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
                 # describe the most informative event in a session as the bare
                 # word "prompt".
                 detail = (row["command_text"] or row["path_text"] or row["url_text"]
+                          or prompt_label(artifacts.get("prompt") or "")
                           or artifacts.get("prompt") or artifacts.get("response") or "")
                 recent_events.append({
                     "_tsRaw": row["ts"],
