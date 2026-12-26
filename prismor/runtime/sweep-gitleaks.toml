@@ -9,6 +9,9 @@
 [extend]
 # Pull in gitleaks' built-in rules alongside these additions
 useDefault = true
+# A LinkedIn client ID is public, and the rule takes any 14 letters or digits
+# after "linkedin": field names, function names and profile names.
+disabledRules = ["linkedin-client-id"]
 
 [[rules]]
 id          = "anthropic-api-key"
@@ -49,7 +52,7 @@ tags        = ["replicate", "llm", "ai"]
 [[rules]]
 id          = "cohere-api-key"
 description = "Cohere API key"
-regex       = '''(?i)(?:cohere[_\-\s]*(?:api[_\-\s]*)?key["'\s:=]{1,10}([A-Za-z0-9]{40})|co-[A-Za-z0-9]{40})'''
+regex       = '''(?i)(?:cohere[_\-\s]*(?:api[_\-\s]*)?key["'\s:=]{1,10}([A-Za-z0-9]{40})|\b(?-i:co)-[A-Za-z0-9]{40}\b)'''
 tags        = ["cohere", "llm", "ai"]
 
 [[rules]]

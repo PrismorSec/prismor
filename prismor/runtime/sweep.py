@@ -529,7 +529,8 @@ def _fallback_scan(directory: Path, *, only_utf16: bool = False) -> list[dict]:
 
 
 _GIT_ID_KEY = re.compile(
-    r'"(?:sha|sha1|commit|commitsha|commit_sha|gitcommitsha|oid|head|tree|parent|revision|ref)"\s*:\s*"([0-9a-f]{40})"',
+    r'(?:"(?:sha|sha1|[a-z_]*commit|commitsha|commit_sha|gitcommitsha|oid|head|tree|parent|revision|ref)\\*"\s*:\s*\\*"'
+    r'|commit\s+)([0-9a-f]{40})(?![0-9a-z])',     # `git log`, and JSON quoted inside a transcript
     re.IGNORECASE,
 )
 

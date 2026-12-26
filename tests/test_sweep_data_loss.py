@@ -316,3 +316,21 @@ def test_a_weak_match_never_renames_a_json_field(box):
     assert sweep.redact([_f(f, name)], PW, include_weak=True) == 1
     first, second = map(json.loads, f.read_text().splitlines())
     assert first[name] == 1 and first["v"] != name and name in second["s"]
+
+
+@gitleaks
+def test_gitleaks_rules_skip_public_ids_and_keep_real_keys(box, monkeypatch):
+    monkeypatch.setattr(sweep, "_find_gitleaks", lambda: shutil.which("gitleaks"))
+    sha = "".join(_R.choice("0123456789abcdef") for _ in range(40))
+    token, cohere, bare = sha[::-1], _rand(40), "co" + "-" + _rand(40)
+    (box / "false.jsonl").write_text("\n".join([
+        'linkedin: "abcd1234efgh56"',
+        f'sourcegraph {{"reviewed_commit": "{sha}"}}',
+        json.dumps({"out": f'sourcegraph {{"reviewed_commit": "{sha}"}}'}),
+        json.dumps({"out": f"sourcegraph\ncommit {sha}\nAuthor: x"}),
+        f"cohere blob {_rand(9)}-CO-{_rand(40)}-{_rand(9)}",
+    ]) + "\n")
+    (box / "real.jsonl").write_text(
+        f"sourcegraph {token}\ncohere_api_key: {cohere}\ncohere uses {bare} here\n")
+    found = {(Path(f["File"]).name, f["Secret"]) for f in sweep.scan([str(box)])}
+    assert found == {("real.jsonl", s) for s in (token, cohere, bare)}
