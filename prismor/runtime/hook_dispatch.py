@@ -1671,7 +1671,8 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             from prismor.runtime.enterprise import workspace_scope as _scope
             unblock_text = _unblock.format_unblock(
                 blocking,
-                workspace=workspace,
+                # The policy to edit is the one the rule came from.
+                workspace=Path(blocking.get("policyWorkspace") or workspace),
                 session_id=normalized["sessionId"],
                 org_managed=_scope.is_managed(workspace),
                 enrolled=_identity.is_enrolled(),

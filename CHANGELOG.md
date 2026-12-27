@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **A parent folder's blocking rules apply in its subfolders outside git.** `prismor check` used the nearest parent policy there, but a global hook ignored it, so a command that policy blocks could run. The hook now adds the rules that block in the parent, with the parent's exceptions to them. Nothing else in that file counts, so it cannot relax a rule. A folder with its own policy or `.git` is unchanged, and on macOS and Linux a parent policy another user owns or anyone can write is ignored. Settings such as `egress` and `sandbox`, and an old-style parent policy that blocks through `block_categories`, are still not taken from the parent.
 - **`prismor deps` reads every dependency in `pyproject.toml`.** It missed all of them when the list was on one line, and it never read extras or dependency groups. A pin with an environment marker, or in parentheses as Poetry writes it, was not checked for known vulnerabilities. A file that is not valid TOML is now reported instead of counting as no dependencies.
 - **The setup wizard lists OpenCode.** Prismor already detected it and could install its hook, but the agent step had no row for it, so you could not select it there.
 

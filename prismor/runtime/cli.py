@@ -3490,12 +3490,19 @@ def _warn_global_hook_reads_elsewhere(workspace: Path) -> None:
             return
     except Exception:  # the exception is already saved; a notice must not fail it
         return
-    whole_repo = " (the whole repo)" if (hook_root / ".git").exists() else ""
+    again = f"run the same command again with: --workspace {shlex.quote(str(hook_root))}"
     print(f"\nNote: this was saved in {workspace / '.prismor' / 'policy.yaml'}.")
-    print(f"For an agent working in {cwd}, your global hook reads the policy in {hook_root}, "
-          "so it will not see this change.")
-    print(f"To cover {hook_root}{whole_repo}, run the same command again with: "
-          f"--workspace {shlex.quote(str(hook_root))}")
+    if (hook_root / ".git").exists():
+        print(f"For an agent working in {cwd}, your global hook reads the policy in {hook_root}, "
+              "so it will not see this change.")
+        print(f"To cover {hook_root} (the whole repo), {again}")
+        return
+    # Outside git: see PolicyEngine._parent_rules.
+    print(f"For an agent working in {cwd}, your global hook takes only blocking rules from that "
+          "policy, so this change lifts only the blocks that come from it.")
+    print(f"To lift any other block there, {again}")
+    print(f"{hook_root} then has its own policy, and the blocking rules in {workspace} "
+          "no longer apply to it.")
 
 
 # ── policy subcommands ─────────────────────────────────────────────

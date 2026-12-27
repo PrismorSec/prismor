@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
 import time
 import unicodedata
@@ -1122,12 +1123,15 @@ class CompiledRule:
         "fields", "_patterns", "_joined", "raw_patterns", "action", "enabled", "mode", "warn_only", "when_invalid",
         "transform", "guidance",
         "severity_on_write", "severity_on_manifest",
-        "pattern_groups", "condition", "layer", "mode_layer", "when", "match_all", "flags",
+        "pattern_groups", "condition", "layer", "mode_layer", "when", "match_all", "flags", "owner",
     )
 
     def __init__(self, raw: Dict[str, Any], named: Optional[Dict[str, AttrCondition]] = None,
                  shipped: Optional[List[str]] = None) -> None:
         self.id: str = raw["id"]
+        # The engine that decides this rule's mode and exceptions, when it is
+        # not the one evaluating it (see PolicyEngine._parent_rules).
+        self.owner: Optional["PolicyEngine"] = None
         # Which policy layer last wrote this rule: default, project,
         # remote (signed org) or exemption. Answers "why is this rule
         # here, and who set it to that?" without reading four files.
@@ -1571,6 +1575,9 @@ class PolicyEngine:
     ) -> None:
         self.workspace: Optional[Path] = workspace
         self.rules: List[CompiledRule] = []
+        # Blocking rules of the nearest parent policy (see _parent_rules).
+        # Apart from ``rules``, whose ids are unique.
+        self.parent_rules: List[CompiledRule] = []
         self.allowlists: List[AllowlistEntry] = []
         # Rule ids the signed org policy sets. Local layers can't loosen them.
         self._org_rule_ids: set[str] = set()
@@ -1642,6 +1649,46 @@ class PolicyEngine:
         # choice is locally authoritative. See _resolve_mode.
         self.explicit_selection: bool = False
         self._load(workspace, policy_path)
+        if workspace is not None and policy_path is None:
+            try:
+                self.parent_rules = self._parent_rules(workspace)
+            except Exception as exc:  # it can only add blocks: go on without it
+                sys.stderr.write(f"[prismor] parent policy not applied: {exc}\n")
+
+    def _parent_rules(self, workspace: Path) -> List[CompiledRule]:
+        """Blocking rules from the nearest parent policy, for a folder that has
+        neither a policy nor a .git of its own.
+
+        The CLI treats such a folder as part of the parent (see
+        ``infer_default_workspace``); a global hook treats it as its own
+        workspace. Reading the parent's file as this folder's policy would let
+        one planted in a shared parent switch rules off, so only rules that
+        block there are taken, next to this folder's own rules and never in
+        place of them. The parent's exceptions apply to the parent's rules only.
+        ponytail: rules only; settings (egress, sandbox, ...) and an old-style
+        parent policy that blocks through ``block_categories`` are not taken."""
+        from prismor.runtime.store import infer_default_workspace
+        parent = infer_default_workspace(workspace)
+        if parent == workspace.resolve() or not _own_policy_file(parent):
+            return []
+        theirs = PolicyEngine(workspace=parent)
+
+        def raw(engine: "PolicyEngine", rule_id: str) -> Dict[str, Any]:
+            return {k: v for k, v in (engine.merged_rules.get(rule_id) or {}).items() if k[:1] != "_"}
+
+        mine = {r.id: r for r in self.rules}
+        out: List[CompiledRule] = []
+        for rule in theirs.rules:
+            # `modify` rewrites the command, which is more than a block.
+            if rule.action == "modify" or theirs._resolve_mode(rule) != "enforce":
+                continue
+            own = mine.get(rule.id)
+            if (own is not None and self._resolve_mode(own) == "enforce"
+                    and raw(self, rule.id) == raw(theirs, rule.id)):
+                continue
+            rule.owner = theirs
+            out.append(rule)
+        return out
 
     @property
     def is_legacy_policy(self) -> bool:
@@ -1694,6 +1741,8 @@ class PolicyEngine:
         working out which of five levers decided that meant reading this file,
         ``hooks.should_block`` and the policy YAML together.
         """
+        if rule.owner is not None and rule.owner is not self:
+            return rule.owner.explain_mode(rule)
         if rule.id in _SELF_PROTECTION_RULE_IDS:
             return "enforce", "self-protection rule — always enforces"
         if (
@@ -1734,6 +1783,8 @@ class PolicyEngine:
         safety floor), device (console device override), or the layer that set
         the rule's own mode / the policy default_mode -- local (~/.prismor),
         project, org (signed remote) or repo_exemption."""
+        if rule.owner is not None and rule.owner is not self:
+            return rule.owner.decision_layer(rule)
         mode, why = self.explain_mode(rule)
         if why.startswith(("self-protection", "safety floor")):
             return "builtin"
@@ -2646,7 +2697,7 @@ class PolicyEngine:
         if event_type == "shell":
             from prismor.runtime.egress import _only_prismor_dry_runs
             _dry_run = _only_prismor_dry_runs(str(event.get("command") or ""))
-        for rule in _perf.timed_rules(self.rules, findings):
+        for rule in _perf.timed_rules([*self.rules, *self.parent_rules], findings):
             matched_via_mcp_alias = False
             # A synthetic "text" event has no rules of its own; route it through
             # the agent-I/O content rules so check_text / `--type text` actually
@@ -3060,7 +3111,7 @@ class PolicyEngine:
                 if _only_prismor_dry_runs(str(event.get("command") or "")):
                     continue
 
-            finding_id = f"{rule.id}-{index}"
+            finding_id = f"{rule.id}-{index}" + ("-parent" if rule.owner is not None else "")
             prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
 
             finding = {
@@ -3111,6 +3162,14 @@ class PolicyEngine:
             # path never sees these, so the finding shape there is unchanged.
             if _suppressed_by is not None:
                 finding["suppressedBy"] = _suppressed_by
+
+            if rule.owner is not None:
+                finding["policyWorkspace"] = str(rule.owner.workspace)
+                # Replaces this folder's report-only copy, unless that copy can
+                # block harder than the parent's (see legacy_should_block).
+                if (not context_inert and _suppressed_by is None
+                        and rule.action not in ("step_up", "defer")):
+                    findings[:] = [f for f in findings if f.get("ruleId") != rule.id or f.get("mode") == "enforce"]
 
             findings.append(finding)
 
@@ -4571,7 +4630,7 @@ class PolicyEngine:
                     "too many folders and files to check every one this could run", "target"))
 
         for line in collect(command, cwd, targets=targets):
-            for rule in self.rules:
+            for rule in [*self.rules, *self.parent_rules]:
                 if "shell" not in rule.event_types:
                     continue
                 match = rule.patterns.search(line.text)
@@ -4583,11 +4642,11 @@ class PolicyEngine:
                     match = rule.patterns.search(line.tail, 0, len(line.tail))
                     if match is None or match.start() >= len(line.text):
                         continue
-                if self._is_allowlisted(rule.id, line.text):
+                if (rule.owner or self)._is_allowlisted(rule.id, line.text):
                     continue
                 if is_inert_match(line.text, match.start(), match.end()):
                     continue
-                key = (rule.id, line.origin)
+                key = (rule.id + ("-parent" if rule.owner is not None else ""), line.origin)
                 if key in seen:
                     continue
                 seen.add(key)
@@ -4616,6 +4675,7 @@ class PolicyEngine:
                     # same as one typed at the prompt.
                     "mode": "observe" if advisory else self._resolve_mode(rule),
                     "policyLayer": self.decision_layer(rule),
+                    **({"policyWorkspace": str(rule.owner.workspace)} if rule.owner is not None else {}),
                     # Advisory findings never block, by the same flag the
                     # inline contextual verifier uses.
                     "contextInert": advisory,
@@ -5263,7 +5323,8 @@ class PolicyEngine:
         honors the safety floor (remote_execution is core) and any
         explicit-selection waiver exactly as an inline finding would. Returns
         None if that rule is absent or disabled (a stripped-down policy)."""
-        rule = next((r for r in self.rules if r.id == "obfuscated-execution"), None)
+        found = [r for r in [*self.rules, *self.parent_rules] if r.id == "obfuscated-execution"]
+        rule = next((r for r in found if self._resolve_mode(r) == "enforce"), found[0] if found else None)
         if rule is None or not rule.enabled:
             return None
         finding_id = f"{rule.id}-{index}"
@@ -5327,6 +5388,8 @@ class PolicyEngine:
         exception swallowed a match: a silently dropped finding is
         indistinguishable from a rule that never fired.
         """
+        if rule is not None and rule.owner is not None and rule.owner is not self:
+            return rule.owner.allowlist_match(rule_id, evidence, rule, shell, whole_call=whole_call)
         # Vetoes are resolved first and unconditionally: a veto that matches
         # means no allowlist may suppress this finding, whatever order the
         # entries appear in the merged policy. Without the two passes a
@@ -7524,6 +7587,24 @@ try:  # pragma: no cover - depends on the installed PyYAML build
     from yaml import CSafeLoader as _SafeLoader  # type: ignore
 except Exception:  # pragma: no cover
     _SafeLoader = getattr(yaml, "SafeLoader", None) if yaml is not None else None
+
+
+def _own_policy_file(workspace: Path) -> bool:
+    """Whether ``workspace``'s policy file is one this user (or root) wrote.
+    A parent folder may be shared, like /tmp, where anyone can leave a file.
+    Group-writable is accepted: umask 002 makes every file that way.
+    ponytail: POSIX only; Windows has no uid, so any parent file counts there
+    (it can still only add blocks)."""
+    folder = workspace / ".prismor"
+    for path in (folder, folder / "policy.yaml"):
+        try:
+            st = path.lstat()
+        except OSError:
+            return False
+        if hasattr(os, "getuid") and (st.st_uid not in (os.getuid(), 0) or st.st_mode & 0o002
+                                      or stat.S_ISLNK(st.st_mode)):
+            return False
+    return True
 
 
 # Project-policy parse errors already reported on stderr in this process.
