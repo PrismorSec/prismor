@@ -751,6 +751,7 @@ def _step_agents(target: Path, step: int = 2, total: int = 4) -> list:
         {"name": "qwen",      "label": "Qwen Code",   "on": "qwen" in preselect},
         {"name": "continue",  "label": "Continue CLI", "on": "continue" in preselect},
         {"name": "goose",     "label": "Goose",       "on": "goose" in preselect},
+        {"name": "opencode",  "label": "OpenCode",    "on": "opencode" in preselect},
         {"name": "antigravity", "label": "Antigravity", "on": "antigravity" in preselect},
         {"name": "copilot",   "label": "GitHub Copilot", "on": "copilot" in preselect},
         {"name": "gemini",    "label": "Gemini CLI",  "on": "gemini" in preselect},

@@ -2,6 +2,7 @@
 
 ### Fixed
 - **`prismor deps` reads every dependency in `pyproject.toml`.** It missed all of them when the list was on one line, and it never read extras or dependency groups. A pin with an environment marker, or in parentheses as Poetry writes it, was not checked for known vulnerabilities. A file that is not valid TOML is now reported instead of counting as no dependencies.
+- **The setup wizard lists OpenCode.** Prismor already detected it and could install its hook, but the agent step had no row for it, so you could not select it there.
 
 ## [1.95.1] — 2026-12-26
 
