@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+## [1.95.1] — 2026-12-26
+
+### Added
+- **A message between two Claude desktop sessions names the other session on the console.** With full capture on, the record carries the id that session's events are stored under, so the console's agent map can show its trail.
+- **The local dashboard reads prompts from Claude Projects.** A message passed on by a project's coordinator shows as "Coordinator" with its own text, a scheduled wake shows the note or message that caused it, and a leading "opened file" note from the IDE is dropped from titles. This changes only what is shown: the stored prompt and what the rules check are the same.
+
+### Changed
+- **`prismor sweep --redact` and `--clean` act only on known vendor keys by default.** Other possible secrets, such as passwords and AWS secret access keys, are listed and left in place. Add `--include-weak` to act on those too. Names, ids, hashes and dates are ignored, with a count.
+- **`prismor sweep` leaves live config files and SQLite databases alone.** It lists the keys it finds in files such as `config.toml` and `mcp.json`, because the tools need them there.
+
+### Fixed
+- **A redact no longer loses data.** Each mask is written over the key in place, so lines an agent adds meanwhile are kept, and two sweeps running at once no longer drop each other's vault entries.
+- **`prismor sweep` finds keys it used to miss:** Claude login tokens, keys in a symlinked tool folder, and keys under any path containing "test" or "spec".
+- **`prismor sweep` exits 1 when a path does not exist or a file could not be changed.** If gitleaks fails, it says so and uses its basic patterns.
+- **Large prompts with many unclosed reminder tags no longer slow down the prompt hook.** Reading 100 KB of them took 1.4 s and now takes under 0.01 s.
+
 ## [1.95.0] — 2026-12-25
 
 ### Security
@@ -11,7 +27,6 @@
 ### Added
 - **A streamed reply stops when the spend budget runs out.** The proxy prices a reply as it arrives. With `stream-spend-budget-exceeded` in enforce mode it ends the reply at the tightest budget, tells the client why, and records what the reply had cost so far, so `spend-budget-exceeded` in enforce mode refuses a retry. Observe mode records it once and lets the reply finish.
 - **The dashboard's session page shows a map of the session's agents.** It draws who started whom at any depth, with how many messages went each way on every line. Click a line to read both sides of it, or an agent to read its messages and list only its calls. Other sessions it exchanged messages with are on it too. Messages between Codex agents are encrypted by Codex, so only their launches and reports show.
-- **A message between two Claude desktop sessions names the other session on the console.** With full capture on, the record carries the id that session's events are stored under, so the console's agent map can show its trail.
 - **`prismor setup --system` covers GitHub Copilot CLI.** It writes a policy hook file where Copilot reads the machine administrator's hooks (`/etc/github-copilot/policy.d/50-prismor.json`, on Windows `C:\ProgramData\GitHub\Copilot\policy.d\50-prismor.json`). It keeps running when the company allows managed hooks only, and user and repository settings cannot turn it off. Other files in that folder are left alone. `prismor doctor` fails when Copilot would skip the file because of its owner or permissions, or because it is a symlink.
 - **Cloaked secrets work behind the proxy without hooks.** When an agent behind a local `prismor proxy` is allowed a shell command that names a secret in your vault, the proxy hands it over wrapped in `prismor cloak run`, which fills in the value and masks the output. Before, the shell got the placeholder. The model never sees the wrapper. Claude Code with cloak hooks is left as it was.
 
