@@ -107,6 +107,8 @@ updated scoped session) or any unique prefix of the id.
 Rules are re-derived on **every** prompt and unioned with the session's
 existing rules, so a session that opens with "what does this repo do?" and
 continues with "now fix it" widens to include Edit/Write instead of blocking.
+A background subagent's report also arrives as a prompt, but it does not widen
+the scope: it can quote anything the subagent read.
 Rules only widen automatically — a hand edit (`prismor scope edit` or the
 dashboard) freezes the scope and becomes authoritative. Rules live in
 `$PRISMOR_HOME/scoped/<session-id>.json`.
