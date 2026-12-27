@@ -28,13 +28,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 _SIDE_SESSION = "You are a session started from another session"
 # "Task (from the session that started this one)", and since the app's late-2026
 # briefs, "Background (from the session …)".
 _PARENT_TASK = re.compile(r"^\w+ \(from the session that started this one\)")
 # A message one desktop session sent another (SendMessage between sessions).
-_PEER = re.compile(r'<cross-session-message from="([^"]*)"(?: from-name="([^"]*)")?[^>]*>(.*?)(?:</cross-session-message>|$)', re.S)
+_PEER = re.compile(r'<cross-session-message from="([^"]*)"(?: from-name="([^"]*)")?[^<>]*>(.*?)(?:</cross-session-message>|$)', re.S)
 _HOOK_FEEDBACK = re.compile(r"^(\w+) hook feedback:\s*\n?\[(.*?)\]:\s*(.*)", re.S)
 
 # The file open in the editor, which the IDE extension puts before the prompt.
@@ -120,9 +119,25 @@ def _wake(said: str) -> str:
     return _dedent(_ATTACHMENT.sub("", asked[0].group(2)))
 
 
+def _without_reminders(text: str) -> str:
+    """``text`` with each ``<system-reminder>`` block replaced by a space.
+
+    Not a regex: a lazy ``.*?`` reads to the end again for every tag left open,
+    and this runs in the prompt hook, which has a time limit."""
+    opening, closing = "<system-reminder>", "</system-reminder>"
+    out, at = [], 0
+    while True:
+        start = text.find(opening, at)
+        end = text.find(closing, start) if start >= 0 else -1
+        if end < 0:
+            return "".join(out) + text[at:]
+        out += [text[at:start], " "]
+        at = end + len(closing)
+
+
 def _unwrap(text: str) -> str:
     """A prompt without the reminders and the open file the app put around it."""
-    said = _REMINDER.sub(" ", text or "").strip()
+    said = _without_reminders(text or "").strip()
     opened = _OPEN_FILE.match(said)
     return said[opened.end():].strip() if opened else said
 

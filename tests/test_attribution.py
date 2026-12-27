@@ -273,9 +273,20 @@ def test_many_unclosed_tags_are_not_slow():
     start = time.time()
     for text in ('<relay from="coordinator">' + "<note " * 20000, '<relay from="coordinator">' + "<note>" * 20000,
                  '<relay from="coordinator">' + "<cited>" * 40000,
-                 "<wake>" + "<message " * 20000, "<wake>" + "<message x>" * 20000, "<ide_opened_file>" * 20000):
+                 "<wake>" + "<message " * 20000, "<wake>" + "<message x>" * 20000, "<ide_opened_file>" * 20000,
+                 "<system-reminder>" * 60000, '<cross-session-message from="a" ' * 30000):
         prompt_origin(text)
     assert time.time() - start < 2
+
+
+def test_reminders_are_removed_as_the_old_pattern_did():
+    import itertools
+    import re
+    from prismor.runtime.attribution import _without_reminders
+    old = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+    for bits in itertools.product(("<system-reminder>", "</system-reminder>", "a\n"), repeat=6):
+        text = "".join(bits)
+        assert _without_reminders(text) == old.sub(" ", text)
 
 
 def test_dashboard_reads_the_clean_text_and_sender():
