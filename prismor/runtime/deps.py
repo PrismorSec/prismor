@@ -472,20 +472,26 @@ def read_yarn_lockfile_full(workspace: Path) -> Dict[str, str]:
     return pins
 
 
-def read_js_lockfiles_full(workspace: Path) -> Dict[str, str]:
-    """Union of every JS lockfile's resolved tree as {name: version}.
+def read_transitive_js_pins(workspace: Path) -> List[Tuple[str, str]]:
+    """Every (name, version) the workspace's JS lockfiles list, less the direct
+    dependencies of an npm project. A name's second version is its own entry.
 
-    npm, pnpm and yarn all resolve from the same registry, so OSV treats them
-    as one ``npm`` ecosystem — a CVE in a transitive dependency is the same
-    finding regardless of which client installed it. Merged newest-parser-last;
-    duplicates across lockfiles in one workspace are rare and either version is
-    adequate for "does any resolved version of this name have a known CVE".
+    npm hoists most transitive packages to the top of ``node_modules`` beside the
+    direct ones, so only a ``package.json`` tells the two apart.
     """
-    pins: Dict[str, str] = {}
-    pins.update(read_npm_lockfile_full(workspace))
-    pins.update(read_pnpm_lockfile_full(workspace))
-    pins.update(read_yarn_lockfile_full(workspace))
-    return pins
+    from supplychain.manifest import _LOCKFILES, _SECTIONS, Wanted, _load_json, read_lockfile
+
+    wanted = Wanted()
+    for lock in _iter_workspace_files(workspace, *_LOCKFILES):
+        read_lockfile(lock, wanted)
+    top_level = _read_npm_lockfile(workspace)
+    for manifest in _iter_workspace_files(workspace, "package.json") if top_level else ():
+        data = _load_json(manifest)
+        for section in _SECTIONS:
+            block = data.get(section)
+            for name in block if isinstance(block, dict) else ():
+                wanted.pins.pop((name, top_level.get(name, "")), None)
+    return sorted(wanted.pins)
 
 
 def _parse_requirements_txt(text: str) -> List[Dict[str, str]]:

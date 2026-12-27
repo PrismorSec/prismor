@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **The check after `npm install` covers hoisted packages.** npm puts most transitive packages at the top of `node_modules`, and Prismor took those for direct dependencies and skipped them. A second copy of a package at another version was skipped too. The check now reads up to 3,000 packages, up from 250.
 - **`prismor deps` reads every dependency in `pyproject.toml`.** It missed all of them when the list was on one line, and it never read extras or dependency groups. A pin with an environment marker, or in parentheses as Poetry writes it, was not checked for known vulnerabilities. A file that is not valid TOML is now reported instead of counting as no dependencies.
 
 ## [1.95.1] — 2026-12-26

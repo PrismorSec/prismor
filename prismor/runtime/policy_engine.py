@@ -4812,8 +4812,8 @@ class PolicyEngine:
 
         Detective, not preventive: the tree only exists after `npm
         install` has already run, so this only ever produces a `warn`
-        finding with `mode: observe` — never `block`. Only reports names
-        that AREN'T already top-level/direct (those are covered by the
+        finding with `mode: observe` — never `block`. Leaves out npm's
+        direct dependencies (those are covered by the
         pre-action checks above); this is purely the additive,
         transitive-only signal.
         """
@@ -4821,20 +4821,16 @@ class PolicyEngine:
         if self.workspace is None:
             return findings
         try:
-            from prismor.runtime.deps import _read_npm_lockfile, read_js_lockfiles_full
+            from prismor.runtime.deps import read_transitive_js_pins
             from supplychain.scoring.osv_lookup import fetch_vulns_batch
         except Exception:
             return findings
 
-        full_tree = read_js_lockfiles_full(self.workspace)
-        if not full_tree:
-            return findings
-        top_level = _read_npm_lockfile(self.workspace)
-        transitive_only = {n: v for n, v in full_tree.items() if n not in top_level}
+        transitive_only = read_transitive_js_pins(self.workspace)
         if not transitive_only:
             return findings
 
-        items = sorted(transitive_only.items())
+        items = transitive_only
         truncated = len(items) > _TRANSITIVE_SCAN_MAX_PACKAGES
         if truncated:
             items = items[:_TRANSITIVE_SCAN_MAX_PACKAGES]
@@ -7433,10 +7429,10 @@ def _within(seconds: float, call: Any) -> Any:
     return result
 
 
-# Bounds the transitive post-install scan: a lockfile can list hundreds
+# Bounds the transitive post-install scan: a lockfile can list thousands
 # of resolved packages, but OSV's batch+detail round trips (see
-# fetch_vulns_batch) should stay bounded regardless of tree size.
-_TRANSITIVE_SCAN_MAX_PACKAGES = 250
+# fetch_vulns_batch) should stay bounded regardless of tree size. Three batches.
+_TRANSITIVE_SCAN_MAX_PACKAGES = 3000
 
 _SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
@@ -7457,7 +7453,7 @@ def _is_completed_npm_install(command: str) -> bool:
     the project, so it does not count.
 
     Covers npm, pnpm and yarn: all three resolve from the same registry, so OSV
-    treats them as one `npm` ecosystem and `read_js_lockfiles_full` parses all
+    treats them as one `npm` ecosystem and `read_transitive_js_pins` parses all
     three lockfile formats. Bun is still excluded — its lockfile is binary.
     """
     if _BARE_JS_INSTALL_RE.search(command or ""):
