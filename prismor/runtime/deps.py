@@ -520,15 +520,17 @@ def _pyproject_specs(table: Dict[str, Any]) -> Iterator[str]:
         elif key in ("optional-dependencies", "dependency-groups") and isinstance(value, dict):
             for group in value.values():
                 yield from _pyproject_specs({"dependencies": group})
-        elif isinstance(value, dict):
-            yield from _pyproject_specs(value)
+        else:  # a table, or an array of tables ([[tool.x.env]])
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, dict):
+                    yield from _pyproject_specs(item)
 
 
 def _parse_pyproject_toml(text: str) -> List[Dict[str, str]]:
     """Parse pyproject.toml dependencies. Each one is a requirements.txt line."""
     try:
         specs = "\n".join(_pyproject_specs(tomllib.loads(text)))
-    except (tomllib.TOMLDecodeError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:  # ValueError: also an integer too long to convert
         raise ManifestParseError(f"pyproject.toml is not valid TOML ({exc})")
     return _parse_requirements_txt(specs)
 

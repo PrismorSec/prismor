@@ -7,6 +7,7 @@ was silently truncated to ``41.0.0``.
 """
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -81,8 +82,19 @@ def test_pyproject_tool_environment_dependencies_still_parse(tmp_path: Path) -> 
     assert _by_name(parse_dependencies(manifest, "pip")) == {"flask": "==0.5"}
 
 
-def test_pyproject_broken_toml_is_an_error_not_zero_dependencies(tmp_path: Path) -> None:
-    manifest = _write(tmp_path, "pyproject.toml", '[project]\ndependencies = ["flask==0.5"\n')
+def test_pyproject_dependencies_in_an_array_of_tables_still_parse(tmp_path: Path) -> None:
+    manifest = _write(tmp_path, "pyproject.toml", '[[tool.x.env]]\ndependencies = [\n  "flask==0.5",\n]\n')
+    assert _by_name(parse_dependencies(manifest, "pip")) == {"flask": "==0.5"}
+
+
+@pytest.mark.parametrize("body", [
+    'dependencies = ["flask==0.5"\n',
+    pytest.param("x = " + "9" * 5000 + "\n", marks=pytest.mark.skipif(
+        not hasattr(sys, "get_int_max_str_digits"), reason="this Python has no integer length limit")),
+], ids=["unclosed", "huge-integer"])
+def test_pyproject_broken_toml_is_an_error_not_zero_dependencies(tmp_path: Path, body: str) -> None:
+    """A huge integer raises a bare ValueError, which would stop the whole scan."""
+    manifest = _write(tmp_path, "pyproject.toml", "[project]\n" + body)
     with pytest.raises(ManifestParseError):
         parse_dependencies(manifest, "pip")
 
