@@ -13,6 +13,10 @@ from __future__ import annotations
 import json
 import os
 import re
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib  # type: ignore[no-redef]
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -495,8 +499,11 @@ def _parse_requirements_txt(text: str) -> List[Dict[str, str]]:
         # optional PEP 508 extras (name[extra]==version) and PEP 440 tags such
         # as rc1/post1 that are not purely digits and dots. The \s* after the
         # operator keeps the spaced form pip also accepts ("flask == 2.0").
-        # Stops at an environment marker (";") or trailing comment ("#").
-        match = re.match(r'^([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?\s*([><=!~]+\s*[^\s;#]*)?', line)
+        # Stops at an environment marker (";") or trailing comment ("#"). The range
+        # may be spaced after its commas, and in parentheses as Poetry writes it.
+        match = re.match(
+            r'^([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?\s*\(?\s*'
+            r'([><=!~]+\s*[^\s;#,)]*(?:\s*,\s*[><=!~]+\s*[^\s;#,)]*)*)?', line)
         if match:
             name = match.group(1)
             version = (match.group(2) or "").strip()
@@ -504,34 +511,26 @@ def _parse_requirements_txt(text: str) -> List[Dict[str, str]]:
     return deps
 
 
+def _pyproject_specs(table: Dict[str, Any]) -> Iterator[str]:
+    """Every requirement string in a pyproject table: ``dependencies`` arrays at
+    any depth (``[project]``, a tool's environments), extras and dependency groups."""
+    for key, value in table.items():
+        if key == "dependencies" and isinstance(value, list):
+            yield from (spec for spec in value if isinstance(spec, str))
+        elif key in ("optional-dependencies", "dependency-groups") and isinstance(value, dict):
+            for group in value.values():
+                yield from _pyproject_specs({"dependencies": group})
+        elif isinstance(value, dict):
+            yield from _pyproject_specs(value)
+
+
 def _parse_pyproject_toml(text: str) -> List[Dict[str, str]]:
-    """Parse pyproject.toml dependencies (simple regex, no TOML parser)."""
-    deps: List[Dict[str, str]] = []
-    # Match lines like: "requests>=2.28", "flask", etc. inside dependencies array
-    in_deps = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if re.match(r'^dependencies\s*=\s*\[', stripped):
-            in_deps = True
-            continue
-        if in_deps:
-            if stripped.startswith("]"):
-                in_deps = False
-                continue
-            # Extract package spec from quoted string. The optional
-            # "[extra,extra]" group keeps PEP 508 extras from dropping the whole
-            # dependency (e.g. "requests[security]>=2.28").
-            match = re.match(
-                r'^["\']([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?\s*([><=!~].*?)?["\']',
-                stripped,
-            )
-            if match:
-                deps.append({
-                    "name": match.group(1),
-                    "version": (match.group(2) or "").strip(),
-                    "ecosystem": "pip",
-                })
-    return deps
+    """Parse pyproject.toml dependencies. Each one is a requirements.txt line."""
+    try:
+        specs = "\n".join(_pyproject_specs(tomllib.loads(text)))
+    except (tomllib.TOMLDecodeError, RecursionError) as exc:
+        raise ManifestParseError(f"pyproject.toml is not valid TOML ({exc})")
+    return _parse_requirements_txt(specs)
 
 
 def _parse_go_mod(text: str) -> List[Dict[str, str]]:
