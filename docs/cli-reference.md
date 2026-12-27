@@ -610,7 +610,7 @@ Full policy model, rule schema, and the default rule list: [Prismor](prismor-run
 | `prismor cloak status` | `--scope` | Show whether cloaking hooks are installed + secret count. |
 | `prismor cloak run -- <command>` | — | Run a command with `@@SECRET:name@@` placeholders resolved locally and stdout/stderr scrubbed. Use this for Codex, whose hooks are block-only. |
 | `prismor cloak pattern <list\|add\|remove>` | — | Manage the secret-detection regexes. |
-| `prismor sweep [PATH…]` | `--redact`, `--clean`, `--restore`, `--show-vault`, `--purge`, `--all`, `--file FILE` | Find secrets already leaked into AI tool configs and vault/redact them. Scans the AI tool config directories, or the paths you pass. `--all` and `--file` apply to `--restore`: restore every vault entry, or only one file. `--purge` goes with `--redact` and skips the vault, so nothing can be recovered. `--dirs` is a deprecated spelling of the positional paths. |
+| `prismor sweep [PATH…]` | `--redact`, `--clean`, `--include-weak`, `--restore`, `--show-vault`, `--purge`, `--all`, `--file FILE` | Find secrets already leaked into AI tool configs and vault/redact them. Scans the AI tool config directories, or the paths you pass. `--all` and `--file` apply to `--restore`: restore every vault entry, or only one file. `--redact` and `--clean` act only on known vendor key formats; `--include-weak` adds the other possible secrets. `--purge` goes with `--redact` and skips the vault, so nothing can be recovered. `--dirs` is a deprecated spelling of the positional paths. |
 
 Design, setup, best practices, and threat model: [Sweep & Cloak](sweep-and-cloak.md).
 
