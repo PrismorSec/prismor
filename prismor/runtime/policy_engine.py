@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
 import time
 import unicodedata
@@ -353,6 +354,7 @@ _DEFAULT_FIELDS: Dict[str, List[str]] = {
     "mcp_repeat": ["content"],
     "mcp_tools": ["content"],
     "spend_budget": ["content"],
+    "stream_spend_budget": ["content"],
     "model_policy": ["content"],
     "mcp_allowlist": ["content"],
     "shell": ["command"],
@@ -1121,12 +1123,15 @@ class CompiledRule:
         "fields", "_patterns", "_joined", "raw_patterns", "action", "enabled", "mode", "warn_only", "when_invalid",
         "transform", "guidance",
         "severity_on_write", "severity_on_manifest",
-        "pattern_groups", "condition", "layer", "mode_layer", "when", "match_all", "flags",
+        "pattern_groups", "condition", "layer", "mode_layer", "when", "match_all", "flags", "owner",
     )
 
     def __init__(self, raw: Dict[str, Any], named: Optional[Dict[str, AttrCondition]] = None,
                  shipped: Optional[List[str]] = None) -> None:
         self.id: str = raw["id"]
+        # The engine that decides this rule's mode and exceptions, when it is
+        # not the one evaluating it (see PolicyEngine._parent_rules).
+        self.owner: Optional["PolicyEngine"] = None
         # Which policy layer last wrote this rule: default, project,
         # remote (signed org) or exemption. Answers "why is this rule
         # here, and who set it to that?" without reading four files.
@@ -1570,6 +1575,9 @@ class PolicyEngine:
     ) -> None:
         self.workspace: Optional[Path] = workspace
         self.rules: List[CompiledRule] = []
+        # Blocking rules of the nearest parent policy (see _parent_rules).
+        # Apart from ``rules``, whose ids are unique.
+        self.parent_rules: List[CompiledRule] = []
         self.allowlists: List[AllowlistEntry] = []
         # Rule ids the signed org policy sets. Local layers can't loosen them.
         self._org_rule_ids: set[str] = set()
@@ -1644,6 +1652,46 @@ class PolicyEngine:
         # choice is locally authoritative. See _resolve_mode.
         self.explicit_selection: bool = False
         self._load(workspace, policy_path)
+        if workspace is not None and policy_path is None:
+            try:
+                self.parent_rules = self._parent_rules(workspace)
+            except Exception as exc:  # it can only add blocks: go on without it
+                sys.stderr.write(f"[prismor] parent policy not applied: {exc}\n")
+
+    def _parent_rules(self, workspace: Path) -> List[CompiledRule]:
+        """Blocking rules from the nearest parent policy, for a folder that has
+        neither a policy nor a .git of its own.
+
+        The CLI treats such a folder as part of the parent (see
+        ``infer_default_workspace``); a global hook treats it as its own
+        workspace. Reading the parent's file as this folder's policy would let
+        one planted in a shared parent switch rules off, so only rules that
+        block there are taken, next to this folder's own rules and never in
+        place of them. The parent's exceptions apply to the parent's rules only.
+        ponytail: rules only; settings (egress, sandbox, ...) and an old-style
+        parent policy that blocks through ``block_categories`` are not taken."""
+        from prismor.runtime.store import infer_default_workspace
+        parent = infer_default_workspace(workspace)
+        if parent == workspace.resolve() or not _own_policy_file(parent):
+            return []
+        theirs = PolicyEngine(workspace=parent)
+
+        def raw(engine: "PolicyEngine", rule_id: str) -> Dict[str, Any]:
+            return {k: v for k, v in (engine.merged_rules.get(rule_id) or {}).items() if k[:1] != "_"}
+
+        mine = {r.id: r for r in self.rules}
+        out: List[CompiledRule] = []
+        for rule in theirs.rules:
+            # `modify` rewrites the command, which is more than a block.
+            if rule.action == "modify" or theirs._resolve_mode(rule) != "enforce":
+                continue
+            own = mine.get(rule.id)
+            if (own is not None and self._resolve_mode(own) == "enforce"
+                    and raw(self, rule.id) == raw(theirs, rule.id)):
+                continue
+            rule.owner = theirs
+            out.append(rule)
+        return out
 
     @property
     def is_legacy_policy(self) -> bool:
@@ -1696,6 +1744,8 @@ class PolicyEngine:
         working out which of five levers decided that meant reading this file,
         ``hooks.should_block`` and the policy YAML together.
         """
+        if rule.owner is not None and rule.owner is not self:
+            return rule.owner.explain_mode(rule)
         if rule.id in _SELF_PROTECTION_RULE_IDS:
             return "enforce", "self-protection rule — always enforces"
         if (
@@ -1736,6 +1786,8 @@ class PolicyEngine:
         safety floor), device (console device override), or the layer that set
         the rule's own mode / the policy default_mode -- local (~/.prismor),
         project, org (signed remote) or repo_exemption."""
+        if rule.owner is not None and rule.owner is not self:
+            return rule.owner.decision_layer(rule)
         mode, why = self.explain_mode(rule)
         if why.startswith(("self-protection", "safety floor")):
             return "builtin"
@@ -2702,7 +2754,7 @@ class PolicyEngine:
         if event_type == "shell":
             from prismor.runtime.egress import _only_prismor_dry_runs
             _dry_run = _only_prismor_dry_runs(str(event.get("command") or ""))
-        for rule in _perf.timed_rules(self.rules, findings):
+        for rule in _perf.timed_rules([*self.rules, *self.parent_rules], findings):
             matched_via_mcp_alias = False
             # A synthetic "text" event has no rules of its own; route it through
             # the agent-I/O content rules so check_text / `--type text` actually
@@ -2911,7 +2963,7 @@ class PolicyEngine:
                         is_inert_python_c_literal,
                         is_inert_script_literal,
                         is_remote_payload,
-                        quoted_spans,
+                        _read_quotes,
                     )
 
                     def _is_match_inert(text, m):
@@ -2965,11 +3017,10 @@ class PolicyEngine:
                     _raw_command = _context_text = str(event.get("command") or "")
                     _m = rule.patterns.search(_context_text)
                     if _m is None:
-                        has_executable_quoted_span = any(
+                        _quotes, _lost = _read_quotes(_context_text)
+                        has_executable_quoted_span = _lost or any(
                             is_payload and is_closed
-                            for _start, _end, is_payload, is_closed in quoted_spans(
-                                _context_text
-                            )
+                            for _start, _end, is_payload, is_closed in _quotes
                         )
                         has_executable_heredoc_span = any(
                             h.expands
@@ -3043,8 +3094,8 @@ class PolicyEngine:
                     # for a text file, a commit message or a Python script that
                     # cannot reach one. Blank those bodies and look again with
                     # every rewrite: nothing left means only data matched.
-                    # Self-protection rules stay out: their paths are files a
-                    # Python script really opens.
+                    # Self-protection rules blank less: their paths are files a
+                    # Python script really opens. See own_state_text_spans.
                     # A mode controls commands, not the contents of a file write.
                     mode_command = rule.category == "mode_command_control"
                     suppress_data_heredoc = (
@@ -3052,8 +3103,8 @@ class PolicyEngine:
                         and len(check_fields) == 1 and check_fields[0] == "command"
                         and not rule.match_all
                     )
-                    if ((not context_inert or suppress_data_heredoc) and _shell_syntax_rule(rule.id)
-                            and rule.id not in _SELF_PROTECTION_RULE_IDS
+                    config_script = rule.id == "agent-config-tampering-heredoc"
+                    if ((not context_inert or suppress_data_heredoc) and (_shell_syntax_rule(rule.id) or config_script)
                             # ponytail: any mention keeps it live, even in a
                             # .md body; narrow to Python bodies if that bites.
                             and not (rule.id in _LIVE_SCRIPT_PATHS and _LIVE_SCRIPT_PATHS[rule.id].search(
@@ -3063,6 +3114,7 @@ class PolicyEngine:
                             data_heredoc_spans,
                             edit_script_spans,
                             mode_file_heredoc_spans,
+                            own_state_text_spans,
                             printed_text_spans,
                         )
                         _raw = str(event.get("command") or "")
@@ -3070,14 +3122,17 @@ class PolicyEngine:
                         # Keep the existing inert verdict for other data sinks.
                         # Only a confirmed single write drops a mode finding.
                         _data = mode_file_heredoc_spans(_raw, self.workspace, _cwd) if mode_command else []
-                        if not _data:
+                        if config_script or rule.id in _SELF_PROTECTION_RULE_IDS:
+                            _data = [] if rule.id in self._org_rule_ids else own_state_text_spans(
+                                _raw, rule.patterns, _SELF_PROTECTION_PATH_MATCH, _extract_invoked_scripts)
+                        elif not _data:
                             suppress_data_heredoc = suppress_data_heredoc and not mode_command
                             _data = data_heredoc_spans(_raw)
                             if rule.id not in self._org_rule_ids:
                                 _data = _data + edit_script_spans(_raw)
-                            # The word in a comment, an echo or a commit message
-                            # runs nothing. A mode the org set stays as it was.
-                            if mode_command and rule.id not in self._org_rule_ids:
+                            # The words of a comment, an echo or a commit message
+                            # run nothing. A rule the org set stays as it was.
+                            if rule.id not in self._org_rule_ids:
                                 _data = _data + printed_text_spans(_raw)
                         if _data:
                             _rest = blank_keep_lines(_raw, _data)
@@ -3113,7 +3168,7 @@ class PolicyEngine:
                 if _only_prismor_dry_runs(str(event.get("command") or "")):
                     continue
 
-            finding_id = f"{rule.id}-{index}"
+            finding_id = f"{rule.id}-{index}" + ("-parent" if rule.owner is not None else "")
             prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
 
             finding = {
@@ -3164,6 +3219,14 @@ class PolicyEngine:
             # path never sees these, so the finding shape there is unchanged.
             if _suppressed_by is not None:
                 finding["suppressedBy"] = _suppressed_by
+
+            if rule.owner is not None:
+                finding["policyWorkspace"] = str(rule.owner.workspace)
+                # Replaces this folder's report-only copy, unless that copy can
+                # block harder than the parent's (see legacy_should_block).
+                if (not context_inert and _suppressed_by is None
+                        and rule.action not in ("step_up", "defer")):
+                    findings[:] = [f for f in findings if f.get("ruleId") != rule.id or f.get("mode") == "enforce"]
 
             findings.append(finding)
 
@@ -3244,7 +3307,8 @@ class PolicyEngine:
             if _cmd:
                 try:
                     findings.extend(self._check_supply_chain(
-                        _cmd, index, session_id, str((event.get("metadata") or {}).get("cwd") or "")))
+                        _cmd, index, session_id, str((event.get("metadata") or {}).get("cwd") or ""),
+                        project=_is_pre_action_event(event)))
                 except Exception as exc:
                     sys.stderr.write(f"[prismor] supply chain check error: {exc}\n")
 
@@ -4623,7 +4687,7 @@ class PolicyEngine:
                     "too many folders and files to check every one this could run", "target"))
 
         for line in collect(command, cwd, targets=targets):
-            for rule in self.rules:
+            for rule in [*self.rules, *self.parent_rules]:
                 if "shell" not in rule.event_types:
                     continue
                 match = rule.patterns.search(line.text)
@@ -4635,11 +4699,11 @@ class PolicyEngine:
                     match = rule.patterns.search(line.tail, 0, len(line.tail))
                     if match is None or match.start() >= len(line.text):
                         continue
-                if self._is_allowlisted(rule.id, line.text):
+                if (rule.owner or self)._is_allowlisted(rule.id, line.text):
                     continue
                 if is_inert_match(line.text, match.start(), match.end()):
                     continue
-                key = (rule.id, line.origin)
+                key = (rule.id + ("-parent" if rule.owner is not None else ""), line.origin)
                 if key in seen:
                     continue
                 seen.add(key)
@@ -4668,6 +4732,7 @@ class PolicyEngine:
                     # same as one typed at the prompt.
                     "mode": "observe" if advisory else self._resolve_mode(rule),
                     "policyLayer": self.decision_layer(rule),
+                    **({"policyWorkspace": str(rule.owner.workspace)} if rule.owner is not None else {}),
                     # Advisory findings never block, by the same flag the
                     # inline contextual verifier uses.
                     "contextInert": advisory,
@@ -4680,6 +4745,7 @@ class PolicyEngine:
         index: int,
         session_id: str,
         cwd: str = "",
+        project: bool = False,
     ) -> List[Dict[str, Any]]:
         """Score package installs found in ``command`` via the supplychain
         engine (OSV CVEs, typosquatting, IOC/malicious-package matches,
@@ -4687,10 +4753,8 @@ class PolicyEngine:
         clean "allow" verdict. Fails open: any import or lookup error
         yields no findings rather than blocking the command.
 
-        Only catches installs with an explicit package@version on the
-        command line. An agent that pins a version by editing the manifest
-        directly and then runs a bare `npm install` is caught instead by
-        ``_check_manifest_write`` below.
+        With ``project``, what the manifest and lockfile add to the install is
+        checked too, for known malware only (``_check_project_malware``).
         """
         findings: List[Dict[str, Any]] = []
         try:
@@ -4702,12 +4766,15 @@ class PolicyEngine:
         # Each package once: a script may run `npx tsc` on forty lines. One that
         # is both installed and run once is judged as an install.
         wanted: Dict[Tuple[str, str, Optional[str]], Tuple[Any, Any]] = {}
+        projects: List[Tuple[Any, Path]] = []
         for argv in _iter_install_argvs(command):
             if argv[0] in ("cd", "pushd"):
                 here = _folder_after_cd(here, start, argv[-1])
                 continue
             try:
                 install_event = detect_install(argv)
+                if install_event is not None and project:
+                    projects.append((install_event, here))
                 if install_event is None or not install_event.packages or runs_project_copy(install_event, here):
                     continue
             except Exception:
@@ -4716,14 +4783,59 @@ class PolicyEngine:
                 key = (install_event.ecosystem, spec.raw, install_event.custom_registry)
                 if key not in wanted or wanted[key][1].run_once:
                     wanted[key] = (spec, install_event)
-        if not wanted:
-            return findings
-        try:  # only now: the scorer pulls in urllib, ~13ms per shell call
-            from supplychain.scoring.engine import RiskScorer, load_allowlist
-        except Exception:
-            return findings
-        scorer = RiskScorer(allowlist=load_allowlist(self.workspace) if self.workspace else set())
-        return self._score_specs(list(wanted.values()), scorer, index, session_id)
+        if wanted:
+            try:  # only now: the scorer pulls in urllib, ~13ms per shell call
+                from supplychain.scoring.engine import RiskScorer, load_allowlist
+            except Exception:
+                return findings
+            scorer = RiskScorer(allowlist=load_allowlist(self.workspace) if self.workspace else set())
+            findings = self._score_specs(list(wanted.values()), scorer, index, session_id)
+        if projects and not self.backlog:
+            try:
+                findings += self._check_project_malware(projects, index, session_id)
+            except Exception as exc:  # keep what the named packages gave
+                sys.stderr.write(f"[prismor] manifest not checked for known malware: {exc}\n")
+        return findings
+
+    def _check_project_malware(self, projects: List[Tuple[Any, Path]], index: int, session_id: str) -> List[Dict[str, Any]]:
+        """Known malware in the manifest or lockfile an install reads. A lookup
+        that fails warns: an offline `npm ci` is ordinary, unlike a named install."""
+        from prismor.runtime.hook_failclosed import time_left
+        from supplychain.manifest import files_for, find_malware
+
+        left = time_left()
+        deadline = time.monotonic() + min(_MANIFEST_CHECK_S, _MANIFEST_CHECK_S if left is None else left - 2.5)
+        findings: Dict[str, Dict[str, Any]] = {}
+
+        def add(name: str, title: str, evidence: str, malware: bool) -> None:
+            finding_id = f"pkg-install-vulnerable-version-{index}-project-{name}"
+            findings.setdefault(finding_id, {
+                "id": f"{session_id}:{finding_id}" if session_id else finding_id,
+                "severity": "CRITICAL" if malware else "MEDIUM",
+                "category": "dependency_risk",
+                "title": title,
+                "evidence": _truncate(evidence),
+                "eventIndex": index,
+                "ruleId": "pkg-install-vulnerable-version",
+                "action": "block" if malware else "warn",
+                "safe_version": None,
+                "remediation": f"Remove {name} from the manifest and the lockfile" if malware else None,
+                "mode": "enforce" if malware else (self.device_mode or self.default_mode),
+            })
+
+        for install_event, here in projects:
+            wanted = files_for(install_event, here)
+            if wanted is None:
+                continue
+            eco = install_event.ecosystem
+            report = find_malware(wanted, eco, deadline - time.monotonic())
+            for name, version, advisory, source in report.malware[:10]:
+                add(name, f"Known malicious {eco} package in {source}: {name}@{version} ({advisory})",
+                    f"{name}@{version} [{eco}] in {source}: {advisory}", True)
+            if report.unchecked:
+                why = "; ".join(report.unchecked[:3])
+                add("unchecked", f"{eco} install not checked for known malware: {why}", why, False)
+        return list(findings.values())
 
     def _score_specs(self, wanted: List[Tuple[Any, Any]], scorer: Any,
                      index: int, session_id: str) -> List[Dict[str, Any]]:
@@ -5164,7 +5276,7 @@ class PolicyEngine:
                 findings.append(not_inspected(
                     rel, f"only the {limit} were scanned; the rest of the script was not checked", n))
 
-            prose_free = _UNREAD
+            prose_free = string_free = _UNREAD
             for lineno, line in lines:
                 synthetic = {
                     "type": "shell",
@@ -5197,6 +5309,20 @@ class PolicyEngine:
                         if prose_free is not None and not any(
                             g.get("ruleId") == rule_id for g in self.evaluate(
                                 {**synthetic, "command": prose_free.get(lineno, ""),
+                                 "_script_depth": _MAX_SCRIPT_DEPTH}, index, session_id, subject)
+                        ):
+                            continue
+                    if (rule_id.startswith("mode-") and rule_id.endswith("-commands")
+                            and rule_id not in self._org_rule_ids and not f.get("viaScript")):
+                        # A mode's list of commands, met in a word list, a regex
+                        # or a table of a Python script that runs no program.
+                        if string_free is _UNREAD:
+                            blanked = (blank_strings(body, as_typed, raw_path, raw_paths) if not size_truncated
+                                       and all(runs_as_python(as_typed, raw_path, Path(b)) for b in bases) else None)
+                            string_free = None if blanked is None else dict(_executable_lines(blanked)[0])
+                        if string_free is not None and not any(
+                            g.get("ruleId") == rule_id for g in self.evaluate(
+                                {**synthetic, "command": string_free.get(lineno, ""),
                                  "_script_depth": _MAX_SCRIPT_DEPTH}, index, session_id, subject)
                         ):
                             continue
@@ -5254,7 +5380,8 @@ class PolicyEngine:
         honors the safety floor (remote_execution is core) and any
         explicit-selection waiver exactly as an inline finding would. Returns
         None if that rule is absent or disabled (a stripped-down policy)."""
-        rule = next((r for r in self.rules if r.id == "obfuscated-execution"), None)
+        found = [r for r in [*self.rules, *self.parent_rules] if r.id == "obfuscated-execution"]
+        rule = next((r for r in found if self._resolve_mode(r) == "enforce"), found[0] if found else None)
         if rule is None or not rule.enabled:
             return None
         finding_id = f"{rule.id}-{index}"
@@ -5318,6 +5445,8 @@ class PolicyEngine:
         exception swallowed a match: a silently dropped finding is
         indistinguishable from a rule that never fired.
         """
+        if rule is not None and rule.owner is not None and rule.owner is not self:
+            return rule.owner.allowlist_match(rule_id, evidence, rule, shell, whole_call=whole_call)
         # Vetoes are resolved first and unconditionally: a veto that matches
         # means no allowlist may suppress this finding, whatever order the
         # entries appear in the merged policy. Without the two passes a
@@ -5808,7 +5937,7 @@ def _evidence_around(text: str, start: int, end: int, width: int = 220) -> str:
 # A heredoc operator and its delimiter, in any form bash takes (`<<\\EOF`,
 # `<<'E-F'`); not `<<<`, whose word is re-spelled like any other.
 _HEREDOC_OPEN_RE = re.compile(
-    r"""(?<!<)<<(?!<)-?[ \t]*(?:'[^'\n]*'|"[^"\n]*"|\\?[^\s<>|&;]+)""")
+    r"""(?<![<\\])<<(?!<)-?[ \t]*(?:'[^'\n]*'|"[^"\n]*"|\\?[^\s<>|&;]+)""")
 
 
 def _dequote_shell(cmd: str) -> Optional[str]:
@@ -6450,7 +6579,7 @@ def _join_shell_lines(cmd: str) -> str:
 # argument path (`rm /etc/passwd`) stays intact for the path rules.
 # Derived from exec_targets.COMMAND_WRAPPERS so wrapper lists stay in sync.
 from prismor.runtime.git_hooks import hooks_run_by
-from prismor.runtime.py_prose import blank_prose, runs_as_python
+from prismor.runtime.py_prose import blank_prose, blank_strings, runs_as_python
 from prismor.runtime.exec_targets import (
     build_lead_wrapper_pattern as _build_lead_wrapper_pattern,
     is_python_stdin_data as _is_python_stdin_data,
@@ -6931,7 +7060,9 @@ def _extract_fields(event: Dict[str, Any]) -> Dict[str, str]:
     combined_parts = []
     for key in ("prompt", "response", "content", "stdout", "stderr"):
         val = event.get(key)
-        if val:
+        # Skill and MCP tool scans send the same text as prompt and content;
+        # joining both made every rule read it twice.
+        if val and str(val) not in combined_parts:
             combined_parts.append(str(val))
 
     raw_command = str(event.get("command", ""))
@@ -7237,6 +7368,9 @@ _SUPPLY_CHAIN_LOOKUP_WORKERS = 16
 # Seconds all lookups for tools run once (`npx tsc`) may take together. They only
 # warn when a lookup fails, so a dead network must not run the hook out of time.
 _RUN_ONCE_LOOKUP_S = 4.0
+# The same for the project's own packages on a bare install. 2,500 of them take
+# about 2 s; the hook has 8 s in all, and going over refuses the call.
+_MANIFEST_CHECK_S = 4.0
 # Package -> when to look it up again after that ran out: the session analysis
 # judges the same command a moment later in the same hook.
 _RUN_ONCE_GAVE_UP: Dict[str, float] = {}
@@ -7510,6 +7644,24 @@ try:  # pragma: no cover - depends on the installed PyYAML build
     from yaml import CSafeLoader as _SafeLoader  # type: ignore
 except Exception:  # pragma: no cover
     _SafeLoader = getattr(yaml, "SafeLoader", None) if yaml is not None else None
+
+
+def _own_policy_file(workspace: Path) -> bool:
+    """Whether ``workspace``'s policy file is one this user (or root) wrote.
+    A parent folder may be shared, like /tmp, where anyone can leave a file.
+    Group-writable is accepted: umask 002 makes every file that way.
+    ponytail: POSIX only; Windows has no uid, so any parent file counts there
+    (it can still only add blocks)."""
+    folder = workspace / ".prismor"
+    for path in (folder, folder / "policy.yaml"):
+        try:
+            st = path.lstat()
+        except OSError:
+            return False
+        if hasattr(os, "getuid") and (st.st_uid not in (os.getuid(), 0) or st.st_mode & 0o002
+                                      or stat.S_ISLNK(st.st_mode)):
+            return False
+    return True
 
 
 # Project-policy parse errors already reported on stderr in this process.

@@ -68,7 +68,7 @@ else
 fi
 umask 022
 [ $rc -eq 0 ] && ok "install ($INSTALL)" || { bad "install ($INSTALL) exit $rc"; cat /tmp/installer.log 2>/dev/null; tail -20 /var/log/prismor-install.log 2>/dev/null; }
-for f in "$CLAUDE_MANAGED" "$SYS/policy.yaml" "$SYS/system.json" "$SYS/hook-dispatch.py" /etc/codex/requirements.toml; do
+for f in "$CLAUDE_MANAGED" "$SYS/policy.yaml" "$SYS/system.json" "$SYS/hook-dispatch.py" /etc/codex/requirements.toml /etc/github-copilot/policy.d/50-prismor.json; do
   m=$(mode_of "$f" 2>/dev/null); [ "$m" = 644 ] && ok "$f 644" || bad "$f mode=$m"; done
 
 step "2. refusals"
@@ -154,6 +154,7 @@ else
 fi
 [ ! -e "$CLAUDE_MANAGED" ] && ok "Claude drop-in removed" || bad "Claude drop-in left"
 [ ! -e /etc/codex/requirements.toml ] && ok "Codex requirements removed" || bad "requirements.toml left"
+[ ! -e /etc/github-copilot/policy.d/50-prismor.json ] && ok "Copilot policy hook removed" || bad "Copilot policy hook left"
 if [ "$OS" = Darwin ]; then launchctl print system/dev.prismor.system-sync >/dev/null 2>&1 && bad "LaunchDaemon still loaded" || ok "LaunchDaemon removed"; fi
 
 echo; echo "FAILS=$FAILS"; [ $FAILS -eq 0 ]

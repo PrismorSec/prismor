@@ -54,7 +54,7 @@ class _Layout:
         return marks[bisect.bisect_right(marks, (pos, float("inf"))) - 1][1]
 
 
-def _double_quote_end(text: str, i: int) -> int:
+def _double_quote_end(text: str, i: int, _depth: int = 0) -> int:
     """Index of the ``"`` closing the one at ``i``, or -1."""
     from prismor.runtime.shell_context import _substitution_end
     i += 1
@@ -62,7 +62,7 @@ def _double_quote_end(text: str, i: int) -> int:
         if text[i] == '"':
             return i
         if text[i] == "`" or text.startswith("$(", i):
-            i = max(_substitution_end(text, i), i + 1)
+            i = max(_substitution_end(text, i, _depth), i + 1)
         else:
             i += 2 if text[i] == "\\" else 1
     return -1

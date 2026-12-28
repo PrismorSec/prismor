@@ -175,6 +175,10 @@ prismor cloak status
 prismor cloak run -- curl https://api.example.com -H "Authorization: Bearer @@SECRET:api_key@@"
 ```
 
+A `bash -c` or `sh -c` script goes through `decloak-exec.sh`, so a value is never
+parsed as shell. The model proxy hands commands over in this form when the agent
+has no hook to fill them ([docs](../../../docs/llm-proxy.md)).
+
 Secrets live under `$PRISMOR_HOME/secrets/` (default `~/.prismor/secrets/`) with the directory at `0700` and each file at `0600`. The directory should be **excluded from backups and sync** (Time Machine, iCloud, Dropbox). Override the location with `PRISMOR_SECRETS_DIR`.
 
 ### Minted credentials (`mint.py`)
@@ -195,8 +199,9 @@ name it. The entry is dropped once the credential is dead. See
 
 `decloak.sh` runs over the whole Bash command string and fails closed on any
 `@@SECRET:name@@` it cannot resolve. That is correct for execution, but it also
-fires when you are merely *writing about* the syntax — a doc, a commit message,
-or a test fixture. To write the literal placeholder, escape the colon with a
+fires when you are merely *writing about* the syntax — a commit message or a
+test fixture. (An unregistered name inside a quoted heredoc that `cat`, `tee` or
+Python reads is left as written.) To write the literal placeholder, escape the colon with a
 backslash:
 
 ```bash
@@ -228,6 +233,8 @@ string — in Python, `"@@" + "SECRET:" + name + "@@"` never reaches the hook.
 4. On your **next clean message in the same session** (anything — `go`, a clarification, `!!allow …`) it reloads the stash as `additionalContext` and deletes it, so the model receives the sanitized request without you re-pasting anything. If you paste the sanitized text yourself, the stash is simply dropped. Stashes older than 30 minutes (`PRISMOR_PROMPT_STASH_TTL`) are discarded rather than injected into an unrelated conversation.
 
 The original prompt was *not* transmitted to the upstream API. Image attachments on the blocked prompt are not carried over — re-attach them on the follow-up.
+
+In other agents whose hooks report prompts, `hook-dispatch` does the same check: the shapes of common keys, and every value already in the vault. Codex, Gemini and Qwen stop the prompt this way in enforce mode; Antigravity stops the whole conversation.
 
 **Bypass:** prefix any prompt with `!!allow ` to skip detection for a single message (useful when you are deliberately discussing a secret format in prose).
 

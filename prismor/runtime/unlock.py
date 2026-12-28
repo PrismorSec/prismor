@@ -39,7 +39,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _CRED_SCHEMA = "prismor.unlock.v1"
 _GRANT_SCHEMA = "prismor.unlock-grant.v1"
@@ -394,6 +394,46 @@ if sys.platform == "win32":
 else:
     _ANCHOR_DIR = Path("/etc/prismor-unlock")
 _TRUSTED_UID = 0
+
+
+def confirm_person(command: str, purpose: str, show: Optional[Callable[[], Tuple[List[str], Any]]] = None) -> str:
+    """A person, not an agent, must run ``command``. Returns how they confirmed.
+
+    prismor-self-edit blocks an agent running it through its hooks; this is
+    the wall behind that, and the only one a wrapper can't step around. A pty
+    wrapper (`script -c`, `unbuffer`, `expect`) gives the agent a terminal,
+    and a script can clear its environment, but neither tells it the Prismor
+    password. Without a password nothing here can tell a person from an agent,
+    so it refuses, as the dashboard does (server._person_refused).
+
+    ``show`` returns (what to print, what must still be the same once the
+    password is typed). It is printed right above the password prompt and read
+    again after it: if the thing changed while the person was typing, they
+    approved something else, so nothing happens.
+    """
+    import getpass
+
+    if not sys.stdin.isatty():
+        raise SystemExit(f"This needs a person at the keyboard. Run it yourself in a terminal:\n  {command}")
+    if not is_configured():
+        raise SystemExit("No Prismor password is set, so this can't tell you from an agent.\n"
+                         "Set one in your own terminal:  prismor unlock --set-password\n"
+                         f"then run:  {command}")
+    lines, before = show() if show else ([], None)
+    if lines:
+        # stderr, like the prompt: `> file` must not hide what is being approved.
+        print("\n".join([f"You are about to {purpose}:", "", *lines, "", "Press Ctrl+C to stop. Nothing changes."]),
+              file=sys.stderr, flush=True)
+    try:
+        password = getpass.getpass(f"Prismor password (to {purpose}): ")
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit("\nStopped. Nothing changed.")
+    ok, msg = verify(password)
+    if not ok:
+        raise SystemExit(msg)
+    if show and show()[1] != before:
+        raise SystemExit("This changed while you were typing, so Prismor did nothing. Run the command again to review it.")
+    return "password"
 
 
 def _sign_seed(password: str, rec: Dict[str, Any]) -> Optional[bytes]:

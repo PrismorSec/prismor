@@ -218,7 +218,7 @@ def _drop_line_comments(command: str) -> str:
     flat = list(command)   # quotes are found with the bodies blanked: `# don't` in a body opens none
     for a, b in keep:
         flat[a:b] = " " * (b - a)
-    keep += [(s, e) for s, e, *_ in quoted_spans("".join(flat))]
+    keep += [(s, e) for s, e, *_ in quoted_spans("".join(flat), guess=True)]
 
     def blank(m):
         i = m.start() + m.group(0).index("#")

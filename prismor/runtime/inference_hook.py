@@ -704,6 +704,7 @@ def fan_out(
                 # considers pre-action events. The turn is the action.
                 ev = _base_event(session_id=session_id, agent_event="PreToolUse", index=index)
                 ev["metadata"]["tool_use_id"] = block.get("tool_use_id")
+                ev["metadata"]["source"] = "tool_result"
                 if block.get("tool_name"):
                     ev["metadata"]["tool_name"] = str(block["tool_name"])
                 if block.get("is_error"):

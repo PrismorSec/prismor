@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+import re
 from typing import Any, Dict, Mapping, Optional
 
 # Context output shapes.
@@ -263,3 +264,31 @@ def transform_payload(agent: str, payload: Dict[str, Any], event: Dict[str, Any]
     if event.get("type") == "shell" and isinstance((out.get("tool_input") or {}).get("command"), str):
         out["tool_name"] = "Bash"
     return out
+
+
+# Claude Code's "protected paths" (code.claude.com/docs/en/permission-modes).
+_CLAUDE_PROTECTED = re.compile(
+    r"(?:^|[\s/\\\"'=<>;&|(~])(?:"
+    r"\.(?:git|vscode|idea|husky|cargo|devcontainer|yarn|mvn|claude)(?=[/\\\s\"';&|)]|$)|\.config[/\\]git\b"
+    r"|\.(?:gitconfig|gitmodules|bashrc|bash_profile|bash_login|bash_aliases|bash_logout|zshrc|zprofile|zshenv"
+    r"|zlogin|zlogout|profile|envrc|npmrc|yarnrc|bazelrc|bazelversion|bazeliskrc|ripgreprc)\b"
+    r"|\.pnp\.(?:cjs|loader\.mjs)|\.pnpmfile\.cjs|\.?bunfig\.toml|\.pre-commit-config\.yaml|\.?lefthook\.ya?ml"
+    r"|(?:gradle|maven)-wrapper\.properties|\.devcontainer\.json|pyrightconfig\.json|\.(?:mcp|claude)\.json"
+    r"|remote-settings\.json)", re.IGNORECASE)
+
+
+def claude_skips_ask(payload: Dict[str, Any], event: Dict[str, Any]) -> bool:
+    """Claude Code may run this call without showing a hook's "ask".
+
+    Seen on 2.1.358 with permission prompts off: `echo ... >> ~/.bashrc` ran with
+    no question, twice, while `terraform destroy` did ask. Why is not proven. Its
+    docs allow writes to "protected paths" in that mode and `.bashrc` is one, so
+    the whole list is treated alike, as a precaution. Matched on the
+    text, so a command that only reads one of these is refused too, but only
+    when a rule already wanted a person's OK.
+    """
+    if payload.get("permission_mode") != "bypassPermissions":
+        return False
+    meta = event.get("metadata")
+    named = [event.get("command"), event.get("path"), *((meta.get("patch_paths") or []) if isinstance(meta, dict) else [])]
+    return any(_CLAUDE_PROTECTED.search(str(text)) for text in named if text)

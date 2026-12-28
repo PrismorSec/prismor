@@ -193,7 +193,10 @@ def test_default_rules_conform_to_published_schema():
     schema = json.loads(here.with_name("policy_schema.json").read_text())
     raw = yaml.safe_load(here.with_name("default_policy.yaml").read_text())
     rules = [r for r in raw["rules"] if r["category"] == "spend_limit"]
-    assert {r["id"] for r in rules} == {"model-not-allowed", "spend-budget-exceeded", "spend-budget-unavailable"}
+    assert {r["id"] for r in rules} == {
+        "model-not-allowed", "spend-budget-exceeded", "spend-budget-unavailable",
+        "stream-spend-budget-exceeded",
+    }
     jsonschema.validate({"version": "1.0", "rules": rules, "settings": {
         "models": {"allow": ["claude-*"]},
         "spend_budgets": [{"scope": "user", "usd": 200, "period": "monthly"}]}}, schema)

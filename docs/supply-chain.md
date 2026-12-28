@@ -104,6 +104,11 @@ address, device, user or organization. This is on for everyone and has no
 setting of its own; `prismor deps --offline` and an offline machine make no
 lookup at all.
 
+The malware check on a plain project install (`npm install`, `npm ci`,
+`pip install -r`) is different: it sends the project's full dependency list,
+private package names included, straight to `api.osv.dev`, and Prismor neither
+sees nor counts it. See [Bare installs](#bare-installs-npm-install-npm-ci-pip-install--r).
+
 **Malicious packages block in every mode.** An install that matches the IOC
 list or an OSV/GitHub malware advisory (`MAL-*`, CWE-506 "is malware") is the
 safety floor, like `curl | bash`: the hook blocks it whatever `default_mode`
@@ -142,9 +147,42 @@ anyway, add it to `supply_chain.allowlist` (it installs with a warning);
 `settings.supply_chain_install_check: false` turns the hook's check off.
 
 This covers packages named on the command line and versions pinned by a
-manifest edit. Not yet: transitive dependencies before install, and bare
-`npm install` / `pip install -r requirements.txt`, which install from the
-manifest or lockfile.
+manifest edit. Installs that read the manifest or lockfile are checked for known
+malware only, as described next.
+
+### Bare installs: `npm install`, `npm ci`, `pip install -r`
+
+These name no package, so Prismor reads what they are about to fetch: every
+entry in the lockfile, transitive ones included, and the direct dependencies in
+the manifest, including workspace members. It covers npm, pnpm, yarn and bun
+(`package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`,
+`bun.lock`), and requirements files given to `pip` or `uv pip` with `-r`.
+`npm install express` in a project installs the rest of the project too, so the
+same check runs there.
+
+- **Known malware blocks** in every mode, in the hook and in `prismor supplychain`.
+- **Vulnerable versions do not block here.** Most projects have some.
+- **An unpinned range with no lockfile entry** (`"chalk": "^5"`) is judged by the
+  version the registry would serve now. `chalk` had one malicious release, and
+  that does not block the others.
+- **The lookup goes straight to `api.osv.dev`**, not through Prismor's cache, so
+  Prismor does not count or see a project's dependency list. OSV does see it: every
+  name and version, private packages included.
+- **An update** (`npm update`) is judged by the newest version it may fetch, not by
+  the locked one.
+- **No answer from OSV gives a warning**, so `npm ci` still works offline. The hook
+  gives the check at most 4 seconds; a lockfile of 2,500 packages takes about one.
+- **npm's empty placeholder packages** (`fs@0.0.1-security`) do not block, unless
+  GitHub reviewed the name as malware, as with `crossenv`.
+- A private package that shares its name with known malware gives a warning, when
+  npm never had that name or that version.
+
+Not checked before install: the dependencies of a package that no lockfile lists
+yet, bun's binary `bun.lockb`, and installs by `uv sync`, `uv pip sync`,
+`poetry install`, `pip install .`, `cargo`, `go`, `bundle install`,
+`composer install` and `mvn`.
+`prismor deps` makes the same malware check over all npm-family lockfiles and
+requirements files in the workspace.
 
 ### Tools run once: `npx`, `dlx`, `bunx`, `create`, `uvx`
 

@@ -643,7 +643,7 @@ def _split_segments(command: str) -> List[str]:
     for s, e in bodies:
         text[s:e] = " " * (e - s)
     text = "".join(text)
-    all_spans = quoted_spans(text)
+    all_spans = quoted_spans(text, guess=True)
     spans = [(s, e) for s, e, payload, closed in all_spans if closed and not payload]
     if spans and not _all_print_only(text, all_spans):
         spans = []

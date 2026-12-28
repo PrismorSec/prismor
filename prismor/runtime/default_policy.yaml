@@ -594,6 +594,14 @@ rules:
     when: "rate.error != null"
     action: block
 
+  - id: stream-spend-budget-exceeded
+    severity: CRITICAL
+    category: spend_limit
+    title: Spend budget exceeded mid-stream
+    event_types: [stream_spend_budget]
+    when: "rate.error != null or rate.used >= rate.limit"
+    action: block
+
   # settings.mcp_servers (see docs/mcp-allowlist.md).
   - id: mcp-server-not-allowed
     severity: HIGH

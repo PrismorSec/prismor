@@ -1305,6 +1305,29 @@ def test_claude_inline_ask_denied_without_post_stays_tripped(
     assert "denial-breaker" in hso4["permissionDecisionReason"]
 
 
+def test_antigravity_only_matching_tool_result_resets_breaker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+):
+    ws, home = tmp_path / "repo", tmp_path / "home"
+    monkeypatch.setenv("PRISMOR_HOME", str(home))
+    _write_policy(ws, denial_breaker={"enabled": True, "consecutive": 1})
+    _eval(ws, "echo deny-canary", session_id="root")
+    event = _shell_event("echo ok", agent="antigravity", extra_meta={"raw": {"stepIdx": 42}})
+    held = _eval(ws, event=event, agent="antigravity", session_id="root")
+    assert held.blocking["ruleId"] == "denial-breaker"
+
+    transcript = tmp_path / "transcript_full.jsonl"
+    payload = {"conversationId": "child", "rootConversationId": "root",
+               "hookEventName": "PostInvocation", "workspacePaths": [str(ws)],
+               "transcriptPath": str(transcript)}
+    for kind, step, expected in [("PLANNER_RESPONSE", 42, 1), ("GENERIC", 41, 1), ("GENERIC", 42, 0)]:
+        with transcript.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"type": kind, "step_index": step, "content": kind}) + "\n")
+        rc, out, err = _dispatch(ws, home, "antigravity", payload, monkeypatch, capsys)
+        assert rc == 0 and json.loads(out) == {}, err
+        assert _breaker_state(ws, "root")["total"] == expected
+
+
 def test_cursor_no_tool_use_id_and_cloak_recloak_fallback_reset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ):

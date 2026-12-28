@@ -175,10 +175,30 @@ def resolve_session_id(session_id: str) -> str:
 
 
 def _redact(obj: Any) -> Any:
-    from prismor.runtime.query import _redact_rows
-    rows = [{"v": json.dumps(obj, default=str)}]
-    _redact_rows(rows, None)
-    return json.loads(rows[0]["v"])
+    from prismor.runtime.query import _redactor
+    redact = _redactor(None)
+
+    def walk(x: Any) -> Any:
+        # Whole first: a pattern may need the key beside the value to match.
+        try:
+            return json.loads(redact(json.dumps(x, default=str)))
+        except ValueError:
+            pass
+        # A match ran across a quote or a bare number and broke the JSON. Go
+        # smaller; a value that still breaks it is hidden, never shown as it was.
+        if isinstance(x, dict) and len(x) > 1:
+            return {k: v for key, val in x.items() for k, v in walk({key: val}).items()}
+        if isinstance(x, dict):
+            return {str(k): walk(v) if isinstance(v, (dict, list)) else masked(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [walk(v) for v in x]
+        return masked(x)
+
+    def masked(v: Any) -> str:
+        clean = redact(str(v))
+        return clean if clean != str(v) else "[redacted]"
+
+    return walk(obj)
 
 
 def _detail(tool: str, inp: Dict[str, Any]) -> str:
@@ -546,9 +566,18 @@ def _removed(stats: Dict[str, Any]) -> str:
     return "~" if stats.get("removedUnknown") and not stats["removed"] else str(stats["removed"])
 
 
-def rca(session_id: str) -> Dict[str, Any]:
+_Session = Tuple[List[Dict[str, Any]], Dict[str, Any]]  # what session_calls returns
+
+
+def session_dev(session_id: str) -> Dict[str, Any]:
+    """Both halves of the session view, from one read of the session."""
+    session = session_calls(session_id)
+    return {"rca": rca(session_id, session), "changes": changes(session_id, session)}
+
+
+def rca(session_id: str, session: Optional[_Session] = None) -> Dict[str, Any]:
     """What went wrong in one session: first failure, loops, reverts, churn."""
-    calls, meta = session_calls(session_id)
+    calls, meta = session or session_calls(session_id)
     failed = [c for c in calls if c["error"] and not c["denied"]]
     denied = [c for c in calls if c["denied"]]
     stops = Counter(c["by"] for c in denied)
@@ -616,9 +645,9 @@ def _runs_tests(cmd: str) -> str:
     return next((seg.strip() for seg in re.split(r"&&|\|\||;|\||\n", cmd) if _TEST_RUNNER.match(seg.strip())), "")
 
 
-def changes(session_id: str) -> Dict[str, Any]:
+def changes(session_id: str, session: Optional[_Session] = None) -> Dict[str, Any]:
     """What a session did to the repo, plus a PR description drafted from it."""
-    calls, meta = session_calls(session_id)
+    calls, meta = session or session_calls(session_id)
     root = (meta.get("cwd") or "").rstrip("/") + "/"
     files: Counter = Counter()
     diffs: Dict[str, List[str]] = defaultdict(list)
@@ -638,7 +667,8 @@ def changes(session_id: str) -> Dict[str, Any]:
     for c in calls:
         if _is_shell(c) and not c["error"] and c["detail"] not in commands:
             commands.append(c["detail"])
-    asks = [p["text"].strip().splitlines()[0][:200] for p in meta.get("prompts", []) if p["text"].strip()]
+    from prismor.runtime.attribution import prompt_label
+    asks = [t.splitlines()[0][:200] for t in (prompt_label(p["text"]).strip() for p in meta.get("prompts", [])) if t]
     md = ["## Summary", *([f"- {a}" for a in asks[:8]] or ["- (no prompts recorded)"]),
           "", "## Files changed",
           *([f"- `{f}` (+{_diff_stats(diffs[f])['added']} −{_removed(_diff_stats(diffs[f]))})"
@@ -770,8 +800,8 @@ def _shell_write_diffs(cmd: str, cwd: Optional[str]) -> List[Tuple[str, List[str
     from prismor.runtime.provenance import shell_scan
     base = Path(cwd) if cwd else None
     try:
-        written = shell_paths(cmd, base)[1]
-        gone = shell_scan(cmd, base).deleted
+        scan = shell_scan(cmd, base)
+        written, gone = scan.writes, scan.deleted
         docs = heredocs(cmd)
     except Exception:
         return []
@@ -1095,14 +1125,18 @@ def _asked(conn: sqlite3.Connection, sid: str, before_id: int) -> str:
 
     A background task finishing or a subagent reporting back arrives as a
     prompt too, so "asked:" showed a wall of escaped XML instead of the
-    request that led to the write.
+    request that led to the write. A message from another session is that
+    request, so it stays, with its sender named.
     """
+    from prismor.runtime.attribution import prompt_label
     for (text,) in conn.execute(
         "SELECT json_extract(raw_json, '$.metadata.raw.prompt') FROM events WHERE session_id = ? "
         "AND type = 'prompt' AND id < ? ORDER BY id DESC LIMIT 50", (sid, before_id),
     ):
-        text = html.unescape(str(text or "")).strip()
-        if text and not text.startswith(_INJECTED_PROMPT):
+        if html.unescape(str(text or "")).lstrip().startswith(_INJECTED_PROMPT):
+            continue
+        text = html.unescape(prompt_label(str(text or ""))).strip()
+        if text:
             return text[:600]
     return ""
 

@@ -49,6 +49,8 @@ def _script(body, before="", after=""):
                          "s=s.replace('CASES = [', \"\"\"CASES = [\\n  ('{w}', 'deny'),\"\"\")\n"
                          "open(p,'w').write(s)\nsubprocess.run(['git','diff','--stat'])"), marks=needs_module_list),
     _script("open('n.md','a').write('blocked: {w}\\n')", after=SSH),
+    # Two files through one name.
+    _script("p='a.md'; s=open(p).read(); s=s.replace('x','{w}')\nopen(p,'w').write(s)\np='b.md'; open(p,'w').write('{w}')"),
     _script(GIT.format("with open('docs/n.md','w') as f: f.write('{w}')")),
     "python3 -c \"open('n.md','w').write('{w}')\"; git status --short; ssh app@host1 'uptime'",
     "true <<'EOF'\n{w}\nEOF",

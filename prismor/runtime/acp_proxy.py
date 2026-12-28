@@ -892,7 +892,7 @@ class AcpProxy:
             if out.strip():
                 body = {"type": "tool_result", "response": out, "mcp_tool": tool}
                 res_event = self._event(session_id, "PostToolUse", tool, "session/update", body)
-                res_event["metadata"]["acp_observed"] = True
+                res_event["metadata"].update(acp_observed=True, source="tool_result")
                 res, _ = self._evaluate(res_event, session_id, quiet=True, fail_open=True, mode="observe")
                 if res is not None:
                     from prismor.runtime.mcp_gateway import _result_withhold_finding

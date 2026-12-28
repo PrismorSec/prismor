@@ -647,6 +647,10 @@ accepts only that version: if the server changed the tool again after you read
 it, nothing is approved and you are asked to review the current one (a server
 cannot show you a harmless version and swap in another before you approve).
 
+`approve` prints the same review for every tool it is about to accept, then asks
+for your Prismor password (set one with `prismor unlock --set-password`). Ctrl+C
+accepts nothing. A tool the server adds or changes while you type stays held.
+
 An approved definition is not re-scanned while it stays the same. Approving is
 a human's decision: an agent running `prismor mcp-gateway approve` or writing
 to the pin files is blocked by `prismor-self-edit`. Set `"pin": false` on a

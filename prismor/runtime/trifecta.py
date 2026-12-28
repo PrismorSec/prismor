@@ -540,7 +540,7 @@ def _separate_lines(command: str) -> str:
     if "\n" not in command:
         return command
     inside = bytearray(len(command))
-    for start, end, _payload, _closed in quoted_spans(command):
+    for start, end, _payload, _closed in quoted_spans(command, guess=True):
         for k in range(start, min(end + 1, len(command))):
             inside[k] = 1
     return "".join(

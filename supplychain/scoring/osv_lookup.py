@@ -330,12 +330,10 @@ def fetch_vulns_batch(
             ids = [vv["id"] for vv in (result or {}).get("vulns") or [] if vv.get("id")]
             id_map[(n, eco, v)] = ids
             all_ids.update(ids)
-        if not data:
-            for (n, eco, v, _e, _ck) in chunk:
-                id_map.setdefault((n, eco, v), [])
 
-    # Phase 2: full details for each distinct ID, capped.
-    ids_to_fetch = sorted(all_ids)[:_BATCH_DETAIL_FETCH_CAP]
+    # Phase 2: full details for each distinct ID, capped. Malware first: "MAL-"
+    # sorts after "GHSA-", so a big tree's malware records were the ones cut.
+    ids_to_fetch = sorted(all_ids, key=lambda i: (not i.startswith("MAL-"), i))[:_BATCH_DETAIL_FETCH_CAP]
     detail_cache: Dict[str, Optional[dict]] = {}
     for vid in ids_to_fetch:
         detail_cache[vid] = _get_json(OSV_VULN_URL_TEMPLATE.format(id=vid), timeout=4)
@@ -348,9 +346,13 @@ def fetch_vulns_batch(
             if vid not in detail_cache:
                 # Beyond the detail-fetch cap — still report the package
                 # as affected rather than silently dropping it.
-                parsed.append({"id": vid, "severity": "medium", "title": vid, "malicious": False})
+                malicious = vid.startswith("MAL-")
+                parsed.append({"id": vid, "severity": "critical" if malicious else "medium",
+                               "title": vid, "malicious": malicious})
                 continue
             vuln = detail_cache[vid]
+            if vuln is None and vid.startswith("MAL-"):  # the id alone says it
+                vuln = {"id": vid}
             if not vuln or vuln.get("withdrawn"):
                 continue
             parsed.append({
@@ -359,6 +361,7 @@ def fetch_vulns_batch(
                 "title": _format_title(vuln),
                 "malicious": _is_malicious(vuln),
             })
-        _cache_set(cache_key, parsed)
+        if key in id_map:  # not a failed batch: the next scan asks again
+            _cache_set(cache_key, parsed)
         out[key] = parsed
     return out

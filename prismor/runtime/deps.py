@@ -13,6 +13,10 @@ from __future__ import annotations
 import json
 import os
 import re
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib  # type: ignore[no-redef]
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -495,8 +499,11 @@ def _parse_requirements_txt(text: str) -> List[Dict[str, str]]:
         # optional PEP 508 extras (name[extra]==version) and PEP 440 tags such
         # as rc1/post1 that are not purely digits and dots. The \s* after the
         # operator keeps the spaced form pip also accepts ("flask == 2.0").
-        # Stops at an environment marker (";") or trailing comment ("#").
-        match = re.match(r'^([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?\s*([><=!~]+\s*[^\s;#]*)?', line)
+        # Stops at an environment marker (";") or trailing comment ("#"). The range
+        # may be spaced after its commas, and in parentheses as Poetry writes it.
+        match = re.match(
+            r'^([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?\s*\(?\s*'
+            r'([><=!~]+\s*[^\s;#,)]*(?:\s*,\s*[><=!~]+\s*[^\s;#,)]*)*)?', line)
         if match:
             name = match.group(1)
             version = (match.group(2) or "").strip()
@@ -504,34 +511,28 @@ def _parse_requirements_txt(text: str) -> List[Dict[str, str]]:
     return deps
 
 
+def _pyproject_specs(table: Dict[str, Any]) -> Iterator[str]:
+    """Every requirement string in a pyproject table: ``dependencies`` arrays at
+    any depth (``[project]``, a tool's environments), extras and dependency groups."""
+    for key, value in table.items():
+        if key == "dependencies" and isinstance(value, list):
+            yield from (spec for spec in value if isinstance(spec, str))
+        elif key in ("optional-dependencies", "dependency-groups") and isinstance(value, dict):
+            for group in value.values():
+                yield from _pyproject_specs({"dependencies": group})
+        else:  # a table, or an array of tables ([[tool.x.env]])
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, dict):
+                    yield from _pyproject_specs(item)
+
+
 def _parse_pyproject_toml(text: str) -> List[Dict[str, str]]:
-    """Parse pyproject.toml dependencies (simple regex, no TOML parser)."""
-    deps: List[Dict[str, str]] = []
-    # Match lines like: "requests>=2.28", "flask", etc. inside dependencies array
-    in_deps = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if re.match(r'^dependencies\s*=\s*\[', stripped):
-            in_deps = True
-            continue
-        if in_deps:
-            if stripped.startswith("]"):
-                in_deps = False
-                continue
-            # Extract package spec from quoted string. The optional
-            # "[extra,extra]" group keeps PEP 508 extras from dropping the whole
-            # dependency (e.g. "requests[security]>=2.28").
-            match = re.match(
-                r'^["\']([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?\s*([><=!~].*?)?["\']',
-                stripped,
-            )
-            if match:
-                deps.append({
-                    "name": match.group(1),
-                    "version": (match.group(2) or "").strip(),
-                    "ecosystem": "pip",
-                })
-    return deps
+    """Parse pyproject.toml dependencies. Each one is a requirements.txt line."""
+    try:
+        specs = "\n".join(_pyproject_specs(tomllib.loads(text)))
+    except (ValueError, RecursionError) as exc:  # ValueError: also an integer too long to convert
+        raise ManifestParseError(f"pyproject.toml is not valid TOML ({exc})")
+    return _parse_requirements_txt(specs)
 
 
 def _parse_go_mod(text: str) -> List[Dict[str, str]]:
@@ -1019,6 +1020,40 @@ def check_against_osv(deps: List[Dict[str, str]]) -> List[Dict[str, Any]]:
     return matches
 
 
+def check_for_malware(manifests: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Known malware in every JS lockfile entry, transitive ones included, and in
+    unpinned npm and pip dependencies, which ``check_against_osv`` has no version
+    to ask about. Returns (matches, what could not be checked)."""
+    from supplychain.manifest import Wanted, _read_requirements, find_malware, read_project
+
+    js, py = Wanted(), Wanted()
+    folders = {m["path"].parent for m in manifests if m["ecosystem"] == "npm"}
+    for folder in sorted(folders):
+        found = read_project(folder)
+        js.pins.update(found.pins)
+        js.ranges.update(found.ranges)
+        js.unread += [why for why in found.unread if why not in js.unread]
+    seen: set = set()
+    for m in manifests:
+        if m["ecosystem"] == "pip" and m["path"].suffix == ".txt":
+            _read_requirements(m["path"], py, seen)
+    matches: List[Dict[str, Any]] = []
+    unchecked: List[str] = []
+    for wanted, eco in ((js, "npm"), (py, "pip")):
+        report = find_malware(wanted, eco, seconds=30)
+        unchecked += report.unchecked
+        matches += [{
+            "advisory_id": advisory,
+            "severity": "critical",
+            "title": f"known malware, listed in {source}",
+            "affected": f"{name}@{version}",
+            "action": "Remove this package: it is a known malicious release.",
+            "matched_deps": [{"name": name, "version": version, "ecosystem": eco}],
+            "source": "osv",
+        } for name, version, advisory, source in report.malware]
+    return matches, unchecked
+
+
 def scan_workspace(
     workspace: Path,
     feed: Dict[str, Any],
@@ -1027,7 +1062,7 @@ def scan_workspace(
     """Full workspace dependency scan.
 
     Returns {manifests, dependencies, feed_matches, lockfile_issues,
-    integrity_issues, floating_ranges}. Each feed match carries a ``source``:
+    integrity_issues, floating_ranges, unchecked}. Each feed match carries a ``source``:
     ``feed`` (signed advisory feed), ``ioc`` (bundled IOC list) or ``osv``
     (OSV.dev, only when ``osv=True``; needs the network).
     """
@@ -1068,6 +1103,14 @@ def scan_workspace(
             if key not in _seen:
                 feed_matches.append(m)
                 _seen.add(key)
+    unchecked: List[str] = []
+    if osv:
+        malware, unchecked = check_for_malware(manifests)
+        for m in malware:
+            key = (m["advisory_id"], m["matched_deps"][0]["name"])
+            if key not in _seen:
+                feed_matches.append(m)
+                _seen.add(key)
     lockfile_issues = check_lockfile_presence(workspace)
     integrity_issues = check_lockfile_integrity(workspace)
     floating_ranges = check_floating_ranges(workspace, lockfile_map)
@@ -1080,4 +1123,5 @@ def scan_workspace(
         "integrity_issues": integrity_issues,
         "floating_ranges": floating_ranges,
         "parse_errors": parse_errors,
+        "unchecked": unchecked,
     }

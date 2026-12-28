@@ -163,22 +163,132 @@ def command_substitution_spans(value: str) -> List[Tuple[int, int]]:
     return spans
 
 
+_ARITH_OPEN_RE = re.compile(r"\((?:\\\n)*(?=\()")
+_QUOTED_RE = r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|"
+
+
+_ARRAY_START_RE = re.compile(
+    r"(?:\s|-\w+(?=\s)|\w+=[^\s'\"]*(?=\s)|(?:then|do|else|declare|local|typeset|export|readonly)(?=\s))*"
+    r"[\w\[\]$]+\+?=")
+
+
+def _starts_array(command: str, i: int) -> bool:
+    """True when ``x=(`` at ``i`` stands where an assignment can. In
+    ``echo x=(`` zsh reads a file pattern. When in doubt, False."""
+    at = i
+    while True:
+        at = max(command.rfind(c, 0, max(at, 0)) for c in "\n;&|(")
+        if at < 1 or command[at - 1:at + 1] != "\\\n":
+            return command[max(at - 1, 0):max(at, 0)] not in ("\\", "<", ">") and bool(
+                _ARRAY_START_RE.fullmatch(command[at + 1:i].replace("\\\n", "")))
+
+
+def _bracket_text(command: str, i: int) -> Tuple[str, bool]:
+    """The text from the bracket at ``i`` to the one that closes it, and
+    whether that end is sure. Shells differ on whether a quoted bracket counts,
+    so the longer reading wins and a difference is not sure."""
+    ends = []
+    close = {"(": ")", "{": "}", "[": "]"}[command[i]]
+    for skip in ("", _QUOTED_RE):
+        depth, end = 0, -1
+        for m in re.compile(skip + r"[(){}\[\]]", re.S).finditer(command, i):
+            depth += {command[i]: 1, close: -1}.get(m.group(), 0)
+            if depth == 0:
+                end = m.end()
+            if not 0 < depth <= _LAYOUT_LIMIT:
+                break
+        ends.append(end)
+    if -1 in ends:
+        return command[i:], False
+    return command[i:max(ends)], ends[0] == ends[1]
+
+
+def _loses_quotes(command: str, i: int, token: str) -> bool:
+    """True when quotes stop protecting text at the bracket at ``i``. Shells run
+    ``$(..)`` inside them in arithmetic: ``$(( '$(ls)' ))``, ``$[..]``,
+    ``${x:'$(ls)'}``. zsh runs the string in ``*(e:'ls':)``, and it can lose
+    track of quotes in a ``((`` that holds a split line and has no ``))``."""
+    glob = False
+    if command[i] == "(":
+        if not _ARITH_OPEN_RE.match(command, i):
+            before = token[-1:] or command[max(i - 1, 0)]
+            glob = before not in " \t\n;&|<>=$({`" or before == "=" and not _starts_array(command, i)
+            if not glob:
+                return False
+    elif not token.endswith("$"):
+        return False
+    text, sure = _bracket_text(command, i)
+    return ("'" in text or '"' in text) and (
+        glob or not sure or "\\\n" in text or "$(" in text or "`" in text)
+
+
+_ARRAY_MARK_RE = re.compile(
+    r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|(?<![^\s(])#[^\n]*|\$\(|[`();&|<>]", re.S)
+
+
+def _broken_array(command: str, i: int) -> bool:
+    """True when the ``(`` at ``i`` opens an array, ``x=(``, with something bash
+    rejects in it, like ``x=(;``. Bash drops that line and goes on with the
+    next one, whatever quote was open."""
+    j = i
+    while command[j - 2:j] == "\\\n":  # `x=\\` and the bracket on the next line
+        j -= 2
+    if j < 2 or command[j - 1] != "=" or not re.match(r"[\w\]+]", command[j - 2]):
+        return False
+    j = i + 1
+    while True:
+        m = _ARRAY_MARK_RE.search(command, j)
+        if m is None:
+            return True
+        mark = m.group()
+        if mark in ("$(", "`"):
+            j = max(_substitution_end(command, m.start()), m.end())
+        elif mark in "();&|<>":
+            return mark != ")"
+        else:
+            j = m.end()
+
+
 @functools.lru_cache(maxsize=16)  # asked once per word; callers only read the result
-def quoted_spans(command: str) -> List[Tuple[int, int, bool, bool]]:
+def quoted_spans(command: str, guess: bool = False) -> List[Tuple[int, int, bool, bool]]:
     """Return (start, end, is_payload, is_closed) for each quoted span.
 
     ``start``/``end`` are the indices of the opening and closing quote. A span is
     a *payload* when it is the argument of an interpreter (so its contents are
     executed); ``is_closed`` is False for an unterminated quote, which callers
-    must treat as unparseable rather than inert.
+    must treat as unparseable rather than inert. Where quotes stop meaning much
+    (:func:`_loses_quotes`) the list ends, so the rest counts as live. A caller
+    for which a missing span would hide text asks for a ``guess`` to the end.
     """
+    return list(_read_quotes(command, guess)[0])
+
+
+@functools.lru_cache(maxsize=16)
+def _read_quotes(command: str, guess: bool = False) -> Tuple[Tuple[Tuple[int, int, bool, bool], ...], bool]:
+    """The spans of :func:`quoted_spans`, and whether they end early."""
     spans: List[Tuple[int, int, bool, bool]] = []
     words: List[str] = []
     token = ""
     i = 0
     n = len(command)
+    last = max(command.rfind("'"), command.rfind('"'))
+    tick = -1  # where the open backtick closes
     while i < n:
         ch = command[i]
+        if ch == "`":
+            tick = -1 if i == tick else _substitution_end(command, i) - 1
+        if ch == "\\":  # `echo \"` opens nothing
+            token += command[i:i + 2].replace("\\\n", "")  # a joined line adds nothing
+            i += 2
+            continue
+        if not guess and ch in "({[" and i < last and (
+                _loses_quotes(command, i, token) or ch == "(" and _broken_array(command, i)):
+            return tuple(spans), True
+        if ch == "#" and not token and (i == 0 or command[i - 1] in " \t\n;&|()"):
+            i = command.find("\n", i)  # nor does the quote in `# don't`
+            if i < 0:
+                break
+            continue
         if ch in _QUOTES:
             j = i + 1
             # POSIX: a single-quoted string has no escapes; a double-quoted one does.
@@ -188,6 +298,20 @@ def quoted_spans(command: str) -> List[Tuple[int, int, bool, bool]]:
             else:
                 while j < n and command[j] != ch:
                     j += 2 if command[j] == chr(92) else 1
+                # The `"` in `"$(echo '"')"` belongs to the inner command.
+                if _has_double_quote_command_substitution(command[i + 1:min(j, n)]):
+                    from prismor.runtime.shell_vars import _double_quote_end
+                    whole = _double_quote_end(command, i)
+                    if whole < 0 and not guess:  # it has no end to be found
+                        return tuple(spans), True
+                    j = whole if whole >= 0 else j
+            if not guess and ch == '"' and any(_loses_quotes(command, m.start(), "")
+                                               for m in _ARITH_OPEN_RE.finditer(command, i, j)):
+                return tuple(spans), True
+            if i < tick < j:  # no quote outlives the backticks it opened in
+                spans.append((i, tick, True, False))
+                i = tick
+                continue
             if token:
                 words.append(token)
                 token = ""
@@ -211,7 +335,7 @@ def quoted_spans(command: str) -> List[Tuple[int, int, bool, bool]]:
         else:
             token += ch
         i += 1
-    return spans
+    return tuple(spans), False
 
 
 def _outside_quotes(command: str, spans) -> str:
@@ -223,10 +347,6 @@ def _outside_quotes(command: str, spans) -> str:
     return "".join(chars)
 
 
-# `<<EOF`, `<<-EOF`, `<< "EOF"`, `<<\EOF`; not the `<<<` of a here-string.
-_HEREDOC_OPEN = re.compile(
-    r"(?<!<)(?P<op><<-?\s*(?P<q>['\"\\]?)(?P<d>[A-Za-z_][A-Za-z0-9_]*)['\"]?)[^\n]*\n"
-)
 # Commands whose heredoc body is data: written to a file or printed, never run.
 _HEREDOC_SINKS = frozenset({"cat", "tee"})
 
@@ -240,6 +360,7 @@ class Heredoc(NamedTuple):
     body_end: int  # start of the closing delimiter line
     end: int  # end of the closing delimiter line
     expands: bool  # unquoted delimiter: the shell expands the body
+    owner: int = 0  # start of the `$(..)`, `(..)` or backticks it sits in, else 0
 
 
 def _continues(line: str) -> bool:
@@ -248,28 +369,153 @@ def _continues(line: str) -> bool:
 
 
 def heredocs(command: str) -> List[Heredoc]:
-    """Every closed heredoc, left to right. A ``<<`` inside another's body
-    is body text, not an opener. This is the one heredoc grammar; the
-    provenance scanner reads it too."""
+    """Every closed heredoc, left to right, as a shell reads them. This is the
+    one heredoc grammar; the provenance scanner reads it too."""
+    return list(_heredocs(command)) if "<<" in command else []
+
+
+# Where the reader below has to look; everything between these is a plain word.
+_SHELL_MARK_RE = re.compile(r"[\\'\"`$(){}#<\n]")
+# Only a space, a tab or a newline ends a delimiter: in a CRLF file it is `EOF\r`.
+_DELIMITER_RE = re.compile(r"(?:[^ \t\n\\'\"`$();&|<>]|\\[^\n]|'[^'\n]*'|\"[^\"\n\\$`]*\")+")
+
+
+def _closes_early(body: str, kind: str) -> bool:
+    """True when a heredoc body inside ``$(..)``, ``<(..)`` or backticks can end it. A
+    backtick always does. A ``)`` with no ``(`` before it does in bash 3.2, the
+    one macOS ships, which then runs the rest of the body."""
+    if kind == "tick":
+        return "`" in body
+    if kind != "sub" or ")" not in body:
+        return False
+    for text in (body, _outside_quotes(body, quoted_spans(body, guess=True))):
+        depth = 0
+        for m in re.finditer(r"[()]", text):
+            depth += 1 if m.group() == "(" else -1
+            if depth < 0:
+                return True
+    return False
+
+
+@functools.lru_cache(maxsize=256)
+def _heredocs(command: str) -> Tuple[Heredoc, ...]:
+    """A ``<<`` in a comment, in quotes, in ``$((1<<2))`` or in ``${x:-<<}``
+    opens nothing, so the lines below it are commands, and a body ends only at
+    a line that is exactly the delimiter. Text this cannot follow ends the
+    list: a heredoc that is not reported keeps its body live."""
     out: List[Heredoc] = []
-    pos = 0
-    for m in _HEREDOC_OPEN.finditer(command):
-        if m.start() < pos:
-            continue
-        body = m.end()
-        while _continues(command[:body - 1]):
-            body = command.find("\n", body) + 1 or len(command)
-        close = re.compile(
-            r"^\s*" + re.escape(m.group("d")) + r"\s*$", re.M
-        ).search(command, body)
-        if close is None:
-            continue
-        out.append(Heredoc(
-            m.start(), m.end("op"), body, close.start(), close.end(),
-            not m.group("q"),
-        ))
-        pos = close.end()
-    return out
+    pending: List[Tuple[int, int, str, bool, bool, int, int]] = []
+    stack: List[Tuple[str, int]] = [("cmd", 0)]  # (kind, where its text starts)
+    i, n = 0, len(command)
+    glued = -1  # here a word goes on, whatever the character before it
+    while i < n:
+        m = _SHELL_MARK_RE.search(command, i)
+        if m is None:
+            break
+        i, ch = m.start(), m.group()
+        kind, _ = stack[-1]
+        shell = kind in ("cmd", "sub", "group", "tick")
+        new_word = i != glued and (i == 0 or command[i - 1] in " \t\n;&|()<>`")
+        quotes = kind not in ("dq", "arith")
+        if ch == "'" and kind == "param" and any(k == "dq" for k, _ in stack):
+            break  # shells disagree on the quote in `"${x:-'}"`
+        if ch == "\\":
+            if command[i + 1:i + 2] != "\n" or not new_word:
+                glued = i + 2
+            i += 2
+        elif command.startswith("$$", i):
+            i += 2
+        elif quotes and (ch == "'" or command.startswith("$'", i)):
+            ansi = ch == "$"
+            j = i + 1 + ansi
+            while j < n and command[j] != "'":
+                j += 2 if ansi and command[j] == "\\" else 1
+            if "`" in command[i:j] and any(k == "tick" for k, _ in stack):
+                break  # the backtick ends it first
+            i = j + 1
+        elif ch == '"':
+            if kind == "dq":
+                stack.pop()
+            else:
+                stack.append(("dq", i + 1))
+            i += 1
+        elif ch == "`":
+            if any(k == "tick" for k, _ in stack):
+                if kind != "tick" or any(p[6] >= len(stack) for p in pending):
+                    break
+                stack.pop()
+                glued = i + 1
+            else:
+                stack.append(("tick", i + 1))
+            i += 1
+        elif ch == "$" and command.startswith("$((", i):
+            stack.append(("arith", i + 3))
+            i += 3
+        elif ch == "$" and command[i + 1:i + 2] in ("(", "{"):
+            stack.append(("sub" if command[i + 1] == "(" else "param", i + 2))
+            i += 2
+        elif ch == "(" and shell and _broken_array(command, i):
+            break
+        elif ch == "(" and kind != "dq":
+            double = shell and command.startswith("((", i)
+            stack.append(("arith" if double else "paren" if kind == "arith"
+                          else "sub" if command[i - 1:i] in ("<", ">") else "group", i + (2 if double else 1)))
+            i += 2 if double else 1
+        elif ch == ")" and kind in ("sub", "group", "paren"):
+            if any(p[6] >= len(stack) for p in pending):
+                break  # closed before the body began
+            stack.pop()
+            i += 1
+            glued = i if kind == "sub" else glued
+        elif ch == ")" and kind == "arith":
+            if not command.startswith("))", i):
+                break  # `$((a) | b)`: a subshell after all
+            _, start = stack.pop()
+            i += 2
+            glued = i if command[start - 3:start] == "$((" else glued
+        elif ch == "}" and kind == "param":
+            stack.pop()
+            i += 1
+        elif ch == "#" and shell and new_word:
+            j = command.find("\n", i)
+            j = n if j < 0 else j
+            if kind == "tick":  # the backtick ends the comment too
+                close = command.find("`", i)
+                j = min(j, close) if close >= 0 else j
+            i = j
+        elif ch == "<" and shell and command.startswith("<<<", i):
+            i += 3
+        elif ch == "<" and shell and command.startswith("<<", i):
+            j = i + 2
+            dash = command[j:j + 1] == "-"
+            j += dash
+            while command[j:j + 1] in (" ", "\t"):
+                j += 1
+            word = _DELIMITER_RE.match(command, j)
+            if word is None or command[word.end():word.end() + 1] in ("'", '"', "`", "$", "\\"):
+                break
+            raw = word.group()
+            name = re.sub(r"\\(.)|['\"]", r"\1", raw)
+            pending.append((i, word.end(), name, dash, not re.search(r"['\"\\]", raw),
+                            stack[-1][1] if len(stack) > 1 else 0, len(stack)))
+            i = word.end()
+        elif ch == "\n" and pending:
+            if not shell:
+                break  # an open quote runs over the line where the body starts
+            i += 1
+            for start, op_end, name, dash, expands, owner, _depth in pending:
+                close = re.compile(("^\t*" if dash else "^") + re.escape(name) + r"$", re.M).search(command, i)
+                if close is None:
+                    return tuple(out)
+                if any(_closes_early(command[i:close.start()], k) for k, _ in stack):
+                    return tuple(out)
+                if re.fullmatch(r"[A-Za-z_]\w*", name.rstrip("\r")):
+                    out.append(Heredoc(start, op_end, i, close.start(), close.end(), expands, owner))
+                i = min(close.end() + 1, n)
+            pending = []
+        else:
+            i += 1
+    return tuple(out)
 
 
 def _blank(text: str, spans) -> str:
@@ -393,12 +639,16 @@ def _emits_text(tokens: List[str], raw: str) -> bool:
     if argv0 == "gh":
         return len(tokens) > 1 and tokens[1] in _GH_TEXT_SUBCOMMANDS
     if argv0 == "git":
+        if tokens[1:2] == ["grep"]:  # -O names a program to open the files with
+            return not re.search(r"\s-(?:-op|\w*O)", re.sub(r"['\"\\]", "", raw))
         return len(tokens) > 1 and tokens[1] in _GIT_MESSAGE_SUBCOMMANDS
     if argv0 in ("prismor", "immunity"):
         # `prismor check "<cmd>"` evaluates the text; it never runs it.
         return len(tokens) > 1 and tokens[1] in ("check", "semantic-check")
     if argv0 in ("rg", "ag", "ack") and _SINK_EXEC_OPTION.search(raw):
         return False
+    if argv0 == "printf":  # `printf -v 'a[$(ls)]' x` runs ls
+        return not re.match(r"\s*\S*printf\s+-v", re.sub(r"['\"\\]", "", raw))
     return argv0 in _INERT_SINKS
 
 
@@ -435,7 +685,10 @@ def is_inert_match(command: str, match_start: int, match_end: int) -> bool:
     # Blank heredoc bodies before quote scanning: an apostrophe inside a
     # script body would otherwise open a span that swallows the rest of the
     # command, hiding a trailing ``; python3 x.py`` from the interpreter check.
-    spans = quoted_spans(_blank(command, hspans))
+    text = _blank(command, hspans)
+    spans, lost = _read_quotes(text)
+    if lost:
+        return False
     bare = _unwrap(_blank(_outside_quotes(command, spans), hspans), spans)
 
     lead, trimmed = match_start, match_end
@@ -1182,7 +1435,7 @@ def _python_data_body(command: str, h: Heredoc, respelled: bool = False) -> Opti
             return None
     elif not _PYTHON_BIN.match(argv0):
         return None
-    if "|" in command[h.start:h.body_start].replace("||", ""):
+    if "|" in command[h.start:h.body_start].replace("||", "") or argv0 != "cat" and _output_is_read(command, h):
         return None
     outside = _blank(command, [(x.body_start, x.body_end) for x in heredocs(command)])
     for word in re.split(r"[\s;&|()]+", outside):
@@ -1355,7 +1608,18 @@ def _opener_tokens(command: str, h: Heredoc) -> List[str]:
     A separator inside quotes is a word, not a separator: a PR title such as
     ``--title "a; b"`` must not cut ``gh pr create`` off, and
     ``bash -c "sh; gh pr create --body-file -"`` is owned by bash, not gh."""
-    before = command[:h.start].rsplit("\n", 1)[-1]
+    line = command.rfind("\n", 0, h.start) + 1
+    before = command[line:h.start]
+    while line and _continues(command[:line - 1]):  # gh pr create \<newline> --body "$(cat <<
+        line = command.rfind("\n", 0, line - 1) + 1
+        joined = command[line:h.start].replace("\\\n", "  ")
+        if _COMMENT_START_RE.search(joined):
+            break  # a comment ends at its line, backslash or not
+        before = joined
+    # `cat $(bash <<'EOF'`: bash reads the body. `--body "$(cat <<'EOF'` hands
+    # it on, so there the command around it is the one that matters.
+    if h.owner > line and command[h.owner:h.start].replace("\\\n", "  ").strip() != "cat":
+        before = command[h.owner:h.start].replace("\\\n", "  ")
     seps = _unquoted_separators(before)
     if seps:
         before = before[seps[-1] + 1:]
@@ -1388,6 +1652,60 @@ def _sink_target(tokens: List[str]) -> Optional[str]:
     return targets[0] if len(targets) == 1 else None
 
 
+# What is piped through these alone still ends on the screen.
+_PRINT_FILTERS = frozenset({"cat", "head", "tail", "wc", "cut", "grep", "egrep", "fgrep", "tr", "nl", "jq"})
+
+
+# git and gh keep a message and print it again on request, unlike these.
+_GIT_USE_RE = re.compile(r"(?<![\w.-])(?:git|gh)(?:\s+(?:-[Cc]\s+\S+|-\S+))*\s+([\w-]+)")
+_SILENT_GIT = frozenset("add push fetch status diff rm mv rev-parse ls-files remote config".split())
+# The file a message is kept in, a program git opens it with, a copy of it, or
+# a way to make any file run.
+_MESSAGE_REREAD_RE = re.compile(
+    r"COMMIT_EDITMSG|(?<![\w*])\.git(?![\w-])|editor|\bvisual\b|(?<!no-)pager|\bchmod\b|hookspath|--output\b|\b(?:format-patch|bundle|fast-export)\b", re.I)
+
+
+def _output_is_read(command: str, h: Heredoc, message: bool = False) -> bool:
+    """True unless the command of heredoc ``h`` stands alone, so that what it
+    prints ends on the screen. ``tee n.md`` prints the body it saves, git prints
+    the subject of a commit and a Python script prints what it likes:
+    ``( tee n.md <<E ) | sh``. A closed rule on purpose: a group, a loop, a
+    substitution, a pipe or a file it is redirected to can each hand it on.
+    Only a pipe through :data:`_PRINT_FILTERS` is let by. With ``message``,
+    the body is a commit or PR message, which git keeps: no shell may run beside
+    it, and no other git or gh command may hand it on
+    (``git commit -F - <<E ...; git log -1 --format=%B | sh``)."""
+    note = re.match(r"[ \t]+#[^\n]*", command[h.op_end:h.body_start])  # `<<'EOF' # a; b`
+    if note:
+        command = _blank(command, [(h.op_end, h.op_end + note.end())])
+    layout = _layout(command, heredocs(command))
+    if layout is None or not layout.contained:
+        return True
+
+    def handed_on(at: int) -> bool:
+        for i, (start, end, _) in enumerate(layout.statements[at:]):
+            words = layout.text[start:end].split()
+            if ">" in _HARMLESS_REDIRECT_RE.sub(" ", layout.bare[start:end]) or (i and words[:1] and words[0] not in _PRINT_FILTERS):
+                return True
+            if not re.match(r"\|(?!\|)", layout.bare[end:end + 2]):
+                return False
+        return True
+
+    own = next((i for i, s in enumerate(layout.statements) if s[0] <= h.start < s[1]), None)
+    if own is None or handed_on(own):
+        return True
+    if not message:
+        return False
+    if _MESSAGE_REREAD_RE.search(layout.text):
+        return True
+    for i, (start, end, _) in enumerate(layout.statements):
+        text = layout.text[start:end]
+        prints = text.lstrip()[:1] == "$" or any(m.group(1) not in _SILENT_GIT for m in _GIT_USE_RE.finditer(text))
+        if i != own and (_TEXT_RUNNER_RE.search(text) or prints and handed_on(i)):
+            return True
+    return False
+
+
 def _is_text_heredoc(command: str, h: Heredoc) -> bool:
     """True when heredoc ``h`` is prose by where it goes, whatever else the
     command runs: ``cat > notes.md`` / ``tee NOTES.txt`` (a text file the rest
@@ -1405,9 +1723,9 @@ def _is_text_heredoc(command: str, h: Heredoc) -> bool:
         if len(tokens) < 2 or tokens[1] not in texty:
             return False
         # Body is stdin (`-F -`, `--body-file -`) or the `$(cat` of an argument.
-        return tokens[-1].endswith("$(cat") or (
+        return (tokens[-1].endswith("$(cat") or (
             "-" in tokens and any(t in ("-F", "--file", "--body-file") for t in tokens)
-        )
+        )) and not _output_is_read(command, h, message=True)
     if argv0 not in _HEREDOC_SINKS:
         return False
     # `tee notes.md <<EOF | bash`: the body also goes down the pipe.
@@ -1416,6 +1734,8 @@ def _is_text_heredoc(command: str, h: Heredoc) -> bool:
         return False
     target = _sink_target(tokens)
     if not target:
+        return False
+    if (argv0 == "tee" or target in _TEXT_DEVICES - {"/dev/null"}) and _output_is_read(command, h):
         return False
     if target in _TEXT_DEVICES:
         return True
@@ -1542,7 +1862,7 @@ def _is_unexecuted_file_heredoc(command: str, hdocs: List[Heredoc]) -> bool:
 
 
 # One word that substitutes nothing but a plain variable.
-_PASSIVE_WORD = r"""(?:[^\s;&|<>()`$'"\\]|\$\{?[A-Za-z_]\w*\}?|'[^']*'|"(?:[^"$`\\]|\$\{?[A-Za-z_]\w*\}?)*")+"""
+_PASSIVE_WORD = r"""(?:[^\s;&|<>()`$'"\\]|\$\{?[A-Za-z_]\w*\}?|'[^']*'|"(?:[^"$`\\]|\\.|\$\{?[A-Za-z_]\w*\}?)*")+"""
 _PASSIVE_REDIRECT = r"(?:\d*>&\d|&>{1,2}[ \t]*" + _PASSIVE_WORD + r"|\d*>{1,2}[ \t]*" + _PASSIVE_WORD + r")"
 # Commands that read, move or list files and never run one. Bare names only:
 # `./cat` is whatever was just written. PATH and friends change what a name means.
@@ -1566,6 +1886,13 @@ _READER_UNSAFE_RE = re.compile(
     r"|(?<![\w-])(?:PATH|ENV|BASH_ENV|HOME|SHELL|(?:LD|DYLD|GIT|GH|XDG)_\w*)="
 )
 _HARMLESS_REDIRECT_RE = re.compile(r"\d*>&\d|(?:\d*|&)>{1,2}[ \t]*/dev/null(?![^\s;&|])")
+# What is piped through these alone ends on the screen.
+_FILTER_RE = re.compile(r"(?:head|tail|wc|cut|grep|tr|nl)(?:[ \t]+" + _PASSIVE_WORD + r")*")
+_PIPE_RE = re.compile(r"\|(?!\|)")
+
+
+def _is_filter(text: str) -> bool:
+    return bool(_FILTER_RE.fullmatch(_HARMLESS_REDIRECT_RE.sub(" ", text).strip()))
 
 
 def _mentions(text: str, bare: str, target: str) -> bool:
@@ -1607,13 +1934,17 @@ def _only_readers_name(command: str, h: Heredoc, hdocs: List[Heredoc], target: s
     # `$_` is the last word of the command before it, inside double quotes too.
     if re.search(r"\$\{?_", rest) or _READER_UNSAFE_RE.search(re.sub(r"\$\{[A-Za-z]\w*\}", " ", bare)):
         return False
-    start = 0
+    start, printed = 0, False
     for m in re.finditer(r"&&|\|\||;|\n|(?<!>)\|&?|(?<![<>&])&(?![>&])|$", bare):
         seg, seg_bare = rest[start:m.start()].strip(), bare[start:m.start()]
         start = m.end()
-        if not _mentions(seg, seg_bare, target):
+        if printed and not _is_filter(seg):
+            return False
+        named = _mentions(seg, seg_bare, target)
+        printed = (named or printed) and m.group() in ("|", "|&")
+        if not named:
             continue
-        if (m.group() in ("|", "|&") or "=" in seg.split()[0]
+        if ("=" in seg.split()[0]
                 or ">" in _HARMLESS_REDIRECT_RE.sub(" ", seg_bare)
                 or not _PASSIVE_COMMAND_RE.fullmatch(seg)):
             return False
@@ -1687,8 +2018,8 @@ def _layout(command: str, hdocs: List[Heredoc]) -> Optional[_Layout]:
     if len(hdocs) > _LAYOUT_LIMIT:
         return None
     text = blank_keep_lines(command, [(h.body_start, h.end) for h in hdocs])
-    spans = quoted_spans(text)
-    if len(spans) > _LAYOUT_LIMIT:
+    spans, lost = _read_quotes(text)
+    if lost or len(spans) > _LAYOUT_LIMIT:
         return None
     # `\'` and `$'..'` open and close differently from a plain quote.
     if any(not closed or text[max(start - 1, 0):start] in ("\\", "$")
@@ -1741,49 +2072,64 @@ _FIXED_SSH_RE = re.compile(r"ssh(?: -[46CnqTtx]+| -p \d+)* (?:\w[\w.-]*@)?\w[\w.
 
 
 def _only_edits_files(body: str) -> bool:
-    """True when a Python script reads and writes plain files it names as
-    literals (``open('tests/cases.py')``) and otherwise only handles strings.
-    It may run a fixed ``git diff --stat`` or ``ls`` afterwards. An allow list
-    of syntax, names and methods: anything else could reach a program."""
+    """See :func:`_edited_files`."""
+    return _edited_files(body) is not None
+
+
+def _edited_files(body: str) -> Optional[List[str]]:
+    """The files a Python script opens, when it reads and writes plain files it
+    names as literals (``open('tests/cases.py')``) and otherwise only handles
+    strings, else None. It may run a fixed ``git diff --stat`` or ``ls``
+    afterwards, whose words are in the list too. An allow list of syntax, names
+    and methods: anything else could reach a program."""
     import ast
     import sys
     # Python reads a `coding:` line and control characters its own way.
     if re.search(r"coding[:=]|[^\S \n\t]|[\x00-\x08\x0e-\x1f]", body):
-        return False
+        return None
     try:
         nodes = list(ast.walk(ast.parse(body)))
     except (SyntaxError, ValueError, RecursionError):
-        return False
+        return None
     if not all(type(n).__name__ in _EDIT_NODES for n in nodes):
-        return False
+        return None
     stored: dict = {}
     for n in nodes:
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             stored[n.id] = stored.get(n.id, 0) + 1
     if any(name in _EDIT_BUILTINS or name in _EDIT_MODULES for name in stored):
-        return False
-    text = {n.targets[0].id: n.value.value for n in nodes
-            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
-            and stored[n.targets[0].id] == 1 and isinstance(n.value, ast.Constant)}
+        return None
+    # What each name can hold, for names only ever given a value by `name = value`.
+    values: dict = {}
+    for n in nodes:
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            values.setdefault(n.targets[0].id, []).append(n.value)
+    values = {name: v for name, v in values.items() if len(v) == stored[name]}
     # Before 3.10 there is no list of modules, so every top name counts as one.
     modules = getattr(sys, "stdlib_module_names", None)
+
+    def plain(path) -> bool:
+        # An extension: `config` and `pre-commit` are files git itself reads.
+        # Not a module Python would load from this folder (`traceback.py`).
+        return (isinstance(path, str) and bool(re.fullmatch(_PLAIN_PATH + r"\.\w+", path))
+                and not (path.endswith((".py", ".pyc", ".pyd", ".so")) and (modules is None or re.split(r"[./]", path)[0] in {
+                    *modules, "sitecustomize", "usercustomize"})))
+
+    files: List[str] = []
     checked = set()
     for n in nodes:
         if isinstance(n, ast.Import) and any(a.name not in _EDIT_MODULES or a.asname for a in n.names):
-            return False
+            return None
         if not isinstance(n, ast.Call):
             continue
         f = n.func
         if isinstance(f, ast.Name) and f.id == "open":
             arg = n.args[0] if n.args else None
-            path = arg.value if isinstance(arg, ast.Constant) else text.get(getattr(arg, "id", ""))
-            # An extension: `config` and `pre-commit` are files git itself reads.
-            # Not a module Python would load from this folder (`traceback.py`).
-            if (not isinstance(path, str) or not re.fullmatch(_PLAIN_PATH + r"\.\w+", path)
-                    or (path.endswith((".py", ".pyc", ".pyd", ".so")) and (modules is None or re.split(r"[./]", path)[0] in {
-                        *modules, "sitecustomize", "usercustomize"}))
-                    or any(k.arg not in ("mode", "encoding", "newline", "errors") for k in n.keywords)):
-                return False
+            given = values.get(arg.id, [None]) if isinstance(arg, ast.Name) else [arg]
+            paths = [getattr(v, "value", None) if isinstance(v, ast.Constant) else None for v in given]
+            if not all(map(plain, paths)) or any(k.arg not in ("mode", "encoding", "newline", "errors") for k in n.keywords):
+                return None
+            files += paths
             checked.add(id(f))
         elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "subprocess":
             argv = n.args[0].elts if len(n.args) == 1 and isinstance(n.args[0], ast.List) else []
@@ -1791,16 +2137,17 @@ def _only_edits_files(body: str) -> bool:
                     or not all(isinstance(a, ast.Constant) and isinstance(a.value, str) and " " not in a.value for a in argv)
                     or not _REPORT_ARGV_RE.fullmatch(" ".join(a.value for a in argv))
                     or any(k.arg not in ("check", "text", "capture_output") for k in n.keywords)):
-                return False
+                return None
+            files += [a.value for a in argv]
             checked.update((id(f), id(f.value)))
     for n in nodes:
         if isinstance(n, ast.Attribute) and id(n) not in checked and n.attr not in _EDIT_METHODS:
-            return False
+            return None
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in checked:
             # open and subprocess only as the calls checked above, never as values.
             if n.id in ("open", "subprocess") or not (n.id in stored or n.id in _EDIT_BUILTINS or n.id in _EDIT_MODULES):
-                return False
-    return True
+                return None
+    return files
 
 
 def _fixed_ssh(part: str) -> bool:
@@ -1899,11 +2246,16 @@ def printed_text_spans(command: str) -> List[Tuple[int, int]]:
     messages: List[Tuple[int, int]] = []
     if not layout.contained:
         return _never_runs(command, layout, out, messages)
-    for start, end, piped in layout.statements:
+    for i, (start, end, _) in enumerate(layout.statements):
         bare = layout.bare[start:end]
-        if piped or "<" in bare or ">" in _HARMLESS_REDIRECT_RE.sub(" ", bare) or re.search(r"\bprintf\s+-v", bare):
+        last = i  # what it prints may go through filters to the screen, nowhere else
+        while _PIPE_RE.match(layout.bare, layout.statements[last][1]):
+            last += 1
+        if not all(_is_filter(layout.text[a:b]) for a, b, _ in layout.statements[i + 1:last + 1]):
             continue
-        message_only = re.search(r"(?:^|[\s/])(?:git|gh)\s", bare)
+        if "<" in bare or ">" in _HARMLESS_REDIRECT_RE.sub(" ", bare) or re.search(r"\bprintf\s+-v", bare):
+            continue
+        message_only = re.search(r"(?:^|[\s/])(?:git(?!\s+grep\s)|gh)\s", bare)
         for s, e, *_ in layout.spans:
             if (start <= s and e < end and is_inert_match(command[start:end], s - start, e + 1 - start)
                     and (not message_only or _MESSAGE_HEAD_RE.fullmatch(layout.bare[start:s]))):
@@ -1911,6 +2263,175 @@ def printed_text_spans(command: str) -> List[Tuple[int, int]]:
                 if message_only:
                     messages.append((s, e + 1))
     return _never_runs(command, layout, out, messages)
+
+
+# Options of a search that take the next word, which is then no pattern.
+_SEARCH_VALUE_RE = re.compile(r"-\w*[fABCmdDgtT]|--\S+")
+_MESSAGE_OPENER_RE = re.compile(r"\"\$\(cat\s*$")
+_CD_TO_RE = re.compile(r"\b(?:cd|pushd)\s+(?:--\s+)?([^\s;&|]+)")
+_MESSAGE_WORD_RE = re.compile(r"(?:git|gh)[ \t].*[ \t](?:-\w*m|--(?:message|title|body|notes))(?:[ \t]*|=)", re.S)
+
+
+def _names_no_file(head: str) -> bool:
+    """True when the quoted word after ``head``, the start of a statement, is
+    printed, searched for or a message: not a file the command opens."""
+    if _MESSAGE_WORD_RE.fullmatch(head):
+        return True
+    try:
+        words = shlex.split(head)
+    except ValueError:
+        return False
+    if words[:1] in (["echo"], ["printf"]):
+        return True
+    if words[:2] == ["git", "grep"]:
+        words = words[1:]
+    if not head[-1:].isspace() or words[:1] not in (["grep"], ["egrep"], ["fgrep"], ["rg"], ["ag"], ["ack"]):
+        return False
+    if re.fullmatch(r"-\w*e|--regexp", words[-1]):
+        return True
+    # The first plain word is the pattern, unless an option gave one already.
+    return (all(re.fullmatch(r"-\w+|--[\w-]+(?:=.*)?", w, re.S) for w in words[1:])
+            and not any(re.match(r"-\w*[ef]|--(?:regexp|file)", w) for w in words[1:])
+            and not (_SEARCH_VALUE_RE.fullmatch(words[-1]) and "=" not in words[-1]))
+
+
+def _output_is_used(outside: str) -> bool:
+    """True when something in ``outside`` can act on what a command prints or a
+    note lists: ``cat $(python3 x.py)``, ``| while read f``, ``wc --files0-from``."""
+    text = join_lines(outside)
+    if _NESTING_RE.search(text) or "files0-from" in text:
+        return True
+    bare = _outside_quotes(text, quoted_spans(text))
+    if "<" in re.sub(r"<<-?", " ", bare):  # read f < x.py
+        return True
+    start, piped = 0, False
+    for m in _STATEMENT_END_RE.finditer(bare):
+        if piped and not _is_filter(text[start:m.start()]):
+            return True
+        start, piped = m.end(), m.group() in ("|", "|&")
+    return False
+
+
+def _nothing_reads(outside: str, at: int, files: Optional[List[str]]) -> bool:
+    """True when the statements beside the script at ``at`` (heredoc bodies are
+    blank) only print, change folder or report, and none names one of ``files``."""
+    text = join_lines(outside)
+    bare = _outside_quotes(text, quoted_spans(text))
+    if _output_is_used(outside) or any(name.rsplit("/", 1)[-1] in text for name in files or ()):
+        return False
+    start = 0
+    for m in _STATEMENT_END_RE.finditer(bare):
+        part, start, first = text[start:m.start()].strip(), m.end(), start
+        if first <= at <= m.start() or not part or part.startswith("#"):
+            continue  # the script's own line, or a comment
+        if not (re.fullmatch(r"cd[ \t]+[\w~./-]+", part) or _is_filter(part)
+                or _REPORT_COMMAND_RE.fullmatch(part) or _REPORT_ARGV_RE.fullmatch(part)):
+            return False
+    return True
+
+
+def _is_note(command: str, h: Heredoc, hdocs: List[Heredoc], name: str, outside: str) -> bool:
+    """A text file the script in heredoc ``h`` opens and nothing else here runs."""
+    ext = "." + name.rsplit(".", 1)[-1].lower()
+    return (ext in _TEXT_FILE_EXTS and not _pytest_collects(name.rsplit("/", 1)[-1], outside)
+            and not re.search(r"\*[^\s;&|]*" + re.escape(ext) + r"\b", outside, re.I)
+            and _only_readers_name(command, h, hdocs, name))
+
+
+def own_state_text_spans(command: str, patterns, path_like, scripts_run) -> List[Tuple[int, int]]:
+    """Text of ``command`` that only talks about Prismor's own state, for the
+    rules that guard it. Their patterns match a command (`` `prismor pause` ``)
+    and also a bare file name.
+
+    data_heredoc_spans blanks a whole Python body, and with it the files the
+    script opens and what it imports. Here a text file or a message counts
+    whole. In a Python script only the literal that holds the match counts, if
+    it is shell-shaped (``path_like`` tells the two apart). When the script only
+    edits notes, none of them guarded (:func:`_edited_files`), all its literals
+    count. ``scripts_run`` lists the scripts a command runs: a body that names
+    one may have just written it, so it stays live."""
+    hits = []
+    for m in patterns.finditer(command):
+        s, e = m.span()  # an anchor may take the space around its text
+        while s < e and command[s].isspace():
+            s += 1
+        while e > s and command[e - 1].isspace():
+            e -= 1
+        hits.append((s, e))
+
+    def inside(a: int, b: int) -> Optional[List[str]]:
+        """The matches in ``[a, b)``, or None when one reaches outside it."""
+        near = [(s, e) for s, e in hits if s < b and e > a]
+        if any(s < a or e > b for s, e in near):
+            return None
+        return [command[s:e].strip(" \t\n'\"") for s, e in near]
+
+    if not hits:
+        return []
+    out: List[Tuple[int, int]] = []
+    hdocs = heredocs(command)
+    outside = blank_keep_lines(command, [(h.body_start, h.end) for h in hdocs])
+    folders = ["", *(m.group(1).strip("'\"").rstrip("/") + "/" for m in _CD_TO_RE.finditer(outside))]
+    quotes, lost = _read_quotes(outside)
+    if lost:
+        return []
+    for h in hdocs:
+        # A shell must read `<<` as a heredoc for its body to be text.
+        line_at = command.rfind("\n", 0, h.start) + 1
+        line = command[line_at:h.start]
+        if (h.expands or not _plain_heredoc(command, h) or _COMMENT_START_RE.search(line)
+                or _NESTING_RE.search(_MESSAGE_OPENER_RE.sub("", line)) or "<(" in line
+                or any(q[0] <= h.start < q[1] for q in quotes) and not _MESSAGE_OPENER_RE.search(line)):
+            continue
+        if _is_text_heredoc(command, h):
+            out.append((h.body_start, h.body_end))
+            continue
+        literals = _python_data_body(command, h)
+        if literals is None:
+            continue
+        literals = [(h.body_start + a, h.body_start + b) for a, b in literals]
+        body = command[h.body_start:h.body_end]
+        # A script written here may be named again only where Python runs it.
+        target = (_sink_target(_opener_tokens(command, h)) or "").rsplit("/", 1)[-1]
+        if target and re.sub(r"\bpython[\d.]*(?:[ \t]+-[A-Za-z]+)*[ \t]+\S*" + re.escape(target), " ", outside).count(target) > 1:
+            continue
+        # What a script prints must not land in a file. `cat > x.py <<` is no print.
+        prints = _HARMLESS_REDIRECT_RE.sub(" ", outside[:line_at] + re.sub(r"^(.*\b(?:cat|tee)[ \t]+)>{1,2}", r"\1", line) + outside[h.start:])
+        if ">" in _outside_quotes(prints, quoted_spans(prints)):
+            continue
+        files = _edited_files(body)
+        if files is not None and not _output_is_used(outside):
+            # The opener in front, for a rule that looks for a script and a file name.
+            if any(patterns.search(f"{opener}{folder}{name}") for name in files for folder in folders
+                   for opener in ("", "python3 - <<'E'\n")):
+                continue
+            if all(_is_note(command, h, hdocs, name, outside) for name in files) or edit_script_spans(command):
+                out += literals
+                continue
+        # Not known to be notes, so nothing here may read back what it wrote.
+        if not _nothing_reads(outside, h.start, files):
+            continue
+        # The script may write something that the rest of the command runs.
+        if (any(p.rsplit("/", 1)[-1] in body for p in scripts_run(outside))
+                or (re.search(r"\bgit\b", outside) and re.search(r"\.git\b|hookspath|\.husky", body, re.I))):
+            continue
+        for a, b in literals:
+            near = inside(a, b)
+            if near and (command[a] == "#" or not any(map(path_like.search, near))):
+                out.append((a, b))
+
+    printed = printed_text_spans(command)
+    layout = _layout(command, hdocs) if printed else None
+    for a, b in printed:
+        near = inside(a, b)
+        if not near or layout is None:
+            continue
+        if any(map(path_like.search, near)) and not command[a:b].lstrip().startswith("#"):
+            start = max(s for s, *_ in layout.statements if s <= a)
+            if not _names_no_file(layout.text[start:a].lstrip()):
+                continue
+        out.append((a, b))
+    return out
 
 
 def written_text_spans(command: str) -> List[Tuple[int, int]]:
@@ -2140,8 +2661,9 @@ _VIEW_DEPTH = 4
 _LOOP_HEADER = re.compile(r"(?:for|select)\s+\w+(?:\s+in\b|$)")  # a word list, not a command
 
 
-def _substitution_end(text: str, start: int) -> int:
+def _substitution_end(text: str, start: int, _depth: int = 0) -> int:
     """Index just past the `$(...)`, `<(...)`, `=(...)` or backtick opening at ``start``."""
+    from prismor.runtime.shell_vars import _double_quote_end
     n = len(text)
     i = start + 1
     if text[start] == "`":
@@ -2155,9 +2677,13 @@ def _substitution_end(text: str, start: int) -> int:
             i += 2
             continue
         if c in _QUOTES:
-            i += 1
-            while i < n and text[i] != c:
-                i += 2 if c == '"' and text[i] == "\\" else 1
+            if c == '"' and _depth < _VIEW_DEPTH:
+                close = _double_quote_end(text, i, _depth + 1)
+                i = close if close >= 0 else n
+            else:
+                i += 1
+                while i < n and text[i] != c:
+                    i += 2 if c == '"' and text[i] == "\\" else 1
         elif c == "(":
             depth += 1
         elif c == ")":

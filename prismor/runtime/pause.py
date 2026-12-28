@@ -90,11 +90,11 @@ def _signed_body(record: Dict[str, Any]) -> Dict[str, Any]:
     return body
 
 
-def _existing_key() -> Optional[bytes]:
+def _existing_key(path: Optional[Path] = None) -> Optional[bytes]:
     """The pause MAC key, or None. Never creates one (a missing key means an
     unsigned marker is ignored)."""
     try:
-        raw = _key_path().read_bytes()
+        raw = (path or _key_path()).read_bytes()
     except OSError:
         return None
     if len(raw) != 32:
@@ -105,16 +105,18 @@ def _existing_key() -> Optional[bytes]:
     return raw if len(raw) == 32 else None
 
 
-def _ensure_key() -> bytes:
-    key = _existing_key()
+def _ensure_key(path: Optional[Path] = None) -> bytes:
+    """The MAC key, created if missing. ``path`` names a key in the user's own
+    Prismor folder, for state the hook writes itself on a system install."""
+    key = _existing_key(path)
     if key is not None:
         return key
     from prismor.runtime import system_install
-    path = _key_path()
+    own, path = path, path or _key_path()
     # A system install writes the marker as root and the user's hook reads it,
     # so the key takes the shared file mode there. The user still cannot write
     # that directory, which is what keeps a marker from being forged.
-    if system_install.is_system_managed():
+    if own is None and system_install.is_system_managed():
         system_install.mkdir_public(path.parent)
         mode = system_install.shared_file_mode()
     else:
@@ -127,7 +129,7 @@ def _ensure_key() -> bytes:
         # each LF byte of the key into CRLF.
         fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), mode)
     except FileExistsError:
-        key = _existing_key()
+        key = _existing_key(path)
         if key is None:
             raise
         return key

@@ -146,6 +146,12 @@ databases (`datastore-destroy`). A mode lists them under `ask_rules` (rule
 ids) or `ask_categories`. A floor rule can never be softened this way:
 naming one in `ask_rules` fails the compile, and `ask_categories` skips it.
 
+With permission prompts off (`--dangerously-skip-permissions`), Claude Code can
+run a write to `~/.bashrc` without showing Prismor's question (seen on 2.1.358).
+So in that mode Prismor refuses calls that name one of Claude Code's
+[protected files](https://code.claude.com/docs/en/permission-modes#protected-paths)
+and gives an id for `prismor approvals approve`. Other asks still show there.
+
 Persistence (shell rc files, cron, systemd, LaunchAgents, Windows autorun)
 and disabling host security controls block outright in `dev-safe` and
 `trusted-workspace`.

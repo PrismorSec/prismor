@@ -1169,6 +1169,7 @@
               "mcp_repeat",
               "mcp_tools",
               "spend_budget",
+              "stream_spend_budget",
               "model_policy",
               "mcp_allowlist",
               "mcp"

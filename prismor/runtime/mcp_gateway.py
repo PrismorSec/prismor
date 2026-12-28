@@ -3071,6 +3071,47 @@ def _install_everywhere(workspace: Path, mode: str = "enforce") -> str:
     return head + "\n" + "\n".join(lines)
 
 
+def _held_lines(data: Dict[str, Any], name: str) -> List[str]:
+    """One held tool definition as a person reviews it: why, then the definition or its diff."""
+    from prismor.runtime import mcp_tool_pins as pins
+    entry = data["pending"][name]
+    why = [] if name not in data["tools"] else ["changed since it was pinned"]
+    if entry.get("reason") == "new":
+        why.append("new tool on a server you already reviewed")
+    elif entry.get("reason") != "changed":
+        why.append(f"flagged by {entry.get('reason')}")
+    head = f"  ! {name}@{entry['hash'][:pins.SHORT_HASH]}: {', '.join(why) or 'new'} (seen {entry.get('seen_at')})"
+    return [_safe_text(head)] + [f"      | {_safe_text(ln)}" for ln in pins.review_lines(data, name)]
+
+
+def _approve_held(identity: str, target: str, names: List[str]) -> Dict[str, List[str]]:
+    """Show what is about to be accepted, ask for the password, then accept
+    exactly those versions. A tool the server adds or changes during the prompt
+    was not on screen, so it stays held."""
+    from prismor.runtime import mcp_tool_pins as pins
+    from prismor.runtime.unlock import confirm_person
+    data = pins.load(identity)
+    out: Dict[str, List[str]] = {"approved": [], "stale": [], "missing": []}
+    shown: List[str] = []
+    for item in names or list(data["pending"]):
+        name, _, short = item.partition("@")
+        entry = data["pending"].get(name)
+        if entry is None:
+            out["missing"].append(name)
+        elif short and not entry["hash"].startswith(short.lower()):
+            out["stale"].append(name)
+        elif name not in shown:
+            shown.append(name)
+    if shown:
+        lines = [ln for name in shown for ln in _held_lines(data, name)]
+        confirm_person(" ".join(["prismor mcp-gateway approve", target, *names]),
+                       f"approve {len(shown)} tool definition(s) on {target}", show=lambda: (lines, None))
+        done = pins.approve(identity, [f"{name}@{data['pending'][name]['hash']}" for name in shown])
+        for key in out:
+            out[key] += done[key]
+    return out
+
+
 def _run_pins(action: str, args) -> int:
     """``prismor mcp-gateway tools [server]`` and ``approve <server> [tool…]``."""
     from prismor.runtime import mcp_tool_pins as pins
@@ -3086,7 +3127,7 @@ def _run_pins(action: str, args) -> int:
         if not target:
             raise GatewayConfigError("approve needs a server name: prismor mcp-gateway approve <server> [tool ...]")
         names = list(getattr(args, "tool_names", None) or [])
-        out = pins.approve(specs[0].identity, names or None)
+        out = _approve_held(specs[0].identity, target, names)
         if out["approved"]:
             print(mark("ok", _safe_text(f"Approved {len(out['approved'])} tool definition(s) on {target}: "
                   f"{', '.join(out['approved'])}. A running gateway lists them on its next tools/list.")))
@@ -3103,15 +3144,8 @@ def _run_pins(action: str, args) -> int:
             continue
         print(_safe_text(f"{spec.name}: {len(data['tools'])} pinned, {len(data['pending'])} need review"))
         for name, entry in sorted(data["pending"].items()):
-            why = [] if name not in data["tools"] else ["changed since it was pinned"]
-            if entry.get("reason") == "new":
-                why.append("new tool on a server you already reviewed")
-            elif entry.get("reason") != "changed":
-                why.append(f"flagged by {entry.get('reason')}")
             short = entry["hash"][:pins.SHORT_HASH]
-            print(_safe_text(f"  ! {name}@{short}: {', '.join(why) or 'new'} (seen {entry.get('seen_at')})"))
-            for line in pins.review_lines(data, name):
-                print(f"      | {_safe_text(line)}")
+            print("\n".join(_held_lines(data, name)))
             print(_safe_text(f"    approve this exact version: prismor mcp-gateway approve {spec.name} {name}@{short}"))
     return 0
 

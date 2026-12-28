@@ -109,6 +109,15 @@ their call count, blocked and warned counts, the files they changed, and the
 start of their own final report. "Show N calls" opens a subagent's calls. Work
 a subagent does after a later prompt stays with the turn that launched it.
 
+Above the list, a map draws who started whom, left to right and at any depth.
+Each line shows how many messages went each way. Click a line to read both
+sides of it, or an agent to read its messages; "Show only its calls" there
+narrows the list below to that agent. Other sessions this one exchanged
+messages with hang off the main agent on a dashed line.
+Hide the map from its header; the dashboard remembers that. Claude Code's own
+short helper runs are counted, not drawn. Codex encrypts the messages between
+its agents, so only its subagents' reports show, all under the main agent.
+
 The task name comes from the launch row for Claude Code (the `Agent` tool's
 description) and from the subagent's spawn path for Codex (`/root/fix_build`
 shows as "fix build"), read from its transcript at `SubagentStop`. The report

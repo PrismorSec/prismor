@@ -102,7 +102,7 @@ def handle_crash(rest: List[str], crash: BaseException, data: Optional[str] = No
     tool = str(payload.get("tool_name") or payload.get("toolName") or "")
     msg = f"Prismor hook failed ({type(crash).__name__}: {crash}); "
     if (mode != "enforce" or tool in READ_ONLY_TOOLS
-            or any(k in event for k in ("stop", "prompt", "session", "post", "after", "notification"))):
+            or any(k in event for k in ("stop", "prompt", "preinvocation", "session", "post", "after", "notification"))):
         # Observe, a read, or not a pre-tool event: denying here would swallow
         # a prompt or loop a Stop hook ("keep going") forever.
         sys.stderr.write(msg + "this call was not screened.\n")
@@ -181,6 +181,58 @@ def time_left() -> Optional[float]:
         return None
     import time
     return max(_DEADLINE - time.monotonic(), 0.0)
+
+
+# Seconds the current budget was moved back by ``person_wait``.
+_EXTRA = 0.0
+# Set by the warm server's fork (hookd): tells the waiting client that a person
+# is being asked, so it does not give up and run the call a second time.
+WAITING: Optional[Callable[[float], None]] = None
+
+
+# Set by the warm server's fork: True once the client hung up (the agent killed
+# its hook). An in-process hook dies with the agent instead.
+CALLER_GONE: Optional[Callable[[], bool]] = None
+
+
+def caller_gone() -> bool:
+    try:
+        return CALLER_GONE is not None and CALLER_GONE()
+    except Exception:
+        return False
+
+
+def _shift(seconds: float) -> None:
+    global _DEADLINE, _EXTRA
+    if _DEADLINE is None:
+        return
+    import time
+    _EXTRA += seconds
+    _DEADLINE += seconds
+    if _SET_TIMER is not None:
+        _SET_TIMER(max(_DEADLINE - time.monotonic(), 0.001))
+
+
+@contextmanager
+def person_wait(seconds: float) -> Iterator[None]:
+    """Up to ``seconds`` of waiting for a person do not count as the hook's work.
+
+    The budget (8 s by default) is there for a guard that is slow. It also cut
+    off an approval wait, so PRISMOR_APPROVAL_WAIT=30 refused the call after 8 s
+    with a "hook failed" message. What the person did not use is given back.
+    """
+    import time
+    began = time.monotonic()
+    _shift(seconds)
+    if WAITING is not None:
+        try:
+            WAITING(seconds)
+        except Exception:
+            pass
+    try:
+        yield
+    finally:
+        _shift(-max(seconds - (time.monotonic() - began), 0.0))
 
 
 class SoftDeadline(BaseException):
@@ -470,7 +522,8 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
     Python-level loops only; a regex stuck in C on Windows is bounded by
     ``payload_bounds`` instead.
     """
-    global _DEADLINE, _TIMING_CTX, _SET_TIMER, _SOFT
+    global _DEADLINE, _TIMING_CTX, _SET_TIMER, _SOFT, _EXTRA
+    _EXTRA = 0.0
     ms = hook_budget_ms()
     if not ms:
         return lambda: None
@@ -505,7 +558,7 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
             if _SET_TIMER is not None:
                 # The timer fires once: if something in the work swallows this,
                 # the real deadline must still come.
-                _SET_TIMER(max(hard - time.monotonic(), 0.001))
+                _SET_TIMER(max(hard + _EXTRA - time.monotonic(), 0.001))
             raise SoftDeadline()
         state["live"] = False
         code: object = 1
@@ -547,7 +600,13 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
     except (ImportError, AttributeError, ValueError, OSError):
         pass  # no SIGALRM (Windows) or not the main thread
     import threading
-    timer = threading.Timer(limit_s, expire)
+
+    def fire() -> None:
+        # person_wait may have moved the deadline while this timer slept.
+        while state["live"] and (left := (_DEADLINE or 0) - time.monotonic()) > 0.005:
+            time.sleep(left)
+        expire()
+    timer = threading.Timer(limit_s, fire)
     timer.daemon = True
     timer.start()
 

@@ -76,7 +76,7 @@ const fetch_url = tool({
 // Wrap all tools once, at module scope — every execute() is now policy-checked
 const tools = prismorTools({ run_shell, fetch_url });
 
-const result = await generateText({ model: openai("gpt-5-mini"), tools, prompt });
+const result = await generateText({ model: openai("gpt-6-luna"), tools, prompt });
 ```
 
 The example uses the AI SDK 5+ `tool({ inputSchema })` form; on AI SDK 4 and

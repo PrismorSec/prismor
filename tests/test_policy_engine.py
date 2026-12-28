@@ -975,7 +975,8 @@ class TestTransitivePostinstallScan(unittest.TestCase):
                 "node_modules/express/node_modules/lodash": {"version": "4.17.4"},
             })
             engine = PolicyEngine(workspace=workspace)
-            with self._mock_batch({("lodash", "npm", "4.17.4"): [{"id": "x", "severity": "critical", "title": "t", "malicious": False}]}) as mock_batch:
+            with self._mock_batch({("lodash", "npm", "4.17.4"): [{"id": "x", "severity": "critical", "title": "t", "malicious": False}]}) as mock_batch, \
+                 patch("supplychain.scoring.osv_lookup._post_raw", return_value=None):  # the malware check before an install
                 findings = engine.evaluate(
                     {"type": "shell", "command": "npm install", "agent_event": "PreToolUse"}, 0
                 )
