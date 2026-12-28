@@ -131,7 +131,8 @@ def private_key_blocks(text: str) -> List[str]:
         body = rest[:end.end()] if end else _PEM_RUN.match(rest).group(0).rstrip("> \t\r\n")  # type: ignore[union-attr]
         if re.search(r"[A-Za-z0-9+/=]{40}", body):   # not a header quoted in prose
             out.append(m.group(0) + body)
-    return out
+    # Longest first: a cut-off copy handled before the whole key would split it.
+    return sorted(dict.fromkeys(out), key=len, reverse=True)
 
 
 def _random_looking(v: str) -> bool:
@@ -139,7 +140,7 @@ def _random_looking(v: str) -> bool:
         return True
     if re.fullmatch(r"[A-Za-z0-9]{24,}", v) and re.search(r"[A-Za-z]", v) and len(re.findall(r"[0-9]", v)) >= 5:
         return True   # one unbroken run with this many digits is not a word
-    return bool(re.fullmatch(r"[A-Za-z0-9_+/=-]{20,}", v) and v[0] != "/" and len(re.findall(r"[0-9]", v)) >= 2
+    return bool(re.fullmatch(r"[A-Za-z0-9_+/-]{20,}={0,2}", v) and v[0] != "/" and len(re.findall(r"[0-9]", v)) >= 2
                 and re.search(r"[a-z]", v) and re.search(r"[A-Z]", v))
 
 

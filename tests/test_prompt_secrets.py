@@ -11,6 +11,7 @@ import json
 import os
 import random
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,9 @@ _HOOKS = Path(patterns.__file__).parent / "hooks"
 _R = random.Random(7)
 _AN = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _REF = "@@SECRET" + ":"   # split, so the decloak hook does not read this file as a reference
+
+
+_HEADER = "-----BEGIN " + "PRIVATE KEY-----"   # split, or the leak scan in CI takes this file for a key
 
 
 def an(n):
@@ -59,6 +63,7 @@ CAUGHT = {
     "crlf env file": (f"A_API_KEY={HEX32}\r\nDB_PASSWORD={PASSWORD}\r\n", [HEX32, PASSWORD]),
     "tab after": (f"api key: {MIXED40}\tproduction", [MIXED40]),
     "lower case and digits": (f"api key: {LOWER32}", [LOWER32]),
+    "base64 padding": (f"client secret: {MIXED40}xY==", [MIXED40]),
     "own service": (f"MY_SERVICE_TOKEN={MIXED32} ./run.sh", [MIXED32]),
     "json": (f'{{"clientSecret": "{MIXED40}", "port": 1}}', [MIXED40]),
     "password": (f"DB_PASSWORD={PASSWORD}", [PASSWORD]),
@@ -81,6 +86,7 @@ CAUGHT = {
 CLEAN = [
     f"CACHE_KEY={HEX32}", f"revert commit {HEX40}", f"the file's md5 is {HEX32}",
     f"tokenizer_sha256: {HEX64}", f"secret_scan_commit={HEX40}", f"token hash: {HEX64}", f"token_id={HEX32}",
+    "prismor secrets MY_LONG_SESSION_NAME=1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed", "secrets SOME_AGENT_SESSION_ID=Ab12Cd34Ef56",
     f"API_KEY=\nCOMMIT={HEX40}", f"set the api key:\ncommit {HEX40}",
     f"task-{HEX32} failed", f"look in disk-{HEX32}", "max_tokens: 4096, token limit is 200000",
     "API_KEY=$OPENAI_API_KEY", "token = get_token_v2_from_Server(url, 20)", "API_KEY=<your-api-key-goes-here-123>",
@@ -88,7 +94,7 @@ CLEAN = [
     f"api key for elevenlabs: {_REF}ELEVENLABS@@", f"DB_PASSWORD={_REF}DB1@@ ./run.sh",
     "why is the api key authentication-middleware-v22 slow",
     "the token is internationalizationsettings2026", "password: Password123!", "password is at least 8 characters", "PASSWORD=${DB_PASS1}", "password=args.password2",
-    "a file with -----BEGIN PRIVATE KEY----- in it", "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----",
+    f"a file with {_HEADER} in it", f"{_HEADER}\n...\n-----END PRIVATE KEY-----",
     "-----BEGIN PUBLIC KEY-----\n" + "\n".join(BODY) + "\n-----END PUBLIC KEY-----",
 ]
 
@@ -136,6 +142,24 @@ def test_the_rest_of_the_prompt_is_kept(guard):
     assert f"deploy with\n{_REF}auto_" in left and ", please" in left
 
 
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_cut_off_copy_next_to_the_whole_key(guard, order):
+    copies = [pem().split("\n" + BODY[n])[0] for n in (2, 4)] + [pem()]
+    left = guard("\nand this one,\n".join(copies[::order]))
+    assert not [i for i, line in enumerate(BODY) if line in left]
+
+
+def test_a_long_prompt_full_of_keys_is_quick(guard):
+    """bash 3.2 took over 12 seconds here, past the hook's time limit."""
+    cut_off = pem().rsplit("\n", 1)[0]
+    prompt = "\n".join([f"  see café {i}\n{cut_off}" for i in range(200)] + ["words " * 5000, pem(), "end\n\n"])
+    start = time.monotonic()
+    left = guard(prompt)
+    assert time.monotonic() - start < 6   # under 1 s on a laptop
+    assert not [i for i, line in enumerate(BODY[:6]) if line in left]
+    assert "  see café 199\n" in left and "end" in left[-8:]
+
+
 def test_private_key_is_vaulted_as_typed_under_one_name(guard, tmp_path):
     guard(f"key:\n{pem()}")
     (stored,) = [p for p in (tmp_path / "secrets").iterdir() if p.is_file()]
@@ -151,7 +175,7 @@ def test_a_first_line_vaulted_earlier_does_not_split_the_key(guard, tmp_path):
     assert not [i for i, line in enumerate(BODY) if line in left]
 
 
-@pytest.mark.parametrize("text", ["see\n-----BEGIN PRIVATE KEY-----\n...\n", "a\n\nb\n", "Proc-Type: 4,ENCRYPTED\n"])
+@pytest.mark.parametrize("text", [f"see\n{_HEADER}\n...\n", "a\n\nb\n", "Proc-Type: 4,ENCRYPTED\n"])
 def test_a_vaulted_key_does_not_lock_unrelated_files(tmp_path, text):
     """The BEGIN line and blank lines of a stored key are in other files too."""
     vault, ws = tmp_path / "secrets", tmp_path / "ws"

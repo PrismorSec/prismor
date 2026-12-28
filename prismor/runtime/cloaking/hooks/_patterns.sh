@@ -120,22 +120,52 @@ prismor_find_matches() {
 # pattern list alone would take out the first line and leave the rest. Mirrors
 # private_key_blocks() in ../patterns.py.
 prismor_private_keys() {
-  local rest="$1" call="$2" marker after seg body
-  local begin='-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----' end='-----END [A-Z0-9 ]+-----'
+  local call="$2" item marker body best k keys=()
   local run=$'^([[:space:]>]|\\\\[nr]|(Proc-Type|DEK-Info|Version|Comment): [^\n]*\n|[A-Za-z0-9+/=]{16,})*' real='[A-Za-z0-9+/=]{40}'
-  while [[ "$rest" == *"PRIVATE KEY"* && "$rest" =~ $begin ]]; do
-    marker="${BASH_REMATCH[0]}"
-    after="${rest#*"$marker"}"
-    seg="${after%%-----BEGIN *}"
-    if [[ "$seg" =~ $end ]]; then
-      body="${seg%%"${BASH_REMATCH[0]}"*}${BASH_REMATCH[0]}"
-    else
-      [[ "$seg" =~ $run ]]; body="${BASH_REMATCH[0]}"
+  [[ "$1" == *"PRIVATE KEY"* ]] || return 0
+  # awk cuts the text up: bash 3.2 (macOS) takes seconds to do it on 100 KB.
+  # \036 ends an item; \035 splits one with no END line, whose end bash finds.
+  # ponytail: 16 KB of a key with no END line, more than a 16384-bit RSA key has.
+  while IFS= read -r -d $'\036' item; do
+    if [[ "$item" == *$'\035'* ]]; then
+      marker="${item%%$'\035'*}"; body="${item#*$'\035'}"
+      [[ "$body" =~ $run ]]; body="${BASH_REMATCH[0]}"
       body="${body%"${body##*[![:space:]>]}"}"
+      item="$marker$body"
     fi
-    [[ "$body" =~ $real ]] && "$call" "$marker$body" "private key"
-    rest="$after"
+    body="${item#*KEY}"
+    [[ "$body" =~ $real ]] || continue
+    for k in ${keys[@]+"${keys[@]}"}; do [[ "$k" == "$item" ]] && continue 2; done
+    keys+=("$item")
+  done < <(printf '%s' "$1" | LC_ALL=C tr -d '\035\036' | LC_ALL=C awk '
+    BEGIN { RS = "\036" }
+    { s = $0
+      while (match(s, /-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----/)) {
+        mark = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+        seg = s; if (i = index(s, "-----BEGIN ")) seg = substr(s, 1, i - 1)
+        if (match(seg, /-----END [A-Z0-9 ]+-----/)) printf "%s%s\036", mark, substr(seg, 1, RSTART + RLENGTH - 1)
+        else printf "%s\035%s\036", mark, substr(seg, 1, 16000)
+      } }')
+  # Longest first: a cut-off copy handled before the whole key would split it.
+  while [[ ${#keys[@]} -gt 0 ]]; do
+    best=""
+    for k in "${!keys[@]}"; do [[ -z "$best" || ${#keys[k]} -gt ${#keys[best]} ]] && best=$k; done
+    "$call" "${keys[best]}" "private key"
+    unset "keys[$best]"
   done
+  return 0
+}
+
+# prismor_replace <text> <value> <new> — <text> with every <value> replaced, set
+# in $REPLY. bash 3.2 (macOS) takes seconds for this on 100 KB; awk does not. The
+# x keeps newlines at the end. A value too big for the environment falls back.
+prismor_replace() {
+  REPLY="$(printf '%s' "$1" | LC_ALL=C PRISMOR_V="$2" PRISMOR_N="$3" awk '
+    BEGIN { RS = "\036"; v = ENVIRON["PRISMOR_V"]; n = ENVIRON["PRISMOR_N"]; l = length(v) }
+    { if (NR > 1) printf "\036"
+      s = $0; while (i = index(s, v)) { printf "%s%s", substr(s, 1, i - 1), n; s = substr(s, i + l) }
+      printf "%s", s }' 2>/dev/null && printf x)"
+  if [[ "$REPLY" == *x ]]; then REPLY="${REPLY%x}"; else REPLY="${1//"$2"/$3}"; fi
 }
 
 # prismor_prompt_secrets <text> — values that only the name next to them marks
@@ -145,7 +175,7 @@ prismor_prompt_secrets() {
   local pat hit v text
   # A value under one of these names is a hash or an id, not a key.
   local not_a_key='tokenizer|(hash|sha[0-9]+|md5|digest|checksum|commit|[_-]id)([^a-z0-9]|$)'
-  local hex='^(sk-)?[a-fA-F0-9]{32,}$' solid='^[A-Za-z0-9]{24,}$' chars='^[A-Za-z0-9_+=-][A-Za-z0-9_+/=-]{19,}$' code='@@|[$<({[]|://' symbol='[!@#%^&*+?]'
+  local hex='^(sk-)?[a-fA-F0-9]{32,}$' solid='^[A-Za-z0-9]{24,}$' chars='^[A-Za-z0-9_+-][A-Za-z0-9_+/-]{19,}={0,2}$' code='@@|[$<({[]|://' symbol='[!@#%^&*+?]'
   # "my api key:" with the key on the next line, or in a code block below it.
   text="$(printf '%s\n' "$1" | LC_ALL=C tr '\r\t' '  ' | LC_ALL=C awk '
     { sub(/ +$/, "") }

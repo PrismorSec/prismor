@@ -10,7 +10,7 @@
 # read this file and then apply the same check to the value: it must look random.
 
 # "api key", "token", "secret" or a vendor's "key", then the value.
-(api[_ -]?key|access[_ -]?key|app(lication)?[_ -]?key|subscription[_ -]?key|auth[_ -]?key|secret|token|my key|(elevenlabs|deepseek|mistral|cohere|datadog|cloudflare|azure|openai|aws)[_ -]key)[a-z0-9_]*( for [a-z0-9 ._-]{1,30})?["'`]?( *[:=] *| +is:? +| +)["'`]?([a-z0-9_+/=-]{20,}[^] "'`,;)}]*)
+(api[_ -]?key|access[_ -]?key|app(lication)?[_ -]?key|subscription[_ -]?key|auth[_ -]?key|secret|token|my key|(elevenlabs|deepseek|mistral|cohere|datadog|cloudflare|azure|openai|aws)[_ -]key)[a-z0-9_]*( for [a-z0-9 ._-]{1,30})?["'`]?( *[:=] *| +is:? +| +)["'`]?([a-z0-9_+/-]{20,}[^] "'`,;)}]*)
 # A password only after : or =, since prose talks about passwords all the time.
 (password|passwd)["'`]? *[:=] *["'`]?([^] "'`,;)}]{8,})
 # DeepSeek and other OpenAI-style keys: sk- and 32 hex. Not inside task-<hex>.

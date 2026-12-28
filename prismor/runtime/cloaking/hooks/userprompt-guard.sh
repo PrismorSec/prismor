@@ -180,7 +180,7 @@ cloak_value() {
   fi
   prismor_cloak_event prompt redacted "$session_id" "$name" "$2"
   # Substitute every occurrence of this value in the sanitized prompt.
-  sanitized="${sanitized//"$value"/@@SECRET:${name}@@}"
+  prismor_replace "$sanitized" "$value" "@@SECRET:${name}@@"; sanitized="$REPLY"
   reported_placeholders+="  • @@SECRET:${name}@@"$'\n'
 }
 
@@ -195,7 +195,7 @@ for sf in "$SECRETS_DIR"/*; do
   prismor_scrubbable "$real" || continue
   [[ "$sanitized" == *"$real"* ]] || continue
   vname="$(basename "$sf")"
-  sanitized="${sanitized//"$real"/@@SECRET:${vname}@@}"
+  prismor_replace "$sanitized" "$real" "@@SECRET:${vname}@@"; sanitized="$REPLY"
   reported_placeholders+="  • @@SECRET:${vname}@@"$'\n'
   prismor_cloak_event prompt redacted "$session_id" "$vname" vaulted
 done
