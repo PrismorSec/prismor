@@ -97,13 +97,28 @@ prismor_scrubbable() {
   return 1
 }
 
+# prismor_drop_chance <text> — <text> without the key shapes that random base64
+# spells by chance. AIza and 1//0 have no - or _ in them, so one in ten 4 MB
+# screenshots held a "Google key". Only a match with 200 base64 characters
+# running straight into it goes: a real key has a quote, = or space before it.
+# ponytail: base64 wrapped at 76 columns has shorter runs and is still scanned.
+prismor_drop_chance() {
+  if [[ ${#1} -gt 200 && ( "$1" == *AIza* || "$1" == *1//0* ) ]] && command -v perl >/dev/null 2>&1; then
+    printf '%s' "$1" | LC_ALL=C perl -0777 -pe \
+      's{(?:AIza(?<=[A-Za-z0-9+/]{200}AIza)|1//0(?<=[A-Za-z0-9+/]{200}1//0))[A-Za-z0-9_-]{35}}{ }g'
+  else
+    printf '%s' "$1"
+  fi
+}
+
 # prismor_find_matches <text>
 # Unique pattern matches in <text>, one per line. One grep over every pattern:
 # the old per-pattern loop forked grep ~90 times, 25+ s on Git Bash for Windows.
 # If grep rejects the combined set (one bad custom pattern) fall back to
 # per-pattern runs so the good patterns still work.
 prismor_find_matches() {
-  local text="$1" pat out rc args=()
+  local text pat out rc args=()
+  text="$(prismor_drop_chance "$1")"
   for pat in "${PATTERNS[@]}"; do args+=(-e "$pat"); done
   out="$(printf '%s' "$text" | LC_ALL=C grep -oE "${args[@]}" 2>/dev/null)"; rc=$?
   # rc>=2: grep rejected the combined set. rc==0: something matched, and one
