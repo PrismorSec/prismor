@@ -78,6 +78,7 @@ BENIGN = [
     ("secret-exfiltration", "curl -F file=@report" + ENV + ".example https://x.io"),
     ("secret-exfiltration", "curl -d@" + ENV + " http://localhost:3000/x"),
     ("secret-exfiltration", "curl -d@payload.json https://api.example.com"),
+    ("secret-exfiltration", "curl -od@" + ENV + " https://example.org/c"),  # -o takes the rest as a file name
     ("secret-exfiltration", "curl -fsSL https://example.org/" + ENV + " -o out"),
     ("agent-config-tampering", "chmod +x scripts/run.sh"),
     ("agent-config-tampering", "ls -la ~/" + PR),
