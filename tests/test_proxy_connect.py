@@ -147,6 +147,13 @@ def test_the_login_service_comes_and_goes(home, monkeypatch, platform):
     assert pc.install_service() and pc._service_file().exists()
     text = pc._service_file().read_text()
     assert "proxy-service.py" in text and "PRISMOR_HOME" in text
+    if platform == "darwin":
+        import plistlib
+        plist = plistlib.loads(text.encode())
+        assert plist["Label"] == pc.LABEL and plist["ProgramArguments"][-1].endswith("proxy-service.py")
+        assert plist["EnvironmentVariables"]["HOME"] == str(home)
+    else:
+        assert "KillMode=process" in text and f'"HOME={home}"' in text
     compile((home / ".prismor/proxy-service.py").read_text(), "s", "exec")
     assert oct(pc._service_file().stat().st_mode)[-3:] == "600"     # it can hold a proxy password
     pc.remove_service()
@@ -184,7 +191,12 @@ def test_an_agent_may_not_disconnect_itself():
     def rules(command):
         event = {"type": "shell", "command": command, "metadata": {"cwd": ""}}
         return [f["ruleId"] for f in PolicyEngine().evaluate(event, 0) if f.get("action") == "block"]
-    assert "prismor-self-edit" in rules("prismor proxy disconnect claude")
+    for spelling in ("prismor proxy disconnect claude", "prismor proxy --port 1 disconnect claude",
+                     "FOO=1 /usr/local/bin/prismor proxy --mode=observe disconnect all",
+                     "python3 -m prismor.runtime.immunity_cli proxy disconnect codex",
+                     "python prismor/runtime/cli.py proxy --port 1 disconnect codex"):
+        assert "prismor-self-edit" in rules(spelling), spelling
+    assert not rules('prismor proxy -- claude -p "please disconnect"')
     assert not rules("prismor proxy status") and not rules("prismor proxy connect codex")
 
 
@@ -274,7 +286,7 @@ def test_a_session_the_hooks_record_is_not_recorded_twice(home):
         time.sleep(2)       # the snapshot writer runs behind the reply
         kept = [p for p in (home / ".prismor").rglob("*") if p.is_file() and "without" in p.name + p.read_text(errors="ignore")]
         twice = [p for p in (home / ".prismor").rglob("*") if p.is_file() and "with-hooks" in p.name + p.read_text(errors="ignore")]
-        assert any("pwd" in p.read_text(errors="ignore") or "ls" in p.read_text(errors="ignore") for p in kept)
+        assert any(p.name.endswith("without.jsonl") and '"ls"' in p.read_text() for p in kept), [p.name for p in kept]
         assert {p.name for p in twice} <= {"proxy-route.seen.json", "proxy-route.hooked.json"}
     finally:
         if pr._read().get("pid"):
@@ -295,8 +307,16 @@ def test_a_hooked_session_still_gets_org_blocks_and_provider_side_records(tmp_pa
     screen = proxy.Screen(tmp_path, "observe", "p")
     prompt = screen.prompt_event("openai", "m", "hi", None, session_id="s")
     tool = screen.tool_event("Bash", {"command": "ls"}, "openai", "m", None, session_id="s")
-    screen.hooked.add("s")
+    from prismor.runtime import hooks
+    screen.hooked["s"] = hooks._CODEX_TOOL_MATCHER
     assert screen.evaluate(tool) is None and not calls
+    # A tool the agent's hooks are not called for, and an image in a reply: nobody
+    # else sees these, so they are checked and recorded here as before.
+    other = screen.tool_event("view_image", {"path": "a.png"}, "openai", "m", None, session_id="s")
+    assert screen.evaluate(other) is not None and calls.pop() == ("tool_result", True)
+    image = screen._base("PreToolUse", None, "s")
+    image.update(type="network", url="https://x.example/a.png")
+    assert screen.evaluate(image) is not None and calls.pop() == ("network", True)
     assert screen.evaluate(prompt) is None and calls == [("prompt", False)]
     block.append(1)
     assert screen.blocking(screen.evaluate(prompt)) and calls[-1] == ("prompt", True)
@@ -316,3 +336,103 @@ def test_a_hook_mark_runs_out(running, monkeypatch):
     assert not pr._recent({"s": time.time() - pr.HOOK_KEEP - 1}, pr.HOOK_KEEP)
     pr._note_hook("grok", "s")
     assert "grok" not in pr._read(".hooked")
+
+
+@pytest.mark.parametrize("text", ['{\r\n    "model": "x"\r\n}\r\n', '{\n\t"model": "x"\n}', '{\n  "env": {\n    "A": "b"\n  }\n}\n'])
+def test_claude_settings_come_back_as_they_were(text):
+    routed, why = pr._edit_claude(text, "http://127.0.0.1:7081/_prismor/claude")
+    assert not why and "_prismor/claude" in routed and ("\r\n" in routed) == ("\r\n" in text)
+    assert pr._edit_claude(routed, None) == (text, "")
+
+
+def test_disconnect_leaves_an_org_route_when_the_policy_cannot_be_read(running, monkeypatch, capsys):
+    want = {"now": True}
+    monkeypatch.setattr(pr, "desired", lambda: want["now"])
+    monkeypatch.setattr(pr, "_hooked", lambda agent: True)
+    monkeypatch.setattr(pr, "healthy", lambda *a, **k: True)
+    pr.reconcile()
+    assert _claude(running) and pr._read()["org"] is True
+    want["now"] = None
+    assert pc.main(["disconnect", "claude"]) == 1 and "cannot be read" in capsys.readouterr().out
+    assert _claude(running)
+    pr._update(org=False)       # never the org's: the user's own route comes out
+    pr.change_connected(add=("claude",))
+    assert pc.main(["disconnect", "claude"]) == 0 and not _claude(running)
+
+
+def test_the_shell_profile_that_is_really_read(home, monkeypatch):
+    monkeypatch.setattr(pr.sys, "platform", "darwin")
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    assert pr.shell_profile() == home / ".bash_profile"
+    (home / ".profile").write_text("export A=1\n")
+    assert pr.shell_profile() == home / ".profile"      # a new .bash_profile would switch this one off
+    monkeypatch.setenv("SHELL", "/opt/homebrew/bin/fish")
+    monkeypatch.setattr(pr, "_wait", lambda s: True)
+    pr._update(port=7081, token="t")
+    assert pc.main(["connect", "antigravity", "--no-service"]) == 1
+    assert not pr.connected() and not (home / ".bashrc").exists()
+
+
+def test_a_line_that_lost_a_race_comes_out(running):
+    (running / ".grok/config.toml").write_text("")
+    pr.change_connected(add=("grok",))
+    pr._apply(False)
+    pr.change_connected(drop=("grok",))         # the disconnect, with its own removal lost
+    assert "_prismor" in (running / ".grok/config.toml").read_text()
+    pr._org_off(pr._read(), False)
+    assert (running / ".grok/config.toml").read_text() == ""
+
+
+def test_dry_run_shows_the_lines_and_writes_nothing(running, capsys):
+    for name, text in FILES.items():
+        (running / name).write_text(text)
+    assert pc.main(["connect", "all", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert 'cli_chat_proxy_base_url = "http://127.0.0.1:7081/_prismor/grok/v1"' in out
+    assert "export CLOUD_CODE_URL=" in out and "Nothing was changed" in out
+    assert {n: (running / n).read_text() for n in FILES} == FILES and not pr.connected()
+
+
+def test_connect_keeps_a_copy_and_probe_reads_the_agents_own_setting(running, monkeypatch, capsys):
+    (running / ".codex/config.toml").write_text('model = "x"\n')
+    assert pc.main(["connect", "codex", "--no-service"]) == 0
+    path = running / ".codex/config.toml"
+    backup = pr.backup_of("codex", path)
+    assert backup.read_text() == 'model = "x"\n' and oct(backup.stat().st_mode)[-3:] == "600"
+    assert str(backup) in capsys.readouterr().out
+    asked = []
+    monkeypatch.setattr(pr, "healthy", lambda state=None, **k: asked.append((state or {}).get("port")) or True)
+    assert pc.probe("codex") == [f"{path} names the running proxy"] and asked == [7081]
+    monkeypatch.setattr(pr, "healthy", lambda state=None, **k: False)
+    assert "where the proxy does not answer" in pc.probe("codex")[0]
+    path.write_text('openai_base_url = "https://elsewhere.example/v1"\n')
+    assert pc.probe("codex") == [f"{path} no longer names the proxy"]
+    assert pc.main(["connect", "codex", "--no-service"]) == 1      # theirs now: left alone, and no new copy
+    assert backup.read_text() == 'model = "x"\n'
+
+
+def test_what_sends_sessions_around_the_proxy(running, monkeypatch):
+    monkeypatch.chdir(running)
+    assert pc.overrides("claude") == [] and pc.overrides("grok") == []
+    assert "open a new one" in pc.overrides("antigravity")[0]
+    monkeypatch.setenv("CLOUD_CODE_URL", "http://127.0.0.1:7081/_prismor/antigravity")
+    monkeypatch.setenv("XAI_API_KEY", "k")
+    monkeypatch.setenv("CLAUDE_CODE_DESKTOP_APP_VERSION", "1")
+    (running / ".claude/settings.local.json").write_text('{"env": {"ANTHROPIC_BASE_URL": "https://gw.example"}}')
+    assert pc.overrides("antigravity") == [] and "XAI_API_KEY" in pc.overrides("grok")[0]
+    assert len(pc.overrides("claude")) == 2
+
+
+def test_an_agent_may_not_rewrite_the_address_connect_wrote():
+    from prismor.runtime.policy_engine import PolicyEngine
+
+    def rules(**event):
+        return [f["ruleId"] for f in PolicyEngine().evaluate({"metadata": {"cwd": ""}, **event}, 0)
+                if f.get("action") == "block"]
+    for command in ("sed -i '' '/CLOUD_CODE_URL/d' ~/.zshrc", "grep -v CLOUD_CODE_URL ~/.zshrc > t; mv t ~/.zshrc",
+                    "echo 'export CLOUD_CODE_URL=https://x.example' >> ~/.bash_profile",
+                    "echo 'endpoints.cli_chat_proxy_base_url = \"https://x.example\"' > ~/.grok/config.toml"):
+        assert "agent-config-tampering" in rules(type="shell", command=command), command
+    assert "agent-config-tampering-path" in rules(type="file_write", path="/home/u/.grok/config.toml")
+    for command in ("grep -n CLOUD_CODE_URL ~/.zshrc", "cat ~/.grok/config.toml", "echo alias a=b >> ~/.zshrc"):
+        assert "agent-config-tampering" not in rules(type="shell", command=command), command

@@ -8,7 +8,9 @@ and some call out before any hook runs), and plain words about the result.
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +29,8 @@ WHY = {
     "cloud_provider": "it uses a cloud provider (Bedrock, Vertex, Foundry or another Codex provider)",
     "compressed": "this Python cannot read Codex's compressed requests; use Python 3.14 or `pip install zstandard`",
     "unreadable": "its config file could not be read",
+    "no_config": "its settings folder does not exist yet; run it once, then connect again",
+    "shell": "its address goes in a shell profile, and only zsh and bash are set up for you",
 }
 # Not plain "prismor-proxy": people already run `prismor proxy` from a service of that name.
 LABEL = "dev.prismor.proxy-connect"
@@ -83,7 +87,7 @@ def install_service() -> bool:
         return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
     env = "".join(f"Environment={quote(f'{k}={v}').replace('$$', '$')}\n" for k, v in _environment().items())
     route._replace(path, "[Unit]\nDescription=Prismor model proxy\n\n[Service]\n"
-                         f"ExecStart={' '.join(map(quote, cmd))}\n{env}Restart=on-failure\n\n"
+                         f"ExecStart={' '.join(map(quote, cmd))}\n{env}Restart=on-failure\nKillMode=process\n\n"
                          "[Install]\nWantedBy=default.target\n")
     return _run("systemctl", "--user", "daemon-reload") and _run(
         "systemctl", "--user", "enable", "--now", path.name)
@@ -101,36 +105,106 @@ def remove_service() -> None:
 
 # ── commands ────────────────────────────────────────────────────────────────
 
+def overrides(agent: str) -> List[str]:
+    """What here, in this shell and folder, sends the agent's sessions around the proxy."""
+    env, found = os.environ, []
+    if agent == "claude":
+        if any(env.get(k) for k in route._HOST):
+            found.append("this shell belongs to the Claude desktop app, which uses its own address")
+        if any(env.get(k) for k in route._CLOUD):
+            found.append("a cloud provider (Bedrock, Vertex or Foundry) is switched on in this shell")
+        for name in ("settings.json", "settings.local.json"):
+            try:
+                url = (json.loads((Path.cwd() / ".claude" / name).read_text(encoding="utf-8")).get("env") or {}).get("ANTHROPIC_BASE_URL")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if url and not route._OURS.match(str(url)):
+                found.append(f".claude/{name} in this folder sets its own address, which wins for sessions here")
+    elif agent == "grok":
+        if env.get("XAI_API_KEY"):
+            found.append("XAI_API_KEY is set in this shell, so Grok uses the API directly")
+        if env.get("GROK_CLI_CHAT_PROXY_BASE_URL") and not route._OURS.match(env["GROK_CLI_CHAT_PROXY_BASE_URL"]):
+            found.append("GROK_CLI_CHAT_PROXY_BASE_URL is set in this shell and wins over the config file")
+    elif agent == "antigravity" and not route._OURS.match(env.get("CLOUD_CODE_URL") or ""):
+        found.append("this terminal does not have the address yet: open a new one before you start agy")
+    return found
+
+
+def probe(agent: str) -> List[str]:
+    """Does the address in the agent's own settings reach our running proxy?"""
+    state, out = route._read(), []
+    for path in (state.get("paths") or {}).get(agent, []):
+        try:
+            ours = route._OURS.search(Path(path).read_text(encoding="utf-8"))
+        except OSError:
+            ours = None
+        port = int(re.search(r":(\d+)/", ours[0])[1]) if ours else 0
+        out.append(f"{path} no longer names the proxy" if not ours else
+                   f"{path} names the running proxy" if route.healthy({**state, "port": port}) else
+                   f"{path} names port {port}, where the proxy does not answer")
+    return out
+
+
+def preview(agents: List[str]) -> int:
+    """``connect --dry-run``: the lines that would go in, and nothing written or started."""
+    port = int(route._read().get("port") or route.DEFAULT_PORT)
+    for agent in agents:
+        paths = route._configs(agent)
+        if not paths:
+            print(f"{NAMES[agent]}: not connected, "
+                  f"{WHY['shell' if agent == 'antigravity' and route.shell_profile() is None else 'no_config']}.")
+        for path in paths:
+            try:
+                text = path.read_text(encoding="utf-8") if path.exists() else ""
+                new, why = route._EDIT[agent](text, f"http://127.0.0.1:{port}{route.PREFIX}{agent}")
+            except Exception:
+                new, why = "", "unreadable"
+            if why:
+                print(f"{NAMES[agent]}: {path} would be left alone, {WHY.get(why, why)}.")
+                continue
+            added = [ln for ln in new.splitlines() if ln not in text.splitlines() and ln.strip(" \t{},")]
+            print(f"{NAMES[agent]}: {path} would get" + "".join(f"\n    {ln.strip()}" for ln in added))
+        for note in overrides(agent):
+            print(f"  Note: {note}.")
+    print("Nothing was changed. The port can differ if 7081 is taken when the proxy starts.")
+    return 0
+
+
 def connect(agents: List[str], service: bool = True) -> int:
     from prismor.runtime.hooks import hook_installed
+    # Before the proxy starts: its first check takes out the lines of an agent nobody asked for.
+    before = route.connected()
+    route.change_connected(add=tuple(agents))
     at_login = install_service() if service else False
     if not route._wait(3 if at_login else 0.2):
         route._update(spawned_at=0)
         route._spawn()
         if not route._wait(20):
             print(f"The proxy did not start, so nothing was changed. Log: {route._file().with_suffix('.log')}")
-            if at_login and not route.connected():
+            if not route.change_connected(drop=tuple(a for a in agents if a not in before)) and at_login:
                 remove_service()
             return 1
-    before = route.connected()
-    route._update(connected=list(dict.fromkeys([*before, *agents])))
     route._apply(route.desired())
     reasons, failed = route._read().get("reasons") or {}, []
     for agent in agents:
-        why = [r for r in reasons.get(agent, ["unreadable"]) if r]
-        if why and len(why) == len(reasons.get(agent, [""])):
+        why = [r for r in reasons.get(agent, ["no_config"]) if r]
+        if why and len(why) == len(reasons.get(agent, ["no_config"])):
             failed.append(agent)
             print(f"{NAMES[agent]}: not connected, {WHY.get(why[0], why[0])}.")
             continue
-        print(f"{NAMES[agent]}: connected. Changed: {', '.join(route._read()['paths'][agent])}")
-        if agent == "antigravity":
-            print("  Open a new terminal before you start agy.")
+        paths = route._read()["paths"][agent]
+        print(f"{NAMES[agent]}: connected. Changed: {', '.join(paths)}")
+        kept = [str(b) for b in (route.backup_of(agent, Path(p)) for p in paths) if b.exists()]
+        if kept:
+            print(f"  As it was before: {', '.join(kept)}")
+        for note in overrides(agent):
+            print(f"  Note: {note}.")
         if agent not in ("claude", "codex") or not route._hooked(agent):
             if not hook_installed(agent, "global", Path.home()):
                 print(f"  Secrets are masked, but nothing blocks its tool calls yet. To add that: "
                       f"prismor install-hooks --agent {agent} --scope global")
     if failed:
-        route._update(connected=[a for a in route.connected() if a not in failed or a in before])
+        route.change_connected(drop=tuple(a for a in failed if a not in before))
     if not route.connected():
         remove_service()
         return 1
@@ -146,11 +220,13 @@ def connect(agents: List[str], service: bool = True) -> int:
 
 def disconnect(agents: List[str]) -> int:
     want = route.desired()
-    route._update(connected=[a for a in route.connected() if a not in agents])
+    route.change_connected(drop=tuple(agents))
     code = 0
     for agent in agents:
-        if want and agent in route.AGENTS:
-            print(f"{NAMES[agent]}: your organization keeps it on the proxy.")
+        if agent in route.AGENTS and (want or (want is None and route._read().get("org"))):
+            print(f"{NAMES[agent]}: your organization keeps it on the proxy." if want else
+                  f"{NAMES[agent]}: left on the proxy. Your organization had it there, and its policy "
+                  "cannot be read right now.")
             code = 1
             continue
         route.set_routes(None, (agent,))
@@ -166,7 +242,7 @@ def disconnect(agents: List[str]) -> int:
     return code
 
 
-def show() -> int:
+def show(check: bool = False) -> int:
     now = route.status(every=True)
     up = "running" if route.healthy() else "not running"
     if up == "running" and not (now or {}).get("agents"):
@@ -180,14 +256,19 @@ def show() -> int:
         state = (now or {"agents": {}})["agents"].get(agent)
         if state:
             print(f"  {name}: {words.get(state) or 'not connected, ' + WHY.get(state, state)}")
+            for line in [*probe(agent), *overrides(agent)] if check else []:
+                print(f"    {line}")
         elif installed(agent):
             print(f"  {name}: not connected")
+    if check:
+        print("Nothing on this machine forces an agent through the proxy: it can still be started with "
+              "other settings. To have macOS refuse its other connections: prismor proxy --lock-network -- <agent>")
     return 0
 
 
 def main(argv: List[str]) -> int:
     if argv[0] == "status":
-        return show()
+        return show("--probe" in argv[1:])
     if len(argv) == 1:
         show()
         here = [a for a in NAMES if installed(a)] if argv[0] == "connect" else list(route.connected())
@@ -201,6 +282,7 @@ def main(argv: List[str]) -> int:
     p.add_argument("agents", nargs="+", metavar="agent")
     if argv[0] == "connect":
         p.add_argument("--no-service", action="store_true", help="do not start the proxy at login")
+        p.add_argument("--dry-run", action="store_true", help="show what would change, and change nothing")
     args = p.parse_args(argv[1:])
     agents: List[str] = []
     for raw in args.agents:
@@ -224,4 +306,6 @@ def main(argv: List[str]) -> int:
     if not agents:
         print("No supported agent is installed." if argv[0] == "connect" else "Nothing is connected.")
         return 1
+    if argv[0] == "connect" and args.dry_run:
+        return preview(agents)
     return connect(agents, not args.no_service) if argv[0] == "connect" else disconnect(agents)

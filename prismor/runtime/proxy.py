@@ -1542,9 +1542,10 @@ class Screen:
         # session id -> the directory its agent works in (agent_cwd). Used only
         # to find the scripts a command runs, and only when client_cwd is on.
         self._cwd_of: Dict[str, str] = {}
-        #: Sessions the agent's own hooks check and record. In observe the proxy
-        #: masks these and leaves the rest to the hooks: see :meth:`evaluate`.
-        self.hooked: set = set()
+        #: Sessions the agent's own hooks check and record, with the tools those
+        #: hooks are called for. In observe the proxy masks these and leaves those
+        #: tools to the hooks: see :meth:`evaluate`.
+        self.hooked: Dict[str, str] = {}
         # Set by build_proxy_server for a loopback proxy on its own neutral
         # workspace: there `bash deploy.sh` names no file unless it is looked
         # for where the agent is. A path a remote client claims never drives
@@ -1886,11 +1887,18 @@ class Screen:
         """
         sid = str(event.get("session_id") or self.session_id)
         meta = event.get("metadata") or {}
-        # What the provider runs or is handed never reaches a hook: recorded as ever.
-        hooked = (sid in self.hooked and self.mode != "enforce" and not meta.get("provider_side")
-                  and event.get("type") != "skill_manifest")
-        if hooked and event.get("type") != "prompt":
-            return None
+        tools = self.hooked.get(sid) if self.mode != "enforce" else None
+        hooked = bool(tools) and event.get("type") == "prompt"
+        if (tools and not hooked and not meta.get("provider_side")
+                and (meta.get("proposed") or event.get("agent_event") == "PostToolUse")):
+            # A call or result of a tool that agent's hooks are called for. Anything
+            # else never reaches a hook, so it is checked and recorded here as ever.
+            try:
+                name = _native_call(str(meta.get("tool_name") or ""), meta.get("call_args") or {})[0]
+            except Exception:
+                name = ""
+            if any(re.fullmatch(tools, str(n or "")) for n in (name, meta.get("tool_name"))):
+                return None
         try:
             from prismor.runtime.principal import resolve_subject
             from prismor.runtime.runtime import evaluate_tool_call, judged_ahead
@@ -3946,8 +3954,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
     #: The upstream ``route`` named for this request, for an agent whose login only
     #: works on its own host.
     route_upstream: str = ""
-    #: ``route`` saw this agent's own hooks run for this session: see Screen.hooked.
-    hooks_record: bool = False
+    #: Set by ``route`` when this agent's own hooks ran for this session: the tools
+    #: they are called for, as their matcher. See Screen.hooked.
+    hooks_record: str = ""
     #: Set by enterprise/proxy_route.py on the proxy an org policy started: takes
     #: this handler, returns True once it has answered the request itself.
     route: Optional[Callable[[Any], bool]] = None
@@ -4499,7 +4508,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # Resolved once per request and reused for the tool calls the response
         # proposes, so a turn's prompt and its consequences share a session.
         self._session_id = self.screen.session_for(body, declared, client)
-        (self.screen.hooked.add if self.hooks_record else self.screen.hooked.discard)(self._session_id)
+        if self.hooks_record:
+            self.screen.hooked[self._session_id] = self.hooks_record
+        else:
+            self.screen.hooked.pop(self._session_id, None)
         self._thread = self._thread_of(body, client)
         if provider != "a2a":
             self.screen.screen_content(provider, model, body, subject, self._session_id,

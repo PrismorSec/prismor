@@ -36,13 +36,16 @@ client = genai.Client(http_options=types.HttpOptions(base_url="http://127.0.0.1:
 
 ```bash
 prismor proxy connect claude     # or codex, grok, antigravity, all
+prismor proxy connect all --dry-run   # the lines that would go in; nothing is written
 prismor proxy status
+prismor proxy status --probe     # does each agent's own setting reach the running proxy?
 prismor proxy disconnect claude
 ```
 
 `connect` starts the proxy in the background and at every login, then points the agent
 at it in the agent's own settings. Logins stay as they are, subscriptions included.
-`disconnect` takes out only what Prismor wrote.
+`disconnect` takes out only what Prismor wrote. Each file is copied as it was to
+`~/.prismor/proxy-backups/` before its first change.
 
 | Agent | What `connect` changes |
 |---|---|
@@ -63,7 +66,17 @@ at it in the agent's own settings. Logins stay as they are, subscriptions includ
   desktop app use the app's own address and go around the proxy.
 - The start at login needs macOS, or Linux with systemd. Elsewhere, run `connect` again
   after a restart. `--no-service` skips it.
-- An agent cannot run `disconnect` itself where Prismor's hooks block.
+- An agent cannot run `disconnect` itself where Prismor's hooks block, nor edit the settings
+  above. A person still can: `status --probe` says when a setting no longer names the proxy,
+  and what in the current shell or folder sends sessions around it (an API key, a repo's own
+  address, the Claude desktop app).
+- Nothing forces an agent through the proxy. `prismor proxy --lock-network -- <agent>` (macOS)
+  does, for one run.
+- With hooks, a session counts as recorded by them for 30 minutes after a hook last ran in it.
+  Remove the hooks during a session and the proxy starts recording it again after that.
+- Remove the connections (`prismor proxy disconnect all`) before you uninstall Prismor. A
+  running proxy does this itself when the package goes; a stopped one cannot.
+- Antigravity needs zsh or bash. For another shell, export `CLOUD_CODE_URL` yourself.
 - Any other agent: `prismor proxy -- <agent>`, below. Cursor and Kiro use a protocol the
   proxy cannot read; use hooks for those.
 

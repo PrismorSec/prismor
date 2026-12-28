@@ -2880,8 +2880,11 @@ def _merge_nested(
     return {**config, "hooks": hooks}
 
 
+_CODEX_TOOL_MATCHER = "Bash|apply_patch|spawn_agent|collaborationspawn_agent|webrun|mcp__.*"
+
+
 def _merge_codex(config: Dict[str, Any], command: str) -> Dict[str, Any]:
-    tools = "Bash|apply_patch|spawn_agent|collaborationspawn_agent|webrun|mcp__.*"
+    tools = _CODEX_TOOL_MATCHER
     # SubagentStop (Codex 0.16x): records the subagent's name and final message
     # and tells the person what Prismor did inside it. Stop records the main
     # agent's reply (last_assistant_message). Informational; never blocks.

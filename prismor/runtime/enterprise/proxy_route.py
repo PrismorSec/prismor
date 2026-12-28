@@ -130,6 +130,15 @@ def connected() -> Tuple[str, ...]:
     return tuple(a for a in _read().get("connected") or [] if a in _EDIT)
 
 
+def change_connected(add: Tuple[str, ...] = (), drop: Tuple[str, ...] = ()) -> Tuple[str, ...]:
+    from prismor.runtime.store import file_lock
+    with file_lock(_file()):
+        state = _read()
+        now = [a for a in dict.fromkeys([*(state.get("connected") or []), *add]) if a not in drop]
+        _replace(_file(), json.dumps({**state, "connected": now}))
+    return tuple(now)
+
+
 def _targets(want: Optional[bool]) -> Tuple[str, ...]:
     return tuple(dict.fromkeys([*(AGENTS if want else ()), *connected()]))
 
@@ -149,20 +158,26 @@ def _configs(agent: str) -> List[Path]:
     from prismor.runtime.agent_accounts import account_homes, default_home
     name = "settings.json" if agent == "claude" else "config.toml"
     known = [Path(p) for p in (_read().get("paths") or {}).get(agent, [])]
-    found = [shell_profile()] if agent == "antigravity" else [
+    found = [p for p in [shell_profile()] if p] if agent == "antigravity" else [
         h / name for h in (default_home(agent), *account_homes(agent))]
     return [p for p in dict.fromkeys([*found, *known]) if p.parent.is_dir()]
 
 
-def shell_profile() -> Path:
-    """Where the user's shell reads exports: agy takes its address from nowhere else."""
-    shell = os.path.basename(os.environ.get("SHELL") or "")
+def shell_profile() -> Optional[Path]:
+    """Where the user's shell reads exports: agy takes its address from nowhere else.
+    None for a shell we do not write for."""
+    shell, home = os.path.basename(os.environ.get("SHELL") or ""), Path.home()
     if shell == "zsh":
-        return Path(os.environ.get("ZDOTDIR") or Path.home()) / ".zshrc"
-    # ponytail: sh and bash only besides zsh; fish needs `set -gx` in its own file.
-    if shell == "bash" and sys.platform == "darwin":
-        return Path.home() / ".bash_profile"    # Terminal opens login shells
-    return Path.home() / ".bashrc"
+        return Path(os.environ.get("ZDOTDIR") or home) / ".zshrc"
+    # ponytail: zsh and bash only; fish needs `set -gx` in its own file.
+    if shell != "bash":
+        return None
+    if sys.platform != "darwin":
+        return home / ".bashrc"
+    # Terminal opens login shells, and bash reads only the first of these that
+    # exists: a new .bash_profile would switch off the user's .profile.
+    names = (".bash_profile", ".bash_login", ".profile")
+    return next((home / n for n in names if (home / n).exists()), home / names[0])
 
 
 def _without_ours(text: str, key: str) -> str:
@@ -234,7 +249,10 @@ def _edit_claude(text: str, url: Optional[str]) -> Tuple[str, str]:
             del config["env"]
     else:
         config.setdefault("env", env)["ANTHROPIC_BASE_URL"] = url
-    return json.dumps(config, indent=2, ensure_ascii=False) + "\n", why
+    indent = re.search(r"\n([ \t]+)\"", text)
+    out = json.dumps(config, indent=indent[1] if indent else 2, ensure_ascii=False)
+    out += "\n" if text.endswith("\n") or not text.strip() else ""
+    return out.replace("\n", "\r\n") if "\r\n" in text else out, why
 
 
 def _can_read_zstd() -> bool:
@@ -315,6 +333,8 @@ def set_routes(port: Optional[int], agents: Optional[Tuple[str, ...]] = None) ->
                     ours.append(str(path))
                     _remember(agent, str(path))     # first, so it can always be undone
                 if new != text:
+                    if url and text and not _OURS.search(text):
+                        _replace(backup_of(agent, path), text)
                     _replace(path, new)
             except Exception as exc:
                 sys.stderr.write(f"[prismor] proxy routing: {path} left as it is ({type(exc).__name__})\n")
@@ -324,9 +344,18 @@ def set_routes(port: Optional[int], agents: Optional[Tuple[str, ...]] = None) ->
                            "custom_url" if gateway and port is not None else why)
         if (_read().get("paths") or {}).get(agent, []) != ours:
             _remember(agent, *ours, replace=True)
+        if agent == "antigravity" and port is not None and shell_profile() is None:
+            reasons = ["shell"]
         if reasons:
             out[agent] = reasons
     return out
+
+
+def backup_of(agent: str, path: Path) -> Path:
+    """Where the file is kept as it was before we first changed it. One copy,
+    replaced at the next connect; mode 0600, since a config can hold a key."""
+    tag = hashlib.sha256(str(path).encode()).hexdigest()[:8]
+    return _identity.prismor_home() / "proxy-backups" / f"{agent}-{tag}-{path.name}"
 
 
 def _remember(agent: str, *paths: str, replace: bool = False) -> None:
@@ -433,8 +462,8 @@ def reconcile(session_id: str = "") -> None:
     """Bring this device to what the org policy says. Called by hooks."""
     want = desired()
     state = _read()
-    if want is False and connected():
-        _org_off(state)
+    if state:
+        _org_off(state, want)
     if not _targets(want):
         if not state:
             return                      # never routed: the common case
@@ -462,12 +491,16 @@ def reconcile(session_id: str = "") -> None:
     _note_change()
 
 
-def _org_off(state: Dict[str, Any]) -> None:
-    """Take out what the org routed and the user did not connect."""
-    paths = state.get("paths") or {}
-    rest = tuple(a for a in AGENTS if a not in connected() and paths.get(a))
+def _org_off(state: Dict[str, Any], want: Optional[bool] = False) -> None:
+    """Take out what nobody wants any more: what the org routed, once it says no,
+    and a line a disconnect lost a race over."""
+    paths, keep = state.get("paths") or {}, _targets(want)
+    rest = tuple(a for a in _EDIT if a not in keep and paths.get(a)
+                 and (want is False or a not in AGENTS))
     if rest:
         set_routes(None, rest)
+    if want is not None and bool(state.get("org")) != want:
+        _update(org=want)       # so `disconnect` knows whose route it is when the policy is unreadable
 
 
 def _turn_off(state: Dict[str, Any]) -> None:
@@ -600,7 +633,7 @@ class _Service:
         """``ProxyHandler.route``: strip our prefix and note whose call it is."""
         from prismor.runtime.proxy import client_session_of, generation_route
         handler.route_upstream = ""     # one connection carries many requests
-        handler.hooks_record = False
+        handler.hooks_record = ""
         if not handler.path.startswith(PREFIX):
             self.last = time.monotonic()
             return False
@@ -618,7 +651,10 @@ class _Service:
             now = time.time()
             # ponytail: only agents that send the id their hooks log under. Grok and
             # Antigravity do not, so with hooks they are still recorded twice.
-            handler.hooks_record = sid in _recent(_read(".hooked").get(name) or {}, HOOK_KEEP)
+            if sid in _recent(_read(".hooked").get(name) or {}, HOOK_KEEP):
+                from prismor.runtime import hooks
+                handler.hooks_record = {"claude": hooks._CLAUDE_TOOL_MATCHER,
+                                        "codex": hooks._CODEX_TOOL_MATCHER}.get(name, "")
             with self.lock:
                 # Saved before the reply, so the hook for the first tool call sees it.
                 if sid and now - self.seen[name].get(sid, 0) > 600:
@@ -647,14 +683,14 @@ def _tick(service: _Service, stamp: Optional[int], gone: int) -> Tuple[bool, int
         # Twice in a row, because an upgrade removes the files for a moment.
         if gone:
             set_routes(None)
+            getattr(service, "remove_service", lambda: None)()
         return bool(gone), gone + 1
     if now != stamp and idle > UPGRADE_IDLE:
         return True, 0          # upgraded: serve() starts the new code on this port
     from prismor.runtime.enterprise import remote_policy
     remote_policy.check_and_refresh()
     want = desired()
-    if want is False and connected():
-        _org_off(_read())
+    _org_off(_read(), want)
     if _targets(want):
         _apply(want)
     elif want is False:
@@ -677,6 +713,8 @@ def serve() -> None:
     token = str(state.get("token") or secrets.token_urlsafe(24))
     port = int(state.get("port") or DEFAULT_PORT)
     service = _Service(token)
+    from prismor.runtime import proxy_connect   # now: it cannot be imported once the package is gone
+    service.remove_service = proxy_connect.remove_service
     ProxyHandler.route = lambda handler: service.route(handler)
     end = time.monotonic() + 5      # an upgraded proxy waits for the old one to let go
     while _open(port) and time.monotonic() < end:
