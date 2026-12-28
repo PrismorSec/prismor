@@ -4,6 +4,8 @@ Agents read `.env` files and credential stores as part of ordinary work, and a v
 
 ## [Sweep and Cloak](sweep-and-cloak.md)
 
+[![Assay: masks registered secrets, whole secrets only](https://img.shields.io/endpoint?url=https://assay.chalkbadger.com/badges/ASSAY-2026-0003.json)](https://assay.chalkbadger.com/assays/ASSAY-2026-0003/)
+
 Secret prevention at tool boundaries. Real values stay in Prismor's vault and the agent works with placeholders, which are filled in only when a command runs and scrubbed back out of its output. The page covers practical setup, best practices, the threat model, and cleanup for secrets that already leaked.
 
 ## [Secret leak guards](secret-leak-guards.md)

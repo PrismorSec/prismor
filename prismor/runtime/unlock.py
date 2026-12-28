@@ -396,6 +396,20 @@ else:
 _TRUSTED_UID = 0
 
 
+def no_password_notice() -> Optional[str]:
+    """What is missing while no Prismor password is set, or None.
+
+    A system install has nothing to set: pause and unlock are the admin's."""
+    from prismor.runtime import system_install
+    try:
+        if is_configured() or system_install.is_system_managed():
+            return None
+    except OSError:
+        return None  # an unreadable home is reported by its own line
+    return ("not set. Approvals are refused until you set one, and `prismor pause` only checks for "
+            "a terminal, which a determined agent can fake. Run: prismor unlock --set-password")
+
+
 def confirm_person(command: str, purpose: str, show: Optional[Callable[[], Tuple[List[str], Any]]] = None) -> str:
     """A person, not an agent, must run ``command``. Returns how they confirmed.
 

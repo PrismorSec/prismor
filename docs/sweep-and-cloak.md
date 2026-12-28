@@ -1,5 +1,7 @@
 # Sweep and Cloak
 
+[![Assay: masks registered secrets, whole secrets only](https://img.shields.io/endpoint?url=https://assay.chalkbadger.com/badges/ASSAY-2026-0003.json)](https://assay.chalkbadger.com/assays/ASSAY-2026-0003/)
+
 Sweep and Cloak are complementary. Cloak prevents secrets from entering model
 context in the first place. Sweep cleans up anything that already leaked into AI
 tool caches.
