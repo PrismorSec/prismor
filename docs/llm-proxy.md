@@ -37,6 +37,7 @@ client = genai.Client(http_options=types.HttpOptions(base_url="http://127.0.0.1:
 ```bash
 prismor proxy connect claude     # or codex, grok, antigravity, all
 prismor proxy connect all --dry-run   # the lines that would go in; nothing is written
+prismor proxy connect claude --mode enforce   # the proxy blocks too (Claude Code and Codex)
 prismor proxy status
 prismor proxy status --probe     # does each agent's own setting reach the running proxy?
 prismor proxy disconnect claude
@@ -70,6 +71,11 @@ at it in the agent's own settings. Logins stay as they are, subscriptions includ
   above. A person still can: `status --probe` says when a setting no longer names the proxy,
   and what in the current shell or folder sends sessions around it (an API key, a repo's own
   address, the Claude desktop app).
+- The connected proxy masks and logs. With `--mode enforce` it also blocks for Claude Code and
+  Codex: prompts, the tool calls the model asks for, and tool results, by the same policy as the
+  hooks. Grok Build and Antigravity stay in observe, since enforce refuses request paths the
+  proxy does not know. `--mode observe` puts an agent back; an agent cannot run that itself
+  where hooks block. With hooks as well, a tool call is decided by both and recorded once.
 - Nothing forces an agent through the proxy. `prismor proxy --lock-network -- <agent>` (macOS)
   does, for one run.
 - With hooks, a session counts as recorded by them for 30 minutes after a hook last ran in it.

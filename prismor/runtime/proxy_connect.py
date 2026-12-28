@@ -170,7 +170,7 @@ def preview(agents: List[str]) -> int:
     return 0
 
 
-def connect(agents: List[str], service: bool = True) -> int:
+def connect(agents: List[str], service: bool = True, mode: str = "") -> int:
     from prismor.runtime.hooks import hook_installed
     # Before the proxy starts: its first check takes out the lines of an agent nobody asked for.
     before = route.connected()
@@ -199,7 +199,15 @@ def connect(agents: List[str], service: bool = True) -> int:
             print(f"  As it was before: {', '.join(kept)}")
         for note in overrides(agent):
             print(f"  Note: {note}.")
-        if agent not in ("claude", "codex") or not route._hooked(agent):
+        if mode and agent in route.ENFORCE:
+            route.set_enforce((agent,), mode == "enforce")
+        elif mode == "enforce":
+            print(f"  The proxy only masks and logs for {NAMES[agent]}: blocking there is for "
+                  f"{' and '.join(NAMES[a] for a in route.ENFORCE)}.")
+        if agent in route.enforced():
+            print("  The proxy blocks what your policy blocks: prompts, tool calls the model asks for, "
+                  "and tool results. A session stops if the proxy is not running.")
+        elif agent not in ("claude", "codex") or not route._hooked(agent):
             if not hook_installed(agent, "global", Path.home()):
                 print(f"  Secrets are masked, but nothing blocks its tool calls yet. To add that: "
                       f"prismor install-hooks --agent {agent} --scope global")
@@ -255,7 +263,8 @@ def show(check: bool = False) -> int:
     for agent, name in NAMES.items():
         state = (now or {"agents": {}})["agents"].get(agent)
         if state:
-            print(f"  {name}: {words.get(state) or 'not connected, ' + WHY.get(state, state)}")
+            print(f"  {name}: {words.get(state) or 'not connected, ' + WHY.get(state, state)}"
+                  + (". The proxy blocks" if agent in route.enforced() and state in words else ""))
             for line in [*probe(agent), *overrides(agent)] if check else []:
                 print(f"    {line}")
         elif installed(agent):
@@ -283,6 +292,8 @@ def main(argv: List[str]) -> int:
     if argv[0] == "connect":
         p.add_argument("--no-service", action="store_true", help="do not start the proxy at login")
         p.add_argument("--dry-run", action="store_true", help="show what would change, and change nothing")
+        p.add_argument("--mode", choices=("observe", "enforce"),
+                       help="enforce: the proxy also blocks (Claude Code and Codex). Default: as it was, observe at first")
     args = p.parse_args(argv[1:])
     agents: List[str] = []
     for raw in args.agents:
@@ -308,4 +319,4 @@ def main(argv: List[str]) -> int:
         return 1
     if argv[0] == "connect" and args.dry_run:
         return preview(agents)
-    return connect(agents, not args.no_service) if argv[0] == "connect" else disconnect(agents)
+    return connect(agents, not args.no_service, args.mode or "") if argv[0] == "connect" else disconnect(agents)

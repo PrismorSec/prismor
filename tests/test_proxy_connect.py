@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -213,6 +214,9 @@ def test_an_agent_may_not_disconnect_itself():
         assert "prismor-self-edit" in rules(spelling), spelling
     assert not rules('prismor proxy -- claude -p "please disconnect"')
     assert not rules("prismor proxy status") and not rules("prismor proxy connect codex")
+    for weaker in ("prismor proxy connect claude --mode observe", "prismor proxy connect --mode=observe codex"):
+        assert "prismor-self-edit" in rules(weaker), weaker
+    assert not rules("prismor proxy connect claude --mode enforce")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="sends SIGTERM")
@@ -341,8 +345,10 @@ def test_a_hooked_session_still_gets_org_blocks_and_provider_side_records(tmp_pa
     screen.note_provider_run("web_search", {"q": "x"}, "openai", "m", None, "s")
     assert len(calls) == 1 and calls[0][1]
     calls.clear()
-    screen.mode = "enforce"         # `prismor proxy --mode enforce` still judges every call
-    assert screen.evaluate(tool) is not None and len(calls) == 1
+    screen.mode = "enforce"         # enforce still judges every call, and records the ones it blocks
+    assert screen.evaluate(tool) is not None and calls == [("shell", False), ("shell", True)]
+    block.clear(), calls.clear()
+    assert screen.evaluate(tool) is None and calls == [("shell", False)]     # allowed: the hook has the record
 
 
 def test_a_hook_mark_runs_out(running, monkeypatch):
@@ -453,3 +459,61 @@ def test_an_agent_may_not_rewrite_the_address_connect_wrote():
     assert "agent-config-tampering-path" in rules(type="file_write", path="/home/u/.grok/config.toml")
     for command in ("grep -n CLOUD_CODE_URL ~/.zshrc", "cat ~/.grok/config.toml", "echo alias a=b >> ~/.zshrc"):
         assert "agent-config-tampering" not in rules(type="shell", command=command), command
+
+
+@pytest.mark.skipif(os.name == "nt", reason="sends SIGTERM")
+def test_enforce_blocks_for_the_agent_that_asked_and_no_other(home, capsys):
+    """One proxy: Codex in enforce is refused a destructive call, Claude Code in observe is not."""
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["content-length"]))
+            call = {"command": "rm -rf ~/"}
+            body = json.dumps(
+                {"id": "r", "model": "m", "usage": {"input_tokens": 5, "output_tokens": 2},
+                 "output": [{"type": "function_call", "call_id": "c1", "name": "shell", "arguments": json.dumps(call)}]}
+                if "responses" in self.path else
+                {"id": "m", "type": "message", "role": "assistant", "model": "m", "stop_reason": "tool_use",
+                 "usage": {"input_tokens": 5, "output_tokens": 2},
+                 "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": call}]}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    there = {"base_url": f"http://127.0.0.1:{srv.server_address[1]}"}
+    pr._file(".upstreams").write_text(json.dumps({"upstreams": {"openai": there, "anthropic": there}}))
+
+    def ask(agent, path, body, session):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{pr._read()['port']}/_prismor/{agent}{path}", json.dumps(body).encode(),
+            {"content-type": "application/json", "authorization": "Bearer mine", "session-id": session,
+             "anthropic-version": "2023-06-01"})
+        try:
+            return urllib.request.urlopen(req, timeout=20).read().decode()
+        except urllib.error.HTTPError as exc:
+            return exc.read().decode()
+    codex = ("codex", "/v1/responses", {"model": "m", "input": [{"role": "user", "content": "tidy up"}]})
+    claude = ("claude", "/v1/messages", {"model": "m", "max_tokens": 9, "messages": [{"role": "user", "content": "tidy up"}]})
+    try:
+        _own_port()
+        assert pc.main(["connect", "codex", "claude", "grok", "--no-service", "--mode", "enforce"]) == 0, _log()
+        out = capsys.readouterr().out
+        assert pr.enforced() == ("codex", "claude") and "only masks and logs for Grok Build" in out
+        assert "rm -rf" not in ask(*codex, "a") and "rm -rf" not in ask(*claude, "b")
+        assert pc.main(["connect", "claude", "--no-service", "--mode", "observe"]) == 0
+        assert pr.enforced() == ("codex",)
+        assert "rm -rf" in ask(*claude, "c") and "rm -rf" not in ask(*codex, "d")
+        pc.show()
+        assert "Codex: connected, traffic seen in the last 24 hours. The proxy blocks" in capsys.readouterr().out
+        pr.on_hook("codex", "UserPromptSubmit", "e")       # with hooks: still decided here, recorded by them
+        assert "rm -rf" not in ask(*codex, "e")
+        assert pc.main(["disconnect", "codex"]) == 0 and pr.enforced() == ()
+    finally:
+        if pr._read().get("pid"):
+            os.kill(pr._read()["pid"], signal.SIGTERM)
+        srv.shutdown()

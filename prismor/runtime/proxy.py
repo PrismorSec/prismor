@@ -1887,7 +1887,7 @@ class Screen:
         """
         sid = str(event.get("session_id") or self.session_id)
         meta = event.get("metadata") or {}
-        tools = self.hooked.get(sid) if self.mode != "enforce" else None
+        tools = self.hooked.get(sid)
         hooked = bool(tools) and event.get("type") == "prompt"
         if (tools and not hooked and not meta.get("provider_side")
                 and (meta.get("proposed") or event.get("agent_event") == "PostToolUse")):
@@ -1898,7 +1898,9 @@ class Screen:
             except Exception:
                 name = ""
             if any(re.fullmatch(tools, str(n or "")) for n in (name, meta.get("tool_name"))):
-                return None
+                if self.mode != "enforce":
+                    return None
+                hooked = True       # enforce still decides; the hook keeps the record
         try:
             from prismor.runtime.principal import resolve_subject
             from prismor.runtime.runtime import evaluate_tool_call, judged_ahead

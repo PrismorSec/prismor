@@ -26,6 +26,7 @@ Claude desktop app, for one, brings its own base URL and ignores ours.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
@@ -135,8 +136,27 @@ def change_connected(add: Tuple[str, ...] = (), drop: Tuple[str, ...] = ()) -> T
     with file_lock(_file()):
         state = _read()
         now = [a for a in dict.fromkeys([*(state.get("connected") or []), *add]) if a not in drop]
-        _replace(_file(), json.dumps({**state, "connected": now}))
+        _replace(_file(), json.dumps({**state, "connected": now,
+                                      "enforce": [a for a in state.get("enforce") or [] if a not in drop]}))
     return tuple(now)
+
+
+#: Agents whose every request path the proxy knows, so enforce does not refuse their start-up calls.
+ENFORCE = ("claude", "codex")
+
+
+def enforced() -> Tuple[str, ...]:
+    return tuple(a for a in _read().get("enforce") or [] if a in ENFORCE)
+
+
+def set_enforce(agents: Tuple[str, ...], on: bool) -> None:
+    """Whether the proxy blocks for these agents. Read on each request: no restart."""
+    from prismor.runtime.store import file_lock
+    with file_lock(_file()):
+        state = _read()
+        now = [a for a in dict.fromkeys([*(state.get("enforce") or []), *(agents if on else ())])
+               if a in ENFORCE and (on or a not in agents)]
+        _replace(_file(), json.dumps({**state, "enforce": now}))
 
 
 def _targets(want: Optional[bool]) -> Tuple[str, ...]:
@@ -634,6 +654,7 @@ class _Service:
         from prismor.runtime.proxy import client_session_of, generation_route
         handler.route_upstream = ""     # one connection carries many requests
         handler.hooks_record = ""
+        handler.__dict__.pop("screen", None)
         if not handler.path.startswith(PREFIX):
             self.last = time.monotonic()
             return False
@@ -646,6 +667,8 @@ class _Service:
         handler.path = "/" + rest
         if name in UPSTREAMS:
             handler.route_upstream = name
+        if name in enforced() and getattr(self, "enforcing", None) is not None:
+            handler.screen = self.enforcing
         if name in _EDIT and generation_route(handler.path):
             sid = client_session_of(handler.headers) or ("-" if name in UPSTREAMS else "")
             now = time.time()
@@ -726,6 +749,10 @@ def serve() -> None:
     server = build_proxy_server("127.0.0.1", port, config_path=_file(".upstreams"))[0]
     for name, base in UPSTREAMS.items():
         ProxyHandler.config.upstreams.setdefault(name, {"base_url": base})
+    # The same screen in enforce, for agents connected with --mode enforce: one
+    # log, one lock and one writer, since a copy shares everything but the mode.
+    service.enforcing = copy.copy(ProxyHandler.screen)
+    service.enforcing.mode = "enforce"
     _update(port=server.server_address[1], token=token, pid=os.getpid())
     stamp, stop = _code_stamp(), threading.Event()
 
