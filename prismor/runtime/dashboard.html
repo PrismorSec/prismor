@@ -12277,7 +12277,7 @@ async function loadLogsSpend() {
   let d;
   try { d = await apiFetch('/api/spend?days=' + Math.min(windowDays(), 30)); } catch (e) { el.hidden = true; return; }
   if (!d || (!d.models.length && !d.budgets.length && !d.error)) { el.hidden = true; return; }
-  const per = p => p ? ' per ' + ({ daily: 'day', weekly: 'week', monthly: 'month' }[p] || p) : '';
+  const per = p => p ? ' per ' + ({ hourly: 'rolling hour', daily: 'day', weekly: 'week', monthly: 'month' }[p] || p) : '';
   const meter = (used, limit) => {
     const pct = limit ? Math.min(100, used / limit * 100) : 100;
     return '<div class="logs-meter"><i class="' + (pct >= 100 ? 'over' : pct >= 75 ? 'warn' : '') + '" style="width:' + pct + '%"></i></div>';

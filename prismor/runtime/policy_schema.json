@@ -98,11 +98,11 @@
             "properties": {
               "scope": {"enum": ["session", "agent", "user", "device"]},
               "usd": {"type": "number", "minimum": 0},
-              "period": {"enum": ["daily", "weekly", "monthly"], "default": "monthly"},
+              "period": {"enum": ["hourly", "daily", "weekly", "monthly"], "default": "monthly"},
               "match": {"type": "string", "minLength": 1, "description": "One agent or user (scope agent or user only); absent = each one."}
             }
           },
-          "description": "Per-seat USD caps. Periods reset on UTC calendar boundaries; a session budget covers the whole session. Enforcement follows the spend-budget-exceeded rule's mode."
+          "description": "Per-seat USD caps. Hourly budgets cover the last 60 minutes. Daily, weekly and monthly budgets reset on UTC calendar boundaries. A session budget covers the whole session. Enforcement follows the spend-budget-exceeded rule's mode."
         },
         "rate_limit": {
           "type": "object",

@@ -1878,7 +1878,8 @@ def _cmd_spend(args: argparse.Namespace, parser: argparse.ArgumentParser, worksp
     if report["models"] is not None:
         print(f"Models: allow {report['models'].get('allow', 'any')}, deny {report['models'].get('deny', [])}")
     for b in report["budgets"]:
-        per = f" per {b['period'][:-2].replace('dai', 'day')}" if b["period"] else ""
+        per = {"hourly": " per rolling hour", "daily": " per day",
+               "weekly": " per week", "monthly": " per month"}.get(b["period"], "")
         head = f"{b['scope']}{' ' + b['match'] if b['match'] else ''}: ${b['limit']:.2f}{per}"
         if "used" in b:
             print(f"  {head}, ${b['used']:.2f} used")

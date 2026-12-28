@@ -304,6 +304,7 @@ settings:
     deny: ["*opus*"]                       # deny wins over allow
   spend_budgets:
     - {scope: session, usd: 5}                               # each session
+    - {scope: agent, usd: 5, period: hourly}                 # last 60 minutes
     - {scope: agent, usd: 50, period: daily}                 # each agent
     - {scope: agent, usd: 10, period: daily, match: ci-bot}  # one agent
     - {scope: user, usd: 200, period: monthly}               # each user
@@ -324,10 +325,12 @@ Model globs match the model id as sent and its normalized name
 `claude-sonnet-*`).
 
 A budget is per seat, not a shared pool: `scope: user` gives every user their
-own cap. `period` is `daily`, `weekly` (from Monday) or `monthly` (the default).
-Periods reset at 00:00 UTC. A session budget covers the whole session. `usd: 0`
-blocks every call. When several budgets apply, the one closest to its cap is
-reported.
+own cap. With `period: hourly`, each charge counts for 60 minutes. For example,
+a charge at 10:55 UTC still counts at 11:00 and drops out at 11:55.
+`daily`, `weekly` (from Monday) and `monthly` (the default) reset at 00:00 UTC
+on their calendar boundaries. A session budget covers the whole session.
+`usd: 0` blocks every call. When several budgets apply, the one closest to
+its cap is reported.
 
 | Scope | Counts the spend of |
 | --- | --- |
