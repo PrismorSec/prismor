@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from prismor.runtime.deps import (
-    read_js_lockfiles_full,
+    read_transitive_js_pins,
     read_pnpm_lockfile_full,
     read_yarn_lockfile_full,
 )
@@ -104,20 +104,28 @@ class TestUnion(unittest.TestCase):
             '{"packages":{"node_modules/express":{"version":"4.18.2"},'
             '"node_modules/express/node_modules/ms":{"version":"2.0.0"}}}')
         (d / "pnpm-lock.yaml").write_text("packages:\n  lodash@4.17.21:\n    resolution: {}\n")
-        pins = read_js_lockfiles_full(d)
+        pins = read_transitive_js_pins(d)
         # npm transitive (nested node_modules) and pnpm both present.
-        self.assertEqual(pins["express"], "4.18.2")
-        self.assertEqual(pins["ms"], "2.0.0")
-        self.assertEqual(pins["lodash"], "4.17.21")
+        self.assertEqual(pins, [("express", "4.18.2"), ("lodash", "4.17.21"), ("ms", "2.0.0")])
+
+    def test_direct_version_is_left_out_but_a_nested_copy_is_not(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "package.json").write_text('{"dependencies":{"a":"1.0.0","lodash":"^4.17.21"}}')
+        (d / "package-lock.json").write_text(
+            '{"packages":{"":{},"node_modules/a":{"version":"1.0.0"},'
+            '"node_modules/hoisted":{"version":"2.0.0"},'
+            '"node_modules/lodash":{"version":"4.17.21"},'
+            '"node_modules/a/node_modules/lodash":{"version":"4.17.4"}}}')
+        self.assertEqual(read_transitive_js_pins(d), [("hoisted", "2.0.0"), ("lodash", "4.17.4")])
 
     def test_vendored_lockfiles_are_skipped(self):
         d = Path(tempfile.mkdtemp())
         (d / "node_modules").mkdir()
         (d / "node_modules" / "yarn.lock").write_text('vendored@^1:\n  version "9.9.9"\n')
-        self.assertNotIn("vendored", read_js_lockfiles_full(d))
+        self.assertEqual(read_transitive_js_pins(d), [])
 
     def test_empty_workspace(self):
-        self.assertEqual(read_js_lockfiles_full(Path(tempfile.mkdtemp())), {})
+        self.assertEqual(read_transitive_js_pins(Path(tempfile.mkdtemp())), [])
 
 
 class TestInstallCommandDetection(unittest.TestCase):

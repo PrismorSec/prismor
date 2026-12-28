@@ -926,6 +926,33 @@ class TestTransitivePostinstallScan(unittest.TestCase):
             return_value={k: v for k, v in vulns_by_key.items()},
         )
 
+    def _osv_knows(self, vulns_by_key):
+        """Answers only for what it is asked, unlike ``_mock_batch``."""
+        return patch(
+            "supplychain.scoring.osv_lookup.fetch_vulns_batch",
+            side_effect=lambda pkgs: {k: vulns_by_key.get(k, []) for k in pkgs},
+        )
+
+    def test_hoisted_transitive_dep_is_scanned(self):
+        """npm's usual layout: lodash is needed only by express, but sits beside it."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workspace = Path(tmpdir)
+            (workspace / "package.json").write_text('{"dependencies": {"express": "^4.18.2"}}')
+            self._write_lockfile(workspace, {
+                "": {"name": "test-app", "dependencies": {"express": "^4.18.2"}},
+                "node_modules/express": {"version": "4.18.2", "dependencies": {"lodash": "4.17.4"}},
+                "node_modules/lodash": {"version": "4.17.4"},
+            })
+            engine = PolicyEngine(workspace=workspace)
+            cve = {"id": "CVE-x", "severity": "critical", "title": "t", "malicious": False}
+            with self._osv_knows({("lodash", "npm", "4.17.4"): [cve]}):
+                findings = engine.evaluate(
+                    {"type": "shell", "command": "npm install", "agent_event": "PostToolUse"}, 0
+                )
+
+        trans = [f for f in findings if f["ruleId"] == "transitive-dependency-vulnerable"]
+        self.assertEqual([f["evidence"] for f in trans], ["lodash@4.17.4 (CVE-x)"])
+
     def test_transitive_vulnerable_dep_warns_not_blocks(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             workspace = Path(tmpdir)
@@ -956,10 +983,12 @@ class TestTransitivePostinstallScan(unittest.TestCase):
             self._write_lockfile(workspace, {
                 "": {"name": "test-app"},
                 "node_modules/express": {"version": "4.18.2"},
+                "node_modules/ms": {"version": "2.0.0"},
             })
+            (workspace / "package.json").write_text('{"dependencies": {"express": "^4.18.2"}}')
             engine = PolicyEngine(workspace=workspace)
             cve = {"id": "CVE-x", "severity": "critical", "title": "t", "malicious": False}
-            with self._mock_batch({("express", "npm", "4.18.2"): [cve]}):
+            with self._osv_knows({("express", "npm", "4.18.2"): [cve]}):
                 findings = engine.evaluate(
                     {"type": "shell", "command": "npm install", "agent_event": "PostToolUse"}, 0
                 )
