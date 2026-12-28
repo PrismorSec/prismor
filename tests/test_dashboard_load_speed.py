@@ -118,7 +118,7 @@ def test_blocked_counts_same_with_index_and_index_used(home):
     store.ensure_read_indexes()
     assert blocked() == before
     # INDEXED BY is an error unless the index's WHERE still matches _ENFORCED_SQL.
-    conn.execute("SELECT " + store._BLOCKED_CALLS_SQL + " FROM findings f INDEXED BY idx_findings_enforced "
+    conn.execute("SELECT " + store._BLOCKED_CALLS_SQL + " FROM findings f INDEXED BY idx_findings_stopped "
                  "WHERE " + store._ENFORCED_SQL).fetchone()
 
     # A block written afterwards is counted: the index follows every writer.
