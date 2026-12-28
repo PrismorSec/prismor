@@ -19,6 +19,7 @@
 - **A match in quoted text is no longer reported as a block.** `grep -E 'a|reboot' log` was let through, but the local dashboard, the devlog and the org console counted it as blocked, and the hook's message told you what to do instead. Prismor now records that the text does not run, reports the match as a warning, and the hook says it was not blocked. Rows stored before this version keep their old label. (#1048)
 - **Large MCP responses are no longer changed by chance matches.** About one in ten 4 MB base64 responses, such as screenshots, happened to contain the shape of a Google key. Prismor replaced that part of the data, saved it in the vault and took several times longer. A Google key shape in the middle of a long base64 run is now left alone.
 - **The setup wizard lists OpenCode.** Prismor already detected it and could install its hook, but the agent step had no row for it, so you could not select it there.
+- **A subagent's report no longer widens the session scope.** Claude Code delivers a background subagent's result as a prompt, and Prismor treated it like one you typed, so a tool the report mentioned could be added to the scope. Only prompts from you widen it now, apart from messages sent by other sessions.
 
 ## [1.95.1] — 2026-12-26
 
