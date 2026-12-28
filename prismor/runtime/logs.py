@@ -55,7 +55,7 @@ WHERE e.session_id IN (SELECT value FROM json_each(?)) AND +e.ts >= ? AND e.type
 _FINDINGS_SQL = """
 SELECT rowid, session_id, event_index, severity, category, title,
        json_extract(enrichment_json, '$.action'), json_extract(enrichment_json, '$.mode'),
-       json_extract(enrichment_json, '$.ruleId')
+       json_extract(enrichment_json, '$.ruleId'), json_extract(enrichment_json, '$.contextInert')
 FROM findings WHERE rowid > ?
 """
 _SESSION_FINDINGS_SQL = _FINDINGS_SQL.split("WHERE")[0] + """WHERE session_id IN (SELECT value FROM json_each(?))
@@ -65,11 +65,12 @@ ORDER BY rowid
 
 def _status(findings: List[tuple]) -> str:
     """One outcome per event. `flagged` covers findings that did not stop the
-    call: observe mode, warn/log rules, and old findings with no action."""
+    call: observe mode, warn/log rules, matched text that never runs, and old
+    findings with no action."""
     if not findings:
         return "allowed"
-    # finding tuple: (severity, category, title, action, mode, rule)
-    acts = {(f[3] or "", f[4] or "") for f in findings}
+    # finding tuple: (severity, category, title, action, mode, rule[, contextInert])
+    acts = {(f[3] or "", f[4] or "") for f in findings if not any(f[6:])}
     if any(a == "block" and m in ("enforce", "") for a, m in acts):
         return "blocked"
     if any(a == "step_up" for a, _ in acts):
@@ -332,7 +333,7 @@ def stops(days: int, limit: int = 100) -> Dict[str, Any]:
         real = why.get(r[10]) or why.get(r[1]) or {}
         out.append({"ts": r[1], "tool": r[5] or r[3], "detail": real.get("detail") or r[7], "sessionId": r[2],
                     "by": real.get("by") or "prismor", "error": real.get("error") or next(
-                        (f[2] for f in fs if f[3] == "block"), fs[0][2] if fs else "Blocked by Prismor")})
+                        (f[2] for f in fs if f[3] == "block" and not any(f[6:])), fs[0][2] if fs else "Blocked by Prismor")})
     return {"stops": devlog._redact(out), "stopsDays": days, "stopsTotal": len(rows),
             # No transcript: if Prismor was paused at the time, the call ran.
             "stopsUnsure": sum(x[1][2] not in readable for x in rows)}
@@ -505,7 +506,8 @@ def _load_event(conn, eid: int):
             enr = {}
         findings.append({"id": f["finding_id"], "severity": f["severity"], "category": f["category"],
                          "title": f["title"], "evidence": _clip(f["evidence"] or "", 2000),
-                         "action": enr.get("action"), "mode": enr.get("mode"), "rule": enr.get("ruleId")})
+                         "action": enr.get("action"), "mode": enr.get("mode"), "rule": enr.get("ruleId"),
+                         "contextInert": bool(enr.get("contextInert"))})
     raw, images = strip_images_deep(raw)
     return e, findings, _clip(raw), public(images)
 
@@ -535,7 +537,7 @@ def get_log_event(ident: str, post: str = "") -> Dict[str, Any]:
                           "ms": _ms(e["ts"], pe["ts"]), "raw": praw, "images": pimages}
         hook = (raw.get("metadata") or {}) if isinstance(raw, dict) else {}
         use = str((hook.get("raw") or {}).get("tool_use_id") or "") if isinstance(hook.get("raw"), dict) else ""
-        on_call, on_result = ([(f["severity"], f["category"], f["title"], f["action"], f["mode"], f["rule"])
+        on_call, on_result = ([(f["severity"], f["category"], f["title"], f["action"], f["mode"], f["rule"], f["contextInert"])
                                for f in findings if (f.get("on") == "result") is late] for late in (False, True))
         row = (eid, e["ts"] or "", e["session_id"], e["type"], e["agent_event"] or "", "", "", "", 0, "", use)
         status = next(x[2] for x in _settle([(wi, row, on_call, on_result, None)], "~") if x[1][0] == eid)

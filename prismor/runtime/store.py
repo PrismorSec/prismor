@@ -1346,6 +1346,8 @@ def save_session_snapshot(
                             "mode": finding.get("mode"),
                             "pattern": finding.get("pattern"),
                             "when": finding.get("when"),
+                            # Matched text that never runs: reported, not blocked.
+                            **({"contextInert": True} if finding.get("contextInert") else {}),
                         }
                     ),
                 )
@@ -1383,11 +1385,12 @@ def _sync_session_summary(cursor: sqlite3.Cursor, session_id: str, summary: Dict
 
 def _enforced(finding: Dict[str, Any]) -> bool:
     """Whether a finding stopped the call. A mode other than ``enforce`` or an
-    action other than ``block`` only warned. Missing fields (rows written before
+    action other than ``block`` only warned, and so did a ``contextInert`` match
+    (quoted text; see hooks.should_block). Missing fields (rows written before
     they were stored) count as a block, as they always have. Mirrors the
     dashboard's ``flowVerdict``."""
     mode, action = finding.get("mode"), finding.get("action")
-    return not (mode and mode != "enforce") and not (action and action != "block")
+    return not finding.get("contextInert") and not (mode and mode != "enforce") and not (action and action != "block")
 
 
 #: ``_enforced`` as a SQL predicate over ``findings f``, so dashboard counts of
@@ -1396,6 +1399,7 @@ _ENFORCED_SQL = (
     "(CASE WHEN json_valid(f.enrichment_json) THEN "
     "COALESCE(NULLIF(json_extract(f.enrichment_json, '$.mode'), ''), 'enforce') = 'enforce' "
     "AND COALESCE(NULLIF(json_extract(f.enrichment_json, '$.action'), ''), 'block') = 'block' "
+    "AND NOT COALESCE(json_extract(f.enrichment_json, '$.contextInert'), 0) "
     "ELSE 1 END)"
 )
 
@@ -1475,6 +1479,8 @@ def persist_runtime_findings(
                     # blocked row saying only that some rule said no.
                     "pattern": finding.get("pattern"),
                     "when": finding.get("when"),
+                    # Matched text that never runs: reported, not blocked.
+                    **({"contextInert": True} if finding.get("contextInert") else {}),
                     **({"matchedText": finding["matchedText"]} if finding.get("matchedText") else {}),
                     # A call a bash cloak hook stopped has no event row to look it up in.
                     **({"call": _recloak_event(finding["call"])} if finding.get("call") else {}),
@@ -1941,7 +1947,8 @@ def ensure_read_indexes() -> None:
                 conn.commit()
                 # Its WHERE must stay the text of _ENFORCED_SQL, or SQLite ignores it;
                 # a changed predicate needs a new index name.
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_enforced "
+                conn.execute("DROP INDEX IF EXISTS idx_findings_enforced")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_stopped "
                              "ON findings(session_id, event_index, finding_id) "
                              "WHERE " + _ENFORCED_SQL.replace("f.", ""))
                 conn.commit()
@@ -5916,7 +5923,8 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
                   -- warn/observe findings let the call through; not blocks.
                   AND NOT (json_valid(f.enrichment_json) AND (
                       COALESCE(NULLIF(json_extract(f.enrichment_json, '$.mode'), ''), 'enforce') <> 'enforce'
-                      OR COALESCE(NULLIF(json_extract(f.enrichment_json, '$.action'), ''), 'block') <> 'block'))
+                      OR COALESCE(NULLIF(json_extract(f.enrichment_json, '$.action'), ''), 'block') <> 'block'
+                      OR COALESCE(json_extract(f.enrichment_json, '$.contextInert'), 0)))
                 ORDER BY e.ts DESC LIMIT 5
                 """,
                 # Numbering the session's events once is linear. Counting the
