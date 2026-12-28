@@ -3,6 +3,7 @@
 ### Added
 - **The session page can show only the prompts, newest first.** The latest turn is now at the top, a Prompts filter lists what was asked, and "Collapse all" is now "Collapse to prompts".
 - **A prompt stopped for a secret says how to use the placeholder after `!`.** Claude Code runs no hook on those commands, so they need `prismor cloak run --` in front.
+- **Prismor tells you when no password is set.** The installer and `prismor status` say what that leaves open and how to set one. See [With no password set](docs/pause-and-login.md#with-no-password-set).
 
 ### Security
 - **More pasted keys are caught in a prompt.** A private key over several lines is taken out whole. Newer Hugging Face, Cloudflare and Prismor keys are recognised everywhere. In prompts only, a key with no format of its own is recognised by the words next to it, as in `DD_API_KEY=…` or "my key …".
@@ -13,6 +14,7 @@
 - **Get started says so when your organization already blocks harmful calls** in a folder it does not manage.
 - **A parent folder's blocking rules apply in its subfolders outside git.** `prismor check` used the nearest parent policy there, but a global hook ignored it, so a command that policy blocks could run. The hook now adds the rules that block in the parent, with the parent's exceptions to them. Nothing else in that file counts, so it cannot relax a rule. A folder with its own policy or `.git` is unchanged, and on macOS and Linux a parent policy another user owns or anyone can write is ignored. Settings such as `egress` and `sandbox`, and an old-style parent policy that blocks through `block_categories`, are still not taken from the parent.
 - **`prismor deps` reads every dependency in `pyproject.toml`.** It missed all of them when the list was on one line, and it never read extras or dependency groups. A pin with an environment marker, or in parentheses as Poetry writes it, was not checked for known vulnerabilities. A file that is not valid TOML is now reported instead of counting as no dependencies.
+- **A match in quoted text is no longer reported as a block.** `grep -E 'a|reboot' log` was let through, but the local dashboard, the devlog and the org console counted it as blocked, and the hook's message told you what to do instead. Prismor now records that the text does not run, reports the match as a warning, and the hook says it was not blocked. Rows stored before this version keep their old label. (#1048)
 - **The setup wizard lists OpenCode.** Prismor already detected it and could install its hook, but the agent step had no row for it, so you could not select it there.
 
 ## [1.95.1] — 2026-12-26

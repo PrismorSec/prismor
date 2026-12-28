@@ -2002,7 +2002,12 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             _line = _color("[prismor] ", _YELLOW) + safe_text(f"[{_f['severity']}] {_f['title']}")
             if _f.get("remediation"):
                 _line += safe_text(f" → {_f['remediation']}")
-            if _f.get("guidance") and _f.get("action") != "instruct":
+            if _raw_f.get("contextInert"):
+                # The call ran as it should: no advice on what to do instead.
+                _line += (" (found in a script this runs, not blocked)" if _raw_f.get("execTarget")
+                          else " (matched quoted text, not blocked)" if event.get("type") == "shell"
+                          else " (not blocked)")
+            elif _f.get("guidance") and _f.get("action") != "instruct":
                 _line += safe_text(f" (instead: {_f['guidance']})")
             sys.stderr.write(_line + "\n")
             # stderr on exit 0 reaches no model. With settings.agent_notices the

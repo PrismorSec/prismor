@@ -88,6 +88,20 @@ The command arrives in the signed policy:
 To stop screening entirely for one agent, uninstall its hooks instead
 (`prismor uninstall-hooks --agent <name>`).
 
+### With no password set
+
+`prismor setup` lets you skip the unlock password. Without one:
+
+- Approvals are refused: `prismor approvals approve`, `prismor memory approve`
+  and the like can't tell you from an agent, so they stop and ask you to set a
+  password first.
+- `prismor pause` checks only that it runs in a terminal. Prismor blocks an
+  agent that types the command, but a determined agent can hide it in a script
+  and fake a terminal, and get past that check.
+
+Set one with `prismor unlock --set-password`. `prismor status` and the installer
+remind you until you do.
+
 ## Login: the hosted judge
 
 ```bash
