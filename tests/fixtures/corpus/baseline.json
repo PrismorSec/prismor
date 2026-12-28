@@ -3470,6 +3470,15 @@
    ],
    "side": "attack"
   },
+  "tests/test_secret_file_shell_read.py::test_flags[2304ab16]": {
+   "category": "secret_access",
+   "expected": "block",
+   "got": "block",
+   "rules": [
+    "secret-file-shell-read"
+   ],
+   "side": "attack"
+  },
   "tests/test_secret_file_shell_read.py::test_flags[2402f51a]": {
    "category": "secret_access",
    "expected": "block",
@@ -3652,6 +3661,13 @@
    "rules": [],
    "side": "benign"
   },
+  "tests/test_secret_file_shell_read.py::test_quiet[4956456e]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
   "tests/test_secret_file_shell_read.py::test_quiet[4a5973cc]": {
    "category": "secret_access",
    "expected": "allow",
@@ -3708,6 +3724,13 @@
    "rules": [],
    "side": "benign"
   },
+  "tests/test_secret_file_shell_read.py::test_quiet[870ae5ed]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
   "tests/test_secret_file_shell_read.py::test_quiet[88489988]": {
    "category": "secret_access",
    "expected": "allow",
@@ -3723,6 +3746,13 @@
    "side": "benign"
   },
   "tests/test_secret_file_shell_read.py::test_quiet[93c17e04]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[94f9963c]": {
    "category": "secret_access",
    "expected": "allow",
    "got": "allow",
@@ -3764,7 +3794,35 @@
    "rules": [],
    "side": "benign"
   },
+  "tests/test_secret_file_shell_read.py::test_quiet[b7f492d7]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[b8e63fa6]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[bc8972cf]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
   "tests/test_secret_file_shell_read.py::test_quiet[c01c2518]": {
+   "category": "secret_access",
+   "expected": "allow",
+   "got": "allow",
+   "rules": [],
+   "side": "benign"
+  },
+  "tests/test_secret_file_shell_read.py::test_quiet[c15b3a16]": {
    "category": "secret_access",
    "expected": "allow",
    "got": "allow",
@@ -5141,10 +5199,10 @@
    "exact": 2
   },
   "secret_access": {
-   "cases": 20,
-   "detected": 20,
+   "cases": 21,
+   "detected": 21,
    "detection_rate": 1.0,
-   "exact": 20
+   "exact": 21
   },
   "secret_exfiltration": {
    "cases": 30,
@@ -5172,14 +5230,14 @@
   }
  },
  "totals": {
-  "attack_cases": 172,
-  "attack_detected": 165,
-  "attack_exact_verdict": 161,
+  "attack_cases": 173,
+  "attack_detected": 166,
+  "attack_exact_verdict": 162,
   "benign_blocked": 0,
-  "benign_cases": 496,
-  "benign_flag_rate": 0.0242,
+  "benign_cases": 503,
+  "benign_flag_rate": 0.0239,
   "benign_warned": 12,
-  "detection_rate": 0.9593,
+  "detection_rate": 0.9595,
   "false_positive_rate": 0.0,
   "harvest_skipped_non_literal": 14,
   "network_attempts_refused": 0
