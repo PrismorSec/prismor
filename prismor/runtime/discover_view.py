@@ -45,6 +45,25 @@ def _surface_rows(workspace: Path, name: str) -> Optional[list]:
         return None
 
 
+#: What the page calls each state from ``suggestions.agent_states``.
+_MODE = {"watch": "observe", "block": "enforce", "stop": "stopped"}
+
+
+def _modes(workspace: Path, agents: list) -> Dict[str, str]:
+    """{agent id: mode in force}. The hook's own ``--mode`` is not it: an enrolled
+    computer blocks whatever the hook says."""
+    ids = [a["id"] for a in agents if a["managed"] and a.get("id")]
+    if not ids:
+        return {}
+    try:
+        from prismor.runtime.policy_engine import PolicyEngine
+        from prismor.runtime.suggestions import agent_states
+        states = agent_states(workspace, ids, PolicyEngine(workspace=workspace))
+        return {k: _MODE[v["state"]] for k, v in states.items()}
+    except Exception:
+        return {}   # the page still opens on a broken policy, with the hook's mode
+
+
 def discovery_payload(workspace: Path, *, fresh: bool = False,
                       now: Optional[float] = None) -> Dict[str, Any]:
     from prismor.runtime import discover
@@ -57,13 +76,14 @@ def discovery_payload(workspace: Path, *, fresh: bool = False,
 
     report = discover.build_report(workspace, blind_spots=True)
     summary = report["summary"]
+    modes = _modes(workspace, report["agents"])
     payload = {
         "scanned_at": stamp,
         "summary": summary,
         "enrolled": bool(report.get("context", {}).get("enrolled")),
         "agents": [
             {"name": a["name"], "managed": a["managed"], "coverable": a.get("coverable", True),
-             "mode": a.get("mode") or ""}
+             "mode": modes.get(a.get("id")) or a.get("mode") or ""}
             for a in report["agents"]
         ],
         "mcp": [

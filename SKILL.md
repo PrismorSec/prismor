@@ -327,6 +327,10 @@ post-tool-use hook scrubs any echoed value before it returns to the model.
 If you see `@@SECRET:name@@` in a transcript, that's working as intended.
 Do **not** "fix" it by inlining a value.
 
+A command the user types after `!` in Claude Code runs without hooks, so the
+program gets the placeholder text itself. Tell them to put
+`prismor cloak run --` in front: `! prismor cloak run -- <command>`.
+
 Masking is not enforcement-gated. `prismor pause` suspends policy; it does not
 stop secret masking on the [mirror](#7-enforcement-surfaces) or the proxy.
 
