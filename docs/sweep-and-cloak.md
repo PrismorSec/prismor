@@ -42,6 +42,8 @@ You mostly do nothing. The flow is automatic:
   denied, the value is vaulted, and the model is told to use the placeholder.
 - **The model uses a placeholder** → Claude/Hermes hooks substitute and scrub
   automatically; in Codex, run the command through `prismor cloak run -- ...`.
+- **You use a placeholder after `!` in Claude Code** → no hook runs on those
+  commands, so type `! prismor cloak run -- <command>`.
 
 Register a secret deliberately (value read from stdin, never argv):
 

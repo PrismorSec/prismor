@@ -533,6 +533,9 @@ def _auto_cloak_prompt_turn(
         }
         if agent == "claude":  # it repeats a blocked prompt under the reason, secret included
             block_json["hookSpecificOutput"] = {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True}
+            # No tool hook runs on a `!` command, so nothing fills a placeholder in it.
+            block_json["reason"] += (" In a command you type yourself after !, put `prismor cloak run --` in "
+                                     "front: placeholders are not filled in there.")
         return "", "", block_json
 
     agent_ctx = (

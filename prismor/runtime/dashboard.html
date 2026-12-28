@@ -2093,7 +2093,8 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .sess-summary .sess-ext-all[open] > summary { position:sticky; top:0; z-index:1; background:var(--surface); }
   .sess-summary .sess-ext-all + .sess-ext-all { border-top:1px solid var(--gray-100); }
   .sess-ext-all > .ext-row:last-child, .sess-ext-all > .sess-ext-hooks:last-child { margin-bottom: 10px; }
-  #page-session .flow-head { padding: 9px 14px; }
+  #page-session .flow-head { padding: 9px 14px; flex-wrap: wrap; }
+  #page-session .tree-btn { white-space: nowrap; }
 
   @media (max-width: 900px) {
     .tab-nav { width: 60px; }
@@ -3897,6 +3898,7 @@ html .page :is(.policy-scope-nav,.ext-kinds),html .page :is(.policy-scope-btn,.p
 
 /* ── Session tree ── */
 .page .aui-tcg{padding:8px 12px}
+#sessToolGroupBar .aui-tcg-pills{flex:0 1 auto;flex-wrap:wrap;height:auto}
 .tree-row.turn b,.tree-row.turn strong,.tree-row.turn>span:not(.tree-count){white-space:nowrap}
 html .page .tree-id,html .page .tree-count{height:auto;padding:0;border:0;background:none;box-shadow:none;font-weight:500;color:var(--sui-fg-subtle)}
 html .page .sess-act-btn:is(.pause,.resume,.clear){border-color:var(--sui-border-emph);background:var(--sui-surface);color:var(--sui-fg)}
@@ -4949,7 +4951,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
           <span class="flow-head-title" id="sessFlowTitle">Session: click any row for details</span>
           <div class="tree-toolbar" id="sessTreeToggles">
             <button class="tree-btn" onclick="treeToggleAll(false)">Expand all</button>
-            <button class="tree-btn" onclick="treeToggleAll(true)">Collapse all</button>
+            <button class="tree-btn" onclick="treeToggleAll(true)" title="Fold every turn down to one row with the prompt that started it">Collapse to prompts</button>
           </div>
           <div class="flow-legend">
             <span><i class="allow"></i>allowed</span>
@@ -6188,6 +6190,8 @@ function devFindInFlow(c) {
 }
 function devLocate(n) { devLocateRow(devFindInFlow(_devFails[n] || {})); }
 function devLocateRow(idx) {
+  // idx counts the whole session, and a filter hides rows and renumbers the rest.
+  if (_flowVerdictFilter !== 'all') setFlowVerdictFilter('all');
   const leaf = idx < 0 ? null : document.querySelector('#sessFlowCanvas .tree-leaf[data-idx="' + idx + '"]');
   if (!leaf) return toast('That call is not in the recorded flow below (it keeps the most recent events).', true);
   // Open every collapsed turn and lane above it.
@@ -9226,6 +9230,8 @@ function pickAgent(id){
 }
 let _flowVerdictFilter = 'all', _flowVisible = null;
 // A call that wrote a file: the "Changed" filter and the diff in the panel.
+// What the person typed: not a task notification, and not what a subagent was told.
+function isPromptEvent(ev) { return ev.type === 'prompt' && !taskNote(ev) && !subagentOf(ev); }
 function isEditEvent(ev) { return ev.type === 'file_write' || !!(ev.diff && ev.diff.length); }
 function diffCounts(lines) { return {added: lines.filter(l => l[0] === '+').length, removed: lines.filter(l => l[0] === '-').length,
   removedUnknown: lines.some(l => l.startsWith('@@ previous content not recorded'))}; }
@@ -9250,6 +9256,8 @@ function renderSessionFlow(trail){
     return;
   }
   const counts = {all: trail.length, allow: 0, warn: 0, block: 0, edit: trail.filter(isEditEvent).length};
+  // Turns, not events: one message can arrive more than once.
+  counts.prompt = groupTrail(trail.filter(isPromptEvent)).length;
   let msSum = 0, msN = 0;
   trail.forEach(ev => {
     const v = flowVerdict(ev);
@@ -9260,6 +9268,7 @@ function renderSessionFlow(trail){
   if (bar) {
     const pills = [
       ['all', 'All (' + counts.all + ')'],
+      ['prompt', 'Prompts (' + counts.prompt + ')'],
       ['warn', 'Warned (' + counts.warn + ')'],
       ['block', 'Blocked (' + counts.block + ')'],
       ['edit', 'Changed (' + counts.edit + ')'],
@@ -9277,21 +9286,29 @@ function renderSessionFlow(trail){
   }
   const visible = _flowVerdictFilter === 'all' ? trail
     : _flowVerdictFilter === 'edit' ? trail.filter(isEditEvent)
+    : _flowVerdictFilter === 'prompt' ? trail.filter(isPromptEvent)
     : trail.filter(ev => flowVerdict(ev) === _flowVerdictFilter);
   _flowVisible = visible;
   if (!visible.length) {
-    canvas.innerHTML = '<div class="flow-empty">No ' + safe(_flowVerdictFilter === 'edit' ? 'file-changing' : _flowVerdictFilter) + ' calls in this session. <button class="inline-link-btn" onclick="setFlowVerdictFilter(\'all\')">Show all</button></div>';
+    canvas.innerHTML = '<div class="flow-empty">No ' + ({edit: 'file-changing calls', prompt: 'prompts', warn: 'warned calls', block: 'blocked calls'}[_flowVerdictFilter]) + ' in this session. <button class="inline-link-btn" onclick="setFlowVerdictFilter(\'all\')">Show all</button></div>';
     return;
   }
   const tree = document.createElement('div'); tree.className='sess-tree';
   // One agent's calls read as a plain list: the turns belong to the main agent.
   if (picked) visible.forEach((ev, i) => tree.appendChild(treeLeafEl(ev, i)));
-  else groupTrail(visible).forEach(turn=>{
+  // Newest turn first. Numbers and row indexes are set before the reverse, so they stay as they were.
+  else groupTrail(visible).reverse().forEach(turn=>{
     const box = document.createElement('div'); box.className='tree-turn';
     const kids = document.createElement('div'); kids.className='tree-children';
     const head = treeRowEl({cls:'turn', caret:true, label:turn.label, sub:turn.sub, count:turn.count,
       onToggle:(e)=>{ kids.classList.toggle('hidden'); e.currentTarget.classList.toggle('collapsed'); }});
     if (turn.refused) head.classList.add('refused');
+    if (_flowVerdictFilter === 'prompt'){
+      // The list of prompts is the answer here, so each row opens its prompt directly.
+      const [{ev, i}] = [...turn.lanes.values()][0];
+      tree.appendChild(treeLeafEl(ev, i));
+      return;
+    }
     box.appendChild(head); box.appendChild(kids);
     const subLanes = [...turn.lanes.keys()].filter(l=>l.startsWith('sub:'));
     // Read order: what was asked, what the subagents did, then the main
@@ -10933,7 +10950,9 @@ function gsStepLimits() {
       more: gsMore(s.id, s.names ? 'Show the names' : 'Show examples', gsExamples(s)),
       ctl: gsSw(on, on ? 'gsUndo(\'' + id + '\')' : 'gsTurnOn([\'' + id + '\'])', s.title)});
   }).join('') : '<div class="empty">' + (sc.status === 'reading' ? 'Still reading. Limits appear here when it is done.'
-    : _gs.managed ? 'Your organization sets these limits.' : 'Nothing to suggest from your history.') + '</div>';
+    : _gs.managed ? 'Your organization sets these limits.' : 'Nothing to suggest from your history.' +
+      // Enrolled, but this folder is outside what the organization manages: its block still holds here.
+      ((_gs.agents || []).some(a => a.lockedBy === 'org' && a.state === 'block') ? ' Harmful calls are already blocked, because your organization manages this computer.' : '')) + '</div>';
   // The server keeps a finished scan until it restarts, so finding nothing needs a way to look again.
   const again = sc.status === 'failed' || (sc.status === 'done' && !sc.calls);
   return gsCard({n: 2, done: list.length > 0 && !off.length, title: 'Add limits from your history', sub,

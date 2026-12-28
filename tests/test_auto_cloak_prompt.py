@@ -129,6 +129,7 @@ def test_hook_dispatch_soft_blocks_and_reloads_stash_across_agents(tmp_path: Pat
         assert key not in out1, f"raw secret leaked in stdout for {agent}"
         d1 = json.loads(out1)
         assert d1["decision"] == "block"
+        assert ("`prismor cloak run --`" in d1["reason"]) == (agent == "claude")   # for its ! commands
         assert "@@SECRET:auto_" in d1["reason"]
         assert key not in transcript.read_text(encoding="utf-8")
 

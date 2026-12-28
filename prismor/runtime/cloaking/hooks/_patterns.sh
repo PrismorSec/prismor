@@ -115,6 +115,71 @@ prismor_find_matches() {
   printf '%s\n' "$out" | awk 'NF && !seen[$0]++'
 }
 
+# prismor_private_keys <text> <callback> — call <callback> with every private key
+# in <text>, whole, BEGIN line to END line. grep sees one line at a time, so the
+# pattern list alone would take out the first line and leave the rest. Mirrors
+# private_key_blocks() in ../patterns.py.
+prismor_private_keys() {
+  local rest="$1" call="$2" marker after seg body
+  local begin='-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----' end='-----END [A-Z0-9 ]+-----'
+  local run=$'^([[:space:]>]|\\\\[nr]|(Proc-Type|DEK-Info|Version|Comment): [^\n]*\n|[A-Za-z0-9+/=]{16,})*' real='[A-Za-z0-9+/=]{40}'
+  while [[ "$rest" == *"PRIVATE KEY"* && "$rest" =~ $begin ]]; do
+    marker="${BASH_REMATCH[0]}"
+    after="${rest#*"$marker"}"
+    seg="${after%%-----BEGIN *}"
+    if [[ "$seg" =~ $end ]]; then
+      body="${seg%%"${BASH_REMATCH[0]}"*}${BASH_REMATCH[0]}"
+    else
+      [[ "$seg" =~ $run ]]; body="${BASH_REMATCH[0]}"
+      body="${body%"${body##*[![:space:]>]}"}"
+    fi
+    [[ "$body" =~ $real ]] && "$call" "$marker$body" "private key"
+    rest="$after"
+  done
+}
+
+# prismor_prompt_secrets <text> — values that only the name next to them marks
+# as secret (prompt_patterns.txt), one per line. For prompts only. Mirrors
+# prompt_secrets() in ../patterns.py.
+prismor_prompt_secrets() {
+  local pat hit v text
+  # A value under one of these names is a hash or an id, not a key.
+  local not_a_key='tokenizer|(hash|sha[0-9]+|md5|digest|checksum|commit|[_-]id)([^a-z0-9]|$)'
+  local hex='^(sk-)?[a-fA-F0-9]{32,}$' solid='^[A-Za-z0-9]{24,}$' chars='^[A-Za-z0-9_+=-][A-Za-z0-9_+/=-]{19,}$' code='@@|[$<({[]|://' symbol='[!@#%^&*+?]'
+  # "my api key:" with the key on the next line, or in a code block below it.
+  text="$(printf '%s\n' "$1" | LC_ALL=C tr '\r\t' '  ' | LC_ALL=C awk '
+    { sub(/ +$/, "") }
+    held && /^ *(```[a-z]*)?$/ { next }
+    { if (held) sub(/^ +/, ""); printf "%s%s", (NR > 1 ? (held ? " " : "\n") : ""), $0; held = /:$/ }')"
+  while IFS= read -r pat || [[ -n "$pat" ]]; do
+    [[ -z "$pat" || "$pat" == \#* ]] && continue
+    while IFS= read -r hit; do
+      shopt -s nocasematch
+      [[ "$hit" =~ $pat ]]; v="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]:-}"
+      [[ -z "$v" || "${hit%"$v"}" =~ $not_a_key ]] && v=""
+      shopt -u nocasematch
+      [[ -n "$v" ]] || continue
+      while [[ "$v" == *[.!?:] ]]; do v="${v%?}"; done
+      if [[ "$pat" == "(password"* ]]; then
+        [[ "$v" =~ $code ]] && continue
+        case "$(printf '%s' "$v" | tr 'A-Z' 'a-z')" in password*|passwd*|changeme*|example*|test*|your*|xxx*) continue ;; esac
+        [[ "$v" == *[[:alpha:]]* && "$v" == *[0-9]* ]] || continue
+        [[ "$v" =~ $symbol ]] || [[ "$v" == *[[:lower:]]* && "$v" == *[[:upper:]]* ]] || continue
+      elif ! [[ "$v" =~ $hex || ( "$v" =~ $solid && "$v" == *[[:alpha:]]* && "$v" == *[0-9]*[0-9]*[0-9]*[0-9]*[0-9]* ) ]]; then
+        [[ "$v" =~ $chars && "$v" == *[0-9]*[0-9]* && "$v" == *[[:lower:]]* && "$v" == *[[:upper:]]* ]] || continue
+      fi
+      printf '%s\n' "$v"
+    done < <(printf '%s\n' "$text" | LC_ALL=C grep -oiE -e "$pat" 2>/dev/null)
+  done < "$_PRISMOR_HOOKS_DIR/../prompt_patterns.txt" | awk 'NF && !seen[$0]++'
+}
+
+# prismor_value_lines <value> — the lines of a vaulted value worth searching a
+# file for. A stored private key has a BEGIN and an END line that any other key
+# or document has too, and a blank line would match every file.
+prismor_value_lines() {
+  printf '%s\n' "$1" | LC_ALL=C grep -vE '^[[:space:]]*(-----(BEGIN|END) [A-Z0-9 ]+-----|Proc-Type: .*)?[[:space:]]*$' | LC_ALL=C cut -b 1-1024
+}
+
 # prismor_sha8 <value> — first 8 hex of sha256. Git Bash has no shasum; try each
 # tool, then python. Prints nothing and returns 1 if none works: the caller must
 # fail loudly, never name a vault entry from an empty hash.
