@@ -2168,6 +2168,7 @@ def _cmd_install_hooks(args: argparse.Namespace, workspace: Path, repo_root: Pat
                   "the Copilot cloud agent would run it where that path does not exist. "
                   "For a committed copy, run install-hooks --portable.")
     _note_scope_precedence(workspace, args.scope, [item["agent"] for item in results])
+    _print_no_password_notice()
     return
 
 
@@ -2519,6 +2520,7 @@ def _cmd_setup(args: argparse.Namespace, repo_root: Path, **_: Any) -> Any:
         run_non_interactive(target, scope="global", agents=det_agents)
     else:
         run_wizard(target)
+    _print_no_password_notice()
 
     backfill = getattr(args, "backfill", None)
     _offer_transcript_backfill(
@@ -3490,12 +3492,19 @@ def _warn_global_hook_reads_elsewhere(workspace: Path) -> None:
             return
     except Exception:  # the exception is already saved; a notice must not fail it
         return
-    whole_repo = " (the whole repo)" if (hook_root / ".git").exists() else ""
+    again = f"run the same command again with: --workspace {shlex.quote(str(hook_root))}"
     print(f"\nNote: this was saved in {workspace / '.prismor' / 'policy.yaml'}.")
-    print(f"For an agent working in {cwd}, your global hook reads the policy in {hook_root}, "
-          "so it will not see this change.")
-    print(f"To cover {hook_root}{whole_repo}, run the same command again with: "
-          f"--workspace {shlex.quote(str(hook_root))}")
+    if (hook_root / ".git").exists():
+        print(f"For an agent working in {cwd}, your global hook reads the policy in {hook_root}, "
+              "so it will not see this change.")
+        print(f"To cover {hook_root} (the whole repo), {again}")
+        return
+    # Outside git: see PolicyEngine._parent_rules.
+    print(f"For an agent working in {cwd}, your global hook takes only blocking rules from that "
+          "policy, so this change lifts only the blocks that come from it.")
+    print(f"To lift any other block there, {again}")
+    print(f"{hook_root} then has its own policy, and the blocking rules in {workspace} "
+          "no longer apply to it.")
 
 
 # ── policy subcommands ─────────────────────────────────────────────
@@ -7017,6 +7026,7 @@ def _print_status_overview(workspace: Path) -> None:
             _pmsg += f"  ({_pstate['reason']})"
         print(f"  {_color('Paused:', _YELLOW)}      {_color(_pmsg, _YELLOW)}")
         print(f"               {_pause.hard_note(_pstate) if _pause.lifts_floor(_pstate) else _pause.FLOOR_NOTE}")
+    _print_no_password_notice()
 
     try:
         from prismor.runtime.enterprise import proxy_route as _route
@@ -7258,6 +7268,13 @@ def _policy_test(workspace: Path, test_file: Optional[str] = None, policy_file: 
     print()
     if result["failed"]:
         raise SystemExit(1)
+
+
+def _print_no_password_notice() -> None:
+    from prismor.runtime.unlock import no_password_notice
+    notice = no_password_notice()
+    if notice:
+        print(f"  {_color('Password:', _YELLOW)}    {notice}")
 
 
 def _pause_refusal(command: str, workspace: Path, floor: bool = False,

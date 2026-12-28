@@ -31,7 +31,7 @@ gsk_[A-Za-z0-9]{52}
 pplx-[A-Za-z0-9]{40,}
 xai-[A-Za-z0-9]{70,}
 r8_[A-Za-z0-9]{37}
-hf_[A-Za-z]{34}
+hf_[A-Za-z0-9]{34}
 tvly-[A-Za-z0-9]{32,}
 nx_[0-9a-f]{48}
 
@@ -62,6 +62,9 @@ fo1_[A-Za-z0-9_-]{40,}
 nfp_[A-Za-z0-9]{30,}
 napi_[a-z0-9]{50,}
 sbp_[a-f0-9]{40}
+# Cloudflare (2026 format): 40 characters and an 8-digit checksum.
+cf(k|ut|at|ast)_[A-Za-z0-9]{40}[a-f0-9]{8}
+prism_(agent|dev)_[a-f0-9]{64}
 pscale_(tkn|pw|oauth)_[A-Za-z0-9_.-]{32,}
 dapi[a-f0-9]{32}
 sntryu_[a-f0-9]{64}
@@ -106,6 +109,8 @@ do[rt]_v1_[a-f0-9]{64}
 "private_key_id": *"[a-f0-9]{40}"
 
 # --- Private keys, DB URLs, cloud keys ---
+# This finds a key; it covers only its first line. The prompt guards take the
+# whole block out first (prismor_private_keys, patterns.py: private_key_blocks).
 # PEM: header plus the start of the base64 body (the hooks flatten newlines to
 # spaces first). A bare header with no body, as in docs or detector source, does not match.
 -----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----.{0,4}[A-Za-z0-9+/=]{40,}

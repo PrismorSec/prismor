@@ -47,6 +47,18 @@ def test_agent_step_shows_openclaw_detected_but_unselected(tmp_path, monkeypatch
     assert result["agents"] == ["claude"]
 
 
+def test_agent_step_offers_every_agent_with_a_hook_installer(tmp_path, monkeypatch):
+    # OpenCode had an installer and was detected, but had no row to select.
+    from prismor.runtime import hooks
+    monkeypatch.setattr(wizard, "_detect_agents",
+                        lambda t: {a: True for a in hooks._SUPPORTED_AGENTS})
+    monkeypatch.setattr(wizard, "_NEEDS_ACTIVATION", frozenset())
+    monkeypatch.setattr(wizard, "_render", lambda lines: None)
+    monkeypatch.setattr(wizard, "_read_key", lambda: wizard._ENTER)
+    result = wizard._step_agents(tmp_path)
+    assert sorted(result["agents"]) == sorted(hooks._SUPPORTED_AGENTS)
+
+
 def _install_with_one_failure(tmp_path, monkeypatch, capsys, warning):
     home = tempfile.mkdtemp(prefix="prismor-partial-home-")
     monkeypatch.setenv("HOME", home)

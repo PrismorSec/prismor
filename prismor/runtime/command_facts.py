@@ -251,6 +251,7 @@ _COPY_VALUE_FLAGS = {
 }
 _OBJECT_STORES = {"aws": "s3", "gsutil": "", "gcloud": "storage", "rclone": "", "azcopy": "", "s3cmd": "", "s5cmd": ""}
 _NET_SINKS = frozenset({"curl", "wget", "nc", "ncat", "netcat", "socat", "telnet", "ftp", "ssh"})
+_REQUESTS = frozenset({"curl", "wget", "xh", "xhs", "http", "https", "nc", "ncat", "netcat"})
 _READERS = frozenset({
     "cat", "tac", "head", "tail", "less", "more", "bat", "batcat", "nl", "strings", "xxd", "od", "hexdump",
     "base64", "base32", "basenc", "uuencode", "openssl", "dd", "rev", "tr", "fold", "fmt", "paste", "column",
@@ -310,7 +311,54 @@ def _names_only(stage: Stage) -> bool:
             or (name in ("awk", "gawk") and "-F" in text and bool(re.search(r"\{\s*print\s+\$1\s*\}", text))))
 
 
+def _carried(stages: Iterable[Stage]) -> str:
+    """Tier of the credential file whose contents leave this pipeline, or ""."""
+    carrying = ""
+    for s in stages:
+        if _names_only(s):
+            carrying = ""
+        elif _name(s) in _READERS or not _name(s):  # no program: `$(< .env)`
+            tiers = [secret_tier(w) for w in [s.stdin, *_operands(s)] if w]
+            carrying = next((t for t in tiers if t), carrying)
+    return carrying
+
+
+def _reads_into_request(stage: Stage) -> bool:
+    """`curl "https://x/?k=$(grep KEY .env)"`: a credential file read inside the
+    request itself, in `$(...)`, backticks or `<(...)`.
+
+    ponytail: `K=$(grep KEY .env); curl -H "... $K"` is not seen. That is how
+    scripts sign in to their own API; telling the two apart needs the host."""
+    from prismor.runtime.shell_context import _substitution_end
+    if _name(stage) not in _REQUESTS:
+        return False
+    words = [w for w in stage.argv[1:] if not w.startswith("-")]
+    remote = any(re.match(r"https?://", w, re.I) and not _is_local(_host_of(w)) for w in words)
+    if not remote and any(_is_local(_host_of(w)) for w in words):
+        return False
+    text, i, quoted = stage.text, 0, False
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+        elif text[i] == '"':
+            quoted, i = not quoted, i + 1
+        elif text[i] == "'" and not quoted:
+            end = text.find("'", i + 1)
+            i = end + 1 if end > 0 else len(text)
+        elif text[i] == "`" or text.startswith("$(", i) or (not quoted and text.startswith("<(", i)):
+            end = _substitution_end(text, i)
+            inner = text[i + 1:end - 1] if text[i] == "`" else text[i + 2:end - 1]
+            if any(map(_carried, _pipelines(inner))):
+                return True
+            i = end
+        else:
+            i += 1
+    return False
+
+
 def _uploads(stages: List[Stage]) -> bool:
+    if any(map(_reads_into_request, stages)):
+        return True
     sent = [f for s in stages for f in _sent_files(s)]
     if any(secret_tier(f) for f in sent):
         return True

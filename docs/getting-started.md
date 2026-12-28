@@ -51,8 +51,10 @@ The wizard asks you a few questions:
 - **Agents.** Which coding agents on your machine Prismor should watch.
 - **Secret cloaking.** Whether to hide your API keys and passwords from the
   agent (see [cloak](glossary.md#cloak--secret-cloaking)).
-- **Unlock password.** An optional password you type when you want to let the
-  agent change Prismor's own settings for a few minutes.
+- **Unlock password.** The password you type to approve a blocked call, pause
+  Prismor, or let the agent change Prismor's own settings for a few minutes. You
+  can skip it, but we recommend setting one. See
+  [With no password set](pause-and-login.md#with-no-password-set).
 
 When it finishes, check that everything is wired up:
 

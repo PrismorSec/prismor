@@ -1,5 +1,7 @@
 # Sweep and Cloak
 
+[![Assay: masks registered secrets, whole secrets only](https://img.shields.io/endpoint?url=https://assay.chalkbadger.com/badges/ASSAY-2026-0003.json)](https://assay.chalkbadger.com/assays/ASSAY-2026-0003/)
+
 Sweep and Cloak are complementary. Cloak prevents secrets from entering model
 context in the first place. Sweep cleans up anything that already leaked into AI
 tool caches.
@@ -42,6 +44,8 @@ You mostly do nothing. The flow is automatic:
   denied, the value is vaulted, and the model is told to use the placeholder.
 - **The model uses a placeholder** → Claude/Hermes hooks substitute and scrub
   automatically; in Codex, run the command through `prismor cloak run -- ...`.
+- **You use a placeholder after `!` in Claude Code** → no hook runs on those
+  commands, so type `! prismor cloak run -- <command>`.
 
 Register a secret deliberately (value read from stdin, never argv):
 

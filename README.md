@@ -69,7 +69,7 @@ For the Skill, curl, and git-clone alternatives, plus PEP 668 systems and secret
 ![Prismor Architecture](assets/immunity-highlevel.png)
 
 - 🛡️ [Policy engine](docs/policy-engine.md): Checks every tool call against your policy before it runs, each rule in observe or enforce, with session logs and a security audit
-- 🔐 [Secrets & sensitive data](docs/secrets-and-sensitive-data.md): Keeps real secret values out of the agent's context and stops secrets and personal data leaving through pipes, files, pushes or requests
+- 🔐 [Secrets & sensitive data](docs/secrets-and-sensitive-data.md): Masks registered secrets printed whole in command output, and stops secrets and personal data leaving through pipes, files, pushes or requests [![Assay: masks registered secrets, whole secrets only](https://img.shields.io/endpoint?url=https://assay.chalkbadger.com/badges/ASSAY-2026-0003.json)](https://assay.chalkbadger.com/assays/ASSAY-2026-0003/)
 - 🧠 [Prompt injection & memory poisoning](docs/prompt-injection-and-memory-poisoning.md): Catches reworded injections the regex rules miss and flags instruction files like `CLAUDE.md` that changed without a human approving them
 - 📦 [Supply chain & extensions](docs/supply-chain-and-extensions.md): Screens packages at install time and inventories the skills, plugins and MCP servers your agents load
 - 🧱 [Sandbox & network](docs/sandbox-and-network.md): Runs allowed shell commands inside an OS sandbox and holds network egress to your allowlist
@@ -121,6 +121,8 @@ Every mode states its residual risk. Full breakdown: [docs/modes.md](docs/modes.
 
 ### Observe / Enforce (per-rule, policy-authoritative)
 
+[![Assay: enforce rules block](https://img.shields.io/endpoint?url=https://assay.chalkbadger.com/badges/ASSAY-2026-0002.json)](https://assay.chalkbadger.com/assays/ASSAY-2026-0002/) Tested on enrolled machines.
+
 Your policy decides **per rule** what may block. The install decides whether a block is carried out ([table below](#what-blocks-on-which-install)). Each rule carries a `mode`, and `settings.default_mode` (default `observe`) covers any rule that doesn't set one:
 
 | Mode | Behavior |
@@ -149,7 +151,7 @@ rules:
 
 So an admin who flips a rule to enforce via the [control plane](docs/live-telemetry.md) blocks even on observe-installed devices, once they are enrolled. Two things narrow the table: an org can pin one agent to observe, and an enforce setup on a machine no org manages blocks only the floor rules you selected. `tests/test_hook_verdict_matrix.py` checks these rows against the installed Claude Code hook. See [Layered Policy & Exemptions](docs/policy-layers-and-exemptions.md) for org / project / repo precedence and the non-overridable floor.
 
-`prismor setup` makes the choice explicit rather than implied: an **observe** install ships with the defaults on, while an **enforce** install starts with *nothing selected* and asks you to pick what blocks (the safety floor is pre-marked *recommended* — press `a` to take it). Your selection is written to `.prismor/policy.yaml` as `settings.selection: explicit` plus one line per rule, so what blocks is readable in the file. When a rule then blocks something legitimate, the deny message prints the exact `prismor allow <rule> --pattern '<literal>'` that fixes it — for the human to run; on an enforce install or an enrolled machine, agents are stopped from editing Prismor's own config by self-protection rules you cannot deselect, unless the human opens a short password-gated window with `prismor unlock`. See [Choosing what blocks](docs/cli-reference.md#choosing-what-blocks) and [Making exceptions](docs/cli-reference.md#making-exceptions).
+`prismor setup` makes the choice explicit rather than implied: an **observe** install ships with the defaults on, while an **enforce** install starts with *nothing selected* and asks you to pick what blocks (the safety floor is pre-marked *recommended* — press `a` to take it). Your selection is written to `.prismor/policy.yaml` as `settings.selection: explicit` plus one line per rule, so what blocks is readable in the file. When a rule then blocks something legitimate, the deny message prints the exact `prismor allow <rule> --pattern '<literal>'` that fixes it — for the human to run; on an enforce install or an enrolled machine, agents are stopped from editing Prismor's own config by self-protection rules you cannot deselect, unless the human opens a short password-gated window with `prismor unlock`. Set that password with `prismor unlock --set-password`; [without one](docs/pause-and-login.md#with-no-password-set), approvals are refused and an agent can fake the check on `prismor pause`. See [Choosing what blocks](docs/cli-reference.md#choosing-what-blocks) and [Making exceptions](docs/cli-reference.md#making-exceptions).
 
 An observe install combined with `PRISMOR_LOCAL_DRY_RUN=1` suppresses blocking on an enrolled machine too. The variable does nothing on an enforce install:
 

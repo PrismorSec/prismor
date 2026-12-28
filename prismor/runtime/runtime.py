@@ -1554,6 +1554,12 @@ def evaluate_tool_call(
         blocking = strongest([f for f in (blocking, _rate_blocking) if f is not None])
     if blocking is None and mode == "enforce" and getattr(engine, "is_legacy_policy", False):
         blocking = legacy_should_block(findings, event, engine.block_categories)
+    elif blocking and blocking.get("policyWorkspace") and mode == "enforce" and engine.is_legacy_policy:
+        # A parent folder's rule may add to an old-style policy, so one that
+        # only asks for approval must not pre-empt that policy's own block.
+        from prismor.runtime.contract import strongest
+        blocking = strongest([f for f in (
+            legacy_should_block(findings, event, engine.block_categories), blocking) if f])
 
     _enforce_rated = blocking
     _eligible = findings
