@@ -23,6 +23,7 @@ from typing import Iterable, List, Tuple
 
 # builtin_patterns.txt lives one directory up from this module.
 _BUILTIN_FILE = Path(__file__).resolve().parent / "builtin_patterns.txt"
+_PROMPT_FILE = _BUILTIN_FILE.with_name("prompt_patterns.txt")
 
 
 def custom_patterns_file() -> Path:
@@ -105,6 +106,67 @@ def find_credentials(text: str) -> List[str]:
             if masked not in hits:
                 hits.append(masked)
     return hits
+
+
+# ── Prompts ──────────────────────────────────────────────────────────────────
+# What a person pastes, on top of the shared patterns. hooks/_patterns.sh has
+# the same two steps for the bash guard; tests/test_prompt_secrets.py runs every
+# sample through both.
+
+_PEM_BEGIN = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END = re.compile(r"-----END [A-Z0-9 ]+-----")
+# ponytail: with no END line the last short line of the key (under 16
+# characters) stays in the prompt; it does not help rebuild the key.
+_PEM_RUN = re.compile(r"(?:[\s>]|\\[nr]|(?:Proc-Type|DEK-Info|Version|Comment): [^\n]*\n|[A-Za-z0-9+/=]{16,})*")
+# A value under one of these names is a hash or an id, not a key.
+_NOT_A_KEY = re.compile(r"(?i)tokenizer|(hash|sha[0-9]+|md5|digest|checksum|commit|[_-]id)([^a-z0-9]|$)")
+
+
+def private_key_blocks(text: str) -> List[str]:
+    """Every private key in ``text`` whole, BEGIN line to END line, as typed."""
+    out: List[str] = []
+    for m in _PEM_BEGIN.finditer(text):
+        rest = text[m.end():].split("-----BEGIN ", 1)[0]
+        end = _PEM_END.search(rest)
+        body = rest[:end.end()] if end else _PEM_RUN.match(rest).group(0).rstrip("> \t\r\n")  # type: ignore[union-attr]
+        if re.search(r"[A-Za-z0-9+/=]{40}", body):   # not a header quoted in prose
+            out.append(m.group(0) + body)
+    # Longest first: a cut-off copy handled before the whole key would split it.
+    return sorted(dict.fromkeys(out), key=len, reverse=True)
+
+
+def _random_looking(v: str) -> bool:
+    if re.fullmatch(r"(sk-)?[a-fA-F0-9]{32,}", v):
+        return True
+    if re.fullmatch(r"[A-Za-z0-9]{24,}", v) and re.search(r"[A-Za-z]", v) and len(re.findall(r"[0-9]", v)) >= 5:
+        return True   # one unbroken run with this many digits is not a word
+    return bool(re.fullmatch(r"[A-Za-z0-9_+/-]{20,}={0,2}", v) and v[0] != "/" and len(re.findall(r"[0-9]", v)) >= 2
+                and re.search(r"[a-z]", v) and re.search(r"[A-Z]", v))
+
+
+def _password_looking(v: str) -> bool:
+    if re.search(r"@@|[$<({\[]|://", v) or re.match(r"(?i)(password|passwd|changeme|example|test|your|xxx)", v):
+        return False
+    return bool(re.search(r"[A-Za-z]", v) and re.search(r"[0-9]", v)
+                and (re.search(r"[!@#%^&*+?]", v) or (re.search(r"[a-z]", v) and re.search(r"[A-Z]", v))))
+
+
+def prompt_secrets(text: str) -> List[str]:
+    """Values in ``text`` that only the name next to them marks as secret."""
+    out: List[str] = []
+    # "my api key:" with the key on the next line, or in a code block below it.
+    text = re.sub(r"[\r\t]", " ", text)
+    text = re.sub(r": *\n(?: *(?:```[a-z]*)? *\n)* *", ": ", text)
+    for p in _read_patterns(_PROMPT_FILE):
+        good = _password_looking if p.startswith("(password") else _random_looking
+        for line in text.split("\n"):
+            for m in re.finditer(p, line, re.I):
+                v = m.group(m.re.groups).rstrip(".!?:")
+                if _NOT_A_KEY.search(line[m.start():m.start(m.re.groups)]):
+                    continue
+                if good(v) and v not in out:
+                    out.append(v)
+    return out
 
 
 _MASK = "[REDACTED:secret]"

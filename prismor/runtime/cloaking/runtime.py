@@ -1143,6 +1143,22 @@ def auto_cloak_prompt_with_sanitized(prompt: str) -> Tuple[List[str], str]:
     # one does not break it up, and never inside a placeholder.
     names: List[str] = []
     existing = _read_secret_map()
+    by_value = {v.strip(): k for k, v in existing.items() if v.strip()}
+
+    def _vault(val: str) -> str:
+        name = by_value.get(val)
+        if not name:
+            name = by_value[val] = "auto_" + hashlib.sha256(val.encode("utf-8")).hexdigest()[:8]
+            _store.add_secret(name, val)
+        if name not in names:
+            names.append(name)
+        return f"@@SECRET:{name}@@"
+
+    # Private keys first and whole: any other step would take out one line of a
+    # key and leave the rest in the prompt.
+    for block in _patterns.private_key_blocks(prompt):
+        prompt = prompt.replace(block, _vault(block))
+
     for name, value in sorted(existing.items(), key=lambda item: len(item[1]), reverse=True):
         value = value.strip()
         if not is_scrubbable_secret(value) or value not in prompt:
@@ -1173,27 +1189,13 @@ def auto_cloak_prompt_with_sanitized(prompt: str) -> Tuple[List[str], str]:
         except re.error:
             continue
 
-    if not found_values:
-        return names, prompt
-
-    by_value = {v.strip(): k for k, v in existing.items() if v.strip()}
-
-    val_to_name: List[Tuple[str, str]] = []
-    for val in found_values:
-        name = by_value.get(val)
-        if not name:
-            digest = hashlib.sha256(val.encode("utf-8")).hexdigest()[:8]
-            name = f"auto_{digest}"
-            _store.add_secret(name, val)
-            by_value[val] = name
-        if name not in names:
-            names.append(name)
-        val_to_name.append((val, name))
-
-    sanitized = prompt
-    for val, name in sorted(val_to_name, key=lambda item: len(item[0]), reverse=True):
-        sanitized = sanitized.replace(val, f"@@SECRET:{name}@@")
-    return names, sanitized
+    placeholders = [(val, _vault(val)) for val in found_values]
+    for val, placeholder in sorted(placeholders, key=lambda item: len(item[0]), reverse=True):
+        prompt = prompt.replace(val, placeholder)
+    # Last, on what is left: these have no shape, only a name beside them.
+    for val in _patterns.prompt_secrets(prompt):
+        prompt = prompt.replace(val, _vault(val))
+    return names, prompt
 
 
 def auto_cloak_prompt(prompt: str) -> List[str]:
