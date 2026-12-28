@@ -564,8 +564,9 @@ dies on its own.
 - **Spend** is each priced turn's cost, kept in `proxy-spend.json` beside the
   config (hashed key ids, not keys), so a restart does not reset it. The cap is
   checked before a request, so the turn that crosses it still completes. A turn
-  from a model with no price adds nothing, and a streamed reply that is cut off
-  before its usage frame adds nothing.
+  from a model with no price adds nothing. A streamed reply that Prismor cuts off
+  for reaching a [spend budget](prismor-runtime.md#allowed-models-and-spend-budgets) is charged with an estimate;
+  one that ends early for any other reason, before its usage frame, adds nothing.
 - `mint` removes keys that expired more than a day ago. Revoking one early is
   deleting its line.
 
