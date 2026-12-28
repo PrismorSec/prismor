@@ -360,7 +360,8 @@ approve`, `prismor extensions approve` and `prismor memory approve` do the same
 for the files they accept, and stop if a file changed while you were typing.
 
 With no password set, approving refuses; set one with
-`prismor unlock --set-password`.
+`prismor unlock --set-password`. See
+[what else changes without one](pause-and-login.md#with-no-password-set).
 
 The approval covers the same agent making the same tool call with the same
 input in the same session and working directory, even when global and project

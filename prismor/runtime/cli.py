@@ -2168,6 +2168,7 @@ def _cmd_install_hooks(args: argparse.Namespace, workspace: Path, repo_root: Pat
                   "the Copilot cloud agent would run it where that path does not exist. "
                   "For a committed copy, run install-hooks --portable.")
     _note_scope_precedence(workspace, args.scope, [item["agent"] for item in results])
+    _print_no_password_notice()
     return
 
 
@@ -2519,6 +2520,7 @@ def _cmd_setup(args: argparse.Namespace, repo_root: Path, **_: Any) -> Any:
         run_non_interactive(target, scope="global", agents=det_agents)
     else:
         run_wizard(target)
+    _print_no_password_notice()
 
     backfill = getattr(args, "backfill", None)
     _offer_transcript_backfill(
@@ -7024,6 +7026,7 @@ def _print_status_overview(workspace: Path) -> None:
             _pmsg += f"  ({_pstate['reason']})"
         print(f"  {_color('Paused:', _YELLOW)}      {_color(_pmsg, _YELLOW)}")
         print(f"               {_pause.hard_note(_pstate) if _pause.lifts_floor(_pstate) else _pause.FLOOR_NOTE}")
+    _print_no_password_notice()
 
     try:
         from prismor.runtime.enterprise import proxy_route as _route
@@ -7265,6 +7268,13 @@ def _policy_test(workspace: Path, test_file: Optional[str] = None, policy_file: 
     print()
     if result["failed"]:
         raise SystemExit(1)
+
+
+def _print_no_password_notice() -> None:
+    from prismor.runtime.unlock import no_password_notice
+    notice = no_password_notice()
+    if notice:
+        print(f"  {_color('Password:', _YELLOW)}    {notice}")
 
 
 def _pause_refusal(command: str, workspace: Path, floor: bool = False,
