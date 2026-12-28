@@ -53,10 +53,16 @@ SEEN_KEEP = 24 * 3600.0
 SHELL_URL_KEEP = 7 * 24 * 3600.0
 START_GRACE = 60.0        # before "it never started" is worth telling the console
 MISSED_KEEP = 3600.0      # shorter: a session older than the switch ends, and should stop counting
+HOOK_KEEP = 1800.0        # shorter still: hooks can be removed while a session is open
 _MAX_SESSIONS = 200
 
 _OURS = re.compile(r"http://127\.0\.0\.1:\d+/_prismor/")
-_MARK = "  # set by Prismor (org proxy)"
+_MARK = "  # set by Prismor (proxy)"
+_OLD_MARK = "# set by Prismor (org proxy)"      # up to 1.95.1
+#: Agents only ``prismor proxy connect`` routes, with the host each one's own login
+#: uses: the wire format alone would send them to OpenAI or to Google's public API.
+UPSTREAMS = {"grok": "https://cli-chat-proxy.grok.com",
+             "antigravity": "https://daily-cloudcode-pa.googleapis.com"}
 # Set by the Claude desktop app, whose base URL is its own and not the user's.
 _HOST = ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "CLAUDE_CODE_DESKTOP_APP_VERSION")
 _CLOUD = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
@@ -118,6 +124,16 @@ def desired() -> Optional[bool]:
     return isinstance(block, dict) and block.get("enabled") is True
 
 
+def connected() -> Tuple[str, ...]:
+    """Agents the user connected with ``prismor proxy connect``. Theirs, not the
+    org's: turning the org switch off leaves them connected."""
+    return tuple(a for a in _read().get("connected") or [] if a in _EDIT)
+
+
+def _targets(want: Optional[bool]) -> Tuple[str, ...]:
+    return tuple(dict.fromkeys([*(AGENTS if want else ()), *connected()]))
+
+
 # ── agent configs ───────────────────────────────────────────────────────────
 
 def _hooked(agent: str) -> bool:
@@ -133,8 +149,67 @@ def _configs(agent: str) -> List[Path]:
     from prismor.runtime.agent_accounts import account_homes, default_home
     name = "settings.json" if agent == "claude" else "config.toml"
     known = [Path(p) for p in (_read().get("paths") or {}).get(agent, [])]
-    found = [h / name for h in (default_home(agent), *account_homes(agent))]
+    found = [shell_profile()] if agent == "antigravity" else [
+        h / name for h in (default_home(agent), *account_homes(agent))]
     return [p for p in dict.fromkeys([*found, *known]) if p.parent.is_dir()]
+
+
+def shell_profile() -> Path:
+    """Where the user's shell reads exports: agy takes its address from nowhere else."""
+    shell = os.path.basename(os.environ.get("SHELL") or "")
+    if shell == "zsh":
+        return Path(os.environ.get("ZDOTDIR") or Path.home()) / ".zshrc"
+    # ponytail: sh and bash only besides zsh; fish needs `set -gx` in its own file.
+    if shell == "bash" and sys.platform == "darwin":
+        return Path.home() / ".bash_profile"    # Terminal opens login shells
+    return Path.home() / ".bashrc"
+
+
+def _without_ours(text: str, key: str) -> str:
+    """``text`` minus the lines we wrote for ``key``, and minus the newline we
+    had to give a last line that had none."""
+    kept: List[str] = []
+    for ln in text.splitlines(keepends=True):
+        if not (ln.rstrip().endswith((_MARK.strip(), _OLD_MARK))
+                or re.match(r"\s*(?:export\s+)?" + key + r"\s*=\s*[\"']" + _OURS.pattern, ln)):
+            kept.append(ln)
+        elif kept and not ln.endswith("\n"):
+            kept[-1] = kept[-1].rstrip("\r\n")
+    return "".join(kept)
+
+
+def _edit_grok(text: str, url: Optional[str]) -> Tuple[str, str]:
+    """``[endpoints] cli_chat_proxy_base_url`` in ~/.grok/config.toml, which grok uses
+    with its normal login."""
+    from prismor.runtime.hooks import _toml_loads
+    key = "cli_chat_proxy_base_url"
+    clean = _without_ours(text, r"(?:endpoints\.)?" + key)
+    if url is None:
+        return clean, ""
+    config = _toml_loads(clean)
+    if key in (config.get("endpoints") or {}):
+        return clean, "custom_url"
+    line, eol = f'{key} = "{url}/v1"{_MARK}', "\r\n" if "\r\n" in text else "\n"
+    header = re.search(r"(?m)^[ \t]*\[[ \t]*endpoints[ \t]*\][^\n]*(\n?)", clean)
+    if header:
+        at = header.end()
+        out = clean[:at] + (line + eol if header[1] else eol + line) + clean[at:]
+    else:
+        out = f"endpoints.{line}{eol}{clean}"
+    _toml_loads(out)            # never leave grok a config it cannot parse
+    return out, ""
+
+
+def _edit_antigravity(text: str, url: Optional[str]) -> Tuple[str, str]:
+    """agy reads ``CLOUD_CODE_URL`` from its environment and no file, so: one export."""
+    clean = _without_ours(text, "CLOUD_CODE_URL")
+    if url is None:
+        return clean, ""
+    if re.search(r"(?m)^[^#\n]*\bCLOUD_CODE_URL=", clean):
+        return clean, "custom_url"
+    gap = "" if not clean or clean.endswith("\n") else "\n"
+    # No newline of ours after a last line that had none: _without_ours reads that back.
+    return f'{clean}{gap}export CLOUD_CODE_URL="{url}"{_MARK}{"" if gap else chr(10)}', ""
 
 
 def _edit_claude(text: str, url: Optional[str]) -> Tuple[str, str]:
@@ -175,18 +250,7 @@ def _edit_codex(text: str, url: Optional[str]) -> Tuple[str, str]:
     """Same for config.toml, edited by line so comments and layout survive."""
     from prismor.runtime.hooks import _toml_loads
     eol = "\r\n" if "\r\n" in text else "\n"
-
-    def ours(line: str) -> bool:
-        return line.rstrip().endswith(_MARK.strip()) or bool(
-            re.match(r"\s*openai_base_url\s*=\s*[\"']" + _OURS.pattern, line))
-    kept: List[str] = []
-    for ln in text.splitlines(keepends=True):
-        if not ours(ln):
-            kept.append(ln)
-        elif kept and not ln.endswith("\n"):
-            # Ours went in after a last line that had no newline (see below).
-            kept[-1] = kept[-1].rstrip("\r\n")
-    clean = "".join(kept)
+    clean = _without_ours(text, "openai_base_url")
     config = _toml_loads(clean)
     why = ""
     if url is not None:
@@ -223,15 +287,18 @@ def _edit_codex(text: str, url: Optional[str]) -> Tuple[str, str]:
     return out, ""
 
 
-_EDIT = {"claude": _edit_claude, "codex": _edit_codex}
+_EDIT = {"claude": _edit_claude, "codex": _edit_codex,
+         "grok": _edit_grok, "antigravity": _edit_antigravity}
 
 
-def set_routes(port: Optional[int], agents: Tuple[str, ...] = AGENTS) -> Dict[str, List[str]]:
+def set_routes(port: Optional[int], agents: Optional[Tuple[str, ...]] = None) -> Dict[str, List[str]]:
     """Point each agent's config folders at ``port``, or take ours out (None).
     Returns per agent the reasons a folder is not routed ("" for one that is)."""
     out: Dict[str, List[str]] = {}
-    for agent in agents:
-        hooked = port is not None and _hooked(agent)
+    mine = connected()
+    for agent in (tuple(_EDIT) if port is None else AGENTS) if agents is None else agents:
+        # `prismor proxy connect` starts the proxy at login, so it needs no hook.
+        hooked = port is not None and (agent in mine or _hooked(agent))
         # settings.json outranks the shell, so ours would replace a gateway
         # exported there and send its login to the provider.
         gateway = agent == "claude" and bool(_read().get("shell_url"))
@@ -322,6 +389,11 @@ def _inside_warp() -> bool:
     return bool(extra) and Path(extra).parent == _identity.prismor_home() / "warp"
 
 
+def _code() -> str:
+    return (f"import sys\nsys.path[:] = {[p for p in sys.path if p]!r}\n"
+            "from prismor.runtime.enterprise.proxy_route import serve\nserve()\n")
+
+
 def _spawn() -> bool:
     """Start the proxy in the background, one start per ``SPAWN_WINDOW``."""
     if _inside_warp():
@@ -337,13 +409,11 @@ def _spawn() -> bool:
     # Not the agent's own session or base URL: this process outlives it.
     env = {k: v for k, v in os.environ.items() if k not in (
         "ANTHROPIC_BASE_URL", "PRISMOR_AGENT_KEY", "PRISMOR_SESSION_ID", "PRISMOR_WORKSPACE_SCOPE")}
-    code = (f"import sys; sys.path[:] = {[p for p in sys.path if p]!r}; "
-            "from prismor.runtime.enterprise.proxy_route import serve; serve()")
     extra: Dict[str, Any] = ({"creationflags": 0x00000008 | 0x00000200}    # DETACHED_PROCESS, NEW_PROCESS_GROUP
                              if os.name == "nt" else {"start_new_session": True})
     log = os.open(_file().with_suffix(".log"), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
     try:
-        subprocess.Popen([sys.executable, "-I", "-c", code], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+        subprocess.Popen([sys.executable, "-I", "-c", _code()], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                          close_fds=True, cwd=str(_identity.prismor_home()), env=env, **extra)
     finally:
         os.close(log)
@@ -363,7 +433,9 @@ def reconcile(session_id: str = "") -> None:
     """Bring this device to what the org policy says. Called by hooks."""
     want = desired()
     state = _read()
-    if not want:
+    if want is False and connected():
+        _org_off(state)
+    if not _targets(want):
         if not state:
             return                      # never routed: the common case
         if want is False:
@@ -383,11 +455,19 @@ def reconcile(session_id: str = "") -> None:
         # Already routed (a reboot, a crash): the model call after this hook needs it.
         up = _wait(_budget())
         if not up:
-            sys.stderr.write("[prismor] your organization sends this agent's model traffic through the Prismor "
+            sys.stderr.write("[prismor] this agent's model traffic goes through the Prismor "
                              f"proxy, and it is not running yet. Log: {_file().with_suffix('.log')}\n")
     if up:
-        _apply()
+        _apply(want)
     _note_change()
+
+
+def _org_off(state: Dict[str, Any]) -> None:
+    """Take out what the org routed and the user did not connect."""
+    paths = state.get("paths") or {}
+    rest = tuple(a for a in AGENTS if a not in connected() and paths.get(a))
+    if rest:
+        set_routes(None, rest)
 
 
 def _turn_off(state: Dict[str, Any]) -> None:
@@ -416,8 +496,10 @@ def _budget() -> float:
     return 5.0 if left is None else max(0.0, min(5.0, left - 3.0))
 
 
-def _apply() -> None:
-    reasons = set_routes(int(_read()["port"]))
+def _apply(want: Optional[bool] = True) -> None:
+    reasons = set_routes(int(_read()["port"]), _targets(want))
+    if want is None:    # the org's part is unknown: keep what is known of it
+        reasons = {**(_read().get("reasons") or {}), **reasons}
     if not _read().get("on") or _read().get("reasons") != reasons:
         _update(on=True, reasons=reasons)
 
@@ -428,18 +510,29 @@ def on_hook(agent: str, event: str, session_id: str) -> None:
         if agent == "claude" and desired():
             _note_shell_url()
         reconcile(session_id)
+        _note_hook(agent, session_id)
         return
     if agent not in AGENTS or event != "PreToolUse" or not _file().exists():
         return
     state = _read()
     if not state.get("on"):
         return
+    _note_hook(agent, session_id)
     if not _open(state.get("port")):
         reconcile(session_id)     # the turn's next model call needs it
     if session_id and session_id not in (_read(".seen").get(agent) or {}):
         missed = _read(".missed").get(agent) or {}
         if time.time() - float(missed.get(session_id) or 0) > 600:
             _update(".missed", **{agent: _recent({**missed, session_id: time.time()})})
+
+
+def _note_hook(agent: str, session_id: str) -> None:
+    """Tell the proxy that hooks record this session, so that it does not as well."""
+    if agent not in AGENTS or not session_id or not _file().exists():
+        return
+    known = _read(".hooked").get(agent) or {}
+    if time.time() - float(known.get(session_id) or 0) > 600:
+        _update(".hooked", **{agent: _recent({**known, session_id: time.time()}, HOOK_KEEP)})
 
 
 def _recent(sessions: Dict[str, float], keep: float = SEEN_KEEP) -> Dict[str, float]:
@@ -450,13 +543,16 @@ def _recent(sessions: Dict[str, float], keep: float = SEEN_KEEP) -> Dict[str, fl
 
 # ── what the console sees ───────────────────────────────────────────────────
 
-def status() -> Optional[Dict[str, Any]]:
+def status(every: bool = False) -> Optional[Dict[str, Any]]:
     """``{"up": bool, "agents": {name: state}}`` while routing is on, else None.
 
     Per agent: ``routed`` its sessions go through the proxy (last 24 h),
     ``partial`` some also went around it (last hour), ``bypassed`` they all did,
     ``waiting`` configured but no session yet, ``not_started`` the proxy never came up so nothing was
-    changed, else why it is not configured."""
+    changed, else why it is not configured.
+
+    ``every`` adds the agents only the user can connect. The console does not know
+    those, so it is not sent them."""
     state = _read()
     if not state.get("on"):
         if not state.get("wanted") or time.time() - float(state["wanted"]) < START_GRACE:
@@ -465,6 +561,8 @@ def status() -> Optional[Dict[str, Any]]:
     seen, missed = _read(".seen"), _read(".missed")
     agents: Dict[str, str] = {}
     for agent, reasons in (state.get("reasons") or {}).items():
+        if agent not in AGENTS and not every:
+            continue
         served = _recent(seen.get(agent) or {})
         around = [s for s in _recent(missed.get(agent) or {}, MISSED_KEEP) if s not in served]
         blocked = [r for r in reasons if r]
@@ -472,7 +570,7 @@ def status() -> Optional[Dict[str, Any]]:
                          else blocked[0] if len(blocked) == len(reasons)
                          else "partial" if blocked
                          else "routed" if served else "waiting")
-    return {"up": healthy(state), "agents": agents}
+    return {"up": healthy(state), "agents": agents} if agents or every else None
 
 
 def _note_change() -> None:
@@ -496,11 +594,13 @@ class _Service:
         self.last = time.monotonic()
         self.lock = threading.Lock()
         self.seen: Dict[str, Dict[str, float]] = {
-            a: dict(_read(".seen").get(a) or {}) for a in AGENTS}
+            a: dict(_read(".seen").get(a) or {}) for a in _EDIT}
 
     def route(self, handler: Any) -> bool:
         """``ProxyHandler.route``: strip our prefix and note whose call it is."""
         from prismor.runtime.proxy import client_session_of, generation_route
+        handler.route_upstream = ""     # one connection carries many requests
+        handler.hooks_record = False
         if not handler.path.startswith(PREFIX):
             self.last = time.monotonic()
             return False
@@ -511,9 +611,14 @@ class _Service:
             return True
         self.last = time.monotonic()
         handler.path = "/" + rest
-        if name in AGENTS and generation_route(handler.path):
-            sid = client_session_of(handler.headers)
+        if name in UPSTREAMS:
+            handler.route_upstream = name
+        if name in _EDIT and generation_route(handler.path):
+            sid = client_session_of(handler.headers) or ("-" if name in UPSTREAMS else "")
             now = time.time()
+            # ponytail: only agents that send the id their hooks log under. Grok and
+            # Antigravity do not, so with hooks they are still recorded twice.
+            handler.hooks_record = sid in _recent(_read(".hooked").get(name) or {}, HOOK_KEEP)
             with self.lock:
                 # Saved before the reply, so the hook for the first tool call sees it.
                 if sid and now - self.seen[name].get(sid, 0) > 600:
@@ -548,8 +653,10 @@ def _tick(service: _Service, stamp: Optional[int], gone: int) -> Tuple[bool, int
     from prismor.runtime.enterprise import remote_policy
     remote_policy.check_and_refresh()
     want = desired()
-    if want:
-        _apply()
+    if want is False and connected():
+        _org_off(_read())
+    if _targets(want):
+        _apply(want)
     elif want is False:
         _turn_off(_read())
         if idle > DRAIN_IDLE:
@@ -579,6 +686,8 @@ def serve() -> None:
             return
         port = 0                    # another program has it: any free one
     server = build_proxy_server("127.0.0.1", port, config_path=_file(".upstreams"))[0]
+    for name, base in UPSTREAMS.items():
+        ProxyHandler.config.upstreams.setdefault(name, {"base_url": base})
     _update(port=server.server_address[1], token=token, pid=os.getpid())
     stamp, stop = _code_stamp(), threading.Event()
 
@@ -606,6 +715,6 @@ def serve() -> None:
     finally:
         server.server_close()
         shutdown_proxy()
-    if _code_stamp() not in (None, stamp) and desired():
+    if _code_stamp() not in (None, stamp) and _targets(desired()):
         _update(spawned_at=0)
         _spawn()

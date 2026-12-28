@@ -32,6 +32,41 @@ from google.genai import types
 client = genai.Client(http_options=types.HttpOptions(base_url="http://127.0.0.1:7080"))
 ```
 
+### Keep an agent connected: `prismor proxy connect`
+
+```bash
+prismor proxy connect claude     # or codex, grok, antigravity, all
+prismor proxy status
+prismor proxy disconnect claude
+```
+
+`connect` starts the proxy in the background and at every login, then points the agent
+at it in the agent's own settings. Logins stay as they are, subscriptions included.
+`disconnect` takes out only what Prismor wrote.
+
+| Agent | What `connect` changes |
+|---|---|
+| Claude Code | `env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json` |
+| Codex | `openai_base_url` in `~/.codex/config.toml` |
+| Grok Build | `endpoints.cli_chat_proxy_base_url` in `~/.grok/config.toml`. For the normal login; an `XAI_API_KEY` goes around it. Not yet run with a real login |
+| Antigravity CLI | `export CLOUD_CODE_URL=...` in your shell profile (zsh or bash), so open a new terminal. For a personal Google login |
+
+- The connected proxy masks secrets and logs. It does not block tool calls; the agent's
+  hooks do (`prismor install-hooks --agent <agent> --scope global`).
+- With Prismor's hooks on too, Claude Code and Codex sessions are checked and recorded once,
+  by the hooks. The proxy still masks them, applies your organization's blocks to the whole
+  request, and records what a hook cannot see, such as a tool the provider runs. Grok Build
+  and Antigravity do not say which session a request belongs to, so those show up twice.
+- An agent that already has its own model address, or uses a cloud provider, is left alone.
+- If the proxy is stopped, a connected agent cannot reach its model.
+- Claude Code turns off `/remote-control` and claude.ai connectors. Sessions in the Claude
+  desktop app use the app's own address and go around the proxy.
+- The start at login needs macOS, or Linux with systemd. Elsewhere, run `connect` again
+  after a restart. `--no-service` skips it.
+- An agent cannot run `disconnect` itself where Prismor's hooks block.
+- Any other agent: `prismor proxy -- <agent>`, below. Cursor and Kiro use a protocol the
+  proxy cannot read; use hooks for those.
+
 ### Without a base URL: `prismor proxy -- <agent>`
 
 Claude Code turns off `/remote-control` and claude.ai connectors when

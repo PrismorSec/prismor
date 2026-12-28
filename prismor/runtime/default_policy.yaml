@@ -1876,10 +1876,10 @@ rules:
       # `$PRISMOR_HOME`, any path under a directory called Prismor, and any
       # `git checkout -b feat/...-setup` run from one. Replaying 30 days of
       # real transcripts turned up 1057 such matches against ~30 genuine ones.
-      - '(^|[;&|{`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?(?:[ \t]+--workspace(?:=|[ \t]+)\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '(^|[;&|{`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?(?:[ \t]+--workspace(?:=|[ \t]+)\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|proxy[ \t]+disconnect|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       # eval and ssh ProxyCommand run prismor without it sitting at a
       # statement boundary the anchor above can see.
-      - '\beval\s+[''"]?\s*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|setup|install-hooks|workspace|logout|sandbox[ \t]+off)\b'
+      - '\beval\s+[''"]?\s*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|proxy[ \t]+disconnect|setup|install-hooks|workspace|logout|sandbox[ \t]+off)\b'
       - '\bProxyCommand\b[^\n]*\b(prismor|immunity)(@\S+)?[ \t]+(allow|pause|pause-hard|resume|uninstall|uninstall-hooks|unlock|lock|sandbox[ \t]+off)\b'
       - '(^|[;&|`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+policy[ \t]+(edit|set|write|init|pack[ \t]+(?:add|update|remove))\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       - '(^|[;&|`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+egress[ \t]+(allow|deny|rm|mode|default|enable|disable)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'

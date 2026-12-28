@@ -1542,6 +1542,9 @@ class Screen:
         # session id -> the directory its agent works in (agent_cwd). Used only
         # to find the scripts a command runs, and only when client_cwd is on.
         self._cwd_of: Dict[str, str] = {}
+        #: Sessions the agent's own hooks check and record. In observe the proxy
+        #: masks these and leaves the rest to the hooks: see :meth:`evaluate`.
+        self.hooked: set = set()
         # Set by build_proxy_server for a loopback proxy on its own neutral
         # workspace: there `bash deploy.sh` names no file unless it is looked
         # for where the agent is. A path a remote client claims never drives
@@ -1881,10 +1884,28 @@ class Screen:
         return. The real fix is an incremental snapshot in runtime.py; this
         keeps the blast radius to one file until that lands.
         """
+        sid = str(event.get("session_id") or self.session_id)
+        meta = event.get("metadata") or {}
+        # What the provider runs or is handed never reaches a hook: recorded as ever.
+        hooked = (sid in self.hooked and self.mode != "enforce" and not meta.get("provider_side")
+                  and event.get("type") != "skill_manifest")
+        if hooked and event.get("type") != "prompt":
+            return None
         try:
             from prismor.runtime.principal import resolve_subject
             from prismor.runtime.runtime import evaluate_tool_call, judged_ahead
-            sid = str(event.get("session_id") or self.session_id)
+            if hooked:
+                # Decided here too, since an org's block must hold on the whole
+                # request. Written down only when it does block.
+                with judged_ahead(self._policy(), event, agent_name=self.agent_name or PROXY_AGENT,
+                                  session_id=sid), self._lock:
+                    decision = evaluate_tool_call(
+                        event=json.loads(json.dumps(event)), workspace=self.workspace, agent=PROXY_AGENT,
+                        mode=self.mode, session_id=sid, agent_name=self.agent_name,
+                        subject=resolve_subject(subject), persist=False, record=False,
+                        rate_accounting=False, register_agent=False, **extra)
+                if self.blocking(decision) is None:
+                    return None
             with judged_ahead(self._policy(), event, agent_name=self.agent_name or PROXY_AGENT,
                               session_id=sid), self._lock:
                 session_seq = self._persist(event)
@@ -2897,6 +2918,8 @@ class StreamScreen:
         if not self._usage or getattr(self, "_metered", False):
             return
         self._metered = True
+        if self.session_id in self.screen.hooked:
+            return      # the hooks count it from the agent's own transcript
         try:
             import uuid
             from prismor.runtime.token_usage import record_llm_usage
@@ -3920,6 +3943,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
     #: the host the agent called (chatgpt.com, cloudcode-pa…), not the
     #: provider default. Without the token the header is ignored.
     warp_token: str = ""
+    #: The upstream ``route`` named for this request, for an agent whose login only
+    #: works on its own host.
+    route_upstream: str = ""
+    #: ``route`` saw this agent's own hooks run for this session: see Screen.hooked.
+    hooks_record: bool = False
     #: Set by enterprise/proxy_route.py on the proxy an org policy started: takes
     #: this handler, returns True once it has answered the request itself.
     route: Optional[Callable[[Any], bool]] = None
@@ -4301,7 +4329,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if body is not None and isinstance(self._key_meta.get("body"), dict):
             raw_body = json.dumps(apply_body_rules(body, self._key_meta["body"])).encode()
 
-        name = upstream_override or self._warp_upstream() or (
+        name = upstream_override or self._warp_upstream() or self.route_upstream or (
             "ollama" if ollama else "chatgpt" if chatgpt else provider)
         try:
             chain = self.config.chain(name)
@@ -4471,6 +4499,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # Resolved once per request and reused for the tool calls the response
         # proposes, so a turn's prompt and its consequences share a session.
         self._session_id = self.screen.session_for(body, declared, client)
+        (self.screen.hooked.add if self.hooks_record else self.screen.hooked.discard)(self._session_id)
         self._thread = self._thread_of(body, client)
         if provider != "a2a":
             self.screen.screen_content(provider, model, body, subject, self._session_id,
@@ -5463,7 +5492,7 @@ def _meter(screen: Screen, body: Dict[str, Any], model: str, session_id: str = "
                  "completion_tokens": body.get("eval_count") or 0}
     if isinstance(usage, dict) and "inputTokens" in usage:
         usage = _converse_usage(usage)
-    if not isinstance(usage, dict):
+    if not isinstance(usage, dict) or (session_id or screen.session_id) in screen.hooked:
         return
     try:
         import uuid

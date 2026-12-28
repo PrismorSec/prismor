@@ -1182,7 +1182,8 @@ def uninstall_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str)
                 config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         if scope != "project" and current_agent in ("claude", "codex"):
             from prismor.runtime.enterprise import proxy_route
-            if not proxy_route._hooked(current_agent):  # no hook left to restart the proxy
+            # No hook left to restart the proxy, unless the user connected it: that starts at login.
+            if not proxy_route._hooked(current_agent) and current_agent not in proxy_route.connected():
                 proxy_route.set_routes(None, (current_agent,))
         account_errors: List[str] = []
         if scope not in ("project", "system") and current_agent in _ACCOUNT_FILES:

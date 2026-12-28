@@ -521,6 +521,9 @@ def _cmd_proxy(args: argparse.Namespace, **_: Any) -> Any:
     warp_cmd = [a for a in (getattr(args, "warp_command", None) or [])]
     if warp_cmd and warp_cmd[0] == "mint":
         return _cmd_proxy_mint(args, warp_cmd[1:])
+    if warp_cmd and warp_cmd[0] in ("connect", "disconnect", "status"):
+        from prismor.runtime.proxy_connect import main as _connect
+        sys.exit(_connect(warp_cmd))
     if warp_cmd and warp_cmd[0] == "--":
         warp_cmd = warp_cmd[1:]
     if warp_cmd:
@@ -4098,7 +4101,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Optional: `-- <agent> [args...]` runs the agent behind the proxy "
                           "with no base URL (HTTPS_PROXY + a local CA trusted by that agent only), "
                           "so Claude Code keeps /remote-control and connectors. Needs openssl. Or "
-                          "`mint --task ID [--ttl 2h] [--max-usd 10]`: print a key that works for one task")
+                          "`mint --task ID [--ttl 2h] [--max-usd 10]`: print a key that works for one task. "
+                          "Or `connect <agent>...|all`, `disconnect <agent>...|all`, `status`: keep Claude Code, "
+                          "Codex, Grok Build or Antigravity on the proxy")
 
     # ── elevenlabs: route ElevenLabs voice agents through the proxy ──────
     _elp = subparsers.add_parser(
@@ -7030,12 +7035,12 @@ def _print_status_overview(workspace: Path) -> None:
 
     try:
         from prismor.runtime.enterprise import proxy_route as _route
-        _routing = _route.status()
+        _routing = _route.status(every=True)
     except Exception:
         _routing = None
     if _routing is not None:
         _up = "running" if _routing["up"] else _color("not running", _RED)
-        print(f"  Org proxy:   {_up}  ({', '.join(f'{a}: {v}' for a, v in _routing['agents'].items()) or 'no agents'})")
+        print(f"  Proxy:       {_up}  ({', '.join(f'{a}: {v}' for a, v in _routing['agents'].items()) or 'no agents'})")
 
     # Cloaking — lazy import so the cloaking subsystem stays optional
     cloak_state = "unknown"
