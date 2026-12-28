@@ -249,6 +249,8 @@ _COPY_VALUE_FLAGS = {
         r"log-file|rsync-path|out-format|bwlimit|port|temp-dir|backup-dir|suffix|chmod|chown|timeout|partial-dir|"
         r"link-dest|copy-dest|compare-dest|max-size|min-size|block-size|address|info|debug|usermap|groupmap))$"),
 }
+# `-d@file`, also behind curl flags that take no value: `-sd@file`, `-4Ff=@file`.
+_CURL_ATTACHED = re.compile(r"^-[0-46#:aBfgGiIjJklLMnNOpqRsSvZ]*[dF]\S*@")
 _OBJECT_STORES = {"aws": "s3", "gsutil": "", "gcloud": "storage", "rclone": "", "azcopy": "", "s3cmd": "", "s5cmd": ""}
 _NET_SINKS = frozenset({"curl", "wget", "nc", "ncat", "netcat", "socat", "telnet", "ftp", "ssh"})
 _REQUESTS = frozenset({"curl", "wget", "xh", "xhs", "http", "https", "nc", "ncat", "netcat"})
@@ -287,7 +289,7 @@ def _sent_files(stage: Stage) -> List[str]:
                 files.append(word)
             elif before.startswith("-") and not before.startswith(("-H", "-K")) and "@" in word:
                 files.append(word.rsplit("@", 1)[-1].split(";", 1)[0])
-            elif "=@" in word or re.match(r"^-[dF]\S*@", word):
+            elif "=@" in word or _CURL_ATTACHED.match(word):
                 files.append(word.rsplit("@", 1)[-1].split(";", 1)[0])
             before = word
         return files
