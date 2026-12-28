@@ -40,6 +40,20 @@ def running(home, monkeypatch):
     return home
 
 
+def _own_port():
+    """A free port for a real proxy. On the default one, tests running side by side
+    wait 5 s for each other and can miss connect's 20 s start limit."""
+    import socket
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        pr._update(port=sock.getsockname()[1])
+
+
+def _log():
+    path = pr._file().with_suffix(".log")
+    return path.read_text() if path.exists() else "no log"
+
+
 def _claude(home):
     path = home / ".claude/settings.json"
     return (json.loads(path.read_text()).get("env") or {}).get("ANTHROPIC_BASE_URL") if path.exists() else None
@@ -166,7 +180,8 @@ def test_the_login_service_comes_and_goes(home, monkeypatch, platform):
 def test_the_service_edits_the_same_files_as_the_command(home):
     """It starts with none of the shell's environment but what the service file names."""
     (home / ".bashrc").write_text("# mine\n")
-    pr._update(connected=["grok", "antigravity"], port=0)
+    pr._update(connected=["grok", "antigravity"])
+    _own_port()
     script = home / "service.py"
     script.write_text(pr._code())
     service = subprocess.Popen([sys.executable, "-I", str(script)], cwd="/",
@@ -226,7 +241,8 @@ def test_each_agent_reaches_its_own_host(home, capsys):
         upstreams[name] = {"base_url": f"http://127.0.0.1:{srv.server_address[1]}"}
     pr._file(".upstreams").write_text(json.dumps({"upstreams": upstreams}))
     try:
-        assert pc.main(["connect", "grok", "agy", "--no-service"]) == 0
+        _own_port()
+        assert pc.main(["connect", "grok", "agy", "--no-service"]) == 0, _log()
         base = f"http://127.0.0.1:{pr._read()['port']}/_prismor/"
         for path in ("grok/v1/responses", "antigravity/v1internal:generateContent",
                      "antigravity/v1internal:loadCodeAssist", "codex/v1/responses"):
@@ -271,7 +287,8 @@ def test_a_session_the_hooks_record_is_not_recorded_twice(home):
     pr._file(".upstreams").write_text(json.dumps(
         {"upstreams": {"openai": {"base_url": f"http://127.0.0.1:{srv.server_address[1]}"}}}))
     try:
-        assert pc.main(["connect", "codex", "--no-service"]) == 0
+        _own_port()
+        assert pc.main(["connect", "codex", "--no-service"]) == 0, _log()
         pr.on_hook("codex", "UserPromptSubmit", "with-hooks")
         for sid in ("with-hooks", "without"):
             body = {"model": "m", "input": [
