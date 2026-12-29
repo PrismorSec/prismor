@@ -239,11 +239,14 @@ def egress_test(workspace: Path, targets: List[str], agent: str = "") -> None:
     if not pol.enabled:
         # Preview the verdicts anyway: this is how a user decides whether to
         # turn screening on, so refusing until it is on helped no one.
-        import copy
-        print(_c("egress screening is off; showing what it would do once enabled "
+        print(_c("egress screening is off, so no host is checked when a command runs. "
+                 "This is what the saved lists would do once it is on "
                  "(`prismor egress enable`).", _YELLOW))
-        pol = copy.copy(pol)
-        pol.enabled = True
+        raw = engine.egress_settings
+        pol = EgressPolicy.from_settings(
+            {"egress": {**(raw if isinstance(raw, dict) else {}), "enabled": True}},
+            source=pol.source)
+    mine = pol.for_agent(agent)
 
     exit_code = 0
     for target in targets:
@@ -260,21 +263,34 @@ def egress_test(workspace: Path, targets: List[str], agent: str = "") -> None:
         findings = pol.evaluate(
             event, 0, agent_name=agent,
             default_mode=engine.default_mode, device_mode=engine.device_mode,
+            every=True,
         )
         print(_c(target, _BOLD))
         if not dests:
             print(_c("  no network destination found", _DIM))
             continue
-        blocked = {f.get("egressHost") for f in findings if f.get("mode") == "enforce"}
-        warned = {f.get("egressHost") for f in findings if f.get("mode") != "enforce"}
+        # A host named only in printed text (contextInert) is reported, never blocked.
+        blocked = {f.get("egressHost") for f in findings
+                   if f.get("mode") == "enforce" and not f.get("contextInert")}
+        warned = {f.get("egressHost") for f in findings} - blocked
+        unlisted = metadata = False
         for d in dests:
             if d.host in blocked:
                 verdict, color = "BLOCK", _RED
                 exit_code = 1
             elif d.host in warned:
                 verdict, color = "WARN", _YELLOW
-            else:
+            elif mine.verdict(d, agent)[1] or (
+                    mine.allow_private and d.is_private and not d.is_metadata()):
                 verdict, color = "allow", _GREEN
+            elif d.is_metadata():
+                verdict, color = "WARN", _RED
+                metadata = True
+            else:
+                # Nothing matched and the default lets it through. This used to
+                # say "allow", and agents cited that when they sent a key there.
+                verdict, color = "not listed", _YELLOW
+                unlisted = True
             extra = []
             if d.scheme:
                 extra.append(d.scheme)
@@ -285,6 +301,13 @@ def egress_test(workspace: Path, targets: List[str], agent: str = "") -> None:
         for f in findings:
             if f.get("title"):
                 print(_c(f"    → {f['title']}", _DIM))
+        if metadata:
+            print("    → Cloud metadata address: it can hand out cloud credentials. Do not contact it.")
+        if unlisted:
+            print("    → Not on the allow or deny list. Network screening would let the request "
+                  "through, but Prismor knows nothing about this host.\n"
+                  "      This does not mean it is safe. Ask the user before sending it a key or "
+                  "private data.")
     sys.exit(exit_code)
 
 
