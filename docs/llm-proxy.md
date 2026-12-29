@@ -285,6 +285,26 @@ the parts — the message the person typed, and the system prompt the workflow
 wrapped around it — because a reader wants the sentence they wrote, not their
 sentence welded to a workflow's instructions.
 
+## One key, many users
+
+An app that serves many people through one agent key names the person each
+request is for:
+
+```
+X-Prismor-Subject: user:<your id for them>
+```
+
+Findings, spend limits and token usage are then recorded for that user, a user
+suspended in the console is refused (in enforce mode), and two users who open with the same words get separate sessions. With
+full capture off, a request that trips no rule still sends its token usage,
+which carries the user, time and model but no text.
+
+The id is **asserted**: Prismor believes your app (see
+[verified identity](identity-verification.md)). Send an opaque id rather than an
+email address. The header is not passed on to the model provider. It is ignored
+where something stronger already names the user: a virtual key with a `subject`,
+`PRISMOR_SUBJECT`, or an enrolled device.
+
 ## Streaming
 
 Refusing after the client has already read the bytes is not enforcement. Text
