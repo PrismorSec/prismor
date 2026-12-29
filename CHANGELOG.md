@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Added
+- **The console can tell when it holds only part of a session.** Calls made in a personal folder are not uploaded, so a session that moved between one and an org repo looked complete, and could read "0 blocked" when calls were blocked. Such a session now sends one marker with its id, the agent and the time. It does not name the folder or say why or how much was left out. A session that stays in personal folders still sends nothing. See [what leaves the box](docs/connecting-to-the-platform.md#3-redacted-telemetry-what-leaves-the-box).
+
 ## [1.96.0] — 2026-12-29
 
 ### Added

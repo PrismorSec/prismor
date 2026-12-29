@@ -1185,8 +1185,9 @@ def _cmd_workspace(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         why = {"opt_out": "you marked it personal", "personal": "not an org-claimed repo",
                "env_opt_out": "PRISMOR_WORKSPACE_SCOPE opts this process out"}.get(reason, reason)
         print(f"  scope:      personal / local-only — {why}")
-        print("  → Local protection is active, but NOTHING is reported to your org")
+        print("  → Local protection is active, but what you do here is not reported to your org")
         print("    and no org policy applies. Use `prismor workspace managed` to opt in.")
+        print("    A session that also works in an org repo is marked as partial on the console.")
     pats = _scope.org_managed_patterns()
     if pats:
         print(f"  org claims: {', '.join(pats)}")
