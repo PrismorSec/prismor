@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.96.0] — 2026-12-29
+
 ### Added
 - **The LLM proxy can tell your app's users apart.** Send `X-Prismor-Subject: user:<id>` with a request and its findings, budgets and token usage are recorded for that user. Two users who open with the same words no longer share a session. The header is not passed on to the model provider. It is ignored where a virtual key, `PRISMOR_SUBJECT` or an enrolled device already says who the user is. See [One key, many users](docs/llm-proxy.md#one-key-many-users).
 - **The session page can show only the prompts, newest first.** The latest turn is now at the top, a Prompts filter lists what was asked, and "Collapse all" is now "Collapse to prompts".
