@@ -2449,6 +2449,8 @@ class PolicyEngine:
         # Full egress policy (settings.egress), falling back to the legacy list
         # with its historic warn-only semantics when only that is set.
         self.egress = EgressPolicy.from_settings(settings, source=self._egress_source)
+        # `prismor egress test` previews these while screening is off.
+        self.egress_settings = settings.get("egress")
         for _egress_err in self.egress.errors:
             sys.stderr.write(f"[prismor] egress policy: {_egress_err}\n")
         # Data boundary (settings.data_boundary): sensitive datum × destination
