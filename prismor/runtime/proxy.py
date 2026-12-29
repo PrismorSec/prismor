@@ -330,9 +330,11 @@ _STRIP_REQUEST_HEADERS = frozenset({
     "accept-encoding",  # we do not decompress, so do not let the upstream compress
     "origin",  # a browser's Origin is the proxy's business, not the provider's
     "x-prismor-warp", "x-prismor-warp-origin",  # warp.py -> proxy only
+    "x-prismor-subject",  # who the end user is: ours to record, not the provider's
 })
 # Request body cap. Generous: multimodal turns carry base64 images and PDFs.
 MAX_BODY_BYTES = 32 * 1024 * 1024
+MAX_SUBJECT = 200  # the console's limit for a subject id
 _STRIP_RESPONSE_HEADERS = frozenset({
     "connection", "keep-alive", "transfer-encoding", "content-encoding",
     "content-length", "upgrade",
@@ -1686,7 +1688,7 @@ class Screen:
     # -- events ----------------------------------------------------------
 
     def session_for(self, body: Dict[str, Any], explicit: str = "",
-                    client: str = "") -> str:
+                    client: str = "", subject: Optional[str] = None) -> str:
         """The session this request belongs to.
 
         An explicit ``X-Prismor-Session`` header wins -- a caller that knows
@@ -1695,23 +1697,25 @@ class Screen:
         sends it on the main thread, every subagent and every side query, so
         they share one session instead of one each. Otherwise the conversation
         is recognised from its opening exchange, so a chatbot's turns land in
-        one session and two chats do not merge into the proxy's lifetime.
+        one session and two chats do not merge into the proxy's lifetime. Two
+        users who open with the same words are two conversations.
         """
-        sid = self._session_for(body, explicit, client)
+        sid = self._session_for(body, explicit, client, subject)
         if self.client_cwd:
             cwd = agent_cwd(body)
             if cwd:
                 self._cwd_of[sid] = cwd
         return sid
 
-    def _session_for(self, body: Dict[str, Any], explicit: str, client: str) -> str:
+    def _session_for(self, body: Dict[str, Any], explicit: str, client: str,
+                     subject: Optional[str] = None) -> str:
         if explicit or client:
             token = re.sub(r"[^A-Za-z0-9_.:-]", "-", explicit or client)[:64]
             sid = f"{self.session_id}-{token}"
             if client and not explicit:
                 self._client_of[sid] = client
             return sid
-        key = conversation_key(body)
+        key = conversation_key(body, salt=f"{subject}\x00" if subject else "")
         if not key:
             return self.session_id
         with self._lock:
@@ -2003,12 +2007,12 @@ class Screen:
         blocking = getattr(decision, "blocking", None) if decision is not None else None
         if blocking is None and self.mode == "enforce" and decision is not None:
             # The LLM request is a "prompt" event, never pre-action, so the
-            # runtime does not block it; a model or spend finding still must,
-            # before the request reaches the provider.
+            # runtime does not block it; a model or spend finding, or a
+            # suspended user, still must, before the request reaches the provider.
             from prismor.runtime.contract import strongest
             return strongest([
                 f for f in (getattr(decision, "findings", None) or [])
-                if f.get("category") == "spend_limit"
+                if (f.get("category") == "spend_limit" or f.get("suspended"))
                 and str(f.get("mode", "observe")).lower() == "enforce"])
         if blocking is None or self.mode == "enforce":
             return blocking
@@ -4115,6 +4119,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
             subject.task = task
         return subject, meta.get("upstream"), None
 
+    def _asserted_subject(self) -> Optional[str]:
+        """The end user named in ``X-Prismor-Subject``, as eval-server reads it.
+
+        For an app serving many people through one agent key. Only when nothing
+        stronger says who this is: on an enrolled device, or with
+        ``PRISMOR_SUBJECT`` set, a header must not let a suspended user pass as
+        someone else.
+        """
+        claimed = (self.headers.get("x-prismor-subject") or "").strip()[:MAX_SUBJECT]
+        if not claimed:
+            return None
+        from prismor.runtime.principal import resolve_subject
+        return None if resolve_subject().is_identified else claimed
+
     def _chatgpt_login(self) -> bool:
         """Codex on a ChatGPT login: same calls, another host.
 
@@ -4159,6 +4177,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._refuse(provider, f"Blocked by Prismor: {auth_error}",
                          status=429 if "budget" in auth_error else 401)
             return
+        subject = subject or self._asserted_subject()
         # A2A: the calling agent (the key's `agent`, else this proxy's agent
         # name) and the agent it calls (the upstream), for agent_connections.
         self._a2a_from = (str(self._key_meta.get("agent") or "")
@@ -4373,7 +4392,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # Before the split: what is removed here must be missing from the copy
         # that is already on its way to the provider.
         self.screen.screen_content(
-            provider, model, body, subject, self.screen.session_for(body, declared, client),
+            provider, model, body, subject, self.screen.session_for(body, declared, client, subject),
             self._thread_of(body, client), coding_agent=bool(client))
         unmasked = json.loads(json.dumps(body))      # policy judges what the client sent
 
@@ -4390,7 +4409,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # copy is screened and marked, and mask secrets: both synchronous, so the
         # provider never receives either.
         if declared and _turns(body):
-            sid = self.screen.session_for(body, declared, client)
+            sid = self.screen.session_for(body, declared, client, subject)
             with self.screen._lock:
                 state = self.screen._screened.get(sid) or {}
                 blocked = set(state.get("blocked") or ())
@@ -4401,7 +4420,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         threading.Thread(target=_judge, name="prismor-proxy-verdict", daemon=True).start()
         # _session_id is set by _screen_request on the judge thread; the stream
         # needs it now, and session_for is deterministic for the same input.
-        self._session_id = self.screen.session_for(unmasked, declared, client)
+        self._session_id = self.screen.session_for(unmasked, declared, client, subject)
         self._thread = self._thread_of(unmasked, client)
 
     def _gate(self, provider: str, model: str, streaming: bool) -> bool:
@@ -4470,7 +4489,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         client = client_session_of(self.headers)
         # Resolved once per request and reused for the tool calls the response
         # proposes, so a turn's prompt and its consequences share a session.
-        self._session_id = self.screen.session_for(body, declared, client)
+        self._session_id = self.screen.session_for(body, declared, client, subject)
         self._thread = self._thread_of(body, client)
         if provider != "a2a":
             self.screen.screen_content(provider, model, body, subject, self._session_id,
