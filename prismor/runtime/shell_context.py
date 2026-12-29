@@ -19,7 +19,7 @@ import re
 import shlex
 import tempfile
 from pathlib import Path
-from typing import List, NamedTuple, Optional, Pattern, Tuple
+from typing import Dict, List, NamedTuple, Optional, Pattern, Tuple
 
 # Commands whose quoted argument is executed, not printed. A match inside one of
 # these payloads is code and must never be downgraded.
@@ -2338,6 +2338,76 @@ def _is_note(command: str, h: Heredoc, hdocs: List[Heredoc], name: str, outside:
             and _only_readers_name(command, h, hdocs, name))
 
 
+# `S=/tmp/x;` at the very start of a command: it always runs, and first.
+_LEADING_LITERAL_RE = re.compile(r"\s*([A-Za-z_]\w*)=(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|'\"]*)[ \t]*(?:;(?!;)|&&|\n)")
+_GAP = r"(?:[ \t]|\\\n)+"
+_WORD_NO_VAR = r"""(?:[^\s;&|<>()`$'"\\]|'[^'\n]*'|"(?:[^"$`\\\n]|\\.)*")+"""
+# A gh call that sends a body and prints the address of what it made.
+_GH_POST = (r"gh" + _GAP + r"(?:pr|issue)" + _GAP + r"(?:create|edit|comment)(?:" + _GAP + _WORD_NO_VAR + r")*"
+            r"(?:[ \t]+2>(?:&1|/dev/null))?")
+_GH_POST_RE = re.compile(r"(?:^|(?<=[\n;&]))[ \t]*" + _GH_POST)
+_GH_CAPTURE_RE = re.compile(
+    r"(?:^|(?<=[\n;&]))[ \t]*([A-Za-z_]\w*)=(\"?)\$\([ \t]*(" + _GH_POST + r")[ \t]*\)\2(?=[ \t]*(?:$|\n|;|&&|\|\|))")
+
+
+def _names_variable(text: str, name: str) -> bool:
+    """``text`` holds ``name`` as a word (``read F``, ``F+=x``, ``${F%.md}``),
+    apart from an option spelled the same (``-F``)."""
+    word = re.compile(rf"(?<!\w)(?<!\s-){name}(?!\w)|-v{name}(?!\w)")
+    return any(word.search(t) for t in (text, re.sub(r"['\"\\]", "", text)))
+
+
+def _plain_reading(command: str, hdocs: List[Heredoc]) -> Optional[str]:
+    """``command`` with its bodies blank, the literals it assigns first filled
+    in, and ``R=$(gh pr create ..)`` read as the gh call it is. None when any
+    variable or substitution is left, or something here runs text it is given:
+    then nobody can say from the text where a body ends up."""
+    from prismor.runtime.command_facts import fill
+    text = blank_keep_lines(command, [(h.body_start, h.body_end) for h in hdocs])
+    known: Dict[str, str] = {}
+    at = 0
+    while True:
+        m = _LEADING_LITERAL_RE.match(text, at)
+        if not m:
+            break
+        name, value = m.groups()
+        if value[:1] != "'":
+            value = fill(value, known) or value
+        value = value.strip("'\"")
+        # The passive pattern leaves out PATH and the like, which change what runs.
+        if name in known or not re.fullmatch(r"[\w./-]+", value) or not _PASSIVE_COMMAND_RE.fullmatch(f"{name}={value}"):
+            break
+        known[name] = value
+        at = m.end()
+    text = text[at:]
+    text = fill(text, known) or text
+
+    captured: List[str] = []
+
+    def unwrap(m: "re.Match[str]") -> str:
+        # `--dry-run` prints the body instead of sending it.
+        if re.search(r"[$`]", m[3]) or "--dry-run" in re.sub(r"['\"\\\n]", "", m[3]):
+            return m[0]
+        captured.append(m[1])
+        return " " + m[3]
+
+    text = _GH_CAPTURE_RE.sub(unwrap, text)
+    rest = re.sub(r"\\[$`]|\$\?", " ", text)
+    for name in captured:
+        rest = re.sub(rf"\$(?:{name}(?!\w)|\{{{name}\}})", " ", rest)
+    if (re.search(r"[$`]", rest) or any(_names_variable(rest, name) for name in (*known, *captured))
+            or _TEXT_RUNNER_RE.search(_GH_POST_RE.sub(" ", rest))):
+        return None
+    return text
+
+
+def _is_text_when_filled(command: str, hdocs: List[Heredoc], i: int) -> bool:
+    """:func:`_is_text_heredoc` for heredoc ``i``, read with :func:`_plain_reading`."""
+    plain = _plain_reading(command, hdocs)
+    found = heredocs(plain) if plain else []
+    return len(found) == len(hdocs) and _is_text_heredoc(plain or "", found[i])
+
+
 def own_state_text_spans(command: str, patterns, path_like, scripts_run) -> List[Tuple[int, int]]:
     """Text of ``command`` that only talks about Prismor's own state, for the
     rules that guard it. Their patterns match a command (`` `prismor pause` ``)
@@ -2375,7 +2445,7 @@ def own_state_text_spans(command: str, patterns, path_like, scripts_run) -> List
     quotes, lost = _read_quotes(outside)
     if lost:
         return []
-    for h in hdocs:
+    for i, h in enumerate(hdocs):
         # A shell must read `<<` as a heredoc for its body to be text.
         line_at = command.rfind("\n", 0, h.start) + 1
         line = command[line_at:h.start]
@@ -2383,7 +2453,7 @@ def own_state_text_spans(command: str, patterns, path_like, scripts_run) -> List
                 or _NESTING_RE.search(_MESSAGE_OPENER_RE.sub("", line)) or "<(" in line
                 or any(q[0] <= h.start < q[1] for q in quotes) and not _MESSAGE_OPENER_RE.search(line)):
             continue
-        if _is_text_heredoc(command, h):
+        if _is_text_heredoc(command, h) or _is_text_when_filled(command, hdocs, i):
             out.append((h.body_start, h.body_end))
             continue
         literals = _python_data_body(command, h)
