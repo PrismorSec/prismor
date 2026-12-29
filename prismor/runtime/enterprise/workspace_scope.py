@@ -18,7 +18,9 @@ security followed:
 Concretely, "managed" gates two things at the runtime: the org policy overlay
 merge (see policy_engine) — which also carries the org telemetry sink — and the
 per-call heartbeat (see hook_dispatch.py). Personal workspaces therefore emit
-no findings, no volume, and apply no org policy; the org never sees them.
+no findings, no volume, and apply no org policy; the org never sees them. The
+one thing it can learn is that a session it already sees part of also ran
+somewhere it does not (session_scope.py): no folder, reason or count.
 
 **Deployed workloads.** Scope is inferred from the git remote, which a container
 or CI runner does not have. With no remote and an org that claims patterns, such

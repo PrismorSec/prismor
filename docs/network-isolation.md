@@ -143,7 +143,7 @@ An individual entry can also be scoped with `agents: [name, ...]` so only those 
 - **It propagates without a version bump.** The control plane exposes an `egressSig` on `/api/policy/version`, so widening or tightening the boundary reaches devices within one refresh debounce (~30s).
 - **Org enforce is authoritative.** When the org's signed policy sets `mode: enforce`, its verdicts are marked `authoritative` and survive a local observe-mode downgrade. A developer can silence a local detection on their own machine; they cannot opt their machine out of the fleet's egress boundary.
 
-The org layer is applied after the project layer, so an org egress policy overrides a project one. Egress only applies to org-managed workspaces — personal repos use default + project policy and report nothing to the org.
+The org layer is applied after the project layer, so an org egress policy overrides a project one. Egress only applies to org-managed workspaces — personal repos use default + project policy, and what they do is not reported to the org.
 
 Three consequences that surprise people:
 

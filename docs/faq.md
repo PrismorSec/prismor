@@ -195,7 +195,8 @@ on, which also sends commands, command output, file paths, URLs, file contents,
 prompts and responses, with secrets stripped. An admin can turn it off, and then
 none of that is sent, except for an MCP server set to `logPayloads: true`.
 `prismor enroll-status` shows `capture: FULL` while it is on. Personal projects
-send nothing.
+send nothing. If one session works in both kinds of project, the control plane
+is told that part of it stayed on your machine, and nothing about that part.
 Details: [Connecting to the platform](connecting-to-the-platform.md#3-redacted-telemetry-what-leaves-the-box)
 and [Telemetry receipts](telemetry-receipts.md).
 

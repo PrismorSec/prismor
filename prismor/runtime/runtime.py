@@ -1776,6 +1776,13 @@ def evaluate_tool_call(
         else:
             perf.degraded("heartbeat:budget")
 
+    # A session that is only partly uploaded says so, once. Skipped without
+    # budget: the state is not touched, so the next call does it.
+    if record and _budget_allows():
+        from prismor.runtime.enterprise import session_scope
+        session_scope.note(event, session_id=session_id, managed=getattr(engine, "workspace_managed", False),
+                           agent=agent, agent_name=_agent_name if _agent_name != agent else None)
+
     perf.lap("heartbeat", then="session_analysis" if _defer_session_analysis else "decision")
     if _defer_session_analysis:
         _analyze_session(workspace, session_id, agent=agent, agent_name=_agent_name,
