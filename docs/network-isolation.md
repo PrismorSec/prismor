@@ -114,6 +114,8 @@ prismor egress mode enforce
 
 `prismor egress report` lists real destinations from recorded sessions with the verdict the current policy gives each one, so you can see exactly what enforcement would break before you turn it on. Use `--fail-on-block` to gate this in CI.
 
+`prismor egress test` answers `allow` only for a host on your allow list or a private address. A host that no entry matches is `not listed`: with `default: allow` the request goes through, but Prismor knows nothing about the host, so do not read it as safe. While screening is off, the command shows what your saved lists would do once it is on.
+
 The first network edit in a project copies the policy already in force there (from `~/.prismor/policy.yaml`) into the project's own policy. Later changes to the user policy do not reach that project's network settings.
 
 ### Per-agent scoping
