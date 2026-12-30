@@ -160,15 +160,66 @@ fi
 # as the command runs, so the call goes through unchanged: auto mode refuses the
 # later calls of a response once one was rewritten. Only once the wrapper has
 # proved itself in this Claude Code process (the prefix is ours and it left its
-# ack after scrubbing a Bash call). Placeholders, the sandbox and Monitor still
+# ack after scrubbing a Bash call), or, for the first calls, when an earlier
+# process proved the same setup. Placeholders, the sandbox and Monitor still
 # need the rewrite.
+#
+# The remembered proof: one file per Claude Code version, way of starting it,
+# project, Prismor install and content of the settings files. In a hook, AI_AGENT
+# is claude-code_<version>_harness; a value inherited from an outer Claude's Bash
+# call ends in _agent.
+settings_files() {
+  local d user="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  settings=("$user/remote-settings.json" {"$user","$CLAUDE_PROJECT_DIR/.claude"}/settings{,.local}.json)
+  for d in "/Library/Application Support/ClaudeCode" /etc/claude-code; do
+    settings+=("$d"/managed-settings{.json,.d} "$d"/managed-settings.d/*)
+  done
+}
+proof_path() {
+  [[ "${AI_AGENT:-}" =~ ^claude-code_([0-9]+(-[0-9]+)+)_harness$ && -n "${CLAUDE_PROJECT_DIR:-}" ]] || return 1
+  local version="${BASH_REMATCH[1]}" start="${CLAUDE_CODE_ENTRYPOINT:-}" key
+  settings_files
+  # A missing file only leaves its line out; the sums name their files.
+  key="$({ printf '%s\n' "$CLAUDE_PROJECT_DIR" "$_HOOK_DIR"; cksum "${settings[@]}" 2>/dev/null || :; } | cksum)" || return 1
+  proof="$_ph/cloak-wrap/proof-$version-${start//[^A-Za-z0-9_-]/}-${key%% *}"
+}
+# Good only while nothing that decides masking changed since it was earned.
+proof_current() {
+  local f
+  [[ -f "$proof" ]] || return 1
+  for f in "$_ph/shell-prefix.sh" "$_HOOK_DIR"/{shell-prefix,scrub-stream,decloak}.sh "$_HOOK_DIR/../encoded.py" \
+           "${settings[@]}"; do
+    [[ "$proof" -nt "$f" ]] || return 1  # also true when there is no such file
+  done
+}
 if [[ "$tool_name" == Bash && -z "$placeholders" && "$sandboxed" -eq 0 ]]; then
   _ph="${PRISMOR_HOME:-$HOME/.prismor}"
   _sid="${CLAUDE_CODE_SESSION_ID:-}"
   _sid="${_sid//[^A-Za-z0-9._-]/}"
   _pid="${CLAUDE_PID:-}"
-  [[ "${CLAUDE_CODE_SHELL_PREFIX:-}" == "$_ph/shell-prefix.sh" && -n "$_sid" && -n "$_pid" \
-     && -f "$_ph/cloak-wrap/${_pid//[^0-9]/}-$_sid" ]] && exit 0
+  _pid="${_pid//[^0-9]/}"
+  if [[ "${CLAUDE_CODE_SHELL_PREFIX:-}" == "$_ph/shell-prefix.sh" && -n "$_sid" && -n "$_pid" ]]; then
+    _ack="$_ph/cloak-wrap/$_pid-$_sid"
+    if [[ -f "$_ack" ]]; then
+      # Remember it, once per process, dated when it was earned.
+      if [[ ! -s "$_ack" ]] && proof_path; then
+        { [[ "$proof" -nt "$_ack" ]] || { : > "$proof" && touch -r "$_ack" "$proof"; }; echo 1 > "$_ack"; } 2>/dev/null
+      fi
+      exit 0
+    fi
+    # No Bash call has run here yet. PRISMOR_PREFIX_PID says the prefix started
+    # this very hook, so this process uses it and the wrapper works. The
+    # remembered proof says Bash calls go the same way in this setup.
+    if [[ "${PRISMOR_PREFIX_PID:-}" == "$$" ]] && proof_path && proof_current; then
+      # Trusted a minute or two ago and still no ack: Bash calls do not reach
+      # the wrapper after all. Drop the proof for every process.
+      if [[ -n "$(find "$_ack.tried" -mmin +1 2>/dev/null)" ]]; then
+        rm -f "$proof"
+      elif [[ -f "$_ack.tried" ]] || { : > "$_ack.tried"; } 2>/dev/null; then
+        exit 0
+      fi
+    fi
+  fi
 fi
 
 # Quote one word for the wrapper. Only ever call it as $(q ...): the locale

@@ -136,12 +136,27 @@ as the command runs. `decloak.sh` then leaves a call unchanged once the wrapper
 has scrubbed one Bash call in that Claude Code process. Restart Claude Code
 after installing.
 
-Still rewritten, so auto mode can still refuse them: the first Bash call of a
-session, calls with `@@SECRET:` placeholders, sandbox calls and Monitor.
+The first calls of a new process are left unchanged too when both of these hold:
+
+- An earlier process proved the same setup: same Claude Code version, way of
+  starting it, project, settings files and Prismor install, and no scrubber file
+  changed since.
+- The prefix started this very hook, so this process uses the wrapper and the
+  wrapper works.
+
+If no Bash call has reached the wrapper a minute or two after that, the proof is
+dropped and calls are rewritten again. A Claude Code that sends hooks through
+the prefix but not Bash calls, with the same version and unchanged settings,
+could show output unmasked until then.
+
+Still rewritten, so auto mode can still refuse the calls beside them: the first
+Bash calls after an install, an update or a settings change, calls with
+`@@SECRET:` placeholders, sandbox calls and Monitor. Send those in a message of
+their own.
 
 The prefix fronts every hook and stdio MCP server start as well; those pass
 through untouched (a few ms each). It depends on how Claude Code assembles a
-Bash call, seen on 2.1.352 and 2.1.353. If that changes, the hook goes back to
+Bash call, seen on 2.1.352 to 2.1.358. If that changes, the hook goes back to
 rewriting.
 An existing `CLAUDE_CODE_SHELL_PREFIX` is never replaced.
 

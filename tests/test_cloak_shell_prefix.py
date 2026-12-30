@@ -122,6 +122,138 @@ def test_decloak_stops_rewriting_only_once_the_wrapper_proved_itself(env, tmp_pa
     assert "updatedInput" in _decloak(wired, "ls", tool="Monitor")
 
 
+# ── the first call of a new process: a proof remembered from an earlier one ──
+# These run decloak.sh the way Claude Code does with the prefix set: through it.
+
+_OLD = 1_700_000_000
+
+
+@pytest.fixture
+def proven(env, tmp_path):
+    """The env of a second Claude Code process, after a first one proved the setup."""
+    if not shutil.which("jq"):
+        pytest.skip("jq not installed")
+    home = Path(env["PRISMOR_HOME"])
+    project, user = tmp_path / "proj", tmp_path / "userhome"
+    hooks = tmp_path / "pkg" / "hooks"
+    shutil.copytree(_HOOKS, hooks)
+    shutil.copy(_HOOKS.parent / "encoded.py", hooks.parent)
+    settings = [project / ".claude" / "settings.local.json", user / ".claude" / "settings.json"]
+    for f in settings:
+        f.parent.mkdir(parents=True)
+        f.write_text("{}")
+    shim = home / "shell-prefix.sh"
+    shim.write_text(f'#!/usr/bin/env bash\nw={hooks}/shell-prefix.sh\n'
+                    '[ -f "$w" ] && exec /bin/bash "$w" "$1"\nexec /bin/bash -c "$1"\n')
+    shim.chmod(0o755)
+    for f in [shim, *settings, *hooks.iterdir(), hooks.parent / "encoded.py"]:
+        os.utime(f, (_OLD, _OLD))
+    first = {**env, "HOME": str(user), "CLAUDE_PROJECT_DIR": str(project), "CLAUDE_CODE_SHELL_PREFIX": str(shim),
+             "AI_AGENT": "claude-code_2-1-358_harness", "CLAUDE_CODE_ENTRYPOINT": "cli", "HOOKS": str(hooks)}
+    assert _hook(first), "nothing is proven yet"
+    _to_file(first, tmp_path, _bash_call(tmp_path, "true"))
+    assert _hook(first) is None
+    assert len(list((home / "cloak-wrap").glob("proof-*"))) == 1
+    return {**first, "CLAUDE_PID": "5151", "CLAUDE_CODE_SESSION_ID": "sess-2"}
+
+
+def _hook(env, command="ls", tool="Bash", via=None):
+    """The rewritten command, or None when the call is left as written."""
+    payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {"command": command},
+                          "session_id": "s"})
+    argv = via or [env["CLAUDE_CODE_SHELL_PREFIX"]]
+    r = subprocess.run([*argv, f'"{env["HOOKS"]}/decloak.sh"'], input=payload, capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)["hookSpecificOutput"]["updatedInput"]["command"] if r.stdout.strip() else None
+
+
+def test_first_calls_of_a_proven_setup_are_left_alone(proven, tmp_path):
+    assert [_hook(proven, c) for c in ("ls", "git status", f"cat {tmp_path}/x")] == [None] * 3
+    out, _ = _to_file(proven, tmp_path, _bash_call(tmp_path, f"echo {_CANARY}"))
+    assert out == "@@SECRET:CANARY@@\n"  # what was left alone is still masked
+    assert _hook(proven) is None
+
+
+@pytest.mark.parametrize("change", [
+    {"AI_AGENT": "claude-code_2-1-359_harness"},   # another version, newer or older
+    {"AI_AGENT": "claude-code_2-1-358_agent"},     # inherited from an outer Claude's Bash call
+    {"AI_AGENT": ""},                              # a version that does not say
+    {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop"},
+    {"CLAUDE_PROJECT_DIR": "/another/project"},
+    {"CLAUDE_PROJECT_DIR": ""},
+    {"CLAUDE_CODE_SHELL_PREFIX": "/bin/sh"},
+    {"CLAUDE_PID": ""},
+])
+def test_another_setup_is_still_rewritten(proven, change):
+    shim = proven["CLAUDE_CODE_SHELL_PREFIX"]
+    assert _hook({**proven, **change}, via=[shim])
+
+
+def test_a_prefix_claude_code_ignores_is_not_trusted(proven):
+    direct = ["/bin/bash", "-c"]
+    assert _hook(proven, via=direct)
+    assert _hook({**proven, "PRISMOR_PREFIX_PID": "4242"}, via=direct), "inherited from an outer process"
+
+
+def test_a_missing_wrapper_is_not_trusted(proven):
+    (Path(proven["HOOKS"]) / "shell-prefix.sh").unlink()
+    assert _hook(proven)
+
+
+@pytest.mark.parametrize("path", [
+    "{CLAUDE_PROJECT_DIR}/.claude/settings.json", "{CLAUDE_PROJECT_DIR}/.claude/settings.local.json",
+    "{HOME}/.claude/settings.json", "{HOME}/.claude/settings.local.json", "{HOME}/.claude/remote-settings.json",
+    "{PRISMOR_HOME}/shell-prefix.sh", "{HOOKS}/shell-prefix.sh", "{HOOKS}/scrub-stream.sh", "{HOOKS}/../encoded.py",
+])
+def test_a_change_to_settings_or_the_scrubber_ends_the_trust(proven, path):
+    f = Path(path.format(**proven))
+    f.touch()
+    later = f.stat().st_mtime + 5
+    os.utime(f, (later, later))
+    assert _hook(proven)
+
+
+@pytest.mark.parametrize("name", ["{CLAUDE_PROJECT_DIR}/.claude/settings.local.json", "{HOME}/.claude/settings.json"])
+@pytest.mark.parametrize("change", ["deleted", "replaced by an older file"])
+def test_a_settings_change_that_leaves_no_newer_date_ends_the_trust(proven, name, change):
+    f = Path(name.format(**proven))
+    f.unlink()
+    if change != "deleted":
+        f.write_text('{"model": "x"}')
+        os.utime(f, (_OLD, _OLD))
+    assert _hook(proven)
+
+
+def test_trust_ends_when_bash_calls_never_reach_the_wrapper(proven):
+    assert _hook(proven) is None
+    wrap = Path(proven["PRISMOR_HOME"]) / "cloak-wrap"
+    os.utime(wrap / "5151-sess-2.tried", (_OLD, _OLD))   # a while ago, and still no ack
+    assert _hook(proven)
+    assert not list(wrap.glob("proof-*"))
+    assert _hook(proven), "stays rewritten"
+    assert _hook({**proven, "CLAUDE_PID": "6161"}), "and so does the next process"
+
+
+def test_no_trust_when_it_cannot_be_checked_later(proven):
+    if os.geteuid() == 0:
+        pytest.skip("root can write anywhere")
+    wrap = Path(proven["PRISMOR_HOME"]) / "cloak-wrap"
+    wrap.chmod(0o500)
+    try:
+        assert _hook(proven)
+    finally:
+        wrap.chmod(0o700)
+
+
+def test_what_still_needs_the_rewrite_in_a_proven_setup(proven, tmp_path):
+    assert _hook(proven, tool="Monitor")
+    assert _hook(proven, "echo @@SECRET:CANARY@@")
+    index = Path(proven["PRISMOR_HOME"]) / "sandbox" / "active.tsv"
+    index.parent.mkdir()
+    index.write_text(f"{proven['CLAUDE_PROJECT_DIR']}\t/usr/bin/python3 -I x sandbox --workspace w run\n")
+    assert "__PRISMOR_SANDBOX_" in _hook(proven)
+
+
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "userhome"))

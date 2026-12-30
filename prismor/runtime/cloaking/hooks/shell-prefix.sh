@@ -22,7 +22,9 @@ file="" shape="" family=""
 [[ "$cmd" == *"eval "*" && pwd -P >| "*-cwd ]] && shape=1
 [[ "$cmd" =~ $snapshot_re ]] && family="${BASH_REMATCH[1]}"
 
-[[ -n "$file$shape$family" ]] || exec /bin/bash -c "$cmd"
+# A hook keeps this pid through both execs, so decloak.sh can tell that the prefix
+# started it just now. A copy inherited from another process has another pid.
+[[ -n "$file$shape$family" ]] || PRISMOR_PREFIX_PID=$$ exec /bin/bash -c "$cmd"
 
 # The shell Claude Code would have used: the one its snapshot was taken from.
 [[ -n "$family" ]] || { family="${SHELL##*/}"; [[ "$family" == zsh ]] || family=bash; }
