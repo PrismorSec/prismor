@@ -1,8 +1,12 @@
 ## [Unreleased]
 
 ### Added
+- **Messages between agents are screened as handoffs.** In Claude Code, Codex and Antigravity, a message from one agent to another is now checked like a handoff. A secret in it is recorded, and blocked when the data boundary is enforced. Codex encrypts some of these messages, and Prismor cannot read those. Existing Codex installs need `prismor install-hooks` again.
+- **A new rule protects team mailboxes, task files and swarm boards** from being edited by an agent.
 - **The console can tell when it holds only part of a session.** Calls made in a personal folder are not uploaded, so a session that moved between one and an org repo looked complete, and could read "0 blocked" when calls were blocked. Such a session now sends one marker with its id, the agent and the time. It does not name the folder or say why or how much was left out. A session that stays in personal folders still sends nothing. See [what leaves the box](docs/connecting-to-the-platform.md#3-redacted-telemetry-what-leaves-the-box).
 ### Fixed
+- **A subagent that launches a subagent counts against the limit.** In Claude Code and Codex, the launch counts against the main agent.
+- **A task started in OpenCode is treated as a subagent launch.**
 - **Loading a skill is no longer blocked because Prismor ran out of time.** On an enrolled computer with a large audit trail, Prismor read the whole trail to build a report for the console before it answered. That could outlast the 8-second limit, which blocks the call, and it added seconds to prompts. The report is now sent by a separate process, and only the end of the trail is read.
 - **`prismor egress test` no longer says "allow" for a host it knows nothing about.** It now says `not listed`, and that this does not mean the host is safe. The project instructions no longer present the command as a safety check.
 - **`prismor egress test` uses your saved lists while screening is off.** It ignored them, so a host on the deny list, and the cloud metadata address, showed as "allow".

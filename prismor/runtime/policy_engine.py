@@ -133,6 +133,8 @@ _RECOMMENDED_RULE_IDS = frozenset({
     "persistence-windows-autorun",
     "cloud-metadata-ssrf",
     "mcp-arg-metadata-endpoint",
+    "agent-mailbox-tampering",
+    "agent-mailbox-tampering-shell",
 })
 
 # Recommended rules that ask the user (step_up) instead of blocking: actions an
