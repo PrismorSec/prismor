@@ -75,3 +75,23 @@ def test_scrub_uses_a_secret_added_mid_session(sdir):
         "token placeholder-value-zzzzzzzzzzzzzzzz"
     (sdir / "late").write_text("placeholder-value-zzzzzzzzzzzzzzzz", encoding="utf-8")
     assert cloak.scrub_text("token placeholder-value-zzzzzzzzzzzzzzzz") == "token @@SECRET:late@@"
+
+
+def test_the_store_masks_a_secret_changed_during_the_process(sdir, monkeypatch):
+    from prismor.runtime import store
+    monkeypatch.setenv("PRISMOR_SECRETS_DIR", str(sdir))
+
+    def mask(text):
+        return store._recloak_event({"c": text})["c"]
+
+    def ph(name):
+        return "@@SECRET:" + name + "@@"
+    f = sdir / "a"
+    f.write_text("placeholder value aaaa\n", encoding="utf-8")
+    assert mask("x placeholder value aaaa") == "x " + ph("a")
+    f.write_text("placeholder value cccc\n", encoding="utf-8")
+    _bump(f)
+    (sdir / "b").write_text("placeholder value bbbb", encoding="utf-8")
+    assert mask("placeholder value cccc placeholder value bbbb") == ph("a") + " " + ph("b")
+    f.unlink()
+    assert mask("placeholder value cccc") == "placeholder value cccc"

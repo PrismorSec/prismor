@@ -1122,6 +1122,10 @@ def dispatch(
             _dispatch_prismor(sink, findings, raw_event or {}, extra)
         except Exception as exc:
             sys.stderr.write(f"[prismor] sink 'prismor' failed: {exc}\n")
+    # Only the other sinks take the event built below, and scrubbing it works
+    # out every encoded form of every vault value.
+    if not generic_sinks:
+        return
 
     events: List[Dict[str, Any]] = []
     for finding in findings:
