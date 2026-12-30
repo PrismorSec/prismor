@@ -1983,6 +1983,7 @@ def _mentions(text: str, bare: str, target: str) -> bool:
     return False
 
 
+@functools.lru_cache(maxsize=256)
 def _runs_unseen_name(text: str) -> bool:
     """True when ``text`` may run a file under a name it does not show: a shell
     beside any expansion, an expansion that is itself the command or the script
@@ -2028,13 +2029,12 @@ def _only_readers_name(command: str, h: Heredoc, hdocs: List[Heredoc], target: s
     writes, is an argument of a command that reads, lists or deletes it
     (``wc -l notes.md``, ``gh pr create --body-file notes.md``), and nothing
     around it can run what that command prints. Other commands may run beside
-    it, as they may when the file is named once."""
+    it, as they may when the file is named once. The bodies of the other
+    heredocs are read the same way, unless :func:`_body_roles` knows better."""
     from prismor.runtime.command_facts import fill
-    line = command.rfind("\n", 0, h.start) + 1
-    before = _unquoted_separators(command[line:h.start])
-    after = _unquoted_separators(command[h.op_end:h.body_start])
-    cuts = [(x.body_start, x.end) for x in hdocs]
-    cuts.append((line + before[-1] + 1 if before else line, h.op_end + after[0] if after else h.body_start))
+    if len(hdocs) > _LAYOUT_LIMIT:
+        return False
+    cuts = [(x.body_start, x.end) for x in hdocs] + [_opener_span(command, h)]
     rest = join_lines(blank_keep_lines(command, cuts))
     moved = re.match(r"\s*cd[ \t]+[\w~./-]+[ \t]*[;\n]", rest)
     known, at = _leading_literals(rest, moved.end() if moved else 0)
@@ -2042,6 +2042,166 @@ def _only_readers_name(command: str, h: Heredoc, hdocs: List[Heredoc], target: s
         later = fill(rest[at:], known) or rest[at:]
         known = {k: v for k, v in known.items() if not _names_variable(later, k)}
         rest, target = fill(rest, known) or rest, fill(target, known) or target
+    if not _only_reads(rest, target):
+        return False
+    if len(hdocs) == 1:
+        return True
+    roles = _body_roles(command)
+    starts = _starts_unknown(command, h, hdocs, roles, known)
+    live, notes = [], []
+    for x, (role, name, text) in zip(hdocs, roles):
+        if x.start == h.start:
+            continue
+        if x.expands:
+            name, text = fill(name, known) or name, fill(text, known) or text
+        if role == "code" or role == "script" and starts and (_output_is_read(command, x) or not _apart(text, rest, target)):
+            return False
+        if role == "print" and starts:  # it may have been saved as what runs here
+            live.append((text, True))
+        if role == "note":
+            notes.append((fill(name, known) or name, text))
+            cuts.append(_opener_span(command, x))
+        if role == "shell":
+            live.append((text, True))
+        elif x.expands:
+            live += [(text[a + 1 + (text[a] == "$"):b - 1], True) for a, b in command_substitution_spans(text)]
+    if not all(_only_reads(text, target) for text, _ in live):
+        return False
+    pieces = [rest, *(text for text, _ in live)]
+    if any(map(_COPIES_UNSEEN_RE.search, map(_hide_expansions, pieces))) and any(map(_RUNS_FILE_RE.search, pieces)):
+        return False
+    # A note that something live may run is live itself, and may run the next.
+    # One only handed to a program (`python3 post.py n.md`) is prose that counts
+    # when it names the file; its other words are not commands.
+    beside = join_lines(blank_keep_lines(command, cuts))
+    live.append((fill(beside, known) or beside, True))
+    for text, is_shell in live:
+        for note in [n for n in notes if not _only_reads(text, n[0])]:
+            notes.remove(note)
+            runs = is_shell and _starts_file(text, note[0])
+            if not _only_reads(note[1], target) if runs else _mentions(note[1], note[1], target):
+                return False
+            live.append((note[1], runs))
+    return True
+
+
+def _apart(script: str, rest: str, target: str) -> bool:
+    """Python that only edits files it names: not ``target``, nor one ``rest``
+    names or that a runner finds without being told."""
+    files = _edited_files(script)
+    return files is not None and not _mentions(" ".join(files), "", target) and not any(
+        _mentions(rest, rest, f) or _FOUND_BY_RUNNER_RE.search(f) for f in files)
+
+
+# A copy of a file whose name cannot be read.
+_COPIES_UNSEEN_RE = re.compile(r"(?<![.\w-])(?:cp|mv|ln|install|rsync|ditto)\s[^;&|\n]*\0")
+_FOUND_BY_RUNNER_RE = re.compile(
+    r"(?:^|/)(?:test_[^/]*\.py|[^/]*_test\.py|conftest\.py|setup\.\w+|package\.json|pyproject\.toml|[^/]*\.(?:mk|ini|cfg))$", re.I)
+# One plain `s/a/b/g`, or a range to print: sed can also run a command or write a file.
+_SED_STEP = r"(?:s(?P<{0}>[/|#,])(?:(?!(?P={0}))[^\\\n{1}]|\\[^\n])*(?P={0})(?:(?!(?P={0}))[^\\\n{1}]|\\[^\n])*(?P={0})[gIp\d]*|[\d,$]+p)"
+_PLAIN_SED = (r"sed(?!.*\s['\"]*-(?:[\w'\"\\]*[ef]|['\"\\]*-))(?:[ \t]+(?:-[nE]+|-i(?:[ \t]+(?:''|\"\"))?))*[ \t]+(?:'" + _SED_STEP.format("a", "'") + r"'|\"" + _SED_STEP.format("b", '"$`') + r"\")")
+# Commands that only read, move or report on files, whatever a script left there.
+_QUIET_BESIDE_RE = re.compile(
+    r"(?:(?:cd|(?:cp|mv)(?!.*(?:bin\b|/\.|~|\$HOME))|sleep|date|du|shasum|diff|exit|wait|uniq|nl|cut|tr|stat|kill|pkill|lsof|" + _PLAIN_SED +
+    r"|git(?:[ \t]+-C[ \t]+" + _PASSIVE_WORD + r")?[ \t]+(?:init|pull|merge|switch|checkout|worktree[ \t]+list|ls-files|remote|tag)"
+    r"(?![^\n;&|]*--(?:exe|rec|upl|ext))"
+    r"|gh[ \t]+(?:pr[ \t]+(?:merge|diff|ready|close)|run[ \t]+(?:view|list|watch)|api|release[ \t]+(?:view|list)))"
+    r"(?:[ \t]+(?:" + _PASSIVE_WORD + r"|" + _PASSIVE_REDIRECT + r"))*|" + _PASSIVE_REDIRECT + r")")
+
+
+# Files git reads for programs to start.
+_GIT_PROGRAMS_RE = re.compile(r"\.git(?![\w-])|\.husky|hooks|\.gitconfig|\.gitattributes", re.I)
+
+
+def _starts_unknown(command: str, h: Heredoc, hdocs: List[Heredoc], roles, known: Dict[str, str]) -> bool:
+    """True when something beside the heredocs may run a file one of them wrote:
+    any command that is not known to only read, move or report. Python written
+    here that cannot start a program may run, if nothing else can have changed it."""
+    from prismor.runtime.command_facts import fill
+    cuts = [(x.body_start, x.end) for x in hdocs] + [_opener_span(command, h)]
+    cuts += [_opener_span(command, x) for x, (role, name, _) in zip(hdocs, roles) if name or role in ("script", "text", "print")]
+    text = join_lines(blank_keep_lines(command, cuts)).replace("$?", "0")
+    text = fill(text, known) or text
+    edited = [_edited_files(body) for role, name, body in roles if role == "script" and not name]
+    for role, name, _ in roles:
+        base = name.rsplit("/", 1)[-1]
+        if role == "script" and name and all(e is not None and not _mentions(" ".join(e), "", base) for e in edited):
+            text = re.sub(_GIVEN_FILE + r"['\"]?(?:[^\s;&|]*/)?" + re.escape(base) + r"['\"]?(?=[\s;&|)]|$)", "true ", text)
+            if _mentions(text, text, base):
+                return True
+    if re.search(r"\bgit\b", text) and any(_GIT_PROGRAMS_RE.search(t) for t in (
+            text, *(body for role, _, body in roles if role == "script"))):
+        return True
+    bare = _outside_quotes(text, quoted_spans(text))
+    start = 0
+    for m in _STATEMENT_END_RE.finditer(bare):
+        part, start = text[start:m.start()].strip(" \t(){}"), m.end()
+        if part and not part.startswith("#") and not (
+                _PASSIVE_COMMAND_RE.fullmatch(part) or _QUIET_BESIDE_RE.fullmatch(part) or _is_filter(part) or _REPORT_ARGV_RE.fullmatch(part)):
+            return True
+    return False
+
+
+def _opener_span(command: str, h: Heredoc) -> Tuple[int, int]:
+    """The simple command on the opener line that heredoc ``h`` belongs to."""
+    line = command.rfind("\n", 0, h.start) + 1
+    before = _unquoted_separators(command[line:h.start])
+    after = _unquoted_separators(command[h.op_end:h.body_start])
+    return line + before[-1] + 1 if before else line, h.op_end + after[0] if after else h.body_start
+
+
+# Programs that read a language other than the shell's, and files written in one.
+_CODE_BIN_RE = re.compile(r"(?:python|pypy|node|deno|bun|ruby|perl|php|lua|osascript|g?awk)[\d.]*")
+_CODE_EXT_RE = re.compile(r"\.(?:pyw?|[cm]?[jt]sx?|rb|pl|pm|php|lua|awk|scpt|applescript)$", re.I)
+# A file started by its path, or given to a shell or an interpreter.
+_GIVEN_FILE = r"(?<![.\w-])(?:python[\d.]*|pypy[\d.]*|node|deno|bun|ruby|perl|php|lua)(?:\s+-(?![cme]\b)\S+)*\s+"
+_RUNS_FILE_RE = re.compile(_SHELL_RE.pattern + "|" + _RUNS_PATH_RE.pattern + "|" + _GIVEN_FILE + r"[^\s;&|<>-]")
+
+
+def _starts_file(text: str, name: str) -> bool:
+    """``text`` has a shell or a file run by path, or gives an interpreter ``name``."""
+    bare = _outside_quotes(text, quoted_spans(text))
+    return bool(_SHELL_RE.search(bare) or _RUNS_PATH_RE.search(bare) or _runs_unseen_name(text)
+                or re.search(_GIVEN_FILE + r"\S*" + re.escape(name.rsplit("/", 1)[-1]), re.sub(r"['\"\\]", "", text)))
+
+
+@functools.lru_cache(maxsize=16)
+def _body_roles(command: str) -> Tuple[Tuple[str, str, str], ...]:
+    """``(role, file, body)`` for each heredoc, in order, by where it goes.
+
+    ``text`` is only printed or sent as a message, ``print`` is printed where
+    something else may take it, ``note`` lands in a text file,
+    ``script`` is Python that cannot start a program, ``code`` is any other
+    language, whose names cannot be read from here. All else is ``shell``. A
+    closed list on purpose: a script written here counts as run."""
+    out = []
+    for x in heredocs(command):
+        body = command[x.body_start:x.body_end]
+        tokens = _opener_tokens(command, x)
+        if tokens[:1] in (["{"], ["("]):
+            tokens = tokens[1:]
+        argv0 = tokens[0].rsplit("/", 1)[-1] if tokens else ""
+        target = (_sink_target(tokens) if argv0 in _HEREDOC_SINKS else "") or ""
+        role = "shell"
+        if _CODE_BIN_RE.fullmatch(argv0) or _CODE_EXT_RE.search(target):
+            parsed = _python_tokens(body) if argv0.startswith("python") or target.endswith(".py") else None
+            fixed = not (x.expands and re.search(r"[$`]", body)) and not re.match(r"\s*#!(?!.*python)", body)
+            role = "script" if parsed and fixed and not _python_can_exec(body, parsed[1]) else "code"
+        elif re.search(r"(?<!>)\|", re.split(r";|&&|\|\|", command[x.op_end:x.body_start], maxsplit=1)[0]):
+            pass  # another command reads it
+        elif argv0 in ("git", "gh"):
+            role = "text" if _is_text_heredoc(command, x) else role
+        elif argv0 in _HEREDOC_SINKS and (target in _TEXT_DEVICES or tokens[1:] == []):
+            role = "text" if target == "/dev/null" or not _output_is_read(command, x) else "print"
+        elif "." + target.rsplit(".", 1)[-1].lower() in _TEXT_FILE_EXTS:
+            role = "note" if argv0 == "cat" or not _output_is_read(command, x) else role
+        out.append((role, target, body))
+    return tuple(out)
+
+
+@functools.lru_cache(maxsize=1024)  # each heredoc asks about the same text
+def _only_reads(rest: str, target: str) -> bool:
+    """:func:`_only_readers_name` for one piece of shell text."""
     if _runs_unseen_name(rest):
         return False
     bare = _outside_quotes(rest, quoted_spans(rest))
@@ -2527,7 +2687,13 @@ def _is_text_when_filled(command: str, hdocs: List[Heredoc], i: int) -> bool:
     """:func:`_is_text_heredoc` for heredoc ``i``, read with :func:`_plain_reading`."""
     plain = _plain_reading(command, hdocs)
     found = heredocs(plain) if plain else []
-    return len(found) == len(hdocs) and _is_text_heredoc(plain or "", found[i])
+    if len(found) != len(hdocs):
+        return False
+    # The bodies are blank here, and one of them may run the file: put them back.
+    for f, h in zip(reversed(found), reversed(hdocs)):
+        plain = plain[:f.body_start] + command[h.body_start:h.body_end] + plain[f.body_end:]
+    found = heredocs(plain)
+    return len(found) == len(hdocs) and _is_text_heredoc(plain, found[i])
 
 
 def own_state_text_spans(command: str, patterns, path_like, scripts_run) -> List[Tuple[int, int]]:
@@ -2708,6 +2874,11 @@ def _written_bodies(command: str, hdocs: List[Heredoc], layout: _Layout) -> List
     return out if git and writes else out + [(h.body_start, h.body_end) for h, _ in scripts]
 
 
+_QUIET_COMMAND = (r"[ \t]*(?:(?:date|pwd|whoami|hostname|uname|id|basename|dirname|cat|head|tail|wc|ls|echo|git[ \t]+(?:rev-parse|log|status|branch|describe))"
+                  r"(?:[ \t]+" + _PASSIVE_WORD + r")*)[ \t]*(?:2>[ \t]*/dev/null[ \t]*)?")
+_QUIET_SUBSTITUTION_RE = re.compile(r"\$\(\(.*\)\)|(?:\$\(|`)" + _QUIET_COMMAND + r"(?:(?:\||&&|;)" + _QUIET_COMMAND + r")*[)`]")
+
+
 def _only_passive_commands(command: str, hdocs: List[Heredoc]) -> bool:
     """True when nothing in ``command`` outside its heredoc bodies can run a
     file: it only writes heredocs, or every simple command beside them is a
@@ -2720,6 +2891,9 @@ def _only_passive_commands(command: str, hdocs: List[Heredoc]) -> bool:
     parts = [outside[a:b].strip() for a, b in spans]
     if not all(_PASSIVE_COMMAND_RE.fullmatch(p) for p in parts):
         return False
+    if not all(_QUIET_SUBSTITUTION_RE.fullmatch(body, a, b) for h in hdocs if h.expands
+               for body in [command[h.body_start:h.body_end]] for a, b in command_substitution_spans(body)):
+        return False  # the shell runs these while it reads an unquoted body
     if len(parts) <= len(hdocs) and all(p.split()[0] in _HEREDOC_SINKS for p in parts):
         return True  # nothing runs beside the writes
     if any(c in bare[a:b] for a, b in spans for c in "*?["):
