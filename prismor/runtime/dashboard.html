@@ -1348,10 +1348,10 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .sess-none { padding:2px 0 6px; }
   .sess-hook-ev { font-size: 13px; font-weight:600; color:var(--gray-600); background:var(--gray-100); border-radius:4px; padding:1px 6px; font-family:var(--font-mono); }
   .dev-fail { border:1px solid var(--gray-200); border-radius:6px; padding:8px 10px; margin:8px 0; }
-  .dev-fail-label { font-size: 13px; font-weight: 600; color:#b91c1c; margin-bottom:4px; }
+  .dev-fail-label { font-size: 13px; font-weight: 600; color:var(--danger-ink); margin-bottom:4px; }
   .dev-fail-head { display:flex; gap:8px; align-items:baseline; min-width:0; }
   .dev-fail-cmd { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .dev-fail-err { margin-top:6px; padding:6px 8px; border-radius:4px; background:rgba(239,68,68,.08); color:#b91c1c; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .dev-fail-err { margin-top:6px; color:var(--danger-ink); white-space:pre-wrap; overflow-wrap:anywhere; }
   .dev-fail .dev-fail-err { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
   .dev-fail .dev-fail-err:hover { -webkit-line-clamp:unset; }
   .dev-fail-full { margin-top:6px; } .dev-fail-full > summary { cursor:pointer; font-size: 13px; color:var(--gray-500); }
@@ -4030,6 +4030,7 @@ b,strong{color:var(--sui-fg)}
 .btn-line,.fbtn,.sess-act-btn,.ext-filter,.ext-approve,.upgrade-btn,.theme-toggle,.pg-btn,.view-back,.aui-btn-sec,.ref-cbtn,html .page .sess-act-btn:is(.pause,.resume,.clear),
   html[data-theme="dark"] :is(.upgrade-btn,.pg-btn,.fbtn){background:var(--sui-selected);border-color:transparent;color:var(--sui-fg)}
 html :is(.fbtn.active,.ext-filter.on,.pg-num.cur,.rules-filters .fbtn.active),html[data-theme="dark"] :is(.pg-num.cur,.fbtn.active),html .ext-filter.on:hover{background:var(--blue);color:var(--blue-fg);border-color:transparent}
+html .ext-filter small{font-size:13px}html .ext-filter.on small{color:inherit}
 .prismor-cta .prismor-cta-btn,html[data-theme="dark"] .prismor-cta .prismor-cta-btn{background:var(--blue);color:var(--blue-fg);border-color:transparent}.prismor-cta .prismor-cta-btn:hover{background:var(--blue-hover)}
 .topbar .mode-chip.mode-chip,html[data-theme="dark"] .topbar .mode-chip.mode-chip,html .en-toggle.on,html .en-toggle.off{height:30px;padding:0 12px;border-radius:8px;border-color:transparent;background:var(--sui-selected)}
 #modeChip.mode-chip,#unlockChip.mode-chip{height:30px !important;border:0 !important;background:var(--sui-selected) !important}
