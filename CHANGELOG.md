@@ -9,6 +9,7 @@
 - **`prismor egress test` reports every host in a command.** Only the strictest one got its verdict and the others showed as "allow".
 - **Writing a PR description that mentions a Prismor command no longer blocks the call.** A command that wrote the text to a file and then ran `R=$(gh pr create --body-file …)`, or named the file with a variable such as `F=/tmp/body.md`, was refused as a change to Prismor's own settings. The text is now read as text when the variable is one plain value set at the start of the command and `gh` only sends the file. Running the file, a variable set twice or computed, an unquoted heredoc and `--dry-run` still block.
 - **A block says so when no `prismor unlock` can cover the call.** It named the first folder and told you to unlock it, which would not have worked. The repo in `gh … -R owner/prismor` no longer counts as running Prismor, which asked for a window on the home folder.
+- **Saving a page or a JavaScript file with `cat > film.js <<'EOF'` is no longer refused as too large.** Prismor read the text as shell: it filled in `${x}`, put the working folder in front of each word and copied the whole file for each change, so 15 KB could become 460 KB. Such a file is now matched once, as written, when nothing in the same command can run it as shell. A file that a shell in the command could read is still expanded, and one that grows too large is still refused. The message now names the limit that was reached and what to do.
 
 ## [1.96.0] — 2026-12-29
 
