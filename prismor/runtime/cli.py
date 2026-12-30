@@ -5152,6 +5152,9 @@ def build_parser() -> argparse.ArgumentParser:
     approvals_p.add_argument("--json", action="store_true", help="Machine-readable output")
     approvals_p.add_argument("--for", dest="for_", metavar="DURATION",
                              help="With approve: let the same call run again for this long (e.g. 1h, 8h; max 24h)")
+    approvals_p.add_argument("--same-tool", action="store_true",
+                             help="With approve and --for: also allow the agent's other calls to this tool that go "
+                                  "to the same place, until it reads anything else (max 2h; only where the block offers it)")
 
     workspace_p = subparsers.add_parser("workspace", help="Show or set whether this workspace is org-managed or personal")
     workspace_p.add_argument("action", nargs="?", choices=["managed", "personal", "auto"], help="managed = report to org; personal = local-only; auto = let org patterns decide")
@@ -7357,7 +7360,7 @@ def _quoted(text: Any) -> List[str]:
     return ["    | " + line for line in _plain(text).split("\n")]
 
 
-def _approval_shown(rid: str, for_seconds: int) -> _Shown:
+def _approval_shown(rid: str, for_seconds: int, same_tool: bool = False) -> _Shown:
     """The blocked call behind ``rid``. Empty when there is none waiting: the
     command itself then says why."""
     from prismor.runtime import approvals_local as _appr
@@ -7375,13 +7378,24 @@ def _approval_shown(rid: str, for_seconds: int) -> _Shown:
              "  Allows:  this exact call, " + (f"every time for {_human_duration(for_seconds)}" if for_seconds else
                                              f"once, within {_appr.APPROVED_TTL // 60} minutes"),
              "  Command:" if whole else "  Call:"]
+    if same_tool:
+        lines[3:4] = [
+            f"  Allows:  this call and every other {_one_line(rec.get('tool') or 'call')} call by this agent",
+            f"           in this session for {_human_duration(for_seconds)}, whatever the text in it says.",
+            "  Not:     another recipient, id, address or setting; text copied from a page; anything another",
+            "           rule stops. The others end as soon as the agent reads anything else.",
+        ]
+        if (rec.get("same_tool") or {}).get("private"):
+            lines.insert(7, "  Note:    this session has read secret or private data. Later calls could carry it.")
     lines += _quoted(call or "(not saved)")
     if not whole:
         lines.append(f"  Cut at {len(call)} characters. The rest is not shown." if len(call) >= _appr._SUMMARY_MAX else
                      "  This may not be the whole call: for a file write, Prismor saves the path, not the new text.")
     if evidence and evidence.rstrip(".") not in call:  # long evidence ends in "..."
         lines += ["  Matched:"] + _quoted(evidence)
-    return lines, rec["id"]
+    # The job's key changes when the agent reads something: then what was shown
+    # here is no longer what the approval would cover.
+    return lines, (rec["id"], (rec.get("same_tool") or {}).get("key") if same_tool else None)
 
 
 def _human_duration(seconds: int) -> str:
@@ -7579,6 +7593,17 @@ def _approvals_cmd(args: Any) -> int:
         if for_s > _appr.MAX_GRANT:
             print(mark("err", f"--for is at most {_appr.MAX_GRANT // 3600}h.", sys.stderr), file=sys.stderr)
             return 2
+    same_tool = bool(getattr(args, "same_tool", False))
+    if same_tool:
+        from prismor.runtime.same_tool import MAX_SECONDS as _job_max
+        rec = next((r for r in _appr.list_requests() if r["id"] == args.id.strip().lower()), {})
+        problem = ("--same-tool goes with: approve <id> --for 30m" if args.action != "approve" or not for_s else
+                   f"--same-tool lasts at most {_job_max // 3600}h." if for_s > _job_max else
+                   f"Request {args.id} can only be approved for that exact call: leave out --same-tool."
+                   if not rec.get("same_tool") else "")
+        if problem:
+            print(mark("err", safe_text(problem), sys.stderr), file=sys.stderr)
+            return 2
     if args.action == "approve":
         # Without a password this command can't go on, and on a machine whose
         # account has none either, one can't be set. Name the way that works.
@@ -7589,9 +7614,9 @@ def _approvals_cmd(args: Any) -> int:
                   f"{_appr.allow_command(saved['rule'], args.id)} --expires 30m --yes\n", file=sys.stderr)
         # Still holds inside an unlock window, where the self-edit rule is lifted.
         _confirm_person(f"prismor approvals approve {args.id}", "approve a blocked call",
-                        show=lambda: _approval_shown(args.id, for_s))
+                        show=lambda: _approval_shown(args.id, for_s, same_tool))
     try:
-        rec = _appr.decide(args.id, approve=args.action == "approve", for_seconds=for_s)
+        rec = _appr.decide(args.id, approve=args.action == "approve", for_seconds=for_s, same_tool=same_tool)
     except PermissionError:
         print(mark("err", f"Cannot update approval store {_appr.path()} (permission denied).", sys.stderr),
               file=sys.stderr)
@@ -7622,6 +7647,9 @@ def _approvals_cmd(args: Any) -> int:
         print(_color(f"{agent} was holding this call open - it continues now. Nothing to retry.", _GREEN))
         if until:
             print(f"The same call runs again without asking until {until}.")
+    elif rec.get("tool_window"):
+        print(f"Tell {agent} to retry. Its other calls to this tool run too until {until}, "
+              "or until it reads anything else.")
     elif until:
         print(f"Tell {agent} to retry. The same call runs without asking until {until}; "
               "anything different still stops.")

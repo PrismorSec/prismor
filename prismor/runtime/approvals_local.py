@@ -17,7 +17,9 @@ that context fall back to the policy workspace. It is used up by the first call
 it lets through, and lapses after APPROVED_TTL seconds if nothing uses it.
 With `--for`, the approval is a window instead: the same call runs as often as
 the agent repeats it until the window closes (at most MAX_GRANT). The match is
-still the exact call, so a window never covers a different command.
+still the exact call, so a window never covers a different command. The one exception
+is `--same-tool`, for a job of many similar calls that a tag rule stops: see
+same_tool.py for the calls it covers and what ends it.
 
 How the agent gets going again, in order of preference:
 
@@ -303,7 +305,9 @@ def request(fp: str, *, agent: str, session_id: str, finding: Dict[str, Any],
             tool: str = "", call_id: str = "", hook_scope: str = "",
             whole_command: bool = False) -> Dict[str, Any]:
     """Open (or reuse) the pending request for this action. ``whole_command``:
-    ``summary`` is the shell command itself, so `prismor allow --call` can use it."""
+    ``summary`` is the shell command itself, so `prismor allow --call` can use it.
+    The record returned says ``earlier_same_tool`` when a job approval for this
+    tool and rule is still open but did not cover this call."""
     now = time.time()
     with _locked() as state:
         _expire(state["requests"])
@@ -330,13 +334,19 @@ def request(fp: str, *, agent: str, session_id: str, finding: Dict[str, Any],
         rec["attempts"] = int(rec.get("attempts", 0)) + 1
         rec["waiting_until"] = now + waiting_seconds if waiting_seconds else 0
         rec["last_blocked_at"] = now
+        # Always as this block saw it: what `--same-tool` may cover can shrink.
+        # Not for a call too long to show whole: the person must see where it goes.
+        rec["same_tool"] = (finding.get("sameTool") or None) if len(summary) <= _SUMMARY_MAX else None
         if call_id:
             rec["blocked_by"] = call_id
         if hook_scope:
             scopes = rec.setdefault("blocked_scopes", [])
             if hook_scope not in scopes:
                 scopes.append(hook_scope)
-        return dict(rec)
+        return {**rec, "earlier_same_tool": any(
+            r.get("tool_window") and r.get("status") == "approved"
+            and all(r.get(k) == rec.get(k) for k in ("agent", "session_id", "tool", "rule"))
+            for r in state["requests"].values())}
 
 
 def wait(rid: str, seconds: float, call_id: str = "", hook_scope: str = "") -> bool:
@@ -399,12 +409,38 @@ def resolve(fp: str, call_id: str = "", hook_scope: str = "") -> bool:
     return hit
 
 
-def decide(rid: str, approve: bool, for_seconds: int = 0) -> Optional[Dict[str, Any]]:
+def same_tool_grant(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The open `--same-tool` approval that covers this call. Spends nothing."""
+    try:
+        reqs = json.loads(path().read_text(encoding="utf-8")).get("requests") or {}
+    except (OSError, ValueError, AttributeError):
+        return None
+    now = time.time()
+    for rec in reqs.values():
+        had = rec.get("same_tool") or {}
+        if (rec.get("status") == "approved" and rec.get("tool_window")
+                and now <= float(rec.get("valid_until", 0))
+                and had.get("key") == job["key"] and set(job["needs"]) <= set(had.get("needs") or [])):
+            return dict(rec)
+    return None
+
+
+def count_use(rid: str) -> None:
+    """One more call ran on this `--same-tool` approval."""
+    with _locked() as state:
+        rec = state["requests"].get(rid)
+        if rec is not None and rec.get("tool_window"):
+            _spend(rec, "", "", time.time())
+
+
+def decide(rid: str, approve: bool, for_seconds: int = 0, same_tool: bool = False) -> Optional[Dict[str, Any]]:
     """Approve or deny a pending request. Returns the record as it was decided,
     including whether a hook was still holding the call open at that moment.
 
     ``for_seconds`` turns an approval into a window: the same call keeps
-    running until it ends (capped at MAX_GRANT) instead of exactly once."""
+    running until it ends (capped at MAX_GRANT) instead of exactly once.
+    ``same_tool`` widens the window to the rest of the job (same_tool.py). Only
+    the CLI passes it, after the password; refused when the block did not offer it."""
     with _locked() as state:
         _expire(state["requests"])
         rec = state["requests"].get(rid.strip().lower())
@@ -415,9 +451,15 @@ def decide(rid: str, approve: bool, for_seconds: int = 0) -> Optional[Dict[str, 
             out["changed"] = False
             return out
         now = time.time()
+        window = int(for_seconds or 0) if approve else 0
+        if same_tool:
+            from prismor.runtime.same_tool import MAX_SECONDS
+            if window <= 0 or not rec.get("same_tool"):
+                return {**rec, "changed": False}
+            window = min(window, MAX_SECONDS)
+            rec["tool_window"] = True
         rec["status"] = "approved" if approve else "denied"
         rec["decided_at"] = now
-        window = int(for_seconds or 0) if approve else 0
         if window > 0:
             rec["window"] = True
             rec["valid_until"] = now + min(window, MAX_GRANT)

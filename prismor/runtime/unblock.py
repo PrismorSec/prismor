@@ -130,7 +130,20 @@ def approve_lines(request: Dict[str, Any]) -> List[str]:
            "(this needs a Prismor password and none is set; first run prismor unlock --set-password):"),
         f"  {approve_command(request['id'])}",
         "(add --for 1h to let this same call run again for an hour)",
-    ]
+    ] + _job_lines(request)
+
+
+def _job_lines(request: Dict[str, Any]) -> List[str]:
+    """The way out for many similar calls, when this block offers one."""
+    lines = []
+    if request.get("earlier_same_tool"):
+        lines.append("An approval for this tool is open, but it does not cover this call: the call differs in "
+                     "where it goes or what it acts on, or the agent has read something new since.")
+    if request.get("same_tool"):
+        name = str(request.get("tool") or "this tool").split("__")[-1]
+        lines.append(f"(a job of many {name} calls? Add --same-tool --for 30m: the others run too, with other "
+                     "text but to the same place, until the agent reads anything else)")
+    return lines
 
 
 def _short_steps(rule_id: str, finding: Dict[str, Any], by_call: str, request: Dict[str, Any]) -> List[str]:
