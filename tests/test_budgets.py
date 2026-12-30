@@ -116,6 +116,24 @@ def test_hourly_budget_rolls_across_midnight(tmp_path, monkeypatch):
     assert budgets.status(caps)["budgets"][1]["used"] == 1
 
 
+@pytest.mark.parametrize("age, fmt, used", [
+    (5, "%Y-%m-%dT%H:%M:%S", 1),                # no timezone: read as UTC
+    (61, "%Y-%m-%dT%H:%M:%S", 0),
+    (5, "%Y-%m-%dT%H:%M:%S.123456789Z", 1),     # Python < 3.11 cannot parse these two
+    (5, "%Y-%m-%dT%H:%M:%S.5Z", 1),
+    (61, "%Y-%m-%dT%H:%M:%S.5Z", 0),
+    (5, "unknown", 1),                          # counted, as the calendar periods do
+])
+def test_an_odd_timestamp_does_not_fail_the_hourly_budget(tmp_path, age, fmt, used):
+    ts = (datetime.now(timezone.utc) - timedelta(minutes=age)).strftime(fmt)
+    store.record_token_usage(workspace=tmp_path, session_id="s", message_id="m", ts=ts, reported_cost_usd=1)
+    caps = [{"scope": "device", "period": "hourly", "usd": 5}]
+    policy(tmp_path, {"spend_budgets": caps})
+    assert decide(tmp_path, session_id="s").blocking is None
+    report = budgets.status(caps)
+    assert report["error"] is None and report["budgets"][0]["used"] == used
+
+
 def test_each_scope_counts_its_own_seat_and_tightest_wins(tmp_path):
     usage(tmp_path, "s1", usd=3, agent="claude-code", subject="alice")
     usage(tmp_path, "s2", usd=4, agent="codex", subject="bob")
