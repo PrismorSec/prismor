@@ -1895,25 +1895,132 @@ def _is_filter(text: str) -> bool:
     return bool(_FILTER_RE.fullmatch(_HARMLESS_REDIRECT_RE.sub(" ", text).strip()))
 
 
+# Text the shell replaces before it opens a file: variables and, outside quotes,
+# `$'..'`, braces and zsh's `(a|b)`, `<1-9>` and `=(cmd)` (`a=(x y)` is a list).
+_EXPANSION_RE = re.compile(
+    r"(?P<sub>`|\$\(|[<>]\(|(?<![\w+\]])=\()|\$\{(?:[^{}]|\{[^{}]*\})*\}|\$(?:[@*\d]|[A-Za-z_]\w*)|\$(?=\{)"
+    r"|(?P<bare>\$'(?:[^'\\]|\\.)*'|\$(?=[\"'])|\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}|(?<=[\w/.@+?!*-])\([^()\s]+\)|\([^()\s]+\)(?=[\w./])|<\d*-\d*>)")
+_HIDDEN = "\0"
+# Where a command starts: `. x.sh` and `./x.sh`, not `git add . ./x.sh`.
+_AT_COMMAND = r"(?:^|[;&|(\n]|\{\s|\b(?:then|do|else|if|while|until|time|command|builtin)\s|!\s)[ \t]*(?:\w+=\S*[ \t]+)*"
+# Programs that run a file, or the commands in it, whoever named it.
+_SHELL_RE = re.compile(
+    r"(?<![.\w-])(?:(?:ba|z|da|a|k|mk|c|tc|fi|pw)?sh|busybox|eval|exec|xargs|parallel|source|su|osascript|at|batch)(?![\w.-])"
+    r"|\$\{?(?:SHELL|BASH|0)\b|" + _AT_COMMAND + r"\.\s")
+# A file run by its path, which may be a copy; not a program that is installed.
+_RUNS_PATH_RE = re.compile(
+    _AT_COMMAND + r"(?!/(?:usr|bin|sbin|opt)/|\S*/\.?bin/(?:python[\d.]*|pytest|node|npx|npm|git|gh|prismor)(?:\s|$))"
+    r"[^\s=;&|<>()]*/[^\s;&|<>()]+(?:\s|$|[;&|)])")
+_SOURCES_RE = re.compile(r"(?<![.\w-])(?:source|eval)\s|" + _AT_COMMAND + r"\.\s")
+# A quoted argument of these can be code that starts a shell.
+_TAKES_CODE_RE = re.compile(r"(?<![.\w-])(?:python[\d.]*|pypy[\d.]*|node|deno|bun|ruby|perl|php|lua|g?awk|ssh|env|sudo|doas|docker|trap|alias|watch)(?![\w.-])")
+# An expansion that is the command itself, or the script an interpreter is given.
+_RUNS_NEXT_RE = re.compile(
+    r"(?:^|(?<=[\s/]))(?:(?:sudo|doas|env|time|g?timeout|nice|nohup|setsid|stdbuf|caffeinate|command|builtin|if|then|else|do"
+    r"|while|until|!|\{|expect|g?make(?=\s+-f)|python[\d.]*|pypy[\d.]*|node|deno|bun|ruby|perl|php|lua)(?:\s+(?:-\S+|\d\S*|\w+=\S*))*\s+(?:<\s*)?)"
+    r"[^\s=]*\0[^\w\s]*(?=\s|$)"
+    r"|^\s*(?:\w+\+?=\S*\s+)*[^\s=]*\0[^\w\s]*(?=\s|$)")
+_QUOTE_OR_COMMENT_RE = re.compile(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|(?:^|(?<=[\s;&|()]))#[^\n]*", re.S | re.M)
+_SHELL_EXPANDS_RE = re.compile(r"[$`]|\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}")
+# A shell handed its file names, or what is in them, by another program.
+_FED_SHELL_RE = re.compile(
+    r"(?:\bxargs\b|\s-(?:exec|ok)(?:dir)?\b)[^;&\n]*(?<![.\w-])(?:ba|z|da|k)?sh(?![\w.-])")
+
+
+def _hide_expansions(text: str, spans=(), literal: bool = False) -> str:
+    """``text`` with each expansion overwritten by :data:`_HIDDEN`, same length.
+
+    ``spans`` are its quoted parts: a brace or a group there is only text, unless
+    an interpreter is given the string. With ``literal``, single quotes keep
+    everything as it is."""
+    kind = bytearray(len(text) + 1)
+    for a, b, payload, _ in spans:
+        if not payload:
+            kind[a:b + 1] = (b"\2" if literal and text[a] == "'" else b"\1") * (min(b, len(text)) + 1 - a)
+    out, at = [], 0
+    while True:
+        m = _EXPANSION_RE.search(text, at)
+        if not m:
+            return "".join(out) + text[at:]
+        end = _substitution_end(text, m.start()) if m["sub"] else m.end()
+        if kind[m.start()] > (0 if m["bare"] else 1):
+            end = m.start() + 1  # only text, but what follows may not be
+            out.append(text[at:end])
+        else:
+            out += [text[at:m.start()], _HIDDEN * (end - m.start())]
+        at = end
+
+
 def _mentions(text: str, bare: str, target: str) -> bool:
     """True when ``text`` names the file ``target``, or holds a glob that could
-    match it (``sh docs/no*``). ``bare`` is ``text`` without its quoted spans:
-    there a lone ``*`` counts, while a quoted one is SQL or a pattern."""
-    parent, _, name = target.lower().rpartition("/")
+    match it (``sh docs/no*``) or an expansion that could end in it. ``bare`` is ``text`` without its quoted spans:
+    there a lone ``*`` counts, while a quoted one is SQL or a pattern.
+
+    An expansion that is the whole last part of a path could be any file, so it
+    says nothing here: see :func:`_runs_unseen_name`."""
+    target = _hide_expansions(target.lower())
+    parent, _, name = target.rpartition("/")
     parent = parent.rsplit("/", 1)[-1]
-    for source in (text, bare):
+    if _HIDDEN in parent:
+        parent = ""
+    # A target that is not a plain name could be any file with its ending.
+    unsure, ending = _HIDDEN in name, name.rpartition(_HIDDEN)[2]
+    for source in (text, bare, _hide_expansions(text, quoted_spans(text))):
         for word in re.split(r"[\s;&|<>()=]+", re.sub(r"['\"\\]", "", source).lower()):
-            if name in word:
+            folder, _, base = word.rpartition("/")
+            if base.endswith(ending) if unsure else name in word:
+                return True
+            _, hidden, tail = base.rpartition(_HIDDEN)
+            if hidden and re.search(r"\w", tail) and fnmatch.fnmatchcase(name, "*" + tail):
                 return True
             if not re.search(r"[*?\[]", word):
                 continue
-            folder, _, base = word.rpartition("/")
             folder = folder.rsplit("/", 1)[-1]
             if parent and folder != parent and re.fullmatch(r"\w[\w.-]*", folder):
                 continue  # a different directory
-            if fnmatch.fnmatchcase(name, base) and (source is bare or re.search(r"\w", base)):
+            if (unsure or fnmatch.fnmatchcase(name, base)) and (source is bare or re.search(r"\w", base)):
                 return True
     return False
+
+
+def _runs_unseen_name(text: str) -> bool:
+    """True when ``text`` may run a file under a name it does not show: a shell
+    beside any expansion, an expansion that is itself the command or the script
+    of an interpreter, or a shell fed by a pipe, xargs or ``find -exec``.
+
+    A closed rule on purpose: a copy, a loop or a here-string can each carry the
+    hidden name to the shell. A shell named inside a longer quoted string counts
+    only beside a program that could run that string: a title may say "sh"."""
+    # An apostrophe in a comment opens no quote, so read it without those too.
+    bare = _QUOTE_OR_COMMENT_RE.sub(lambda m: "" if m[0][0] == "#" else m[0], text)
+    return any(_runs_hidden(t) for t in {text, bare})
+
+
+def _runs_hidden(text: str) -> bool:
+    spans = [s for s in quoted_spans(text) if s[3]]
+    words, phrases, long = list(_hide_expansions(text, spans, literal=True)), [], []
+    for a, b, *_ in spans:
+        if re.search(r"\s", text[a:b + 1]):
+            long.append((a, b))
+            # One character more: the word may go on after the quote.
+            phrases.append((re.sub(r"['\"\\]", " ", text[a:b + 1]), _SHELL_EXPANDS_RE.search(text[a:b + 2])))
+        words[a:b + 1] = ("_" if ch.isspace() or ch in ";&|(" else ch for ch in words[a:b + 1])
+
+    def unquoted(chars: List[str]) -> str:
+        return re.sub(_HIDDEN + "+", _HIDDEN, re.sub(r"['\"\\]", "", "".join(chars)))
+
+    joined = unquoted(words)
+    for a, b in long:
+        words[a:b + 1] = " " * len(words[a:b + 1])
+    outside = unquoted(words)
+    if _FED_SHELL_RE.search(outside):
+        return True
+    if _TAKES_CODE_RE.search(outside) and any(
+            _FED_SHELL_RE.search(p) or expands and _SHELL_RE.search(p) for p, expands in phrases):
+        return True
+    if _HIDDEN in joined and (_SHELL_RE.search(outside) or _RUNS_PATH_RE.search(outside)):
+        return True
+    return any(_RUNS_NEXT_RE.search(part) for part in re.split(r"[;&|\n(]+", joined))
 
 
 def _only_readers_name(command: str, h: Heredoc, hdocs: List[Heredoc], target: str) -> bool:
@@ -1922,12 +2029,21 @@ def _only_readers_name(command: str, h: Heredoc, hdocs: List[Heredoc], target: s
     (``wc -l notes.md``, ``gh pr create --body-file notes.md``), and nothing
     around it can run what that command prints. Other commands may run beside
     it, as they may when the file is named once."""
+    from prismor.runtime.command_facts import fill
     line = command.rfind("\n", 0, h.start) + 1
     before = _unquoted_separators(command[line:h.start])
     after = _unquoted_separators(command[h.op_end:h.body_start])
     cuts = [(x.body_start, x.end) for x in hdocs]
     cuts.append((line + before[-1] + 1 if before else line, h.op_end + after[0] if after else h.body_start))
     rest = join_lines(blank_keep_lines(command, cuts))
+    moved = re.match(r"\s*cd[ \t]+[\w~./-]+[ \t]*[;\n]", rest)
+    known, at = _leading_literals(rest, moved.end() if moved else 0)
+    if known and not _SOURCES_RE.search(rest):  # which could set them again
+        later = fill(rest[at:], known) or rest[at:]
+        known = {k: v for k, v in known.items() if not _names_variable(later, k)}
+        rest, target = fill(rest, known) or rest, fill(target, known) or target
+    if _runs_unseen_name(rest):
+        return False
     bare = _outside_quotes(rest, quoted_spans(rest))
     if not _mentions(rest, bare, target):
         return True
@@ -2357,15 +2473,10 @@ def _names_variable(text: str, name: str) -> bool:
     return any(word.search(t) for t in (text, re.sub(r"['\"\\]", "", text)))
 
 
-def _plain_reading(command: str, hdocs: List[Heredoc]) -> Optional[str]:
-    """``command`` with its bodies blank, the literals it assigns first filled
-    in, and ``R=$(gh pr create ..)`` read as the gh call it is. None when any
-    variable or substitution is left, or something here runs text it is given:
-    then nobody can say from the text where a body ends up."""
+def _leading_literals(text: str, at: int = 0) -> Tuple[Dict[str, str], int]:
+    """The plain values ``text`` assigns first from ``at`` on, and where they end."""
     from prismor.runtime.command_facts import fill
-    text = blank_keep_lines(command, [(h.body_start, h.body_end) for h in hdocs])
     known: Dict[str, str] = {}
-    at = 0
     while True:
         m = _LEADING_LITERAL_RE.match(text, at)
         if not m:
@@ -2379,6 +2490,17 @@ def _plain_reading(command: str, hdocs: List[Heredoc]) -> Optional[str]:
             break
         known[name] = value
         at = m.end()
+    return known, at
+
+
+def _plain_reading(command: str, hdocs: List[Heredoc]) -> Optional[str]:
+    """``command`` with its bodies blank, the literals it assigns first filled
+    in, and ``R=$(gh pr create ..)`` read as the gh call it is. None when any
+    variable or substitution is left, or something here runs text it is given:
+    then nobody can say from the text where a body ends up."""
+    from prismor.runtime.command_facts import fill
+    text = blank_keep_lines(command, [(h.body_start, h.body_end) for h in hdocs])
+    known, at = _leading_literals(text)
     text = text[at:]
     text = fill(text, known) or text
 
@@ -2396,7 +2518,7 @@ def _plain_reading(command: str, hdocs: List[Heredoc]) -> Optional[str]:
     for name in captured:
         rest = re.sub(rf"\$(?:{name}(?!\w)|\{{{name}\}})", " ", rest)
     if (re.search(r"[$`]", rest) or any(_names_variable(rest, name) for name in (*known, *captured))
-            or _TEXT_RUNNER_RE.search(_GH_POST_RE.sub(" ", rest))):
+            or _TEXT_RUNNER_RE.search(_GH_POST_RE.sub(" ", rest)) or _SOURCES_RE.search(rest)):
         return None
     return text
 
