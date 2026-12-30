@@ -104,7 +104,7 @@ _DASHBOARD_HTML = Path(__file__).with_name("dashboard.html")
 # Chart.js, marked and the logo ship with the package: a CDN copy left the
 # dashboard on its loading screen with no network (initCharts threw first).
 _STATIC_DIR = Path(__file__).with_name("static")
-_STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".png": "image/png"}
+_STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".png": "image/png", ".woff2": "font/woff2"}
 # Routes whose JSON carries raw event text (commands, URLs, prompts, results).
 _EVENT_TEXT_ROUTES = frozenset({
     "/api/events", "/api/logs", "/api/logs/event", "/api/findings", "/api/approvals", "/api/sessions",

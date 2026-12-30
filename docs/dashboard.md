@@ -66,9 +66,13 @@ prismor dashboard --no-open         # headless: start the server, don't open a b
 > `prismor serve` is the deprecated alias of `prismor dashboard --no-open`.
 
 Serves a self-contained HTML dashboard plus a small JSON API over the local
-store. Charts and scripts ship with the package. The browser loads only icons
-from elsewhere: agent logos from thesvg.org and, on a session page, the favicon
-of a site the agent read. The recorded data stays on your machine.
+store. Charts, scripts, the heading font and all logos ship with the package. The
+browser loads one thing from elsewhere: on a session page, the favicon of a site
+the agent read. The recorded data stays on your machine.
+
+A brand logo is picked from a name, so it does not prove who made something. An
+MCP server gets one only when its whole name matches and nothing about it is
+flagged or waiting for review, and a host only on the company's own domain.
 
 The API answers only its own page: requests from another site's origin, or
 with a non-loopback `Host` header, get a 403. Bound to anything other than
