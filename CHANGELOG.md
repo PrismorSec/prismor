@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Changed
+- **The local dashboard has a new look.** White paper, thin blue lines and larger text, with status shown as a dot and a word. Policy Control, Extensions, Discovery and the Overview are laid out again so they are easier to read. Light and dark modes both stay.
+- **More things in the dashboard have an icon.** AI models, MCP servers, vault keys, network hosts, package registries, file types, extension types and every policy rule. An MCP server gets a brand logo only when its whole name matches and nothing about it is flagged or waiting for review. A host gets one only on the company's own domain.
+- **The dashboard no longer asks thesvg.org for logos.** They ship with the package, so they also work offline.
+
 ### Fixed
 - **A block caused by a busy computer says so.** When Prismor ran out of time, it always told you to shorten the command. If the computer is overloaded, it now gives the load and suggests closing idle sessions and trying again. The call is still blocked.
 - **`prismor status --perf` no longer lists a rule that was only cut short.** A rule that was running when Prismor stopped optional work to stay on time was shown under "Rules that raised".
