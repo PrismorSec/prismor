@@ -148,7 +148,12 @@ def _time_filter(conn: sqlite3.Connection, since: str, until: Optional[datetime]
     start = datetime.fromisoformat(since)
 
     def in_window(ts: str) -> bool:
-        return start < datetime.fromisoformat(ts.replace("Z", "+00:00")) <= until
+        # An exception here fails the whole query, and with it every budget.
+        try:
+            at = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            return start < (at if at.tzinfo else at.replace(tzinfo=timezone.utc)) <= until
+        except Exception:
+            return True  # unreadable: the text comparison decides, as for calendar periods
 
     conn.create_function("in_window", 1, in_window)
     return "ts >= ? AND in_window(ts)", start.isoformat(timespec="seconds")
