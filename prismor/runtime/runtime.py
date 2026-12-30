@@ -1319,11 +1319,14 @@ def evaluate_tool_call(
             # families: one `mcp__<server>__*` entry switches off a whole server.
             _otags = resolve_tool_tags(event, families=True)
             if _otags:
-                for _d in _org_denies:
+                # The first hit decides, so denies go before approval rules: a
+                # deny wins whatever order the entries were added in.
+                for _d in sorted((d for d in _org_denies if isinstance(d, dict)),
+                                 key=lambda d: d.get("action") == "step_up"):
                     # 'allow' entries are handled in the block below; anything
                     # else we do not understand is skipped rather than guessed
                     # at, so an unknown action can never weaken a decision.
-                    if not isinstance(_d, dict) or _d.get("action", "deny") not in ("deny", "step_up"):
+                    if _d.get("action", "deny") not in ("deny", "step_up"):
                         continue
                     _otn = _d.get("tool")
                     if not tag_matches(_otn, _otags):
