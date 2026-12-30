@@ -576,7 +576,8 @@ def _format_spend_finding(finding: Dict[str, Any], report: Dict[str, Any],
     elif event_type == "model_policy":
         finding["evidence"] = f"model {report['model']} {report['reason']}"
     else:
-        period = f" this {report['period'][:-2].replace('dai', 'day')}" if report.get("period") else ""
+        period = {"hourly": " in the last 60 minutes", "daily": " this day",
+                  "weekly": " this week", "monthly": " this month"}.get(report.get("period"), "")
         usd = lambda v: f"${v:.2f}" if v >= 0.01 or v == 0 else f"${v:.4f}"  # noqa: E731
         finding["evidence"] = (f"{report.get('scope', 'session')} {report.get('seat', '')}: "
                                f"{usd(report['used'])} of {usd(report['limit'])}{period}")
