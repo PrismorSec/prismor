@@ -1,9 +1,13 @@
 ## [Unreleased]
 
+## [1.97.0] — 2026-12-30
+
 ### Added
+- **Spend budgets can use a rolling hour.** Set `period: hourly` and each charge counts for 60 minutes. Prismor 1.96.0 and earlier do not know this setting and drop the whole budget list, so update every device before you use it. See [spend budgets](docs/prismor-runtime.md#allowed-models-and-spend-budgets).
 - **Messages between agents are screened as handoffs.** In Claude Code, Codex and Antigravity, a message from one agent to another is now checked like a handoff. A secret in it is recorded, and blocked when the data boundary is enforced. Codex encrypts some of these messages, and Prismor cannot read those. Existing Codex installs need `prismor install-hooks` again.
 - **A new rule protects team mailboxes, task files and swarm boards** from being edited by an agent.
 - **The console can tell when it holds only part of a session.** Calls made in a personal folder are not uploaded, so a session that moved between one and an org repo looked complete, and could read "0 blocked" when calls were blocked. Such a session now sends one marker with its id, the agent and the time. It does not name the folder or say why or how much was left out. A session that stays in personal folders still sends nothing. See [what leaves the box](docs/connecting-to-the-platform.md#3-redacted-telemetry-what-leaves-the-box).
+
 ### Security
 - **Text a command writes to a file is checked more strictly when the same command may also run that file.**
 
