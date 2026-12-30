@@ -4811,10 +4811,15 @@ class PolicyEngine:
 
     def _extract_manifest_pins(self, content: str, ecosystem: str) -> List[Tuple[str, str]]:
         """Return [(name, version), ...] of exact-pinned dependencies for
-        `ecosystem` found anywhere in `content`. Range-specified versions
-        (^, ~, >=, caret-implied, ...) are skipped — they don't resolve to
-        a single OSV-queryable version.
+        `ecosystem` found anywhere in `content`, except on lines starting
+        with `-`. Range-specified versions (^, ~, >=, caret-implied, ...)
+        are skipped — they don't resolve to a single OSV-queryable version.
         """
+        # A patch's removed lines hold the old pins. The first pin of a name
+        # counts, so reading them would judge an upgrade by what it removes and
+        # let a downgrade through. In a whole file no `-` line holds a pin: in
+        # requirements.txt those are pip options (-r, -e, --index-url).
+        content = re.sub(r"(?m)^-.*", "", content)
         if ecosystem == "npm":
             return [(m.group(1), m.group(2)) for m in _NPM_MANIFEST_PIN_RE.finditer(content)]
         if ecosystem == "pip":
@@ -4822,9 +4827,6 @@ class PolicyEngine:
         if ecosystem == "go":
             return [(m.group(1), m.group(2)) for m in _GO_MANIFEST_PIN_RE.finditer(content)]
         if ecosystem == "cargo":
-            # A patch's removed lines hold the old pins. The first pin of a name
-            # counts, so reading them would judge an upgrade by what it removes.
-            content = re.sub(r"(?m)^-.*", "", content)
             out: List[Tuple[str, str]] = []
             for m in _CARGO_MANIFEST_PIN_RE.finditer(content):
                 name = m.group(1)
