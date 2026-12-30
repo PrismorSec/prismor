@@ -4,8 +4,11 @@
 - **The local dashboard has a new look.** White paper, thin blue lines and larger text, with status shown as a dot and a word. Policy Control, Extensions, Discovery and the Overview are laid out again so they are easier to read. Light and dark modes both stay.
 - **More things in the dashboard have an icon.** AI models, MCP servers, vault keys, network hosts, package registries, file types, extension types and every policy rule. An MCP server gets a brand logo only when its whole name matches and nothing about it is flagged or waiting for review. A host gets one only on the company's own domain.
 - **The dashboard no longer asks thesvg.org for logos.** They ship with the package, so they also work offline.
+- **The session page is easier to read.** The first prompt is the title, and each prompt has its calls below it in time order. Prompts show in plain words, without the agent's own tags.
+- **"Stopped by Prismor" shows what kind of block each one was.** Four counts filter the list: policy rule, secret guard, too large to check and check timed out.
 
 ### Fixed
+- **A block reason in the dashboard is no longer cut before the way out of it.** It was cut at 300 characters.
 - **A block caused by a busy computer says so.** When Prismor ran out of time, it always told you to shorten the command. If the computer is overloaded, it now gives the load and suggests closing idle sessions and trying again. The call is still blocked.
 - **`prismor status --perf` no longer lists a rule that was only cut short.** A rule that was running when Prismor stopped optional work to stay on time was shown under "Rules that raised".
 - **`prismor deps` reads every dependency section of `Cargo.toml` and `package.json`.** It skipped dev, build, target-specific and workspace crates, crates written as their own table (`[dependencies.serde]`), and npm `optionalDependencies`. A renamed crate is now checked under its real name, and a `Cargo.toml` that is not valid TOML is reported instead of read as empty.

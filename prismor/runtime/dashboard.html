@@ -1562,35 +1562,23 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
     background:none; border:0; padding:6px 8px; border-radius:8px; cursor:pointer; color:inherit; }
   .tree-row:hover { background:var(--gray-50); }
   .tree-row.turn { padding:7px 8px; }
-  .tree-row.lane .tree-lane-label { font-size: 13px; text-transform: none; letter-spacing: 0; color:var(--gray-500); }
   .tree-caret { width:12px; flex:none; color:var(--gray-400); transition:transform .12s ease; }
   .tree-row.collapsed .tree-caret { transform:rotate(-90deg); }
   .tree-turn-label { font-weight: 600; color:var(--gray-800); }
   .tree-turn-sub { color:var(--gray-500); font-weight:400; margin-left:8px; min-width:0;
     overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .tree-row.refused .tree-turn-sub { color:var(--red); }
-  .tree-count { margin-left:auto; flex:none; font-size: 13px; font-weight:600; color:var(--gray-500);
-    background:var(--gray-100); border-radius:8px; padding:1px 7px; min-width:20px; text-align:center; }
-  .tree-row.turn .tree-count { color:var(--gray-700); }
   .tree-children { margin-left:14px; padding-left:10px; border-left:1px solid var(--gray-200); }
   .tree-children.hidden { display:none; }
   .sess-id.link { cursor:pointer; }
   .sess-id.link:hover { text-decoration:underline; }
   .sess-act-btn.open { border-color:var(--gray-300); color:var(--gray-800); font-weight:600; }
   .sess-act-btn.open:hover { background:var(--gray-100); }
-  .tree-lane-icon { width:14px; height:14px; flex:none; color:var(--gray-400); }
-  .tree-row.lane:hover .tree-lane-icon { color:var(--gray-600); }
-  .tree-lane-label { font-weight:600; color:var(--gray-700); }
   .tree-leaf { display:flex; align-items:center; gap:9px; width:100%; text-align:left;
     background:none; border:0; padding:5px 8px; border-radius:8px; cursor:pointer; color:inherit; }
   .tree-leaf:hover { background:var(--gray-50); }
   .tree-leaf.sel { background:var(--gray-100); }
   .tree-leaf.sel .tree-text { color:var(--gray-900); font-weight:500; }
-  .tree-dot { width:8px; height:8px; border-radius:50%; flex:none; background:var(--green-500); }
-  .tree-dot.warn { background: var(--sev-medium); }
-  .tree-dot.block { background:#ef4444; }
-  .tree-id { flex:none; font-size: 13px; font-weight:600;
-    color:var(--gray-500); background:var(--gray-100); border-radius:6px; padding:1px 6px; }
   .tree-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--gray-700); }
   .tree-leaf.blocked .tree-text { color:var(--danger-ink); font-weight:600; }
   .hook-chip { flex:none; font-size: 13px; font-weight:600; border-radius:999px; padding:1px 7px; margin-left:6px;
@@ -3915,7 +3903,6 @@ html .page :is(.policy-scope-nav,.ext-kinds),html .page :is(.policy-scope-btn,.p
 .page .aui-tcg{padding:8px 12px}
 #sessToolGroupBar .aui-tcg-pills{flex:0 1 auto;flex-wrap:wrap;height:auto}
 .tree-row.turn b,.tree-row.turn strong,.tree-row.turn>span:not(.tree-count){white-space:nowrap}
-html .page .tree-id,html .page .tree-count{height:auto;padding:0;border:0;background:none;box-shadow:none;font-weight:500;color:var(--sui-fg-subtle)}
 html .page .sess-act-btn:is(.pause,.resume,.clear){border-color:var(--sui-border-emph);background:var(--sui-surface);color:var(--sui-fg)}
 html .page .sess-act-btn:is(.pause,.resume,.clear):hover{background:var(--sui-hover-solid)}
 .page input[type=checkbox]:not(.gs-sw){accent-color:var(--blue)}
@@ -4302,21 +4289,97 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
   .ag-sel>span{display:none}.ag-sel :is(select,.aui-sel){max-width:150px}
   .aui-menu{max-width:calc(100vw - 16px)}
 }
+/* ═══ Session page: the flow reads as a conversation ═══ */
+#page-session .session-hero-main{flex:1 1 360px;flex-wrap:nowrap;gap:12px;min-width:0}
+#page-session .sx-logo{flex:none;width:36px;height:36px;display:grid;place-items:center;border:1px solid var(--sui-border);border-radius:10px}
+#page-session .sx-logo:empty{display:none}
+#page-session .sx-logo .agent-ico{width:20px;height:20px}
+#page-session .sx-hero-text{min-width:0;flex:1}
+#page-session .sx-name{font-size:16px;font-weight:600;line-height:22px;color:var(--sui-fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#page-session .sx-sub{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px}
+#page-session .session-hero-id{font:13px/18px var(--font-ui);font-variant-numeric:tabular-nums;color:var(--sui-fg-subtle);background:none;border:0;padding:0;cursor:pointer;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#page-session .session-hero-id:hover{text-decoration:underline}
+
+#page-session .sess-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));overflow:hidden;flex:none}
+#page-session .sess-summary:not(:has(> :not([hidden]))){display:none}
+#page-session .sess-summary>.sess-ran-under:not([hidden]){display:contents}
+#page-session .sess-summary .sess-ext-all{min-width:0;margin:0;padding:0 14px;border:0;box-shadow:0 0 0 1px var(--sui-border-muted)}
+#page-session .sess-summary .sess-ext-all[open]{grid-column:1/-1;order:2}
+#page-session .sess-summary .dev-row{grid-column:1/-1;padding:6px 14px;box-shadow:0 0 0 1px var(--sui-border-muted)}
+#page-session .sess-summary .sess-ext-head{grid-template-columns:8px minmax(0,1fr) auto;gap:4px 8px;padding:10px 0;align-content:start}
+#page-session .sess-summary .sess-ext-toggle{grid-row:1;grid-column:3}
+#page-session .sess-summary .sess-sum{grid-column:2/-1;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:14px;line-height:20px;color:var(--sui-fg)}
+#page-session .sess-summary .sess-ran-title{color:var(--sui-fg-subtle);font-weight:500}
+
+#page-session .flow-card{container-type:inline-size}
+#page-session .tree-turn{display:block;margin:0;padding:8px 10px;border-top:1px solid var(--sui-border-muted)}
+#page-session .tree-turn:first-child{border-top:0}
+#page-session .tree-row.turn{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;width:100%;padding:2px 8px 6px 48px}
+#page-session .tree-row.turn.solo{padding-left:8px}
+#page-session .tree-turn-label{font-size:13px;font-weight:500;color:var(--sui-fg-subtle);white-space:nowrap}
+#page-session .sx-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;font-size:13px;color:var(--sui-fg-subtle)}
+#page-session .tree-turn>.tree-children{position:relative;margin:0;padding:0;border:0}
+#page-session .tree-turn>.tree-children.hidden{display:none}
+#page-session .tree-turn>.tree-children::before{content:'';position:absolute;left:22px;top:0;bottom:18px;width:1px;background:var(--sui-border)}
+
+#page-session .sx-step{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;column-gap:12px;width:100%;padding:5px 8px;text-align:left}
+#page-session .sx-ico{position:relative;width:28px;height:28px;display:grid;place-items:center;border:1px solid var(--sui-border);border-radius:8px;background:var(--sui-surface);color:var(--sui-fg-muted)}
+#page-session .sx-ico .icon{width:15px;height:15px}
+#page-session .sx-step.warned .sx-ico{border-color:var(--wait);color:var(--wait)}
+#page-session .sx-step.blocked .sx-ico{border-color:var(--stop);color:var(--stop)}
+#page-session .sx-main{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:13px;line-height:20px;color:var(--sui-fg)}
+#page-session .sx-main .tree-text{display:inline;color:inherit;font-weight:400}
+#page-session .sx-verb{font-weight:600}
+#page-session .sx-step:not(.sx-ask):not(.reply) .sx-verb~.tree-text{color:var(--sui-fg-muted)}
+#page-session .sx-step.sx-ask .tree-text,#page-session .sx-step.reply .tree-text{white-space:normal;overflow:visible}
+#page-session .sx-server{margin-left:8px;color:var(--sui-fg-subtle)}
+#page-session .sx-side{display:flex;align-items:center;justify-content:flex-end;gap:10px;font-size:13px}
+#page-session .sx-side .tree-ts{margin:0;min-width:64px;text-align:right;color:var(--sui-fg-subtle);white-space:nowrap}
+#page-session .sx-step.reply{align-items:start}
+#page-session .sx-step.reply .sx-main{white-space:normal;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;color:var(--sui-fg-muted);padding-top:4px}
+#page-session .sx-step.sx-ask .sx-ico{border-radius:50%;background:var(--sui-border-muted);border-color:var(--sui-border-muted);color:var(--sui-fg)}
+#page-session .sx-ask .sx-main{font-size:15px;font-weight:600;line-height:22px;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:anywhere;padding-top:3px}
+#page-session .sx-ask .sx-main .tree-text{font-weight:600}
+#page-session .sx-ask .sx-verb{margin-right:4px;font-size:13px;font-weight:500;color:var(--sui-fg-subtle)}
+#page-session .sx-ask{align-items:start}
+#page-session .tree-turn>.sx-ask .tree-ts{display:none}
+#page-session .sx-flag{display:inline-flex;align-items:center;gap:6px;font-weight:600;white-space:nowrap;color:var(--sui-fg)}
+#page-session .sx-flag i{width:7px;height:7px;border-radius:50%;background:var(--wait)}
+#page-session .sx-flag.block i{background:var(--stop)}
+#page-session .node-panel .drawer-policy-card{border-left:0}
+
+@container (max-width:640px){
+  #page-session .sx-step{grid-template-columns:28px minmax(0,1fr)}
+  #page-session .sx-side{grid-column:2;justify-content:flex-start;flex-wrap:wrap}
+  #page-session .sx-side .tree-ts{text-align:left}
+}
+
+/* ═══ Stopped by Prismor: what refused, then each call ═══ */
+.stop-kinds{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:0 0 8px}
+.stop-kind{display:flex;flex-direction:column;gap:2px;padding:10px 12px;text-align:left;cursor:pointer;background:var(--sui-surface);border:1px solid var(--sui-border);border-radius:8px;color:var(--sui-fg)}
+.stop-kind:hover{background:var(--sui-hover)}
+.stop-kind[aria-pressed="true"]{border-color:var(--sui-fg);box-shadow:0 0 0 1px var(--sui-fg)}
+.stop-kind b{font-size:22px;line-height:26px;font-weight:600;font-variant-numeric:tabular-nums}
+.stop-kind span{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--sui-fg-subtle)}
+.stop-kind i{width:7px;height:7px;border-radius:50%;background:var(--stop)}
+.stop-kind.timeout i{background:var(--wait)}
+.stop-list{max-height:440px;overflow-y:auto}
+.stop-row{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:start;gap:4px 12px;padding:10px 4px;border-top:1px solid var(--sui-border-muted)}
+.stop-row:first-child{border-top:0}
+.stop-ico{width:28px;height:28px;display:grid;place-items:center;border:1px solid var(--sui-border);border-radius:8px;color:var(--stop)}
+.stop-ico .icon{width:15px;height:15px}
+.stop-row.timeout .stop-ico{color:var(--wait)}
+.stop-text{min-width:0}
+.stop-cmd{font-size:13px;line-height:20px;font-weight:500;color:var(--sui-fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stop-why{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;width:100%;padding:0;border:0;background:none;text-align:left;cursor:pointer;font:13px/19px var(--font-ui);color:var(--sui-fg-subtle);overflow-wrap:anywhere}
+.stop-why.open{display:block}
+.stop-side{display:flex;flex-direction:column;align-items:flex-end;gap:2px;font-size:13px;line-height:19px;color:var(--sui-fg-subtle);white-space:nowrap}
+@media (max-width:700px){.stop-row{grid-template-columns:28px minmax(0,1fr)}.stop-side{grid-column:2;flex-direction:row;gap:10px;align-items:center}}
 </style>
 </head>
 <body>
 <svg style="display:none" aria-hidden="true">
   <!-- Lane icons from keyline-icons (MIT), 24x24 stroke grid. -->
-  <symbol id="kl-context" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5C4 3.3431 5.3431 2 7 2L17 2C18.6569 2 20 3.3431 20 5L20 20.9983C20 21.7895 19.1248 22.2673 18.4592 21.8395L12.8111 18.8514C12.317 18.5338 11.683 18.5338 11.1889 18.8514L5.5408 21.8395C4.8752 22.2673 4 21.7895 4 20.9983Z"/></symbol>
-  <symbol id="kl-files" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H8C5.79086 2 4 3.79086 4 6V18C4 20.2091 5.79086 22 8 22H16C18.2091 22 20 20.2091 20 18V8L14 2ZM14 2V5C14 6.65685 15.3431 8 17 8H20M8 13H12M8 17H16"/></symbol>
-  <symbol id="kl-mcp" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2L18 2C19.1046 2 20 2.8954 20 4L20 8C20 9.1046 19.1046 10 18 10L6 10C4.8954 10 4 9.1046 4 8L4 4C4 2.8954 4.8954 2 6 2ZM6 14L18 14C19.1046 14 20 14.8954 20 16L20 20C20 21.1046 19.1046 22 18 22L6 22C4.8954 22 4 21.1046 4 20L4 16C4 14.8954 4.8954 14 6 14Z" fill="none"/> <path d="M9 6C9 6.5523 8.5523 7 8 7C7.4477 7 7 6.5523 7 6C7 5.4477 7.4477 5 8 5C8.5523 5 9 5.4477 9 6ZM13 6C13 6.5523 12.5523 7 12 7C11.4477 7 11 6.5523 11 6C11 5.4477 11.4477 5 12 5C12.5523 5 13 5.4477 13 6ZM9 18C9 18.5523 8.5523 19 8 19C7.4477 19 7 18.5523 7 18C7 17.4477 7.4477 17 8 17C8.5523 17 9 17.4477 9 18ZM13 18C13 18.5523 12.5523 19 12 19C11.4477 19 11 18.5523 11 18C11 17.4477 11.4477 17 12 17C12.5523 17 13 17.4477 13 18Z" fill="currentColor" stroke="none"/></symbol>
-  <symbol id="kl-network" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12ZM2 12H22M12 2C14.6667 5 16 8.5 16 12C16 15.5 14.6667 19 12 22C9.33333 19 8 15.5 8 12C8 8.5 9.33333 5 12 2Z"/></symbol>
-  <symbol id="kl-other" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12H5.01M12 12H12.01M19 12H19.01"/></symbol>
-  <symbol id="kl-prompt" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 3 C20.6569 3 22 4.3431 22 6 C22 7.6569 20.6569 9 19 9 C17.3431 9 16 7.6569 16 6 C16 4.3431 17.3431 3 19 3 ZM12.668 3.0179 C12.4456 3.006 12.2228 3 12 3 C6.4772 3 2 6.5817 2 11 C2 12.9769 2.915 14.8839 4.5686 16.353 L5 21 L9.5808 18.7624 C10.3721 18.9202 11.1845 19 12 19 C16.8496 19 21.0003 16.2162 21.8466 12.3961" fill="none"/></symbol>
-  <symbol id="kl-assistant" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2zM8 9h8M8 13h5"/></symbol>
-  <symbol id="kl-shell" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5L10.5571 10.6204C10.7899 10.8199 10.7899 11.1801 10.5571 11.3796L4 17M20 19H13"/></symbol>
-  <symbol id="kl-task" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6v6l4 2M22 12c0 5.5228-4.4772 10-10 10S2 17.5228 2 12 6.4772 2 12 2s10 4.4772 10 10Z"/></symbol>
-  <symbol id="kl-tools" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.682 8.8536L20.2678 7.2678C20.4553 7.0802 20.7097 6.9749 20.9749 6.9749C21.4902 6.9749 21.9211 7.3664 21.9703 7.8794C21.9901 8.0857 22 8.2928 22 8.5C22 12.0899 19.0899 15 15.5 15C11.9101 15 9 12.0899 9 8.5C9 4.9101 11.9101 2 15.5 2C15.7072 2 15.9143 2.0099 16.1206 2.0297C16.6336 2.0789 17.0251 2.5098 17.0251 3.0251C17.0251 3.2903 16.9198 3.5447 16.7322 3.7322L15.1464 5.318C14.6776 5.7869 14.4142 6.4227 14.4142 7.0858C14.4142 8.4665 15.5335 9.5858 16.9142 9.5858C17.5773 9.5858 18.2131 9.3224 18.682 8.8536ZM15.3955 14.9992C15.3688 14.9987 15.342 14.9985 15.3152 14.9985C13.9891 14.9985 12.7173 15.5253 11.7797 16.463L7.1213 21.1213C6.5587 21.6839 5.7956 22 5 22C3.3431 22 2 20.6569 2 19C2 18.2044 2.3161 17.4413 2.8787 16.8787L7.537 12.2203C8.4747 11.2827 9.0015 10.0109 9.0015 8.6848C9.0015 8.658 9.0013 8.6312 9.0008 8.6045"/></symbol>
 </svg>
 
 
@@ -5042,7 +5105,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 
   <div class="card" style="margin-bottom:16px">
     <div class="card-title">Stopped by Prismor <span class="dev-quiet" id="stopsNote"></span></div>
-    <div id="stopsOut" class="dev-list" style="max-height:360px;overflow-y:auto"><div class="empty">Loading…</div></div>
+    <div id="stopsOut"><div class="empty">Loading…</div></div>
   </div>
 
   <div class="bar sess-filters" id="sessFilters">
@@ -5238,9 +5301,14 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 
   <div class="session-hero">
     <div class="session-hero-main">
-      <div class="session-hero-title">Session</div>
-      <div class="session-hero-id" id="sessFlowId">-</div>
-      <div class="session-hero-meta" id="sessFlowMeta"></div>
+      <span class="sx-logo" id="sessFlowLogo"></span>
+      <div class="sx-hero-text">
+        <div class="sx-name" id="sessFlowName">Session</div>
+        <div class="sx-sub">
+          <div class="session-hero-meta" id="sessFlowMeta"></div>
+          <button type="button" class="session-hero-id" id="sessFlowId" title="Copy session id" onclick="auiCopyText(this.textContent, this)">-</button>
+        </div>
+      </div>
     </div>
     <div class="sess-ctrl-btns" id="sessFlowActions"></div>
   </div>
@@ -5258,15 +5326,10 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
     <div>
       <div class="flow-card">
         <div class="flow-head">
-          <span class="flow-head-title" id="sessFlowTitle">Session: click any row for details</span>
+          <span class="flow-head-title" id="sessFlowTitle">What happened, newest first</span>
           <div class="tree-toolbar" id="sessTreeToggles">
             <button class="tree-btn" onclick="treeToggleAll(false)">Expand all</button>
             <button class="tree-btn" onclick="treeToggleAll(true)" title="Fold every turn down to one row with the prompt that started it">Collapse to prompts</button>
-          </div>
-          <div class="flow-legend">
-            <span><i class="allow"></i>allowed</span>
-            <span><i class="warn"></i>warn</span>
-            <span><i class="block"></i>blocked</span>
           </div>
         </div>
         <div id="sessToolGroupBar"></div>
@@ -6464,15 +6527,15 @@ function renderSessionExtensions() {
   const used = d.extensions.filter(x => x.role !== 'ambient'), hooks = d.extensions.filter(x => x.role === 'ambient');
   const unrev = used.filter(x => !x.reviewed).length;
   const hookUnrev = hooks.filter(h => !h.reviewed && !sessHookParts(h).prismor).length;
-  const names = used.slice(0, 3).map(x => '<b>' + safe(x.name) + '</b>').join(', ') + (used.length > 3 ? ' +' + (used.length - 3) : '');
+  const label = x => /^[0-9a-f-]{30,}$/i.test(x.name) ? 'MCP server' : x.name;
+  const names = used.slice(0, 3).map(x => '<b>' + safe(label(x)) + '</b>').join(', ') + (used.length > 3 ? ' +' + (used.length - 3) : '');
   // Group hooks by where they came from, so 22 rows read as 4 sources.
   const bySrc = new Map(), allRuns = sessHookRuns();
   hooks.forEach(h => { const k = sessHookParts(h).from; bySrc.set(k, (bySrc.get(k) || []).concat([h])); });
   const toReview = unrev + hookUnrev;
-  const line = [used.length ? names : 'no skills or MCP',
+  const line = [toReview && '<b class="sess-warn">' + toReview + ' to review</b>', used.length ? names : 'no skills or MCP',
     hooks.length && hooks.length + ' hook' + (hooks.length === 1 ? '' : 's') + ' from ' + bySrc.size + ' source' + (bySrc.size === 1 ? '' : 's'),
-    (d.fetched || []).length && d.fetched.length + ' doc' + (d.fetched.length === 1 ? '' : 's') + ' fetched',
-    toReview && '<b class="sess-warn">' + toReview + ' to review</b>'].filter(Boolean).join(' · ');
+    (d.fetched || []).length && d.fetched.length + ' doc' + (d.fetched.length === 1 ? '' : 's') + ' fetched'].filter(Boolean).join(' · ');
   const hookGroups = [...bySrc].sort((a, b) => (a[0] === 'Prismor') - (b[0] === 'Prismor') || b[1].length - a[1].length).map(([src, hs]) => {
     const bad = hs.filter(h => !h.reviewed && src !== 'Prismor').length;
     return '<details class="sess-ext-hooks"' + (_sessExtOpen['__h' + src] ? ' open' : '') + ' ontoggle="_sessExtOpen[\'__h' + safeJsArg(src) + '\']=this.open"><summary class="sess-hook-src">' +
@@ -6575,19 +6638,24 @@ function devFindInFlow(c) {
   });
   return best;
 }
+function openTurnOf(leaf) {
+  for (let el = leaf && leaf.parentElement; el && el.id !== 'sessFlowCanvas'; el = el.parentElement) {
+    if (!el.classList.contains('hidden')) continue;
+    // A subagent's list opens by its own button, so the button's label follows.
+    if (el.classList.contains('sa-calls')) el.previousElementSibling.click();
+    else if (el.classList.contains('tree-children')) {
+      el.classList.remove('hidden');
+      if (el.previousElementSibling) el.previousElementSibling.classList.remove('collapsed');
+    }
+  }
+}
 function devLocate(n) { devLocateRow(devFindInFlow(_devFails[n] || {})); }
 function devLocateRow(idx) {
   // idx counts the whole session, and a filter hides rows and renumbers the rest.
   if (_flowVerdictFilter !== 'all') setFlowVerdictFilter('all');
   const leaf = idx < 0 ? null : document.querySelector('#sessFlowCanvas .tree-leaf[data-idx="' + idx + '"]');
   if (!leaf) return toast('That call is not in the recorded flow below (it keeps the most recent events).', true);
-  // Open every collapsed turn and lane above it.
-  for (let el = leaf.parentElement; el && el.id !== 'sessFlowCanvas'; el = el.parentElement) {
-    if (el.classList.contains('tree-children') && el.classList.contains('hidden')) {
-      el.classList.remove('hidden');
-      if (el.previousElementSibling) el.previousElementSibling.classList.remove('collapsed');
-    }
-  }
+  openTurnOf(leaf);
   selectFlowNode(idx);
   leaf.scrollIntoView({behavior: 'smooth', block: 'center'});
   leaf.classList.remove('flash'); void leaf.offsetWidth; leaf.classList.add('flash');
@@ -6942,22 +7010,51 @@ async function loadFriction() {
   }
 }
 // What Prismor stopped in the window: the calls the Blocked tile counts and Logs lists as blocked.
-let _stopsDrawn = false;
+let _stopsDrawn = false, _stops = null, _stopKind = '';
+const STOP_KINDS = [['rule', 'Policy rule'], ['secret', 'Secret guard'], ['size', 'Too large to check'], ['timeout', 'Check timed out']];
+// One refusal in words. Prismor's own messages say which part refused; anything else is a policy rule.
+function stopParts(s) {
+  let why = String(s.error || '').replace(/^\w+:\S+ hook error: (\[.*?\]: )?/, '').replace(/^Prismor blocked this action: /, '').replace(/^\[(CRITICAL|HIGH|MEDIUM|LOW)\] /, '');
+  const kind = s.by === 'timeout' ? 'timeout' : /^Prismor (cloaking|publish gate):/.test(why) ? 'secret' : /^Shell command is [\d,]+ characters/.test(why) ? 'size' : 'rule';
+  if (kind === 'timeout') {
+    const stage = /during stage: ([^)]+)\)/.exec(why);
+    why = "Prismor's check ran out of time" + (stage ? ' during ' + stage[1] : '') + ', so the call was refused.';
+  }
+  const home = t => t.replace(/\/(?:Users|home)\/[^/\s'"]+/g, '~');
+  why = home(why.replace(/^Prismor (cloaking|publish gate): /, ''));
+  why = why.charAt(0).toUpperCase() + why.slice(1);
+  const full = String(s.detail || '').slice(0, 2000);
+  // The folder a command starts in repeats on most rows; the tooltip keeps the whole command.
+  const cmd = home(full.replace(/^cd\s+(?:"[^"]*"|'[^']*'|[^\s;&-][^\s;&]*)(?:\s*(?:&&|;)|\s)\s*(?=\S)/, '').split('\n')[0]).slice(0, 300);
+  const tool = String(s.tool || '');
+  const icon = /^(bash|shell)$/i.test(tool) ? 'terminal' : /^read$/i.test(tool) ? 'file' : /^(write|edit)/i.test(tool) ? 'pen' : /^web/i.test(tool) ? 'globe' : tool.startsWith('mcp__') ? 'plug' : 'puzzle';
+  return {kind, why, full, cmd, icon, tool: icon === 'terminal' ? '' : tool};
+}
+function pickStopKind(kind) {
+  _stopKind = _stopKind === kind ? '' : kind;
+  renderStops(_stops);
+  const again = document.querySelector('#stopsOut .stop-kind.' + kind);  // the redraw replaced the button
+  if (again) again.focus();
+}
 function renderStops(d) {
-  const out = document.getElementById('stopsOut'), all = d.stops || [], total = d.stopsTotal || 0;
-  const rules = all.filter(s => s.by === 'prismor'), late = all.filter(s => s.by === 'timeout');
+  const out = document.getElementById('stopsOut'), all = (d.stops || []).map(s => Object.assign(stopParts(s), {s})), total = d.stopsTotal || 0;
   _stopsDrawn = true;
+  _stops = d;
   document.getElementById('stopsNote').textContent = total + ' call' + (total === 1 ? '' : 's') + ' in the last ' + (d.stopsDays === 1 ? '24 hours' : d.stopsDays + ' days') +
-    (total > all.length ? ' · last ' + all.length + ' of ' + total : '');
-  const row = s => {
-    const cmd = String(s.detail || '').split('\n')[0], why = String(s.error || '').replace(/^\w+:\S+ hook error: (\[.*?\]: )?/, '');
-    return '<div class="dev-row"><div><b>' + safe(s.tool) + '</b> ' + safe(cmd.length > 160 ? cmd.slice(0, 160) + '…' : cmd) + '</div>' +
-      '<div class="dev-err">' + safe(why) + '</div>' +
-      '<div class="dev-quiet" style="margin:0">' + safe(extWhen(s.ts)) + ' · <a class="ext-sess" href="#/session/' + encodeURIComponent(s.sessionId) + '">session ' + safe(s.sessionId.slice(0, 8)) + '</a></div></div>';
-  };
+    (total > all.length ? ' · the newest ' + all.length + ' are counted here' : '');
+  const count = k => all.filter(x => x.kind === k).length;
+  if (_stopKind && !count(_stopKind)) _stopKind = '';
+  const kinds = STOP_KINDS.filter(([k]) => count(k)).map(([k, label]) => '<button type="button" class="stop-kind ' + k + '" aria-pressed="' + (_stopKind === k) + '" onclick="pickStopKind(\'' + k + '\')"><b>' + count(k) + '</b><span><i></i>' + label + '</span></button>').join('');
+  // Timeouts are listed on request: they would bury what a rule or guard decided.
+  const shown = all.filter(x => _stopKind ? x.kind === _stopKind : x.kind !== 'timeout');
+  const row = x => '<div class="stop-row ' + x.kind + '">' +
+    '<span class="stop-ico"><svg class="icon" aria-hidden="true"><use href="#i-' + x.icon + '"/></svg></span>' +
+    '<div class="stop-text"><div class="stop-cmd" title="' + safeAttr(x.full) + '">' + (x.tool ? '<b>' + safe(x.tool) + '</b> ' : '') + safe(x.cmd) + '</div>' +
+      '<button type="button" class="stop-why" aria-expanded="false" onclick="this.setAttribute(\'aria-expanded\', this.classList.toggle(\'open\'))">' + safe(x.why) + '</button></div>' +
+    '<div class="stop-side"><span>' + safe(extWhen(x.s.ts)) + '</span><a class="ext-sess" href="#/session/' + encodeURIComponent(x.s.sessionId) + '">session ' + safe(x.s.sessionId.slice(0, 8)) + '</a></div></div>';
   const unsure = d.stopsUnsure || 0;
-  out.innerHTML = (rules.map(row).join('') || '<div class="empty">No rule or guard stopped a call.</div>') +
-    (late.length ? '<details class="dev-fail-full"><summary>' + late.length + ' more refused because the Prismor check timed out</summary>' + late.map(row).join('') + '</details>' : '') +
+  out.innerHTML = (kinds ? '<div class="stop-kinds">' + kinds + '</div>' : '') +
+    '<div class="stop-list">' + (shown.map(row).join('') || '<div class="empty">No rule or guard stopped a call.</div>') + '</div>' +
     (unsure ? '<div class="dev-quiet" style="margin:8px 0 0">' + unsure + ' of these come' + (unsure === 1 ? 's' : '') + ' from Prismor\'s own record, because the agent left no transcript to read. If Prismor was paused at the time, the call ran.</div>' : '');
 }
 
@@ -9118,6 +9215,8 @@ async function openSessionView(sessionId, workspace, isBack){
   _sessionViewState = { sessionId, workspace: ws, agent:'', data:null };
   if (!isBack) recordView({view:'session', id:sessionId, ws});
   document.getElementById('sessFlowId').textContent = sessionId;
+  document.getElementById('sessFlowName').textContent = 'Session';
+  document.getElementById('sessFlowLogo').innerHTML = '';
   document.getElementById('sessFlowMeta').innerHTML = '';
   document.getElementById('sessFlowActions').innerHTML = '';
   document.getElementById('sessFlowCanvas').innerHTML = '<div class="flow-empty">Loading session flow…</div>';
@@ -9172,10 +9271,17 @@ function renderSessionView(data){
       '<button class="sess-act-btn clear" onclick="sessViewAction(\'clear\')">Clear scope</button>';
   }
 
+  const first = trail.find(isPromptEvent), name = document.getElementById('sessFlowName');
+  name.textContent = name.title = first ? eventSummary(first) : 'Session';
+  document.getElementById('sessFlowLogo').innerHTML = agentIcon(agent);
+
   renderSessionFlow(trail);
   renderSessionUsed(trail);
   const interesting = trail.map((e,i)=>({i,v:flowVerdict(e)})).filter(o=>o.v!=='allow');
-  if (interesting.length) selectFlowNode(interesting[interesting.length-1].i);
+  if (interesting.length) {
+    selectFlowNode(interesting[interesting.length-1].i);
+    openTurnOf(document.querySelector('#sessFlowCanvas .tree-leaf.sel'));
+  }
   else renderNodePanelDefault(data);
 }
 async function loadSessionCost(sessionId){
@@ -9278,8 +9384,6 @@ const LANE_LABEL = {
   prompt:'Prompts', tools:'Tool calls', files:'Files', shell:'Shell',
   network:'Network', context:'Context', mcp:'MCP', task:'Background tasks', assistant:'Replies', other:'Other',
 };
-// The reply closes a turn, so it sits after what the agent did.
-const LANE_ORDER = ['prompt','context','task','tools','shell','files','network','mcp','assistant','other'];
 
 // A task notification is the harness handing the same turn back to the agent
 // when out-of-band work finishes -- a backgrounded command, a Monitor, a
@@ -9297,6 +9401,24 @@ function eventLane(ev){
   const lane = ev.lane || 'other';
   return LANE_LABEL[lane] ? lane : 'other';
 }
+// A prompt as a person would read it. Agents wrap what was typed in tags (a
+// shell command, a slash command, another session's message) and add context of
+// their own. Display only: rules read the original, and the side panel shows it.
+function readPrompt(raw){
+  let t = String(raw || '').trim();
+  const added = /^<(system-reminder|ide_opened_file|ide_selection|ide_diagnostics|environment_context)(?:\s[^>]*)?>[\s\S]*?<\/\1>/;
+  while (added.test(t)) t = t.replace(added, '').trim();
+  const tag = n => ((t.match(new RegExp('<'+n+'>([\\s\\S]*?)(?:</'+n+'>|$)')) || [])[1] || '').trim();
+  if (/^<bash-(input|stdout|stderr)>/.test(t))
+    return { from: t.startsWith('<bash-input>') ? 'Your shell' : 'Shell output', text: tag('bash-input') || tag('bash-stdout') || tag('bash-stderr') };
+  if (/^<command-(name|message)>/.test(t) && tag('command-name'))
+    return { from: '', text: (tag('command-name') + ' ' + tag('command-args')).trim() };
+  const other = t.match(/^<(relay|wake|cross-session-message|agent-message)[\s>]/);
+  if (other) return { from: other[1] === 'agent-message' ? 'A subagent' : 'Another session', text: t.replace(/<[^>]*>/g, ' ').replace(/^\s*\[Subagent hand-back\][\s\S]*?The report follows:/, '').trim() };
+  const bare = t.replace(/<\/?pasted_content[^>]*>/g, ' ').trim();
+  if (bare.startsWith('Stop hook feedback:')) return { from: 'A hook', text: bare.slice(19).trim() };
+  return { from: '', text: bare };
+}
 function eventSummary(ev){
   const note = taskNote(ev);
   if (note) return note.id+(note.took ? ' ('+note.took+')' : '')+' - '+note.summary.replace(/\s+/g,' ').slice(0,200);
@@ -9311,7 +9433,10 @@ function eventSummary(ev){
     || (ev.action||'').replace(/^[a-z_]+:\s*/i,'') || ev.type || 'event';
   // Agents prefix nearly every command with `cd <repo> &&`; in a row 90 chars
   // wide that prefix is all a reader sees. The panel still shows it in full.
-  const text = (a.command || ev.type === 'shell') ? String(raw).replace(/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*/, '') : String(raw);
+  let text = (a.command || ev.type === 'shell') ? String(raw).replace(/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*/, '') : String(raw);
+  if (ev.type === 'prompt') text = readPrompt(text).text || text;
+  // Replies are markdown; one line of a list shows the words, not the marks.
+  if (ev.type === 'assistant_response') text = text.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[`*]|^#+\s*/gm, '');
   return text.replace(/\s+/g,' ').trim().slice(0,300);
 }
 // What makes two prompts the same turn. One user message can produce several
@@ -9354,6 +9479,9 @@ function groupTrail(trail){
     subs[n.id].done = { status: (t.match(/<status>([^<]*)</)||[])[1] || 'completed', took: n.took,
       result: ((t.match(/<result>([\s\S]*?)(?:<\/result>|$)/)||[])[1] || '').trim() };
   });
+  // What is normally folded away keeps its row when it was flagged, or the
+  // Warned and Blocked filters would come up short.
+  const flagged = e => e.verdict === 'warned' || e.verdict === 'blocked';
   const subTurn = {};
   let cur = null;
   trail.forEach((ev,i)=>{
@@ -9382,6 +9510,8 @@ function groupTrail(trail){
     if (repeat){
       // Keep the longest prompt seen, so the next round trip still matches.
       if (text.length > cur.promptText.length) cur.promptText = text;
+      const kept = cur.lanes.get('prompt');
+      if (kept && flagged(ev) && !flagged(kept[0].ev)) kept[0] = {ev, i};
       return;  // already represented by the turn it opened
     }
     if (isTurnStart && !cur.sub) cur.sub = eventSummary(ev).slice(0,90);
@@ -9398,7 +9528,7 @@ function groupTrail(trail){
     const home = sid ? (subTurn[sid] || (subTurn[sid] = cur)) : cur;
     const lane = sid ? 'sub:'+sid : eventLane(ev);
     if (sid) home.subs = subs;
-    if ((note && sid) || ev.type === 'subagent_stop') return;  // the card's outcome, not a row
+    if (((note && sid) || ev.type === 'subagent_stop') && !flagged(ev)) return;  // the card's outcome, not a row
     if (!home.lanes.has(lane)) home.lanes.set(lane, []);
     home.lanes.get(lane).push({ev, i});
     home.count++;
@@ -9406,32 +9536,66 @@ function groupTrail(trail){
   turns.forEach(t=>{ if(!t.sub && t.lanes.size) t.sub = eventSummary([...t.lanes.values()][0][0].ev).slice(0,90); });
   return turns;
 }
-function treeRowEl({cls, caret, label, sub, count, onToggle, lane}){
+function treeRowEl({cls, caret, label, sub, meta, flags, collapsed, onToggle}){
   const btn = document.createElement('button');
-  btn.className = 'tree-row '+cls;
+  btn.className = 'tree-row '+cls+(flags||'')+(collapsed ? ' collapsed' : '');
   btn.innerHTML =
-    (caret ? '<svg class="tree-caret" viewBox="0 0 12 12"><path d="M3 4.5 L6 8 L9 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>' : '<span class="tree-caret"></span>')+
-    (lane ? '<svg class="tree-lane-icon" aria-hidden="true"><use href="#kl-'+lane+'"/></svg>' : '')+
-    '<span class="'+(cls==='turn'?'tree-turn-label':'tree-lane-label')+'">'+safe(label)+'</span>'+
+    '<span class="tree-turn-label">'+safe(label)+'</span>'+
     (sub ? '<span class="tree-turn-sub">'+safe(sub)+'</span>' : '')+
-    '<span class="tree-count">'+count+'</span>';
+    '<span class="sx-meta">'+(meta||'')+'</span>'+
+    (caret ? '<svg class="tree-caret" viewBox="0 0 12 12"><path d="M3 4.5 L6 8 L9 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>' : '<span class="tree-caret"></span>');
   btn.onclick = onToggle;
   return btn;
 }
+// Tool arguments arrive as JSON, often cut short: show the one field that says what the call was for.
+function argText(s){
+  if (s[0] !== '{') return s;
+  for (const k of ['description','title','query','url','path','file_path','command','recap','intro','commandName','skill','text','action','name']) {
+    const m = s.match(new RegExp('"' + k + '":\\s*"((?:[^"\\\\]|\\\\.)*)'));
+    if (m && m[1].trim()) return m[1].replace(/\\[nt]/g, ' ').replace(/\\"/g, '"');
+  }
+  return s.replace(/["{}\[\]]/g, '').replace(/,\s*/g, ' · ');
+}
+// One step in words: an icon, what happened, and to what.
+function stepParts(ev){
+  const a = ev.artifacts || {}, text = eventSummary(ev), note = taskNote(ev), tag = String(ev.toolTag || '');
+  const words = w => { const t = String(w).replace(/[_-]+/g, ' ').trim(); return t.charAt(0).toUpperCase() + t.slice(1); };
+  const file = () => String(a.path || '').split('/').slice(-2).join('/') || text;
+  if (note) return {icon:'clock', verb:'Background task finished', text: note.summary};
+  if (ev.type === 'prompt') return {icon:'message', verb: readPrompt(a.user_message || a.prompt).from, text};
+  if (ev.type === 'assistant_response') return {icon:'sparkles', verb:'Replied', text};
+  if (ev.type === 'memory') { const n = (a.memory_files || []).length; return {icon:'brain', verb:'Loaded', text: n ? n + ' instruction file' + (n === 1 ? '' : 's') : text}; }
+  if (ev.type === 'shell') return {icon:'terminal', verb: a.description ? '' : 'Ran', text};
+  if (ev.type === 'file_read') return {icon:'file', verb:'Read', text: file()};
+  if (ev.type === 'file_write') return {icon:'pen', verb: tag === 'Write' ? 'Wrote' : 'Edited', text: file()};
+  if (ev.type === 'network') { const q = usedQuery(ev); return {icon:'globe', verb: q ? 'Searched' : 'Fetched', text: q || a.url || text}; }
+  if (ev.type === 'subagent_spawn') return {icon:'bot', verb:'Started a subagent', text};
+  const mcp = tag.match(/^mcp__(.+?)__(.+)$/);
+  // A connector can be registered under a bare id; that is not a name to show.
+  if (mcp) return {icon:'plug', verb: words(mcp[2]), server: /^[0-9a-f-]{30,}$/i.test(mcp[1]) ? 'MCP' : mcp[1], text: argText(text)};
+  if (tag === 'Skill') return {icon:'book', verb:'Used a skill', text: argText(text)};
+  if (tag === 'ToolSearch') return {icon:'search', verb:'Looked up tools', text: argText(text)};
+  return {icon:'puzzle', verb: tag || words(ev.type || 'event'), text: argText(text)};
+}
 function treeLeafEl(ev, idx){
-  const v = flowVerdict(ev);
+  const v = flowVerdict(ev), s = stepParts(ev);
   const btn = document.createElement('button');
-  btn.className = 'tree-leaf '+(v==='block'?'blocked':'')+'';
+  btn.className = 'tree-leaf sx-step' + (v === 'block' ? ' blocked' : v === 'warn' ? ' warned' : '') +
+    (ev.type === 'assistant_response' ? ' reply' : '');
   btn.dataset.idx = idx;
   btn.onclick = ()=>selectFlowNode(idx);
-  const text = eventSummary(ev);
+  const t = saTime(ev), ms = (ev.hookMs || 0) + (ev.postHookMs || 0);
+  const when = t == null ? (ev.ts || '') : new Date(t).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
   btn.innerHTML =
-    '<span class="tree-dot '+(v==='block'?'block':(v==='warn'?'warn':''))+'"></span>'+
-    '<span class="tree-id">'+safe((taskNote(ev) ? 'task' : ev.type === 'assistant_response' ? 'reply' : (ev.toolTag||ev.type||'ev')).toString().slice(0,14))+'</span>'+
-    '<span class="tree-text" title="'+safeAttr(text)+'">'+safe(text)+'</span>'+
-    (ev.diff && ev.diff.length ? '<span class="tree-diff">'+devCounts(diffCounts(ev.diff))+'</span>' : '')+
-    originChip(ev)+extCauseChip(ev.extension)+precheckChip(ev)+hookChip(ev)+
-    '<span class="tree-ts">'+safe(ev.ts||'')+((ev.hookMs != null || ev.postHookMs != null) ? ' &middot; '+fmtMs((ev.hookMs||0)+(ev.postHookMs||0)) : '')+'</span>';
+    '<span class="sx-ico"><svg class="icon" aria-hidden="true"><use href="#i-' + s.icon + '"/></svg></span>' +
+    '<span class="sx-main" title="' + safeAttr(s.text) + '">' + (s.verb ? '<b class="sx-verb">' + safe(s.verb) + '</b> ' : '') +
+      '<span class="tree-text">' + safe(s.text) + '</span>' + (s.server && !ev.extension ? '<span class="sx-server">' + safe(s.server) + '</span>' : '') + '</span>' +
+    '<span class="sx-side">' +
+      (ev.diff && ev.diff.length ? '<span class="tree-diff">' + devCounts(diffCounts(ev.diff)) + '</span>' : '') +
+      originChip(ev) + extCauseChip(ev.extension) + precheckChip(ev) + hookChip(ev) +
+      (v !== 'allow' ? '<span class="sx-flag ' + v + '"><i></i>' + (v === 'block' ? 'Blocked' : 'Warned') + '</span>' : '') +
+      '<span class="tree-ts" title="' + safeAttr((ev.ts || '') + (ms ? ' · checked in ' + fmtMs(ms) : '')) + '">' + safe(when) + (ms >= 1000 ? ' · ' + fmtMs(ms) : '') + '</span>' +
+    '</span>';
   return btn;
 }
 function saDur(ms){ const m = Math.round(ms/60000); return m < 1 ? '<1m' : m < 60 ? m+'m' : Math.floor(m/60)+'h '+(m%60)+'m'; }
@@ -9636,7 +9800,7 @@ function renderSessionFlow(trail){
   const picked = _amap && _amapSel !== 'main' && _amap.agents.find(a => a.id === _amapSel);
   document.getElementById('sessFlowTitle').innerHTML = picked
     ? 'Calls by '+safe(picked.name)+' <button type="button" class="tree-btn" style="margin-left:8px" onclick="pickAgent(\'main\')">Show the whole session</button>'
-    : 'Session: click any row for details';
+    : 'What happened, newest first';
   document.getElementById('sessTreeToggles').hidden = !!picked;   // a plain list has nothing to fold
   if (picked) trail = agentTrail(trail, picked.id);
   if (!trail.length){
@@ -9685,37 +9849,67 @@ function renderSessionFlow(trail){
   const tree = document.createElement('div'); tree.className='sess-tree';
   // One agent's calls read as a plain list: the turns belong to the main agent.
   if (picked) visible.forEach((ev, i) => tree.appendChild(treeLeafEl(ev, i)));
-  // Newest turn first. Numbers and row indexes are set before the reverse, so they stay as they were.
-  else groupTrail(visible).reverse().forEach(turn=>{
-    const box = document.createElement('div'); box.className='tree-turn';
-    const kids = document.createElement('div'); kids.className='tree-children';
-    const head = treeRowEl({cls:'turn', caret:true, label:turn.label, sub:turn.sub, count:turn.count,
-      onToggle:(e)=>{ kids.classList.toggle('hidden'); e.currentTarget.classList.toggle('collapsed'); }});
-    if (turn.refused) head.classList.add('refused');
-    if (_flowVerdictFilter === 'prompt'){
-      // The list of prompts is the answer here, so each row opens its prompt directly.
-      const [{ev, i}] = [...turn.lanes.values()][0];
-      tree.appendChild(treeLeafEl(ev, i));
-      return;
-    }
-    box.appendChild(head); box.appendChild(kids);
-    const subLanes = [...turn.lanes.keys()].filter(l=>l.startsWith('sub:'));
-    // Read order: what was asked, what the subagents did, then the main
-    // agent's own calls.
-    let cardsShown = !subLanes.length;
-    const showCards = ()=>{ if (!cardsShown){ cardsShown = true; kids.appendChild(subagentCards(turn, subLanes)); } };
-    LANE_ORDER.filter(l=>turn.lanes.has(l)).forEach(lane=>{
-      if (lane !== 'prompt' && lane !== 'context') showCards();
-      const items = turn.lanes.get(lane);
-      const laneKids = document.createElement('div'); laneKids.className='tree-children';
-      const laneHead = treeRowEl({cls:'lane', caret:true, label:LANE_LABEL[lane], sub:'', count:items.length, lane,
-        onToggle:(e)=>{ laneKids.classList.toggle('hidden'); e.currentTarget.classList.toggle('collapsed'); }});
-      items.forEach(({ev,i})=>laneKids.appendChild(treeLeafEl(ev,i)));
-      kids.appendChild(laneHead); kids.appendChild(laneKids);
+  else {
+    // Turns come from the whole trail, so a filtered view keeps each call under
+    // the prompt that caused it. Row numbers count the visible events only.
+    const at = new Map(visible.map((ev, i) => [ev, i]));
+    let newest = true;
+    // Newest turn first and open; older turns fold to their prompt.
+    groupTrail(trail).reverse().forEach(turn=>{
+      const lanes = new Map();
+      turn.lanes.forEach((items, lane) => {
+        const kept = items.filter(o => at.has(o.ev)).map(o => ({ev:o.ev, i:at.get(o.ev)}));
+        if (kept.length) lanes.set(lane, kept);
+      });
+      if (!lanes.size) return;
+      const ask = (lanes.get('prompt') || [])[0];
+      if (_flowVerdictFilter === 'prompt'){
+        // The list of prompts is the answer here, so each row opens its prompt directly.
+        if (ask) tree.appendChild(treeLeafEl(ask.ev, ask.i));
+        return;
+      }
+      const all = [...lanes.values()].flat();
+      const subLanes = [...lanes.keys()].filter(l=>l.startsWith('sub:'));
+      const steps = [...lanes].filter(([l]) => !l.startsWith('sub:')).flatMap(([, items]) => items)
+        .filter(o => o !== ask).sort((a, b) => a.i - b.i);
+      const tally = v => all.filter(o => flowVerdict(o.ev) === v).length;
+      const warned = tally('warn'), blocked = tally('block');
+      const calls = all.filter(o => !['prompt', 'assistant_response', 'memory'].includes(o.ev.type)).length;
+      const diff = diffCounts(all.flatMap(o => o.ev.diff || []));
+      const meta = (blocked ? '<span class="sx-flag block"><i></i>' + blocked + ' blocked</span>' : '') +
+        (warned ? '<span class="sx-flag warn"><i></i>' + warned + ' warned</span>' : '') +
+        (diff.added || diff.removed ? '<span>' + devCounts(diff) + '</span>' : '') +
+        (calls ? '<span>' + calls + ' action' + (calls === 1 ? '' : 's') + '</span>' : '') +
+        '<span>' + safe((ask || all[0]).ev.ts || '') + '</span>';
+      const open = _flowVerdictFilter !== 'all' || newest; newest = false;
+      const box = document.createElement('div'); box.className='tree-turn';
+      const kids = document.createElement('div'); kids.className='tree-children' + (open ? '' : ' hidden');
+      const head = treeRowEl({cls:'turn', flags:(turn.refused ? ' refused' : '') + (ask ? '' : ' solo'),
+        caret: !!(steps.length || subLanes.length), label:turn.label, sub: ask && !turn.refused ? '' : turn.sub, meta, collapsed: !open,
+        onToggle:(e)=>{ kids.classList.toggle('hidden'); e.currentTarget.classList.toggle('collapsed'); }});
+      if (ask){
+        const leaf = treeLeafEl(ask.ev, ask.i);
+        leaf.className += ' sx-ask';
+        // Opening a prompt's details opens its turn too.
+        leaf.onclick = ()=>{ selectFlowNode(ask.i); kids.classList.remove('hidden'); head.classList.remove('collapsed'); };
+        box.appendChild(leaf);
+      }
+      box.appendChild(head); box.appendChild(kids);
+      const firstSub = Math.min(...subLanes.map(l => lanes.get(l)[0].i));
+      let cardsShown = !subLanes.length;
+      const showCards = ()=>{
+        if (cardsShown) return;
+        cardsShown = true;
+        const cards = subagentCards(Object.assign({}, turn, {lanes}), subLanes);
+        // A filtered view is asking for those rows, so the subagents' lists start open.
+        if (_flowVerdictFilter !== 'all') cards.querySelectorAll('.sa-calls.hidden').forEach(l => l.previousElementSibling.click());
+        kids.appendChild(cards);
+      };
+      steps.forEach(o => { if (o.i > firstSub) showCards(); kids.appendChild(treeLeafEl(o.ev, o.i)); });
+      showCards();
+      tree.appendChild(box);
     });
-    showCards();
-    tree.appendChild(box);
-  });
+  }
   canvas.innerHTML='';
   canvas.appendChild(tree);
 }
@@ -9762,10 +9956,11 @@ function renderNodePanel(ev){
   const decLabel={allow:'Allowed',warn:'Warned',block:'Blocked'}[v];
   const stCls={allow:'st-allow',warn:'st-warn',block:'st-block'}[v];
   const categoryLabel=catLabel(policy.category)||'';
-  const toolName = ev.toolTag || ev.type || 'tool_call';
-  const toolIcon = '<svg class="icon"><use href="#' + (ev.type === 'shell' ? 'i-terminal' : ev.type === 'file_write' || ev.type === 'file_read' ? 'i-file' : ev.type === 'network' || ev.type === 'web' ? 'i-globe' : ev.type === 'prompt' ? 'i-message' : 'i-puzzle') + '"/></svg>';
+  const step = stepParts(ev);
+  const toolName = step.verb || (ev.type === 'prompt' ? 'Prompt' : 'Ran a command');
+  const toolIcon = '<svg class="icon"><use href="#i-' + step.icon + '"/></svg>';
   const durStr = ev.hookMs != null ? ' · ' + fmtMs(ev.hookMs) : '';
-  const summaryLine = (ev.artifacts && (ev.artifacts.description || ev.artifacts.command || ev.artifacts.path || ev.artifacts.url)) || ev.action || '';
+  const summaryLine = step.text;
   const a = ev.artifacts || {};
   const resultPayload = a.response || a.stdout || a.stderr || '';
   const ruleId = policy.ruleId || policy.id || '';
@@ -9776,7 +9971,7 @@ function renderNodePanel(ev){
       + '<span class="aui-tc-icon" aria-hidden="true">' + toolIcon + '</span>'
       + '<div class="aui-tc-meta">'
         + '<div class="aui-tc-name">' + safe(toolName)
-          + (ev.type && ev.type !== toolName ? '<span class="aui-tag">' + safe(ev.type) + '</span>' : '')
+          + '<span class="aui-tag">' + safe(ev.toolTag && !ev.toolTag.startsWith('mcp__') ? ev.toolTag : ev.type) + '</span>'
           + (v !== 'allow' ? '<span class="sev-badge ' + sevClass(ev.severity || 'low') + '">' + safe(ev.severity || 'low') + '</span>' : '')
         + '</div>'
         + '<div class="aui-tc-sum" title="' + safeAttr(summaryLine) + '">' + safe(String(summaryLine).slice(0, 120)) + '</div>'
@@ -9819,6 +10014,8 @@ function renderNodePanel(ev){
             + '<a class="link" style="margin-left:14px" onclick="openDoc(\'faq.md\',\'Why was my command blocked?\')">Why was this flagged?</a></div>' : '')
         + '</div>' : '')
     + '</div>';
+  const why = panel.querySelector('.drawer-policy-card');
+  if (v !== 'allow' && why) panel.querySelector('.aui-tc-head').after(why);
   panel.querySelector('.drawer-event-card').insertAdjacentHTML('beforeend', precheckHtml(ev));
   panel.insertAdjacentHTML('beforeend', artifactsHtml(ev));
   panel.insertAdjacentHTML('beforeend', nodeActionsHtml(ev));
