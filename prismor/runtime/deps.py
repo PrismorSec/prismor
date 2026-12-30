@@ -281,6 +281,11 @@ def parse_dependencies(
     return []
 
 
+# The sections in which a project picks its own versions. peerDependencies are left
+# out: they state a wide range for whoever installs this package.
+_NPM_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies")
+
+
 def _parse_package_json(text: str, lockfile_map: Optional[Dict[str, str]] = None) -> List[Dict[str, str]]:
     """Parse package.json dependencies. If lockfile_map is supplied, replace
     each floating range with the pinned version it resolves to.
@@ -294,7 +299,7 @@ def _parse_package_json(text: str, lockfile_map: Optional[Dict[str, str]] = None
 
     lockfile_map = lockfile_map or {}
     deps: List[Dict[str, Any]] = []
-    for section in ("dependencies", "devDependencies"):
+    for section in _NPM_SECTIONS:
         for name, raw_version in (data.get(section) or {}).items():
             raw = str(raw_version)
             pinned = lockfile_map.get(name)
@@ -565,29 +570,25 @@ def _parse_go_mod(text: str) -> List[Dict[str, str]]:
 
 
 def _parse_cargo_toml(text: str) -> List[Dict[str, str]]:
-    """Parse Cargo.toml [dependencies] section."""
+    """Parse Cargo.toml: normal, dev and build dependencies of the package, of the
+    workspace and of each ``[target.*]``. One without a version (path, git, or
+    ``workspace = true``, which the workspace table states) is left out."""
+    try:
+        data = tomllib.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise ManifestParseError(f"Cargo.toml is not valid TOML ({exc})")
+    targets = data.get("target")
     deps: List[Dict[str, str]] = []
-    in_deps = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if re.match(r'^\[dependencies\]', stripped, re.IGNORECASE):
-            in_deps = True
-            continue
-        if in_deps:
-            if stripped.startswith("["):
-                in_deps = False
-                continue
-            if not stripped or stripped.startswith("#"):
-                continue
-            # name = "version" or name = { version = "..." }
-            match = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"', stripped)
-            if match:
-                deps.append({"name": match.group(1), "version": match.group(2), "ecosystem": "cargo"})
-            else:
-                # name = { version = "..." }
-                match = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*\{.*version\s*=\s*"([^"]*)"', stripped)
-                if match:
-                    deps.append({"name": match.group(1), "version": match.group(2), "ecosystem": "cargo"})
+    for table in (data, data.get("workspace"), *(targets.values() if isinstance(targets, dict) else ())):
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            block = table.get(section) if isinstance(table, dict) else None
+            for name, spec in block.items() if isinstance(block, dict) else ():
+                if not isinstance(spec, dict):
+                    spec = {"version": spec}
+                if isinstance(spec.get("version"), str):
+                    # `package` is the crate's real name when the key is an alias.
+                    deps.append({"name": str(spec.get("package", name)), "version": spec["version"],
+                                 "ecosystem": "cargo"})
     return deps
 
 
@@ -705,7 +706,7 @@ def check_floating_ranges(
             data = json.loads(pkg_json.read_text(encoding="utf-8-sig"))
         except (json.JSONDecodeError, OSError):
             continue
-        for section in ("dependencies", "devDependencies"):
+        for section in _NPM_SECTIONS:
             for name, raw in (data.get(section) or {}).items():
                 raw_str = str(raw)
                 if not is_floating(raw_str):
