@@ -526,11 +526,12 @@ def _parse_requirements_txt(text: str) -> List[Dict[str, str]]:
 
 def _pyproject_specs(table: Dict[str, Any]) -> Iterator[str]:
     """Every requirement string in a pyproject table: ``dependencies`` arrays at
-    any depth (``[project]``, a tool's environments), extras and dependency groups."""
+    any depth (``[project]``, a tool's environments), extras, dependency groups, and
+    the ``dev-dependencies`` of uv (an array) and PDM (a table of arrays)."""
     for key, value in table.items():
-        if key == "dependencies" and isinstance(value, list):
+        if key in ("dependencies", "dev-dependencies") and isinstance(value, list):
             yield from (spec for spec in value if isinstance(spec, str))
-        elif key in ("optional-dependencies", "dependency-groups") and isinstance(value, dict):
+        elif key in ("optional-dependencies", "dependency-groups", "dev-dependencies") and isinstance(value, dict):
             for group in value.values():
                 yield from _pyproject_specs({"dependencies": group})
         else:  # a table, or an array of tables ([[tool.x.env]])
@@ -539,13 +540,40 @@ def _pyproject_specs(table: Dict[str, Any]) -> Iterator[str]:
                     yield from _pyproject_specs(item)
 
 
+def _poetry_deps(data: Dict[str, Any]) -> Iterator[Dict[str, str]]:
+    """Poetry's own tables, ``name = "^1.2"``: main, the older dev table and groups.
+    One without a version (path, git, url) is left out."""
+    def sub(table: Any, key: str) -> Dict[str, Any]:
+        value = table.get(key) if isinstance(table, dict) else None
+        return value if isinstance(value, dict) else {}
+
+    poetry = sub(sub(data, "tool"), "poetry")
+    blocks = [sub(poetry, "dependencies"), sub(poetry, "dev-dependencies")]
+    blocks += [sub(group, "dependencies") for group in sub(poetry, "group").values()]
+    for name, spec in (item for block in blocks for item in block.items()):
+        if name.lower() == "python":  # the interpreter, not a package
+            continue
+        for one in spec if isinstance(spec, list) else [spec]:  # a list: one entry per platform or Python
+            version = one.get("version") if isinstance(one, dict) else one
+            if isinstance(version, str):
+                version = version.strip()
+                if version[:1].isdigit():  # Poetry reads a bare version as an exact one
+                    version = f"=={version}"
+                yield {"name": name, "version": "" if version == "*" else version, "ecosystem": "pip"}
+
+
 def _parse_pyproject_toml(text: str) -> List[Dict[str, str]]:
-    """Parse pyproject.toml dependencies. Each one is a requirements.txt line."""
+    """Parse pyproject.toml dependencies. Each one is a requirements.txt line,
+    except in Poetry's own tables."""
     try:
-        specs = "\n".join(_pyproject_specs(tomllib.loads(text)))
+        data = tomllib.loads(text)
+        specs = list(_pyproject_specs(data))
     except (ValueError, RecursionError) as exc:  # ValueError: also an integer too long to convert
         raise ManifestParseError(f"pyproject.toml is not valid TOML ({exc})")
-    return _parse_requirements_txt(specs)
+    build = data.get("build-system")
+    requires = build.get("requires") if isinstance(build, dict) else None
+    specs += [spec for spec in requires if isinstance(spec, str)] if isinstance(requires, list) else []
+    return _parse_requirements_txt("\n".join(specs)) + list(_poetry_deps(data))
 
 
 def _parse_go_mod(text: str) -> List[Dict[str, str]]:

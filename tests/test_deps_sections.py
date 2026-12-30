@@ -72,3 +72,42 @@ def test_npm_optional_dependencies_are_read(tmp_path: Path) -> None:
     found = {d["name"]: d["version"] for d in parse_dependencies(manifest, "npm")}
     assert found == {"a": "1.0.0", "fsevents": "^2.3.3"}
     assert [f["name"] for f in check_floating_ranges(tmp_path)] == ["fsevents"]
+
+
+def _pyproject(tmp_path: Path, body: str) -> list[tuple[str, str]]:
+    manifest = tmp_path / "pyproject.toml"
+    manifest.write_text(body, encoding="utf-8")
+    return [(d["name"], d["version"]) for d in parse_dependencies(manifest, "pip")]
+
+
+@pytest.mark.parametrize("body", [
+    '[tool.poetry.dependencies]\npython = "^3.10"\nmistralai = "2.4.6"\n',
+    '[tool.poetry.dependencies]\nmistralai = "==2.4.6"\n',
+    '[tool.poetry.dependencies.mistralai]\nversion = "2.4.6"\nextras = ["agents"]\n',
+    '[tool.poetry.dependencies]\nmistralai = [{ version = "2.4.6", python = ">=3.10" }]\n',
+    '[tool.poetry.dev-dependencies]\nmistralai = "2.4.6"\n',
+    '[tool.poetry.group.test.dependencies]\nmistralai = "2.4.6"\n',
+    '[tool.uv]\ndev-dependencies = ["mistralai==2.4.6"]\n',
+    '[tool.pdm.dev-dependencies]\ntest = ["mistralai==2.4.6"]\n',
+    '[build-system]\nrequires = ["mistralai==2.4.6"]\n',
+])
+def test_pyproject_reads_each_tools_tables(tmp_path: Path, body: str) -> None:
+    assert _pyproject(tmp_path, body) == [("mistralai", "==2.4.6")]
+    matches = scan_workspace(tmp_path, {})["feed_matches"]
+    assert [m["severity"] for m in matches] == ["critical"]
+
+
+def test_poetry_ranges_and_what_has_no_version(tmp_path: Path) -> None:
+    assert _pyproject(
+        tmp_path,
+        '[tool.poetry]\nname = "app"\nversion = "1.0"\n'
+        '[tool.poetry.dependencies]\na = "^1.2"\nb = ">=1,<2"\nc = "*"\nd = "1.*"\n'
+        'local = { path = "../local" }\nforked = { git = "https://example.com/x" }\n'
+        '[tool.poetry.extras]\nall = ["a"]\n'
+        '[tool.poetry.scripts]\nrun = "app:main"\n',
+    ) == [("a", "^1.2"), ("b", ">=1,<2"), ("c", ""), ("d", "==1.*")]
+
+
+def test_odd_pyproject_shapes_do_not_crash(tmp_path: Path) -> None:
+    assert _pyproject(tmp_path, 'build-system = 1\n[tool]\npoetry = ["x"]\n') == []
+    assert _pyproject(tmp_path, '[build-system]\nrequires = "x"\n[tool.poetry]\ngroup = { a = 1 }\n') == []
