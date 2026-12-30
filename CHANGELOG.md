@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+- **A block caused by a busy computer says so.** When Prismor ran out of time, it always told you to shorten the command. If the computer is overloaded, it now gives the load and suggests closing idle sessions and trying again. The call is still blocked.
+- **`prismor status --perf` no longer lists a rule that was only cut short.** A rule that was running when Prismor stopped optional work to stay on time was shown under "Rules that raised".
+
 ## [1.97.0] — 2026-12-30
 
 ### Added
