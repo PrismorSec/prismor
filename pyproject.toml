@@ -34,7 +34,8 @@ dependencies = [
     # Ed25519 checks on the signed org policy and advisory feed. The openssl CLI
     # fallback can't do them on macOS (LibreSSL) or Windows (no openssl).
     "cryptography>=41",
-    "tomli>=1.1.0; python_version < '3.11'",
+    # TOML 1.1 (`prismor deps` on Cargo.toml); tomllib has it from 3.15.
+    "tomli>=2.4.0; python_version < '3.15'",
 ]
 
 [project.optional-dependencies]
