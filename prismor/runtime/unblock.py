@@ -223,6 +223,20 @@ def _rule_override_steps(rule_id: str, finding: Dict[str, Any], workspace: Optio
     return steps
 
 
+def _no_window_note(rule_id: str, finding: Dict[str, Any],
+                    unlock_workspace: Optional[Path]) -> List[str]:
+    """Say so when no ``prismor unlock``, from any folder, would let this call run."""
+    from prismor.runtime.unlock import may_lift
+    from prismor.runtime.unlock_scope import UNPLACED
+    if unlock_workspace != UNPLACED or not may_lift(rule_id, str(finding.get("evidence") or "")):
+        return []
+    return [
+        "No unlock covers this call, from any folder: Prismor cannot tell from the command whose "
+        "settings it changes. Agent: do not ask for one; tell the user. A window can only cover a "
+        "command that names the file it changes by its full path.",
+    ]
+
+
 def _other_window_note(rule_id: str, finding: Dict[str, Any],
                        unlock_workspace: Optional[Path]) -> List[str]:
     """Say so when a window is open but scoped to a folder this call is not in.
@@ -241,13 +255,6 @@ def _other_window_note(rule_id: str, finding: Dict[str, Any],
             return []
     except Exception:
         return []
-    from prismor.runtime.unlock_scope import UNPLACED
-    if unlock_workspace == UNPLACED:
-        return [
-            f"An unlock window is open, but it covers {grant.get('workspace')} only, and Prismor "
-            "cannot tell from this command whose settings it changes. Agent: edit the file "
-            "directly, or name it by its full path.",
-        ]
     return [
         f"An unlock window is open, but it covers {grant.get('workspace')} and this call "
         f"changes {unlock_workspace}. Agent: do not work around it; tell the user. "
@@ -715,7 +722,11 @@ def unblock_steps(
         return []
 
     if rule_id in _SELF_PROTECTION_RULE_IDS:
-        return _other_window_note(rule_id, finding, unlock_workspace) + _self_protection_steps(rule_id, workspace)
+        steps = _self_protection_steps(rule_id, workspace)
+        no_window = _no_window_note(rule_id, finding, unlock_workspace)
+        if no_window:  # so not the step that offers one
+            return no_window + [step for step in steps if not step.startswith("2. To let the agent do it")]
+        return _other_window_note(rule_id, finding, unlock_workspace) + steps
 
     if rule_id.startswith(("tag-rule:", "tool-contract:")) and org_managed:
         return [

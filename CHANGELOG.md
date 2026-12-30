@@ -6,6 +6,8 @@
 - **`prismor egress test` no longer says "allow" for a host it knows nothing about.** It now says `not listed`, and that this does not mean the host is safe. The project instructions no longer present the command as a safety check.
 - **`prismor egress test` uses your saved lists while screening is off.** It ignored them, so a host on the deny list, and the cloud metadata address, showed as "allow".
 - **`prismor egress test` reports every host in a command.** Only the strictest one got its verdict and the others showed as "allow".
+- **Writing a PR description that mentions a Prismor command no longer blocks the call.** A command that wrote the text to a file and then ran `R=$(gh pr create --body-file …)`, or named the file with a variable such as `F=/tmp/body.md`, was refused as a change to Prismor's own settings. The text is now read as text when the variable is one plain value set at the start of the command and `gh` only sends the file. Running the file, a variable set twice or computed, an unquoted heredoc and `--dry-run` still block.
+- **A block says so when no `prismor unlock` can cover the call.** It named the first folder and told you to unlock it, which would not have worked. The repo in `gh … -R owner/prismor` no longer counts as running Prismor, which asked for a window on the home folder.
 
 ## [1.96.0] — 2026-12-29
 
