@@ -15,8 +15,9 @@ def test_status_shows_org_mode(tmp_path, monkeypatch, capsys):
     (tmp_path / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": [
         {"hooks": [{"type": "command", "command": "x hook-dispatch --agent claude --mode observe"}]}]}}))
     monkeypatch.setattr(identity, "is_enrolled", lambda: True)
-    monkeypatch.setattr(remote_policy, "verify_and_load", lambda: {"settings": {"default_mode": "enforce"}})
-    monkeypatch.setattr(remote_policy, "current_version", lambda: 4)
+    monkeypatch.setattr(remote_policy, "verify_and_load", lambda: {
+        "settings": {"default_mode": "enforce"}, "_remote_meta": {"version": 4}})
+    monkeypatch.setattr("prismor.runtime.enterprise.workspace_scope.is_managed", lambda ws: True)
     cli._print_status_overview(tmp_path)
     out = capsys.readouterr().out
     assert "enforce" in out and "org policy v4" in out

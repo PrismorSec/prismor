@@ -210,8 +210,25 @@ Local protection stays on after logout.
 
 ## How do I delete my data?
 
-There is no single "delete my data" command that we could find. Prismor's data
-is ordinary files, so you delete them by hand. The default locations are:
+For old session history there is a command. You run it yourself, in a terminal,
+with your Prismor password. An agent can run the first two commands, not the last two:
+
+```bash
+prismor storage                            # what takes the space
+prismor storage --older-than 90d           # what that age would remove; changes nothing
+prismor storage remove --older-than 90d    # remove it
+prismor storage compact                    # give the freed space back to the disk
+```
+
+It removes whole sessions: their log files, and their steps, findings, timings
+and session entry in the database. It
+keeps the signed audit trail, spend history, secrets, policy, approvals, trust
+baselines, files it does not know, and sessions still waiting to be uploaded.
+`compact` locks the database while it runs and needs free disk space of about
+twice the data that stays, so close your agents first.
+
+Everything else is ordinary files, so you delete them by hand. The default
+locations are:
 
 | What | Where |
 |---|---|

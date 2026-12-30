@@ -45,7 +45,8 @@ the same thing, so an agent with the skill loaded does not need the prompt.
 
 `prismor query --workspace <path>` opens a workspace-scoped store where one
 exists. The dashboard merges old per-workspace stores into the shared one on
-first read, so the shared store is normally the whole history.
+first read, so the shared store is normally the whole history. Sessions a person
+removed with `prismor storage remove` are no longer in it.
 
 ## Schema
 

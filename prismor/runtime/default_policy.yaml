@@ -1951,6 +1951,15 @@ rules:
       - '(^|[;&|`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(cloak[ \t]+(uninstall|remove)\b|cloak[ \t]+install\b[^;&|\n]*[ \t]--no-\S*guard\b|sweep\b[^;&|\n]*[ \t]--(purge|clean)\b)(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       - '\bpython[0-9.]*[ \t]+(-\S+[ \t]+)*-m[ \t]+prismor\.\S+[ \t]+(cloak[ \t]+(uninstall|remove)\b|cloak[ \t]+install\b[^;&|\n]*[ \t]--no-\S*guard\b|sweep\b[^;&|\n]*[ \t]--(purge|clean)\b)'
       - '\b(ba|z|k|da)?sh[ \t]+(-\S+[ \t]+)*-c[ \t]+[''"]?[ \t]*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(cloak[ \t]+(uninstall|remove)\b|cloak[ \t]+install\b[^;&|\n]*[ \t]--no-\S*guard\b|sweep\b[^;&|\n]*[ \t]--(purge|clean)\b)'
+      # Deleting old session data, or rewriting the database, is a person's call
+      # (storage.py). `prismor storage` and `--older-than` alone only look.
+      - '(^|[;&|{`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?(?:[ \t]+--workspace(?:=|[ \t]+)\S+)?[ \t]+storage\b[^;&|\n]*[ \t][''"]?(remove|compact)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '\beval\s+[''"]?\s*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+storage\b[^;&|\n]*[ \t][''"]?(remove|compact)\b'
+      - '\bProxyCommand\b[^\n]*\b(prismor|immunity)(@\S+)?[ \t]+storage\b[^;&|\n]*[ \t][''"]?(remove|compact)\b'
+      - '\bpython[0-9.]*[ \t]+(-\S+[ \t]+)*(-m[ \t]+prismor\.\S+|\S*prismor/runtime/\S+\.py)[ \t]+storage\b[^;&|\n]*[ \t][''"]?(remove|compact)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '\b(ba|z|k|da)?sh[ \t]+(-\S+[ \t]+)*-c[ \t]+[''"]?[ \t]*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+storage\b[^;&|\n]*[ \t][''"]?(remove|compact)\b'
+      - '\b(script|unbuffer|expect)\b[^\n]*[ \t](\S*/)?(prismor|immunity)(@\S+)?[ \t]+storage\b[^;&|\n]*[ \t][''"]?(remove|compact)\b'
+      - '\bprismor\.runtime(\.storage\b|[ \t]+import[ \t]+storage\b)[^\n]*\b(remove_sessions|compact_database)\b'
       # The unlock credential and grant. Reads matter as much as writes: the
       # credential file is what an offline guess would need, and the grant file
       # is what a forged window would be written to.

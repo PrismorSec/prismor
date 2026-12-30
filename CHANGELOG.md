@@ -1,8 +1,14 @@
 ## [Unreleased]
 
 ### Added
+- `prismor storage` shows what takes the space in Prismor's folder. A person can remove old session data with
+  `prismor storage remove --older-than 90d` and shrink the database with `prismor storage compact`.
 - **The console can tell when it holds only part of a session.** Calls made in a personal folder are not uploaded, so a session that moved between one and an org repo looked complete, and could read "0 blocked" when calls were blocked. Such a session now sends one marker with its id, the agent and the time. It does not name the folder or say why or how much was left out. A session that stays in personal folders still sends nothing. See [what leaves the box](docs/connecting-to-the-platform.md#3-redacted-telemetry-what-leaves-the-box).
 ### Fixed
+- `prismor status` now says what happens to a call with the project hook, the global hook and the organization's
+  settings taken together, and says when a newer release is out.
+- An instruction file that changed outside a git repository is no longer reported as "git is unavailable", and the
+  same unchanged finding is stored once instead of in every session.
 - **Loading a skill is no longer blocked because Prismor ran out of time.** On an enrolled computer with a large audit trail, Prismor read the whole trail to build a report for the console before it answered. That could outlast the 8-second limit, which blocks the call, and it added seconds to prompts. The report is now sent by a separate process, and only the end of the trail is read.
 - **`prismor egress test` no longer says "allow" for a host it knows nothing about.** It now says `not listed`, and that this does not mean the host is safe. The project instructions no longer present the command as a safety check.
 - **`prismor egress test` uses your saved lists while screening is off.** It ignored them, so a host on the deny list, and the cloud metadata address, showed as "allow".

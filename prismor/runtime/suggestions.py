@@ -71,6 +71,7 @@ def agent_states(workspace: Path, agent_ids: Optional[List[str]] = None, engine:
     from prismor.runtime import hooks
     from prismor.runtime.agents import resolve_agent_control
     from prismor.runtime.enterprise import identity
+    from prismor.runtime.hook_dispatch import _global_hook_yields
 
     org = getattr(engine, "agent_controls", None)
     enrolled = identity.is_enrolled()
@@ -80,6 +81,8 @@ def agent_states(workspace: Path, agent_ids: Optional[List[str]] = None, engine:
                  if hooks.hook_installed(agent, scope, workspace)}
         if not modes and agent_ids is None:
             continue
+        if "project" in modes and _global_hook_yields(agent, {"cwd": str(workspace)}, None):
+            modes = {"project": modes["project"]}  # the other hooks step aside in this folder
         ctrl = resolve_agent_control(agent, workspace, org)
         blocking_hook = next((s for s, m in modes.items() if m in ("enforce", "mixed")), "")
         base, locked = "watch", None
