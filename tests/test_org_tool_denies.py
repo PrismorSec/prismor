@@ -315,3 +315,45 @@ def test_server_wide_deny_catches_plugin_and_connector_names(tmp_path, monkeypat
     assert _eval(tmp_path, monkeypatch, denies, tool="mcp__plugin_posthog_posthog__exec").allow is False
     assert _eval(tmp_path, monkeypatch, denies, tool="mcp__claude_ai_Gmail__send_message").allow is False
     assert _eval(tmp_path, monkeypatch, denies, tool="mcp__claude_ai_Slack__post").allow is True
+
+
+# ── A deny beats an approval rule, whatever order they were added in. ───────
+
+_TOOL = "mcp__github__create_issue"
+_ASK = {"id": "o1", "tool": _TOOL, "action": "step_up", "scope": "org"}
+
+
+@pytest.mark.parametrize("deny", [
+    {"id": "o2", "tool": _TOOL, "action": "deny", "scope": "org"},
+    {"id": "o3", "tool": "mcp__github__*", "action": "deny", "scope": "org"},
+    # The shape an attached agent policy ships.
+    {"id": "ap:pol1:codex:" + _TOOL, "tool": _TOOL, "action": "deny", "scope": "agent", "scopeId": "codex"},
+    # An entry without an action is a deny.
+    {"id": "o4", "tool": _TOOL, "scope": "org"},
+], ids=["same-tool", "whole-server", "attached-policy", "no-action"])
+@pytest.mark.parametrize("ask_first", [True, False])
+def test_deny_wins_over_step_up_in_either_order(tmp_path, monkeypatch, deny, ask_first):
+    d = _eval(tmp_path, monkeypatch, [_ASK, deny] if ask_first else [deny, _ASK], tool=_TOOL)
+    # Not `allow is False`: a step_up is not allowed either.
+    assert d.verdict == "block"
+    assert d.blocking["ruleId"] == "org-tool-deny"
+    assert not any(f.get("ruleId") == "org-tool-step-up" for f in d.findings)
+
+
+def test_org_allow_never_lifts_an_org_deny(tmp_path, monkeypatch):
+    allow = {"id": "o5", "tool": _TOOL, "action": "allow", "scope": "org"}
+    deny = {"id": "o6", "tool": "mcp__github__*", "action": "deny", "scope": "org"}
+    for entries in ([allow, _ASK, deny], [deny, _ASK, allow], [allow, deny]):
+        assert _eval(tmp_path, monkeypatch, entries, tool=_TOOL).verdict == "block"
+
+
+def test_step_up_stands_when_no_deny_covers_the_call(tmp_path, monkeypatch):
+    for other in ({"scope": "agent", "scopeId": "claude"}, {"scope": "session", "scopeId": "s2"},
+                  {"scope": "org", "tool": "mcp__posthog__*"}):
+        deny = {"id": "o7", "tool": _TOOL, "action": "deny", **other}
+        assert _eval(tmp_path, monkeypatch, [_ASK, deny], tool=_TOOL).verdict == "step_up", other
+
+
+def test_malformed_entry_does_not_drop_the_denies(tmp_path, monkeypatch):
+    entries = ["junk", None, _ASK, {"id": "o8", "tool": _TOOL, "action": "deny", "scope": "org"}]
+    assert _eval(tmp_path, monkeypatch, entries, tool=_TOOL).verdict == "block"

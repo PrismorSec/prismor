@@ -10,6 +10,7 @@
 ### Fixed
 - **A subagent that launches a subagent counts against the limit.** In Claude Code and Codex, the launch counts against the main agent.
 - **A task started in OpenCode is treated as a subagent launch.**
+- **A denied tool stays denied when an approval rule also covers it.** If your organization set a tool to need approval and later blocked the tool, its whole MCP server, or the tool for one agent, the older approval rule won and the call was only held for a question. The same happened to a block set in the local dashboard. A block now wins in either order.
 - **Loading a skill is no longer blocked because Prismor ran out of time.** On an enrolled computer with a large audit trail, Prismor read the whole trail to build a report for the console before it answered. That could outlast the 8-second limit, which blocks the call, and it added seconds to prompts. The report is now sent by a separate process, and only the end of the trail is read.
 - **`prismor egress test` no longer says "allow" for a host it knows nothing about.** It now says `not listed`, and that this does not mean the host is safe. The project instructions no longer present the command as a safety check.
 - **`prismor egress test` uses your saved lists while screening is off.** It ignored them, so a host on the deny list, and the cloud metadata address, showed as "allow".
