@@ -360,6 +360,13 @@ Where each check runs:
   the turn itself. Hooks do not see the model on each call, so the model check
   uses the model that the session's last turn used.
 
+  Only Claude Code turns are recorded as they end. For Codex, Copilot, Gemini,
+  OpenCode and Antigravity, Prismor reads usage from the agent's own files,
+  mainly when you open the dashboard or run `prismor tokens`. Each charge keeps
+  its original time, so an hourly budget never counts one that is read more than
+  60 minutes late. Daily and longer budgets count it once it is read, if their
+  period has not ended. For an hourly cap on these agents, use the LLM proxy.
+
 ```bash
 prismor spend status
 prismor spend status --workspace /path/to/project --agent ci-bot --json
@@ -370,6 +377,11 @@ dashboard Logs page shows spend today and this month, each budget's use, and
 per model the requests, tokens, cost and median latency (proxy calls only).
 An invalid `models` or `spend_budgets` value is dropped. It then reports
 `spend-budget-unavailable` and does not pass calls without a check.
+
+Version 1.96.0 and earlier do not know `period: hourly`. They drop the whole
+`spend_budgets` list, so the other budgets stop working too: enforce mode
+refuses every checked call, and observe mode applies no cap. Upgrade every
+device before you add an hourly budget to an organization policy.
 
 ## Allowed MCP servers
 
