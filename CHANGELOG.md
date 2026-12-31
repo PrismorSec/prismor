@@ -10,6 +10,7 @@
 - **`prismor status --perf` no longer lists a rule that was only cut short.** A rule that was running when Prismor stopped optional work to stay on time was shown under "Rules that raised".
 - **`prismor deps` reads every dependency section of `Cargo.toml` and `package.json`.** It skipped dev, build, target-specific and workspace crates, crates written as their own table (`[dependencies.serde]`), and npm `optionalDependencies`. A renamed crate is now checked under its real name, and a `Cargo.toml` that is not valid TOML is reported instead of read as empty.
 - **`prismor deps` reads TOML 1.1.** A `Cargo.toml` with an inline table over several lines, which Cargo 1.94 and later accept, is read. Prismor now installs `tomli` 2.4 or newer on Python older than 3.15.
+- **A hook that runs out of time is no longer run a second time.** When the warm server could not refuse a timed-out call (observe mode, a read, a prompt, a finished tool), the whole hook ran again from cold, on a computer already too slow for the first run. The server now answers "not screened" itself. This gives up that second try: a credential in a timed-out tool's output is not masked, and on an enforcing install a read or a prompt that times out goes through.
 
 ## [1.97.0] — 2026-12-30
 

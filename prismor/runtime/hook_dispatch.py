@@ -351,8 +351,8 @@ def _claim_hook_call(payload: Dict[str, Any], agent: str) -> bool:
     if not (payload.get("tool_use_id") or payload.get("toolUseId")) and _event_name not in (
             "SessionStart", "sessionStart", "InstructionsLoaded"):
         return True
-    # The warm server took this call and never answered (the watchdog killed its
-    # fork), so this process is running it again. The dead run holds the claim;
+    # The warm server took this call and never answered (its fork hung or
+    # died), so this process is running it again. The dead run holds the claim;
     # without it this one would skip the sandbox. Whether it also records is
     # _first_run_recorded's question.
     from prismor.runtime import hookd

@@ -68,14 +68,14 @@ class Box:
         self.client = self.home / "client-only.py"
         self.client.write_text(_CLIENT_ONLY, encoding="utf-8")
 
-    def run(self, i, event, tool, tool_input, script=None, env=None, session="hd"):
+    def run(self, i, event, tool, tool_input, script=None, env=None, session="hd", mode="enforce"):
         payload = {"hook_event_name": event, "session_id": session, "cwd": str(self.ws), "tool_name": tool,
                    "tool_input": tool_input, "tool_use_id": f"t{i}"}
         if event == "PostToolUse":
             payload["tool_response"] = {"stdout": "AWS_SECRET_ACCESS_KEY=" + "A" * 40, "stderr": ""}
         return subprocess.run(
             [sys.executable, str(script or self.shim), "hook-dispatch", "--agent", "claude",
-             "--workspace", str(self.ws), "--mode", "enforce"],
+             "--workspace", str(self.ws), "--mode", mode],
             input=json.dumps(payload), capture_output=True, text=True, env={**self.env, **(env or {})},
             cwd=str(self.ws), timeout=60)
 

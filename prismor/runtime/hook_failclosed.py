@@ -491,9 +491,11 @@ def _record_timeout_evidence(rest: List[str], data: str, ms: int, denied: bool) 
     t.join(0.5)
 
 
-# Set by the warm server's fork (hookd): sends a timeout's deny to the waiting
-# client, which otherwise runs the whole call again to reach the same deny. A
-# "not screened" answer is not sent: there the second run may still screen it.
+# Set by the warm server's fork (hookd): sends a timeout's answer to the waiting
+# client, which otherwise runs the whole call again. That includes "not
+# screened", as a hook with no server would end. The trade: a second run that
+# finished could still have masked a credential in a tool's output, or refused
+# a read or a prompt that this lets through.
 ANSWER: Optional[Callable[[int], None]] = None
 
 # The least a second run gets. With the server's budget + 2 s that stays under
@@ -597,7 +599,7 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
                 stream.flush()
             except Exception:
                 pass
-        if ANSWER is not None and _DENIED:
+        if ANSWER is not None:
             try:
                 ANSWER(code if isinstance(code, int) else 1)
             except Exception:

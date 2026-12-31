@@ -105,9 +105,10 @@ def test_a_busy_database_does_not_refuse_a_call(box):
     assert r.returncode == 0 and "time budget" not in r.stderr, r.stderr
 
 
-def test_the_warm_server_answers_a_timeout_only_when_it_refuses():
+def test_the_warm_server_answers_every_timeout():
     box = Box(True)
     box.env["PRISMOR_HOOK_BUDGET_MS"] = "1"  # every served call times out
+    box.env["PRISMOR_HOOKD_TIMEOUT"] = "30"  # a slow machine must not read as "no answer"
     try:
         box.run(0, "PreToolUse", "Bash", {"command": "git status"}, session="warm")
         end = time.time() + 30
@@ -117,9 +118,11 @@ def test_the_warm_server_answers_a_timeout_only_when_it_refuses():
                 break
             time.sleep(0.3)
         assert r.returncode == 2 and "time budget" in r.stderr, (r.returncode, r.stderr)
-        # "Not screened" is no answer to settle for: the call is run again.
-        for event, tool in (("PostToolUse", "Bash"), ("PreToolUse", "Read")):
-            assert box.run(2, event, tool, {"command": "git status"}, script=box.client).returncode == 99
+        # "Not screened" is an answer too, as it is for a hook with no server.
+        for event, tool, mode in (("PostToolUse", "Bash", "enforce"), ("SessionStart", "", "enforce"),
+                                  ("PreToolUse", "Read", "enforce"), ("PreToolUse", "Bash", "observe")):
+            r = box.run(2, event, tool, {"command": "git status"}, script=box.client, mode=mode)
+            assert r.returncode == 0 and "not screened" in r.stdout, (event, tool, mode, r.returncode, r.stderr)
     finally:
         box.close()
 
