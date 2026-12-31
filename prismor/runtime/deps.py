@@ -193,22 +193,28 @@ _LOCKFILE_ECO = {
 }
 
 
-def _read_toml_lock(path: Path) -> Dict[str, str]:
-    """poetry.lock / uv.lock / Cargo.lock: [[package]] blocks with name+version."""
-    pins: Dict[str, str] = {}
-    name = None
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
-        line = line.strip()
-        if line == "[[package]]":
-            name = None
+def _read_toml_lock(path: Path) -> List[Tuple[str, str]]:
+    """poetry.lock / uv.lock / Cargo.lock: the (name, version) of every package that
+    comes from a registry. The project's own packages and path or git ones do not,
+    and their names stay out of the OSV lookup."""
+    try:
+        packages = tomllib.loads(path.read_text(encoding="utf-8-sig")).get("package")
+    except (ValueError, RecursionError) as exc:
+        raise ManifestParseError(f"{path.name} is not valid TOML ({exc})")
+    pins = set()
+    for package in packages if isinstance(packages, list) else ():
+        if not isinstance(package, dict):
             continue
-        m = re.match(r'^(name|version)\s*=\s*"([^"]*)"', line)
-        if m and m.group(1) == "name":
-            name = m.group(2)
-        elif m and name:
-            pins[name] = m.group(2)
-            name = None
-    return pins
+        name, version, source = (package.get(key) for key in ("name", "version", "source"))
+        if path.name == "Cargo.lock":
+            registry = str(source).startswith(("registry+", "sparse+"))
+        elif isinstance(source, dict):  # uv: {registry = url}; Poetry: a type, "legacy" for an index
+            registry = "registry" in source or source.get("type") == "legacy"
+        else:
+            registry = True  # Poetry writes no source for PyPI
+        if registry and isinstance(name, str) and isinstance(version, str):
+            pins.add((name, version))
+    return sorted(pins)
 
 
 def read_lockfile_deps(lock: Path) -> List[Dict[str, str]]:
@@ -242,17 +248,39 @@ def read_lockfile_deps(lock: Path) -> List[Dict[str, str]]:
                 pins[parts[0]] = parts[1].split("/")[0]
         return [{"name": n, "version": v, "ecosystem": eco} for n, v in pins.items()]
     prefix = "=" if eco == "cargo" else "=="
-    return [{"name": n, "version": prefix + v, "ecosystem": eco} for n, v in _read_toml_lock(lock).items()]
+    return [{"name": n, "version": prefix + v, "ecosystem": eco} for n, v in _read_toml_lock(lock)]
 
 
-def find_lockfile_only(workspace: Path, manifests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Lockfiles whose directory has no manifest of the same ecosystem."""
+def find_lockfiles_to_read(workspace: Path, manifests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Every Python and Cargo lockfile, and the others whose directory has no manifest
+    of the same ecosystem: go.mod states exact versions, and package.json is read
+    together with its lockfile."""
     have = {(m["path"].parent, m["ecosystem"]) for m in manifests}
     return [
         {"path": lock, "name": lock.name, "ecosystem": _LOCKFILE_ECO[lock.name], "lockfile": True}
         for lock in _iter_workspace_files(workspace, *_LOCKFILE_ECO)
-        if lock.is_file() and (lock.parent, _LOCKFILE_ECO[lock.name]) not in have
+        if lock.is_file() and (_LOCKFILE_ECO[lock.name] in ("pip", "cargo")
+                               or (lock.parent, _LOCKFILE_ECO[lock.name]) not in have)
     ]
+
+
+def _lock_key(dep: Dict[str, str]) -> str:
+    """The name as both files agree on it: PyPI treats ``Foo_Bar`` and ``foo-bar`` alike."""
+    return re.sub(r"[-_.]+", "-", dep["name"]).lower() if dep["ecosystem"] == "pip" else dep["name"]
+
+
+def _drop_locked(manifest: Dict[str, Any], deps: List[Dict[str, str]],
+                 locked: Dict[Tuple[Path, str], Dict[str, set]]) -> List[Dict[str, str]]:
+    """Leave out what the project's lockfile already answers: a range it resolves,
+    or the same exact version. The lockfile is the nearest one at or above the
+    manifest, as workspace members share the one at the root."""
+    if manifest["name"] not in ("pyproject.toml", "Cargo.toml"):
+        return deps
+    pins = next((locked[key] for folder in manifest["path"].parents
+                 if (key := (folder, manifest["ecosystem"])) in locked), {})
+    return [dep for dep in deps
+            if not (found := pins.get(_lock_key(dep)))
+            or (_osv_exact_version(dep) and dep["version"] not in found)]
 
 
 def parse_dependencies(
@@ -1079,19 +1107,27 @@ def scan_workspace(
     lockfile_map = _read_npm_lockfile(workspace)
     all_deps: List[Dict[str, str]] = []
     parse_errors: List[Dict[str, str]] = []
+    locks = find_lockfiles_to_read(workspace, manifests)
+    locked: Dict[Tuple[Path, str], Dict[str, set]] = {}
+    for m in locks:
+        try:
+            found = read_lockfile_deps(m["path"])
+        except (ManifestParseError, OSError) as exc:
+            parse_errors.append({"path": str(m["path"]), "error": str(exc)})
+            continue
+        all_deps.extend(found)
+        pins = locked.setdefault((m["path"].parent, m["ecosystem"]), {})
+        for dep in found:
+            pins.setdefault(_lock_key(dep), set()).add(dep["version"])
     for m in manifests:
         lock = lockfile_map if m["ecosystem"] == "npm" else None
         try:
-            all_deps.extend(parse_dependencies(m["path"], m["ecosystem"], lockfile_map=lock))
+            found = parse_dependencies(m["path"], m["ecosystem"], lockfile_map=lock)
         except ManifestParseError as exc:
             parse_errors.append({"path": str(m["path"]), "error": str(exc)})
-    # Lockfile-only directories (no manifest next to the lockfile).
-    for m in find_lockfile_only(workspace, manifests):
-        try:
-            all_deps.extend(read_lockfile_deps(m["path"]))
-        except (ManifestParseError, OSError) as exc:
-            parse_errors.append({"path": str(m["path"]), "error": str(exc)})
-        manifests.append(m)
+            continue
+        all_deps.extend(_drop_locked(m, found, locked))
+    manifests += locks
 
     feed_matches = check_against_feed(all_deps, feed)
     # The signed feed carries no dependency_vulnerability advisories today, so

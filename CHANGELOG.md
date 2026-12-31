@@ -10,6 +10,7 @@
 - **A session's summary cards open in a dialog.** Problems, Changes, Context, Used and Extensions no longer open in a short strip above the session. In Problems, each blocked or failed call is one row with the reason in plain words, and "Show in session" takes you to it.
 
 ### Fixed
+- **`prismor deps` checks the versions in `Cargo.lock`, `poetry.lock` and `uv.lock`.** It read them only when no manifest was next to them, so a project with `time = "0.1"` in `Cargo.toml` passed whatever version was locked. Transitive packages are checked too, so a scan may now report more. The project's own packages and path or git ones are left out of the lookup.
 - **The scheduled inventory scan sends its results to your sinks.** `system-sync` wrote `last.ndjson` and sent nothing to the sinks in `inventory.yaml`; only a manual `discover inventory --sink` did. On macOS and Linux a sink that fails is now named in the job's log. A scan that hits the 10-minute limit now waits for the next interval instead of starting again a minute later.
 - **A block reason in the dashboard is no longer cut before the way out of it.** It was cut at 300 characters.
 - **A call that was already decided is no longer refused while Prismor records it.** When sending or logging the result ran long, the hook ran out of time and refused the call, even one it had allowed. It now gives up on the record keeping and returns the verdict. A blocked call is still blocked. A call cut short this way can be missing from the console, and a cloak or model-refusal row can show there twice.
