@@ -452,7 +452,8 @@ def _record_timeout_evidence(rest: List[str], data: str, ms: int, denied: bool) 
             call = _timed_out_call(payload)
             shown = {**event, **{k: _call_window(v) for k, v in call.items()}}
             audit_trail.append_action_record(event=shown, findings=[finding], blocking=finding if denied else None,
-                                             workspace=Path(ws), agent=agent, session_id=sid, mode=mode)
+                                             workspace=Path(ws), agent=agent, session_id=sid, mode=mode,
+                                             call_id=audit_trail.open_call())
             ident = identity.load_identity()
             if not ident:
                 return

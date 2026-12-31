@@ -6,12 +6,12 @@ Why this exists
 Hooks (``PreToolUse``) only see a tool call *before* it runs, and only in hosts
 that implement a hook protocol. That leaves two gaps:
 
-1. **No result-side control.** A hook can deny ``Read(config.py)``, but it
-   cannot hand the model a *redacted* version of the file. Denial is the only
+1. **No result-side control on file reads.** A hook can deny ``Read(config.py)``,
+   but it does not hand the model a *redacted* version of the file (a few hosts'
+   hooks mask other results, see ``contract.SURFACES``). Denial is the only
    verb, so a file holding one hardcoded DSN is either fully readable or fully
-   unreadable. Every credential that lives outside ``.env`` — hardcoded in
-   source, printed by a build script, echoed in a stack trace — reaches the
-   model intact.
+   unreadable. Every credential that lives outside ``.env`` and is hardcoded in
+   source reaches the model intact.
 2. **No coverage without hooks.** Codex, Cursor and most SDK agents expose no
    hook protocol at all, so there is nothing to interpose (see
    ``discover``/shadow-AI). MCP, by contrast, is universal.
