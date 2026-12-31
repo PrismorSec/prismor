@@ -6,6 +6,7 @@
 - **The dashboard no longer asks thesvg.org for logos.** They ship with the package, so they also work offline.
 
 ### Fixed
+- **A call that was already decided is no longer refused while Prismor records it.** When sending or logging the result ran long, the hook ran out of time and refused the call, even one it had allowed. It now gives up on the record keeping and returns the verdict. A blocked call is still blocked. A call cut short this way can be missing from the console, and a cloak or model-refusal row can show there twice.
 - **A block caused by a busy computer says so.** When Prismor ran out of time, it always told you to shorten the command. If the computer is overloaded, it now gives the load and suggests closing idle sessions and trying again. The call is still blocked.
 - **`prismor status --perf` no longer lists a rule that was only cut short.** A rule that was running when Prismor stopped optional work to stay on time was shown under "Rules that raised".
 - **`prismor deps` reads every dependency section of `Cargo.toml` and `package.json`.** It skipped dev, build, target-specific and workspace crates, crates written as their own table (`[dependencies.serde]`), and npm `optionalDependencies`. A renamed crate is now checked under its real name, and a `Cargo.toml` that is not valid TOML is reported instead of read as empty.
