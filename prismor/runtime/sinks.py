@@ -820,6 +820,8 @@ def _dispatch_prismor(
     from prismor.runtime.enterprise import telemetry_spool as _spool
 
     timeout = float(cfg.get("timeout_seconds", 6))
+    from prismor.runtime.hook_failclosed import SoftDeadline
+    cut = False
     try:
         # The finding counts too: under extended capture an ask or a hit found
         # after the call ran is not recorded as "blocked", and is still an alert.
@@ -830,11 +832,14 @@ def _dispatch_prismor(
             _spool.append(records)
             if _spool.pending_count() >= FLUSH_BATCH:
                 upload_telemetry([], timeout=timeout)
+    except SoftDeadline:
+        cut = True  # the record may not be on disk yet: do not link to it
+        raise
     finally:
         # Uploaded, or spooled for the next upload: the console has (or will
         # have) this exact event id, so a block message may link to it. A key
         # the server just rejected delivered nothing.
-        if not _identity.revoked_backoff_active():
+        if not cut and not _identity.revoked_backoff_active():
             for finding in findings:
                 finding["onConsole"] = True
 

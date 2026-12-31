@@ -22,7 +22,7 @@ from prismor.runtime.policy_engine import PolicyEngine  # noqa: E402
 _STUCK = """import os, sys, time
 os.environ["PRISMOR_HOOK_T0"] = str(time.time())
 sys.path.insert(0, {repo!r})
-from prismor.runtime import {module} as m
+import prismor.runtime.{module} as m
 def stuck(*a, **kw):
     while True:
         try:
@@ -57,17 +57,88 @@ def _timing(box):
         "SELECT detail_json FROM hook_timings ORDER BY rowid DESC").fetchone()[0])
 
 
-@pytest.mark.parametrize("target", ["analysis:analyze_session_incremental", "runtime:save_session_snapshot"])
+@pytest.mark.parametrize("target,stage", [
+    ("analysis:analyze_session_incremental", "session_analysis"), ("runtime:save_session_snapshot", "session_analysis"),
+    ("runtime:_dispatch_telemetry", "telemetry_sinks"), ("enterprise.session_scope:note", "heartbeat")])
 @pytest.mark.parametrize("event,command,code", [
     ("PreToolUse", "git status", 0), ("PreToolUse", "rm -rf /", 2), ("PostToolUse", "git status", 0)])
-def test_stuck_bookkeeping_does_not_change_the_answer(box, target, event, command, code):
+def test_stuck_bookkeeping_does_not_change_the_answer(box, target, stage, event, command, code):
     box.env["PRISMOR_HOOK_BUDGET_MS"] = "12000"
     r = box.run(1, event, "Bash", {"command": command}, script=_stuck(box, *target.split(":")))
     assert r.returncode == code, r.stderr
     assert "time budget" not in r.stderr + r.stdout
     assert ("Prismor blocked this action" in r.stderr) == (code == 2)
     detail = _timing(box)
-    assert "session_analysis:cut" in detail["degraded"] and "timed_out" not in detail
+    assert f"{stage}:cut" in detail["degraded"] and "timed_out" not in detail
+
+
+# The control plane takes the upload and never answers.
+_HUNG_UPLOAD = """import os, sys, time, urllib.request
+os.environ["PRISMOR_HOOK_T0"] = str(time.time())
+sys.path.insert(0, {repo!r})
+real = urllib.request.urlopen
+def urlopen(req, *a, **kw):
+    while "/api/telemetry/ingest" in getattr(req, "full_url", ""):
+        time.sleep(0.05)
+    return real(req, *a, **kw)
+urllib.request.urlopen = urlopen
+from prismor.runtime import runtime
+runtime._OUTPUT_RESERVE_S = 5.0
+from prismor.runtime.immunity_cli import main
+sys.exit(main())
+"""
+
+
+def test_a_hung_upload_still_blocks_and_keeps_the_record(box):
+    (box.home / "identity.json").write_text(json.dumps(
+        {"device_key": "k", "device_id": "d", "org_id": "o", "api_base": "http://127.0.0.1:9"}))
+    (box.ws / ".prismor").mkdir()
+    (box.ws / ".prismor" / "policy.yaml").write_text(
+        'version: "1.0"\nsettings:\n  outputs:\n    - type: prismor\nrules: []\n')
+    script = box.home / "hung.py"
+    script.write_text(_HUNG_UPLOAD.format(repo=str(REPO)))
+    box.env["PRISMOR_HOOK_BUDGET_MS"] = "12000"
+    r = box.run(1, "PreToolUse", "Bash", {"command": "rm -rf /"}, script=script)
+    assert r.returncode == 2 and "Prismor blocked this action" in r.stderr, r.stderr
+    assert "telemetry_sinks:cut" in _timing(box)["degraded"]
+    held = [json.loads(line) for f in box.home.glob("telemetry-*.jsonl") for line in f.read_text().splitlines()]
+    assert any(rec.get("verdict") == "blocked" for rec in held), held
+
+
+@pytest.mark.parametrize("left,given", [(8.0, 6.5), (1.0, 0.5)])
+def test_record_keeping_gets_at_least_half_of_what_is_left(monkeypatch, left, given):
+    from prismor.runtime import runtime
+    monkeypatch.setenv("PRISMOR_HOOK_BUDGET_MS", str(int(left * 1000)))
+    monkeypatch.setattr(hookd, "SENT", False)
+    monkeypatch.delenv("PRISMOR_HOOK_T0", raising=False)
+    seen = []
+    disarm = hook_failclosed.arm_watchdog([], "")
+    try:
+        runtime._cut_if_slow("x", lambda: seen.append(hook_failclosed.time_left()))
+    finally:
+        disarm()
+    assert given - 0.2 < seen[0] <= given
+
+
+def test_what_a_cut_leaves_unsent_is_kept_for_the_next_call(tmp_path, monkeypatch):
+    from prismor.runtime import runtime
+    from prismor.runtime.cloaking import ledger
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
+
+    def cut(**kw):
+        raise hook_failclosed.SoftDeadline
+    monkeypatch.setattr(runtime, "_dispatch_telemetry", cut)
+    monkeypatch.setattr(store, "transcript_refusals", lambda p: [{"uuid": "u1", "ts": "t", "category": "c"}])
+    rec = {"source": "output", "action": "redacted", "name": "n", "ts": "t"}
+    ledger.ledger_path().parent.mkdir(parents=True, exist_ok=True)
+    ledger.requeue([rec, rec])
+    who = dict(engine=None, workspace=tmp_path, agent="claude", session_id="s", subject=None)
+    with pytest.raises(hook_failclosed.SoftDeadline):
+        runtime._dispatch_cloak_ledger(**who)
+    assert ledger.pending() == [rec, rec]
+    with pytest.raises(hook_failclosed.SoftDeadline):
+        runtime._dispatch_refusals(event={"metadata": {"raw": {"transcript_path": "p"}}}, **who)
+    assert (store.prismor_home() / "cache" / "refusals-s.txt").read_text() == ""  # not marked seen
 
 
 @pytest.mark.skipif(not sandbox.supported(), reason="no OS sandbox here")
@@ -235,3 +306,39 @@ def test_an_event_cut_short_twice_is_given_up_on(tmp_path, monkeypatch):
     second = _state(tmp_path, _events(4))
     assert second["events"] == 2 and second["skipped"] == [1] and "cut" not in second
     assert _state(tmp_path, _events(4))["events"] == 4
+
+
+def test_an_error_while_sending_is_not_retried_for_ever(tmp_path, monkeypatch):
+    from prismor.runtime import runtime
+    from prismor.runtime.cloaking import ledger
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
+    sent = []
+
+    def broken(**kw):
+        sent.append(1)
+        raise ValueError("bad row")
+    monkeypatch.setattr(runtime, "_dispatch_telemetry", broken)
+    monkeypatch.setattr(store, "transcript_refusals", lambda p: [{"uuid": "u1", "ts": "t", "category": "c"}])
+    ledger.ledger_path().parent.mkdir(parents=True, exist_ok=True)
+    ledger.requeue([{"source": "output", "action": "redacted", "name": "n", "ts": "t"}])
+    who = dict(engine=None, workspace=tmp_path, agent="claude", session_id="s", subject=None)
+    with pytest.raises(ValueError):
+        runtime._dispatch_cloak_ledger(**who)
+    assert ledger.pending() == []
+    prompt = {"metadata": {"raw": {"transcript_path": "p"}}}
+    with pytest.raises(ValueError):
+        runtime._dispatch_refusals(event=prompt, **who)
+    runtime._dispatch_refusals(event=prompt, **who)
+    assert len(sent) == 2  # one ledger row, one refusal
+
+
+def test_a_refusal_that_cannot_be_marked_is_not_sent(tmp_path, monkeypatch):
+    from prismor.runtime import runtime
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
+    (store.prismor_home() / "cache" / "refusals-s.txt").mkdir(parents=True)  # cannot be opened
+    sent = []
+    monkeypatch.setattr(runtime, "_dispatch_telemetry", lambda **kw: sent.append(1))
+    monkeypatch.setattr(store, "transcript_refusals", lambda p: [{"uuid": "u1", "ts": "t", "category": "c"}])
+    runtime._dispatch_refusals(engine=None, event={"metadata": {"raw": {"transcript_path": "p"}}},
+                               workspace=tmp_path, agent="claude", session_id="s", subject=None)
+    assert sent == []
