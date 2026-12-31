@@ -7,6 +7,7 @@
 - **The session page is easier to read.** The first prompt is the title, and each prompt has its calls below it in time order. Prompts show in plain words, without the agent's own tags.
 - **A session links to the sessions it started.** For sessions from the Claude desktop app, the header says which session started this one and which it started, and the call that started one has a link to open it. A session started this way is named by its title, and its first message shows the task without the background.
 - **"Stopped by Prismor" shows what kind of block each one was.** Four counts filter the list: policy rule, secret guard, too large to check and check timed out.
+- **A session's problems open in a dialog.** Each blocked or failed call is one row with the reason in plain words, and "Show in session" takes you to it.
 
 ### Fixed
 - **A block reason in the dashboard is no longer cut before the way out of it.** It was cut at 300 characters.

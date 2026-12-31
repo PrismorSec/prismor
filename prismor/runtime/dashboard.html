@@ -1347,17 +1347,9 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .sess-sub span { font-weight:400; text-transform:none; letter-spacing:0; color:var(--gray-400); margin-left:6px; }
   .sess-none { padding:2px 0 6px; }
   .sess-hook-ev { font-size: 13px; font-weight:600; color:var(--gray-600); background:var(--gray-100); border-radius:4px; padding:1px 6px; font-family:var(--font-mono); }
-  .dev-fail { border:1px solid var(--gray-200); border-radius:6px; padding:8px 10px; margin:8px 0; }
-  .dev-fail-label { font-size: 13px; font-weight: 600; color:#b91c1c; margin-bottom:4px; }
-  .dev-fail-head { display:flex; gap:8px; align-items:baseline; min-width:0; }
-  .dev-fail-cmd { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .dev-fail-err { margin-top:6px; padding:6px 8px; border-radius:4px; background:rgba(239,68,68,.08); color:#b91c1c; white-space:pre-wrap; overflow-wrap:anywhere; }
-  .dev-fail .dev-fail-err { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
-  .dev-fail .dev-fail-err:hover { -webkit-line-clamp:unset; }
   .dev-fail-full { margin-top:6px; } .dev-fail-full > summary { cursor:pointer; font-size: 13px; color:var(--gray-500); }
   .dev-fail-full pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:260px; overflow:auto; margin:6px 0 0; font-size: 13px; }
-  .dev-before { margin:-2px 0 8px 12px; }
-  .dev-locate { flex:none; padding:2px 10px; font-size: 13px; }
+  .dev-before { margin:0 0 8px 40px; }
   #sessFlowCanvas .tree-leaf.flash { animation:devflash 1.6s ease-out; }
   @keyframes devflash { 0%,35% { box-shadow:inset 0 0 0 2px #ef4444; background:rgba(239,68,68,.12); } 100% { box-shadow:none; } }
   .dev-note { font-size:13px; color:var(--gray-600); background:var(--gray-50); border-radius:6px; padding:8px 10px; margin:8px 0; }
@@ -4350,7 +4342,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 #page-session .sess-launched{display:flex;flex-direction:column;gap:2px;margin-top:4px;font-size:13px;color:var(--sui-fg-subtle);overflow-wrap:anywhere}
 #page-session .sess-launched[hidden]{display:none}
 #page-session .sess-launched a,#page-session .sx-open{color:var(--blue-text);font-weight:500}
-#page-session .sx-open{display:inline-block;margin:0 0 6px 40px;font-size:13px}
+#page-session .sx-open{display:inline-block;margin:0 0 6px 48px;font-size:13px}
 
 @container (max-width:640px){
   #page-session .sx-step{grid-template-columns:28px minmax(0,1fr)}
@@ -4379,6 +4371,19 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 .stop-why.open{display:block}
 .stop-side{display:flex;flex-direction:column;align-items:flex-end;gap:2px;font-size:13px;line-height:19px;color:var(--sui-fg-subtle);white-space:nowrap}
 @media (max-width:700px){.stop-row{grid-template-columns:28px minmax(0,1fr)}.stop-side{grid-column:2;flex-direction:row;gap:10px;align-items:center}}
+
+/* ═══ A session's problems, in a dialog ═══ */
+.stop-note{font-size:13px;line-height:19px;font-weight:600;color:var(--sui-fg);overflow-wrap:anywhere}
+.stop-row.fail .stop-ico{color:var(--wait)}
+.stop-go{padding:0;border:0;background:none;cursor:pointer;font:500 13px/19px var(--font-ui);color:var(--blue-text)}
+.stop-go:hover{text-decoration:underline}
+.prob-body{max-height:85vh;overflow:auto;overscroll-behavior:contain;padding:18px 20px;font-size:14px}
+.prob-head{padding-right:32px;margin-bottom:6px}
+.prob-head h3{margin:0 0 2px;font-size:18px;line-height:24px;font-weight:600}
+.prob-body .dev-h{margin:16px 0 4px;font-size:14px}
+.prob-body .dev-mono,.prob-body pre{font-family:var(--font-ui)}
+.sess-summary .sess-open{width:100%;border:0;background:none;font:inherit;color:inherit;text-align:left;cursor:pointer}
+.sess-summary .sess-open .sess-ext-toggle:empty::after{content:'View'}
 </style>
 </head>
 <body>
@@ -5681,6 +5686,10 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
   <button type="button" class="up-modal-close" onclick="this.parentNode.close()" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button>
   <div class="am-msgs" id="amapSay"></div>
 </dialog>
+<dialog class="am-dialog" id="probDialog" aria-labelledby="probTitle" onclick="if(event.target===this)this.close()">
+  <button type="button" class="up-modal-close" onclick="this.parentNode.close()" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+  <div class="prob-body" id="probBody"></div>
+</dialog>
 
 <!-- ═══ APPROVALS ═══════════════════════════════════════════════════════ -->
 <div class="up-modal-overlay" id="apprOverlay" onclick="if(event.target===this)this.classList.remove('open')">
@@ -6620,13 +6629,11 @@ function devSpan(a, b) { const s = (new Date(b) - new Date(a)) / 1000; return is
 let _devFails = [];
 function devFail(c, label) {
   const n = _devFails.push(c) - 1;
-  const first = String(c.detail || '').split('\n')[0], short = first.length > 140 ? first.slice(0, 140) + '…' : first;
-  return '<div class="dev-fail">' + (label ? '<div class="dev-fail-label">' + label + '</div>' : '') +
-    '<div class="dev-fail-head"><span class="ext-kind">' + safe(c.tool) + '</span><span class="dev-mono dev-fail-cmd">' + safe(short) + '</span>' +
-      '<span class="dev-quiet">' + safe(extWhen(c.ts)) + '</span>' +
-      '<button class="fbtn dev-locate" title="Scroll the session flow to this call and open it" onclick="devLocate(' + n + ')">Locate</button></div>' +
-    (c.error ? '<div class="dev-fail-err dev-mono">' + safe(c.error) + '</div>' : '') +
-    (String(c.detail || '').length > short.length ? '<details class="dev-fail-full"><summary>full command</summary><pre class="dev-mono">' + safe(c.detail) + '</pre></details>' : '') + '</div>';
+  const x = stopParts(c);
+  // Only Prismor's own refusals are red; a call that failed or was stopped elsewhere is not.
+  if (c.by !== 'prismor' && c.by !== 'timeout') x.kind = 'fail';
+  return stopRow(x, '<span>' + safe(extWhen(c.ts)) + '</span><button type="button" class="stop-go" onclick="devLocate(' + n + ')">Show in session</button>', label,
+    String(c.detail || '').length > x.cmd.length ? '<details class="dev-fail-full"><summary>Full command</summary><pre>' + safe(c.detail) + '</pre></details>' : '');
 }
 // Find the flow row for an RCA call: the same tool and command text, nearest in time.
 function devFindInFlow(c) {
@@ -6654,7 +6661,8 @@ function openTurnOf(leaf) {
     }
   }
 }
-function devLocate(n) { devLocateRow(devFindInFlow(_devFails[n] || {})); }
+// The row is behind the Problems dialog, so that closes first.
+function devLocate(n) { document.getElementById('probDialog').close(); devLocateRow(devFindInFlow(_devFails[n] || {})); }
 function devLocateRow(idx) {
   // idx counts the whole session, and a filter hides rows and renumbers the rest.
   if (_flowVerdictFilter !== 'all') setFlowVerdictFilter('all');
@@ -6697,7 +6705,7 @@ function devRca(r) {
   const f = r.firstFailure, rest = (r.failed || []).filter(c => !(f && c.ts === f.ts && c.detail === f.detail) && !r.loops.some(l => l.detail === c.detail));
   if (f && !r.loops.some(l => l.detail === f.detail)) {
     h += devFail(f, 'First failure');
-    if ((f.before || []).length) h += '<details class="dev-fail-full dev-before"><summary>what the agent did just before</summary>' + f.before.map(devCall).join('') + '</details>';
+    if ((f.before || []).length) h += '<details class="dev-fail-full dev-before"><summary>What the agent did just before</summary>' + f.before.map(devCall).join('') + '</details>';
   }
   if (rest.length) h += '<div class="dev-h">' + (f ? 'Other failures' : 'Failures') + '</div>' + rest.slice().reverse().map(c => devFail(c)).join('');
   h += stopped(['auto', 'user', 'other'], 'Stopped by something else', 'Prismor did not stop these');
@@ -6709,6 +6717,11 @@ function devRca(r) {
   return {dot: mine || asked || r.loops.length || r.failures ? 'bad' : r.denied || r.reverts.length || r.churn.length ? 'warn' : 'ok', line: line, body: h};
 }
 function devCopy(text, btn) { navigator.clipboard.writeText(text).then(() => { btn.textContent = 'Copied'; tap(btn, 'tap-pop'); setTimeout(() => btn.textContent = 'Copy', 1200); }); }
+function openProblems() {
+  const box = document.getElementById('probDialog');
+  box.showModal();
+  document.getElementById('probBody').scrollTop = 0;
+}
 async function loadSessionDev(sessionId) {
   const el = document.getElementById('sessDev');
   el.hidden = true; el.innerHTML = '';
@@ -6716,8 +6729,10 @@ async function loadSessionDev(sessionId) {
   try { d = await apiFetch('/api/sessions/' + encodeURIComponent(sessionId) + '/dev', {timeoutMs: 20000}); } catch (e) { return; }
   if (!_sessionViewState || _sessionViewState.sessionId !== sessionId || !d.rca) return;
   const r = d.rca, ch = d.changes, rc = devRca(r);
-  let h = '<details name="sesssum" class="sess-ext-all"' + (r.loops.length || r.reverts.length || (r.stops || {}).prismor ? ' open' : '') + '>' + sessHead(rc.dot, 'Problems', rc.line) + rc.body;
-  h += '</details>';
+  // Problems opens in a dialog: its rows need the full width, and the flow stays where it was.
+  let h = '<div class="sess-ext-all"><button type="button" class="sess-ext-head sess-open" aria-haspopup="dialog" onclick="openProblems()">' +
+    '<span class="sess-dot ' + (rc.dot || 'none') + '"></span><span class="sess-ran-title">Problems</span><span class="sess-sum">' + rc.line + '</span><span class="sess-ext-toggle"></span></button></div>';
+  document.getElementById('probBody').innerHTML = '<div class="prob-head"><h3 id="probTitle">Problems</h3><div>' + rc.line + '</div></div>' + rc.body;
   h += '<details name="sesssum" class="sess-ext-all">' + sessHead('', 'Changes', '' +
     ch.files.length + ' file' + (ch.files.length === 1 ? '' : 's') + ' · ' + devCounts({added: ch.files.reduce((n, f) => n + f.added, 0), removed: ch.files.reduce((n, f) => n + f.removed, 0), removedUnknown: ch.files.some(f => f.removedUnknown)}) + ' · ' + ch.commands.length + ' commands' + (ch.branch && ch.branch !== 'HEAD' ? ' · on ' + safe(ch.branch) : '')) +
     ch.files.map(x => '<details class="dev-file"' + (ch.files.length <= 3 ? ' open' : '') + '><summary><span class="dev-mono">' + safe(x.path) + '</span>' + devCounts(x) +
@@ -7031,6 +7046,16 @@ function stopParts(s) {
   const icon = /^(bash|shell)$/i.test(tool) ? 'terminal' : /^read$/i.test(tool) ? 'file' : /^(write|edit)/i.test(tool) ? 'pen' : /^web/i.test(tool) ? 'globe' : tool.startsWith('mcp__') ? 'plug' : 'puzzle';
   return {kind, why, full, cmd, icon, tool: icon === 'terminal' ? '' : tool};
 }
+// One stopped or failed call: what ran and why on the left, the rest on the right.
+function stopRow(x, side, above, below) {
+  return '<div class="stop-row ' + x.kind + '">' +
+    '<span class="stop-ico"><svg class="icon" aria-hidden="true"><use href="#i-' + x.icon + '"/></svg></span>' +
+    '<div class="stop-text">' + (above ? '<div class="stop-note">' + above + '</div>' : '') +
+      '<div class="stop-cmd" title="' + safeAttr(x.full) + '">' + (x.tool ? '<b>' + safe(x.tool) + '</b> ' : '') + safe(x.cmd) + '</div>' +
+      (x.why ? '<button type="button" class="stop-why" aria-expanded="false" onclick="this.setAttribute(\'aria-expanded\', this.classList.toggle(\'open\'))">' + safe(x.why) + '</button>' : '') +
+      (below || '') + '</div>' +
+    '<div class="stop-side">' + side + '</div></div>';
+}
 function pickStopKind(kind) {
   _stopKind = _stopKind === kind ? '' : kind;
   renderStops(_stops);
@@ -7048,11 +7073,7 @@ function renderStops(d) {
   const kinds = STOP_KINDS.filter(([k]) => count(k)).map(([k, label]) => '<button type="button" class="stop-kind ' + k + '" aria-pressed="' + (_stopKind === k) + '" onclick="pickStopKind(\'' + k + '\')"><b>' + count(k) + '</b><span><i></i>' + label + '</span></button>').join('');
   // Timeouts are listed on request: they would bury what a rule or guard decided.
   const shown = all.filter(x => _stopKind ? x.kind === _stopKind : x.kind !== 'timeout');
-  const row = x => '<div class="stop-row ' + x.kind + '">' +
-    '<span class="stop-ico"><svg class="icon" aria-hidden="true"><use href="#i-' + x.icon + '"/></svg></span>' +
-    '<div class="stop-text"><div class="stop-cmd" title="' + safeAttr(x.full) + '">' + (x.tool ? '<b>' + safe(x.tool) + '</b> ' : '') + safe(x.cmd) + '</div>' +
-      '<button type="button" class="stop-why" aria-expanded="false" onclick="this.setAttribute(\'aria-expanded\', this.classList.toggle(\'open\'))">' + safe(x.why) + '</button></div>' +
-    '<div class="stop-side"><span>' + safe(extWhen(x.s.ts)) + '</span><a class="ext-sess" href="#/session/' + encodeURIComponent(x.s.sessionId) + '">session ' + safe(x.s.sessionId.slice(0, 8)) + '</a></div></div>';
+  const row = x => stopRow(x, '<span>' + safe(extWhen(x.s.ts)) + '</span><a class="ext-sess" href="#/session/' + encodeURIComponent(x.s.sessionId) + '">session ' + safe(x.s.sessionId.slice(0, 8)) + '</a>');
   const unsure = d.stopsUnsure || 0;
   out.innerHTML = (kinds ? '<div class="stop-kinds">' + kinds + '</div>' : '') +
     '<div class="stop-list">' + (shown.map(row).join('') || '<div class="empty">No rule or guard stopped a call.</div>') + '</div>' +
@@ -9792,7 +9813,8 @@ function openAgentSay(id){
   if (!box.open) box.showModal();
   document.getElementById('amapSay').scrollTop = 0;
 }
-function closeAgentSay(){ const box = document.getElementById('amapDialog'); if (box.open) box.close(); }
+// Leaving the session (or going back) closes whichever of its dialogs is open.
+function closeAgentSay(){ document.querySelectorAll('dialog.am-dialog[open]').forEach(box => box.close()); }
 function amapClosed(){
   const id = _amapSay; _amapSay = null;
   renderAgentMap();   // the redraw replaced the button that opened it, so focus goes back by name
