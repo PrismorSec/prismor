@@ -17,6 +17,7 @@
 - **`prismor deps` reads every dependency section of `Cargo.toml` and `package.json`.** It skipped dev, build, target-specific and workspace crates, crates written as their own table (`[dependencies.serde]`), and npm `optionalDependencies`. A renamed crate is now checked under its real name, and a `Cargo.toml` that is not valid TOML is reported instead of read as empty.
 - **Editing `Cargo.toml` checks more ways of pinning a crate.** An exact pin like `time = "=0.1.42"`, and a crate written as its own `[dependencies.time]` table, are now looked up for known vulnerabilities and malware.
 - **`prismor deps` reads TOML 1.1.** A `Cargo.toml` with an inline table over several lines, which Cargo 1.94 and later accept, is read. Prismor now installs `tomli` 2.4 or newer on Python older than 3.15.
+- **A patch to a manifest is judged by the version it writes.** In `package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml` and indented `requirements.txt` lines, Prismor checked the version a patch removed. Moving off a vulnerable version could be refused, and moving to one could go through. Removed lines are now skipped.
 
 ## [1.97.0] — 2026-12-30
 

@@ -218,7 +218,7 @@ Sessions, findings, threat categories, agent breakdowns, and a live event feed -
 
 <h3>Local dashboard as an agent control plane</h3>
 
-<img src="assets/session-flow.png" width="90%" alt="Prismor dashboard: a session's flow with problems, changes and the tool-call detail panel showing a blocked command"/>
+<img src="assets/session-flow.png" width="90%" alt="Prismor dashboard: a session's subagents drawn as a map, its calls below, and the detail panel showing a blocked command"/>
 
 
 ---
