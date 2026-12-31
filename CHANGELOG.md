@@ -10,6 +10,7 @@
 - **A block caused by a busy computer says so.** When Prismor ran out of time, it always told you to shorten the command. If the computer is overloaded, it now gives the load and suggests closing idle sessions and trying again. The call is still blocked.
 - **`prismor status --perf` no longer lists a rule that was only cut short.** A rule that was running when Prismor stopped optional work to stay on time was shown under "Rules that raised".
 - **`prismor deps` reads every dependency section of `Cargo.toml` and `package.json`.** It skipped dev, build, target-specific and workspace crates, crates written as their own table (`[dependencies.serde]`), and npm `optionalDependencies`. A renamed crate is now checked under its real name, and a `Cargo.toml` that is not valid TOML is reported instead of read as empty.
+- **Editing `Cargo.toml` checks more ways of pinning a crate.** An exact pin like `time = "=0.1.42"`, and a crate written as its own `[dependencies.time]` table, are now looked up for known vulnerabilities and malware.
 - **`prismor deps` reads TOML 1.1.** A `Cargo.toml` with an inline table over several lines, which Cargo 1.94 and later accept, is read. Prismor now installs `tomli` 2.4 or newer on Python older than 3.15.
 
 ## [1.97.0] — 2026-12-30

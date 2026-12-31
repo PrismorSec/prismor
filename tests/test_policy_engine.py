@@ -881,6 +881,62 @@ class TestSupplyChainAutomaticHookCheck(unittest.TestCase):
         self.assertEqual(len(dep), 1)
         self.assertIn("tokio", dep[0]["title"])
 
+    def test_cargo_pin_forms_are_read_without_the_equals(self):
+        engine = PolicyEngine()
+        time = [("time", "0.1.42")]
+        for label, content, expected in [
+            ("= pin", '[dependencies]\ntime = "=0.1.42"\n', time),
+            ("= pin with a space", 'time = "= 0.1.42"', time),
+            ("inline table", 'time = { version = "=0.1.42", features = ["std"] }', time),
+            ("table", '[dependencies.time]\nversion = "0.1.42"\n', time),
+            ("table, = pin", '[dependencies.time]\nversion = "=0.1.42"\n', time),
+            ("table, CRLF", '[dependencies.time]\r\nversion = "=0.1.42"\r\n', time),
+            ("version after other keys",
+             '[dependencies.time]\ndefault-features = false\nfeatures = [\n  "std",\n]\n\n'
+             'version = "=0.1.42"\n', time),
+            ("dev table, comment", '[dev-dependencies.time]  # old\nversion = "0.1.42"', time),
+            ("build table", '[build-dependencies.time]\nversion = "0.1.42"', time),
+            ("target table",
+             "[target.'cfg(unix)'.dependencies.time]\nversion = \"0.1.42\"", time),
+            ("workspace table", '[workspace.dependencies."time"]\nversion = "0.1.42"', time),
+            ("table without a version",
+             '[dependencies.time]\ngit = "https://example.com/time"\n\n[package]\nversion = "0.3.0"\n', []),
+            ("table with a range, then another version",
+             '[dependencies.time]\nversion = "^0.1"\nversion = "0.3.0"\n', []),
+            ("ranges", '[dependencies]\na = ">=0.1.42"\nb = "^0.1.42"\nc = { version = "~0.1.42" }\n', []),
+            ("patch adding a table",
+             '*** Begin Patch\n*** Add File: Cargo.toml\n+[dependencies.time]\n+version = "0.1.42"\n'
+             '*** End Patch', time),
+            ("patch changing a pin",
+             '*** Begin Patch\n*** Update File: Cargo.toml\n@@\n-time = "0.3.36"\n+time = "=0.1.42"\n'
+             '*** End Patch', time),
+            ("patch changing a table's version",
+             '*** Begin Patch\n*** Update File: Cargo.toml\n@@\n [dependencies.time]\n'
+             '-version = "0.3.36"\n+version = "=0.1.42"\n*** End Patch', time),
+            ("patch anchored on the table header",
+             '*** Begin Patch\n*** Update File: Cargo.toml\n@@ [dependencies.time]\n'
+             '-version = "0.3.36"\n+version = "=0.1.42"\n*** End Patch', time),
+            ("patch bumping the crate's own version in a later hunk",
+             '*** Begin Patch\n*** Update File: Cargo.toml\n@@\n+[dependencies.time]\n'
+             '+git = "https://example.com/time"\n@@\n-version = "0.1.0"\n+version = "0.2.0"\n'
+             '*** End Patch', []),
+        ]:
+            with self.subTest(label):
+                self.assertEqual(engine._extract_manifest_pins(content, "cargo"), expected)
+
+    def test_manifest_write_cargo_exact_and_table_pins_are_scored(self):
+        engine = PolicyEngine()
+        cves = [{"id": "CVE-x", "severity": "critical", "title": "t", "malicious": False}]
+        for content in ('[dependencies]\ntime = "=0.1.42"\n',
+                        '[dependencies.time]\nversion = "0.1.42"\n'):
+            with self.subTest(content), self._mock_osv(cves):
+                findings = engine.evaluate(
+                    {"type": "file_write", "path": "Cargo.toml", "content": content}, 0
+                )
+                dep = [f for f in findings if f["ruleId"] == "pkg-install-vulnerable-version"]
+                self.assertEqual(len(dep), 1)
+                self.assertIn("time@0.1.42", dep[0]["title"])
+
     def test_edit_snippet_without_full_json_still_scores(self):
         """An Edit tool call's joined snippet isn't valid standalone JSON —
         the regex must still find the pinned entry inside it."""
