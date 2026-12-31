@@ -58,7 +58,8 @@ Flags: `--workspace`, `--json`.
 
 `prismor rca --blocks` lists what Prismor blocked across the newest 40 sessions
 of the last 14 days, in every workspace (`--days` changes the window). The
-dashboard's **Sessions** page shows the same list under **Stopped by Prismor**.
+dashboard's **Sessions** page shows the same list under **Stopped by Prismor**;
+calls refused because the check timed out appear when you pick that count.
 Sessions without a transcript Prismor can read are counted, not listed.
 
 ![Retry loop in the session panel](dev-insights/session-retry-loop.jpg)
