@@ -924,6 +924,38 @@ class TestSupplyChainAutomaticHookCheck(unittest.TestCase):
             with self.subTest(label):
                 self.assertEqual(engine._extract_manifest_pins(content, "cargo"), expected)
 
+    def test_patch_removed_lines_are_not_read_as_pins(self):
+        """The first pin of a name is the one scored, so a removed line must
+        not stand in for the line that replaces it, in either direction."""
+        engine = PolicyEngine()
+
+        def patch(*body):
+            return "\n".join(["*** Begin Patch", "*** Update File: manifest", "@@", *body, "*** End Patch"])
+
+        for ecosystem, line, name, old, new in [
+            ("npm", '    "minimist": "{}",', "minimist", "0.0.8", "1.2.8"),
+            ("pip", '    "pyyaml=={}",', "pyyaml", "5.3", "6.0.2"),  # pyproject.toml
+            ("pip", "pyyaml=={}", "pyyaml", "5.3", "6.0.2"),  # requirements.txt
+            ("pip", "    pyyaml=={}", "pyyaml", "5.3", "6.0.2"),
+            ("go", "\tgopkg.in/yaml.v2 {}", "gopkg.in/yaml.v2", "v2.2.2", "v2.4.0"),
+            ("cargo", 'smallvec = "={}"', "smallvec", "0.6.9", "1.13.2"),
+        ]:
+            for before, after in ((old, new), (new, old)):
+                with self.subTest(ecosystem=ecosystem, line=line, after=after):
+                    content = patch("-" + line.format(before), "+" + line.format(after))
+                    self.assertEqual(engine._extract_manifest_pins(content, ecosystem), [(name, after)])
+
+        for label, content, expected in [
+            ("unchanged lines are still read",
+             patch(" django==1.0", "-pyyaml==5.3", "+pyyaml==6.0.2"), [("django", "1.0"), ("pyyaml", "6.0.2")]),
+            ("requirements.txt option lines in a whole file",
+             "-r base.txt\n--index-url https://pypi.org/simple\n-e .\npyyaml==5.3\n", [("pyyaml", "5.3")]),
+            ("requirements.txt option lines in a patch",
+             patch(" -r base.txt", "--e ./old", "+-e ./new", "+pyyaml==5.3"), [("pyyaml", "5.3")]),
+        ]:
+            with self.subTest(label):
+                self.assertEqual(engine._extract_manifest_pins(content, "pip"), expected)
+
     def test_manifest_write_cargo_exact_and_table_pins_are_scored(self):
         engine = PolicyEngine()
         cves = [{"id": "CVE-x", "severity": "critical", "title": "t", "malicious": False}]
