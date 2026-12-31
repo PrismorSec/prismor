@@ -7,13 +7,15 @@
 - **The session page is easier to read.** The first prompt is the title, and each prompt has its calls below it in time order. Prompts show in plain words, without the agent's own tags.
 - **A session links to the sessions it started.** For sessions from the Claude desktop app, the header says which session started this one and which it started, and the call that started one has a link to open it. A session started this way is named by its title, and its first message shows the task without the background.
 - **"Stopped by Prismor" shows what kind of block each one was.** Four counts filter the list: policy rule, secret guard, too large to check and check timed out.
-- **A session's problems open in a dialog.** Each blocked or failed call is one row with the reason in plain words, and "Show in session" takes you to it.
+- **A session's summary cards open in a dialog.** Problems, Changes, Context, Used and Extensions no longer open in a short strip above the session. In Problems, each blocked or failed call is one row with the reason in plain words, and "Show in session" takes you to it.
 
 ### Fixed
 - **A block reason in the dashboard is no longer cut before the way out of it.** It was cut at 300 characters.
+- **A call that was already decided is no longer refused while Prismor records it.** When sending or logging the result ran long, the hook ran out of time and refused the call, even one it had allowed. It now gives up on the record keeping and returns the verdict. A blocked call is still blocked. A call cut short this way can be missing from the console, and a cloak or model-refusal row can show there twice.
 - **A block caused by a busy computer says so.** When Prismor ran out of time, it always told you to shorten the command. If the computer is overloaded, it now gives the load and suggests closing idle sessions and trying again. The call is still blocked.
 - **`prismor status --perf` no longer lists a rule that was only cut short.** A rule that was running when Prismor stopped optional work to stay on time was shown under "Rules that raised".
 - **`prismor deps` reads every dependency section of `Cargo.toml` and `package.json`.** It skipped dev, build, target-specific and workspace crates, crates written as their own table (`[dependencies.serde]`), and npm `optionalDependencies`. A renamed crate is now checked under its real name, and a `Cargo.toml` that is not valid TOML is reported instead of read as empty.
+- **Editing `Cargo.toml` checks more ways of pinning a crate.** An exact pin like `time = "=0.1.42"`, and a crate written as its own `[dependencies.time]` table, are now looked up for known vulnerabilities and malware.
 - **`prismor deps` reads TOML 1.1.** A `Cargo.toml` with an inline table over several lines, which Cargo 1.94 and later accept, is read. Prismor now installs `tomli` 2.4 or newer on Python older than 3.15.
 
 ## [1.97.0] — 2026-12-30
