@@ -2049,8 +2049,6 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   #page-session .session-hero-id { margin-top: 0; font-size: 13px; }
   #page-session .session-hero-meta { margin-top: 0; }
   #page-session .sess-ran-under { margin-bottom: 8px; padding: 0 14px; }
-  .sess-ext-all > summary { list-style: none; cursor: pointer; padding: 9px 0; margin: 0; }
-  .sess-ext-all > summary::-webkit-details-marker { display: none; }
   .sess-ext-toggle { margin-left: auto; font-size: 13px; font-weight: 600; color: var(--gray-500); }
   .sess-ext-toggle:empty::after { content: 'Show'; }
   details[open] > summary .sess-ext-toggle:empty::after { content: 'Hide'; }
@@ -2067,17 +2065,13 @@ body:has(#page-docs.page.active) .prismor-cta{display:none}
   .sess-hook-n { color:var(--gray-600); font-variant-numeric:tabular-nums; }
   .sess-hook-evs { display:flex; flex-wrap:wrap; gap:4px; }
   .sess-ext-hooks[open] > .ext-row { padding-left:18px; }
-  .sess-ext-all[open] > summary { border-bottom: 1px solid var(--gray-100); margin-bottom: 10px; }
       /* The session's summary sections share one card; one opens at a time and
      scrolls inside it, so opening one never shoves the flow off the page. */
   .sess-summary { margin-bottom:8px; background:var(--surface); border:1px solid var(--gray-200); border-radius:8px; }
   .sess-summary:not(:has(> :not([hidden]))) { display:none; }
   #page-session .sess-summary > .sess-ran-under { margin:0; border:0; border-radius:0; background:none; }
   .sess-summary > .sess-ran-under:not([hidden]) ~ .sess-ran-under:not([hidden]) { border-top:1px solid var(--gray-100); }
-  .sess-summary .sess-ext-all[open] { max-height:45vh; overflow:auto; overscroll-behavior:contain; }
-  .sess-summary .sess-ext-all[open] > summary { position:sticky; top:0; z-index:1; background:var(--surface); }
   .sess-summary .sess-ext-all + .sess-ext-all { border-top:1px solid var(--gray-100); }
-  .sess-ext-all > .ext-row:last-child, .sess-ext-all > .sess-ext-hooks:last-child { margin-bottom: 10px; }
   #page-session .flow-head { padding: 9px 14px; flex-wrap: wrap; }
   #page-session .tree-btn { white-space: nowrap; }
 
@@ -4296,7 +4290,6 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 #page-session .sess-summary:not(:has(> :not([hidden]))){display:none}
 #page-session .sess-summary>.sess-ran-under:not([hidden]){display:contents}
 #page-session .sess-summary .sess-ext-all{min-width:0;margin:0;padding:0 14px;border:0;box-shadow:0 0 0 1px var(--sui-border-muted)}
-#page-session .sess-summary .sess-ext-all[open]{grid-column:1/-1;order:2}
 #page-session .sess-summary .dev-row{grid-column:1/-1;padding:6px 14px;box-shadow:0 0 0 1px var(--sui-border-muted)}
 #page-session .sess-summary .sess-ext-head{grid-template-columns:8px minmax(0,1fr) auto;gap:4px 8px;padding:10px 0;align-content:start}
 #page-session .sess-summary .sess-ext-toggle{grid-row:1;grid-column:3}
@@ -4372,16 +4365,20 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
 .stop-side{display:flex;flex-direction:column;align-items:flex-end;gap:2px;font-size:13px;line-height:19px;color:var(--sui-fg-subtle);white-space:nowrap}
 @media (max-width:700px){.stop-row{grid-template-columns:28px minmax(0,1fr)}.stop-side{grid-column:2;flex-direction:row;gap:10px;align-items:center}}
 
-/* ═══ A session's problems, in a dialog ═══ */
+/* ═══ A session's summary cards, each opened in a dialog ═══ */
 .stop-note{font-size:13px;line-height:19px;font-weight:600;color:var(--sui-fg);overflow-wrap:anywhere}
 .stop-row.fail .stop-ico{color:var(--wait)}
 .stop-go{padding:0;border:0;background:none;cursor:pointer;font:500 13px/19px var(--font-ui);color:var(--blue-text)}
 .stop-go:hover{text-decoration:underline}
-.prob-body{max-height:85vh;overflow:auto;overscroll-behavior:contain;padding:18px 20px;font-size:14px}
-.prob-head{padding-right:32px;margin-bottom:6px}
-.prob-head h3{margin:0 0 2px;font-size:18px;line-height:24px;font-weight:600}
-.prob-body .dev-h{margin:16px 0 4px;font-size:14px}
-.prob-body .dev-mono,.prob-body pre{font-family:var(--font-ui)}
+.sum-body{max-height:85vh;overflow:auto;overscroll-behavior:contain;padding:18px 20px;font-size:13px}
+.sum-head{padding-right:32px;margin-bottom:10px;font-size:14px}
+.sum-head h3{margin:0 0 2px;font-size:18px;line-height:24px;font-weight:600}
+.sum-body .dev-h{margin:16px 0 4px;font-size:14px}
+.sum-body .dev-mono,.sum-body pre{font-family:var(--font-ui)}
+.sum-body .ext-row{background:none}
+.sum-body .ctx-body{max-width:none;padding-left:0}
+.sum-body .ctx-head{display:none}  /* the dialog's own line says the same */
+.sum-body .sess-hook-ev{max-width:100%;white-space:normal;overflow-wrap:anywhere}  /* long event names on a phone */
 .sess-summary .sess-open{width:100%;border:0;background:none;font:inherit;color:inherit;text-align:left;cursor:pointer}
 .sess-summary .sess-open .sess-ext-toggle:empty::after{content:'View'}
 </style>
@@ -5686,9 +5683,9 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
   <button type="button" class="up-modal-close" onclick="this.parentNode.close()" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button>
   <div class="am-msgs" id="amapSay"></div>
 </dialog>
-<dialog class="am-dialog" id="probDialog" aria-labelledby="probTitle" onclick="if(event.target===this)this.close()">
+<dialog class="am-dialog" id="sumDialog" aria-labelledby="sumTitle" onclick="if(event.target===this)this.close()">
   <button type="button" class="up-modal-close" onclick="this.parentNode.close()" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button>
-  <div class="prob-body" id="probBody"></div>
+  <div class="sum-body" id="sumBody"></div>
 </dialog>
 
 <!-- ═══ APPROVALS ═══════════════════════════════════════════════════════ -->
@@ -6529,10 +6526,25 @@ function hookRunsOf(x, runs) {
   const ms = mine.map(r => r.ms).filter(v => v != null);
   return {n: mine.length, avg: ms.length ? Math.round(ms.reduce((a, b) => a + b, 0) / ms.length) : null, fail: mine.filter(hookRunFailed).length};
 }
-// One header shape for every summary row: status dot, short label, summary, chevron.
-function sessHead(dot, title, sum) {
-  return '<summary class="sess-ext-head"><span class="sess-dot ' + (dot || 'none') + '"></span><span class="sess-ran-title">' + title +
-    '</span><span class="sess-sum">' + sum + '</span><span class="sess-ext-toggle"></span></summary>';
+// A summary card shows its status and one line; its detail opens in a dialog.
+const _sum = {};
+let _sumOpen = '';
+function sumCard(dot, title, line, body) {
+  _sum[title] = {line, body};
+  if (_sumOpen === title && document.getElementById('sumDialog').open) drawSummary();  // redrawn while open: a row expanded, a review saved
+  return '<div class="sess-ext-all"><button type="button" class="sess-ext-head sess-open" aria-haspopup="dialog" onclick="openSummary(\'' + title + '\')">' +
+    '<span class="sess-dot ' + (dot || 'none') + '"></span><span class="sess-ran-title">' + title + '</span><span class="sess-sum">' + line + '</span><span class="sess-ext-toggle"></span></button></div>';
+}
+function drawSummary() {
+  const body = document.getElementById('sumBody'), s = _sum[_sumOpen], top = body.scrollTop;
+  body.innerHTML = '<div class="sum-head"><h3 id="sumTitle">' + _sumOpen + '</h3><div>' + s.line + '</div></div>' + s.body;
+  body.scrollTop = top;
+}
+function openSummary(title) {
+  _sumOpen = title;
+  drawSummary();
+  document.getElementById('sumDialog').showModal();
+  document.getElementById('sumBody').scrollTop = 0;
 }
 function renderSessionExtensions() {
   const el = document.getElementById('sessRanUnder'), d = _sessExt;
@@ -6558,12 +6570,10 @@ function renderSessionExtensions() {
       '<span class="sess-hook-evs">' + [...new Set(hs.map(h => sessHookParts(h).event))].map(e => '<span class="sess-hook-ev">' + safe(e) + '</span>').join('') + '</span>' +
       (bad ? '<b class="sess-warn">' + bad + ' to review</b>' : '<span class="ext-quiet">reviewed</span>') + '</summary>' + hs.map(x => sessExtRow(x, calls)).join('') + '</details>';
   }).join('');
-  el.innerHTML = '<details name="sesssum" class="sess-ext-all"' + (_sessExtOpen.__all ? ' open' : '') + ' ontoggle="_sessExtOpen.__all=this.open">' +
-      sessHead(toReview ? 'warn' : 'ok', 'Extensions', line) +
+  el.innerHTML = sumCard(toReview ? 'warn' : 'ok', 'Extensions', line,
     (used.length ? '<div class="sess-sub">Skills &amp; MCP servers <span>chosen by the agent</span></div>' + used.map(x => sessExtRow(x, calls)).join('') : '') +
     (hooks.length ? '<div class="sess-sub">Hooks <span>run automatically on agent events</span></div>' +
-      '<div class="sess-hook-src sess-hook-cols"><span>Source</span><span>Hooks</span><span>Runs</span><span>Avg</span><span>Events</span><span>Status</span></div>' + hookGroups : '') +
-    '</details>';
+      '<div class="sess-hook-src sess-hook-cols"><span>Source</span><span>Hooks</span><span>Runs</span><span>Avg</span><span>Events</span><span>Status</span></div>' + hookGroups : ''));
   el.hidden = false;
 }
 
@@ -6602,14 +6612,13 @@ function renderSessionUsed(trail) {
   const row = (icon, text, right, i) => '<button class="used-row" onclick="devLocateRow(' + i + ')" title="' + safeAttr(text) + '">' + icon +
     '<span class="used-text">' + safe(text) + '</span><span class="ext-quiet">' + right + '</span></button>';
   const search = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" style="flex:none;color:var(--gray-500)"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>';
-  el.innerHTML = '<details name="sesssum" class="sess-ext-all">' + sessHead('', 'Used', sum) +
+  el.innerHTML = sumCard('', 'Used', sum,
     (searches.length ? '<div class="sess-sub">Searches</div>' + searches.map(s => row(search, s.q, '', s.i)).join('') : '') +
     (sites.size ? '<div class="sess-sub">Sites read</div>' + [...sites.values()].sort((a, b) => b.pages.size - a.pages.size)
       .map(s => row(usedIcon(s.host), s.host, plural(s.pages.size, 'page'), s.i)).join('') : '') +
     (reads.size ? '<div class="sess-sub">Files read</div>' + [...reads].map(([f, i]) => row('', tildify(f), '', i)).join('') : '') +
     (memory.size ? '<div class="sess-sub">Memory <span>instruction files in context at start</span></div>' +
-      [...memory].map(f => '<div class="used-row" style="cursor:default" title="' + safeAttr(f) + '"><span class="used-text">' + safe(tildify(f)) + '</span></div>').join('') : '') +
-    '<div style="height:8px"></div></details>';
+      [...memory].map(f => '<div class="used-row" style="cursor:default" title="' + safeAttr(f) + '"><span class="used-text">' + safe(tildify(f)) + '</span></div>').join('') : ''));
   el.hidden = false;
 }
 
@@ -6661,9 +6670,9 @@ function openTurnOf(leaf) {
     }
   }
 }
-// The row is behind the Problems dialog, so that closes first.
-function devLocate(n) { document.getElementById('probDialog').close(); devLocateRow(devFindInFlow(_devFails[n] || {})); }
+function devLocate(n) { devLocateRow(devFindInFlow(_devFails[n] || {})); }
 function devLocateRow(idx) {
+  closeDialogs();  // the row is behind the dialog that asked for it
   // idx counts the whole session, and a filter hides rows and renumbers the rest.
   if (_flowVerdictFilter !== 'all') setFlowVerdictFilter('all');
   const leaf = idx < 0 ? null : document.querySelector('#sessFlowCanvas .tree-leaf[data-idx="' + idx + '"]');
@@ -6717,11 +6726,6 @@ function devRca(r) {
   return {dot: mine || asked || r.loops.length || r.failures ? 'bad' : r.denied || r.reverts.length || r.churn.length ? 'warn' : 'ok', line: line, body: h};
 }
 function devCopy(text, btn) { navigator.clipboard.writeText(text).then(() => { btn.textContent = 'Copied'; tap(btn, 'tap-pop'); setTimeout(() => btn.textContent = 'Copy', 1200); }); }
-function openProblems() {
-  const box = document.getElementById('probDialog');
-  box.showModal();
-  document.getElementById('probBody').scrollTop = 0;
-}
 async function loadSessionDev(sessionId) {
   const el = document.getElementById('sessDev');
   el.hidden = true; el.innerHTML = '';
@@ -6729,16 +6733,13 @@ async function loadSessionDev(sessionId) {
   try { d = await apiFetch('/api/sessions/' + encodeURIComponent(sessionId) + '/dev', {timeoutMs: 20000}); } catch (e) { return; }
   if (!_sessionViewState || _sessionViewState.sessionId !== sessionId || !d.rca) return;
   const r = d.rca, ch = d.changes, rc = devRca(r);
-  // Problems opens in a dialog: its rows need the full width, and the flow stays where it was.
-  let h = '<div class="sess-ext-all"><button type="button" class="sess-ext-head sess-open" aria-haspopup="dialog" onclick="openProblems()">' +
-    '<span class="sess-dot ' + (rc.dot || 'none') + '"></span><span class="sess-ran-title">Problems</span><span class="sess-sum">' + rc.line + '</span><span class="sess-ext-toggle"></span></button></div>';
-  document.getElementById('probBody').innerHTML = '<div class="prob-head"><h3 id="probTitle">Problems</h3><div>' + rc.line + '</div></div>' + rc.body;
-  h += '<details name="sesssum" class="sess-ext-all">' + sessHead('', 'Changes', '' +
-    ch.files.length + ' file' + (ch.files.length === 1 ? '' : 's') + ' · ' + devCounts({added: ch.files.reduce((n, f) => n + f.added, 0), removed: ch.files.reduce((n, f) => n + f.removed, 0), removedUnknown: ch.files.some(f => f.removedUnknown)}) + ' · ' + ch.commands.length + ' commands' + (ch.branch && ch.branch !== 'HEAD' ? ' · on ' + safe(ch.branch) : '')) +
+  let h = sumCard(rc.dot, 'Problems', rc.line, rc.body);
+  h += sumCard('', 'Changes',
+    ch.files.length + ' file' + (ch.files.length === 1 ? '' : 's') + ' · ' + devCounts({added: ch.files.reduce((n, f) => n + f.added, 0), removed: ch.files.reduce((n, f) => n + f.removed, 0), removedUnknown: ch.files.some(f => f.removedUnknown)}) + ' · ' + ch.commands.length + ' commands' + (ch.branch && ch.branch !== 'HEAD' ? ' · on ' + safe(ch.branch) : ''),
     ch.files.map(x => '<details class="dev-file"' + (ch.files.length <= 3 ? ' open' : '') + '><summary><span class="dev-mono">' + safe(x.path) + '</span>' + devCounts(x) +
       '<span class="dev-quiet">' + x.writes + ' edit' + (x.writes === 1 ? '' : 's') + '</span></summary>' + devDiff(x.diff, x.truncated) + '</details>').join('') +
     '<div class="dev-h">Draft PR description <button class="fbtn" onclick="devCopy(this.parentNode.nextElementSibling.value,this)">Copy</button></div>' +
-    '<textarea class="dev-pr dev-mono" readonly>' + safeAttr(ch.prDescription) + '</textarea></details>';
+    '<textarea class="dev-pr dev-mono" readonly>' + safeAttr(ch.prDescription) + '</textarea>');
   const lin = ch.lineage || {}, link = sid => '<a href="#/session/'+encodeURIComponent(sid)+'" class="dev-mono">'+safe(sid.slice(0,8))+'</a>';
   if (lin.from || (lin.as||[]).length) h = '<div class="dev-row">' +
     (lin.from ? 'Continues session ' + link(lin.from) + ' <span class="dev-quiet">its copied history is not counted here</span>' : '') +
@@ -7939,7 +7940,8 @@ async function mcpToolSet(tag, action) {
 let _toastTimer;
 function toast(msg, isErr) {
   let t = document.getElementById('prismorToast');
-  if (!t) { t = document.createElement('div'); t.id = 'prismorToast'; document.body.appendChild(t); }
+  if (!t) { t = document.createElement('div'); t.id = 'prismorToast'; }
+  (document.querySelector('dialog[open]') || document.body).appendChild(t);  // else hidden behind a modal
   t.className = isErr ? 'err' : '';
   t.textContent = msg;
   t.style.display = 'none'; void t.offsetWidth;   // a second toast plays its motion again
@@ -8821,7 +8823,7 @@ function applyViewState(st){
     _restoringView = false;
   }
 }
-window.addEventListener('popstate', (e)=> { closeAgentSay(); applyViewState(e.state || parseHash() || {view:'tab', tab:'sessions'}); });
+window.addEventListener('popstate', (e)=> { closeDialogs(); applyViewState(e.state || parseHash() || {view:'tab', tab:'sessions'}); });
 
 function goBack(){
   const fn=_backStack.pop(); if (fn) return fn();
@@ -8841,6 +8843,7 @@ function _slotCrumbs(pageId){
   label.hidden=!!c; slot.hidden=!c;
 }
 function showSubPage(id){
+  closeDialogs();
   _slotCrumbs(id);
   closeLogDrawer();
   document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
@@ -9376,14 +9379,14 @@ function renderSessionContext(ctx){
     '<div class="ctx-row free"><span class="sw" style="background:var(--gray-100);border:1px solid var(--gray-200)"></span><span class="lbl">Free space</span><span class="num">' +
       ctxK(free) + '</span><span class="pct">' + pct(free) + '</span></div>';
   const sum = Math.round(100 * ctx.used / lim) + '% used · ' + ctxK(ctx.used) + ' / ' + ctxK(lim);
-  el.innerHTML = '<details name="sesssum" class="sess-ext-all">' + sessHead('', 'Context', sum) + '<div class="ctx-body">' + bar +
+  el.innerHTML = sumCard('', 'Context', sum, '<div class="ctx-body">' + bar +
     '<div class="ctx-head"><span class="ctx-pct">' + Math.round(100 * ctx.used / lim) + '% used</span><span class="ctx-quiet">' + ctxK(ctx.used) + ' / ' + ctxK(lim) + '</span></div>' +
     '<div class="ctx-quiet" title="' + safeAttr(CTX_LIMIT_WHY[ctx.limit_source] || '') + '">Limit ' + ctxK(lim) + ' from ' + safe(ctx.limit_source || 'default') +
       (ctx.compact_at ? ' · auto-compact at ' + ctxK(ctx.compact_at) : '') +
       (ctx.compactions ? ' · compacted ' + ctx.compactions + '×' : '') + '</div>' +
     '<div class="ctx-rows">' + rows + '</div>' + ctxModels(ctx) + ctxSubagents(ctx) +
     '<div class="ctx-quiet" style="margin:10px 0">' + safe((ctx.model || ctx.agent) + ' · ' + ctx.turns + ' turn' + (ctx.turns === 1 ? '' : 's')) +
-      (ctx.estimated ? ' · ~ sized from the transcript, scaled to the measured turn after the last tool change' : '') + '</div></div></details>';
+      (ctx.estimated ? ' · ~ sized from the transcript, scaled to the measured turn after the last tool change' : '') + '</div></div>');
   el.hidden = false;
 }
 async function sessViewAction(action){
@@ -9705,7 +9708,7 @@ const AM_MSG = {started:['ok','Started'], reported:['ok','Reported'], sent:['ok'
 function amState(pair){ return '<span class="am-st"><i class="'+pair[0]+'"></i>'+safe(pair[1])+'</span>'; }
 async function loadSessionAgents(sessionId){
   const el = document.getElementById('sessAgents');
-  _amap = null; _amapSel = 'main'; closeAgentSay(); el.hidden = true; el.innerHTML = '';
+  _amap = null; _amapSel = 'main'; closeDialogs(); el.hidden = true; el.innerHTML = '';
   renderLaunches(null);
   let d;
   try { d = await apiFetch('/api/sessions/'+encodeURIComponent(sessionId)+'/agents', {timeoutMs: 30000}); } catch(e) { return; }
@@ -9814,7 +9817,7 @@ function openAgentSay(id){
   document.getElementById('amapSay').scrollTop = 0;
 }
 // Leaving the session (or going back) closes whichever of its dialogs is open.
-function closeAgentSay(){ document.querySelectorAll('dialog.am-dialog[open]').forEach(box => box.close()); }
+function closeDialogs(){ document.querySelectorAll('dialog.am-dialog[open]').forEach(box => box.close()); }
 function amapClosed(){
   const id = _amapSay; _amapSay = null;
   renderAgentMap();   // the redraw replaced the button that opened it, so focus goes back by name
@@ -9823,7 +9826,7 @@ function amapClosed(){
 }
 function showAgentCalls(){
   pickAgent(_amapSay);
-  closeAgentSay();
+  closeDialogs();
   document.querySelector('#page-session .session-layout').scrollIntoView({block:'nearest'});
 }
 function pickAgent(id){
@@ -11985,6 +11988,7 @@ function askConfirm(message, okLabel, opts) {
   forgot.hidden = !(opts && opts.forgot);
   const [title, ...rest] = String(message).split('\n');
   const ov = document.getElementById('confirmOverlay');
+  (document.querySelector('dialog[open]') || document.body).appendChild(ov);  // inert outside an open modal
   document.getElementById('confirmTitle').textContent = title;
   document.getElementById('confirmBody').textContent = rest.join('\n').trim();
   const ok = document.getElementById('confirmOk'), cancel = document.getElementById('confirmCancel');
@@ -11994,7 +11998,7 @@ function askConfirm(message, okLabel, opts) {
   ov.classList.add('open'); (wantPw ? pw : cancel).focus();
   return new Promise(resolve => {
     const done = v => { ov.classList.remove('open'); document.removeEventListener('keydown', key, true); ok.onclick = cancel.onclick = ov.onclick = forgot.onclick = null; prev?.focus?.(); resolve(v); };
-    const key = e => { if (e.key === 'Escape') { e.stopPropagation(); done(false); }
+    const key = e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
                        else if (wantPw && e.key === 'Enter' && (e.target === pw || e.target === pw2)) ok.click(); };
     ok.onclick = () => done(wantPw2 ? [pw.value, pw2.value] : wantPw ? pw.value : true); cancel.onclick = () => done(false);
     forgot.onclick = () => done(ASK_FORGOT);
