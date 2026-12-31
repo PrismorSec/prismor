@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -44,6 +45,14 @@ def test_cargo_leaves_out_what_is_not_a_registry_version(tmp_path: Path) -> None
         '[package.metadata.tool]\nversion = "9"\n'
         '[features]\ndefault = ["local"]\n',
     ) == []
+
+
+def test_cargo_reads_an_inline_table_over_several_lines(tmp_path: Path) -> None:
+    """TOML 1.1, which Cargo 1.94 accepts: newlines and a trailing comma."""
+    if sys.version_info < (3, 15):
+        pytest.importorskip("tomli", minversion="2.4.0")
+    body = '[dependencies]\ntime = "=0.1.42"\nserde = {\n    version = "=1.0.1",\n}\n'
+    assert _cargo(tmp_path, body) == [("time", "=0.1.42"), ("serde", "=1.0.1")]
 
 
 def test_invalid_cargo_toml_is_reported(tmp_path: Path) -> None:

@@ -14,9 +14,11 @@ import json
 import os
 import re
 try:
-    import tomllib
+    # First, because it reads TOML 1.1, which Cargo accepts. Before Python 3.15
+    # the standard library reads only 1.0.
+    import tomli as tomllib
 except ModuleNotFoundError:
-    import tomli as tomllib  # type: ignore[no-redef]
+    import tomllib  # type: ignore[no-redef]
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
