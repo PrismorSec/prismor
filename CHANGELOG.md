@@ -5,6 +5,7 @@
 - **More things in the dashboard have an icon.** AI models, MCP servers, vault keys, network hosts, package registries, file types, extension types and every policy rule. An MCP server gets a brand logo only when its whole name matches and nothing about it is flagged or waiting for review. A host gets one only on the company's own domain.
 - **The dashboard no longer asks thesvg.org for logos.** They ship with the package, so they also work offline.
 - **The session page is easier to read.** The first prompt is the title, and each prompt has its calls below it in time order. Prompts show in plain words, without the agent's own tags.
+- **A session links to the sessions it started.** For sessions from the Claude desktop app, the header says which session started this one and which it started, and the call that started one has a link to open it. A session started this way is named by its title, and its first message shows the task without the background.
 - **"Stopped by Prismor" shows what kind of block each one was.** Four counts filter the list: policy rule, secret guard, too large to check and check timed out.
 
 ### Fixed

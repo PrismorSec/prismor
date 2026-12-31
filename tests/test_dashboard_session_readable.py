@@ -33,6 +33,7 @@ console.log(JSON.stringify({
   plain: argText('{"tab_id": "0", "lines": 30}'),
   prompt: turn.lanes.get('prompt').map(o => o.ev.verdict),
   noteKept: turn.lanes.get('sub:a').some(o => o.ev === note),
+  launched: readPrompt('Background (from the session that started this one):\nWe saw timeouts.\n\nTask:\nFind the slow stage').text,
 }));
 """
 
@@ -50,3 +51,4 @@ def test_readable_text_and_flagged_rows():
     assert out["plain"] == "tab_id: 0 · lines: 30"
     assert out["prompt"] == ["blocked"]   # the flagged copy stands for the message
     assert out["noteKept"]                # a flagged finish notice is still a row
+    assert out["launched"] == "Find the slow stage"   # the task, not the background
