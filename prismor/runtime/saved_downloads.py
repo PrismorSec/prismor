@@ -224,7 +224,8 @@ def harmless_save_spans(command: str) -> Tuple[Tuple[int, int], ...]:
     to /dev/null or to a data file that nothing here can run. All or none."""
     from prismor.runtime.shell_context import (
         _read_quotes, _statements, blank_keep_lines, heredocs)
-    if "curl" not in command or "\\\n" in command or "\r" in command:
+    # PIL is allowed in a script that only looks; ImageMath runs text as Python.
+    if "curl" not in command or "ImageMath" in command or "\\\n" in command or "\r" in command:
         return ()
     text = blank_keep_lines(command, [(h.body_start, h.end) for h in heredocs(command)])
     # `curl() {`: a function by that name. In quotes, `()` is a call in Python.
