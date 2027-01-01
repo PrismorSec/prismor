@@ -43,11 +43,12 @@ class TestOfflineAssets(unittest.TestCase):
         html = srv._DASHBOARD_HTML.read_text(encoding="utf-8")
         paths = sorted(set(re.findall(r'"(/static/[^"]+)"', html)))
         self.assertIn("/static/chart.umd.min.js", paths)
+        self.assertIn("/static/inter-display-medium.woff2", paths)
         for path in paths:
             status, ctype, body = self.get(path)
             self.assertEqual(200, status, path)
             self.assertTrue(body, path)
-            self.assertTrue(ctype.startswith(("text/javascript", "image/png")), (path, ctype))
+            self.assertTrue(ctype.startswith(("text/javascript", "image/png", "font/woff2")), (path, ctype))
 
     def test_static_route_does_not_leave_its_directory(self):
         for path in ("/static/../dashboard.html", "/static/..%2Fserver.py",

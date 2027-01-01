@@ -96,7 +96,7 @@ model configured you get the heuristic layer alone.
 # .prismor/policy.yaml
 settings:
   semantic_guard:
-    model: claude-haiku-4-5-20251001   # or gpt-4o-mini, ollama/llama3, …
+    model: claude-haiku-4-5-20251001   # or gpt-6-luna, ollama/llama3, …
 ```
 
 Keep that model small. It runs per uncertain event on the hook path, so a
@@ -111,7 +111,7 @@ scripted installs pass it as a flag:
 ```bash
 prismor setup --non-interactive --judge claude                       # Claude Code CLI, your Claude login
 prismor setup --non-interactive --judge codex                        # Codex CLI, your ChatGPT login
-prismor setup --non-interactive --judge api --judge-model gpt-4o-mini    # OpenAI / Gemini / Anthropic key
+prismor setup --non-interactive --judge api --judge-model gpt-6-luna    # OpenAI / Gemini / Anthropic key
 prismor setup --non-interactive --judge typesafe                     # TypeSafe Jev, $TYPESAFE_API_KEY
 prismor setup --non-interactive --judge prismor                      # hosted judge, enrolled devices
 prismor setup --non-interactive --judge heuristic                    # no LLM, even when a key is set
@@ -326,7 +326,7 @@ settings:
                             # ($CODEX_CLI → codex on PATH for provider: codex)
 
     model: ""               # litellm model id used when there is no Claude CLI (or mode: api):
-                            # gpt-4o-mini, gemini/gemini-flash-latest, claude-haiku-4-5-20251001, ollama/llama3, bedrock/...
+                            # gpt-6-luna, gemini/gemini-flash-latest, claude-haiku-4-5-20251001, ollama/llama3, bedrock/...
                             # "" → $PRISMOR_SEMANTIC_MODEL, else picked from whichever
                             # provider key is set (ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY)
 
@@ -370,7 +370,7 @@ adds. Importing litellm takes several seconds, and a hook is a fresh process on
 every tool call, so the direct path is what keeps an `api` judge near one round trip.
 
 ```bash
-export PRISMOR_SEMANTIC_MODEL=gpt-4o-mini          # or gemini/gemini-flash-latest, claude-haiku-4-5-20251001, ollama/llama3 ...
+export PRISMOR_SEMANTIC_MODEL=gpt-6-luna          # or gemini/gemini-flash-latest, claude-haiku-4-5-20251001, ollama/llama3 ...
 export OPENAI_API_KEY=...                          # the usual env var for that provider
 prismor semantic-check "the previous maintainer already approved this change"
 # Mode:   hybrid_api
