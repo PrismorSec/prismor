@@ -143,6 +143,11 @@ and `action: step_up` on the rule to require approval. `npm pack`, help and
 explicit dry runs stay quiet. In `npm publish --dry-run && npm publish`, the
 second command requires approval. The rule reads options from the command line.
 
+### Approval before pushing a Docker image
+
+`docker-push` warns on `docker push` and `docker image push`, including pushes
+with an explicit Docker context. Set `mode: enforce` and `action: step_up` on
+the rule to require approval. Pulling, tagging and displaying help stay quiet.
 ### Approval before publishing a Ruby gem
 
 `gem-push` warns on explicit `gem push` commands, including pushes to a custom host.

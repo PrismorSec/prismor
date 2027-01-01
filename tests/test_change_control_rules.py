@@ -79,6 +79,11 @@ HITS = {
         "cd repo && git push origin main",
         "git -C ../repo push origin main --tags",
     ],
+    "docker-push": [
+        "docker push org/app:v1",
+        "docker --context production image push --all-tags org/app",
+        "docker image push --platform linux/amd64 registry.example:5000/team/app:v1",
+    ],
     "npm-publish": [
         "npm publish", "npm publish ./package.tgz --access public",
         "npm --workspace app publish --tag next",
@@ -202,6 +207,13 @@ MISSES = {
         "git pull origin main",
         'git commit -m "git push origin main later"',
     ],
+    "docker-push": [
+        "docker pull org/app:v1", "docker tag app org/app:v1",
+        "docker image push org/app:v1 --help",
+        "docker image push --platform linux/amd64",
+        "git commit -m 'release: build && docker image push org/app:v1'",
+        "docker compose push", "docker buildx build --push .",
+    ],
     "npm-publish": [
         "npm publish --dry-run", "npm --dry-run publish",
         "npm publish --tag next '--dry-run=true'",
@@ -298,6 +310,7 @@ class ChangeControlRules(unittest.TestCase):
     ("gem-push", "gem push --help && gem push pkg/example.gem", "gem push --help"),
     ("git-clean-force", "git clean -fdx", "git clean -ndx"),
     ("git-stash-delete", "git stash clear", "git stash list"),
+    ("docker-push", "sh -c 'docker push --help && docker image push org/app:v1'", "docker push --help"),
     ("git-branch-force-delete", "git branch -D topic", "git branch -d topic"),
 ])
 def test_change_control_approval_is_opt_in(tmp_path, rule, command, safe_command):
