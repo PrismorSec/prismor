@@ -158,3 +158,10 @@ def test_excused_saves_do_not_change_what_the_engine_stops():
         assert [c for c in PASSES if not stopped(plain, c)] == []
     finally:
         saved_downloads.harmless_save_spans = keep
+
+
+def test_a_command_naming_imagemath_excuses_no_save():
+    from prismor.runtime.saved_downloads import harmless_save_spans
+
+    assert harmless_save_spans(PASSES[0])
+    assert not harmless_save_spans(PASSES[0] + "; echo ImageMath")
