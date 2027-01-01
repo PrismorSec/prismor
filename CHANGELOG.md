@@ -6,6 +6,8 @@
 - **Framework examples use `gpt-6-luna`.** Agno, AG2, LlamaIndex and smolagents need reasoning turned off for tool calls, and their examples now show how.
 
 ### Fixed
+- **`prismor sweep` now finds passwords in connection addresses** (Postgres, MySQL, MongoDB, Redis and any other `scheme://user:password@host`), with and without gitleaks. They are listed as possible secrets, and `--redact --include-weak` masks only the password. Example passwords, references such as `${DB_PASSWORD}` and local hosts are not listed.
+- **`prismor sweep` no longer calls keys in config files "intentional".** It says they were found and left unchanged, shows the type, file and line of each, and says what to do. It still never edits those files.
 - **Saving a page or a JavaScript file with `cat > film.js <<'EOF'` is no longer refused as too large.** Prismor read the text as shell: it filled in `${x}`, put the working folder in front of each word and copied the whole file for each change, so 15 KB could become 460 KB. Such a file is now matched once, as written, when nothing in the same command can run it as shell. A file that a shell in the command could read is still expanded, and one that grows too large is still refused. The message now names the limit that was reached and what to do.
 
 ### Fixed
