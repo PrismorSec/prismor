@@ -186,6 +186,15 @@ class Decision:
     # when extended capture is off. In-process only; never on the wire.
     capture: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
 
+    # Distinct rules that independently deny this call, beyond the winning rule.
+    additional_blocking_rules: List[str] = field(default_factory=list)
+
+    @property
+    def additional_block_reason(self) -> str:
+        if self.verdict != BLOCK or not self.additional_blocking_rules:
+            return ""
+        return "Also blocked by: " + ", ".join(self.additional_blocking_rules) + "."
+
     @property
     def verdict(self) -> str:
         """``allow`` | ``block`` | ``step_up`` | ``defer`` | ``modify``.
@@ -217,6 +226,8 @@ class Decision:
             "reason": self.reason,
             "findings": self.findings,
             "blocking": self.blocking,
+            **({"additional_blocking_rules": self.additional_blocking_rules}
+               if self.additional_blocking_rules else {}),
             "subject": self.subject.as_dict() if self.subject else None,
             **({"explain": self.explain} if self.explain is not None else {}),
         }
@@ -230,9 +241,9 @@ class Surface:
 
     ``can_refuse`` — the surface can stop the call before it runs.
     ``can_rewrite`` — it can alter the tool input (``modify`` verdicts).
-    ``can_redact``  — it sees the tool OUTPUT and can repair it. This is the
-    capability a pre-action hook structurally cannot have, and the reason the
-    mirror exists at all.
+    ``can_redact``  — it sees the tool OUTPUT and can repair it. Hooks can only
+    on agents that let one replace a result, and not for every tool there; the
+    mirror covers the rest.
     """
 
     id: str
@@ -256,10 +267,11 @@ SURFACES: Tuple[Surface, ...] = (
         kind="hook",
         module="prismor.runtime.cli:hook-dispatch",
         normalizer="prismor.runtime.hooks:normalize_payload",
-        can_refuse=True, can_rewrite=True, can_redact=False,
+        can_refuse=True, can_rewrite=True, can_redact=True,
         notes="Widest coverage: the agent keeps its own tools and every call is "
-              "screened. Input rewriting is Claude/Qwen PreToolUse only; output "
-              "scrubbing is a separate PostToolUse shell path.",
+              "screened. Rewriting input and redacting output both depend on the "
+              "agent: hook_caps.py lists who takes a rewrite, and output is "
+              "masked on Claude Code (not its file tools), OpenCode and Hermes.",
     ),
     Surface(
         id="mcp-gateway",

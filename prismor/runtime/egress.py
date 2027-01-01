@@ -463,10 +463,20 @@ def _filled_texts(cmd: str, literal: bool = False, assigned_in: str = "",
     values names may already hold. ``literal`` leaves a value holding shell
     syntax as a reference: the shell does not parse it again, so
     ``m='a; b'; echo $m`` is one command."""
+    from prismor.runtime.shell_context import source_file_spans
     source = assigned_in or cmd
+    # No shell reads a page or a JavaScript file: its ``x=`` and ``${x}`` are not
+    # the shell's, and must not use up the room for the ones that are.
+    # With ``before``, ``source`` is what is left of a command: something cut from
+    # it may run the file.
+    pages = source_file_spans(source) if before is None else ()
+
+    def unread(pos: int) -> bool:
+        return any(start <= pos < end for start, end in pages)
 
     def assignments(text: str) -> List[Tuple[int, int, str, str]]:
-        return [(m.start(1), m.end(), m.group(1), m.group(2).strip("\"'")) for m in _SHELL_ASSIGN.finditer(text)]
+        return [(m.start(1), m.end(), m.group(1), m.group(2).strip("\"'")) for m in _SHELL_ASSIGN.finditer(text)
+                if not unread(m.start(1))]
 
     def fillable(value: str) -> bool:
         return not (literal and _SHELL_SYNTAX.search(value))
@@ -484,12 +494,15 @@ def _filled_texts(cmd: str, literal: bool = False, assigned_in: str = "",
         values = {name: value for _, _, name, value in found}
 
     if not before and len({(a[2], a[3]) for a in found}) == len(values):
-        out, size = _substitute_vars(cmd, {k: v for k, v in values.items() if fillable(v)})
+        values = {k: v for k, v in values.items() if fillable(v)}
+        out, size = _substitute_uses(cmd, {
+            m.start(): values[m.group(1) or m.group(2)] for m in _SHELL_REF.finditer(cmd)
+            if (m.group(1) or m.group(2)) in values and not unread(m.start())})
         return [out] if out != cmd else [], size
 
     from prismor.runtime import shell_vars
     uses = [(m.start(), m.group(1) or m.group(2)) for m in _SHELL_REF.finditer(source)
-            if cmd.startswith(m.group(0), m.start())]
+            if cmd.startswith(m.group(0), m.start()) and not unread(m.start())]
     # Nor does the shell fill one in there: the last value will do.
     fixed = {pos: values[name] for pos, name in uses if run[pos] != "$" and name in values}
     plans, cut = shell_vars.readings(source, found, [u for u in uses if run[u[0]] == "$"], before or {})
@@ -1266,6 +1279,8 @@ class EgressPolicy:
                 continue
 
             explicit = entry is not None
+            if not explicit and (event.get("metadata") or {}).get("model_host") is True:
+                continue    # the proxy's check of the agent's own model host
             # A host named only in printed or written text is reported, never
             # blocked. Denied hosts and the org's own egress policy stay strict.
             text_only = False

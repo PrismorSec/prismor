@@ -1,4 +1,4 @@
-"""What a shell command does with credential files, inline programs and registries.
+"""What a shell command does with credential files, Git history, inline programs and registries.
 
 A regex rule pairs a list of verbs with a list of file names, so every verb or
 file missing from one list is a hole: `cat ~/.ssh/id_rsa` was seen and
@@ -17,6 +17,7 @@ import re
 import shlex
 import textwrap
 import warnings
+from pathlib import Path
 from typing import Callable, Dict, FrozenSet, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
@@ -214,6 +215,100 @@ def _pipelines(command: str) -> Iterator[List[Stage]]:
 
 def _name(stage: Stage) -> str:
     return re.sub(r"\.exe$", "", stage.argv[0].replace("\\", "/").rsplit("/", 1)[-1])
+
+
+# ── Git history ─────────────────────────────────────────────────────────────
+
+def _commit_action(words: Iterator[str]) -> str:
+    """Distinguish amendments from previews and ordinary commits."""
+    amend = dry_run = False
+    for word in words:
+        if word == "--":
+            break
+        if word in ("--help", "--help-all", "--short", "--long", "--porcelain", "--null"):
+            return "preview"
+        if word in ("--amend", "--no-amend"):
+            amend = word == "--amend"
+        elif word.startswith("--dry") and "--dry-run".startswith(word):
+            dry_run = True
+        elif word == "--no-dry-run":
+            dry_run = False
+        elif word in ("--message", "--file", "--author", "--date", "--reuse-message", "--reedit-message",
+                      "--fixup", "--squash", "--trailer", "--template", "--cleanup", "--pathspec-from-file"):
+            next(words, None)
+        elif word.startswith("-") and not word.startswith("--"):
+            # Short options can be combined: in -am '--amend' the flag is a message.
+            for i, flag in enumerate(word[1:], 1):
+                if flag in "hz":
+                    return "preview"
+                if flag in "mFcCtU":
+                    if i == len(word) - 1:
+                        next(words, None)
+                    break
+                if flag in "Su":  # optional attached value
+                    break
+    if dry_run:
+        return "preview"
+    return "amend" if amend else "changes-head"
+
+
+def _git_action(argv: List[str], cwd: Path) -> Tuple[str, Path]:
+    """Resolve literal -C paths without passing any of the caller's options to Git."""
+    words = iter(argv[1:])
+    for word in words:
+        if word == "-C":
+            cwd = cwd / next(words, "")
+        elif word == "-c":
+            next(words, None)
+        elif word == "commit":
+            return _commit_action(words), cwd
+        elif word in ("switch", "checkout", "reset", "merge", "rebase", "cherry-pick", "pull", "revert"):
+            return "changes-head", cwd
+        elif word not in ("--no-pager", "--no-optional-locks", "-P"):
+            break
+    return "", cwd
+
+
+def published_amend(command: str, workspace: Path, cwd: str) -> Optional[str]:
+    """Find a local amendment with positive evidence in the target repository."""
+    from prismor.runtime import safe_git
+    from prismor.runtime.shell_context import _statements
+
+    # Do not consult the workspace when the command supplies another Git directory.
+    if "GIT_DIR=" in command or "GIT_WORK_TREE=" in command:
+        return None
+    statements: List[str] = []
+    _statements(command, remote=False, depth=0, out=statements)
+    here = workspace / cwd
+    checked: Set[Path] = set()
+    for statement in statements:
+        for text in _split_pipeline(statement):
+            stage = _stage(text)
+            if not stage:
+                continue
+            if stage.argv[0] == "cd":
+                if len(stage.argv) != 2:
+                    return None
+                here = here / stage.argv[1]
+            if _name(stage) != "git":
+                continue
+            action, repo = _git_action(stage.argv, here)
+            # A preceding change of HEAD makes the pre-call snapshot unreliable.
+            if action == "changes-head":
+                return None
+            if action != "amend":
+                continue
+            try:
+                repo = repo.resolve()
+                repo.relative_to(workspace.resolve())
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if repo in checked:
+                continue
+            checked.add(repo)
+            if safe_git.head_is_published(repo):
+                return text
+    return None
 
 
 # ── Hosts ───────────────────────────────────────────────────────────────────

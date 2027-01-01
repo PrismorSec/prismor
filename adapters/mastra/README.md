@@ -49,7 +49,7 @@ const guardedRunShell = prismorTool("run_shell", runShell, {
 
 const agent = new Agent({
   name: "ops",
-  model: openai("gpt-4o-mini"),
+  model: openai("gpt-6-luna"),
   tools: { run_shell: guardedRunShell },
 });
 ```
