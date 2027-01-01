@@ -133,6 +133,8 @@ _RECOMMENDED_RULE_IDS = frozenset({
     "persistence-windows-autorun",
     "cloud-metadata-ssrf",
     "mcp-arg-metadata-endpoint",
+    "agent-mailbox-tampering",
+    "agent-mailbox-tampering-shell",
 })
 
 # Recommended rules that ask the user (step_up) instead of blocking: actions an
@@ -4898,10 +4900,15 @@ class PolicyEngine:
 
     def _extract_manifest_pins(self, content: str, ecosystem: str) -> List[Tuple[str, str]]:
         """Return [(name, version), ...] of exact-pinned dependencies for
-        `ecosystem` found anywhere in `content`. Range-specified versions
-        (^, ~, >=, caret-implied, ...) are skipped — they don't resolve to
-        a single OSV-queryable version.
+        `ecosystem` found anywhere in `content`, except on lines starting
+        with `-`. Range-specified versions (^, ~, >=, caret-implied, ...)
+        are skipped — they don't resolve to a single OSV-queryable version.
         """
+        # A patch's removed lines hold the old pins. The first pin of a name
+        # counts, so reading them would judge an upgrade by what it removes and
+        # let a downgrade through. In a whole file no `-` line holds a pin: in
+        # requirements.txt those are pip options (-r, -e, --index-url).
+        content = re.sub(r"(?m)^-.*", "", content)
         if ecosystem == "npm":
             return [(m.group(1), m.group(2)) for m in _NPM_MANIFEST_PIN_RE.finditer(content)]
         if ecosystem == "pip":
@@ -4916,6 +4923,7 @@ class PolicyEngine:
                     continue
                 version = m.group(2) or m.group(3)
                 out.append((name, version))
+            out.extend((m.group(1), m.group(2)) for m in _CARGO_TABLE_PIN_RE.finditer(content))
             return out
         return []
 
@@ -7430,9 +7438,20 @@ _PIP_MANIFEST_PIN_RE = re.compile(
 _GO_MANIFEST_PIN_RE = re.compile(
     r'([A-Za-z0-9.\-]+(?:/[A-Za-z0-9._~\-]+)+)\s+(v\d+\.\d+\.\d+[\w.\-+]*)'
 )
+# A leading `=` (Cargo's exact pin) is matched outside the version group.
 _CARGO_MANIFEST_PIN_RE = re.compile(
-    r'([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"(\d[0-9A-Za-z.\-+]*)"'
-    r'|\{[^}]*?version\s*=\s*"(\d[0-9A-Za-z.\-+]*)"[^}]*?\})'
+    r'([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"'
+    r'|\{[^}]*?version\s*=\s*"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"[^}]*?\})'
+)
+# The same pin written as its own table: `[dependencies.time]`, then `version`
+# on a later line. It reads snippets and patches too, so a line may start with
+# `+` or a space, and a header may be a hunk's `@@` anchor. Only the table's
+# first `version` counts, and only before the next header, hunk or file.
+_CARGO_TABLE_PIN_RE = re.compile(
+    r'^(?:@@|[+ ])?[ \t]*\[[^\]\n]*?dependencies\.["\']?([A-Za-z][A-Za-z0-9_-]*)["\']?\][^\n]*'
+    r'(?:\n(?![+ ]?[ \t]*(?:\[|version[ \t]*=)|@@|\*\*\*)[^\n]*)*'
+    r'\n[+ ]?[ \t]*version[ \t]*=[ \t]*"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"',
+    re.MULTILINE,
 )
 # Cargo.toml [package] metadata keys that look like `key = "value"` but
 # aren't dependencies — most importantly the crate's own `version =

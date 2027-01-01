@@ -4445,7 +4445,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--format", choices=["table", "json", "ndjson"], default=None,
         help="Inventory output format (default: table on a TTY, otherwise ndjson)")
     discover_parser.add_argument("--out", help="Write inventory output to FILE")
-    discover_parser.add_argument("--sink", help="Comma-separated inventory sink names from settings")
+    discover_parser.add_argument("--sink", help='Comma-separated inventory sink names from settings, or "*" for all of them')
     discover_parser.add_argument(
         "--fail-on", choices=["none", "low", "medium", "high", "critical"], default=None,
         help="Exit 1 when any inventory record is at or above this risk level")
