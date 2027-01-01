@@ -740,6 +740,14 @@ def evaluate_tool_call(
             identity_token=identity_token or current_token(), explain=explain,
         )
 
+    # Noted before anything is judged, so a call whose record is never written
+    # still shows in `prismor trail verify`.
+    _call_id = None
+    if record and audit:
+        from prismor.runtime.enterprise import audit_trail as _trail
+        if _trail.enabled():
+            _call_id = _trail.begin_call(event, agent=agent, session_id=session_id)
+
     from prismor.runtime import delegations as _delegations
     from prismor.runtime.subagent_context import tree_session
     _scope = str(meta.get("delegation_scope") or tree_session(session_id, bool(meta.get("subagent_id"))))
@@ -1677,7 +1685,7 @@ def evaluate_tool_call(
     # is complete (see enterprise/audit_trail.py). Written BEFORE telemetry
     # sinks dispatch so generic SIEM events carry the record's hash-chain and
     # signature provenance as the single source of truth. Best-effort by
-    # default (a skipped record is a detectable seq gap); PRISMOR_AUDIT_STRICT=1
+    # default (`trail verify` lists the call as unrecorded); PRISMOR_AUDIT_STRICT=1
     # fails the action closed when the record cannot be written.
     _audit_record: Optional[Dict[str, Any]] = None
     _strict_block: Optional[Dict[str, Any]] = None
@@ -1706,6 +1714,7 @@ def evaluate_tool_call(
                 subject=subject.as_dict(),
                 mode=_event_mode,
                 eval_ms=_eval_ms,
+                call_id=_call_id,
             )
     except Exception as exc:
         if isinstance(exc, TimeoutError):

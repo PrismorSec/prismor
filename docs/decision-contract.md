@@ -153,7 +153,7 @@ surface sits, not preferences:
 
 | surface | refuse | rewrite input | redact output |
 |---|:--:|:--:|:--:|
-| `hook` — coding-agent hooks | yes | yes¹ | no² |
+| `hook` — coding-agent hooks | yes | yes¹ | yes² |
 | `mcp-gateway` — MCP servers | yes | yes | yes |
 | `mirror` — mirrored built-ins | yes | yes | yes |
 | `acp` — ACP editors | yes | yes | yes |
@@ -162,12 +162,12 @@ surface sits, not preferences:
 | `llm-proxy` — model traffic and A2A | yes | yes | yes |
 | `inference-hook` — hosted channel | yes | no | no |
 
-¹ Claude Code, Grok, Gemini CLI and OpenCode. Codex, Qwen Code and Muse Code need `PRISMOR_REWRITE_AUTO_APPROVE=1`. ² A pre-action hook sees the request, never the
-response; Claude's PostToolUse stream is scrubbed by a separate shell path.
+¹ Claude Code, Grok, Gemini CLI and OpenCode. Codex, Qwen Code and Muse Code need `PRISMOR_REWRITE_AUTO_APPROVE=1`. ² Claude Code, OpenCode and Hermes. On
+Claude Code not for the file tools (Read, Edit, Write and the notebook tools), where the
+agent could write the mask back to disk.
 
-That "redact output" column is the whole argument for the mirror: a hook can
-only refuse a file read, while a surface that carries the response can hand back
-the file with the credential masked.
+The mirror covers what is left: file reads, and agents whose hooks cannot change a
+result. It can hand back the file with the credential masked.
 
 ## Result redaction
 
