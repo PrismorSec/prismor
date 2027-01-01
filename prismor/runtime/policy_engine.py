@@ -1664,6 +1664,10 @@ class PolicyEngine:
             except Exception as exc:  # it can only add blocks: go on without it
                 sys.stderr.write(f"[prismor] parent policy not applied: {exc}\n")
 
+    @property
+    def estimates_spend(self) -> bool:
+        return bool(self.spend_budgets and self.merged_rules.get("spend-budget-projected", {}).get("enabled"))
+
     def _parent_rules(self, workspace: Path) -> List[CompiledRule]:
         """Blocking rules from the nearest parent policy, for a folder that has
         neither a policy nor a .git of its own.

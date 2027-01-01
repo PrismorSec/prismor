@@ -1592,11 +1592,11 @@ class Screen:
         self._verdicts: "OrderedDict[str, Tuple[Optional[Dict[str, Any]], float]]" = OrderedDict()
         self._verdicts_lock = threading.Lock()
 
-    def _policy(self) -> Any:
+    def _policy(self, *, fresh: bool = False) -> Any:
         """The workspace's policy, re-read every few seconds (~20ms a build). For
         what may be that old; ``evaluate_tool_call`` decides on a fresh one."""
         engine, at = self._engine
-        if engine is None or time.monotonic() - at > 5:
+        if fresh or engine is None or time.monotonic() - at > 5:
             from prismor.runtime.policy_engine import PolicyEngine
             from prismor.runtime.runtime import _load_local_decisions
             engine = PolicyEngine(workspace=self.workspace)
@@ -3893,7 +3893,7 @@ def _delta_chars(event: Dict[str, Any]) -> int:
         if isinstance(c, dict))
 
 
-def _request_chars(raw: bytes) -> int:
+def _request_chars(raw: bytes | Dict[str, Any]) -> int:
     """Characters of a request the model reads as text; an attached file counts as one image.
 
     ponytail: cached input counts at the full price, since only the provider
@@ -3906,8 +3906,35 @@ def _request_chars(raw: bytes) -> int:
         if isinstance(node, list):
             return sum(count(v, name) for v in node)
         return 0
-    body = _loads_object(raw)
+    body = raw if isinstance(raw, dict) else _loads_object(raw)
     return len(raw) if body is None else count(body)
+
+
+def _estimate_cost(model: str, body: Dict[str, Any], rules: Optional[Dict[str, Any]]) -> Optional[float]:
+    """Estimate a capped request without charging it or changing the screened body."""
+    from prismor.runtime import budgets, pricing
+    from prismor.runtime.token_usage import _CHARS_PER_TOKEN
+
+    if isinstance(rules, dict):
+        body = apply_body_rules(body.copy(), rules)
+        model = str(body.get("model") or model)
+    # Gemini nests the cap and the completion count, in either spelling.
+    gen = body.get("generationConfig") or body.get("generation_config")
+    gen = gen if isinstance(gen, dict) else {}
+    caps = [body.get(k) for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")]
+    caps += [gen.get("maxOutputTokens"), gen.get("max_output_tokens")]
+    cap = max((v for v in caps if type(v) is int and v > 0), default=0)
+    if not cap:
+        return None
+    n = body.get("n") or gen.get("candidateCount") or gen.get("candidate_count") or 1
+    tokens = {"input": -(-_request_chars(body) // _CHARS_PER_TOKEN),
+              "output": cap * (n if type(n) is int and n > 0 else 1),
+              "tier": "fast" if body.get("speed") == "fast" else body.get("service_tier")}
+    rate = pricing.price_for(model, fetch=False) or budgets.UNKNOWN_RATE
+    cost = pricing.request_cost(tokens, rate)
+    if not math.isfinite(cost) or cost < 0:
+        raise ValueError("invalid request price")
+    return cost
 
 
 def _responses_failed_frame(message: str, response_id: str, model: str,
@@ -4327,7 +4354,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if screened and self.screen is not None:
             parallel = ((self.headers.get("x-prismor-screening") or "").strip().lower() == "parallel"
                         and streaming and provider in ("openai", "anthropic"))
-            if parallel:
+            # Parallel screening sends the request before the verdict. Check
+            # current policy before letting a client opt into that shortcut.
+            if parallel and not self.screen._policy(fresh=True).estimates_spend:
                 try:
                     self._start_parallel_screen(provider, model, body, subject)
                 except MaskingError as exc:
@@ -4563,6 +4592,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             session_id=self._session_id, parts=prompt_parts(body),
             thread=getattr(self, "_thread", ""),
             agent_event="PreA2AMessage" if provider == "a2a" else "prompt")
+        extra: Dict[str, Any] = {}
         if provider == "a2a":
             # Always a handoff, even when the caller is unnamed: then the sender
             # falls back to this proxy's agent, and with no connection it is
@@ -4570,8 +4600,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             event["metadata"].update(handoff_to=self._a2a_to, a2a_url=self._a2a_url())
             if self._a2a_from:
                 event["metadata"]["from_agent"] = self._a2a_from
+        elif self._pending_verdict is None:
+            # Only price the full request if a budget applies. Keep the body out of the event log.
+            extra["estimate_cost"] = lambda: _estimate_cost(model, body, self._key_meta.get("body"))
         try:
-            decision = self.screen.evaluate(event, subject)
+            decision = self.screen.evaluate(event, subject, **extra)
         except Exception:
             return "Blocked by Prismor: policy evaluation failed (fail-closed)"
         self.screen.log(decision, "llm_request")

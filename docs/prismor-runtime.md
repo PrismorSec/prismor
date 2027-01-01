@@ -455,6 +455,24 @@ provider-reported cost is used first, then the list price. A model with no
 known price is counted at $5 / $25 per million input/output tokens, so it is
 never free.
 
+To check the cost of a request before the proxy sends it, add this entry
+to `rules` alongside the spend rules above. It is off by default.
+
+```yaml
+- {id: spend-budget-projected, enabled: true, mode: enforce}
+```
+
+The proxy estimates input at four characters per token and prices the full
+output cap (`max_tokens`, `max_completion_tokens`, `max_output_tokens` or
+Gemini's `generationConfig.maxOutputTokens`) for each requested completion. If the estimate exceeds the smallest remaining
+budget, `enforce` refuses the request and `observe` only records a finding.
+An exact fit passes. With this rule enabled, screening finishes before
+forwarding even when the client requests parallel screening.
+
+The estimate reserves no funds. A short reply may cost less, and concurrent
+requests can still overspend. Requests without a positive integer cap use
+the existing checks. Actual usage and stream cutoffs are unchanged.
+
 Where each check runs:
 
 - **LLM proxy.** It checks each request before the request goes to the

@@ -586,6 +586,15 @@ rules:
     when: "rate.error == null and rate.used >= rate.limit"
     action: block
 
+  - id: spend-budget-projected
+    enabled: false
+    severity: HIGH
+    category: spend_limit
+    title: Estimated request cost exceeds the remaining budget
+    event_types: [spend_budget]
+    when: "rate.error == null and rate.used < rate.limit and rate.estimate != null and rate.estimate > rate.remaining"
+    action: block
+
   - id: spend-budget-unavailable
     severity: HIGH
     category: spend_limit
