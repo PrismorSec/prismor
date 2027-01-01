@@ -1,5 +1,6 @@
 """An unlock window covers the folder it names, whichever folder the agent is in."""
 import os
+from pathlib import Path
 
 import pytest
 
@@ -109,6 +110,55 @@ def test_reaches_out_of_the_window(home, command):
 def test_machine_wide_needs_a_home_window(home, command):
     assert not _covered(home, command)
     assert _covered(home, command, window="")
+
+
+REPO = "PrismorSec/" + "prismor"
+
+
+def _tokens_name_home(home, command):
+    here = home / "shop"
+    return home in unlock_scope.folders_changed({"type": "shell", "command": command}, {}, here, here)
+
+
+@pytest.mark.parametrize("command", [
+    f"gh pr create -R {REPO} --body x; echo x >> {POLICY}",
+    f"R=$(gh pr create --repo {REPO} --body x) && echo x >> {POLICY}",
+    f"gh pr list --repo={REPO}; echo x >> {POLICY}",
+])
+def test_github_repo_argument_is_not_a_run(home, command):
+    assert _covered(home, command)
+
+
+@pytest.mark.parametrize("command", [
+    f"{REPO} pause; echo x >> {POLICY}",
+    f"./{REPO} pause; echo x >> {POLICY}",
+    f"gh pr list; {REPO} pause; echo x >> {POLICY}",
+    f"env -R {REPO} pause; echo x >> {POLICY}",
+    f"gh pr list -R {REPO} && prismor pause; echo x >> {POLICY}",
+    f"gh pr list -R ./{REPO}; echo x >> {POLICY}",
+])
+def test_a_path_to_prismor_is_still_a_run(home, command):
+    assert _tokens_name_home(home, command)
+
+
+MIXED = f"cd ../other && echo x >> {POLICY} && echo x >> $X/{POLICY}"  # two folders and one nobody can place
+
+
+def test_a_folder_nobody_can_place_is_named_first(home, monkeypatch):
+    # /Users/a sorts before /dev/null/unplaced, and it used to be the one named.
+    monkeypatch.setattr(unlock_scope, "folders_changed", lambda *_: {Path("/Users/a"), unlock_scope.UNPLACED})
+    assert unlock_scope.window_folder({}, {}, str(home), home) == unlock_scope.UNPLACED
+
+
+@pytest.mark.parametrize("window", [None, "shop", ""])
+def test_hook_says_no_unlock_covers_it(home, monkeypatch, window):
+    if window is not None:
+        _open_from(home, monkeypatch, home / window)
+    r = _dispatch(home, MIXED, cwd=home / "shop", pinned=False)
+    said = r.stdout + r.stderr
+    assert r.returncode == 2
+    assert "No unlock covers this call, from any folder" in said
+    assert "To let the agent do it" not in said and "they run  prismor unlock  from" not in said
 
 
 def test_script_is_not_placed(home):

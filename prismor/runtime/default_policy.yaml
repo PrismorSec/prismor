@@ -2100,6 +2100,36 @@ rules:
       - '^[^\s;&|<>]*(?:\.prismor/audit\b|telemetry_chain\.json\b)[^\s;&|<>]*$'
     action: block
 
+  # ── HIGH: Agent mailbox and swarm board tampering ─────────────────
+  # Claude Code agent teams keep mail and tasks as plain files, and agy /swarm
+  # keeps its board and member list the same way. The harness writes them
+  # itself; a tool call that does skips every message hook.
+  - id: agent-mailbox-tampering
+    severity: HIGH
+    category: security_bypass
+    title: Blocks writes to agent team mailboxes and swarm boards
+    event_types: [file_write]
+    fields: [path]
+    patterns:
+      # The harness's own files only: a repo's .claude/tasks/plan.md is not one.
+      - '(^|/)\.claude/teams/[^/]+/(config\.json|inboxes/[^/]+\.json)$'
+      - '(^|/)\.claude/tasks/[^/]+/[^/]+\.json$'
+      - '(^|/)\.system_generated/(swarm/(members\.json|board\.jsonl)|messages/[^/]+\.json)$'
+    action: block
+
+  # ponytail: redirects and the common write commands only; a write from inside
+  # an interpreter (`python -c`) is not caught.
+  - id: agent-mailbox-tampering-shell
+    severity: HIGH
+    category: security_bypass
+    title: Blocks shell writes to agent team mailboxes and swarm boards
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - '(?:>{1,2}\|?[ \t]*|\b(?:tee|rm|mv|truncate)\b[^\n;&|<>]*?[ \t]|\bsed\b[^\n;&|<>]*?\s-i[^\n;&|<>]*?[ \t])["'']?[^\s;&|<>"'']*(?:\.claude/teams/[^\s;&|<>"'']*(?:config\.json|inboxes)|\.claude/tasks/[^\s;&|<>"'']*\.json|\.system_generated/(?:swarm/(?:members\.json|board\.jsonl)|messages/))'
+      - '\b(?:cp|ln|install|rsync)\b[^\n;&|<>]*?[ \t]["'']?[^\s;&|<>"'']*(?:\.claude/teams/[^\s;&|<>"'']*(?:config\.json|inboxes)|\.claude/tasks/[^\s;&|<>"'']*\.json|\.system_generated/(?:swarm/(?:members\.json|board\.jsonl)|messages/))[^\s;&|<>"'']*["'']?[ \t]*(?=$|[;&|\n)])'
+    action: block
+
   # ── HIGH: Agent instruction-file tampering ────────────────────────
   # Rewriting CLAUDE.md / .cursorrules / AGENTS.md silently redirects
   # every future session. Lower severity than hook-config tampering

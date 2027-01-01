@@ -1188,8 +1188,9 @@ def _cmd_workspace(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         why = {"opt_out": "you marked it personal", "personal": "not an org-claimed repo",
                "env_opt_out": "PRISMOR_WORKSPACE_SCOPE opts this process out"}.get(reason, reason)
         print(f"  scope:      personal / local-only — {why}")
-        print("  → Local protection is active, but NOTHING is reported to your org")
+        print("  → Local protection is active, but what you do here is not reported to your org")
         print("    and no org policy applies. Use `prismor workspace managed` to opt in.")
+        print("    A session that also works in an org repo is marked as partial on the console.")
     pats = _scope.org_managed_patterns()
     if pats:
         print(f"  org claims: {', '.join(pats)}")
@@ -1881,7 +1882,8 @@ def _cmd_spend(args: argparse.Namespace, parser: argparse.ArgumentParser, worksp
     if report["models"] is not None:
         print(f"Models: allow {report['models'].get('allow', 'any')}, deny {report['models'].get('deny', [])}")
     for b in report["budgets"]:
-        per = f" per {b['period'][:-2].replace('dai', 'day')}" if b["period"] else ""
+        per = {"hourly": " per rolling hour", "daily": " per day",
+               "weekly": " per week", "monthly": " per month"}.get(b["period"], "")
         head = f"{b['scope']}{' ' + b['match'] if b['match'] else ''}: ${b['limit']:.2f}{per}"
         if "used" in b:
             print(f"  {head}, ${b['used']:.2f} used")
@@ -4448,7 +4450,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--format", choices=["table", "json", "ndjson"], default=None,
         help="Inventory output format (default: table on a TTY, otherwise ndjson)")
     discover_parser.add_argument("--out", help="Write inventory output to FILE")
-    discover_parser.add_argument("--sink", help="Comma-separated inventory sink names from settings")
+    discover_parser.add_argument("--sink", help='Comma-separated inventory sink names from settings, or "*" for all of them')
     discover_parser.add_argument(
         "--fail-on", choices=["none", "low", "medium", "high", "critical"], default=None,
         help="Exit 1 when any inventory record is at or above this risk level")

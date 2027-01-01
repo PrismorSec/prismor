@@ -831,7 +831,7 @@ def sync(workspace: Path, *, session_id: str = "", record: bool = True,
         # Extensions load used to wait on it.
         threading.Thread(target=send_report, args=(workspace,), name="prismor-ext-report", daemon=True).start()
     elif report:
-        send_report(workspace)
+        _report_detached(workspace)
     return rows
 
 
@@ -1636,6 +1636,21 @@ def extension_detail(workspace: Path, ids: List[str], history: bool = False) -> 
             "hook": {"event": hook[0], "matcher": hook[1]} if hook else None}
 
 
+def _lines_from_end(path: Path, block: int = 1 << 20) -> Iterable[bytes]:
+    """The file's lines, last first. The signed trail grows without limit and
+    its newest records are the ones wanted, so do not read it from the start."""
+    with path.open("rb") as fh:
+        pos, tail = fh.seek(0, os.SEEK_END), b""
+        while pos > 0:
+            size = min(block, pos)
+            pos -= size
+            fh.seek(pos)
+            head, *lines = (fh.read(size) + tail).split(b"\n")
+            yield from reversed(lines)
+            tail = head
+        yield tail
+
+
 def overview(workspace: Path, events: int = 40) -> Dict[str, Any]:
     """Everything a dashboard needs in one call: the ledger rows with what each
     one caused (sessions, pinned documents), plus the recent lifecycle records
@@ -1678,14 +1693,18 @@ def overview(workspace: Path, events: int = 40) -> Dict[str, Any]:
     recent: List[Dict[str, Any]] = []
     try:
         from prismor.runtime.enterprise import audit_trail
-        with open(audit_trail.trail_path(), encoding="utf-8") as fh:
-            for line in fh:
-                if '"record_type":"extension"' in line:
+        for line in _lines_from_end(audit_trail.trail_path()):
+            if len(recent) >= events:
+                break
+            if b'"record_type":"extension"' in line:
+                try:
                     rec = json.loads(line)
-                    recent.append({k: rec.get(k) for k in (
-                        "seq", "ts", "event", "kind", "name", "origin", "extension_id",
-                        "session_id", "installed_by", "detail")})
-    except (OSError, ValueError):
+                except ValueError:  # a record still being written
+                    continue
+                recent.append({k: rec.get(k) for k in (
+                    "seq", "ts", "event", "kind", "name", "origin", "extension_id",
+                    "session_id", "installed_by", "detail")})
+    except OSError:
         pass
     counts: Dict[str, Dict[str, int]] = {}
     for r in rows:
@@ -1693,7 +1712,7 @@ def overview(workspace: Path, events: int = 40) -> Dict[str, Any]:
         c["total"] += 1
         c["review"] += r["needs_review"]
     usage = _usage(rows, data["sessions"])
-    return {"rows": rows, "events": recent[-events:][::-1], "counts": counts, **usage}
+    return {"rows": rows, "events": recent, "counts": counts, **usage}
 
 
 def _usage(rows: List[Dict[str, Any]], sessions: Dict[str, Any]) -> Dict[str, Any]:
@@ -1793,6 +1812,29 @@ def send_report(workspace: Path, *, timeout: int = 5, force: bool = False) -> bo
         except (URLError, OSError):
             _spool.note_upload_failure(now)
             return False
+    except Exception:
+        return False
+
+
+def _report_detached(workspace: Path) -> bool:
+    """Send the report from a child process. Returns True if one was started.
+
+    Building it means a second scan and a read of the signed trail, and the
+    upload has its own timeout. Done inline, that used up the hook's whole
+    budget, so loading a skill was blocked and prompts took seconds longer.
+    """
+    # ponytail: one child per report, the same number as the uploads it
+    # replaces. Add a minimum interval if a burst of sessions ever shows up.
+    try:
+        from prismor.runtime.enterprise import identity as _identity, telemetry_spool as _spool
+        # `extensions report` ignores the back-off, so it is checked here.
+        if not _identity.load_identity() or _identity.revoked_info() is not None or _spool.backoff_active(time.time()):
+            return False
+        subprocess.Popen(  # nosec B603
+            [sys.executable, "-I", str(Path(__file__).resolve().with_name("cli.py")), "extensions", "report",
+             "--workspace", str(workspace)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
     except Exception:
         return False
 

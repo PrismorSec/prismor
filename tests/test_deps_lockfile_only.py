@@ -19,7 +19,9 @@ def test_package_lock_only(tmp_path):
 
 def test_other_lockfiles_only(tmp_path):
     (tmp_path / "poetry.lock").write_text('[[package]]\nname = "requests"\nversion = "2.31.0"\n')
-    (tmp_path / "Cargo.lock").write_text('[[package]]\nname = "serde"\nversion = "1.0.1"\n')
+    (tmp_path / "Cargo.lock").write_text(
+        '[[package]]\nname = "serde"\nversion = "1.0.1"\n'
+        'source = "registry+https://github.com/rust-lang/crates.io-index"\n')
     (tmp_path / "go.sum").write_text("github.com/x/y v1.2.3 h1:abc=\ngithub.com/x/y v1.2.3/go.mod h1:def=\n")
     (tmp_path / "Pipfile.lock").write_text(json.dumps({"default": {"flask": {"version": "==2.0.0"}}}))
     (tmp_path / "yarn.lock").write_text('lodash@^4.0.0:\n  version "4.17.21"\n')
