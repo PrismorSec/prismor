@@ -131,6 +131,7 @@ described below.
 and `action: step_up` on the rule to require approval. In
 `cargo publish --dry-run && cargo publish`, only the second invocation triggers
 the rule. `cargo package` and help stay quiet.
+
 ### Approval before amending a published commit
 
 `git-amend-published` warns on `git commit --amend` when a local

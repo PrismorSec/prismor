@@ -21,6 +21,7 @@ HITS = {
         "cargo publish --dry-run && cargo publish",
         "cargo publish # --dry-run",
         'cargo publish --manifest-path "--dry-run example/Cargo.toml"',
+    ],
     "gem-push": [
         "gem push pkg/example.gem",
         'gem push --host https://gems.example "pkg/my gem.gem"',
@@ -163,6 +164,7 @@ MISSES = {
         "cargo help publish", "cargo publish -h", "cargo package",
         "cargo publish -n", "cargo publish -vn -p my-crate",
         'echo "cargo publish"', "git commit -m 'release: cargo package && cargo publish'",
+    ],
     "gem-push": [
         "gem build example.gemspec", "gem help push", "gem push pkg/example.gem -h",
         "gem push --host https://gems.example",
