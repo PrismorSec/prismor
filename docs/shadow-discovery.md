@@ -39,7 +39,7 @@ The surfaces below add a unified inventory
 | `prismor discover inventory` | Whatever `inventory.yaml` lists under `surfaces` |
 
 Output is a table on a terminal and NDJSON otherwise. `--format json|ndjson|table`,
-`--out FILE`, `--sink NAME`, `--fail-on low|medium|high|critical`,
+`--out FILE`, `--sink NAME` (`"*"` for every configured sink), `--fail-on low|medium|high|critical`,
 `--dry-run`, `--strict`. Exit codes: 0 ok, 1 risk threshold, 2 usage,
 3 auth failure (plugin collectors), 4 diagnostics with `--strict`.
 
@@ -66,7 +66,19 @@ Results land in `<system directory>/inventory/last.ndjson`
 (`C:\ProgramData\Prismor\inventory` on Windows,
 `/Library/Application Support/Prismor/inventory` on macOS,
 `/etc/prismor/inventory` on Linux). Intune passes `-Discover`.
-Sinks are listed in `inventory.yaml`; their secrets stay in the environment.
+Each scheduled scan sends its records to every sink listed in `inventory.yaml`.
+It does not report to the console (`--report`).
+
+Sink secrets stay in the environment, and the environment is the scheduled
+job's, not your shell's: a `${VAR}` in a sink needs a machine-wide variable on
+Windows, or an `Environment=` drop-in for `prismor-sync.service` on Linux. The
+macOS LaunchDaemon sets no variables and is rewritten on reinstall.
+
+A sink that fails is named on the job's error output: `system-sync.log` in the
+system directory on macOS, the journal on Linux. The Windows task keeps no log.
+To see the errors there, run `prismor discover inventory --sink "*"` as an
+administrator; that run reads your shell's variables, not the task's.
+
 An inventory sink can point at a policy output instead of repeating it, so
 events and inventory share one connection. Keys next to `ref` override the
 output's; `--sink` takes the output's name:

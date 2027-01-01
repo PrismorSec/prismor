@@ -341,7 +341,7 @@ settings:
                              # pre-selects the CLI already installed.
     cli_path: ""             # override path to the claude/codex CLI; "" auto-discovers
     model: ""                # litellm model id for the LLM layer when no claude CLI
-                             # (or mode: api), e.g. gpt-4o-mini, ollama/llama3,
+                             # (or mode: api), e.g. gpt-6-luna, ollama/llama3,
                              # gemini/gemini-flash-latest. "" -> $PRISMOR_SEMANTIC_MODEL,
                              # else picked from whichever provider key is set.
                              # Keep it small: this runs per uncertain event.
@@ -3043,7 +3043,11 @@ rules:
     event_types: [shell]
     fields: [command]
     patterns:
-      - '(?:^|[\n;&|(`]|\$\()[ \t]*(?:(?:sudo|doas|env|time|nice|exec|command)[ \t]+(?:-\S+[ \t]+)*|\w+=\S+[ \t]+)*(?:[^\s;&|]*/)?git(?:[ \t]+(?:--no-pager|-[Cc][ \t]+(?:[^\s;&|''"]+|''[^''\n]*''|"[^"\n]*")))*[ \t]+reset(?:[ \t]+[^\s;&|]+)*?[ \t]+--hard(?=\s|$|[;&|)])'
+      # Any git global option may precede reset (--git-dir=, --work-tree=, -P),
+      # and git takes any unique prefix of a long option, so `--h`, `--ha` and
+      # `--har` are all --hard. `\w` after the dashes keeps `--x` from splitting
+      # two ways, which made a miss on many long options exponential.
+      - '(?:^|[\n;&|(`]|\$\()[ \t]*(?:(?:sudo|doas|env|time|nice|exec|command)[ \t]+(?:-\S+[ \t]+)*|\w+=\S+[ \t]+)*(?:(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+[''"])?(?:[^\s;&|]*/)?git(?:[ \t]+(?!-(?:h|v|-(?:help|version))\b)-{1,2}\w[\w.-]*(?:=\S*|[ \t]+(?:[^\s;&|''"-][^\s;&|''"]*|''[^''\n]*''|"[^"\n]*"))?)*[ \t]+reset(?:[ \t]+[^\s;&|]+)*?[ \t]+--h(?:a(?:rd?)?)?(?=\s|$|[;&|)''"])'
     guidance: "check `git status` and `git stash` first; --hard throws away uncommitted changes."
     action: warn
 
@@ -3065,6 +3069,19 @@ rules:
       # skip the repository's own commit and push checks
       - '(?:^|[\n;&|(`]|\$\()[ \t]*(?:(?:sudo|doas|env|time|nice|exec|command)[ \t]+(?:-\S+[ \t]+)*|\w+=\S+[ \t]+)*(?:[^\s;&|]*/)?git(?:[ \t]+(?:--no-pager|-[Cc][ \t]+(?:[^\s;&|''\"]+|''[^''\n]*''|\"[^\"\n]*\")))*[ \t]+(?:commit\b(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s(?:--no-verify|-n)|(?:push|merge|rebase)\b(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s--no-verify)(?=\s|$)'
     guidance: "work on a branch and open a PR; if history really has to change, say exactly which branch and why so a person can approve it."
+    action: warn
+
+  - id: git-amend-published
+    severity: HIGH
+    category: change_control
+    title: Amends a commit already on a remote branch
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      # Candidate only. Confirm the commit options and remote-tracking refs
+      # for the repository the command targets (command_facts.py).
+      - '--amend\b'
+    guidance: "make a follow-up commit to preserve the published history."
     action: warn
 
   - id: git-branch-force-delete
@@ -3118,6 +3135,40 @@ rules:
     guidance: "inspect saved work with `git stash list` and `git stash show` before deleting it."
     action: warn
 
+  - id: docker-push
+    severity: HIGH
+    category: change_control
+    title: Pushes a Docker image to a registry
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - |-
+        (?x-i:
+          \A(?=.*\bdocker\b)
+          # A shell -c argument can contain a list of commands.
+          (?:[ \t]*(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+(?:'(?=[^']*'\s*\Z)|"(?=[^"]*"\s*\Z)))?
+          # Skip earlier commands without treating separators in quotes or comments as commands.
+          (?:(?:[^\n;&|(`'"\\#]|\\.|(?<=[^\s;&|()])\#|'[^']*'|"(?:[^"\\]|\\.)*")*
+             (?:[\n;&|(`]|(?<![^\s;&|()])\#[^\n]*\n))*[ \t]*
+          (?:(?:sudo|env|exec|command|\w+=[^\s;&|]+)[ \t]+)*
+          (?:(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+['"])?
+          (?:[^\s;&|'"]*/)?docker(?:\.exe)?
+          # Global options precede the optional image subcommand.
+          (?:[ \t]+(?:-D|--(?:debug|tls|tlsverify)|
+             (?:--(?:context|host|config|log-level|tlscacert|tlscert|tlskey)(?:=|[ \t]+)|-[cHl][ \t]*)
+             (?:[^\s;&|'"<>]+|'[^'\n]*'|"[^"\n]*")))*
+          (?:[ \t]+image)?[ \t]+push
+          # A help flag applies only to this invocation, including help after the image name.
+          (?!(?:[^\n;&|()'"\\#]|(?<=[<>])&|(?<=[^\s;&|()])\#|\\[^\n]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*")*
+             [ \t](?P<docker_quote>['"]?)(?:--help|-h)(?P=docker_quote)(?=[\s;&|()<>]|$|['"](?:$|[ \t;&|)])))
+          # Skip push options and require an image operand.
+          (?:[ \t]+(?:--platform(?:=|[ \t]+)(?:[^\s;&|'"<>]+|'[^'\n]*'|"[^"\n]*")|
+              --(?:all-tags|quiet|disable-content-trust)(?:=(?:true|false))?|-[aq]+))*
+          [ \t]+(?:--[ \t]+)?['"]?(?=[^-\s;&|()<>'"#])
+        )
+    guidance: "confirm the registry, repository and image tag before pushing."
+    action: warn
+
   - id: git-push-protected-branch
     severity: HIGH
     category: change_control
@@ -3143,6 +3194,34 @@ rules:
     guidance: "use `git push --force-with-lease` on feature branches so remote commits you have not fetched cannot be overwritten."
     action: modify
     transform: safe_git_push
+
+  - id: cargo-publish
+    severity: HIGH
+    category: change_control
+    title: Publishes a Rust crate
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - |-
+        (?x-i:
+          \A(?=.*\bcargo\b)
+          # Find a command boundary outside shell arguments and comments.
+          (?:[ \t]*(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+(?:'(?=[^']*'\s*\Z)|"(?=[^"]*"\s*\Z)))?
+          (?:(?:[^\n;&|(`'"\\\#]|\\.|(?<=[^\s;&|()])\#|'[^']*'|"(?:[^"\\]|\\.)*")*
+             (?:[\n;&|(`]|(?<![^\s;&|()])\#[^\n]*\n))*[ \t]*
+          (?:(?:env|exec|command|sudo)[ \t]+|\w+=[^\s;&|]+[ \t]+)*
+          (?:(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+['"])?
+          (?:[^\s;&|'"]*/)?cargo(?:[ \t]+\+[\w.-]+)?
+          (?:[ \t]+(?:-[vq]+|--(?:verbose|quiet|locked|offline|frozen)|
+             (?:--(?:color|config)|-C|-Z)(?:=|[ \t]+)(?:[^\s;&|'"]+|'[^'\n]*'|"[^"\n]*")))*
+          [ \t]+publish(?=[\s;&|()<>'"]|$)
+          # Only standalone options in this invocation can make it a preview or show help.
+          (?!(?:[^\n;&|()'"\\\#]|(?<=[<>])&|(?<=[^\s;&|()])\#|\\[^\n]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*")*
+             [ \t](?P<cargo_quote>['"]?)(?:--dry-run|--help|-[vqnh]*[nh][vqnh]*)(?P=cargo_quote)
+             (?=[\s;&|()<>]|$|['"](?:$|[ \t;&|)])))
+        )
+    guidance: "preview with cargo publish --dry-run and confirm the crate, version and registry."
+    action: warn
 
   - id: npm-publish
     severity: HIGH
@@ -3181,6 +3260,64 @@ rules:
     guidance: "preview the release with npm publish --dry-run and confirm the package, version and registry."
     action: modify
     transform: safe_npm_publish
+
+  - id: gem-push
+    severity: HIGH
+    category: change_control
+    title: Publishes a Ruby gem
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - |-
+        (?x-i:
+          \A(?=.*\bgem\b)
+          # Find the invocation without treating quoted examples or comments as commands.
+          (?:[ \t]*(?:sh|bash|zsh)[ \t]+-[a-z]*c[ \t]+(?:'(?=[^']*'\s*\Z)|"(?=[^"]*"\s*\Z)))?
+          (?:(?:[^\n;&|('"`\\#]|\\.|(?<=[^\s;&|()])\#|'[^']*'|"(?:[^"\\]|\\.)*")*
+             (?:[\n;&|(`]|(?<![^\s;&|()])\#[^\n]*\n))*[ \t]*
+          (?:(?:sudo|env|exec|command|\w+=[^\s;&|]+)[ \t]+)*
+          (?:(?:sh|bash|zsh)[ \t]+-[a-z]*c[ \t]+['"])?
+          (?:[^\s;&|'"]*/)?gem[ \t]+push
+          # Help applies only to this command, even when it follows the gem filename.
+          (?!(?:[^\n;&|()'"\\#]|(?<=[<>])&|(?<=[^\s;&|()])\#|\\[^\n]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*")*
+             [ \t](?P<gem_quote>['"]?)(?:--help|-[qV]*h[qVh]*)(?P=gem_quote)(?=[\s;&|()<>]|$|['"](?:$|[ \t;&|)])))
+          # Options such as --host take a value. Require a separate gem argument.
+          (?:[ \t]+(?:(?:--(?:host|key|otp|platform|ruby-abi|attestation|config-file|http-proxy)(?:=|[ \t]+)|-[kp][ \t]*)
+              (?:[^\s;&|()<>'"]+|'[^'\n]*'|"[^"\n]*")|
+              --(?:quiet|silent|verbose|no-verbose|debug|backtrace|norc|no-http-proxy)|-[qV]+))*
+          [ \t]+(?:--[ \t]+)?['"]?(?=[^-\s;&|()<>'"#])
+        )
+    guidance: "confirm the destination and gem version before publishing."
+    action: warn
+
+  - id: twine-upload
+    severity: HIGH
+    category: change_control
+    title: Uploads a Python distribution with Twine
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - |-
+        (?x-i:
+          # Match a command boundary outside quoted arguments and shell comments.
+          \A(?=.*\btwine\b)
+          # A single shell -c script has its own command boundaries.
+          (?:[ \t]*(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+(?:'(?=[^']*'\s*\Z)|"(?=[^"]*"\s*\Z)))?
+          (?:(?:[^\n;&|(`'"\\\#]|\\.|(?<=[^\s;&|()])\#|'[^']*'|"(?:[^"\\]|\\.)*")*
+             (?:[\n;&|(`]|(?<![^\s;&|()])\#[^\n]*\n))*[ \t]*
+          (?:(?:sudo|env|exec|command)[ \t]+|\w+=[^\s;&|]+[ \t]+)*
+          (?:(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+['"])?
+          # Project and tool runners start Twine too.
+          (?:(?:(?:uv|poetry|pdm|pipenv|hatch|pipx)[ \t]+run|uvx)[ \t]+)?
+          (?:[^\s;&|'"]*/)?(?:twine|python(?:3(?:\.\d+)?)?(?:[ \t]+-[uBIE])*[ \t]+-m[ \t]+twine)
+          (?:[ \t]+--no-color)*[ \t]+upload(?=[\s;&|()<>'"]|$)
+          # Help anywhere in this invocation stops the upload. After -- it is a filename.
+          (?!(?:[ \t]+(?!['"]?--['"]?(?=\s|$)|\#)
+                 (?:[^\s;&|()'"\\]|(?<=[<>])&|\\[^\n]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*")+)*
+             [ \t]+['"]?(?:-h|--help)['"]?(?=[\s;&|()<>'"]|$))
+        )
+    guidance: "check the distribution files and destination repository before uploading."
+    action: warn
 
   - id: terraform-state-change
     severity: HIGH

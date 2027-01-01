@@ -1206,6 +1206,10 @@ def dispatch_inventory(records: List[Dict[str, Any]], sinks: List[Dict[str, Any]
         return
     rows = [_scrub_obj(record) for record in records]
     for sink_cfg in sinks:
+        if not isinstance(sink_cfg, dict):
+            # e.g. `sinks: [my-siem]`. Raising here would starve the sinks after it.
+            sys.stderr.write("[prismor] inventory sink entry is not a mapping; skipped\n")
+            continue
         sink = _expand_env(sink_cfg)
         kind = str(sink.get("type", "")).lower()
         try:

@@ -1,13 +1,29 @@
 ## [Unreleased]
 
 ### Changed
+- **The `api` judge defaults to `gpt-6-luna` when only an OpenAI key is set.** OpenAI shuts `gpt-4o-mini` down on January 14, 2027. The direct call asks for no reasoning, to keep the hook fast. If you set `gpt-4o-mini` yourself (`PRISMOR_SEMANTIC_MODEL`, `settings.semantic_guard.model` or `--judge-model`), change it before then.
+
+## [1.97.1] — 2026-12-31
+
+### Changed
 - **The local dashboard has a new look.** White paper, thin blue lines and larger text, with status shown as a dot and a word. Policy Control, Extensions, Discovery and the Overview are laid out again so they are easier to read. Light and dark modes both stay.
 - **More things in the dashboard have an icon.** AI models, MCP servers, vault keys, network hosts, package registries, file types, extension types and every policy rule. An MCP server gets a brand logo only when its whole name matches and nothing about it is flagged or waiting for review. A host gets one only on the company's own domain.
 - **The dashboard no longer asks thesvg.org for logos.** They ship with the package, so they also work offline.
+- **The session page is easier to read.** The first prompt is the title, and each prompt has its calls below it in time order. Prompts show in plain words, without the agent's own tags.
+- **A session links to the sessions it started.** For sessions from the Claude desktop app, the header says which session started this one and which it started, and the call that started one has a link to open it. A session started this way is named by its title, and its first message shows the task without the background.
+- **"Stopped by Prismor" shows what kind of block each one was.** Four counts filter the list: policy rule, secret guard, too large to check and check timed out.
+- **A session's summary cards open in a dialog.** Problems, Changes, Context, Used and Extensions no longer open in a short strip above the session. In Problems, each blocked or failed call is one row with the reason in plain words, and "Show in session" takes you to it.
 
 ### Fixed
+- **`prismor trail verify` reports a call whose record was never written.** A record got its number only when it was written, so one that failed left no gap and `verify` said ok, although the docs promised a gap. Each call is now noted before it is judged, and `verify` lists the ones with no record. Calls from before this version are not covered.
+- **The docs say which hooks can redact output.** They said none can. Claude Code, OpenCode and Hermes hooks do, except for Claude Code's file tools.
+- **`prismor deps` checks the versions in `Cargo.lock`, `poetry.lock` and `uv.lock`.** It read them only when no manifest was next to them, so a project with `time = "0.1"` in `Cargo.toml` passed whatever version was locked. Transitive packages are checked too, so a scan may now report more. The project's own packages and path or git ones are left out of the lookup.
+- **`prismor deps` checks every version in npm, Yarn, pnpm and Bun lockfiles.** Next to a `package.json` it used only the top-level versions in `package-lock.json`, so a Yarn or pnpm project with a vulnerable `lodash` locked passed, and transitive packages were checked for malware only. A scan may now report more.
+- **The scheduled inventory scan sends its results to your sinks.** `system-sync` wrote `last.ndjson` and sent nothing to the sinks in `inventory.yaml`; only a manual `discover inventory --sink` did. On macOS and Linux a sink that fails is now named in the job's log. A scan that hits the 10-minute limit now waits for the next interval instead of starting again a minute later.
+- **A block reason in the dashboard is no longer cut before the way out of it.** It was cut at 300 characters.
 - **A call that was already decided is no longer refused while Prismor records it.** When sending or logging the result ran long, the hook ran out of time and refused the call, even one it had allowed. It now gives up on the record keeping and returns the verdict. A blocked call is still blocked. A call cut short this way can be missing from the console, and a cloak or model-refusal row can show there twice.
 - **A block caused by a busy computer says so.** When Prismor ran out of time, it always told you to shorten the command. If the computer is overloaded, it now gives the load and suggests closing idle sessions and trying again. The call is still blocked.
+- **`prismor deps` shows the real severity of every advisory.** With more than 60 in one scan, the rest were shown as "medium" without a title, critical ones included. An advisory whose details could not be loaded is now shown as "medium" instead of being left out.
 - **`prismor status --perf` no longer lists a rule that was only cut short.** A rule that was running when Prismor stopped optional work to stay on time was shown under "Rules that raised".
 - **`prismor deps` reads every dependency section of `Cargo.toml` and `package.json`.** It skipped dev, build, target-specific and workspace crates, crates written as their own table (`[dependencies.serde]`), and npm `optionalDependencies`. A renamed crate is now checked under its real name, and a `Cargo.toml` that is not valid TOML is reported instead of read as empty.
 - **`prismor deps` reads Poetry, uv and PDM dependencies in `pyproject.toml`.** It skipped `[tool.poetry.dependencies]` and Poetry's groups, the `dev-dependencies` of uv and PDM, and `[build-system] requires`.

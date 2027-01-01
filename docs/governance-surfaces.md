@@ -10,7 +10,7 @@ where they can intercept and what they can do there:
 
 | surface | what it governs | refuse | rewrite input | redact output |
 |---|---|:--:|:--:|:--:|
-| **Hooks** | an agent's entire tool surface | yes | on agents that support it | no |
+| **Hooks** | an agent's entire tool surface | yes | on agents that support it | on agents that support it |
 | **MCP gateway** | every MCP server behind one connector | yes | yes | yes |
 | **Mirror** | the agent's own built-ins, served over MCP | yes | yes | yes |
 | **ACP proxy** | what an ACP editor (Zed, JetBrains) carries out for its agent: terminals, file reads/writes, permission prompts ([details](acp.md)) | yes | yes | yes |
@@ -45,10 +45,16 @@ mirror for. Installed by `prismor setup` or `prismor install-hooks`.
 
 **The MCP mirror (`prismor mirror on`).** Prismor serves look-alike built-ins
 (`Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `WebFetch`) over MCP and the agent's own
-are switched off. The tool then runs *inside* Prismor, which buys the one thing
-a hook structurally cannot do: the output can be **repaired** instead of merely
-refused, so a hardcoded credential in ordinary source is redacted before the
-model sees it rather than the whole file being blocked.
+are switched off. The tool then runs *inside* Prismor, so its output can be
+**repaired** on every tool it mirrors, file reads included: a hardcoded credential
+in ordinary source is redacted before the model sees it rather than the whole file
+being blocked.
+
+Hooks already redact on some agents. Claude Code masks credentials in the results of
+every tool except its file tools (Read, Edit, Write and the notebook tools), where the
+agent could write the mask back to disk; a read that shows a credential brings a
+notice. OpenCode and Hermes mask results too. Other agents' hooks can refuse a call
+but cannot change what it returned.
 
 ## Which to use
 
@@ -62,7 +68,7 @@ the only interposition point that exists — without it Prismor cannot see the
 agent at all.
 
 **Both, only deliberately.** Hooks plus the mirror is supported and is what
-gives you result-side redaction on a hook-capable agent, at the cost of more
+gives you redacted file reads on a hook-capable agent, at the cost of more
 moving parts: two layers screen the same call, and they only stay consistent
 when both run the same Prismor build (`prismor mirror status` warns when they
 do not). Prefer hooks alone unless you specifically want redaction.

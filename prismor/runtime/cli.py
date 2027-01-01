@@ -4445,7 +4445,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--format", choices=["table", "json", "ndjson"], default=None,
         help="Inventory output format (default: table on a TTY, otherwise ndjson)")
     discover_parser.add_argument("--out", help="Write inventory output to FILE")
-    discover_parser.add_argument("--sink", help="Comma-separated inventory sink names from settings")
+    discover_parser.add_argument("--sink", help='Comma-separated inventory sink names from settings, or "*" for all of them')
     discover_parser.add_argument(
         "--fail-on", choices=["none", "low", "medium", "high", "critical"], default=None,
         help="Exit 1 when any inventory record is at or above this risk level")
@@ -6307,6 +6307,21 @@ def _run_trail(args) -> None:
             span = f"record {lo}" if lo == hi else f"records {lo}–{hi}"
             print(f"  ⚠ gap: {span} missing — crash and deletion look identical locally; "
                   f"compare against a saved checkpoint (prismor trail checkpoint) to tell them apart")
+        _lost = report["unrecorded"]
+        for note in _lost[:_cap]:
+            _when = datetime.fromtimestamp(note["t"]).strftime("%Y-%m-%d %H:%M:%S") if isinstance(
+                note.get("t"), (int, float)) else "unknown time"
+            print(f"  ⚠ no record: {note.get('tool_name') or 'a call'} started {_when} by "
+                  f"{note.get('agent') or 'an agent'}, session {note.get('session_id') or '-'}")
+        if len(_lost) > _cap:
+            print(f"  … and {len(_lost) - _cap} more call(s) with no record (--json for all)")
+        if _lost:
+            print("  These calls were started, and their verdict was never written. The hook may have been "
+                  "stopped, run out of time, or failed to write. Set PRISMOR_AUDIT_STRICT=1 to refuse a call "
+                  "whose record cannot be written.")
+        if report["starts_missing"]:
+            print(f"  ⚠ {report['starts_missing']} record(s) have no start note: "
+                  "started.jsonl was cut or replaced, so calls with no record may be missing from this list")
         for err in report["errors"]:
             where = f"seq {err['seq']}" if err.get("seq") is not None else f"line {err.get('line')}"
             if err.get("seq") is None and err.get("line") is None:
