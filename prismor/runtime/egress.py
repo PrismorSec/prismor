@@ -1279,6 +1279,8 @@ class EgressPolicy:
                 continue
 
             explicit = entry is not None
+            if not explicit and (event.get("metadata") or {}).get("model_host") is True:
+                continue    # the proxy's check of the agent's own model host
             # A host named only in printed or written text is reported, never
             # blocked. Denied hosts and the org's own egress policy stay strict.
             text_only = False

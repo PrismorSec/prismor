@@ -1156,6 +1156,14 @@ def client_session_of(headers: Any) -> str:
     return ""
 
 
+def is_coding_agent(headers: Any) -> bool:
+    """A coding agent whose own tools are not judged as an outsider's, and that
+    names its MCP tools ``mcp__...``. Qwen Code sends no session id, so it is known
+    by its user agent: its shell tool was withheld in enforce as a poisoned one."""
+    return bool(client_session_of(headers)) or (
+        headers.get("user-agent") or "").startswith("QwenCode/")
+
+
 #: Claude Code labels every model call: ``main`` is a turn the agent acts on,
 #: ``auxiliary`` is background work (session title, next-prompt suggestion)
 #: whose reply is read as text, with any tool call in it thrown away.
@@ -1544,6 +1552,10 @@ class Screen:
         # session id -> the directory its agent works in (agent_cwd). Used only
         # to find the scripts a command runs, and only when client_cwd is on.
         self._cwd_of: Dict[str, str] = {}
+        #: Sessions the agent's own hooks check and record, with the tools those
+        #: hooks are called for. In observe the proxy masks these and leaves those
+        #: tools to the hooks: see :meth:`evaluate`.
+        self.hooked: Dict[str, str] = {}
         # Set by build_proxy_server for a loopback proxy on its own neutral
         # workspace: there `bash deploy.sh` names no file unless it is looked
         # for where the agent is. A path a remote client claims never drives
@@ -1885,10 +1897,37 @@ class Screen:
         return. The real fix is an incremental snapshot in runtime.py; this
         keeps the blast radius to one file until that lands.
         """
+        sid = str(event.get("session_id") or self.session_id)
+        meta = event.get("metadata") or {}
+        tools = self.hooked.get(sid)
+        hooked = bool(tools) and event.get("type") == "prompt"
+        if (tools and not hooked and not meta.get("provider_side")
+                and (meta.get("proposed") or event.get("agent_event") == "PostToolUse")):
+            # A call or result of a tool that agent's hooks are called for. Anything
+            # else never reaches a hook, so it is checked and recorded here as ever.
+            try:
+                name = _native_call(str(meta.get("tool_name") or ""), meta.get("call_args") or {})[0]
+            except Exception:
+                name = ""
+            if any(re.fullmatch(tools, str(n or "")) for n in (name, meta.get("tool_name"))):
+                if self.mode != "enforce":
+                    return None
+                hooked = True       # enforce still decides; the hook keeps the record
         try:
             from prismor.runtime.principal import resolve_subject
             from prismor.runtime.runtime import evaluate_tool_call, judged_ahead
-            sid = str(event.get("session_id") or self.session_id)
+            if hooked:
+                # Decided here too, since an org's block must hold on the whole
+                # request. Written down only when it does block.
+                with judged_ahead(self._policy(), event, agent_name=self.agent_name or PROXY_AGENT,
+                                  session_id=sid), self._lock:
+                    decision = evaluate_tool_call(
+                        event=json.loads(json.dumps(event)), workspace=self.workspace, agent=PROXY_AGENT,
+                        mode=self.mode, session_id=sid, agent_name=self.agent_name,
+                        subject=resolve_subject(subject), persist=False, record=False,
+                        rate_accounting=False, register_agent=False, **extra)
+                if self.blocking(decision) is None:
+                    return None
             with judged_ahead(self._policy(), event, agent_name=self.agent_name or PROXY_AGENT,
                               session_id=sid), self._lock:
                 session_seq = self._persist(event)
@@ -2240,14 +2279,16 @@ class Screen:
         except Exception as exc:
             sys.stderr.write(f"[prismor-proxy] provider-side call not recorded: {exc}\n")
 
-    def connect_refusal(self, url: str) -> Optional[str]:
+    def connect_refusal(self, url: str, model_host: bool = False) -> Optional[str]:
         """Why the agent may not open a connection to ``url``, or None. Logged
-        once per address: an agent opens the same few connections all day."""
+        once per address: an agent opens the same few connections all day.
+        ``model_host``: the agent's own, refused when denied but not for being
+        absent from an egress allowlist."""
         key = "connect" + url
         known, finding = self._cached(key)
         if not known:
             event = self._base("PreToolUse", None)
-            event["metadata"].update(tool_name="connect", proposed=False)
+            event["metadata"].update(tool_name="connect", proposed=False, model_host=model_host)
             event.update(type="network", url=url)
             try:
                 decision = self.evaluate(event, rate_accounting=False)
@@ -2901,6 +2942,8 @@ class StreamScreen:
         if not self._usage or getattr(self, "_metered", False):
             return
         self._metered = True
+        if self.session_id in self.screen.hooked:
+            return      # the hooks count it from the agent's own transcript
         try:
             import uuid
             from prismor.runtime.token_usage import record_llm_usage
@@ -3347,12 +3390,12 @@ class StreamScreen:
                     if item_id:
                         self._denied[f"item:{item_id}"] = reason
                 self._denied[self._tool_name] = reason   # for a recap item with no id
-                return _responses_refusal_frames(reason, self._tool_index)
+                return _responses_refusal_frames(reason, self._tool_index, event.get("sequence_number"))
             return b""
 
         if etype == "response.output_text.delta" and isinstance(event.get("delta"), str):
             self._fed_text = True
-            self._text_template = {k: v for k, v in event.items() if k not in ("delta", "sequence_number")}
+            self._text_template = {k: v for k, v in event.items() if k != "delta"}
             event["delta"] = self._carry.feed(event["delta"])
             return _sse_reframe(chunk, event)
         before = json.dumps(event)
@@ -3696,11 +3739,14 @@ def _refill_responses(held: List[bytes], item: Dict[str, Any]) -> bytes:
     return _refill(held, edit)
 
 
-def _responses_refusal_frames(message: str, index: int) -> bytes:
+def _responses_refusal_frames(message: str, index: int, sequence: Optional[int] = None) -> bytes:
     """A refusal as a Responses API message item at the denied call's index.
 
     The full item lifecycle, because the SDK's stream accumulator indexes
     ``content[content_index]`` and drops a text delta whose part never opened.
+    ``sequence`` is the number of the event these replace: strict clients (Grok
+    Build) reject an event without one. They share it, so the provider's own
+    numbers, which a dropped stream is resumed by, stay as they were.
     """
     item_id = f"msg_prismor_{index}"
     part = {"type": "output_text", "text": message, "annotations": []}
@@ -3716,6 +3762,8 @@ def _responses_refusal_frames(message: str, index: int) -> bytes:
         {"type": "response.content_part.done", **at, "part": part},
         {"type": "response.output_item.done", "output_index": index, "item": item},
     ]
+    if sequence is not None:
+        frames = [{**f, "sequence_number": sequence} for f in frames]
     return b"".join(f"event: {f['type']}\ndata: {json.dumps(f)}\n\n".encode()
                     for f in frames)
 
@@ -3736,12 +3784,13 @@ def _spoken_response(model: str, message: str, streaming: bool) -> bytes:
     if not streaming:
         return json.dumps(response).encode()
 
-    def frame(kind: str, value: Dict[str, Any]) -> bytes:
-        return f"event: {kind}\ndata: {json.dumps({'type': kind, 'response': value})}\n\n".encode()
+    def frame(kind: str, value: Dict[str, Any], sequence: int) -> bytes:
+        event = {"type": kind, "response": value, "sequence_number": sequence}
+        return f"event: {kind}\ndata: {json.dumps(event)}\n\n".encode()
 
-    return (frame("response.created", {**response, "status": "in_progress", "output": []})
-            + _responses_refusal_frames(message, 0)
-            + frame("response.completed", response))
+    return (frame("response.created", {**response, "status": "in_progress", "output": []}, 0)
+            + _responses_refusal_frames(message, 0, 1)
+            + frame("response.completed", response, 2))
 
 
 def _blocked_tool_block(tool_id: str, tool_name: str, reason: str) -> Dict[str, Any]:
@@ -3924,6 +3973,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
     #: the host the agent called (chatgpt.com, cloudcode-pa…), not the
     #: provider default. Without the token the header is ignored.
     warp_token: str = ""
+    #: The upstream ``route`` named for this request, for an agent whose login only
+    #: works on its own host.
+    route_upstream: str = ""
+    #: Set by ``route`` when this agent's own hooks ran for this session: the tools
+    #: they are called for, as their matcher. See Screen.hooked.
+    hooks_record: str = ""
     #: Set by enterprise/proxy_route.py on the proxy an org policy started: takes
     #: this handler, returns True once it has answered the request itself.
     route: Optional[Callable[[Any], bool]] = None
@@ -4320,7 +4375,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if body is not None and isinstance(self._key_meta.get("body"), dict):
             raw_body = json.dumps(apply_body_rules(body, self._key_meta["body"])).encode()
 
-        name = upstream_override or self._warp_upstream() or (
+        name = upstream_override or self._warp_upstream() or self.route_upstream or (
             "ollama" if ollama else "chatgpt" if chatgpt else provider)
         try:
             chain = self.config.chain(name)
@@ -4393,7 +4448,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # that is already on its way to the provider.
         self.screen.screen_content(
             provider, model, body, subject, self.screen.session_for(body, declared, client, subject),
-            self._thread_of(body, client), coding_agent=bool(client))
+            self._thread_of(body, client), coding_agent=is_coding_agent(self.headers))
         unmasked = json.loads(json.dumps(body))      # policy judges what the client sent
 
         def _judge() -> None:
@@ -4490,10 +4545,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # Resolved once per request and reused for the tool calls the response
         # proposes, so a turn's prompt and its consequences share a session.
         self._session_id = self.screen.session_for(body, declared, client, subject)
+        if self.hooks_record:
+            self.screen.hooked[self._session_id] = self.hooks_record
+        else:
+            self.screen.hooked.pop(self._session_id, None)
         self._thread = self._thread_of(body, client)
         if provider != "a2a":
             self.screen.screen_content(provider, model, body, subject, self._session_id,
-                                       self._thread, coding_agent=bool(client))
+                                       self._thread, coding_agent=is_coding_agent(self.headers))
         new: Optional[List[Tuple[str, str]]] = None
         if declared and provider in ("openai", "anthropic") and _turns(body):
             prompt, new = self.screen.conversation_delta(self._session_id, body)
@@ -5482,7 +5541,7 @@ def _meter(screen: Screen, body: Dict[str, Any], model: str, session_id: str = "
                  "completion_tokens": body.get("eval_count") or 0}
     if isinstance(usage, dict) and "inputTokens" in usage:
         usage = _converse_usage(usage)
-    if not isinstance(usage, dict):
+    if not isinstance(usage, dict) or (session_id or screen.session_id) in screen.hooked:
         return
     try:
         import uuid

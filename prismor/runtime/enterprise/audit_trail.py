@@ -9,6 +9,7 @@ two primitives to **every evaluated action, locally**:
 
     ~/.prismor/audit/trail.jsonl   append-only log, one JSON record per line
     ~/.prismor/audit/chain.json    chain head {seq, last_hash}, fcntl-locked
+    ~/.prismor/audit/started.jsonl one line per call, written before it is judged
 
 Each record is hash-chained and signed:
 
@@ -35,8 +36,10 @@ anchoring outside the machine, which is what makes truncation provable.
 The ``audit-trail-tampering`` policy rule blocks casual interference.
 
 Failure posture: appending must never break the tool path. Errors degrade to
-a skipped record — visible later as a seq gap on an otherwise-valid chain
-(crash and deletion are distinguishable by whether neighbors verify).
+a skipped record. A record gets its seq when it is written, so a skipped one
+leaves no seq gap: ``begin_call`` notes each call before it is judged, the
+record carries the same ``call_id``, and ``verify_trail`` lists the calls that
+were started and never recorded.
 ``PRISMOR_AUDIT_STRICT=1`` inverts this: the caller fails the action closed
 when a record cannot be written. ``PRISMOR_AUDIT_TRAIL=0`` disables the
 trail entirely. Without the ``cryptography`` extra records are chained but
@@ -48,7 +51,9 @@ import errno
 import hashlib
 import json
 import os
+import sys
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -99,6 +104,73 @@ def trail_path() -> Path:
 
 def state_path() -> Path:
     return audit_dir() / "chain.json"
+
+
+def started_path() -> Path:
+    return audit_dir() / "started.jsonl"
+
+
+# How long a started call may go unrecorded before ``verify_trail`` lists it.
+# A slow judge can hold one for a minute.
+_IN_FLIGHT_S = 120
+
+# The call this process began last, for the watchdog's timeout record: it is
+# written from another thread, after the evaluation was cut short.
+# ponytail: per process, which is per call in a hook; no server has a watchdog.
+_OPEN_CALL: Optional[str] = None
+
+
+def begin_call(event: Dict[str, Any], *, agent: str = "", session_id: str = "") -> Optional[str]:
+    """Note a call before it is judged; pass the id to ``append_action_record``.
+
+    One short append and no lock, so a busy chain cannot delay or lose it.
+    Never raises. ``None`` when the note could not be written, so a record never
+    names a start that is not there.
+    """
+    global _OPEN_CALL
+    _OPEN_CALL = None
+    try:
+        call_id = uuid.uuid4().hex
+        meta = event.get("metadata") or {}
+        line = _canonical(_plain({
+            "call_id": call_id, "t": round(time.time(), 3), "agent": agent, "session_id": session_id,
+            "tool_name": str(meta.get("tool_name") or event.get("type") or "")[:200],
+        })) + b"\n"
+        path = started_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        first = not path.exists()
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+        if first:
+            from prismor.runtime.winutil import restrict_to_current_user
+            restrict_to_current_user(path)
+    except Exception as exc:
+        sys.stderr.write(f"[prismor] audit start note error: {exc}\n")
+        return None
+    _OPEN_CALL = call_id
+    return call_id
+
+
+def open_call() -> Optional[str]:
+    return _OPEN_CALL
+
+
+def _read_started() -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    try:
+        with open(started_path(), "rb") as f:
+            for raw in f:
+                try:
+                    note = json.loads(raw)
+                    out[str(note["call_id"])] = note
+                except (ValueError, KeyError, TypeError):
+                    continue  # a line cut by a full disk
+    except OSError:
+        pass
+    return out
 
 
 @contextmanager
@@ -386,8 +458,11 @@ def append_action_record(
     eval_ms: Optional[int] = None,
     authority_hash: Optional[str] = None,
     detail: Optional[Dict[str, Any]] = None,
+    call_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Append one signed record for an evaluated tool call (any verdict).
+
+    ``call_id`` is what ``begin_call`` returned for it.
 
     ``detail`` adds the caller's own fields (a channel's ``reference_id``, say).
     It cannot replace a field below.
@@ -438,6 +513,8 @@ def append_action_record(
         # The scope the agent held when it acted (enterprise/authority.py).
         "authority_hash": authority_hash,
     }
+    if call_id:
+        record["call_id"] = call_id
     if authority_hash and session_id:
         _LAST_AUTHORITY[session_id] = authority_hash
     if session_id:
@@ -621,8 +698,10 @@ def verify_trail(
     ``empty`` | ``unsigned``. ``unsigned`` means the chain is consistent but
     some records carry no signature although this device can sign: anyone can
     produce such a chain, so it proves order, not origin. It also covers
-    records written before the signing extra was installed. Gaps mean skipped/missing records (crash and deletion look the
-    same locally — an anchored checkpoint disambiguates).
+    records written before the signing extra was installed. Gaps mean missing records (crash and deletion look the
+    same locally — an anchored checkpoint disambiguates). ``unrecorded`` lists
+    calls that were started and have no record, and ``starts_missing`` counts
+    records whose start note is gone; either one makes the status ``gaps``.
     """
     trail = path or trail_path()
     pinned = pubkey_b64 or (_signing.public_key_b64() if _signing.available() else None)
@@ -639,6 +718,8 @@ def verify_trail(
         # tell a burst of old test records from a rewrite of recent history.
         "foreign_spans": {},
         "gaps": [],
+        "unrecorded": [],
+        "starts_missing": 0,
         "errors": [],
         "head": None,
         "state": None,
@@ -668,7 +749,18 @@ def verify_trail(
     else:
         size = _snapshot()
 
+    # Read after the snapshot: every record in it has its note by now. Another
+    # file (``path``) is a copy whose notes are not here.
+    started = _read_started() if trail == trail_path() else None
+    now = time.time()
+    recorded: set = set()
+
+    def _unrecorded() -> List[Dict[str, Any]]:
+        return [n for i, n in (started or {}).items() if i not in recorded
+                and not (isinstance(n.get("t"), (int, float)) and now - n["t"] < _IN_FLIGHT_S)]
+
     if size is None:
+        report["unrecorded"] = _unrecorded()
         if report["state"]["seq"] >= 0:
             report["errors"].append({
                 "line": None, "seq": None, "kind": "trail_missing",
@@ -677,8 +769,8 @@ def verify_trail(
             report["status"] = "tampered"
             report["ok"] = False
             return report
-        report["status"] = "empty"
-        report["ok"] = True
+        report["status"] = "gaps" if report["unrecorded"] else "empty"
+        report["ok"] = report["status"] == "empty"
         return report
 
     # The chain starts at seq 0 / GENESIS, so a deleted head is a gap too.
@@ -764,6 +856,10 @@ def verify_trail(
             else:
                 report["unsigned"] += 1
 
+            if record.get("call_id") and started is not None:
+                recorded.add(record["call_id"])
+                report["starts_missing"] += record["call_id"] not in started
+
             expected_seq = seq + 1
             expected_prev = record.get("hash")
             last = record
@@ -779,9 +875,11 @@ def verify_trail(
                 "detail": "chain state file is behind the trail — state was reset or replaced",
             })
 
+    report["unrecorded"] = _unrecorded()
+    missing = report["gaps"] or report["unrecorded"] or report["starts_missing"]
     tampered = bool(report["errors"] or report["sig_failures"] or report["foreign_keys"])
     unproven = can_verify and report["unsigned"] > 0
-    report["status"] = ("tampered" if tampered else "gaps" if report["gaps"]
+    report["status"] = ("tampered" if tampered else "gaps" if missing
                         else "unsigned" if unproven else "ok")
     report["ok"] = report["status"] in ("ok", "empty")
     return report

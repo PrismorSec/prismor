@@ -125,12 +125,47 @@ These rules inspect command text; they do not resolve Git aliases or read
 their scope. Approval uses the same surface support and fail-closed behavior
 described below.
 
+### Approval before publishing a Rust crate
+
+`cargo-publish` warns on explicit `cargo publish` commands. Set `mode: enforce`
+and `action: step_up` on the rule to require approval. In
+`cargo publish --dry-run && cargo publish`, only the second invocation triggers
+the rule. `cargo package` and help stay quiet.
+
+### Approval before amending a published commit
+
+`git-amend-published` warns on `git commit --amend` when a local
+remote-tracking branch contains `HEAD`. To require approval, set
+`mode: enforce` and `action: step_up` on the rule.
+
+Prismor checks the target repository inside the workspace without fetching.
+Remote-tracking refs reflect the last local update and can be stale. Local-only
+commits, dry runs and help stay quiet. Prismor skips this warning when it
+cannot confirm publication, for example after a branch switch in the same call.
+
 ### Approval before publishing an npm package
 
 `npm-publish` reports explicit publish commands by default. Set `mode: enforce`
 and `action: step_up` on the rule to require approval. `npm pack`, help and
 explicit dry runs stay quiet. In `npm publish --dry-run && npm publish`, the
 second command requires approval. The rule reads options from the command line.
+
+### Approval before uploading with Twine
+
+`twine-upload` reports `twine upload` and `python -m twine upload` by default.
+Set `mode: enforce` and `action: step_up` on this rule to require approval
+before uploading a Python distribution. `twine check` and help stay quiet.
+### Approval before pushing a Docker image
+
+`docker-push` warns on `docker push` and `docker image push`, including pushes
+with an explicit Docker context. Set `mode: enforce` and `action: step_up` on
+the rule to require approval. Pulling, tagging and displaying help stay quiet.
+### Approval before publishing a Ruby gem
+
+`gem-push` warns on explicit `gem push` commands, including pushes to a custom host.
+Set `mode: enforce` and `action: step_up` to require approval. Building a gem or
+showing help stays quiet. In `gem push --help && gem push pkg/example.gem`, only
+the second command triggers the rule.
 
 ### Custom guardrails for MCP tools
 

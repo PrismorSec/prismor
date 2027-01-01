@@ -4530,7 +4530,7 @@ html,body{max-width:100%;overflow-x:clip} /* clip, not hidden: hidden makes body
   <div class="gs-wrap">
     <div class="pg-head"><div>
       <h1 class="ov-h1">Get started</h1>
-      <p class="ov-sub">Three steps to control what your AI agents can do. Each change applies from the agent's next call and can be undone here.</p>
+      <p class="ov-sub">Four steps to control what your AI agents can do. Each change can be undone here.</p>
     </div></div>
     <div id="gsSteps" class="gs-steps"><div class="empty">Looking for agents on this computer…</div></div>
   </div>
@@ -11531,7 +11531,7 @@ async function agentToggleBtn(name, currentlyEnabled) {
   agentSet(name, { enabled: !currentlyEnabled });
 }
 
-// ── Get started: 1 agents, 2 limits from past sessions, 3 security skills ──
+// ── Get started: 1 agents, 2 model calls through the proxy, 3 limits from past sessions, 4 security skills ──
 // GET /api/get-started only reads. Everything here is saved through the routes
 // the rest of the dashboard uses, so it shows up (and can be undone) there too.
 let _gs = null, _gsSig = '', _gsTimer = 0, _gsBusy = false;
@@ -11586,10 +11586,10 @@ const gsIds = list => safeAttr(JSON.stringify(list.map(x => x.id)));
 
 function renderGetStarted() {
   // Redraw only on a real change: a poll must not move focus or close a menu.
-  const sig = JSON.stringify([_gs, Object.keys(_gsDone), _gsBusy]);
+  const sig = JSON.stringify([_gs, Object.keys(_gsDone), _gsBusy, _gsProxyNotes]);
   if (sig === _gsSig) return;
   _gsSig = sig;
-  document.getElementById('gsSteps').innerHTML = gsStepAgents() + gsStepLimits() + gsStepSkills();
+  document.getElementById('gsSteps').innerHTML = gsStepAgents() + gsStepProxy() + gsStepLimits() + gsStepSkills();
 }
 
 function gsStepAgents() {
@@ -11621,6 +11621,33 @@ function gsStepAgents() {
     rows, foot: 'Applies in every project on this computer.'});
 }
 
+let _gsProxyNotes = [];
+function gsStepProxy() {
+  const px = _gs.proxy || {agents: []}, all = px.agents, on = all.filter(a => a.on && !a.why), off = all.filter(a => !a.on);
+  const how = {antigravity: 'Open a new terminal before you start it.'};
+  const cost = {claude: ' While connected, /remote-control and claude.ai connectors are off in Claude Code, and the Claude desktop app is not covered.'};
+  const text = a => !a.on ? 'Its model calls go straight to the provider.' + (cost[a.id] || '')
+    : a.why ? 'Not connected: ' + a.why + '.'
+    : !px.up ? 'Connected, but the proxy is not running, so this agent cannot reach its model.'
+    : (a.locked ? 'Kept on by your organization. ' : '') + ({routed: 'Connected. Calls seen in the last 24 hours.',
+        partial: 'Connected, but some sessions went around the proxy. Restart open sessions.',
+        bypassed: 'Connected, but its sessions went around the proxy. Restart open sessions.'}[a.state]
+      || 'Connected. ' + (how[a.id] || 'Restart open sessions to use it.'));
+  const rows = all.map(a => gsRow({ico: '<span class="gs-ico">' + agentIcon(a.id, a.name) + '</span>', title: a.name, text: safe(text(a)),
+    ctl: (a.on && !px.up ? gsBtn('Start it', 'gsProxy([\'' + safeJsArg(a.id) + '\'],true)') : '') + (a.locked ? '' : gsSw(a.on, 'gsProxy([\'' + safeJsArg(a.id) + '\'],' + !a.on + ')', 'Send ' + a.name + ' through the proxy'))})).join('')
+    + gsRow({ico: '<span class="gs-ico gs-ico-more">+</span>', title: 'Another agent, or your own app',
+      text: 'Put <code>prismor proxy --</code> in front of the command that starts it. Its code and settings stay as they are.',
+      more: gsMore('proxywrap', 'Show examples', gsCmd('A coding agent, such as Goose, OpenCode, Qwen Code or OpenHands:', 'prismor proxy --mode enforce -- goose')
+        + gsCmd('An app built on a Python agent framework:', 'prismor proxy --mode enforce -- python app.py')
+        + gsCmd('An app built on a Node agent framework (Node 22.21 or newer):', 'prismor proxy --mode enforce -- node app.mjs'))});
+  return gsCard({n: 2, done: all.length > 0 && on.length === all.length, title: 'Send model calls through Prismor',
+    sub: 'Prismor masks secrets in each prompt and records the call before it leaves this computer. Your logins are not changed.',
+    meta: all.length ? fmtNum(on.length) + ' of ' + fmtNum(all.length) + ' connected' : '',
+    action: off.length > 1 ? gsBtn('Connect all', 'gsProxy(' + gsIds(off) + ',true)', true) : '',
+    rows, foot: 'Starts a small proxy on this computer, now and at every login. Turning it off puts the agent\'s settings back.'
+      + _gsProxyNotes.map(n => '<br>' + safe(n)).join('')});
+}
+
 function gsStepLimits() {
   const sc = _gs.scan, list = gsItems().filter(s => s.kind !== 'agents'), off = list.filter(s => !gsIsOn(s));
   const since = sc.oldest ? ' since ' + new Date(sc.oldest + 'T00:00').toLocaleDateString(undefined, {month: 'long', day: 'numeric'}) : '';
@@ -11641,7 +11668,7 @@ function gsStepLimits() {
       ((_gs.agents || []).some(a => a.lockedBy === 'org' && a.state === 'block') ? ' Harmful calls are already blocked, because your organization manages this computer.' : '')) + '</div>';
   // The server keeps a finished scan until it restarts, so finding nothing needs a way to look again.
   const again = sc.status === 'failed' || (sc.status === 'done' && !sc.calls);
-  return gsCard({n: 2, done: list.length > 0 && !off.length, title: 'Add limits from your history', sub,
+  return gsCard({n: 3, done: list.length > 0 && !off.length, title: 'Add limits from your history', sub,
     meta: list.length ? fmtNum(list.length - off.length) + ' of ' + fmtNum(list.length) + ' on' : '',
     action: off.length > 1 ? gsBtn('Turn on all ' + off.length, 'gsTurnOn(' + gsIds(off) + ')')
       : again ? gsBtn('Check again', 'loadGetStarted(true)') : '',
@@ -11656,7 +11683,7 @@ function gsStepSkills() {
     return gsRow({title: k.title, text: safe(k.summary) + (k.state === 'update' ? ' A newer version is available.' : '') + (k.edited ? ' A copy you edited is kept as it is.' : ''),
       ctl: (k.state === 'update' ? gsBtn('Update', 'gsSkill(\'' + id + '\',true)') : '') + gsSw(k.state !== 'off', 'gsSkill(\'' + id + '\',' + (k.state === 'off') + ')', k.title)});
   }).join('') : '<div class="empty">None of your agents reads skills from a folder Prismor knows yet.</div>';
-  return gsCard({n: 3, done: sk.length > 0 && !off.length, title: 'Give your agents security skills',
+  return gsCard({n: 4, done: sk.length > 0 && !off.length, title: 'Give your agents security skills',
     sub: 'Short instructions your agents read when the moment comes, such as before an install or a force push.' +
       (who.length ? ' Added for ' + safe(who.join(' and ')) + ', in every project.' : ''),
     meta: sk.length ? fmtNum(sk.length - off.length) + ' of ' + fmtNum(sk.length) + ' added' : '',
@@ -11702,6 +11729,14 @@ function gsUndo(id) {
 }
 function gsSkill(ids, add) {
   return gsRun(async () => { for (const id of [].concat(ids)) await gsPost('/api/agents/skills', {id, remove: !add}); });
+}
+function gsProxy(ids, on) {
+  // Starting the proxy for the first time can take most of this.
+  return gsRun(async () => {
+    const r = await apiFetch('/api/proxy/connect', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({agents: ids, on}), timeoutMs: 45000});
+    _gsProxyNotes = on ? [...(r.failed || []), ...(r.notes || [])] : [];
+    toast(r.failed ? 'Some agents were connected, others were not. The reason is under the list.' : on ? 'Connected. Restart open sessions to use it.' : 'Disconnected. Open sessions change over when you restart them.');
+  });
 }
 async function gsSwitch(id, to) {
   const a = (_gs.agents || []).find(x => x.id === id);
