@@ -1,6 +1,7 @@
 """`prismor deps` checks what the lockfile resolved, also when a manifest is next to it."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -89,3 +90,46 @@ def test_broken_lockfile_is_reported_and_the_manifest_still_read(tmp_path: Path)
     result = _scan(tmp_path, {"Cargo.toml": '[dependencies]\ntime = "0.1"\n', "Cargo.lock": '[[package]]\nname = "x\n'})
     assert result["dependencies"] == 1
     assert [Path(e["path"]).name for e in result["parse_errors"]] == ["Cargo.lock"]
+
+
+# @mistralai/mistralai 2.2.4 is on the bundled IOC list, 2.2.5 is not.
+BAD, RANGE = "@mistralai/mistralai", '{"dependencies": {"@mistralai/mistralai": "^2.0.0"}}'
+
+
+def _js_lock(name: str, *versions: str) -> str:
+    if name.endswith(".json"):
+        return json.dumps({"packages": {"": {}, **{
+            "node_modules/" + "x/node_modules/" * i + BAD: {"version": v} for i, v in enumerate(versions)}}})
+    entry = {
+        "yarn.lock": '"{0}@^{1}":\n  version "{1}"\n',
+        "pnpm-lock.yaml": "  '{0}@{1}':\n    resolution: {{integrity: sha512-x}}\n",
+        "bun.lock": '    "k{1}": ["{0}@{1}", "", {{}}, "sha512-x"],\n',
+    }[name]
+    return ("packages:\n" if name == "pnpm-lock.yaml" else "") + "".join(entry.format(BAD, v) for v in versions)
+
+
+JS_LOCKS = ["npm-shrinkwrap.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock"]
+
+
+@pytest.mark.parametrize("lock", JS_LOCKS)
+def test_js_lockfile_answers_the_range(tmp_path: Path, lock: str) -> None:
+    bad = _scan(tmp_path, {"package.json": RANGE, lock: _js_lock(lock, "2.2.4")})
+    assert [(m["severity"], m["affected"]) for m in bad["feed_matches"]] == [("critical", f"{BAD}@2.2.4")]
+    assert bad["dependencies"] == 1
+    assert _scan(tmp_path, {lock: _js_lock(lock, "2.2.5")})["feed_matches"] == []
+
+
+@pytest.mark.parametrize("lock", JS_LOCKS)
+def test_transitive_js_package_and_second_version_are_checked(tmp_path: Path, lock: str) -> None:
+    result = _scan(tmp_path, {"package.json": "{}", lock: _js_lock(lock, "2.2.4", "2.2.5")})
+    assert [m["affected"] for m in result["feed_matches"]] == [f"{BAD}@2.2.4"]
+    assert result["dependencies"] == 2
+
+
+def test_a_project_is_not_given_the_version_another_one_locked(tmp_path: Path) -> None:
+    result = _scan(tmp_path, {
+        "a/package.json": RANGE, "a/package-lock.json": _js_lock("package-lock.json", "2.2.5"),
+        "b/package.json": RANGE, "b/package-lock.json": _js_lock("package-lock.json", "2.2.4"),
+    })
+    assert [m["affected"] for m in result["feed_matches"]] == [f"{BAD}@2.2.4"]
+    assert result["dependencies"] == 2
