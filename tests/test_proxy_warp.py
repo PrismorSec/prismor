@@ -4,6 +4,7 @@ Offline: a stub on loopback stands in for the Prismor proxy, and the
 intercepted host name resolves only through the CONNECT line, never DNS.
 """
 import http.client
+import os
 import shutil
 import socket
 import ssl
@@ -71,7 +72,8 @@ def test_websocket_on_a_generation_path_is_refused(rig):
                                        context=ssl.create_default_context(cafile=str(ca.cert)))
     conn.set_tunnel("api.anthropic.com", 443)
     conn.request("GET", "/v1/responses", headers={"Connection": "Upgrade", "Upgrade": "websocket"})
-    assert conn.getresponse().status == 403  # never spliced past the screen
+    # Never spliced past the screen. 426 and not 403: Codex then uses HTTPS at once.
+    assert conn.getresponse().status == 426
     assert _Stub.seen == []
 
 
@@ -96,6 +98,42 @@ def test_child_env_drops_base_url_and_keeps_public_roots(tmp_path):
     # Replace-style trust vars must keep the public roots, not just our CA (pxpipe #245).
     assert bundle.count("BEGIN CERTIFICATE") > 1
     assert open(env["NODE_EXTRA_CA_CERTS"], encoding="utf-8").read().count("BEGIN CERTIFICATE") == 1
+
+
+def test_child_env_reaches_node_and_goose(tmp_path):
+    """Node's fetch ignores HTTPS_PROXY without the switch, and Goose trusts only the
+    keychain and its own setting: both went around the proxy or could not connect."""
+    ca = warp.LocalCA.load_or_create(tmp_path / "warp")
+    env = warp.child_env({}, "http://127.0.0.1:1", ca.write_trust_files({}))
+    assert env["NODE_USE_ENV_PROXY"] == "1"
+    assert env["GOOSE_CA_CERT_PATH"] == str(ca.cert)
+    assert ca.write_trust_files({"GOOSE_CA_CERT_PATH": "/corp.pem"})["GOOSE_CA_CERT_PATH"] == "/corp.pem"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_a_node_app_that_uses_fetch_is_screened(rig, tmp_path):
+    import subprocess
+    if tuple(map(int, subprocess.run(["node", "-p", "process.versions.node"], capture_output=True, text=True)
+                 .stdout.split("."))) < (22, 21):
+        pytest.skip("this Node has no switch for it")
+    ca, tunnel_port, _ = rig
+    env = warp.child_env(os.environ, f"http://127.0.0.1:{tunnel_port}", ca.write_trust_files(os.environ))
+    out = subprocess.run(["node", "-e", "fetch('https://api.anthropic.com/v1/messages', {method: 'POST', "
+                          "body: '{}'}).then(r => console.log(r.status))"],
+                         env=env, capture_output=True, text=True, timeout=30)
+    assert out.stdout.strip() == "200", out.stderr
+    assert [s[0] for s in _Stub.seen] == ["/v1/messages"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+def test_a_run_without_a_model_call_says_so(tmp_path):
+    """An agent that went around the proxy looks the same as one that was screened."""
+    import subprocess
+    import sys
+    out = subprocess.run([sys.executable, "-m", "prismor.runtime.immunity_cli", "proxy", "--", sys.executable, "-c", "pass"],
+                         env={**os.environ, "HOME": str(tmp_path), "PRISMOR_HOME": str(tmp_path / ".prismor")},
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0 and "nothing was screened" in out.stderr, out.stderr
 
 
 def test_connect_from_off_host_is_refused(rig, monkeypatch):

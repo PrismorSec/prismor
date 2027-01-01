@@ -1156,6 +1156,14 @@ def client_session_of(headers: Any) -> str:
     return ""
 
 
+def is_coding_agent(headers: Any) -> bool:
+    """A coding agent whose own tools are not judged as an outsider's, and that
+    names its MCP tools ``mcp__...``. Qwen Code sends no session id, so it is known
+    by its user agent: its shell tool was withheld in enforce as a poisoned one."""
+    return bool(client_session_of(headers)) or (
+        headers.get("user-agent") or "").startswith("QwenCode/")
+
+
 #: Claude Code labels every model call: ``main`` is a turn the agent acts on,
 #: ``auxiliary`` is background work (session title, next-prompt suggestion)
 #: whose reply is read as text, with any tool call in it thrown away.
@@ -3380,12 +3388,12 @@ class StreamScreen:
                     if item_id:
                         self._denied[f"item:{item_id}"] = reason
                 self._denied[self._tool_name] = reason   # for a recap item with no id
-                return _responses_refusal_frames(reason, self._tool_index)
+                return _responses_refusal_frames(reason, self._tool_index, event.get("sequence_number"))
             return b""
 
         if etype == "response.output_text.delta" and isinstance(event.get("delta"), str):
             self._fed_text = True
-            self._text_template = {k: v for k, v in event.items() if k not in ("delta", "sequence_number")}
+            self._text_template = {k: v for k, v in event.items() if k != "delta"}
             event["delta"] = self._carry.feed(event["delta"])
             return _sse_reframe(chunk, event)
         before = json.dumps(event)
@@ -3729,11 +3737,14 @@ def _refill_responses(held: List[bytes], item: Dict[str, Any]) -> bytes:
     return _refill(held, edit)
 
 
-def _responses_refusal_frames(message: str, index: int) -> bytes:
+def _responses_refusal_frames(message: str, index: int, sequence: Optional[int] = None) -> bytes:
     """A refusal as a Responses API message item at the denied call's index.
 
     The full item lifecycle, because the SDK's stream accumulator indexes
     ``content[content_index]`` and drops a text delta whose part never opened.
+    ``sequence`` is the number of the event these replace: strict clients (Grok
+    Build) reject an event without one. They share it, so the provider's own
+    numbers, which a dropped stream is resumed by, stay as they were.
     """
     item_id = f"msg_prismor_{index}"
     part = {"type": "output_text", "text": message, "annotations": []}
@@ -3749,6 +3760,8 @@ def _responses_refusal_frames(message: str, index: int) -> bytes:
         {"type": "response.content_part.done", **at, "part": part},
         {"type": "response.output_item.done", "output_index": index, "item": item},
     ]
+    if sequence is not None:
+        frames = [{**f, "sequence_number": sequence} for f in frames]
     return b"".join(f"event: {f['type']}\ndata: {json.dumps(f)}\n\n".encode()
                     for f in frames)
 
@@ -3769,12 +3782,13 @@ def _spoken_response(model: str, message: str, streaming: bool) -> bytes:
     if not streaming:
         return json.dumps(response).encode()
 
-    def frame(kind: str, value: Dict[str, Any]) -> bytes:
-        return f"event: {kind}\ndata: {json.dumps({'type': kind, 'response': value})}\n\n".encode()
+    def frame(kind: str, value: Dict[str, Any], sequence: int) -> bytes:
+        event = {"type": kind, "response": value, "sequence_number": sequence}
+        return f"event: {kind}\ndata: {json.dumps(event)}\n\n".encode()
 
-    return (frame("response.created", {**response, "status": "in_progress", "output": []})
-            + _responses_refusal_frames(message, 0)
-            + frame("response.completed", response))
+    return (frame("response.created", {**response, "status": "in_progress", "output": []}, 0)
+            + _responses_refusal_frames(message, 0, 1)
+            + frame("response.completed", response, 2))
 
 
 def _blocked_tool_block(tool_id: str, tool_name: str, reason: str) -> Dict[str, Any]:
@@ -4432,7 +4446,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # that is already on its way to the provider.
         self.screen.screen_content(
             provider, model, body, subject, self.screen.session_for(body, declared, client, subject),
-            self._thread_of(body, client), coding_agent=bool(client))
+            self._thread_of(body, client), coding_agent=is_coding_agent(self.headers))
         unmasked = json.loads(json.dumps(body))      # policy judges what the client sent
 
         def _judge() -> None:
@@ -4536,7 +4550,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._thread = self._thread_of(body, client)
         if provider != "a2a":
             self.screen.screen_content(provider, model, body, subject, self._session_id,
-                                       self._thread, coding_agent=bool(client))
+                                       self._thread, coding_agent=is_coding_agent(self.headers))
         new: Optional[List[Tuple[str, str]]] = None
         if declared and provider in ("openai", "anthropic") and _turns(body):
             prompt, new = self.screen.conversation_delta(self._session_id, body)

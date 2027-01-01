@@ -66,7 +66,10 @@ INTERCEPT_HOSTS = frozenset(
     {urlsplit(u["base_url"]).hostname for u in DEFAULT_UPSTREAMS.values()
      if u["base_url"].startswith("https://")}
     | {"chatgpt.com", "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com",
-       "opencode.ai", "openrouter.ai"})
+       "opencode.ai", "openrouter.ai",
+       # OpenAI-compatible providers that agent frameworks call by name.
+       "api.groq.com", "api.mistral.ai", "api.deepseek.com", "api.x.ai", "cli-chat-proxy.grok.com",
+       "api.together.xyz", "api.fireworks.ai", "api.cerebras.ai", "router.huggingface.co"})
 
 
 def env_model_hosts(env: Mapping[str, str]) -> Set[str]:
@@ -215,7 +218,10 @@ class LocalCA:
         if roots is None:
             sys.stderr.write("[prismor] warp: no system root bundle found; non-provider HTTPS "
                              "in the agent may fail. Set SSL_CERT_FILE before launching.\n")
-        out = {"NODE_EXTRA_CA_CERTS": str(extra)}
+        # Goose asks the macOS keychain and reads none of the others; its own setting
+        # adds to that, like Node's. One the user set is for their gateway: theirs wins.
+        out = {"NODE_EXTRA_CA_CERTS": str(extra),
+               "GOOSE_CA_CERT_PATH": env.get("GOOSE_CA_CERT_PATH") or str(self.cert)}
         out.update({k: str(bundle) for k in ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE")})
         return out
 
@@ -239,6 +245,9 @@ def child_env(base: Mapping[str, str], proxy_url: str, trust: Mapping[str, str],
     env.pop("ANTHROPIC_BASE_URL", None)
     env.pop("ANTHROPIC_UNIX_SOCKET", None)
     env["HTTPS_PROXY"] = env["https_proxy"] = proxy_url
+    # Node's own fetch, which the OpenAI, Anthropic and Google SDKs use, ignores
+    # HTTPS_PROXY without this (Node 22.21+ and 24+; older ones have no such switch).
+    env["NODE_USE_ENV_PROXY"] = "1"
     given = [p for p in (env.get("NO_PROXY") or env.get("no_proxy") or "").split(",") if p]
     # The tunnel still honours the dropped entries when it dials out itself.
     no_proxy = [p for p in given if not _covers(p, hosts)]
@@ -360,7 +369,8 @@ class _Decrypted(BaseHTTPRequestHandler):
                 # Codex opens a WebSocket to /v1/responses first. Spliced to the
                 # real host it would skip the screen, so refuse it: the client
                 # falls back to HTTPS, which is diverted like any other call.
-                self.send_error(403, "prismor warp: model traffic must use HTTPS to be screened")
+                # 426, as the proxy answers: on a 403 Codex retries for 8 s first.
+                self.send_error(426, "prismor warp: model traffic must use HTTPS to be screened")
                 self.close_connection = True
                 return
             if is_unscreened_model_path(self.path):
@@ -375,6 +385,7 @@ class _Decrypted(BaseHTTPRequestHandler):
             self._upgrade(host, port, body)
             return
         if self._diverts():
+            self.server.screened = True
             conn = HTTPConnection("127.0.0.1", self.divert_port, timeout=600)
             headers = {k: v for k, v in headers.items() if k.lower() != "host"}
             headers["Host"] = f"127.0.0.1:{self.divert_port}"
@@ -649,6 +660,10 @@ def run_warp(command: Sequence[str], *, mode: str = "observe",
             signal.signal(sig, lambda s, _f: child.send_signal(s))
     try:
         rc = child.wait()
+        if not getattr(tunnel, "screened", False):
+            err(f"[prismor] warp: no model call from {command[0]} went through Prismor, so nothing was "
+                "screened. If it did call a model, it ignores HTTPS_PROXY (Node before 22.21 does) or uses "
+                "a host that is not decrypted: add that one to `warp_hosts` in proxy.json.\n")
     finally:
         if child.poll() is None:
             child.terminate()
