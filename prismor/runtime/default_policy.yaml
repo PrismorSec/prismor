@@ -341,7 +341,7 @@ settings:
                              # pre-selects the CLI already installed.
     cli_path: ""             # override path to the claude/codex CLI; "" auto-discovers
     model: ""                # litellm model id for the LLM layer when no claude CLI
-                             # (or mode: api), e.g. gpt-4o-mini, ollama/llama3,
+                             # (or mode: api), e.g. gpt-6-luna, ollama/llama3,
                              # gemini/gemini-flash-latest. "" -> $PRISMOR_SEMANTIC_MODEL,
                              # else picked from whichever provider key is set.
                              # Keep it small: this runs per uncertain event.
@@ -3043,7 +3043,11 @@ rules:
     event_types: [shell]
     fields: [command]
     patterns:
-      - '(?:^|[\n;&|(`]|\$\()[ \t]*(?:(?:sudo|doas|env|time|nice|exec|command)[ \t]+(?:-\S+[ \t]+)*|\w+=\S+[ \t]+)*(?:[^\s;&|]*/)?git(?:[ \t]+(?:--no-pager|-[Cc][ \t]+(?:[^\s;&|''"]+|''[^''\n]*''|"[^"\n]*")))*[ \t]+reset(?:[ \t]+[^\s;&|]+)*?[ \t]+--hard(?=\s|$|[;&|)])'
+      # Any git global option may precede reset (--git-dir=, --work-tree=, -P),
+      # and git takes any unique prefix of a long option, so `--h`, `--ha` and
+      # `--har` are all --hard. `\w` after the dashes keeps `--x` from splitting
+      # two ways, which made a miss on many long options exponential.
+      - '(?:^|[\n;&|(`]|\$\()[ \t]*(?:(?:sudo|doas|env|time|nice|exec|command)[ \t]+(?:-\S+[ \t]+)*|\w+=\S+[ \t]+)*(?:(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+[''"])?(?:[^\s;&|]*/)?git(?:[ \t]+(?!-(?:h|v|-(?:help|version))\b)-{1,2}\w[\w.-]*(?:=\S*|[ \t]+(?:[^\s;&|''"-][^\s;&|''"]*|''[^''\n]*''|"[^"\n]*"))?)*[ \t]+reset(?:[ \t]+[^\s;&|]+)*?[ \t]+--h(?:a(?:rd?)?)?(?=\s|$|[;&|)''"])'
     guidance: "check `git status` and `git stash` first; --hard throws away uncommitted changes."
     action: warn
 
@@ -3065,6 +3069,19 @@ rules:
       # skip the repository's own commit and push checks
       - '(?:^|[\n;&|(`]|\$\()[ \t]*(?:(?:sudo|doas|env|time|nice|exec|command)[ \t]+(?:-\S+[ \t]+)*|\w+=\S+[ \t]+)*(?:[^\s;&|]*/)?git(?:[ \t]+(?:--no-pager|-[Cc][ \t]+(?:[^\s;&|''\"]+|''[^''\n]*''|\"[^\"\n]*\")))*[ \t]+(?:commit\b(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s(?:--no-verify|-n)|(?:push|merge|rebase)\b(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s--no-verify)(?=\s|$)'
     guidance: "work on a branch and open a PR; if history really has to change, say exactly which branch and why so a person can approve it."
+    action: warn
+
+  - id: git-amend-published
+    severity: HIGH
+    category: change_control
+    title: Amends a commit already on a remote branch
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      # Candidate only. Confirm the commit options and remote-tracking refs
+      # for the repository the command targets (command_facts.py).
+      - '--amend\b'
+    guidance: "make a follow-up commit to preserve the published history."
     action: warn
 
   - id: git-branch-force-delete
@@ -3181,6 +3198,35 @@ rules:
     guidance: "preview the release with npm publish --dry-run and confirm the package, version and registry."
     action: modify
     transform: safe_npm_publish
+
+  - id: gem-push
+    severity: HIGH
+    category: change_control
+    title: Publishes a Ruby gem
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - |-
+        (?x-i:
+          \A(?=.*\bgem\b)
+          # Find the invocation without treating quoted examples or comments as commands.
+          (?:[ \t]*(?:sh|bash|zsh)[ \t]+-[a-z]*c[ \t]+(?:'(?=[^']*'\s*\Z)|"(?=[^"]*"\s*\Z)))?
+          (?:(?:[^\n;&|('"`\\#]|\\.|(?<=[^\s;&|()])\#|'[^']*'|"(?:[^"\\]|\\.)*")*
+             (?:[\n;&|(`]|(?<![^\s;&|()])\#[^\n]*\n))*[ \t]*
+          (?:(?:sudo|env|exec|command|\w+=[^\s;&|]+)[ \t]+)*
+          (?:(?:sh|bash|zsh)[ \t]+-[a-z]*c[ \t]+['"])?
+          (?:[^\s;&|'"]*/)?gem[ \t]+push
+          # Help applies only to this command, even when it follows the gem filename.
+          (?!(?:[^\n;&|()'"\\#]|(?<=[<>])&|(?<=[^\s;&|()])\#|\\[^\n]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*")*
+             [ \t](?P<gem_quote>['"]?)(?:--help|-[qV]*h[qVh]*)(?P=gem_quote)(?=[\s;&|()<>]|$|['"](?:$|[ \t;&|)])))
+          # Options such as --host take a value. Require a separate gem argument.
+          (?:[ \t]+(?:(?:--(?:host|key|otp|platform|ruby-abi|attestation|config-file|http-proxy)(?:=|[ \t]+)|-[kp][ \t]*)
+              (?:[^\s;&|()<>'"]+|'[^'\n]*'|"[^"\n]*")|
+              --(?:quiet|silent|verbose|no-verbose|debug|backtrace|norc|no-http-proxy)|-[qV]+))*
+          [ \t]+(?:--[ \t]+)?['"]?(?=[^-\s;&|()<>'"#])
+        )
+    guidance: "confirm the destination and gem version before publishing."
+    action: warn
 
   - id: terraform-state-change
     severity: HIGH

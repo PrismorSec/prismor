@@ -3,7 +3,10 @@ gh mutations, sudo. Each rule must fire on the real command and stay quiet on
 read-only siblings and on text that merely mentions the command."""
 
 import os
+import subprocess
+import re
 import sys
+import time
 import unittest
 
 import pytest
@@ -13,12 +16,24 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from prismor.runtime.policy_engine import PolicyEngine
 
 HITS = {
+    "gem-push": [
+        "gem push pkg/example.gem",
+        'gem push --host https://gems.example "pkg/my gem.gem"',
+    ],
     "git-reset-hard": [
         "git reset --hard",
         "git reset --hard HEAD~3",
         "git reset HEAD~1 --hard",
         "cd repo && git reset --hard origin/main",
         'git -C "my repo" reset --hard',
+        "git --git-dir=.git --work-tree=. reset --hard",
+        "git -P reset --hard",
+        "git --no-optional-locks reset --hard",
+        # git accepts any unique prefix of a long option.
+        "git reset --har HEAD~1",
+        "git reset --h",
+        "bash -c 'git reset --hard'",
+        'sh -c "git reset --hard origin/main"',
     ],
     "git-branch-force-delete": [
         "git branch -D topic",
@@ -122,9 +137,15 @@ HITS = {
 }
 
 MISSES = {
+    "gem-push": [
+        "gem build example.gemspec", "gem help push", "gem push pkg/example.gem -h",
+        "gem push --host https://gems.example",
+        "git commit -m 'release: build && gem push pkg/example.gem'",
+    ],
     "git-reset-hard": [
         "git reset --soft HEAD~1", "git reset HEAD file.txt", "git reset --mixed",
         'git commit -m "never git reset --hard"', "git status", "git reset --hard-ish",
+        "git reset --help", "git --help reset --hard", "sh -c 'git reset --soft HEAD~1'",
     ],
     "git-branch-force-delete": [
         "git branch -d topic", "git branch --delete topic",
@@ -256,6 +277,14 @@ class ChangeControlRules(unittest.TestCase):
                 with self.subTest(rule=rule, cmd=cmd):
                     self.assertNotIn(rule, self._ids(cmd))
 
+    def test_reset_hard_global_options_do_not_backtrack(self):
+        """`--x` splitting as `-`+`-x` or `--`+`x` made a miss cost 2^n."""
+        rule = next(r for r in self.engine.rules if r.id == "git-reset-hard")
+        cmd = "git " + "--x " * 25
+        t0 = time.perf_counter()
+        self.assertFalse(any(re.search(p, cmd) for p in rule.raw_patterns))
+        self.assertLess(time.perf_counter() - t0, 1)
+
     def test_warn_only_by_default(self):
         """Opt-in to block: shipped as warn in a category outside block_categories."""
         for f in self.engine.check_command("terraform apply -auto-approve"):
@@ -266,11 +295,12 @@ class ChangeControlRules(unittest.TestCase):
 
 
 @pytest.mark.parametrize("rule,command,safe_command", [
+    ("gem-push", "gem push --help && gem push pkg/example.gem", "gem push --help"),
     ("git-clean-force", "git clean -fdx", "git clean -ndx"),
     ("git-stash-delete", "git stash clear", "git stash list"),
     ("git-branch-force-delete", "git branch -D topic", "git branch -d topic"),
 ])
-def test_git_work_loss_approval_is_opt_in(tmp_path, rule, command, safe_command):
+def test_change_control_approval_is_opt_in(tmp_path, rule, command, safe_command):
     from prismor.runtime.runtime import evaluate_tool_call
 
     event = {"type": "shell", "agent_event": "PreToolUse", "command": command,
@@ -292,6 +322,41 @@ def test_git_work_loss_approval_is_opt_in(tmp_path, rule, command, safe_command)
     assert check().allow
     event["command"] = f"cat <<'EOF' > notes.txt\n{command}\nEOF"
     assert check().allow
+
+
+def test_amend_requires_a_remote_branch_containing_head(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = tmp_path / "my repo"
+    repo.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+                       cwd=repo, capture_output=True, check=True)
+
+    git("init", "-q")
+    git("commit", "--allow-empty", "-m", "first")
+    engine = PolicyEngine(workspace=tmp_path)
+    commit = 'git -C "my repo" commit'
+
+    def flagged(command):
+        return any(f["ruleId"] == "git-amend-published" for f in engine.check_command(command))
+
+    git("update-ref", "refs/remotes/origin/topic", "HEAD")
+    finding = next(f for f in engine.check_command(f"{commit} --amend --no-edit")
+                   if f["ruleId"] == "git-amend-published")
+    assert finding["action"] == "warn" and finding["mode"] == "observe"
+    for args in ("--dry-run --amend", "--amend --short", "--amend -h", "--help --amend",
+                 "-am '--amend'", "-- --amend", f"-m local && {commit} --amend"):
+        assert not flagged(f"{commit} {args}"), args
+    assert not flagged(f"echo '{commit} --amend'")
+    assert flagged(f"{commit} --amend --dry-run && {commit} --amend")
+
+    git("commit", "--allow-empty", "-m", "local")
+    assert not flagged(f"{commit} --amend")
+    git("update-ref", "refs/remotes/origin/topic", "HEAD")
+    git("checkout", "-q", "--detach", "HEAD~1")
+    assert flagged("cd 'my repo' && git commit --amend")
 
 
 if __name__ == "__main__":

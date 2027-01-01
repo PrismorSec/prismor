@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
 
 _REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_REPO))
@@ -296,6 +298,66 @@ def test_fleet_interval(monkeypatch, tmp_path):
     assert (tmp_path / "out" / "last.ndjson").is_file()
     second = maybe_fleet_scan(now=1_700_000_100)
     assert second.get("skipped") == "interval"
+
+
+@pytest.mark.parametrize("inline", ["", "1"], ids=["child-process", "inline"])
+def test_fleet_scan_sends_to_every_sink(monkeypatch, tmp_path, inline):
+    """The scheduled scan must reach the sinks, not only write last.ndjson."""
+    from prismor.runtime.inventory.runner import maybe_fleet_scan
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "policy.yaml").write_text(json.dumps({"settings": {"outputs": [
+        {"name": "siem", "type": "file", "path": str(tmp_path / "ref.ndjson")}]}}), encoding="utf-8")
+    settings = tmp_path / "inventory.yaml"
+    settings.write_text(json.dumps({"surfaces": ["endpoint"], "sinks": [
+        "not-a-mapping",  # must not stop the sinks after it
+        # Two unnamed sinks of one type: selecting them by name would merge them.
+        {"type": "file", "path": str(tmp_path / "a.ndjson")},
+        {"type": "file", "path": str(tmp_path / "b.ndjson")},
+        {"ref": "siem"}]}), encoding="utf-8")
+    for key, value in {
+        "PYTHONPATH": str(_REPO),
+        "PRISMOR_HOME": str(home),
+        "PRISMOR_INVENTORY_SETTINGS": str(settings),
+        "PRISMOR_INVENTORY_DIR": str(tmp_path / "out"),
+        "PRISMOR_INVENTORY_INLINE": inline,
+        "PRISMOR_INVENTORY_NO_JITTER": "1",
+        "PRISMOR_INVENTORY_OS": "windows",
+        "PRISMOR_INVENTORY_PROFILES": str(FIXTURE / "windows-dev" / "profiles"),
+        "PRISMOR_INVENTORY_SALT": "contoso-demo",
+        "PRISMOR_INVENTORY_MACHINE_ID": "demo-machine",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    assert "wrote" in maybe_fleet_scan(now=1_700_000_000)
+    expected = len((tmp_path / "out" / "last.ndjson").read_text(encoding="utf-8").splitlines())
+    assert expected
+
+    def sent():
+        return [len((tmp_path / name).read_text(encoding="utf-8").splitlines())
+                for name in ("a.ndjson", "b.ndjson", "ref.ndjson")]
+
+    assert sent() == [expected] * 3
+    assert maybe_fleet_scan(now=1_700_000_100)["skipped"] == "interval"
+    assert sent() == [expected] * 3
+
+
+def test_fleet_scan_timeout_waits_for_the_next_interval(monkeypatch, tmp_path):
+    """A slow sink must not get the same rows again at every one-minute sync."""
+    from prismor.runtime.inventory.runner import maybe_fleet_scan
+    settings = tmp_path / "inventory.yaml"
+    settings.write_text("surfaces: [endpoint]\n", encoding="utf-8")
+    monkeypatch.setenv("PRISMOR_INVENTORY_SETTINGS", str(settings))
+    monkeypatch.setenv("PRISMOR_INVENTORY_DIR", str(tmp_path / "out"))
+    monkeypatch.setenv("PRISMOR_INVENTORY_NO_JITTER", "1")
+    monkeypatch.delenv("PRISMOR_INVENTORY_INLINE", raising=False)
+
+    def hang(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+    monkeypatch.setattr(subprocess, "run", hang)
+    assert maybe_fleet_scan(now=1_700_000_000)["skipped"] == "timeout"
+    assert maybe_fleet_scan(now=1_700_000_060)["skipped"] == "interval"
 
 
 def test_privacy_canary_absent_from_every_output(tmp_path, monkeypatch):

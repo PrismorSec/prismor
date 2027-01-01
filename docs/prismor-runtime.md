@@ -125,12 +125,30 @@ These rules inspect command text; they do not resolve Git aliases or read
 their scope. Approval uses the same surface support and fail-closed behavior
 described below.
 
+### Approval before amending a published commit
+
+`git-amend-published` warns on `git commit --amend` when a local
+remote-tracking branch contains `HEAD`. To require approval, set
+`mode: enforce` and `action: step_up` on the rule.
+
+Prismor checks the target repository inside the workspace without fetching.
+Remote-tracking refs reflect the last local update and can be stale. Local-only
+commits, dry runs and help stay quiet. Prismor skips this warning when it
+cannot confirm publication, for example after a branch switch in the same call.
+
 ### Approval before publishing an npm package
 
 `npm-publish` reports explicit publish commands by default. Set `mode: enforce`
 and `action: step_up` on the rule to require approval. `npm pack`, help and
 explicit dry runs stay quiet. In `npm publish --dry-run && npm publish`, the
 second command requires approval. The rule reads options from the command line.
+
+### Approval before publishing a Ruby gem
+
+`gem-push` warns on explicit `gem push` commands, including pushes to a custom host.
+Set `mode: enforce` and `action: step_up` to require approval. Building a gem or
+showing help stays quiet. In `gem push --help && gem push pkg/example.gem`, only
+the second command triggers the rule.
 
 ### Custom guardrails for MCP tools
 
