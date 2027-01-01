@@ -11,6 +11,7 @@ import yaml
 from prismor.runtime import budgets, store
 from prismor.runtime.policy_engine import PolicyEngine, validate_policy
 from prismor.runtime.runtime import evaluate_tool_call
+from test_proxy_coverage import rig  # noqa: F401
 
 NOW = datetime.now(timezone.utc)
 
@@ -24,13 +25,14 @@ def usage(workspace, session, *, model="claude-sonnet-4-5", usd=1.0, agent="clau
         reported_cost_usd=usd, agent=agent, subject=subject, latency_ms=latency_ms)
 
 
-def policy(workspace, settings, mode="enforce"):
+def policy(workspace, settings, mode="enforce", *, estimate=None):
     path = workspace / ".prismor" / "policy.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump({
-        "version": "1.0", "settings": settings,
-        "rules": [{"id": r, "mode": mode} for r in
-                  ("model-not-allowed", "spend-budget-exceeded", "spend-budget-unavailable")]}))
+    rules = [{"id": r, "mode": mode} for r in
+             ("model-not-allowed", "spend-budget-exceeded", "spend-budget-unavailable")]
+    if estimate:
+        rules.append({"id": "spend-budget-projected", "enabled": True, "mode": estimate})
+    path.write_text(yaml.safe_dump({"version": "1.0", "settings": settings, "rules": rules}))
 
 
 def decide(workspace, event=None, **kw):
@@ -200,6 +202,43 @@ def test_proxy_llm_request_is_checked_before_upstream(tmp_path):
     assert observe.blocking(observe.evaluate(observe.prompt_event("openai", "claude-opus-4-1", "hi", None))) is None
 
 
+def test_proxy_estimate_checks_remaining_spend_before_forwarding(rig, monkeypatch):
+    from prismor.runtime import pricing
+
+    r = rig()
+    settings = {"spend_budgets": [{"scope": "device", "usd": 1}]}
+    policy(r.ws, settings, estimate="enforce")
+    usage(r.ws, "prior", usd=0.90)
+    monkeypatch.setattr(pricing, "price_for", lambda model, fetch: {
+        "input": 1000, "output": 1000, "cache_read": 0, "cache_write": 0})
+    # Four input characters and two 50-token completions cost $0.101.
+    body = {"model": "m", "messages": [{"content": "abc"}], "max_completion_tokens": 50, "n": 2}
+    status, out, sent = r.post("/v1/chat/completions", {**body, "stream": True},
+                               x_prismor_screening="parallel")
+    assert status == 403 and b"spend-budget-projected" in out and sent is None
+    assert b"$0.101000 estimated, $0.100000 remaining" in out
+    # An exact fit is allowed. Only the three tokens actually used are charged.
+    request = {"model": "m", "input": "abc", "max_output_tokens": 99}
+    reply = {"id": "actual", "usage": {"input_tokens": 1, "output_tokens": 2}}
+    assert r.post("/v1/responses", request, reply)[0] == 200
+    report = budgets.budget_report(settings["spend_budgets"], session_id="", agent="", user="")
+    assert report["used"] == 0.903
+    assert r.post("/v1/responses", request)[0] == 403
+
+
+@pytest.mark.parametrize("estimate", [None, "observe", "enforce"])
+def test_proxy_estimate_is_opt_in(rig, estimate):
+    r = rig()
+    policy(r.ws, {"default_mode": "enforce", "spend_budgets": [{"scope": "session", "usd": 0.01}]},
+           estimate=estimate)
+    body = {"model": "unpriced-model", "messages": [{"role": "user", "content": "hi"}]}
+    status, _, sent = r.post("/v1/messages", {**body, "max_tokens": 1000})
+    assert status == (403 if estimate == "enforce" else 200)
+    assert (sent is None) == (estimate == "enforce")
+    if estimate == "enforce":
+        assert r.post("/v1/chat/completions", body)[0] == 200
+
+
 def test_invalid_settings_report_unavailable_instead_of_silently_passing(tmp_path):
     policy(tmp_path, {"spend_budgets": [{"scope": "team", "usd": 1}]})
     engine = PolicyEngine(workspace=tmp_path)
@@ -240,7 +279,7 @@ def test_default_rules_conform_to_published_schema():
     rules = [r for r in raw["rules"] if r["category"] == "spend_limit"]
     assert {r["id"] for r in rules} == {
         "model-not-allowed", "spend-budget-exceeded", "spend-budget-unavailable",
-        "stream-spend-budget-exceeded",
+        "stream-spend-budget-exceeded", "spend-budget-projected",
     }
     jsonschema.validate({"version": "1.0", "rules": rules, "settings": {
         "models": {"allow": ["claude-*"]},

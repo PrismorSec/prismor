@@ -584,6 +584,9 @@ def _format_spend_finding(finding: Dict[str, Any], report: Dict[str, Any],
         finding["evidence"] = str(report["error"])
     elif event_type == "model_policy":
         finding["evidence"] = f"model {report['model']} {report['reason']}"
+    elif report.get("estimate") is not None:
+        finding["evidence"] = (f"{report['scope']} {report['seat']}: "
+                               f"${report['estimate']:.6f} estimated, ${report['remaining']:.6f} remaining")
     else:
         period = {"hourly": " in the last 60 minutes", "daily": " this day",
                   "weekly": " this week", "monthly": " this month"}.get(report.get("period"), "")
@@ -621,6 +624,7 @@ def evaluate_tool_call(
     mcp_repeat_call: Optional[tuple[str, str, str]] = None,
     mcp_session_tools: Optional[tuple[str, str, set]] = None,
     stream_spend: Optional[Dict[str, Any]] = None,
+    estimate_cost: Optional[Callable[[], Optional[float]]] = None,
     extra_findings: Sequence[Dict[str, Any]] = (),
     mcp_spec: Optional[Any] = None,
     outcome_hint: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
@@ -1076,6 +1080,8 @@ def evaluate_tool_call(
                 _br = _budgets.budget_report(engine.spend_budgets, session_id=session_id,
                                              agent=_agent_name, user=_user)
                 if _br:
+                    if estimate_cost and engine.estimates_spend and _br["remaining"] > 0:
+                        _br["estimate"] = estimate_cost()
                     _gate_reports.append(("spend_budget", _br))
         except Exception as exc:  # never let accounting crash the hook
             _gate_reports.append(("spend_budget", {
