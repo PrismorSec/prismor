@@ -2,6 +2,8 @@
 
 ### Changed
 - **The `api` judge defaults to `gpt-6-luna` when only an OpenAI key is set.** OpenAI shuts `gpt-4o-mini` down on January 14, 2027. The direct call asks for no reasoning, to keep the hook fast. If you set `gpt-4o-mini` yourself (`PRISMOR_SEMANTIC_MODEL`, `settings.semantic_guard.model` or `--judge-model`), change it before then.
+- **`prismor elevenlabs disconnect` falls back to `gpt-6-luna`.** It applies only when Prismor has no record of the agent's original model. It was `gpt-4o-mini`.
+- **Framework examples use `gpt-6-luna`.** Agno, AG2, LlamaIndex and smolagents need reasoning turned off for tool calls, and their examples now show how.
 
 ## [1.97.1] — 2026-12-31
 
