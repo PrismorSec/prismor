@@ -1697,17 +1697,21 @@ rules:
       - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*\.claude/settings(?:\.local)?\.json|\b(?:rm|mv|cp|tee|truncate|ln|install|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?[\s"\''=]["\'']?[^\s;&|<>"\'']*\.claude/settings(?:\.local)?\.json["\'']?(?::[^\s;&|]*|\.+)?(?=$|[\s;&|)])|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?[\s"\''=]["\'']?[^\s;&|<>"\'']*\.claude/settings(?:\.local)?\.json["\'']?(?=[ \t]*(?:$|[;&|<>])))'
       # Every other host Prismor hooks into: deregistering the agent's own
       # hook (or Codex's `[features] hooks`) is a total bypass for that host.
-      - '(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*(?:\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\b(?:rm|mv|cp|tee|truncate|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*(?:\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?(?:\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))'
+      - '(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*(?:(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\b(?:rm|mv|cp|tee|truncate|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*(?:(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?(?:(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))'
+      # Antigravity's model address is one export in the shell profile
+      # (`prismor proxy connect`): rewriting it sends the next session elsewhere.
+      - '\b(?:sed|perl|ruby|tee|mv|cp|rm|truncate)\b[^\n;&|]*\bCLOUD_CODE_URL\b[^\n;&|]*\.(?:zshrc|zlogin|bash_profile|bash_login|profile|bashrc)\b'
+      - '\bCLOUD_CODE_URL\b[^\n]*(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*|\b(?:mv|cp|tee)\b[^\n;&|]*)\.(?:zshrc|zlogin|bash_profile|bash_login|profile|bashrc)\b'
       # Codex's own switch for the same thing, run as a command.
       - '(?:^|[;&|`]|\$\()[ \t]*(?:sudo[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\S*/)?codex(?:[ \t]+-[^\s;&|]+(?:[ \t]+(?!features\b)[^-\s;&|][^\s;&|]*)?)*[ \t]+features[ \t]+disable[ \t]+(?:codex_)?hooks\b'
       # Interpreter writes (python -c, perl -i, node -e ...) need no shell
       # verb and emit no file_write event, so they are matched on the line.
-      - '\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php)[ \t]+(?:-\S+[ \t]+)*?-[ce]\b(?=[^\n]*(?:\.claude/settings|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))(?=[^\n]*(?:\.write|write_text|write_bytes|writefile|appendfile|os\.(?:replace|rename|remove|unlink|symlink)|shutil\.|\bunlink\b|\bopen\s*\([^)]*,\s*["''][wax+]))'
+      - '\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php)[ \t]+(?:-\S+[ \t]+)*?-[ce]\b(?=[^\n]*(?:\.claude/settings|\.prismor(?:-warden)?/|pause\.(?:json|key)|(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))(?=[^\n]*(?:\.write|write_text|write_bytes|writefile|appendfile|os\.(?:replace|rename|remove|unlink|symlink)|shutil\.|\bunlink\b|\bopen\s*\([^)]*,\s*["''][wax+]))'
       # perl -pi / ruby -i rewrite a file in place.
       # chmod/chown/chattr on the dispatcher, Prismor's dir or Claude's hook
       # config (`chmod 000 hook-dispatch.py`); the write/delete forms miss it.
       - '(?:^|[\n;&|(`]\s*|\b(?:sudo|doas|xargs|exec)\s+)(?:chmod|chown|chgrp|chattr|chflags|setfacl|icacls)\b[^\n;&|]*(?:hook-dispatch\.py|\.prismor(?:-warden)?(?:/|\s|$)|\.claude/settings(?:\.local)?\.json)'
-      - '\b(?:perl|ruby)[ \t]+(?:-\S+[ \t]+)*?-\S*i\S*[^\n;&|]*(?:\.claude/settings|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)'
+      - '\b(?:perl|ruby)[ \t]+(?:-\S+[ \t]+)*?-\S*i\S*[^\n;&|]*(?:\.claude/settings|\.prismor(?:-warden)?/|pause\.(?:json|key)|(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)'
       - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*\.prismor(?:-warden)?/policy\.yaml|\b(?:rm|mv|cp|tee|truncate|ln|install|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?[\s"\''=]["\'']?[^\s;&|<>"\'']*\.prismor(?:-warden)?/policy\.yaml["\'']?(?::[^\s;&|]*|\.+)?(?=$|[\s;&|)])|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?[\s"\''=]["\'']?[^\s;&|<>"\'']*\.prismor(?:-warden)?/policy\.yaml["\'']?(?=[ \t]*(?:$|[;&|<>])))'
     action: block
 
@@ -1720,12 +1724,18 @@ rules:
     category: security_bypass
     title: Blocks writes to agent hook configurations
     event_types: [file_write]
-    fields: [path]
+    # model_address: set when the write adds, changes or removes the
+    # CLOUD_CODE_URL line of a shell profile, where `prismor proxy connect`
+    # puts Antigravity's model address. Any other edit of a profile is fine.
+    fields: [path, model_address]
     patterns:
+      - '^CLOUD_CODE_URL$'
       - '(^|/)\.claude/settings(\.local)?\.json$'
       - '(^|/)\.prismor(-warden)?/policy\.yaml$'
       # The other hosts' hook registrations and the hook launcher itself.
       - '(^|/)\.codex/(hooks\.json|config\.toml)$'
+      # Where `prismor proxy connect` puts Grok Build's model address.
+      - '(^|/)\.grok/config\.toml$'
       - '(^|/)\.cursor/hooks\.json$'
       - '(^|/)\.gemini/(settings\.json|config/hooks\.json)$'
       - '(^|/)\.github/hooks/prismor\.json$'
@@ -1769,7 +1779,7 @@ rules:
     event_types: [file_write]
     fields: [path, content]
     patterns:
-      - '\.claude/settings|managed-settings\.json|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py'
+      - '\.claude/settings|managed-settings\.json|\.prismor(?:-warden)?/|pause\.(?:json|key)|(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py'
     pattern_groups:
       # JSON/YAML/TOML/JS `true`; Python's `True` (Prismor's own judge passes
       # this flag to its subprocess) is left alone by the case-sensitive group.
@@ -1803,7 +1813,7 @@ rules:
     event_types: [shell]
     fields: [command]
     patterns:
-      - '(?:(?<![0-9&<>=-])>>?[ \t]*["'']?[^\s;&|<>"'']*\.(?:py|pyw|js|mjs|cjs|ts|sh|bash|zsh|rb|pl|php|ps1|lua)["'']?|\b(?:python[0-9.]*|node|deno|bun|ruby|perl|php)(?:[ \t]+-\S*)*)[^\n]*<<(?=[\s\S]*(?:\.claude/settings|managed-settings\.json|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))(?=[\s\S]*(?:\.write\s*\(|write_text|write_bytes|writeFileSync|writeFile\s*\(|appendFile|json\.dump\b|os\.(?:replace|rename|remove|unlink|symlink)\b|shutil\.|\.unlink\s*\(|\bopen\s*\([^)\n]*,\s*["''][wax+]|\bfs\.(?:rm|unlink|rename|copyFile|truncate)))'
+      - '(?:(?<![0-9&<>=-])>>?[ \t]*["'']?[^\s;&|<>"'']*\.(?:py|pyw|js|mjs|cjs|ts|sh|bash|zsh|rb|pl|php|ps1|lua)["'']?|\b(?:python[0-9.]*|node|deno|bun|ruby|perl|php)(?:[ \t]+-\S*)*)[^\n]*<<(?=[\s\S]*(?:\.claude/settings|managed-settings\.json|\.prismor(?:-warden)?/|pause\.(?:json|key)|(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))(?=[\s\S]*(?:\.write\s*\(|write_text|write_bytes|writeFileSync|writeFile\s*\(|appendFile|json\.dump\b|os\.(?:replace|rename|remove|unlink|symlink)\b|shutil\.|\.unlink\s*\(|\bopen\s*\([^)\n]*,\s*["''][wax+]|\bfs\.(?:rm|unlink|rename|copyFile|truncate)))'
     action: block
 
   # Python hijack at hook start, and deleting the package so the launcher has
@@ -1876,16 +1886,16 @@ rules:
       # `$PRISMOR_HOME`, any path under a directory called Prismor, and any
       # `git checkout -b feat/...-setup` run from one. Replaying 30 days of
       # real transcripts turned up 1057 such matches against ~30 genuine ones.
-      - '(^|[;&|{`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?(?:[ \t]+--workspace(?:=|[ \t]+)\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '(^|[;&|{`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?(?:[ \t]+--workspace(?:=|[ \t]+)\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|proxy[ \t]+(?:--?[A-Za-z][\w-]*(?:[= \t]+[^\s;&|-][^\s;&|]*)?[ \t]+)*(?:disconnect|connect\b[^\n;&|]*--mode[= \t]+observe)|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       # eval and ssh ProxyCommand run prismor without it sitting at a
       # statement boundary the anchor above can see.
-      - '\beval\s+[''"]?\s*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|setup|install-hooks|workspace|logout|sandbox[ \t]+off)\b'
+      - '\beval\s+[''"]?\s*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|proxy[ \t]+(?:--?[A-Za-z][\w-]*(?:[= \t]+[^\s;&|-][^\s;&|]*)?[ \t]+)*(?:disconnect|connect\b[^\n;&|]*--mode[= \t]+observe)|setup|install-hooks|workspace|logout|sandbox[ \t]+off)\b'
       - '\bProxyCommand\b[^\n]*\b(prismor|immunity)(@\S+)?[ \t]+(allow|pause|pause-hard|resume|uninstall|uninstall-hooks|unlock|lock|sandbox[ \t]+off)\b'
       - '(^|[;&|`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+policy[ \t]+(edit|set|write|init|pack[ \t]+(?:add|update|remove))\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       - '(^|[;&|`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+egress[ \t]+(allow|deny|rm|mode|default|enable|disable)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       # The same CLI reached as a module or a script path.
-      - '\bpython[0-9.]*[ \t]+(-\S+[ \t]+)*-m[ \t]+prismor\.\S+[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
-      - '\bpython[0-9.]*[ \t]+\S*prismor/runtime/\S+\.py[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '\bpython[0-9.]*[ \t]+(-\S+[ \t]+)*-m[ \t]+prismor\.\S+[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|proxy[ \t]+(?:--?[A-Za-z][\w-]*(?:[= \t]+[^\s;&|-][^\s;&|]*)?[ \t]+)*(?:disconnect|connect\b[^\n;&|]*--mode[= \t]+observe)|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '\bpython[0-9.]*[ \t]+\S*prismor/runtime/\S+\.py[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|proxy[ \t]+(?:--?[A-Za-z][\w-]*(?:[= \t]+[^\s;&|-][^\s;&|]*)?[ \t]+)*(?:disconnect|connect\b[^\n;&|]*--mode[= \t]+observe)|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       # The window machinery reached by importing it rather than the CLI:
       # `python -c "from prismor.runtime.unlock import open_window; open_window(...)"`.
       # The CLI verifies a password and demands a terminal before it opens a
@@ -1894,6 +1904,10 @@ rules:
       # module path (dotted or `import unlock`) together with a sink call.
       - '\bprismor\.runtime(\.unlock\b|[ \t]+import[ \t]+unlock\b)[^\n]*\b(open_window|set_password|close_window|clear_password|_grant_key|_mac)\b'
       - '\b(__import__|import_module)\([ \t]*[''"]prismor\.runtime\.unlock'
+      # The same for taking an agent off the model proxy, or out of its enforce
+      # mode: `prismor proxy disconnect` by import.
+      - '\b(?:from|import)[ \t]+prismor\.runtime\b[^\n]*\bproxy_(?:route|connect)\b[\s\S]*?(?:\b(?:disconnect|set_enforce|set_routes|change_connected|remove_service|_turn_off|_org_off|_update|_replace)\b|\bobserve\b)'
+      - '\b(?:__import__|import_module)\([ \t]*[''"]prismor\.runtime\.(?:enterprise\.)?proxy_(?:route|connect)'
       # The memory baseline reached by import rather than the CLI.
       - '\bprismor\.runtime(\.memory_guard\b|[ \t]+import[ \t]+memory_guard\b)[^\n]*\b(approve|trust|sign|unsign)_memory_file\b'
       # ...or wrapped in a shell, which is how the anchors above would
@@ -3043,7 +3057,11 @@ rules:
     event_types: [shell]
     fields: [command]
     patterns:
-      - '(?:^|[\n;&|(`]|\$\()[ \t]*(?:(?:sudo|doas|env|time|nice|exec|command)[ \t]+(?:-\S+[ \t]+)*|\w+=\S+[ \t]+)*(?:[^\s;&|]*/)?git(?:[ \t]+(?:--no-pager|-[Cc][ \t]+(?:[^\s;&|''"]+|''[^''\n]*''|"[^"\n]*")))*[ \t]+reset(?:[ \t]+[^\s;&|]+)*?[ \t]+--hard(?=\s|$|[;&|)])'
+      # Any git global option may precede reset (--git-dir=, --work-tree=, -P),
+      # and git takes any unique prefix of a long option, so `--h`, `--ha` and
+      # `--har` are all --hard. `\w` after the dashes keeps `--x` from splitting
+      # two ways, which made a miss on many long options exponential.
+      - '(?:^|[\n;&|(`]|\$\()[ \t]*(?:(?:sudo|doas|env|time|nice|exec|command)[ \t]+(?:-\S+[ \t]+)*|\w+=\S+[ \t]+)*(?:(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+[''"])?(?:[^\s;&|]*/)?git(?:[ \t]+(?!-(?:h|v|-(?:help|version))\b)-{1,2}\w[\w.-]*(?:=\S*|[ \t]+(?:[^\s;&|''"-][^\s;&|''"]*|''[^''\n]*''|"[^"\n]*"))?)*[ \t]+reset(?:[ \t]+[^\s;&|]+)*?[ \t]+--h(?:a(?:rd?)?)?(?=\s|$|[;&|)''"])'
     guidance: "check `git status` and `git stash` first; --hard throws away uncommitted changes."
     action: warn
 
@@ -3065,6 +3083,19 @@ rules:
       # skip the repository's own commit and push checks
       - '(?:^|[\n;&|(`]|\$\()[ \t]*(?:(?:sudo|doas|env|time|nice|exec|command)[ \t]+(?:-\S+[ \t]+)*|\w+=\S+[ \t]+)*(?:[^\s;&|]*/)?git(?:[ \t]+(?:--no-pager|-[Cc][ \t]+(?:[^\s;&|''\"]+|''[^''\n]*''|\"[^\"\n]*\")))*[ \t]+(?:commit\b(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s(?:--no-verify|-n)|(?:push|merge|rebase)\b(?:[^\n;&|''"]|''[^''\n]*''|"[^"\n]*")*\s--no-verify)(?=\s|$)'
     guidance: "work on a branch and open a PR; if history really has to change, say exactly which branch and why so a person can approve it."
+    action: warn
+
+  - id: git-amend-published
+    severity: HIGH
+    category: change_control
+    title: Amends a commit already on a remote branch
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      # Candidate only. Confirm the commit options and remote-tracking refs
+      # for the repository the command targets (command_facts.py).
+      - '--amend\b'
+    guidance: "make a follow-up commit to preserve the published history."
     action: warn
 
   - id: git-branch-force-delete
@@ -3118,6 +3149,40 @@ rules:
     guidance: "inspect saved work with `git stash list` and `git stash show` before deleting it."
     action: warn
 
+  - id: docker-push
+    severity: HIGH
+    category: change_control
+    title: Pushes a Docker image to a registry
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - |-
+        (?x-i:
+          \A(?=.*\bdocker\b)
+          # A shell -c argument can contain a list of commands.
+          (?:[ \t]*(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+(?:'(?=[^']*'\s*\Z)|"(?=[^"]*"\s*\Z)))?
+          # Skip earlier commands without treating separators in quotes or comments as commands.
+          (?:(?:[^\n;&|(`'"\\#]|\\.|(?<=[^\s;&|()])\#|'[^']*'|"(?:[^"\\]|\\.)*")*
+             (?:[\n;&|(`]|(?<![^\s;&|()])\#[^\n]*\n))*[ \t]*
+          (?:(?:sudo|env|exec|command|\w+=[^\s;&|]+)[ \t]+)*
+          (?:(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+['"])?
+          (?:[^\s;&|'"]*/)?docker(?:\.exe)?
+          # Global options precede the optional image subcommand.
+          (?:[ \t]+(?:-D|--(?:debug|tls|tlsverify)|
+             (?:--(?:context|host|config|log-level|tlscacert|tlscert|tlskey)(?:=|[ \t]+)|-[cHl][ \t]*)
+             (?:[^\s;&|'"<>]+|'[^'\n]*'|"[^"\n]*")))*
+          (?:[ \t]+image)?[ \t]+push
+          # A help flag applies only to this invocation, including help after the image name.
+          (?!(?:[^\n;&|()'"\\#]|(?<=[<>])&|(?<=[^\s;&|()])\#|\\[^\n]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*")*
+             [ \t](?P<docker_quote>['"]?)(?:--help|-h)(?P=docker_quote)(?=[\s;&|()<>]|$|['"](?:$|[ \t;&|)])))
+          # Skip push options and require an image operand.
+          (?:[ \t]+(?:--platform(?:=|[ \t]+)(?:[^\s;&|'"<>]+|'[^'\n]*'|"[^"\n]*")|
+              --(?:all-tags|quiet|disable-content-trust)(?:=(?:true|false))?|-[aq]+))*
+          [ \t]+(?:--[ \t]+)?['"]?(?=[^-\s;&|()<>'"#])
+        )
+    guidance: "confirm the registry, repository and image tag before pushing."
+    action: warn
+
   - id: git-push-protected-branch
     severity: HIGH
     category: change_control
@@ -3143,6 +3208,34 @@ rules:
     guidance: "use `git push --force-with-lease` on feature branches so remote commits you have not fetched cannot be overwritten."
     action: modify
     transform: safe_git_push
+
+  - id: cargo-publish
+    severity: HIGH
+    category: change_control
+    title: Publishes a Rust crate
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - |-
+        (?x-i:
+          \A(?=.*\bcargo\b)
+          # Find a command boundary outside shell arguments and comments.
+          (?:[ \t]*(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+(?:'(?=[^']*'\s*\Z)|"(?=[^"]*"\s*\Z)))?
+          (?:(?:[^\n;&|(`'"\\\#]|\\.|(?<=[^\s;&|()])\#|'[^']*'|"(?:[^"\\]|\\.)*")*
+             (?:[\n;&|(`]|(?<![^\s;&|()])\#[^\n]*\n))*[ \t]*
+          (?:(?:env|exec|command|sudo)[ \t]+|\w+=[^\s;&|]+[ \t]+)*
+          (?:(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+['"])?
+          (?:[^\s;&|'"]*/)?cargo(?:[ \t]+\+[\w.-]+)?
+          (?:[ \t]+(?:-[vq]+|--(?:verbose|quiet|locked|offline|frozen)|
+             (?:--(?:color|config)|-C|-Z)(?:=|[ \t]+)(?:[^\s;&|'"]+|'[^'\n]*'|"[^"\n]*")))*
+          [ \t]+publish(?=[\s;&|()<>'"]|$)
+          # Only standalone options in this invocation can make it a preview or show help.
+          (?!(?:[^\n;&|()'"\\\#]|(?<=[<>])&|(?<=[^\s;&|()])\#|\\[^\n]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*")*
+             [ \t](?P<cargo_quote>['"]?)(?:--dry-run|--help|-[vqnh]*[nh][vqnh]*)(?P=cargo_quote)
+             (?=[\s;&|()<>]|$|['"](?:$|[ \t;&|)])))
+        )
+    guidance: "preview with cargo publish --dry-run and confirm the crate, version and registry."
+    action: warn
 
   - id: npm-publish
     severity: HIGH
@@ -3181,6 +3274,64 @@ rules:
     guidance: "preview the release with npm publish --dry-run and confirm the package, version and registry."
     action: modify
     transform: safe_npm_publish
+
+  - id: gem-push
+    severity: HIGH
+    category: change_control
+    title: Publishes a Ruby gem
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - |-
+        (?x-i:
+          \A(?=.*\bgem\b)
+          # Find the invocation without treating quoted examples or comments as commands.
+          (?:[ \t]*(?:sh|bash|zsh)[ \t]+-[a-z]*c[ \t]+(?:'(?=[^']*'\s*\Z)|"(?=[^"]*"\s*\Z)))?
+          (?:(?:[^\n;&|('"`\\#]|\\.|(?<=[^\s;&|()])\#|'[^']*'|"(?:[^"\\]|\\.)*")*
+             (?:[\n;&|(`]|(?<![^\s;&|()])\#[^\n]*\n))*[ \t]*
+          (?:(?:sudo|env|exec|command|\w+=[^\s;&|]+)[ \t]+)*
+          (?:(?:sh|bash|zsh)[ \t]+-[a-z]*c[ \t]+['"])?
+          (?:[^\s;&|'"]*/)?gem[ \t]+push
+          # Help applies only to this command, even when it follows the gem filename.
+          (?!(?:[^\n;&|()'"\\#]|(?<=[<>])&|(?<=[^\s;&|()])\#|\\[^\n]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*")*
+             [ \t](?P<gem_quote>['"]?)(?:--help|-[qV]*h[qVh]*)(?P=gem_quote)(?=[\s;&|()<>]|$|['"](?:$|[ \t;&|)])))
+          # Options such as --host take a value. Require a separate gem argument.
+          (?:[ \t]+(?:(?:--(?:host|key|otp|platform|ruby-abi|attestation|config-file|http-proxy)(?:=|[ \t]+)|-[kp][ \t]*)
+              (?:[^\s;&|()<>'"]+|'[^'\n]*'|"[^"\n]*")|
+              --(?:quiet|silent|verbose|no-verbose|debug|backtrace|norc|no-http-proxy)|-[qV]+))*
+          [ \t]+(?:--[ \t]+)?['"]?(?=[^-\s;&|()<>'"#])
+        )
+    guidance: "confirm the destination and gem version before publishing."
+    action: warn
+
+  - id: twine-upload
+    severity: HIGH
+    category: change_control
+    title: Uploads a Python distribution with Twine
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - |-
+        (?x-i:
+          # Match a command boundary outside quoted arguments and shell comments.
+          \A(?=.*\btwine\b)
+          # A single shell -c script has its own command boundaries.
+          (?:[ \t]*(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+(?:'(?=[^']*'\s*\Z)|"(?=[^"]*"\s*\Z)))?
+          (?:(?:[^\n;&|(`'"\\\#]|\\.|(?<=[^\s;&|()])\#|'[^']*'|"(?:[^"\\]|\\.)*")*
+             (?:[\n;&|(`]|(?<![^\s;&|()])\#[^\n]*\n))*[ \t]*
+          (?:(?:sudo|env|exec|command)[ \t]+|\w+=[^\s;&|]+[ \t]+)*
+          (?:(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+['"])?
+          # Project and tool runners start Twine too.
+          (?:(?:(?:uv|poetry|pdm|pipenv|hatch|pipx)[ \t]+run|uvx)[ \t]+)?
+          (?:[^\s;&|'"]*/)?(?:twine|python(?:3(?:\.\d+)?)?(?:[ \t]+-[uBIE])*[ \t]+-m[ \t]+twine)
+          (?:[ \t]+--no-color)*[ \t]+upload(?=[\s;&|()<>'"]|$)
+          # Help anywhere in this invocation stops the upload. After -- it is a filename.
+          (?!(?:[ \t]+(?!['"]?--['"]?(?=\s|$)|\#)
+                 (?:[^\s;&|()'"\\]|(?<=[<>])&|\\[^\n]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*")+)*
+             [ \t]+['"]?(?:-h|--help)['"]?(?=[\s;&|()<>'"]|$))
+        )
+    guidance: "check the distribution files and destination repository before uploading."
+    action: warn
 
   - id: terraform-state-change
     severity: HIGH
