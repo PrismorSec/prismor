@@ -92,6 +92,16 @@ HITS = {
         "npm publish --dry-run=false",
         "npm publish # --help", "npm publish -- --dry-run",
     ],
+    "twine-upload": [
+        "twine upload dist/*",
+        "uv run twine upload dist/*", "uvx twine upload dist/*", "poetry run twine upload dist/*",
+        "uv run python -m twine upload dist/*", "python -u -m twine upload dist/*",
+        ".venv/bin/python3 -m twine upload --repository testpypi dist/*.whl",
+        "python -m twine check dist/* && python -m twine upload dist/*",
+        "twine upload --help && twine upload dist/*",
+        "sh -c 'twine check dist/* && twine upload dist/*'",
+        "twine upload dist/* # --help",
+    ],
     "terraform-state-change": [
         "terraform apply -auto-approve",
         "terraform -chdir=infra destroy",
@@ -224,6 +234,13 @@ MISSES = {
         "npm pack # release later; npm publish",
         "npm publish --dry-run && npm pack", 'echo "npm publish"',
     ],
+    "twine-upload": [
+        "twine check dist/*", "python -m twine check dist/*",
+        "uv run twine check dist/*", "uv add twine", "uvx twine upload --help",
+        "twine --help", "twine upload dist/* --help", "python -m twine upload -h",
+        'echo "twine upload dist/*"', "git commit -m 'release: build && twine upload dist/*'",
+        "printf '%s' 'example:\ntwine upload dist/*\n'",
+    ],
     "terraform-state-change": [
         "terraform plan -destroy",
         "terraform init",
@@ -312,6 +329,7 @@ class ChangeControlRules(unittest.TestCase):
     ("git-stash-delete", "git stash clear", "git stash list"),
     ("docker-push", "sh -c 'docker push --help && docker image push org/app:v1'", "docker push --help"),
     ("git-branch-force-delete", "git branch -D topic", "git branch -d topic"),
+    ("twine-upload", "python -m twine upload dist/*", "python -m twine check dist/*"),
 ])
 def test_change_control_approval_is_opt_in(tmp_path, rule, command, safe_command):
     from prismor.runtime.runtime import evaluate_tool_call

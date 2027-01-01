@@ -195,6 +195,7 @@ _SHELL_SYNTAX_RULE_IDS = frozenset({
     "git-reset-hard",
     "git-stash-delete",
     "npm-publish",
+    "twine-upload",
     "gem-push",
     "pkg-install-from-url",
     "secret-exfiltration",
