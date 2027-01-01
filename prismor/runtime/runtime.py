@@ -1341,16 +1341,16 @@ def evaluate_tool_call(
                     _otn = _d.get("tool")
                     if not tag_matches(_otn, _otags):
                         continue
-                    _scope = _d.get("scope") or "org"
+                    _deny_scope = _d.get("scope") or "org"
                     _sid = _d.get("scopeId")
                     _hit = (
-                        _scope in ("org", "device")
-                        or (_scope == "agent" and _sid in (_agent_name, _parent_agent))
-                        or (_scope == "session" and _sid == session_id)
+                        _deny_scope in ("org", "device")
+                        or (_deny_scope == "agent" and _sid in (_agent_name, _parent_agent))
+                        or (_deny_scope == "session" and _sid == session_id)
                     )
                     if _hit:
                         _layer = "local" if _d.get("local") else "org"
-                        _label = _layer if _scope == "org" else f"{_layer} {_scope}"
+                        _label = _layer if _deny_scope == "org" else f"{_layer} {_deny_scope}"
                         if _d.get("action") == "step_up":
                             findings.append(make_agent_tool_step_up_finding(
                                 _agent_name, _otn, session_id,
@@ -1679,10 +1679,12 @@ def evaluate_tool_call(
         if blocking is not None:
             if (record and rate_accounting
                     and _is_breaker_countable_denial(blocking, pause_state=pause_state)):
-                ratelimit.record_denial(
+                _brec = ratelimit.record_denial(
                     workspace, _scope, str(blocking.get("ruleId") or ""),
                     _breaker_cfg, call_key=_breaker_call_key,
                 )
+                if _brec.get("error"):
+                    sys.stderr.write(f"[prismor] denial breaker not counting: {_brec['error']}\n")
             # Keep the triggering call's original blocking finding untouched
             # (never downgrade a hard block to step_up); enforce denial-breaker
             # starting on the next call.
@@ -1694,6 +1696,8 @@ def evaluate_tool_call(
                 record_held=(not _breaker_read_only and _breaker_cfg.get("action") == "step_up"),
                 read_only=_breaker_read_only,
             )
+            if _bstate.get("error"):
+                sys.stderr.write(f"[prismor] denial breaker not checked: {_bstate['error']}\n")
             if _bstate.get("tripped"):
                 _b_action = str(_breaker_cfg.get("action") or "step_up")
                 _b_rules = _bstate.get("last_rules") or []

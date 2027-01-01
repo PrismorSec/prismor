@@ -347,6 +347,9 @@ policy.
 
 ### How it resets
 
+With `action: block` there is nothing to approve: the session stays stopped
+until you start a new one, or 24 hours pass without another counted denial.
+
 Approving a `denial-breaker` prompt resets both `consecutive` and `total` to
 `0` and clears the tripped state:
 

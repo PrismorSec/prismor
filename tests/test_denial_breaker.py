@@ -1556,3 +1556,20 @@ def test_enterprise_await_step_up_denied_timeout_and_revoked_stay_tripped(
     assert out_rev.approved is False
     assert out_rev.status == "revoked_after_approval"
     assert _breaker_state(tmp_path, "ent-fail")["tripped"] is True
+
+
+def test_org_tool_denies_count_against_the_session_not_the_deny_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    _write_policy(tmp_path, denial_breaker={"enabled": True, "consecutive": 2})
+    real_init = PolicyEngine.__init__
+
+    def init(self, *a, **kw):
+        real_init(self, *a, **kw)
+        self.tool_denies = [{"id": "t1", "tool": "Bash", "action": "deny", "scope": "org"}]
+
+    monkeypatch.setattr(PolicyEngine, "__init__", init)
+    for i in range(2):
+        assert _eval(tmp_path, session_id="sess-a", tool_use_id=f"t{i}").allow is False
+    assert _breaker_state(tmp_path, "sess-a")["tripped"] is True
+    assert _breaker_state(tmp_path, "org")["total"] == 0
