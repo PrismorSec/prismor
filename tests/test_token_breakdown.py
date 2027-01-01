@@ -129,7 +129,7 @@ def test_backfill_session_does_not_stamp_on_transient_sqlite_error(home, monkeyp
     )
 
     # Clear cached scan stamps for isolation and shrink SQLite lock timeout for fast test.
-    tu._scan_state.update({"path": None, "stamps": {}, "dirty": False})
+    tu._scan_state.update({"path": None, "stamps": {}, "new": {}})
     db_path = store.initialize_database(ws)
     real_connect = sqlite3.connect
     monkeypatch.setattr(

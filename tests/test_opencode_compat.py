@@ -651,6 +651,11 @@ class TestPluginLoadWarning(unittest.TestCase):
         script = self.bin / "opencode"
         script.write_text(
             "#!/bin/sh\n"
+            # Online, 1.x waits on an npm install that takes gigabytes.
+            "if [ \"$1\" = debug ]; then\n"
+            "  [ \"$npm_config_offline\" = true ] && [ -d \"$npm_config_cache\" ] || exit 3\n"
+            "  [ -z \"$(ls -A \"$npm_config_cache\")\" ] || exit 3\n"
+            "fi\n"
             f"if [ \"$2\" = config ]; then printf '%s\\n' '{config}'; exit 0; fi\n"
             f"printf '%s\\n' '{stderr}' >&2\n")
         script.chmod(0o755)

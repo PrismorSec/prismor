@@ -66,6 +66,7 @@ run against real transcripts.
 | Copilot CLI | `$COPILOT_HOME/session-state/*/events.jsonl` | Verified: 15 sessions |
 | Gemini CLI | `~/.gemini/tmp/*/chats/session-*.jsonl` (under `$GEMINI_CLI_HOME` when set) | Verified against a real Gemini CLI 0.72.0 session with a file read and a shell command. MCP calls and file edits were not in it |
 | Hermes | `$HERMES_HOME/sessions/**/*.jsonl` | **Unverified** — contract-tested only; no Hermes transcripts were available |
+| OpenCode | `$XDG_DATA_HOME/opencode/opencode.db` (default `~/.local/share/opencode/opencode.db`), opened read-only | Verified against a real OpenCode 1.x store |
 | Everything else | — | Not yet implemented; see below |
 
 Run with `--strict` to exit non-zero when a non-empty transcript produces zero

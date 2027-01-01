@@ -14,7 +14,9 @@ registers itself the first time it runs in a project Prismor protects. See
 ## Allow / warn / block
 
 The three basic outcomes of a check. **Allow** means the action runs.
-**Warn** means it runs, but a finding is recorded so you can see it. **Block**
+**Warn** means it
+runs, but a finding is recorded so you can see it, and the agent is told about
+serious ones. **Block**
 means it is stopped before it runs, and the agent is told why. A rule only
 blocks in enforce mode. See [Rule actions](prismor-runtime.md#rule-actions).
 
@@ -85,8 +87,8 @@ can also list the servers you allow: see [Allowed MCP servers](mcp-allowlist.md)
 
 ## Mode
 
-A named security setup that sets many options at once. Prismor ships three:
-`dev-safe`, `trusted-workspace` and `regulated-airgap`. "Mode" is also used for
+A named security setup that sets many options at once. Prismor ships four: `dev-safe`, `trusted-workspace`, `regulated-airgap` and
+`guarded`. "Mode" is also used for
 the simpler choice between observe and enforce. See [Modes](modes.md).
 
 ## Observe mode
@@ -112,8 +114,9 @@ value. See [PII detection](pii.md).
 ## Pinned rule
 
 A rule shown with a lock on the **Policy Control** page. It belongs to
-Prismor's core safety floor or its self-protection rules, so you cannot turn
-it off for a project. See [Making exceptions](cli-reference.md#making-exceptions).
+Prismor's core safety floor or its self-protection rules, so a policy file cannot turn it off. You can switch a floor rule off on that
+page with your unlock password. Self-protection rules always stay on, and an
+org-managed project keeps the whole floor. See [Making exceptions](cli-reference.md#making-exceptions).
 
 ## Plugin
 

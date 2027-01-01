@@ -138,11 +138,12 @@ def _call_text(event: Optional[Dict[str, Any]], engine: Any = None) -> Dict[str,
     if not isinstance(event, dict):
         return {}
     try:
-        from prismor.runtime.cloaking.patterns import all_patterns
+        from prismor.runtime.cloaking.patterns import all_patterns, mask_private_keys
         from prismor.runtime.enterprise import remote_policy
         from prismor.runtime.enterprise.telemetry import _compile_scrubbers, scrub
-        from prismor.runtime.redaction import redact_text
+        from prismor.runtime.redaction import mask_pii, redact_text
 
+        workspace = getattr(engine, "workspace", None)
         out: Dict[str, str] = {}
         if remote_policy.current_full_capture():
             meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
@@ -161,7 +162,8 @@ def _call_text(event: Optional[Dict[str, Any]], engine: Any = None) -> Dict[str,
             if isinstance(logged, dict) and isinstance(logged.get("arguments"), str):
                 out["arguments"] = logged["arguments"]
         scrubbers = _compile_scrubbers(all_patterns()) if out else []
-        return {k: scrub(redact_text(v, engine=engine)[0], scrubbers) for k, v in out.items()}
+        return {k: scrub(redact_text(mask_pii(mask_private_keys(v), workspace), engine=engine)[0], scrubbers)
+                for k, v in out.items()}
     except Exception:
         return {}
 
@@ -280,6 +282,7 @@ def _audit_outcome(
     approver: Optional[Dict[str, Any]] = None,
     resource: Optional[Dict[str, Any]] = None,
     rules: Optional[list] = None,
+    subject: Any = None,
 ) -> None:
     """Record the human-approval outcome on the signed audit trail.
 
@@ -302,6 +305,7 @@ def _audit_outcome(
                 approver=approver,
                 resource=resource,
                 rules=rules,
+                subject=subject,
             )
     except Exception:
         pass
@@ -417,7 +421,8 @@ def enqueue_step_up(
         and _decision_mode(created) != "redacted"
     status = "approved" if approved else "queued" if approval_id else "request_failed"
     try:
-        _audit_outcome(body, status=status, approval_id=approval_id, agent=agent, session_id=session_id)
+        _audit_outcome(body, status=status, approval_id=approval_id, agent=agent, session_id=session_id,
+                       subject=getattr(decision, "subject", None))
     except Exception:
         pass
     return ApprovalOutcome(approved, approval_id=approval_id, status=status)
@@ -526,7 +531,7 @@ def await_step_up(
             {**body, "reason": reason} if reason else body,
             status=status, approval_id=approval_id,
             agent=agent, session_id=session_id, approver=approver,
-            resource=resource, rules=rules,
+            resource=resource, rules=rules, subject=getattr(decision, "subject", None),
         )
 
     poll_timeout = min(10.0, _poll_interval() + 5.0)

@@ -334,7 +334,10 @@ def set_agent_everywhere(name: str, workspace: Path, **fields: Any) -> AgentCont
     would keep an agent stopped after the switch said Watch.
     """
     upsert_agent(name, workspace, path=_global_agents_path(), **fields)
-    project = _load_yaml(workspace / ".prismor" / _PROJECT_AGENTS_FILE) or {}
+    project_path = workspace / ".prismor" / _PROJECT_AGENTS_FILE
+    if project_path.resolve() == _global_agents_path().resolve():  # started in the home folder
+        return resolve_agent_control(name, workspace)
+    project = _load_yaml(project_path) or {}
     own = (project.get("agents") or {}).get(name) or {}
     if any(k in own for k in fields):
         upsert_agent(name, workspace, **{k: None for k in fields if k in own})
@@ -549,8 +552,11 @@ def make_disabled_finding(
             f"then: prismor agents set {name} --enabled"
         )
     else:
-        evidence = f"agent '{name}' is disabled in .prismor/agents.yaml"
-        remediation = f"Re-enable via dashboard or: prismor agents set {name} --enabled"
+        evidence = f"agent '{name}' is switched off on this computer or in this project (agents.yaml)"
+        remediation = (
+            f"Switch it back on from the dashboard's Agents page. If only this project "
+            f"stops it: prismor agents set {name} --enabled"
+        )
     return {
         "id": f"{session_id}:agent-disabled:{name}",
         "ruleId": "agent-disabled",

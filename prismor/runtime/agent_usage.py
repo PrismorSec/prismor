@@ -1,5 +1,5 @@
-"""Token usage from agents whose hooks carry no usage: Copilot CLI, Gemini CLI
-and OpenCode. Each writes per-call token counts to its own local files; this
+"""Token usage from agents whose hooks carry no usage: Copilot CLI, Gemini CLI,
+OpenCode and Antigravity. Each writes per-call token counts to its own local files; this
 reads them into ``token_usage`` beside the Claude Code and Codex turns, so
 ``prismor tokens``, the dashboard and session costs cover them too.
 
@@ -12,6 +12,8 @@ Where each agent keeps usage (env var first, then the default):
   ``messages[]`` of ``type: gemini`` with a ``tokens`` object.
 - OpenCode: ``$OPENCODE_DATA_DIR`` or ``$XDG_DATA_HOME/opencode``,
   ``opencode*.db``: the ``message`` table (v1) and ``session_message`` (v2).
+- Antigravity: ``~/.gemini/antigravity*/brain/<id>/.system_generated/logs/transcript_full.jsonl``,
+  counts on each ``PLANNER_RESPONSE`` row.
 
 Files are read again only when their size or mtime changed since the last
 import (stamps in ``$PRISMOR_HOME/agent-usage-stamps.json``), so calling
@@ -232,10 +234,42 @@ def read_opencode(path: Path) -> Iterator[Batch]:
 
 # ── import ───────────────────────────────────────────────────────────────
 
+# ── Antigravity ──────────────────────────────────────────────────────────
+
+def antigravity_files() -> List[Path]:
+    root = Path.home() / ".gemini"
+    return sorted(f for app in ("antigravity", "antigravity-cli")
+                  for f in root.glob(f"{app}/brain/*/.system_generated/logs/transcript_full.jsonl"))
+
+
+def read_antigravity(path: Path) -> Iterator[Batch]:
+    sid, rows = path.parents[2].name, []
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if '"PLANNER_RESPONSE"' not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue  # agy is still writing the last line
+            if not isinstance(r, dict) or r.get("type") != "PLANNER_RESPONSE":
+                continue
+            # input_tokens already leaves out the cached prompt.
+            inp, out, cached = (_int(r.get(k)) for k in ("input_tokens", "output_tokens", "cache_read_tokens"))
+            if inp or out or cached:
+                ts = str(r.get("created_at") or "")
+                # A rewound conversation reuses step numbers, so the time is in the id.
+                rows.append(_row(f"agy:{sid}:{r.get('step_index')}:{ts}", ts, str(r.get("model") or ""),
+                                 inp, out, cached))
+    if rows:
+        yield sid, Path.home(), rows
+
+
 SOURCES = {
     "copilot": (copilot_files, read_copilot),
     "gemini": (gemini_files, read_gemini),
     "opencode": (opencode_files, read_opencode),
+    "antigravity": (antigravity_files, read_antigravity),
 }
 
 

@@ -3,52 +3,69 @@
   "hooks": {
     "sessionStart": [
       {
-        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 0'"
+        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 0'",
+        "timeout": 60
+      }
+    ],
+    "preToolUse": [
+      {
+        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'",
+        "timeout": 60,
+        "matcher": "^(Write|Delete|Task|Grep)$"
       }
     ],
     "beforeSubmitPrompt": [
       {
-        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 0'"
+        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 0'",
+        "timeout": 60
       }
     ],
     "beforeShellExecution": [
       {
-        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'"
+        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'",
+        "timeout": 60
       }
     ],
     "afterShellExecution": [
       {
-        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'"
+        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'",
+        "timeout": 60
       }
     ],
     "beforeMCPExecution": [
       {
-        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'"
+        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'",
+        "timeout": 60
       }
     ],
     "afterMCPExecution": [
       {
-        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'"
+        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'",
+        "timeout": 60
       }
     ],
     "beforeReadFile": [
       {
-        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'"
+        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'",
+        "timeout": 60
       }
     ],
     "afterFileEdit": [
       {
-        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'"
+        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'",
+        "timeout": 60
       }
     ],
     "afterAgentResponse": [
       {
-        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'"
+        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'",
+        "timeout": 60
       }
     ],
     "afterAgentThought": [
       {
-        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'"
+        "command": "sh -c '[ \"$PRISMOR_DOGFOOD\" = 1 ] || exit 0; for py in \"$PRISMOR_DEV_PYTHON\" python3 python; do [ -n \"$py\" ] && \"$py\" -c \"import yaml\" </dev/null 2>/dev/null && exec \"$py\" \"$(git rev-parse --show-toplevel)/scripts/dev-hook.py\" hook-dispatch --agent cursor --mode observe; done; echo \"prismor dogfood: no python with pyyaml found (pip install pyyaml, or set PRISMOR_DEV_PYTHON)\" >&2; exit 2'",
+        "timeout": 60
       }
     ]
   }

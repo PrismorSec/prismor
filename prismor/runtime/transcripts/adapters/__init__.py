@@ -10,6 +10,7 @@ from prismor.runtime.transcripts.adapters.copilot import CopilotAdapter
 from prismor.runtime.transcripts.adapters.cursor import CursorAdapter
 from prismor.runtime.transcripts.adapters.gemini import GeminiAdapter
 from prismor.runtime.transcripts.adapters.hermes import HermesAdapter
+from prismor.runtime.transcripts.adapters.opencode import OpenCodeAdapter
 
 #: Registry consulted by the driver and by `--agent`. Adding an agent means
 #: adding one module and one entry here.
@@ -20,6 +21,7 @@ ADAPTERS: Dict[str, object] = {
     CursorAdapter.agent: CursorAdapter,
     GeminiAdapter.agent: GeminiAdapter,
     HermesAdapter.agent: HermesAdapter,
+    OpenCodeAdapter.agent: OpenCodeAdapter,
 }
 
 
@@ -35,4 +37,4 @@ def get_adapters(names: List[str] | None = None) -> List[object]:
     return [ADAPTERS[n]() for n in names]
 
 
-__all__ = ["ADAPTERS", "ClaudeAdapter", "CodexAdapter", "CopilotAdapter", "CursorAdapter", "GeminiAdapter", "HermesAdapter", "get_adapters"]
+__all__ = ["ADAPTERS", "ClaudeAdapter", "CodexAdapter", "CopilotAdapter", "CursorAdapter", "GeminiAdapter", "HermesAdapter", "OpenCodeAdapter", "get_adapters"]

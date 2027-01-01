@@ -15,9 +15,10 @@ from typing import Any, Dict, List, Tuple
 
 # Matched by the file's own magic bytes as base64, so the shape of the payload
 # (Read's file.base64, a content block's source.data, MCP's data) never matters.
+_MAGIC = ("iVBORw0KGgo", "/9j/", "R0lGOD", "UklGR")
 _IMAGE_RE = re.compile(
     r"(?:data:image/[\w.+-]+;base64,)?"
-    r"((?:iVBORw0KGgo|/9j/|R0lGOD|UklGR)[A-Za-z0-9+/]{200,}={0,2})"
+    r"((?:" + "|".join(_MAGIC) + r")[A-Za-z0-9+/]{200,}={0,2})"
 )
 _MAX_IMAGES = 12
 _MAX_BYTES = 8 * 1024 * 1024
@@ -40,6 +41,26 @@ def _kind(b64: str) -> str:
     return {"i": "png", "/": "jpeg", "R": "gif", "U": "webp"}[b64[0]]
 
 
+# An oversize string reaches the scanners already cut to a head and a tail
+# (payload_bounds), so a large image never decodes whole there.
+_ONLY_IMAGE_RE = re.compile(_IMAGE_RE.pattern + r"(\n\[prismor: \d+ characters elided\]\n[A-Za-z0-9+/]*={0,2})?")
+
+
+def is_image(text: Any) -> bool:
+    """True when ``text`` is one base64 image and nothing else, so there are no
+    words in it to scan or mask. Text around or after an image, or an image that
+    does not decode whole, is not: it is scanned like any other string."""
+    m = _ONLY_IMAGE_RE.fullmatch(text) if isinstance(text, str) and len(text) >= 200 else None
+    if m is None:
+        return False
+    if m.group(2):
+        return True
+    try:
+        return bool(_sniff(base64.b64decode(m.group(1), validate=True)))
+    except (binascii.Error, ValueError):
+        return False
+
+
 def strip_images(text: str, images: List[Dict[str, Any]] | None = None, keep: bool = True) -> Tuple[str, List[Dict[str, Any]]]:
     """``text`` with each base64 image replaced by ``[image N: png, 84 KB]``.
 
@@ -48,6 +69,10 @@ def strip_images(text: str, images: List[Dict[str, Any]] | None = None, keep: bo
     """
     images = [] if images is None else images
     if not isinstance(text, str) or len(text) < 200:
+        return text, images
+    # The pattern starts with an optional group, so it is tried at every
+    # character. Most payloads hold no image: a substring check says so at once.
+    if not any(magic in text for magic in _MAGIC):
         return text, images
 
     def swap(m: "re.Match[str]") -> str:

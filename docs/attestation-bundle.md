@@ -164,7 +164,7 @@ policy covers, and the same data rides inside every bundle under
 `framework_coverage`:
 
 ```
-  PRISMOR  framework coverage  (19/19 controls across 4 frameworks)
+  PRISMOR  framework coverage  (28/28 controls across 6 frameworks)
 
   OWASP Top 10 for LLM Applications  6/6
     ✓ LLM01          Prompt Injection  (prompt-injection, prompt-injection-hidden)
@@ -180,8 +180,8 @@ lives in plain YAML under `prismor/runtime/checklists/`: one pack per framework
 control IDs. Fork a pack, add a rule to the crosswalk, and it flows into the
 next bundle.
 
-Four frameworks ship today: OWASP Top 10 for LLM Applications, OWASP Agentic AI
-Threats, NIST AI RMF, and the EU AI Act high-risk obligations. Coverage is a
+Six frameworks ship today: OWASP Top 10 for LLM Applications, OWASP Agentic AI
+Threats, NIST AI RMF, the EU AI Act high-risk obligations, ISO/IEC 42001 and SOC 2. Coverage is a
 statement about what Prismor enforces at the tool boundary. It is not a legal
 compliance opinion, and Prismor is one control among the many a full program
 needs.
@@ -242,5 +242,5 @@ Read the coverage as a map of Prismor's runtime controls onto framework
 language, not as a certification. A full NIST AI RMF or EU AI Act program has
 obligations Prismor never touches: data governance, model documentation, human
 oversight processes, legal review. Prismor attests to the slice it enforces at
-the tool boundary. Wider framework packs (ISO/IEC 42001, HIPAA-for-AI) and
+the tool boundary. A HIPAA-for-AI pack and
 per-control evidence links are the next additions to the crosswalk.

@@ -347,6 +347,8 @@ def _extra_mcp_configs(workspace: Path, home: Optional[Path] = None, *,
         ))
 
     # Other IDE / CLI agents that declare MCP servers but expose no hook surface
+    from prismor.runtime.agent_accounts import t3_state
+    candidates.append(("t3code", t3_state(home if explicit_home else None) / "settings.json"))
     candidates.append(("zed", home / ".config" / "zed" / "settings.json"))
     candidates.append(("gemini", home / ".gemini" / "settings.json"))
     candidates.append(("gemini", workspace / ".gemini" / "settings.json"))
@@ -513,7 +515,8 @@ def discover_mcp(workspace: Path, home: Optional[Path] = None, *,
             if entry.get("kind") == "skill":
                 continue  # skills are `prismor scan`'s surface, not MCP
             name = str(entry.get("name") or "unnamed")
-            key = (name.lower(), str(path))
+            # T3 Code: a project can declare its own server under a name already used.
+            key = (name.lower(), f"{path}#{entry.get('project') or ''}")
             if key in seen:
                 continue
             seen.add(key)
@@ -1784,7 +1787,7 @@ def maybe_report_background(workspace: Path, force: bool = False) -> bool:
 
         import subprocess
         subprocess.Popen(
-            [sys.executable, "-m", "prismor.runtime.cli", "discover",
+            [sys.executable, "-I", str(Path(__file__).resolve().with_name("cli.py")), "discover",
              "--report", "--quiet", "--workspace", str(workspace)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

@@ -5,6 +5,10 @@ Point a model client at it with an agent key, and every prompt and every tool
 call the model proposes runs through your org's policy before your app sees
 it. Nothing is installed next to the workload.
 
+Model traffic always runs in enforce mode: a call your policy blocks is refused
+from the first request. To see verdicts before anything is blocked, run the
+[LLM proxy](./llm-proxy.md) yourself with `--mode observe`.
+
 ## Set it up
 
 In the console: **Agents → Connect an agent → Hosted proxy**. Name the
@@ -53,7 +57,7 @@ Prismor ([below](#prismor-held-provider-keys)).
 | Google Gen AI SDK (Gemini) | `HttpOptions.base_url` | `HttpOptions.headers` | Works. Blocks verified buffered and streamed (`gemini-3.1-flash-lite`) |
 | OpenAI SDK (Python, TypeScript) | `base_url` / `baseURL` | `default_headers` / `defaultHeaders` | Works. Blocks verified buffered and streamed (Python) |
 | Claude Code | `ANTHROPIC_BASE_URL` | `ANTHROPIC_CUSTOM_HEADERS` | Should work; not yet run against the hosted proxy |
-| Codex CLI | `model_providers.<id>.base_url` | `model_providers.<id>.http_headers` | Should work; not yet run against the hosted proxy |
+| Codex CLI | `model_providers.<id>.base_url` | `model_providers.<id>.http_headers` | Works with an OpenAI API key: a full turn verified, a block not yet |
 | Vercel AI SDK | `createOpenAI({ baseURL })` | `headers` | Should work; not yet run against the hosted proxy |
 | LangChain | `base_url` | `default_headers` | Should work; not yet run against the hosted proxy |
 | ElevenLabs Custom LLM | Server URL | Request headers | Should work; `prismor elevenlabs connect` targets the self-run proxy today |
@@ -126,12 +130,14 @@ itself (`--provider anthropic` or `gemini` for those); the defaults are
 `OPENAI_BASE_URL` and `OPENAI_API_KEY`.
 
 It needs a machine enrolled with `prismor enroll` whose owner is an org admin,
-the same role the console asks for. An agent key can't create other keys.
+the same role the console asks for. A machine enrolled with a fleet token can't do
+this, and an agent key can't create other keys.
 
 ## Limits
 
 - The proxy's idle timeout is 15 minutes, so a single streamed response can't
   run longer than that.
 - An agent key's revocation reaches the proxy within 60 seconds.
+- A request body can be up to 5 MB (32 MB on a self-run proxy).
 - Bedrock and Vertex upstreams, which need cloud credentials rather than an API
   key, are only available on a self-run proxy.

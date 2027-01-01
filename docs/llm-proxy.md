@@ -18,10 +18,11 @@ codex -c openai_base_url=http://127.0.0.1:7080/v1
 
 Codex does not read `OPENAI_BASE_URL`: started that way it talks to OpenAI
 directly and the proxy sees nothing. Pass `-c openai_base_url=...` (or set
-`openai_base_url` in `~/.codex/config.toml`). Codex first tries a WebSocket to
-`/v1/responses`; the proxy declines it, Codex retries a few times (printing
-`401 Unauthorized` errors) and then falls back to HTTPS on its own with
-"Falling back from WebSockets to HTTPS transport". Those errors are expected.
+`openai_base_url` in `~/.codex/config.toml`). An API key and a ChatGPT login both
+work: a request that names a ChatGPT account goes to `chatgpt.com`, the rest to
+the OpenAI API. Codex first tries a WebSocket to `/v1/responses`. The proxy
+answers `426 Upgrade Required` and Codex uses HTTPS instead; it may print one
+"failed to connect to Responses WebSocket" error, which is expected.
 
 ```python
 # Google Gen AI SDK -- Gemini API, Vertex, Gemini Enterprise Agent Platform
@@ -208,7 +209,34 @@ being waved through.
 
 Denied calls are replaced, not deleted: the turn keeps a text block explaining
 the refusal. An agent handed a silent no-op simply tries again; one told why
-stops.
+stops. For Claude Code the call is instead renamed `Blocked_by_Prismor__<rule>` with
+the reason as its input, so the agent reads the refusal and carries on with the turn.
+
+**Commands that name a cloaked secret.** The model only ever sees the placeholder,
+so that is what its command holds. A shell never fills one in, and an agent with no
+Prismor hook has nothing else that would. When policy allows such a call, the proxy
+hands it over as
+
+```bash
+prismor cloak run -- bash -c '<the command>' prismor-proxy
+```
+
+which fills in the values as the command starts, screens the filled-in command, and
+masks its output. It works in both modes, for shell calls in every API above and for
+the `cmd` strings in a Codex code-mode script. When the agent sends the conversation
+back, the proxy restores the original command, so the model never sees the wrapper.
+
+- It needs the proxy on the agent's machine (a loopback address), `prismor` on the
+  agent's `PATH`, and the secret in that machine's vault (`prismor cloak add`).
+  Anything else is passed on unchanged, so the hosted proxy never does this.
+- Claude Code with Prismor's cloak hooks is left alone: its hook does the same job.
+- The agent asks permission for, and shows, the wrapped command. A rule in its own
+  settings such as `Bash(curl:*)`, allow or deny, does not match it. Prismor's
+  policy has already judged the command inside.
+- The output arrives when the command ends, also for one sent to the background.
+- Not covered: Windows, Claude Code's `Monitor`, an argument list that is not a
+  shell's `-c`, a command a code-mode script builds from pieces, and requests the
+  client signed for AWS itself.
 
 This holds for every call type the client is expected to run, including the
 Responses API's `shell_call`, `apply_patch_call`, `computer_call` and
@@ -257,6 +285,26 @@ the parts — the message the person typed, and the system prompt the workflow
 wrapped around it — because a reader wants the sentence they wrote, not their
 sentence welded to a workflow's instructions.
 
+## One key, many users
+
+An app that serves many people through one agent key names the person each
+request is for:
+
+```
+X-Prismor-Subject: user:<your id for them>
+```
+
+Findings, spend limits and token usage are then recorded for that user, a user
+suspended in the console is refused (in enforce mode), and two users who open with the same words get separate sessions. With
+full capture off, a request that trips no rule still sends its token usage,
+which carries the user, time and model but no text.
+
+The id is **asserted**: Prismor believes your app (see
+[verified identity](identity-verification.md)). Send an opaque id rather than an
+email address. The header is not passed on to the model provider. It is ignored
+where something stronger already names the user: a virtual key with a `subject`,
+`PRISMOR_SUBJECT`, or an enrolled device.
+
 ## Streaming
 
 Refusing after the client has already read the bytes is not enforcement. Text
@@ -271,6 +319,11 @@ no `input_json_delta` after it, is judged on that input.
 The same rule covers every provider dialect: Anthropic content blocks, OpenAI
 `tool_calls` deltas, and Gemini `functionCall` parts are folded into one
 holdback path.
+
+A provider may ignore `stream: true` and answer with one JSON object. That reply
+is judged like any other whole reply. Inside a stream, enforce drops a frame that
+holds JSON the proxy cannot read as one object, or a tool call in a shape it does
+not know. Comments, empty frames, `[DONE]` and error frames pass.
 
 ## Google Gen AI
 
@@ -287,7 +340,9 @@ approximate:
 | the model and the streaming *method* live in the path, not the body | `model_of()` / `is_streaming()` read the path for `google` |
 | a proposed call is a `functionCall` part in `candidates[].content.parts[]` | `response_tool_calls("google", ...)` |
 | a tool result is a `functionResponse` part | flattened into the screened prompt -- that is where an injected instruction rides in |
-| streamed `functionCall` parts arrive **whole**, sometimes several in one chunk | the holdback collapses to judge-then-forward; only a denied part is replaced, allowed calls beside it still run |
+| streamed `functionCall` parts arrive **whole** by default, sometimes several in one chunk | judged, then forwarded; only a denied part is replaced, allowed calls beside it still run |
+| with `streamFunctionCallArguments`, arguments arrive in `partialArgs` pieces | held until the call ends, put together and judged; enforce refuses a call that cannot be put together |
+| remote MCP servers are declared in `tools[].mcpServers[]` | checked against `settings.egress` like any declared MCP server; a denied one is removed from the request |
 | requests may spell it `functionResponse` or `function_response` (LiteLLM does) | both are read |
 | refusals must parse as `google.genai.errors.APIError` | `error_body` emits `code` / `message` / `status` |
 | a denied turn must not still claim it stopped to call a tool | `finishReason: STOP` once no call survives |
@@ -329,7 +384,9 @@ The proxy also governs A2A traffic — the JSON-RPC protocol one agent uses to
 hand a task to another. There is nothing new to run and no separate lane to
 configure: A2A names its method (`message/send`, `message/stream`,
 `tasks/send`, ...) in the JSON-RPC body, so the same endpoint serves both model
-calls and agent-to-agent calls, and the proxy picks the lane per request.
+calls and agent-to-agent calls, and the proxy picks the lane per request. A model
+API path such as `/v1/chat/completions` is always screened as model traffic, even
+when the body carries A2A fields.
 
 Point the calling agent's A2A client base URL at the proxy:
 
@@ -364,9 +421,9 @@ JSON-RPC error the client parses (`error.code -32001`), not an HTTP crash:
 Secrets in the outbound message are masked before it reaches the other agent:
 values in the cloak vault, and vendor-shaped keys (`sk-proj-…`, `sk-ant-…`,
 `ghp_…`, `AKIA…`, an `aws_secret_access_key = …`) whether or not anyone vaulted
-them. Text in the agent's reply is redacted on the way back. Streaming A2A
-(`message/stream`) is screened on the request and forwarded on the response;
-response-side redaction of a streamed A2A reply is not yet done.
+them. Text in the agent's reply is redacted on the way back. A streamed reply
+(`message/stream`) is redacted the same way; the proxy collects it first, so it
+arrives in one piece.
 
 ## Routes
 
@@ -436,9 +493,10 @@ authenticates with `auth`:
 - **Azure** needs no new mode — it is the ordinary static swap under a
   different header name (`api-key`).
 
-These are *screened*, not merely signed: Bedrock's `InvokeModel` carries the
-Anthropic messages shape, so the same rules that govern a Claude call govern a
-Bedrock one, and Azure's `/openai/deployments/<d>/chat/completions` is screened
+These are *screened*, not merely signed. Bedrock's `InvokeModel` carries the
+model's own body: Anthropic messages for Claude, chat completions for models such
+as gpt-oss, Converse events for a Nova stream. The proxy reads whichever of these
+shapes the reply has. Azure's `/openai/deployments/<d>/chat/completions` is screened
 as OpenAI.
 
 A refused Bedrock call reaches an AWS SDK as `AccessDeniedException` with the
@@ -460,8 +518,8 @@ const client = new BedrockRuntimeClient({
 ```
 
 Bedrock's `invoke-with-response-stream` answers in AWS event-stream framing
-rather than SSE. The proxy decodes each message, runs the Anthropic event inside
-it through the same stream screen (tool calls held and judged, text masked) and
+rather than SSE. The proxy decodes each message, runs the Anthropic event or chat
+completions chunk inside it through the same stream screen (tool calls held and judged, text masked) and
 re-encodes what it releases with fresh CRCs. A message with a broken CRC or an
 undecodable payload ends the stream in enforce mode instead of being forwarded.
 
@@ -526,8 +584,9 @@ dies on its own.
 - **Spend** is each priced turn's cost, kept in `proxy-spend.json` beside the
   config (hashed key ids, not keys), so a restart does not reset it. The cap is
   checked before a request, so the turn that crosses it still completes. A turn
-  from a model with no price adds nothing, and a streamed reply that is cut off
-  before its usage frame adds nothing.
+  from a model with no price adds nothing. A streamed reply that Prismor cuts off
+  for reaching a [spend budget](prismor-runtime.md#allowed-models-and-spend-budgets) is charged with an estimate;
+  one that ends early for any other reason, before its usage frame, adds nothing.
 - `mint` removes keys that expired more than a day ago. Revoking one early is
   deleting its line.
 
@@ -651,11 +710,88 @@ It is a long-lived server, so it wants a supervisor, a volume for
 it up beside n8n, and the sink and enrollment configuration that make its
 sessions visible in the console.
 
+## Turning it on for enrolled devices
+
+An org admin can route every enrolled laptop from the console: open the policy,
+tick **Route Claude Code and Codex through the local Prismor proxy** under Model
+proxy, and publish. In the policy file it is:
+
+```yaml
+settings:
+  llm_proxy:
+    enabled: true
+```
+
+It is read only from the signed org policy. A repo's or a user's own
+`policy.yaml` cannot turn it on or off.
+
+**On.** The next session start or prompt picks up the policy, starts a proxy in
+the background (port 7081, or a free one if that is taken) and, once the proxy
+has proved it is ours, sets `env.ANTHROPIC_BASE_URL` in Claude Code's
+`settings.json` and `openai_base_url` in Codex's `config.toml`, in every account
+folder. A session that is already open keeps its direct connection until it is
+restarted. That includes the session that picked up the policy.
+
+**Logins.** Nothing changes: the proxy passes on the login each agent sends,
+Claude and ChatGPT subscriptions included. It does not read
+`~/.prismor/proxy.json`, so your own upstreams and virtual keys stay separate.
+
+**What it does.** It runs in observe mode: secrets, and personal data
+when the org policy enforces [PII masking](pii.md), are masked on the way out, and
+org-signed blocks (a disabled agent, egress, data boundary) apply. Tool calls are
+still blocked by the hooks, as before.
+
+**If it stops.** The agents stop too. Their config still names the proxy, so model
+calls fail instead of going out unscreened. The next prompt or tool call starts it
+again, and `~/.prismor/proxy-route.log` says why if it cannot start.
+
+**Off.** Clearing the setting, revoking the device, `prismor logout` or removing
+the global hooks takes out only the values Prismor wrote and keeps any other edit
+made since. For Codex that is the base URL and, where this Python cannot read
+compressed requests, `enable_request_compression = false`. An idle device restores itself within about a minute. The proxy keeps
+serving sessions that still hold its address, and exits after 8 hours unused. If
+the cached policy cannot be verified, no config changes in either direction and a
+proxy already in use is kept running.
+
+**Which devices are routed.** The Devices page and `prismor status` show a state
+per agent. It comes from traffic: a tool call from a session the proxy never saw
+means that session went around it.
+
+| State | Meaning |
+|---|---|
+| `routed` | the proxy served its sessions in the last 24 hours |
+| `waiting` | set up, no session yet |
+| `partial` | in the last hour some sessions went around the proxy, or one account folder is not set up |
+| `bypassed` | every session it saw went around the proxy |
+| `custom_url`, `cloud_provider` | left alone: it has its own base URL, or uses Bedrock, Vertex, Foundry or another Codex provider |
+| `not_started` | the proxy never came up on this device, so nothing was changed and its agents still connect directly |
+| `no_hook` | no machine-wide Prismor hook, so nothing would restart the proxy |
+| `compressed` | this Python cannot read compressed requests (needs 3.14 or `zstandard`), and Codex's config pins `enable_request_compression` to true or writes `features = { ... }` on one line, which Prismor does not edit |
+| `unreadable` | its config file does not parse |
+
+**Limits.**
+
+- Claude Code turns off `/remote-control` and the claude.ai connectors when it has
+  a base URL.
+- OpenCode and Gemini CLI are not routed yet.
+- The Claude desktop app sets its own base URL and ignores this one; its sessions
+  show as `bypassed`.
+- A repo whose `.claude/settings.json` sets a base URL outranks the user's file for
+  sessions in that repo. They show as `bypassed` too.
+- A gateway exported in the shell (`ANTHROPIC_BASE_URL`) is left alone if it was
+  there before routing began. Exported later, it is overridden by Claude Code's own
+  settings file: put it in `settings.json` instead.
+- People can edit their own config files. The next session start or the proxy's own
+  check, every 30 seconds, puts the value back, unless they set another base URL.
+
 ## Modes and failure
 
 `--mode observe` (default) evaluates and logs but never blocks. `--mode enforce`
 blocks. An engine *error* refuses in enforce mode and forwards in observe mode,
-matching the MCP gateway: a broken engine must not become a silent allow.
+matching the MCP gateway: a broken engine must not become a silent allow. The same
+goes for masking: if the secrets in a request cannot be masked, enforce refuses it
+and observe forwards it with a line on stderr. A reply is passed on either way, since
+the provider already has that text.
 
 ## When to use it, and when not to
 

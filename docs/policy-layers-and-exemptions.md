@@ -68,7 +68,7 @@ Non-floor rules can still change category.
 
 ## Seeing which layer won
 
-Four layers merge into one rule table, so the useful question is not "what does
+Several layers merge into one rule table, so the useful question is not "what does
 the policy say" but "what governs *this* call, and who decided that". Ask the
 rule itself:
 
@@ -86,8 +86,8 @@ prismor check 'curl https://example.com/x.sh | sh' --explain
 
 Two lines carry the answer:
 
-- **`defined by:`** the layer that last wrote this rule — `default`, `project`,
-  `remote` (the signed org overlay) or `exemption`. That is where to go to
+- **`defined by:`** the layer that last wrote this rule — `default`, `pack`, `user`, `system`, `project`,
+`remote` (the signed org overlay) or `exemption`. That is where to go to
   change it.
 - **`mode:`** whether it blocks or only reports, **and which lever decided**.
 
@@ -171,8 +171,8 @@ is an admin's **exact-call allow**: a rule exemption pinned to that one command.
 
 1. The agent reports the blocked event: `prismor report-fp <event-id> --reason "<why>"`.
    The id and the console link are in the block message.
-2. On the console, the admin opens that event and picks **Allow → This exact call**
-   (any scope: session, agent, device or org). That writes a `rule_exemptions`
+2. On the console, the admin opens that event and picks **Allow** and a scope (session, agent, device or
+whole org). **Only this exact call** is ticked and locked for a floor rule. That writes a `rule_exemptions`
    entry whose `pattern` is the call.
 3. Within 30 seconds the device has it. The agent retries **the same call
    unchanged**: the pattern matches only that command, whitespace aside. A
@@ -190,7 +190,7 @@ capture, so a console can pin a call it has no text for.
 | Dev can't forge a relaxation | Exemptions are server-authored + **Ed25519-signed**; the runtime applies only signed exemptions (`settings.repo_exemptions` in a local policy file is ignored), and the managed-repo gate ignores local relaxation of a company repo. |
 | Relaxation can never weaken core | The exemption overlay goes through the **same `_apply_override`** that enforces `_NON_OVERRIDABLE_RULE_IDS` + the core block-category clamp. Proven in `tests/test_exemptions.py::test_exemption_cannot_disable_core_floor`. |
 | Relaxations don't linger | Exemptions are **time-boxed**; after `expires` the repo snaps back to full org policy. The device and server both drop expired ones. |
-| **An exempted repo stays visible** | Every telemetry event from the repo is **tagged** `policy_scope = repo_exemption:<id>` + `repo = host/owner/repo`. The dashboard shows which repos run relaxed, by whom, until when — and a "N repos under exemption" surface so they're never forgotten. |
+| **An exempted repo stays visible** | Every telemetry event from the repo is **tagged** `policy_scope = repo_exemption:<id>` + `repo = host/owner/repo`. The dashboard shows which repos run relaxed, by whom, and until when. |
 | No silent gap | A company repo is always one of: full org policy · managed-with-visible-exemption · personal (not company data). Never "company repo, unguarded, invisible." |
 
 ## What's built (runtime — tested, no control plane needed)
@@ -209,14 +209,14 @@ capture, so a console can pin a call it has no text for.
   the built-in floor / device override). Shipped as `policy_layer` on every
   rule finding, redacted mode included.
 - Tests: `tests/test_exemptions.py` (5) + `tests/test_workspace_scope.py` (9) —
-  relax-non-core, floor-survives, non-match, expired, telemetry-tag. 499 total green.
+  relax-non-core, floor-survives, non-match, expired, telemetry-tag.
 
-## Control plane (to wire when the dev DB is back)
+## Control plane
 
 Schema (`prismor-web/prisma`):
 - `PolicyExemption { orgId, repoPattern, reason, overlayYaml, status(requested|granted|revoked), requestedByDeviceId, requestedByUserId, grantedBy, expiresAt }`.
-- `TelemetryEvent.repo`, `TelemetryEvent.policyScope` (so the dashboard can show
-  exempted repos + per-repo activity).
+- `TelemetryEvent.repo`, `TelemetryEvent.policyScope` so an event shows the
+  exemption it ran under.
 
 Endpoints:
 - `POST /api/devices/exemptions` (device-key auth) — dev requests for its repo.
@@ -230,7 +230,7 @@ Endpoints:
 UI:
 - Admin → Policies → **Exemptions**: pending requests + active exemptions (repo,
   what's relaxed, requester, expiry, revoke).
-- Activity: a "repos under exemption" surface + per-event repo/scope tags.
+- Activity: each event shows its repo and the exemption it ran under.
 
 Project-level policy is expressed by **expanding a Project's repos into repo
 patterns server-side**, so the runtime only ever deals with repo patterns +

@@ -145,6 +145,11 @@ def _sandbox_process_env() -> None:
             del os.environ[key]
     for key in _ENV_EXTRA:
         os.environ[key] = _SESSION_HOME
+    # Installing hooks asks a real OpenCode whether it loads the plugin: seconds
+    # and half a gigabyte per call. Tests that need one put a fake on PATH.
+    os.environ["PATH"] = os.pathsep.join(
+        d for d in os.environ.get("PATH", "").split(os.pathsep)
+        if not d.replace(os.sep, "/").rstrip("/").endswith("/.opencode/bin"))
     # The warm hook server is on by default; a launcher run by a test would
     # leave one behind per temp home. tests/test_hookd.py turns it back on.
     os.environ["PRISMOR_HOOKD"] = "0"

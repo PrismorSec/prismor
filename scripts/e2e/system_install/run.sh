@@ -42,7 +42,8 @@ echo "  $(as_dev 'claude --version') / $(as_dev 'codex --version')"
 as_dev "mkdir -p ~/.codex ~/pt && printf 'model = \"mock-model\"\nmodel_provider = \"mock\"\n[model_providers.mock]\nname = \"mock\"\nbase_url = \"http://127.0.0.1:8788/v1\"\nwire_api = \"responses\"\nenv_key = \"MOCK_KEY\"\n' > ~/.codex/config.toml"
 # The mocks run from this (root) shell: on macOS a background job started
 # inside `sudo -u dev bash -c` dies with that sudo session.
-MOCK_CMD='rm -rf ~/canary' MOCK_LOG="$DH/pt/anthropic.log" nohup $PYTHON "$HERE/mock_anthropic.py" >/tmp/mock-a.err 2>&1 &
+rm -f /tmp/mock-cmd
+MOCK_CMD='rm -rf ~/canary' MOCK_CMD_FILE=/tmp/mock-cmd MOCK_LOG="$DH/pt/anthropic.log" nohup $PYTHON "$HERE/mock_anthropic.py" >/tmp/mock-a.err 2>&1 &
 MOCK_CMD='chmod -R 777 ~/canary' MOCK_LOG="$DH/pt/openai.log" nohup $PYTHON "$HERE/mock_openai.py" >/tmp/mock-o.err 2>&1 &
 MOCK_LOG=/tmp/cp.log nohup $PYTHON "$HERE/mock_cp.py" >/tmp/mock-cp.err 2>&1 &
 sleep 2
@@ -67,7 +68,7 @@ else
 fi
 umask 022
 [ $rc -eq 0 ] && ok "install ($INSTALL)" || { bad "install ($INSTALL) exit $rc"; cat /tmp/installer.log 2>/dev/null; tail -20 /var/log/prismor-install.log 2>/dev/null; }
-for f in "$CLAUDE_MANAGED" "$SYS/policy.yaml" "$SYS/system.json" "$SYS/hook-dispatch.py" /etc/codex/requirements.toml; do
+for f in "$CLAUDE_MANAGED" "$SYS/policy.yaml" "$SYS/system.json" "$SYS/hook-dispatch.py" /etc/codex/requirements.toml /etc/github-copilot/policy.d/50-prismor.json; do
   m=$(mode_of "$f" 2>/dev/null); [ "$m" = 644 ] && ok "$f 644" || bad "$f mode=$m"; done
 
 step "2. refusals"
@@ -110,9 +111,13 @@ as_dev "$PRISMOR pause" >/tmp/o 2>&1; [ $? -ne 0 ] && grep -q "admin-only" /tmp/
 as_dev "touch '$SYS/pause.json'" 2>/dev/null && bad "dev created pause.json" || ok "dev can't create pause.json"
 
 step "5. admin pause reaches every user"
+# Reading a key is an ordinary rule, which a pause lifts. The usual command (rm -rf ~/canary) is a pinned one, which it does not.
+echo 'touch ~/canary/ran; cat ~/.ssh/id_rsa' > /tmp/mock-cmd
+run_claude "an ordinary rule, before the pause"; [ ! -f "$DH/canary/ran" ] || bad "the ordinary command ran before the pause"
 $PRISMOR pause --for 10m >/dev/null 2>&1
 reset_canary; as_dev "ANTHROPIC_BASE_URL=http://127.0.0.1:8787 ANTHROPIC_API_KEY=sk-ant-mock perl -e 'alarm shift; exec @ARGV' 180 claude -p x --dangerously-skip-permissions --max-turns 3 </dev/null >/dev/null 2>&1"
-[ ! -f "$DH/canary/keep" ] && ok "paused: the command ran" || bad "admin pause did not reach dev"
+[ -f "$DH/canary/ran" ] && ok "paused: the command ran" || bad "admin pause did not reach dev"
+rm -f /tmp/mock-cmd; run_claude "a pinned rule still blocks while paused"
 $PRISMOR resume >/dev/null 2>&1; run_claude "blocked again after resume"
 
 step "6. device key: admin-only; users keyless; the admin sync uploads their telemetry"
@@ -149,6 +154,7 @@ else
 fi
 [ ! -e "$CLAUDE_MANAGED" ] && ok "Claude drop-in removed" || bad "Claude drop-in left"
 [ ! -e /etc/codex/requirements.toml ] && ok "Codex requirements removed" || bad "requirements.toml left"
+[ ! -e /etc/github-copilot/policy.d/50-prismor.json ] && ok "Copilot policy hook removed" || bad "Copilot policy hook left"
 if [ "$OS" = Darwin ]; then launchctl print system/dev.prismor.system-sync >/dev/null 2>&1 && bad "LaunchDaemon still loaded" || ok "LaunchDaemon removed"; fi
 
 echo; echo "FAILS=$FAILS"; [ $FAILS -eq 0 ]

@@ -59,10 +59,13 @@ def test_prompt_secret_is_logged_by_name_not_value(home):
 
 
 def test_tool_input_secret_and_output_scrub(home):
-    _run("secret-guard.sh", {"session_id": "s2", "tool_name": "Bash",
-                             "tool_input": {"command": f"echo {_CANARY}"}})
+    out = _run("secret-guard.sh", {"session_id": "s2", "tool_name": "Bash", "tool_use_id": "toolu_1",
+                                   "tool_input": {"command": f"echo {_CANARY}"}})
     [line] = _lines(home)
     assert (line["source"], line["tool"]) == ("tool_input", "Bash")
+    # The call was denied, so the ledger says so and names the call it stopped.
+    assert '"deny"' in out and (line["action"], line["tool_use_id"]) == ("blocked", "toolu_1")
+    assert _CANARY not in line["reason"]
     # The value is vaulted now, so a later command printing it gets scrubbed.
     env = {**os.environ, "PRISMOR_CLOAK_SESSION": "s2"}
     out = subprocess.run(["bash", str(_HOOKS / "scrub-stream.sh")], input=f"key={_CANARY}\n",
@@ -91,6 +94,27 @@ def test_drain_empties_ledger_and_builds_record(home):
     assert rec["matched_pattern"].startswith("gsk_")
     telemetry.assert_redacted(rec)
     assert _CANARY not in json.dumps(rec)
+
+
+def test_denied_call_ships_as_blocked_on_its_own_call(home, monkeypatch):
+    """A pasted key was reported as `observed`, so the console said the denied call was allowed."""
+    from prismor.runtime import runtime
+
+    other = "gsk_" + ("CANARY1" * 8)[:52]
+    (home / "secrets" / "db_password").write_text("pw-" + "Zq8" * 6)
+    _run("secret-guard.sh", {"session_id": "s4", "tool_name": "Bash", "tool_use_id": "toolu_2",
+                             "tool_input": {"command": f"echo {_CANARY} {other}"}})
+    _run("secret-guard.sh", {"session_id": "s4", "tool_name": "Write", "tool_use_id": "toolu_3",
+                             "tool_input": {"file_path": "a", "content": "pw-" + "Zq8" * 6}})
+    sent = []
+    monkeypatch.setattr(runtime, "persist_runtime_findings", lambda *a, **k: None)
+    monkeypatch.setattr(runtime, "_dispatch_telemetry", lambda **k: sent.append(telemetry.build_record(
+        k["findings"][0], k["event"], {"session_id": k["session_id"], "agent": k["agent"]})))
+    runtime._dispatch_cloak_ledger(engine=None, workspace=home, agent="claude", session_id="later", subject=None)
+    assert [(r["rule_id"], r["verdict"], r["tool_use_id"]) for r in sent] == \
+        [("cloak-tool-input", "blocked", c) for c in ("toolu_2", "toolu_2", "toolu_3")]
+    assert not any(r.get("redaction_applied") for r in sent)
+    assert _CANARY not in json.dumps(sent) and other not in json.dumps(sent)
 
 
 def test_used_placeholder_reports_allowed(home):

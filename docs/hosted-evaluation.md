@@ -69,6 +69,10 @@ on the evaluator; the agent's machine writes nothing.
 curl -s "$PRISMOR_EVAL_URL/health"          # 200: the evaluator is up
 ```
 
+If the answer has a `refusing` field, the evaluator has no policy from the console
+yet, or its key was revoked. It refuses every call (rule `org-policy-missing`)
+until the policy loads.
+
 Then run one tool call from your agent. It appears in the console under
 **Sessions** within a few seconds, under the agent's `name` / `agentName`.
 

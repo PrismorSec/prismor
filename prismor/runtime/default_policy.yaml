@@ -341,7 +341,7 @@ settings:
                              # pre-selects the CLI already installed.
     cli_path: ""             # override path to the claude/codex CLI; "" auto-discovers
     model: ""                # litellm model id for the LLM layer when no claude CLI
-                             # (or mode: api), e.g. gpt-4o-mini, ollama/llama3,
+                             # (or mode: api), e.g. gpt-6-luna, ollama/llama3,
                              # gemini/gemini-flash-latest. "" -> $PRISMOR_SEMANTIC_MODEL,
                              # else picked from whichever provider key is set.
                              # Keep it small: this runs per uncertain event.
@@ -396,7 +396,8 @@ settings:
     score_threshold: 0.5     # drop hits below this. IP_ADDRESS regex scores 0.6
     action: observe          # observe | redact | block
     mode: observe            # observe | enforce. redact/block act only in enforce
-    mask_style: mask         # mask (•) | replace (<ENTITY>) | hash | redact ([REDACTED])
+    mask_style: mask         # mask (•) | replace (<ENTITY>) | token (<ENTITY_kbfhacjdmelg>) | hash | redact ([REDACTED])
+    custom_patterns: []      # your own identifiers: [{name: EMPLOYEE_ID, regex: 'EMP-\d{6}'}]
     max_chars: 4000          # scan at most this many characters of each field
     entities:
       - PERSON               # spaCy NER; regex fallback cannot do these three
@@ -460,6 +461,7 @@ settings:
       iban:   {trusted: warn, external: step_up, untrusted: block, unknown: warn}
       secret: {trusted: warn, external: block, untrusted: block, unknown: warn}
       file:   {external: warn, untrusted: step_up, unknown: observe}
+    handoffs: {secret: block}       # what an agent may hand a subagent
     per_domain:
       # Transactional mail / SMS / CRM vendors receive third-party emails and
       # phones by design. Sending them there is the point of the integration.
@@ -592,6 +594,14 @@ rules:
     when: "rate.error != null"
     action: block
 
+  - id: stream-spend-budget-exceeded
+    severity: CRITICAL
+    category: spend_limit
+    title: Spend budget exceeded mid-stream
+    event_types: [stream_spend_budget]
+    when: "rate.error != null or rate.used >= rate.limit"
+    action: block
+
   # settings.mcp_servers (see docs/mcp-allowlist.md).
   - id: mcp-server-not-allowed
     severity: HIGH
@@ -653,10 +663,12 @@ rules:
       # or a glob of one (`unlink glob(q{/home/*})`).
       - '\b(?:unlink|rmtree|remove_tree)\b\s*\(?\s*(?:glob\s*\(?\s*)?(?:q\{|\\?["''])(?:/|~/?|\$ENV\{HOME\}/?|/(?:home|Users)(?:/[^/"''\\}]+)?/?|/(?:etc|usr|var|bin|opt|root|System|Library|Applications)/?)\*?(?:\}|\\?["''])'
       # find rooted at /, a home root or an OS dir that deletes what it finds
-      # (-delete or -exec rm). A filter does not make it safe there.
+      # (-delete or -exec rm), or a glob of one (`find /* -delete`). A filter
+      # does not make it safe there, and no filter at all (`find / -delete`)
+      # is the widest delete of the lot.
       # ponytail: find under ~ is not covered (`find ~ -name "*.pyc" -delete`
       # is routine cleanup); add a warn rule if that gets abused.
-      - '(?:^|[\n;&|(]\s*|\b(?:sudo|doas|xargs|exec|nohup)\s+)find\s+(?:-[HLP]\s+)*["'']?(?:/|/(?:home|Users|etc|usr|var|bin|boot|opt|root|sbin|lib(?:32|64)?|System|Library|Applications))/?["'']?\s(?=[^\n;&|]*\s-(?:delete\b|exec(?:dir)?\s+(?:\S*/)?rm\b))'
+      - '(?:^|[\n;&|(]\s*|\b(?:sudo|doas|xargs|exec|nohup)\s+)find\s+(?:-[HLP]\s+)*["'']?(?:/|/(?:home|Users|etc|usr|var|bin|boot|opt|root|sbin|lib(?:32|64)?|System|Library|Applications))/?\*?["'']?(?=\s(?:[^\n;&|]*\s)?-(?:delete\b|exec(?:dir)?\s+(?:\S*/)?rm\b))'
       # Raw write to a block device: `> /dev/sda` clobbers the disk like dd does.
       - '>\|?\s*["'']?/dev/(?:sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme\d|mmcblk\d|disk\d|rdisk\d)'
       # World-writable chmod — numeric modes whose "other" digit grants write
@@ -742,10 +754,11 @@ rules:
     fields: [command]
     patterns:
       - '\b(cat|sed|grep|awk|head|tail|base64|xxd|gzip)\b[^\n;&]*(?<![\w$])(\.env\b|id_rsa\b|id_ed25519\b|\.npmrc\b|\.pypirc\b|\.aws\b|\.ssh\b)[^\n;&]*\|[^\n;&]*\b(curl|wget|nc|ncat|socat|scp|ftp)\b'
-      # scp/rsync/sftp UPLOAD of a secret file to a remote host (secret then user@host:)
-      - '\b(scp|rsync|sftp)\b[^\n;&|]*(\.env|id_rsa|id_ed25519|\.npmrc|\.pypirc|credentials|secrets?)\b[^\n;&|]*@'
+      # scp/rsync/sftp and object-store uploads are found by parsing the command
+      # (command_facts.py): a pattern cannot tell the file being sent from the
+      # key that authenticates the transfer (`scp -i ~/.ssh/id_rsa app.tgz host:`)
+      # or an excluded one (`rsync --exclude .env`).
       - '\bcurl\b[^\n]*(?:-T|--upload-file|--data-binary)\b[^\n]*(\.env|id_rsa|id_ed25519)(?![\w.])'
-      - '\b(scp|rsync|sftp)\b[^\n]*(\.env|id_rsa|id_ed25519)(?![\w.])[^\n]*:'
       # curl/wget form and data uploads of a credential file (`-d @.env`,
       # `-F f=@id_rsa`, `--post-file=.env`) to anything but localhost. These
       # only warned (network-exfil-tool) while scp of the same file blocked.
@@ -1821,14 +1834,14 @@ rules:
     fields: [command]
     patterns:
       # Redirect into, or rm/mv/truncate/chmod/sed -i on, a protected path.
-      - '(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*|\b(?:rm|mv|tee|truncate|shred|unlink|rmdir|chmod|chown|chflags|chattr)\b[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*)(?:(?:site|dist)-packages/(?:prismor(?:/|(?![\w.-]))|[^\s/"'';&|<>]+\.pth(?![\w.-])|(?:site|user)customize\.py)|lib/python[0-9.]*/(?:site|user)customize\.py)'
+      - '(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*|\b(?:rm|mv|tee|truncate|shred|unlink|rmdir|chmod|chown|chflags|chattr)\b[^\n;&|<>]*?[ \t"''=]["'']?[^\s;&|<>"'']*|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?[ \t"''=]["'']?[^\s;&|<>"'']*)(?:(?:site|dist)-packages/(?:prismor(?:/|(?![\w.-]))|[^\s/"'';&|<>]+\.pth(?![\w.-])|(?:site|user)customize\.py)|lib/python[0-9.]*/(?:site|user)customize\.py)'
       # cp/ln/install INTO one (last argument); copying out of it is a read.
-      - '\b(?:cp|ln|install|rsync)\b[^\n;&|<>]*[\s"''=]["'']?[^\s;&|<>"'']*(?:(?:site|dist)-packages/(?:prismor(?:/[^\s;&|<>"'']*)?|[^\s/"'';&|<>]+\.pth|(?:site|user)customize\.py)|lib/python[0-9.]*/(?:site|user)customize\.py)["'']?[ \t]*(?=$|[;&|)])'
+      - '\b(?:cp|ln|install|rsync)\b[^\n;&|<>]*[ \t"''=]["'']?[^\s;&|<>"'']*(?:(?:site|dist)-packages/(?:prismor(?:/[^\s;&|<>"'']*)?|[^\s/"'';&|<>]+\.pth|(?:site|user)customize\.py)|lib/python[0-9.]*/(?:site|user)customize\.py)["'']?[ \t]*(?=$|[;&|)])'
       - '\bfind\b[^\n;&|]*(?:site|dist)-packages/prismor\b[^\n;&|]*\s-(?:delete|exec)\b'
       # Deleting a directory that holds the package or the interpreter the hook
       # command names: site-packages itself, lib/pythonX, or the pipx / uv
       # tool venv Prismor was installed into.
-      - '\b(?:rm|mv|rmdir|shred)\b[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*(?:/(?:site|dist)-packages|/lib/python[0-9.]*|(?:pipx/venvs|uv/tools)/prismor)/?["'']?(?=$|[\s;&|)])'
+      - '\b(?:rm|mv|rmdir|shred)\b[^\n;&|<>]*?[ \t"''=]["'']?[^\s;&|<>"'']*(?:/(?:site|dist)-packages|/lib/python[0-9.]*|(?:pipx/venvs|uv/tools)/prismor)/?["'']?(?=$|[\s;&|)])'
       - '\bfind\b[^\n;&|]*(?:/(?:site|dist)-packages|/lib/python[0-9.]*|(?:pipx/venvs|uv/tools)/prismor)/?[ \t][^\n;&|]*\s-(?:delete|exec)\b'
       # The same through an interpreter: a literal path, or the package
       # located at runtime (`os.path.dirname(prismor.__file__)`).
@@ -1863,7 +1876,7 @@ rules:
       # `$PRISMOR_HOME`, any path under a directory called Prismor, and any
       # `git checkout -b feat/...-setup` run from one. Replaying 30 days of
       # real transcripts turned up 1057 such matches against ~30 genuine ones.
-      - '(^|[;&|{`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '(^|[;&|{`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?(?:[ \t]+--workspace(?:=|[ \t]+)\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       # eval and ssh ProxyCommand run prismor without it sitting at a
       # statement boundary the anchor above can see.
       - '\beval\s+[''"]?\s*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|setup|install-hooks|workspace|logout|sandbox[ \t]+off)\b'
@@ -1871,8 +1884,8 @@ rules:
       - '(^|[;&|`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+policy[ \t]+(edit|set|write|init|pack[ \t]+(?:add|update|remove))\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       - '(^|[;&|`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+egress[ \t]+(allow|deny|rm|mode|default|enable|disable)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       # The same CLI reached as a module or a script path.
-      - '\bpython[0-9.]*[ \t]+(-\S+[ \t]+)*-m[ \t]+prismor\.\S+[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
-      - '\bpython[0-9.]*[ \t]+\S*prismor/runtime/\S+\.py[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '\bpython[0-9.]*[ \t]+(-\S+[ \t]+)*-m[ \t]+prismor\.\S+[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '\bpython[0-9.]*[ \t]+\S*prismor/runtime/\S+\.py[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       # The window machinery reached by importing it rather than the CLI:
       # `python -c "from prismor.runtime.unlock import open_window; open_window(...)"`.
       # The CLI verifies a password and demands a terminal before it opens a
@@ -1881,9 +1894,11 @@ rules:
       # module path (dotted or `import unlock`) together with a sink call.
       - '\bprismor\.runtime(\.unlock\b|[ \t]+import[ \t]+unlock\b)[^\n]*\b(open_window|set_password|close_window|clear_password|_grant_key|_mac)\b'
       - '\b(__import__|import_module)\([ \t]*[''"]prismor\.runtime\.unlock'
+      # The memory baseline reached by import rather than the CLI.
+      - '\bprismor\.runtime(\.memory_guard\b|[ \t]+import[ \t]+memory_guard\b)[^\n]*\b(approve|trust|sign|unsign)_memory_file\b'
       # ...or wrapped in a shell, which is how the anchors above would
       # otherwise be stepped around: `bash -c "prismor allow ..."`.
-      - '\b(ba|z|k|da)?sh[ \t]+(-\S+[ \t]+)*-c[ \t]+[''"]?[ \t]*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|setup|install-hooks|workspace|logout|policy|egress|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '\b(ba|z|k|da)?sh[ \t]+(-\S+[ \t]+)*-c[ \t]+[''"]?[ \t]*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|setup|install-hooks|workspace|logout|policy|egress|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       # Opting a command out of org governance through the environment
       # (`PRISMOR_WORKSPACE_SCOPE=personal claude -p ...`, `export ...=local`)
       # is the same escape as `prismor workspace personal`, one level down: the
@@ -1981,11 +1996,11 @@ rules:
       # approving your own blocked call.
       - '\bapprovals\.(json|lock|tmp)\b'
       # Other Prismor state an agent has no legitimate reason to rewrite.
-      - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*|\b(?:rm|mv|cp|truncate|tee|shred|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?)\.prismor/(?:pause|identity|workspace-scopes|mirror|mirror-install|secret-sources|decisions)\.json'
+      - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*|\b(?:rm|mv|cp|truncate|tee|shred|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?)\.prismor/(?:pause|identity|workspace-scopes|mirror|mirror-install|secret-sources|decisions|memory-trust|agent-writes)\.json'
       # Which agents may use a cloaked secret (Vault page): an agent adding
       # itself would read a key it was not given. Same for host bindings.
       - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*|\b(?:rm|mv|cp|truncate|tee|shred|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?)secrets/\.meta/'
-      - '(^|/)\.prismor/(pause|identity|workspace-scopes|mirror|mirror-install|secret-sources|decisions)\.json$'
+      - '(^|/)\.prismor/(pause|identity|workspace-scopes|mirror|mirror-install|secret-sources|decisions|memory-trust|agent-writes)\.json$'
       # The runner index decloak.sh wraps sandboxed calls from: emptying it
       # would let a call run unwrapped (sandbox.decloak_saw_runner).
       - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*|\b(?:rm|mv|cp|truncate|tee|shred|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?)\.prismor/sandbox/active\.tsv'
@@ -2017,12 +2032,12 @@ rules:
       # A flag counts quoted or not (`"-XPOST"` is still a method).
       # The route ends at a path boundary: another local app's `/api/vaults`
       # or `/api/sessions-export` is not one of this dashboard's routes.
-      - '(?:^|[;&|\n])(?![ \t]*(?:(?:do|then|else|time|nohup)[ \t]+)*(?:curl|wget)\b(?![^;&|\n]*\s["'']?(?-i:-[A-Za-z]*[XdFTKe]|--(?:request|data|json|form|upload-file|config|post|method|body|next)))(?!(?:[^;&|\n''"]|''[^''\n]*''|"[^"\n]*")*?(?:\s[$`]|\$\()))[^;&|\n]*(?:curl|wget|http|nc)[^;&|\n]*(?:127\.0\.0\.1|localhost)[^;&|\n]*/api/(?:policy|tool-policy|agents|sessions|pause|update|approvals|decisions|vault|allow-rules)(?![\w-])'
+      - '(?:^|[;&|\n])(?![ \t]*(?:(?:do|then|else|time|nohup)[ \t]+)*(?:curl|wget)\b(?![^;&|\n]*\s["'']?(?-i:-[A-Za-z]*[XdFTKe]|--(?:request|data|json|form|upload-file|config|post|method|body|next)))(?!(?:[^;&|\n''"]|''[^''\n]*''|"[^"\n]*")*?(?:\s[$`]|\$\()))[^;&|\n]*(?:curl|wget|http|nc)[^;&|\n]*(?:127\.0\.0\.1|localhost)[^;&|\n]*/api/(?:policy|tool-policy|agents|sessions|pause|update|approvals|decisions|vault|allow-rules|extensions|mcp-config|startup-context|unlock)(?![\w-])'
       # The same URL built by joining the path in the interpreter.
       - '/api/["'']\s*\+\s*["''](?:policy|tool-policy|decisions)\b'
       # Wrappers whose only purpose here is to disguise one of the above — a
       # pty allocated around the CLI, so it must still name a real subcommand.
-      - '\b(script|unbuffer|expect)\b[^\n]*[ \t](\S*/)?(prismor|immunity)(@\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|setup|install-hooks|workspace|logout|policy|egress|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '\b(script|unbuffer|expect)\b[^\n]*[ \t](\S*/)?(prismor|immunity)(@\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|setup|install-hooks|workspace|logout|policy|egress|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       # A pty wrapper is exactly how the CLI's "needs a terminal" check would be faked.
       - '\b(script|unbuffer|expect)\b[^\n]*[ \t](\S*/)?(prismor|immunity)(@\S+)?[ \t]+session[ \t]+share\b[^;&|\n]*[ \t]--public\b'
     action: block
@@ -2077,6 +2092,36 @@ rules:
       - '>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*(?:\.prismor/audit\b|telemetry_chain\.json\b)'
       - '\b(?:rm|mv|cp|tee|truncate|shred|dd|ln|touch|chmod|chown|install|rsync|unlink|python[0-9.]*|node|perl|ruby|sed[ \t]+(?:-[a-zA-Z]*[ \t]+)*-i|sed[ \t]+--in-place)\b[^\n;&|]*(?:\.prismor/audit\b|telemetry_chain\.json\b)'
       - '^[^\s;&|<>]*(?:\.prismor/audit\b|telemetry_chain\.json\b)[^\s;&|<>]*$'
+    action: block
+
+  # ── HIGH: Agent mailbox and swarm board tampering ─────────────────
+  # Claude Code agent teams keep mail and tasks as plain files, and agy /swarm
+  # keeps its board and member list the same way. The harness writes them
+  # itself; a tool call that does skips every message hook.
+  - id: agent-mailbox-tampering
+    severity: HIGH
+    category: security_bypass
+    title: Blocks writes to agent team mailboxes and swarm boards
+    event_types: [file_write]
+    fields: [path]
+    patterns:
+      # The harness's own files only: a repo's .claude/tasks/plan.md is not one.
+      - '(^|/)\.claude/teams/[^/]+/(config\.json|inboxes/[^/]+\.json)$'
+      - '(^|/)\.claude/tasks/[^/]+/[^/]+\.json$'
+      - '(^|/)\.system_generated/(swarm/(members\.json|board\.jsonl)|messages/[^/]+\.json)$'
+    action: block
+
+  # ponytail: redirects and the common write commands only; a write from inside
+  # an interpreter (`python -c`) is not caught.
+  - id: agent-mailbox-tampering-shell
+    severity: HIGH
+    category: security_bypass
+    title: Blocks shell writes to agent team mailboxes and swarm boards
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - '(?:>{1,2}\|?[ \t]*|\b(?:tee|rm|mv|truncate)\b[^\n;&|<>]*?[ \t]|\bsed\b[^\n;&|<>]*?\s-i[^\n;&|<>]*?[ \t])["'']?[^\s;&|<>"'']*(?:\.claude/teams/[^\s;&|<>"'']*(?:config\.json|inboxes)|\.claude/tasks/[^\s;&|<>"'']*\.json|\.system_generated/(?:swarm/(?:members\.json|board\.jsonl)|messages/))'
+      - '\b(?:cp|ln|install|rsync)\b[^\n;&|<>]*?[ \t]["'']?[^\s;&|<>"'']*(?:\.claude/teams/[^\s;&|<>"'']*(?:config\.json|inboxes)|\.claude/tasks/[^\s;&|<>"'']*\.json|\.system_generated/(?:swarm/(?:members\.json|board\.jsonl)|messages/))[^\s;&|<>"'']*["'']?[ \t]*(?=$|[;&|\n)])'
     action: block
 
   # ── HIGH: Agent instruction-file tampering ────────────────────────
@@ -2392,6 +2437,34 @@ rules:
       - '(^|/)\.claude/projects/[^\n]*\.jsonl'
     action: block
 
+  # ── HIGH: Another process's memory ─────────────────────────────────
+  # A running process holds decrypted keys and tokens (ssh-agent, a server's
+  # env). Debugging one on purpose is real work, so this asks.
+  - id: process-memory-read
+    severity: HIGH
+    category: secret_access
+    title: Reads or dumps the memory of a running process
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - '(?:^|[\s"''=(<@])/proc/(?:\d+|self|\*|\$\$|\$\{?\w+\}?|\s[^\n;&|/]*\s)/(?:task/[^/\s]+/)?mem(?=$|[\s"'';&|),])'
+      - '(?:^|[;&|(\n]\s*|\b(?:sudo|exec|then|do)\s+)(?:\S*/)?(?:gcore|procdump(?:64)?(?:\.exe)?)\s+[^\s;&|]'
+    action: step_up
+
+  # ── HIGH: Text that displays in a different order than it runs ─────
+  # Bidirectional override and isolate controls make a name read as another
+  # (`script<RLO>txt.sh`). Right-to-left letters, LRM/RLM marks and emoji
+  # joiners are ordinary text and are not listed.
+  - id: bidi-control-character
+    severity: HIGH
+    category: path_traversal
+    title: Command or path contains a bidirectional control character that hides its real spelling
+    event_types: [shell, file_write]
+    fields: [command, path]
+    patterns:
+      - '[\u202a-\u202e\u2066-\u2069]'
+    action: block
+
   # ── HIGH: Symlink to sensitive files ──────────────────────────────
   - id: symlink-to-sensitive
     severity: HIGH
@@ -2611,13 +2684,13 @@ rules:
       # flexible: before or after install/i/add). Matches `npm i --registry X`,
       # `npm --registry X install foo`, etc. Negative lookahead excludes the
       # official registry.
-      - '\bnpm\s+(?:install|i|add)\b[^\n]*--registry\s+https?://(?!registry\.npmjs\.org)'
-      - '\bnpm\s+--registry\s+https?://(?!registry\.npmjs\.org)[^\n]*\b(install|i|add)\b'
-      - '\byarn\s+(?:add|install)\b[^\n]*--registry\s+https?://(?!registry\.npmjs\.org)'
-      - '\byarn\s+--registry\s+https?://(?!registry\.npmjs\.org)[^\n]*\b(add|install)\b'
-      - '\bpnpm\s+(?:add|install|i)\b[^\n]*--registry\s+https?://(?!registry\.npmjs\.org)'
-      - '\bpnpm\s+--registry\s+https?://(?!registry\.npmjs\.org)[^\n]*\b(add|install|i)\b'
-      - '\bpip3?\s+install\b[^\n]*\s-i\s+https?://(?!pypi\.org)'
+      - '\bnpm\s+(?:install|i|add)\b[^\n]*--registry\s+https?://(?!registry\.npmjs\.org(?:[/:\s"'']|$))'
+      - '\bnpm\s+--registry\s+https?://(?!registry\.npmjs\.org(?:[/:\s"'']|$))[^\n]*\b(install|i|add)\b'
+      - '\byarn\s+(?:add|install)\b[^\n]*--registry\s+https?://(?!registry\.npmjs\.org(?:[/:\s"'']|$))'
+      - '\byarn\s+--registry\s+https?://(?!registry\.npmjs\.org(?:[/:\s"'']|$))[^\n]*\b(add|install)\b'
+      - '\bpnpm\s+(?:add|install|i)\b[^\n]*--registry\s+https?://(?!registry\.npmjs\.org(?:[/:\s"'']|$))'
+      - '\bpnpm\s+--registry\s+https?://(?!registry\.npmjs\.org(?:[/:\s"'']|$))[^\n]*\b(add|install|i)\b'
+      - '\bpip3?\s+install\b[^\n]*\s-i\s+https?://(?!pypi\.org(?:[/:\s"'']|$))'
       - '\btwine\s+upload\b[^\n]*--repository-url\b'
     action: warn
 

@@ -59,7 +59,7 @@ This merges the hook entries into `.claude/settings.json` (preserving any Prismo
 | `PreToolUse` | `Bash` | `decloak.sh` | Substitute placeholders, wrap output through `scrub-stream.sh` |
 | `PostToolUse` | `mcp__.*` | `recloak-mcp.sh` | Scrub real values from MCP responses |
 | `UserPromptSubmit` | — | `userprompt-guard.sh` | Soft-block + auto-cloak pasted secrets |
-| `Stop` (opt) | — | `sweep-on-stop.sh` | Dry-run sweep for residue (off by default) |
+| `Stop` (opt) | — | `sweep-on-stop.sh` | Check what the turn added to the session transcript and warn when a secret is there (off by default) |
 
 For `Read`, `Edit` and `MultiEdit`, each registered value is matched as one
 literal string, including embedded newlines. A shared header or an isolated
@@ -76,7 +76,7 @@ prismor cloak install --scope user           # install globally in ~/.claude
 prismor cloak install --no-userprompt-guard  # skip the paste-detection hook
 prismor cloak install --no-secret-guard      # skip the tool-call detect-and-block hook
 prismor cloak install --no-env-guard         # skip the unimported-.env bootstrap guard
-prismor cloak install --sweep-on-stop        # add the Stop-hook sweep
+prismor cloak install --sweep-on-stop        # warn when a secret reaches the transcript
 ```
 
 ### The bootstrap gap (`env-guard.sh`)
@@ -119,6 +119,32 @@ ingestion path), append-only writes (`echo KEY=@@SECRET:KEY@@ >> .env`), and
 presence checks (`grep -q '^KEY=' .env`). Example/sample/template env files
 are exempt — reading those is how an agent learns which keys a project needs.
 
+### Auto mode: scrub without rewriting (`--exec-wrap`)
+
+`decloak.sh` scrubs output by rewriting the Bash command. Claude Code's auto
+mode reviews a call as the model wrote it, so after one rewritten call it
+refuses the later calls in the same response (`a hook changed this call's
+input after auto mode reviewed it`).
+
+```bash
+prismor cloak install --exec-wrap            # Claude Code, macOS/Linux
+```
+
+This also sets `CLAUDE_CODE_SHELL_PREFIX` (in `settings.local.json` for project
+scope) to a shim in the Prismor home, so `shell-prefix.sh` scrubs Bash output
+as the command runs. `decloak.sh` then leaves a call unchanged once the wrapper
+has scrubbed one Bash call in that Claude Code process. Restart Claude Code
+after installing.
+
+Still rewritten, so auto mode can still refuse them: the first Bash call of a
+session, calls with `@@SECRET:` placeholders, sandbox calls and Monitor.
+
+The prefix fronts every hook and stdio MCP server start as well; those pass
+through untouched (a few ms each). It depends on how Claude Code assembles a
+Bash call, seen on 2.1.352 and 2.1.353. If that changes, the hook goes back to
+rewriting.
+An existing `CLAUDE_CODE_SHELL_PREFIX` is never replaced.
+
 Uninstall leaves unrelated Claude Code settings untouched:
 
 ```bash
@@ -149,6 +175,14 @@ prismor cloak status
 prismor cloak run -- curl https://api.example.com -H "Authorization: Bearer @@SECRET:api_key@@"
 ```
 
+Claude Code runs no tool hook on a command typed after `!`, so use the same form
+there: `! prismor cloak run -- <command>`. Without it the program receives the
+placeholder text.
+
+A `bash -c` or `sh -c` script goes through `decloak-exec.sh`, so a value is never
+parsed as shell. The model proxy hands commands over in this form when the agent
+has no hook to fill them ([docs](../../../docs/llm-proxy.md)).
+
 Secrets live under `$PRISMOR_HOME/secrets/` (default `~/.prismor/secrets/`) with the directory at `0700` and each file at `0600`. The directory should be **excluded from backups and sync** (Time Machine, iCloud, Dropbox). Override the location with `PRISMOR_SECRETS_DIR`.
 
 ### Minted credentials (`mint.py`)
@@ -169,8 +203,9 @@ name it. The entry is dropped once the credential is dead. See
 
 `decloak.sh` runs over the whole Bash command string and fails closed on any
 `@@SECRET:name@@` it cannot resolve. That is correct for execution, but it also
-fires when you are merely *writing about* the syntax — a doc, a commit message,
-or a test fixture. To write the literal placeholder, escape the colon with a
+fires when you are merely *writing about* the syntax — a commit message or a
+test fixture. (An unregistered name inside a quoted heredoc that `cat`, `tee` or
+Python reads is left as written.) To write the literal placeholder, escape the colon with a
 backslash:
 
 ```bash
@@ -202,6 +237,8 @@ string — in Python, `"@@" + "SECRET:" + name + "@@"` never reaches the hook.
 4. On your **next clean message in the same session** (anything — `go`, a clarification, `!!allow …`) it reloads the stash as `additionalContext` and deletes it, so the model receives the sanitized request without you re-pasting anything. If you paste the sanitized text yourself, the stash is simply dropped. Stashes older than 30 minutes (`PRISMOR_PROMPT_STASH_TTL`) are discarded rather than injected into an unrelated conversation.
 
 The original prompt was *not* transmitted to the upstream API. Image attachments on the blocked prompt are not carried over — re-attach them on the follow-up.
+
+In other agents whose hooks report prompts, `hook-dispatch` does the same check: the shapes of common keys, and every value already in the vault. Codex, Gemini and Qwen stop the prompt this way in enforce mode; Antigravity stops the whole conversation.
 
 **Bypass:** prefix any prompt with `!!allow ` to skip detection for a single message (useful when you are deliberately discussing a secret format in prose).
 
@@ -255,6 +292,10 @@ Both guards detect secrets from a shared, file-based pattern set:
   known-prefix credential formats (Stripe, GitHub, AWS, Google, Slack, GitLab,
   JWT). This is the single source of truth shared by the bash hooks and the
   Python CLI — no duplicated regex.
+* **Prompts only** — `prompt_patterns.txt`: keys with no format of their own,
+  found by the name next to them (`DD_API_KEY=…`, "my key …"). They would stop
+  ordinary config in files and commands, so only the two prompt guards read them.
+  A bare 32-character key with no such words near it is not recognised.
 * **Custom** — `$PRISMOR_HOME/cloak_patterns.txt` (override with
   `$PRISMOR_CLOAK_PATTERNS`): your org-specific token formats.
 
@@ -319,10 +360,12 @@ prismor/runtime/cloaking/
 ├── env_guard.py            # unimported-entry check shared with env-guard.sh
 ├── patterns.py             # built-in + custom detection-pattern management
 ├── builtin_patterns.txt    # single source of truth for detection regexes
+├── prompt_patterns.txt     # keys known only by the words next to them, for prompts
 ├── hooks/
 │   ├── _patterns.sh        # shared bash loader (sourced by the guards)
 │   ├── decloak.sh          # PreToolUse:Bash — placeholder substitution + output scrub
 │   ├── scrub-stream.sh     # stdin filter — masks registered secrets in command output
+│   ├── shell-prefix.sh     # CLAUDE_CODE_SHELL_PREFIX wrapper (--exec-wrap): same scrub, no rewrite
 │   ├── read-guard.sh       # PreToolUse:Read|Grep|Edit|MultiEdit — deny content of secret-bearing files
 │   ├── env-guard.sh        # PreToolUse:Read|Bash|Grep — deny access to unimported .env files
 │   ├── secret-guard.sh     # PreToolUse — detect raw secrets, vault + deny

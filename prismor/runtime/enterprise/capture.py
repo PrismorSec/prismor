@@ -15,6 +15,7 @@ is therefore its own ``decision`` field, and ``verdict`` only gets more honest:
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 ENV = "PRISMOR_TELEMETRY_EXTENDED_CAPTURE"
@@ -171,6 +172,67 @@ def honest_verdict(legacy: str, cap: Dict[str, Any]) -> str:
 
 _FIELDS = (("check_phase", 10), ("decision", 20), ("decided_by", 20), ("decision_basis", 40),
            ("decision_rule_id", 80), ("hook_scope", 20), ("parent_session_id", 80))
+
+
+_LABEL = re.compile(r"[A-Za-z][A-Za-z_-]{0,29}")
+_ID = re.compile(r"[A-Za-z0-9._:-]{1,80}")
+
+
+def call_facts(event: Dict[str, Any]) -> Dict[str, Any]:
+    """What the agent itself said about the call, from its hook payload: the
+    permission mode it ran under, the effort level, the prompt it belongs to and
+    how long the tool took (prompts and hooks excluded). Labels, an id and a
+    number, so safe in redacted mode; anything else is dropped."""
+    meta = event.get("metadata")
+    raw = meta.get("raw") if isinstance(meta, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    effort = raw.get("effort")
+    if isinstance(effort, dict):  # Claude Code sends {"level": "high"}
+        effort = effort.get("level")
+    out: Dict[str, Any] = {}
+    for key, value, shape in (("permission_mode", raw.get("permission_mode"), _LABEL),
+                              ("effort", effort, _LABEL), ("prompt_id", raw.get("prompt_id"), _ID)):
+        if isinstance(value, str) and shape.fullmatch(value):
+            out[key] = value
+    took = raw.get("duration_ms")
+    if isinstance(took, (int, float)) and not isinstance(took, bool) and 0 <= took < 2**31:
+        out["tool_duration_ms"] = int(took)
+    return out
+
+
+def started_agent(event: Dict[str, Any]) -> Optional[str]:
+    """The id of the agent a launch started. Only the result says it (Claude
+    Code's ``agentId``), so the check before the launch has none. Read from the
+    payload: the event's ``response`` is cut, and a long result loses the id."""
+    meta = event.get("metadata")
+    raw = meta.get("raw") if isinstance(meta, dict) else None
+    result = raw.get("tool_response") if isinstance(raw, dict) else None
+    if event.get("type") != "subagent_spawn" or not isinstance(result, dict):
+        return None
+    agent = result.get("agentId")
+    return agent if isinstance(agent, str) and _ID.fullmatch(agent) else None
+
+
+def peer_session(event: Dict[str, Any]) -> Optional[str]:
+    """The session at the other end of a message between two sessions. The
+    message names it by the desktop app's own id (``local_…``), which means
+    nothing off this machine; this is the id its events are recorded under."""
+    meta = event.get("metadata")
+    if not isinstance(meta, dict):
+        return None
+    app_id = meta.get("from_session")
+    if not app_id:
+        raw = meta.get("raw")
+        given = raw.get("tool_input") if isinstance(raw, dict) else None
+        tool = str(meta.get("tool_name") or "")
+        if isinstance(given, dict) and (tool == "SendMessage" or tool.endswith("__send_message")):
+            app_id = given.get("to") or given.get("recipient") or given.get("session_id")
+    if not isinstance(app_id, str) or not app_id.startswith("local_"):
+        return None
+    from prismor.runtime.attribution import claude_session_for
+    found = claude_session_for(app_id)
+    return found if _ID.fullmatch(found) else None
 
 
 def record_fields(cap: Dict[str, Any]) -> Dict[str, Any]:

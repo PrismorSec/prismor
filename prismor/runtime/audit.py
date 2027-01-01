@@ -81,6 +81,7 @@ def run_audit(
     findings.extend(_check_cloaking(workspace))
     findings.extend(_check_secret_permissions())
     findings.extend(_check_feed_signature(repo_root))
+    findings.extend(_check_feed_freshness())
     findings.extend(_check_egress_allowlist(workspace))
     findings.extend(_check_network_rules(workspace))
     findings.extend(_check_sandbox(workspace))
@@ -493,6 +494,37 @@ def _check_feed_signature(repo_root: Path) -> List[AuditFinding]:
             message=f"Cannot verify feed signature — {detail}",
         ))
 
+    return findings
+
+
+def _check_feed_freshness() -> List[AuditFinding]:
+    """Date and source of the feed in use, and whether a downloaded feed was
+    set aside. Stale is LOW: an old feed should not fail an audit run in CI."""
+    from prismor.runtime.feed import STALE_AFTER_DAYS, feed_info, updated_ts
+    from prismor.runtime.paths import feed_cache_path
+    findings: List[AuditFinding] = []
+    info = feed_info()
+    cached = feed_cache_path()
+    if cached.exists() and info["source"] == "bundled":
+        result = verify_feed_file(cached, use_cache=False)
+        if result.status != SIG_VERIFIED:
+            findings.append(AuditFinding(
+                severity="HIGH", category="feed",
+                message=f"Downloaded feed {cached} does not verify ({result.detail or result.status}); "
+                        "the bundled feed is in use. Run: prismor feed update",
+            ))
+    if not info["updated"] or not updated_ts(info["updated"]):
+        return findings  # the signature check above already reported an unusable feed
+    when = f"{str(info['updated'])[:10]} ({info['source']})"
+    if info["stale"]:
+        findings.append(AuditFinding(
+            severity="LOW", category="feed",
+            message=f"Advisory feed is {info['age_days']} days old, updated {when}; "
+                    f"older than {STALE_AFTER_DAYS} days. Run: prismor feed update",
+        ))
+    else:
+        findings.append(AuditFinding(
+            severity="PASS", category="feed", message=f"Advisory feed updated {when}"))
     return findings
 
 

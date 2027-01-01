@@ -101,6 +101,22 @@ def test_anything_in_a_chain_that_is_not_ours_is_still_judged(engine, cmd):
     assert _judged(engine, cmd)
 
 
+def test_padding_does_not_slow_the_exemption_checks():
+    # Time grew with the square of the padding, so the hook ran out of time and
+    # the output was never judged.
+    import time
+    from prismor.runtime import policy_engine as pe
+    pad = " " * 8_000
+    commands = [head + tail for head in ("prismor status", "gh pr view 1", "cat a")
+                for tail in (pad + "; cat x", pad + "| cat x", " | grep" + pad + "; x", " a" * 2_000 + " ;x")]
+    commands.append("cat" + " -a" * 18 + " ;x")
+    start = time.perf_counter()
+    for cmd in commands:
+        for pattern in (pe._PRISMOR_STATUS_CMD, pe._GH_VIEW_CMD, pe._PLAIN_READ_CMD):
+            assert pattern.match(cmd) is None, cmd[:40]
+    assert time.perf_counter() - start < 2
+
+
 def test_top_level_help_does_not_trip_the_keyword_heuristic(capsys):
     # Prismor's own help scored 0.84 on the heuristic ("Remove IDE hooks" read
     # as a policy-deletion request), which is what flagged it inside a chained

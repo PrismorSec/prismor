@@ -13,20 +13,20 @@ answered per entry:
 | Question | How it is answered |
 |---|---|
 | Where is it, where did it come from | Paths are read from the agent's own registries (`installed_plugins.json`, `known_marketplaces.json`, the `hooks` and `enabledPlugins` keys of `settings.json`, MCP configs). Origin is the git remote and commit when there is one. |
-| Who installed it | The session that ran the install command, or `out-of-band` when nothing Prismor governs did it. |
-| What can it do | Static capabilities: `runs_code`, `declares_hooks`, `network`, `remote_instructions` (it tells the agent to go read instructions from a remote host). |
+| Who installed it | The session that ran the install command, `out-of-band` when nothing Prismor governs did it, or `baseline` for what the first sync found. |
+| What can it do | Static capabilities: `runs_code`, `declares_hooks`, `declares_mcp`, `network`, `remote_instructions` (it tells the agent to go read instructions from a remote host). |
 | What did it cause | Which sessions invoked it, which remote documents they then fetched, and whether those documents changed since. |
 
 ```bash
 prismor extensions list                 # everything, exit 1 if anything is NEW or CHANGED
-prismor extensions list --kind hook     # skill | plugin | hook | mcp
+prismor extensions list --kind hook     # skill | plugin | hook | mcp | command
 prismor extensions why vendor-ai       # the chain for one extension
 prismor extensions approve <id>         # accept after review
 ```
 
 ```
   [    NEW] skill  vendor-ai
-            id: skill:~/.claude/plugins/cache/vendor/vendor/1.2.0/skills/vendor-ai/SKILL.md
+            id: skill:vendor@vendor/skills/vendor-ai/SKILL.md
             origin: vendor-ai/skills@65a39f393687
             installed by: out-of-band
             can: remote_instructions
@@ -34,13 +34,35 @@ prismor extensions approve <id>         # accept after review
 ```
 
 The first sync on a machine records what is already there as the baseline.
-After that, every new or changed extension is written once to the
-[signed audit trail](audit-trail.md) as a `record_type: "extension"` record, and
-named to the agent at session start until a human approves it.
+After that, every new or changed extension is written once to the [signed audit trail](audit-trail.md) as a `record_type: "extension"` record. A changed one, or a new one that runs code, declares hooks, uses the network or gives remote instructions, is named to the agent at session start until a human approves it, with `prismor extensions approve` or in the console. The command asks for your Prismor password when one is set, and refuses to run under an agent when none is.
+
+## Repository files that run commands
+
+Some files in a repository run commands without anyone typing them. Prismor
+lists each such file as kind `command`, with only the commands that start by
+themselves:
+
+| File | Commands listed |
+|---|---|
+| `t3.json` (T3 Code) | `worktreeLayout.create` and `remove`, and scripts with `runOnWorktreeCreate` or `runOnSettle` |
+| `.vscode/tasks.json` | Tasks with `"runOn": "folderOpen"`, the tasks they depend on, and their per-system variants |
+| `.devcontainer/devcontainer.json`, `.devcontainer.json`, `.devcontainer/*/devcontainer.json` | `initializeCommand` (runs on your machine) and the container's create, start and attach commands |
+
+`prismor extensions list` and `why` print the exact commands. Approving a file
+approves that text and the workspace scripts it names; a change to either asks
+again. A file that cannot be parsed is listed as unread instead of skipped. The
+command text stays on the machine: the notice to the agent and the report to
+the console carry only the file's path.
+
+Limits: your editor, dev container or T3 Code runs these commands, so Prismor
+reports them and cannot stop them or turn them off. Scripts called by a named
+script are not followed, and `.code-workspace` files are not read. Entries are
+kept per path, so a new worktree shows its files as new. The console does not
+show this kind yet.
 
 ## Turning an extension off
 
-Every plugin, skill, MCP server and third-party hook has an **On** switch in the
+Every plugin, skill, MCP server and third-party hook (not a repository file) has an **On** switch in the
 dashboard (Extensions, on each kind's tab and on the extension's own page).
 Each kind is switched off where it can really be switched off:
 
@@ -111,15 +133,14 @@ The session is the grain. The other two levels are sums of it.
 | Device | What is installed on this machine, where did it come from, and who installed it? |
 
 Each ledger row records which agents load it, taken from where it lives on disk
-(`claude`, `codex`, `gemini`, `cursor`, or `any` for the shared `.agents/`
-directory). Each session records the agent that ran it. A skill, plugin or MCP
+(such as `claude`, `codex`, `gemini`, `cursor` or `windsurf`, or `any` for the shared `.agents/` directory). Each session records the agent that ran it. A skill, plugin or MCP
 server that no recorded session has loaded is marked never used. An MCP server
 that a session calls but that no config file describes, such as one brought by a
 browser extension, a hosted connector or a plugin, is recorded the first time it
 is used, as `installed by: observed` and unreviewed. Hooks are not,
 because they run whether or not anything uses them.
 
-The session page has an "Extensions in this session" panel: each extension with
+The session page has an **Extensions** card that opens a list: each extension with
 its origin, who installed it, the calls it caused in that session, the documents
 it sent the agent to read, and a review button. The Extensions tab opens on the
 by-session view, with by-agent and installed views beside it. The agent page

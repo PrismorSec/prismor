@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -150,6 +151,8 @@ def decloak_exec_wrap(command: str) -> Optional[str]:
     if os.name == "nt" or not placeholder_names(command) or unwrap_decloak_exec(command) != command:
         return None
     from prismor.runtime.egress import _only_prismor_dry_runs
+    if _is_cloak_run_command(command):
+        return None  # fills them itself; a value put in its `bash -c` text would be parsed as shell
     if _only_prismor_dry_runs(command):
         return None  # `prismor check "<cmd>"` judges the placeholder; it needs no value
     return (f"{_DIR_ENV}{shlex.quote(str(secrets_dir()))} {_CMD_ENV}{shlex.quote(command)} "
@@ -284,21 +287,73 @@ def is_scrubbable_secret(value: str) -> bool:
     return has_digit or has_symbol or has_mixed_case
 
 
+#: Every needle is at least this long: is_scrubbable_secret and encoded._MIN_VARIANT.
+_HEAD = 8
+
+
+@lru_cache(maxsize=4)
+def _needles(items: Tuple[Tuple[str, str], ...]) -> Tuple[Tuple[Tuple[str, str], ...], frozenset]:
+    """``(needle, name)`` pairs, the raw values longest first and then their
+    encoded forms (encoded.py), and the first ``_HEAD`` characters of each. Kept
+    per vault content: a proxied request scrubs thousands of strings."""
+    # A vault file often ends in a newline that the text being scrubbed lacks.
+    eligible = [(v.strip(), n) for n, v in items if is_scrubbable_secret(v.strip())]
+    encoded = [(form, n) for v, n in eligible for form in variants(v)]
+    by_length = {"key": lambda pair: len(pair[0]), "reverse": True}
+    pairs = tuple(sorted(eligible, **by_length) + sorted(encoded, **by_length))
+    return pairs, frozenset(needle[:_HEAD] for needle, _ in pairs)
+
+
+def _may_hold(text: str, heads: frozenset) -> bool:
+    """False when no needle can be in ``text``: one pass instead of one per needle."""
+    return not heads.isdisjoint(text[i:i + _HEAD] for i in range(len(text) - _HEAD + 1))
+
+
+def secret_names_in(text: str) -> List[str]:
+    """Names of the registered secrets whose value, raw or encoded, is in ``text``."""
+    pairs, heads = _needles(tuple(_read_secret_map().items()))
+    if not _may_hold(text, heads):
+        return []
+    return sorted({name for needle, name in pairs if needle in text})
+
+
 def scrub_text(text: str, *, secrets: Optional[Dict[str, str]] = None) -> str:
     """Replace registered raw secret values with placeholders."""
-    secrets = _read_secret_map() if secrets is None else secrets
+    pairs, heads = _needles(tuple((_read_secret_map() if secrets is None else secrets).items()))
     out = text
-    # A vault file often ends in a newline that the text being scrubbed lacks.
-    eligible = [(n, v.strip()) for n, v in secrets.items() if is_scrubbable_secret(v.strip())]
-    for name, value in sorted(eligible, key=lambda item: len(item[1]), reverse=True):
-        out = out.replace(value, f"@@SECRET:{name}@@")
-    # Then its base64 / hex / URL-encoded / reversed forms (encoded.py).
-    encoded = [(v, n) for n, value in eligible for v in variants(value)]
-    for variant, name in sorted(encoded, key=lambda item: len(item[0]), reverse=True):
-        if variant in out:
-            out = out.replace(variant, f"@@SECRET:{name}@@")
+    if _may_hold(out, heads):
+        for needle, name in pairs:
+            if needle in out:
+                out = out.replace(needle, f"@@SECRET:{name}@@")
     # The same forms split by line wraps or spacing (base64, xxd -p, od).
-    return scrub_wrapped(out, [(v, n) for n, v in eligible] + [(v, n) for v, n in encoded])
+    return scrub_wrapped(out, pairs) if _may_hold("".join(out.split()), heads) else out
+
+
+def mask_unregistered_keys(text: str) -> str:
+    """Mask private keys that are not in the vault whole. Goes before
+    :func:`scrub_text`: the guards vault a pasted key's header and first line,
+    and swapping those for a placeholder would leave the other lines readable."""
+    if "PRIVATE" not in text:
+        return text
+    from prismor.runtime.cloaking.patterns import mask_private_keys
+    return mask_private_keys(text, (v for v in _read_secret_map().values() if is_scrubbable_secret(v.strip())))
+
+
+def mask_response_main() -> None:
+    """For recloak-mcp.sh: a tool response as JSON on stdin, printed back with
+    unregistered private keys masked in every string."""
+    import json
+
+    def walk(x):
+        if isinstance(x, str):
+            return mask_unregistered_keys(x)
+        if isinstance(x, list):
+            return [walk(v) for v in x]
+        return {k: walk(v) for k, v in x.items()} if isinstance(x, dict) else x
+
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    json.dump(walk(json.load(sys.stdin)), sys.stdout, ensure_ascii=False, separators=(",", ":"))
 
 
 def _split_env_assignments(args: List[str]) -> tuple[Dict[str, str], List[str]]:
@@ -842,8 +897,15 @@ def antigravity_cloak_finding(event: Dict[str, Any], session_id: str) -> Optiona
     return finding
 
 
-def _resolved_command_block(argv: List[str]) -> Optional[str]:
-    """Screen the command after placeholders are filled in.
+def _cloak_run_workspace() -> Path:
+    """The workspace `prismor allow` writes to when run from this folder."""
+    from prismor.runtime.store import infer_default_workspace
+    named = os.environ.get("PRISMOR_WORKSPACE")
+    return Path(named).resolve() if named else infer_default_workspace(Path.cwd())
+
+
+def _command_finding(argv: List[str]) -> Optional[Dict[str, Any]]:
+    """The finding that refuses this command, or None.
 
     The hook only sees the placeholder text. The resolved argv is what
     actually runs, so it has to meet the same policy.
@@ -852,17 +914,71 @@ def _resolved_command_block(argv: List[str]) -> Optional[str]:
     from prismor.runtime.policy_engine import PolicyEngine
 
     command = shlex.join(argv)
-    findings = PolicyEngine(workspace=Path.cwd()).evaluate(
+    engine = PolicyEngine(workspace=_cloak_run_workspace())
+    # Its policy is loaded. The command runs here, so its scripts are found here.
+    engine.workspace = Path.cwd()
+    findings = engine.evaluate(
         {"type": "shell", "command": command}, index=0
     )
     # The secrets are meant to be in the resolved argv, so a secret rule fires
     # on every `cloak run curl -H "Authorization: ..."`. The hook already ran
     # those rules on the placeholder text; here only the action matters.
     findings = [f for f in findings if f.get("category") != "secret_exfiltration"]
-    hit = should_block(findings, {"type": "shell", "agent_event": "PreToolUse"})
-    if hit is None:
+    return should_block(findings, {"type": "shell", "agent_event": "PreToolUse"})
+
+
+def _resolved_command_block(argv: List[str]) -> Optional[str]:
+    """The id of the rule that refuses this resolved command, or None."""
+    hit = _command_finding(argv)
+    return None if hit is None else str(hit.get("ruleId") or "blocked")
+
+
+def _refusal_help(rule_id: str, argv: List[str], secrets: Dict[str, str]) -> str:
+    """What the rule matched and how to unblock it, for the terminal.
+
+    ``argv`` is the command with its placeholders. Evidence from the resolved
+    command is cut and requoted, so scrubbing it could leave part of a secret.
+    """
+    try:
+        from prismor.runtime.canary import agent_view
+        from prismor.runtime.enterprise import identity, workspace_scope
+        from prismor.runtime.unblock import format_unblock
+        hit = _command_finding(argv)
+        if hit is None or hit.get("ruleId") != rule_id:
+            hit = {"ruleId": rule_id}
+            matched = "only matches once the placeholders are filled in, so the text is not shown"
+        else:
+            hit = agent_view(hit)
+            matched = str(hit.get("evidence") or "")
+        workspace = _cloak_run_workspace()
+        steps = format_unblock(
+            # An exception naming a placeholder could never match the real command.
+            {**hit, "evidence": ""} if placeholder_names(str(hit.get("evidence") or "")) else hit,
+            workspace=workspace,
+            org_managed=workspace_scope.is_managed(workspace),
+            enrolled=identity.is_enrolled(),
+        )
+        lines = [str(hit.get("title") or ""), f"Matched: {matched}" if matched else "", steps]
+        from prismor.runtime.tui_format import safe_text
+        text = scrub_text("\n".join(line for line in lines if line), secrets=secrets)
+        return "".join(f"{safe_text(line)}\n" for line in text.split("\n"))
+    except Exception:
+        return ""  # the refusal never depends on its help text
+
+
+def _shell_script(argv: List[str]) -> Optional[str]:
+    """The script of a ``bash -c`` call whose placeholders decloak-exec.sh can
+    fill, or None. That resolver reads bash, so a zsh script is left alone."""
+    if (os.name == "nt" or len(argv) not in (3, 4) or os.path.basename(argv[0]) not in ("bash", "sh")
+            or argv[1] not in ("-c", "-lc", "-cl", "-ic") or not placeholder_names(argv[2])
+            or placeholder_names(argv[0]) or placeholder_names("".join(argv[3:]))):
         return None
-    return str(hit.get("ruleId") or "blocked")
+    from prismor.runtime.cloaking import mint
+    # ponytail: the resolver revokes and forgets a minted value before its output
+    # could be masked here, so minted names keep the old path. They are plain tokens.
+    if set(placeholder_names(argv[2])) & mint.stand_ins().keys():
+        return None
+    return argv[2]
 
 
 def run_decloaked_command(argv: Iterable[str]) -> int:
@@ -902,6 +1018,7 @@ def run_decloaked_command(argv: Iterable[str]) -> int:
                          f"{' / '.join(me) or 'this agent'} (Vault in the dashboard)\n")
         return 2
 
+    script = _shell_script(command_args)
     from prismor.runtime.cloaking import bindings
     bound = bindings.load(secrets_dir())
     if bound:
@@ -910,14 +1027,16 @@ def run_decloaked_command(argv: Iterable[str]) -> int:
             sys.stderr.write("error: prismor cloak run refused: a secret bound to its hosts "
                              "can't go into an environment variable\n")
             return 2
-        why = bindings.check_argv(command_args, bound, {**os.environ, **env_updates})
+        why = (bindings.check_argv(command_args, bound, {**os.environ, **env_updates})
+               if script is None else None)  # decloak-exec.sh checks a script
         if why:
             sys.stderr.write(f"error: prismor cloak run refused: {why}\n")
             return 2
 
     blocked = _resolved_command_block(resolved)
     if blocked is not None:
-        sys.stderr.write(f"error: prismor cloak run refused: {blocked}\n")
+        sys.stderr.write(f"error: prismor cloak run refused: {blocked}\n"
+                         + _refusal_help(blocked, command_args, secrets))
         return 2
     from prismor.runtime.cloaking.sources import SourceError
     old_term = None
@@ -931,6 +1050,12 @@ def run_decloaked_command(argv: Iterable[str]) -> int:
                 secrets.update(fresh)
                 resolved_env = {k: decloak_text(v, secrets=secrets) for k, v in env_updates.items()}
                 resolved = [decloak_text(arg, secrets=secrets) for arg in command_args]
+            if script is not None:
+                # Pasted into the script, a value is parsed as shell: `$(...)` in
+                # one ran, and a dropped backslash got past the output masking.
+                resolved_env.update(PRISMOR_CLOAK_CMD=script, PRISMOR_SECRETS_DIR=str(secrets_dir()))
+                resolved = (["bash", str(_DECLOAK_EXEC)] if command_args[1] == "-c" else
+                            [*command_args[:2], f"exec bash {shlex.quote(str(_DECLOAK_EXEC))}"])
             proc = subprocess.run(resolved, capture_output=True, check=False, env={**os.environ, **resolved_env})
     except SourceError as exc:
         sys.stderr.write(f"error: prismor cloak run refused: no credential could be minted: {exc}\n")
@@ -1012,6 +1137,38 @@ def auto_cloak_prompt_with_sanitized(prompt: str) -> Tuple[List[str], str]:
     if not prompt or prompt.lstrip().startswith("!!allow "):
         return [], prompt
 
+    # A value already in the vault, typed as is. The patterns only know the shapes
+    # of common keys; a registered database password has none (userprompt-guard.sh
+    # does the same for Claude Code). Longest first, so a value inside another
+    # one does not break it up, and never inside a placeholder.
+    names: List[str] = []
+    existing = _read_secret_map()
+    by_value = {v.strip(): k for k, v in existing.items() if v.strip()}
+
+    def _vault(val: str) -> str:
+        name = by_value.get(val)
+        if not name:
+            name = by_value[val] = "auto_" + hashlib.sha256(val.encode("utf-8")).hexdigest()[:8]
+            _store.add_secret(name, val)
+        if name not in names:
+            names.append(name)
+        return f"@@SECRET:{name}@@"
+
+    # Private keys first and whole: any other step would take out one line of a
+    # key and leave the rest in the prompt.
+    for block in _patterns.private_key_blocks(prompt):
+        prompt = prompt.replace(block, _vault(block))
+
+    for name, value in sorted(existing.items(), key=lambda item: len(item[1]), reverse=True):
+        value = value.strip()
+        if not is_scrubbable_secret(value) or value not in prompt:
+            continue
+        parts = re.split(f"({_PLACEHOLDER_SPAN_RE.pattern})", prompt)
+        if any(value in part for part in parts[::2]):
+            names.append(name)
+            prompt = "".join(part if i % 2 else part.replace(value, f"@@SECRET:{name}@@")
+                             for i, part in enumerate(parts))
+
     placeholder_spans = [m.span() for m in _PLACEHOLDER_SPAN_RE.finditer(prompt)]
 
     def _in_placeholder(start: int, end: int) -> bool:
@@ -1032,29 +1189,13 @@ def auto_cloak_prompt_with_sanitized(prompt: str) -> Tuple[List[str], str]:
         except re.error:
             continue
 
-    if not found_values:
-        return [], prompt
-
-    existing = _read_secret_map()
-    by_value = {v.strip(): k for k, v in existing.items() if v.strip()}
-
-    names: List[str] = []
-    val_to_name: List[Tuple[str, str]] = []
-    for val in found_values:
-        name = by_value.get(val)
-        if not name:
-            digest = hashlib.sha256(val.encode("utf-8")).hexdigest()[:8]
-            name = f"auto_{digest}"
-            _store.add_secret(name, val)
-            by_value[val] = name
-        if name not in names:
-            names.append(name)
-        val_to_name.append((val, name))
-
-    sanitized = prompt
-    for val, name in sorted(val_to_name, key=lambda item: len(item[0]), reverse=True):
-        sanitized = sanitized.replace(val, f"@@SECRET:{name}@@")
-    return names, sanitized
+    placeholders = [(val, _vault(val)) for val in found_values]
+    for val, placeholder in sorted(placeholders, key=lambda item: len(item[0]), reverse=True):
+        prompt = prompt.replace(val, placeholder)
+    # Last, on what is left: these have no shape, only a name beside them.
+    for val in _patterns.prompt_secrets(prompt):
+        prompt = prompt.replace(val, _vault(val))
+    return names, prompt
 
 
 def auto_cloak_prompt(prompt: str) -> List[str]:
@@ -1331,7 +1472,7 @@ def schedule_transcript_scrub(
         import json as _json
 
         code = (
-            "import json, sys, time; "
+            f"import json, sys, time; sys.path.insert(0, {str(Path(__file__).resolve().parents[3])!r}); "
             "from prismor.runtime.cloaking.runtime import resolve_transcript_path, scrub_transcript_file; "
             "ag, sid, tp, names = sys.argv[1], sys.argv[2], (sys.argv[3] or None), json.loads(sys.argv[4]); "
             "\nfor d in (1.5, 2.5):\n"
@@ -1342,7 +1483,7 @@ def schedule_transcript_scrub(
         )
         try:
             subprocess.Popen(
-                [sys.executable, "-c", code, agent, session_id, str(path) if path else "", _json.dumps(names)],
+                [sys.executable, "-I", "-c", code, agent, session_id, str(path) if path else "", _json.dumps(names)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

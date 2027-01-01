@@ -103,7 +103,10 @@ _EXEMPT_PRISMOR = {"status": None, "check": None, "query": None, "session": None
                    "egress": frozenset({"show", "report", "test"})}
 _PURE_CD = re.compile(r"\s*cd(?:\s+[^\s;&|<>`$(){}\\'\"*?]+)?\s*")
 _SHELLS = ("bash", "zsh", "sh", "dash", "ksh")
-_RUNNER_MODULE = "prismor.runtime.immunity_cli"
+# Started by path with -I, never -m: both the runner and the exempt commands start
+# in the project, and -m would import a project file named `prismor` or `json`
+# before anything is confined.
+_RUNNER = [sys.executable, "-I", str(Path(__file__).resolve().with_name("immunity_cli.py"))]
 _DELIM_RE = r"__PRISMOR_SANDBOX_[0-9a-f]{8}__"
 
 
@@ -447,7 +450,7 @@ def _windows_bash() -> Optional[str]:
 
 def _exec_unconfined(command: str) -> int:
     if is_exempt(command):
-        argv: Optional[List[str]] = [sys.executable, "-m", _RUNNER_MODULE] + shlex.split(command)[1:]
+        argv: Optional[List[str]] = _RUNNER + shlex.split(command)[1:]
     elif sys.platform == "win32":
         bash = _windows_bash()
         argv = [bash, "-c", command] if bash else None
@@ -705,7 +708,7 @@ def project_root(payload: Dict[str, Any], fallback: Path) -> Path:
 
 def runner(root: Path) -> str:
     """The shell words that start ``prismor sandbox run`` for ``root``."""
-    return (f"{shlex.quote(sys.executable)} -m {_RUNNER_MODULE} sandbox "
+    return (f"{' '.join(map(shlex.quote, _RUNNER))} sandbox "
             f"--workspace {shlex.quote(str(root))} run")
 
 
@@ -723,7 +726,7 @@ def unwrap_command(command: str) -> str:
     Only this interpreter's runner is recognised: a look-alike that starts a
     different program comes back unchanged and is judged as written.
     """
-    head = f"{shlex.quote(sys.executable)} -m {_RUNNER_MODULE} sandbox --workspace "
+    head = f"{' '.join(map(shlex.quote, _RUNNER))} sandbox --workspace "
     if not command or not command.startswith(head):
         return command
     m = re.match(r"(?:'[^']*'|[^\s'])+ run 3<<'(" + _DELIM_RE + r")'\n(.*)\n\1\s*\Z",

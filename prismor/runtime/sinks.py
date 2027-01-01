@@ -114,11 +114,11 @@ def _scrub_for_sink(value: Any) -> Any:
         return value
     try:
         from prismor.runtime.cloaking.patterns import all_patterns
-        from prismor.runtime.cloaking.runtime import scrub_text
+        from prismor.runtime.cloaking.runtime import mask_unregistered_keys, scrub_text
         from prismor.runtime.enterprise import telemetry as _telemetry
         from prismor.runtime.redaction import _URL_PASSWORD
 
-        out = scrub_text(value)
+        out = scrub_text(mask_unregistered_keys(value))
         out = _telemetry.scrub(out, _telemetry._compile_scrubbers(all_patterns()))
         out = _URL_PASSWORD.sub(r"\1[REDACTED]\3", out)
         return _KV_SECRET.sub(r"\1\2[REDACTED]", out)
@@ -737,6 +737,21 @@ def _dispatch_prismor(
             scrub_patterns = all_patterns()
         except Exception:
             scrub_patterns = []
+    # Data the org keeps from model providers does not go to us either: titles,
+    # and under full capture or logPayloads the text the agent handled. If the
+    # policy cannot be read, only the content-free record goes.
+    from prismor.runtime.redaction import mask_pii
+    workspace = Path(extra["workspace"]) if extra.get("workspace") else None
+
+    def mask(value: str) -> str:
+        return mask_pii(value, workspace)
+
+    try:
+        mask("")
+    except Exception:
+        mask = None  # type: ignore[assignment]
+        full_capture = False
+        raw_event = {k: v for k, v in raw_event.items() if k != "log_payloads"}
 
     device_extra = {
         **extra,
@@ -756,6 +771,7 @@ def _dispatch_prismor(
             extra=device_extra,
             full_capture=full_capture,
             scrub_patterns=scrub_patterns,
+            mask=mask,
         )
         _telemetry.assert_redacted(rec)  # fail closed if redacted path leaks
         _seal(rec)
@@ -804,6 +820,8 @@ def _dispatch_prismor(
     from prismor.runtime.enterprise import telemetry_spool as _spool
 
     timeout = float(cfg.get("timeout_seconds", 6))
+    from prismor.runtime.hook_failclosed import SoftDeadline
+    cut = False
     try:
         # The finding counts too: under extended capture an ask or a hit found
         # after the call ran is not recorded as "blocked", and is still an alert.
@@ -814,11 +832,14 @@ def _dispatch_prismor(
             _spool.append(records)
             if _spool.pending_count() >= FLUSH_BATCH:
                 upload_telemetry([], timeout=timeout)
+    except SoftDeadline:
+        cut = True  # the record may not be on disk yet: do not link to it
+        raise
     finally:
         # Uploaded, or spooled for the next upload: the console has (or will
         # have) this exact event id, so a block message may link to it. A key
         # the server just rejected delivered nothing.
-        if not _identity.revoked_backoff_active():
+        if not cut and not _identity.revoked_backoff_active():
             for finding in findings:
                 finding["onConsole"] = True
 
@@ -953,7 +974,7 @@ def upload_telemetry(
         timeout = min(timeout, max(0.5, left - 1.0))
 
     # Server caps batches at 500 events.
-    batch = _spool.drain(limit=max(0, 500 - len(records))) + records
+    batch, claimed = _spool.claim(max(0, 500 - len(records)), records)
     if not batch:
         return
 
@@ -973,10 +994,12 @@ def upload_telemetry(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # fixed or operator-configured URL  # nosec B310
             resp.read(16)  # drain
+        _spool.settle(claimed)
         _identity.clear_revoked()
         _spool.clear_backoff()
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
+            _spool.settle(claimed)
             # The control plane rejected our device key: revoked (or deleted).
             # Org policy is dropped (scope resolves local); built-in and
             # project rules keep running.
@@ -988,6 +1011,7 @@ def upload_telemetry(
             )
             return
         _spool.append(batch)
+        _spool.settle(claimed)
         # Over quota (402), too large (413) and rate-limited (429) fail the same
         # way on the next call: back off like a 5xx instead of re-posting the
         # spool on every tool call.
@@ -998,6 +1022,7 @@ def upload_telemetry(
         raise
     except (urllib.error.URLError, OSError):
         _spool.append(batch)
+        _spool.settle(claimed)
         _spool.note_upload_failure(now)
         raise
 
@@ -1181,6 +1206,10 @@ def dispatch_inventory(records: List[Dict[str, Any]], sinks: List[Dict[str, Any]
         return
     rows = [_scrub_obj(record) for record in records]
     for sink_cfg in sinks:
+        if not isinstance(sink_cfg, dict):
+            # e.g. `sinks: [my-siem]`. Raising here would starve the sinks after it.
+            sys.stderr.write("[prismor] inventory sink entry is not a mapping; skipped\n")
+            continue
         sink = _expand_env(sink_cfg)
         kind = str(sink.get("type", "")).lower()
         try:

@@ -6,10 +6,12 @@ Password required for all mutating operations.
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -89,6 +91,18 @@ CONFIG_ALLOWLIST = {
     # Tokens the Gemini CLI and Copilot CLI need to keep working.
     "oauth_creds.json",
     "mcp-config.json",
+    # Claude Code's login and per-machine settings, and the files that hold MCP
+    # server tokens for Codex, Cursor, Windsurf, Kilo Code and Crush.
+    ".credentials.json",
+    ".claude.json",
+    "settings.local.json",
+    "config.toml",
+    "mcp.json",
+    ".mcp.json",
+    "mcp_config.json",
+    "mcp_settings.json",
+    "crush.json",
+    "secrets.yaml",
 }
 
 # ANSI
@@ -168,25 +182,49 @@ def _vault_decrypt(ciphertext: bytes, passphrase: str) -> bytes:
 
 
 def _read_text(filepath: str) -> str:
-    """Read a file BOM-aware (PowerShell writes UTF-16); remember its encoding."""
+    """Read a file BOM-aware (PowerShell writes UTF-16)."""
     raw = Path(filepath).read_bytes()
-    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        _ENC[filepath] = "utf-16"
-    elif raw[:3] == b"\xef\xbb\xbf":
-        _ENC[filepath] = "utf-8-sig"
     try:
         return decode_bytes(raw, strict=True)
     except UnicodeDecodeError:
         return raw.decode("utf-8", errors="replace")
 
 
-_ENC: dict[str, str] = {}
+def _encoding(data: bytes) -> str:
+    return {b"\xff\xfe": "utf-16-le", b"\xfe\xff": "utf-16-be"}.get(bytes(data[:2]), "utf-8")
 
 
-def _write_text(filepath: str, text: str) -> None:
-    # newline="" keeps the file's line endings; the original BOM/encoding is kept.
-    with open(filepath, "w", encoding=_ENC.get(filepath, "utf-8"), newline="") as fh:
-        fh.write(text)
+def _patch_file(filepath: str, edits: list[tuple[int, bytes, bytes]]) -> int:
+    """Overwrite byte ranges with replacements of the same length; return how many.
+
+    The file is never rewritten or resized, so lines an agent appends meanwhile
+    are kept, and so is every byte that is not part of a secret. A range that no
+    longer holds the expected bytes is left alone.
+    """
+    done = 0
+    with open(filepath, "r+b") as fh:
+        for offset, old, new in edits:
+            assert len(old) == len(new)
+            fh.seek(offset)
+            if fh.read(len(old)) != old:
+                continue
+            fh.seek(offset)
+            fh.write(new)
+            done += 1
+    return done
+
+
+def _with_vault_lock(fn):
+    """One vault change at a time. Each run reads the vault, adds to it and
+    replaces it, so two at once dropped the other's entries, after both had
+    already masked the only other copy of those secrets."""
+    @functools.wraps(fn)
+    def locked(*args, **kwargs):
+        from prismor.runtime.store import _locked
+        PRISMOR_HOME.mkdir(parents=True, exist_ok=True)
+        with open(PRISMOR_HOME / "sweep.lock", "a+b") as fh, _locked(fh):
+            return fn(*args, **kwargs)
+    return locked
 
 
 def _vault_exists() -> bool:
@@ -197,13 +235,18 @@ def _read_vault(passphrase: str) -> list[dict]:
     """Decrypt and parse vault entries."""
     if not _vault_exists():
         return []
+    try:
+        os.chmod(VAULT_PATH, 0o600)     # vaults from older versions were left 0644
+    except OSError:
+        pass
     ciphertext = VAULT_PATH.read_bytes()
     try:
-        plaintext = _vault_decrypt(ciphertext, passphrase)
-    except RuntimeError:
+        # CBC has no integrity check: about 1 wrong passphrase in 256 unpads
+        # cleanly, and only the JSON parse (a ValueError) shows it was wrong.
+        return json.loads(_vault_decrypt(ciphertext, passphrase))
+    except (RuntimeError, ValueError):
         err("Wrong passphrase or corrupted vault.")
         raise SystemExit(1)
-    return json.loads(plaintext)
 
 
 def _write_vault(entries: list[dict], passphrase: str) -> None:
@@ -253,7 +296,7 @@ def _prompt_passphrase(confirm: bool = False) -> str:
         print(f"  passphrase that {_c('only you know', _BOLD)}.")
         print()
         print(f"  {_c('IMPORTANT:', _RED)}")
-        print(f"  {_c('This passphrase is shown ONCE and cannot be recovered.', _RED)}")
+        print(f"  {_c('This passphrase is not stored anywhere and cannot be recovered.', _RED)}")
         print(f"  {_c('If you lose it, the vault is permanently locked.', _RED)}")
         print()
         print(f"  Store it somewhere safe:")
@@ -271,7 +314,7 @@ def _prompt_passphrase(confirm: bool = False) -> str:
             err("Passphrases don't match.")
             raise SystemExit(1)
         print()
-        ok("Vault passphrase set. Keep it safe — it will not be shown again.")
+        ok("Vault passphrase set. Keep it safe.")
         print()
         return p1
     else:
@@ -331,7 +374,7 @@ _GITLEAKS_MAX_MB = "256"
 
 
 def _scan_directory(gitleaks: str, directory: Path) -> list[dict]:
-    """Run gitleaks on a directory, return findings."""
+    """Run gitleaks on a directory or file, return findings. RuntimeError if it fails."""
     # mkstemp creates with 0o600 perms — secrets are safe if the process crashes mid-scan
     fd, report_path = tempfile.mkstemp(suffix=".json")
     os.close(fd)  # gitleaks opens the file itself; we just need the path
@@ -349,7 +392,12 @@ def _scan_directory(gitleaks: str, directory: Path) -> list[dict]:
         if _SWEEP_CONFIG.exists():
             cmd += ["--config", str(_SWEEP_CONFIG)]
 
-        subprocess.run(cmd, capture_output=True)
+        result = subprocess.run(cmd, capture_output=True)
+        if getattr(result, "returncode", 0):
+            raise RuntimeError(f"gitleaks failed (exit {result.returncode})")
+        skipped = (getattr(result, "stderr", None) or b"").count(b"skipping file")
+        if skipped:
+            err(f"gitleaks could not read or skipped {skipped} file(s) in {directory}.")
         report = Path(report_path)
         if report.exists() and report.stat().st_size > 0:
             return json.loads(report.read_text(encoding="utf-8"))
@@ -392,6 +440,53 @@ def _fallback_wanted(filepath: str, filename: str) -> bool:
     return b"\0" not in head or _is_utf16(filepath)
 
 
+def _walk(path: Path):
+    """os.walk that also accepts a single file."""
+    if path.is_file():
+        return [(str(path.parent), [], [path.name])]
+    return os.walk(path)
+
+
+_DATABASE = re.compile(r"\.(?:db|sqlite3?|vscdb)(?:-wal)?$", re.IGNORECASE)
+
+
+def _database_scan(directory: Path) -> list[dict]:
+    """Keys in SQLite files, which gitleaks skips as binary. Reported only:
+    changing a database behind its application's back can corrupt it."""
+    findings: list[dict] = []
+    # ponytail: vendor patterns over the raw file. A key split across two pages
+    # is missed; read the tables with sqlite3 if that shows up.
+    patterns = [(r, re.compile(p.pattern.encode(), p.flags & re.IGNORECASE))
+                for r, p in _FALLBACK_PATTERNS if r != "generic-api-key"]
+    for root, dirs, files in _walk(directory):
+        dirs[:] = [d for d in dirs if d not in {".git", "node_modules"}]
+        for filename in files:
+            if not _DATABASE.search(filename):
+                continue
+            filepath = os.path.join(root, filename)
+            seen: set[tuple[str, bytes]] = set()
+            try:
+                with open(filepath, "rb") as fh:
+                    chunk = fh.read(_DB_CHUNK)
+                    while chunk:
+                        seen.update((r, m.group(0)) for r, p in patterns for m in p.finditer(chunk))
+                        more = fh.read(_DB_CHUNK)
+                        # Overlap, so a key on the boundary is still seen whole.
+                        chunk = chunk[-512:] + more if more else b""
+            except OSError:
+                continue
+            # A key cut short at a chunk's end is a prefix of the whole one.
+            findings.extend({
+                "File": filepath, "RuleID": rule, "Secret": secret.decode("latin-1"),
+                "StartLine": 0, "StartColumn": 0, "EndColumn": 0, "Database": True,
+            } for rule, secret in sorted(seen)
+                if not any(o != secret and o.startswith(secret) for r, o in seen if r == rule))
+    return findings
+
+
+_DB_CHUNK = 16 * 1024 * 1024
+
+
 def _fallback_scan(directory: Path, *, only_utf16: bool = False) -> list[dict]:
     """Minimal built-in pattern scan used when gitleaks is not installed.
 
@@ -404,7 +499,7 @@ def _fallback_scan(directory: Path, *, only_utf16: bool = False) -> list[dict]:
     findings: list[dict] = []
     skip_dirs = {'.git', '__pycache__', 'node_modules', '.tox', 'venv', '.venv'}
 
-    for root, dirs, files in os.walk(directory):
+    for root, dirs, files in _walk(directory):
         dirs[:] = [d for d in dirs if d not in skip_dirs]
         for filename in files:
             filepath = os.path.join(root, filename)
@@ -416,20 +511,17 @@ def _fallback_scan(directory: Path, *, only_utf16: bool = False) -> list[dict]:
             try:
                 for lineno, line in enumerate(_read_text(filepath).splitlines(), 1):
                     for rule_id, pattern in _FALLBACK_PATTERNS:
-                        m = pattern.search(line)
-                        if not m:
-                            continue
-                        secret = m.group(1) if m.lastindex else m.group(0)
-                        findings.append({
-                            "File": filepath,
-                            "RuleID": rule_id,
-                            "Secret": secret,
-                            "StartLine": lineno,
-                            "StartColumn": m.start(),
-                            "EndColumn": m.end(),
-                            "Match": line.strip()[:200],
-                            "Description": "basic-mode finding (gitleaks not installed)",
-                        })
+                        for m in pattern.finditer(line):
+                            findings.append({
+                                "File": filepath,
+                                "RuleID": rule_id,
+                                "Secret": m.group(1) if m.lastindex else m.group(0),
+                                "StartLine": lineno,
+                                "StartColumn": m.start(),
+                                "EndColumn": m.end(),
+                                "Match": line.strip()[:200],
+                                "Description": "basic-mode finding (gitleaks not installed)",
+                            })
             except (OSError, PermissionError):
                 pass
 
@@ -437,7 +529,8 @@ def _fallback_scan(directory: Path, *, only_utf16: bool = False) -> list[dict]:
 
 
 _GIT_ID_KEY = re.compile(
-    r'"(?:sha|sha1|commit|commitsha|commit_sha|gitcommitsha|oid|head|tree|parent|revision|ref)"\s*:\s*"([0-9a-f]{40})"',
+    r'(?:"(?:sha|sha1|[a-z_]*commit|commitsha|commit_sha|gitcommitsha|oid|head|tree|parent|revision|ref)\\*"\s*:\s*\\*"'
+    r'|commit\s+)([0-9a-f]{40})(?![0-9a-z])',     # `git log`, and JSON quoted inside a transcript
     re.IGNORECASE,
 )
 
@@ -469,6 +562,54 @@ def _is_config_file(filepath: str) -> bool:
     return name in CONFIG_ALLOWLIST
 
 
+# A value that says which vendor issued it. Judged on the value, not the rule:
+# several gitleaks rules match any word near a vendor's name.
+_VENDOR_KEY = re.compile(
+    r"(?:Bearer\s+|token\s+)?(?:"
+    r"sk-(?:ant|proj|svcacct|admin|or-v1|lf)-|sk-[A-Za-z0-9]{20}|gsk_[A-Za-z0-9]{20}|xai-[A-Za-z0-9]{20}|pplx-[A-Za-z0-9]{20}"
+    r"|AIza[\w-]{30}|hf_[A-Za-z0-9]{30}|r8_[A-Za-z0-9]{30}|(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}"
+    r"|gh[pousr]_[A-Za-z0-9]{30}|github_pat_\w{30}|gl(?:pat|dt|rt|ptt|cbt)-[\w-]{20}"
+    r"|xox[abeoprs]-[\w-]{10}|xapp-\d|https://hooks\.slack\.com/services/T"
+    r"|(?:sk|rk|whsec)_(?:live|test|prod)_\w{10}|whsec_[\w+/]{20}|sq0[a-z]{3}-|SG\.[\w-]{16}|SK[0-9a-f]{32}$"
+    r"|npm_[A-Za-z0-9]{30}|pypi-AgE|dckr_(?:pat|oat)_|do[opr]_v1_[a-f0-9]{20}|shp(?:at|ca|pa|ss)_[a-fA-F0-9]{20}"
+    r"|hv[sb]\.[\w-]{20}|dapi[a-f0-9]{32}|lin_api_|ntn_[A-Za-z0-9]{20}|PMAK-|fig[duo]_|sntry[su]_|ph[cx]_\w{20}|dp\.pt\."
+    r"|\d{8,10}:AA[\w-]{33}|tskey-|AGE-SECRET-KEY-1|glsa_|glc_|pul-[a-f0-9]{20}|rubygems_[a-f0-9]{20}|EAAC\w{20}|key-[0-9a-f]{32}$"
+    r"|eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.|-----BEGIN[A-Z ]*PRIVATE KEY)"
+)
+
+# Rules that match any value after a word like "key" or "token".
+_LOOSE_RULES = {"generic-api-key", "mcp-bearer-token", "windsurf-mcp-token", "cursor-mcp-token",
+                "claude-mcp-env-secret", "curl-auth-header"}
+_NOT_A_KEY = re.compile(
+    r"@@SECRET:[\w-]+@@"                                      # our own placeholder
+    r"|[A-Za-z_]+"                                            # a field or function name
+    r"|(?:[A-Za-z]+|\d{1,8})(?:[-_.,:/](?:[A-Za-z]+|\d{1,8}))+"  # interleaved-thinking-2025-05-14
+)
+_ID_SHAPE = re.compile(
+    r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[0-9a-f]{40}|[0-9a-f]{64}"    # UUID, SHA-1, SHA-256
+    r"|(?:[a-z_]+=)?\d{4}-\d\d-\d\d(?:[T ][\d:.+Z-]*)?|\d+", re.IGNORECASE)             # date, number
+
+
+def _is_vendor_key(finding: dict) -> bool:
+    return bool(_VENDOR_KEY.match(str(finding.get("Secret") or "")))
+
+
+def _is_noise(finding: dict) -> bool:
+    """A name, an id or a date: 97% of what a scan of real transcripts returned."""
+    secret = str(finding.get("Secret") or "")
+    if _VENDOR_KEY.match(secret):
+        return False
+    return bool(_NOT_A_KEY.fullmatch(secret)
+                or finding.get("RuleID") in _LOOSE_RULES and _ID_SHAPE.fullmatch(secret))
+
+
+def _residue(findings: list[dict], include_weak: bool = True) -> list[dict]:
+    """Findings sweep may change: not live configs, not databases, and unless
+    ``include_weak`` only values in a known vendor's key format."""
+    return [f for f in findings if not f.get("Database") and not _is_config_file(f["File"])
+            and (include_weak or _is_vendor_key(f))]
+
+
 # ── Core operations ─────────────────────────────────────────────────────
 
 def scan(custom_dirs: Optional[list[str]] = None) -> list[dict]:
@@ -489,12 +630,16 @@ def scan(custom_dirs: Optional[list[str]] = None) -> list[dict]:
     if custom_dirs:
         for d in custom_dirs:
             p = Path(d).expanduser().resolve()
-            if p.is_dir():
-                scan_dirs.append((str(p), p))
+            if not p.exists():
+                err(f"No such file or folder: {d}")
+                raise SystemExit(1)
+            scan_dirs.append((str(p), p))
     else:
         for tool, path in TOOL_DIRS.items():
             if path.is_dir():
-                scan_dirs.append((tool, path))
+                # Resolved: gitleaks finds nothing in a folder that is itself a
+                # symlink, which is how dotfile managers set up ~/.claude.
+                scan_dirs.append((tool, path.resolve()))
                 info(f"Found {tool} config: {_c(str(path), _DIM)}")
 
     if not scan_dirs:
@@ -502,38 +647,112 @@ def scan(custom_dirs: Optional[list[str]] = None) -> list[dict]:
         return []
 
     all_findings: list[dict] = []
+    noise = 0
     for label, directory in scan_dirs:
         info(f"Scanning {directory}...")
         if gitleaks:
-            findings = _scan_directory(gitleaks, directory)
-            findings += _fallback_scan(directory, only_utf16=True)
+            try:
+                findings = _scan_directory(gitleaks, directory)
+                findings += _fallback_scan(directory, only_utf16=True)
+            except RuntimeError as exc:
+                warn(f"{exc}; using basic mode here (limited secret coverage).")
+                findings = _fallback_scan(directory)
         else:
             findings = _fallback_scan(directory)
-        all_findings.extend(f for f in findings if not _is_git_object_id(f))
+        findings += _database_scan(directory)
+        real = [f for f in findings if not _is_noise(f) and not _is_git_object_id(f)]
+        noise += len(findings) - len(real)
+        all_findings.extend(real)
 
+    if noise:
+        info(f"Ignored {noise} match(es) that look like names, ids, hashes or dates.")
     return all_findings
 
 
-def report_findings(findings: list[dict]) -> None:
-    """Print a summary of findings."""
-    if not findings:
-        ok("No secrets found. Clean.")
-        return
+# ── Stop hook ───────────────────────────────────────────────────────────
 
-    # Separate config vs residue
-    residue = [f for f in findings if not _is_config_file(f["File"])]
-    config = [f for f in findings if _is_config_file(f["File"])]
+#: Read per file per turn, so the hook stays quick. More than this in one turn is
+#: finished on the next ones. A transcript seen for the first time is read from
+#: this far before its end; what is older is for a manual sweep.
+_STOP_MAX_BYTES = 2 * 1024 * 1024
 
-    warn(f"Found {len(findings)} secret(s): {len(residue)} in residue, {len(config)} in config files")
-    print()
 
-    # Group by rule
+def stop_hook_message(payload: dict) -> Optional[str]:
+    """What to tell the user after a turn, or None when nothing leaked.
+
+    Checks only what was added to this session's transcript, and its subagents',
+    since the last turn, for registered secrets (each named once per session) and
+    for the sweep's vendor patterns. Names and rule ids only, never a value.
+    """
+    from prismor.runtime.cloaking.runtime import secret_names_in
+
+    main = Path(str(payload.get("transcript_path") or "")).expanduser()
+    if not main.is_file():
+        return None
+    # ponytail: one state file, last writer wins. Two sessions ending a turn at
+    # the same instant can repeat a warning; use a file per session if it shows.
+    state_path = PRISMOR_HOME / "stop-sweep.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state = {p: s for p, s in state.items() if os.path.exists(p)}
+    except (OSError, ValueError, AttributeError):
+        state = {}
+
+    names: set[str] = set()
+    rules: set[str] = set()
+    gitleaks = _find_gitleaks()
+    for path in [main, *sorted(main.with_suffix("").glob("subagents/**/*.jsonl"))]:
+        size = path.stat().st_size
+        seen = state.setdefault(str(path), {"at": max(0, size - _STOP_MAX_BYTES), "told": []})
+        if seen["at"] > size:       # rewritten, e.g. by `sweep --redact`
+            seen["at"] = 0
+        with open(path, "rb") as fh:
+            fh.seek(max(0, seen["at"] - 1))
+            if seen["at"]:
+                fh.readline()       # to the next line start; nothing when already at one
+            data = fh.read(_STOP_MAX_BYTES)
+            data += fh.readline()           # never cut a line, or a secret, in two
+            seen["at"] = fh.tell()
+        if not data:
+            continue
+        names.update(secret_names_in(data.decode("utf-8", "replace")))
+        with tempfile.TemporaryDirectory() as tmp:      # 0700
+            (Path(tmp) / "new.jsonl").write_bytes(data)
+            try:
+                found = _scan_directory(gitleaks, Path(tmp)) if gitleaks else _fallback_scan(Path(tmp))
+            except RuntimeError:
+                found = _fallback_scan(Path(tmp))
+            rules.update(str(f.get("RuleID")) for f in found if _is_vendor_key(f))
+    names -= set(state[str(main)]["told"])
+    state[str(main)]["told"] += sorted(names)
+
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=state_path.parent, prefix="stop-sweep.")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(tmp_name, state_path)
+
+    if not names and not rules:
+        return None
+    said = [f"Prismor checked the session transcript {main}."]
+    if names:
+        said.append(f"It holds registered secrets: {', '.join(sorted(names))}. "
+                    "Replace any that is a real key; the old value stays in the file.")
+    if rules:
+        # Only these: `sweep` looks for patterns and does not know the vault.
+        said.append(f"It holds text that looks like a credential: {', '.join(sorted(rules))}. "
+                    "Replace any real key. To remove it from every session in that folder: "
+                    f"prismor sweep --redact {shlex.quote(str(main.parent))}")
+    return " ".join(said)
+
+
+def _print_by_rule(findings: list[dict], color: str) -> None:
     by_rule: dict[str, list[dict]] = {}
-    for f in residue:
+    for f in findings:
         by_rule.setdefault(f["RuleID"], []).append(f)
 
     for rule, items in sorted(by_rule.items()):
-        print(f"  {_c('●', _RED)} {_c(rule, _BOLD)}  ({len(items)} occurrences)")
+        print(f"  {_c('●', color)} {_c(rule, _BOLD)}  ({len(items)} occurrences)")
         # Show first 3 files
         shown = set()
         for item in items[:3]:
@@ -545,6 +764,30 @@ def report_findings(findings: list[dict]) -> None:
         if len(items) > 3:
             print(f"    {_c(f'...and {len(items) - 3} more', _DIM)}")
 
+
+def report_findings(findings: list[dict]) -> None:
+    """Print a summary of findings."""
+    if not findings:
+        ok("No secrets found. Clean.")
+        return
+
+    # Separate config vs residue
+    residue = _residue(findings)
+    databases = [f for f in findings if f.get("Database")]
+    config = [f for f in findings if not f.get("Database") and _is_config_file(f["File"])]
+
+    warn(f"Found {len(findings)} secret(s): {len(residue)} in residue, {len(config)} in config files"
+         + (f", {len(databases)} in databases" if databases else ""))
+    print()
+
+    _print_by_rule([f for f in residue if _is_vendor_key(f)], _RED)
+    weak = [f for f in residue if not _is_vendor_key(f)]
+    if weak:
+        print()
+        info(f"{len(weak)} possible secret(s), not in a known vendor's key format. "
+             "--redact and --clean leave these alone unless you add --include-weak:")
+        _print_by_rule(weak, _YELLOW)
+
     if config:
         print()
         info(f"{len(config)} secret(s) in config files (skipped — these are intentional):")
@@ -555,35 +798,56 @@ def report_findings(findings: list[dict]) -> None:
             print(f"    {_c(f'...and {len(config) - 5} more', _DIM)}")
 
 
+    if databases:
+        print()
+        info(f"{len(databases)} secret(s) in databases (reported only — sweep does not edit databases; rotate these keys):")
+        for f in databases[:5]:
+            short = f["File"].replace(str(Path.home()), "~")
+            print(f"    {_c('○', _YELLOW)} {short}  {f['RuleID']}")
+        if len(databases) > 5:
+            print(f"    {_c(f'...and {len(databases) - 5} more', _DIM)}")
+
+
 def _plain_mask(secret: str) -> str:
     return secret[:4] + "*" * (len(secret) - 4) if len(secret) > 8 else "*" * len(secret)
 
 
 def _unique_mask(secret: str) -> str:
-    """A mask only one vault entry owns, so restore puts each value back in its own place."""
+    """A mask only one vault entry owns, so restore puts each value back in its
+    own place. As long as the secret, so it can be written over it in place."""
     import secrets as _secrets
-    head = secret[:4] if len(secret) > 8 else ""
-    return f"{head}****[prismor-sweep:{_secrets.token_hex(4)}]"
+    n = len(secret.encode())
+    head = secret[:4] if n >= 16 and secret[:4].isascii() else ""
+    if n >= 32:
+        tag = f"[prismor-sweep:{_secrets.token_hex(4)}]"
+        return head + "*" * (n - len(head) - len(tag)) + tag
+    stars = "*" * min(4, n // 2)
+    return head + stars + _secrets.token_hex(n)[:n - len(head) - len(stars)]
 
 
-def redact(findings: list[dict], passphrase: str, purge: bool = False) -> int:
+_JSON_NAME = re.compile(rb'\\*"\s*:')
+
+
+@_with_vault_lock
+def redact(findings: list[dict], passphrase: str, purge: bool = False, include_weak: bool = False) -> int:
     """Redact secrets in residue files. Returns count of redacted secrets.
 
     - Appends each redacted secret to the encrypted vault.
-    - Skips config files (allowlisted).
+    - Skips config files (allowlisted) and databases, and unless include_weak
+      anything that is not in a known vendor's key format.
     - If purge=True, skips vault entirely (no recovery).
+    - Exits 1 if a file could not be redacted.
     """
-    residue = [f for f in findings if not _is_config_file(f["File"])]
+    residue = _residue(findings, include_weak)
     if not residue:
-        ok("Nothing to redact (all findings are in config files).")
+        ok("Nothing to redact: no known vendor keys outside config files and databases.")
         return 0
 
     # Load existing vault (or start fresh)
-    if not purge:
-        vault_entries = _read_vault(passphrase) if _vault_exists() else []
+    vault_entries = _read_vault(passphrase) if not purge and _vault_exists() else []
 
-    redacted_count = 0
-    pending: list[tuple[str, str, int]] = []
+    pending: list[tuple[str, list[tuple[int, bytes, bytes]]]] = []
+    failed = 0
     now = datetime.now(timezone.utc).isoformat()
 
     # Group findings by file for efficient processing
@@ -594,63 +858,81 @@ def redact(findings: list[dict], passphrase: str, purge: bool = False) -> int:
     for filepath, file_findings in by_file.items():
         if not Path(filepath).exists():
             continue
-
         try:
-            content = _read_text(filepath)
-        except (OSError, PermissionError) as e:
-            warn(f"Cannot read {filepath}: {e}")
+            with open(filepath, "r+b") as fh:   # writable too, or nothing goes in the vault
+                data = bytearray(fh.read())
+        except OSError as e:
+            warn(f"Cannot redact {filepath}: {e.strerror or e}")
+            failed += 1
             continue
 
-        modified = content
-        for finding in file_findings:
+        enc = _encoding(data)
+        original = bytes(data)
+        edits: list[tuple[int, bytes, bytes]] = []
+        missing = False
+        # Longest first: a key inside a longer match goes with it.
+        for finding in sorted(file_findings, key=lambda f: -len(f["Secret"] or "")):
             secret = finding["Secret"]
-            if not secret or secret not in modified:
+            if not secret:
                 continue
-            if purge:
-                redacted_count += modified.count(secret)
-                modified = modified.replace(secret, _plain_mask(secret))
-                continue
-            # One vault entry and one unique mask per occurrence: a shared mask
-            # (first 4 chars + stars) made restore put back only the first
-            # copy, and put the wrong key back when two same-length keys of
-            # one type were in the file and it was edited in between.
-            parts = modified.split(secret)
-            out = [parts[0]]
-            for part in parts[1:]:
-                mask = _unique_mask(secret)
-                vault_entries.append({
-                    "file": filepath,
-                    "line": "".join(out).count("\n") + 1,
-                    "col": finding["StartColumn"],
-                    "end_col": finding["EndColumn"],
-                    "secret": secret,
-                    "mask": mask,
-                    "rule": finding["RuleID"],
-                    "redacted_at": now,
-                })
-                out += [mask, part]
-                redacted_count += 1
-            modified = "".join(out)
-
-        if modified != content:
-            pending.append((filepath, modified, len(file_findings)))
+            old = secret.encode(enc)
+            missing = missing or old not in original
+            at = data.find(old)
+            while at >= 0:
+                if not _is_vendor_key(finding) and _JSON_NAME.match(data, at + len(old)):
+                    at = data.find(old, at + len(old))      # a field name, not a value
+                    continue
+                # One vault entry and one unique mask per occurrence: a shared
+                # mask made restore put back only the first copy, or the wrong key.
+                mask = _plain_mask(secret) if purge else _unique_mask(secret)
+                new = mask.encode(enc)
+                if len(new) != len(old):    # non-ASCII text: length differs by encoding
+                    mask = "*" * (len(old) // len("*".encode(enc)))
+                    new = mask.encode(enc)
+                edits.append((at, old, new))
+                if not purge:
+                    vault_entries.append({
+                        "file": filepath,
+                        "line": data.count("\n".encode(enc), 0, at) + 1,
+                        "col": finding["StartColumn"],
+                        "end_col": finding["EndColumn"],
+                        "secret": secret,
+                        "mask": mask,
+                        "rule": finding["RuleID"],
+                        "redacted_at": now,
+                    })
+                data[at:at + len(old)] = new
+                at = data.find(old, at + len(new))
+        if missing:     # gitleaks also reads base64 and URL-encoded text
+            warn(f"{filepath} holds a secret in an encoded form that sweep cannot mask. Edit it by hand.")
+            failed += 1
+        if edits:
+            pending.append((filepath, edits))
 
     # Write and verify the vault BEFORE touching any file: a failure here must
     # leave every secret where it is (the vault is the only copy afterwards).
-    if not purge and redacted_count > 0:
+    if not purge and pending:
         try:
             _write_vault(vault_entries, passphrase)
         except Exception as e:
             err(f"Could not write the vault ({e}). No files were modified.")
             raise SystemExit(1)
 
-    for filepath, modified, count in pending:
+    redacted_count = 0
+    for filepath, edits in pending:
+        short = filepath.replace(str(Path.home()), "~")
         try:
-            _write_text(filepath, modified)
-            short = filepath.replace(str(Path.home()), "~")
-            print(f"  {_c('✓', _GREEN)} Redacted {count} secret(s) in {_c(short, _DIM)}")
-        except (OSError, PermissionError) as e:
+            done = _patch_file(filepath, edits)
+        except OSError as e:
             warn(f"Cannot write {filepath}: {e}")
+            failed += 1
+            continue
+        redacted_count += done
+        if done:
+            print(f"  {_c('✓', _GREEN)} Redacted {done} secret(s) in {_c(short, _DIM)}")
+        if done < len(edits):
+            failed += 1
+            warn(f"{short} changed while it was being redacted. Run the same command again.")
 
     if not purge and redacted_count > 0:
         ok(f"Vault updated: {len(vault_entries)} total entries")
@@ -665,11 +947,37 @@ def redact(findings: list[dict], passphrase: str, purge: bool = False) -> int:
         warn("Purge mode — no vault backup was created. These secrets are gone.")
         print(f"  If these keys are still active, rotate them now.")
 
+    if failed:
+        err(f"{failed} file(s) still hold secrets.")
+        raise SystemExit(1)
     return redacted_count
 
 
+def _unmask(filepath: str, mask: str, secret: str) -> bool:
+    """Put one secret back over its mask. False if the mask is not in the file."""
+    data = Path(filepath).read_bytes()
+    enc = _encoding(data)
+    old, new = mask.encode(enc), secret.encode(enc)
+    at = data.find(old)
+    if at < 0:
+        return False
+    if len(old) == len(new):
+        return _patch_file(filepath, [(at, old, new)]) == 1
+    # ponytail: masks from 1.95.0 and older differ in length, so the rest of the
+    # file has to move; a line appended in this instant can be lost.
+    with open(filepath, "r+b") as fh:
+        fh.seek(at + len(old))
+        rest = fh.read()
+        fh.seek(at)
+        fh.write(new + rest)
+        fh.truncate()
+    return True
+
+
+@_with_vault_lock
 def restore(passphrase: str, target_file: Optional[str] = None, all_entries: bool = False) -> int:
-    """Restore redacted secrets from the vault. Returns count restored."""
+    """Restore redacted secrets from the vault. Returns count restored; exits 1
+    if a file could not be written."""
     if not _vault_exists():
         err("No vault found. Nothing to restore.")
         return 0
@@ -682,11 +990,11 @@ def restore(passphrase: str, target_file: Optional[str] = None, all_entries: boo
 
     # Filter entries
     if target_file:
-        target = str(Path(target_file).resolve())
-        entries = [e for e in entries if e["file"] == target]
+        target = Path(target_file).expanduser().resolve()
+        entries = [e for e in entries if Path(e["file"]).resolve() == target]
         if not entries:
             err(f"No vault entries for {target_file}")
-            return 0
+            raise SystemExit(1)
     elif not all_entries:
         # Show what's in the vault and let user decide
         _show_vault_summary(entries)
@@ -694,33 +1002,29 @@ def restore(passphrase: str, target_file: Optional[str] = None, all_entries: boo
         info("Use --all to restore everything, or --file <path> to restore a specific file.")
         return 0
 
-    restored = 0
-    done: list[int] = []
+    done: set[int] = set()
     deleted_files: set[str] = set()
+    failed: set[str] = set()
     for entry in entries:
         filepath = entry["file"]
         if entry.get("action") == "deleted" or not entry.get("mask"):
             deleted_files.add(filepath)
             continue
+        if filepath in failed:
+            continue
         if not Path(filepath).exists():
             warn(f"File gone: {filepath}")
             continue
-
         try:
-            content = _read_text(filepath)
-        except (OSError, PermissionError):
+            if not _unmask(filepath, entry["mask"], entry["secret"]):
+                continue
+        except OSError as e:
+            warn(f"Cannot restore {filepath}: {e.strerror or e}")
+            failed.add(filepath)
             continue
-
-        mask = entry["mask"]
-        secret = entry["secret"]
-
-        if mask in content:
-            content = content.replace(mask, secret, 1)
-            _write_text(filepath, content)
-            short = filepath.replace(str(Path.home()), "~")
-            print(f"  {_c('✓', _GREEN)} Restored {entry['rule']} in {_c(short, _DIM)}:{entry['line']}")
-            restored += 1
-            done.append(id(entry))
+        short = filepath.replace(str(Path.home()), "~")
+        print(f"  {_c('✓', _GREEN)} Restored {entry['rule']} in {_c(short, _DIM)}:{entry['line']}")
+        done.add(id(entry))
 
     for filepath in sorted(deleted_files):
         short = filepath.replace(str(Path.home()), "~")
@@ -729,21 +1033,23 @@ def restore(passphrase: str, target_file: Optional[str] = None, all_entries: boo
     if done:
         # A restored entry has nothing left to restore; keeping it made later
         # restores report it again and the vault grow without bound.
-        _write_vault([e for e in all_vault if id(e) not in set(done)], passphrase)
-
-    if restored:
-        ok(f"Restored {restored} secret(s)")
-    elif not deleted_files:
+        _write_vault([e for e in all_vault if id(e) not in done], passphrase)
+        ok(f"Restored {len(done)} secret(s)")
+    elif not deleted_files and not failed:
         warn("No masks found in files — secrets may have already been restored or files changed.")
 
-    return restored
+    if failed:
+        err(f"{len(failed)} file(s) could not be restored; their secrets are still in the vault.")
+        raise SystemExit(1)
+    return len(done)
 
 
-def clean(findings: list[dict], passphrase: str) -> int:
+@_with_vault_lock
+def clean(findings: list[dict], passphrase: str, include_weak: bool = False) -> int:
     """Delete residue files that contain leaked secrets. Returns count deleted."""
-    residue = [f for f in findings if not _is_config_file(f["File"])]
+    residue = _residue(findings, include_weak)
     if not residue:
-        ok("Nothing to clean.")
+        ok("Nothing to clean: no known vendor keys outside config files and databases.")
         return 0
 
     # Unique files
@@ -788,6 +1094,9 @@ def clean(findings: list[dict], passphrase: str) -> int:
 
     if deleted:
         ok(f"Deleted {deleted} file(s). Their secret values are kept in the vault; the files themselves cannot be restored.")
+    if deleted < len(files):
+        err(f"{len(files) - deleted} file(s) still hold secrets.")
+        raise SystemExit(1)
 
     return deleted
 

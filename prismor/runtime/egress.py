@@ -394,24 +394,148 @@ _FILE_EXT_RE = re.compile(
 _TLD_RE = re.compile(r'\.[A-Za-z]{2,63}$')
 
 
+# An opening quote counts only when a shell runs what it quotes.
 _SHELL_ASSIGN = re.compile(
-    r"(?:^|[\s;&|(])(?:export\s+|local\s+|declare\s+(?:-\S+\s+)*)?([A-Za-z_][A-Za-z0-9_]*)="
+    r"(?:^|[\s;&|(`]|(?:\s-[A-Za-z]*c|\beval|\bssh\s[^\n;|&<>`'\"]{0,300})\s['\"])(?:export\s+|local\s+|declare\s+(?:-\S+\s+)*)?([A-Za-z_][A-Za-z0-9_]*)="
     r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|<>()`]*)"
 )
+_SHELL_SYNTAX = re.compile(r"[;|&<>()`\n'\"\\#]")
 _SHELL_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 
 
-def _expand_shell_vars(cmd: str) -> str:
-    """``CMD=rm; DIR=/; $CMD -rf $DIR`` with the variables substituted, or "".
+def _substitute_vars(text: str, values: Dict[str, str]) -> Tuple[str, int]:
+    """``text`` with ``$X``/``${X}`` replaced from ``values``, and the size the
+    full result would have when some references had to stay as written (else 0).
 
-    One pass over assignments made on the same command line; the environment
-    the shell inherits is unknown here and left as written.
+    ``x=<200 letters>; echo $x$x$x...`` turns 40 KB into 4 MB, which no rule can
+    read inside the hook's time limit. Past the limits in payload_bounds only a
+    little is substituted: every value no longer than its reference, then each
+    variable's first use, then the rest, shortest value first, so padding cannot
+    use up the room that ``$C -rf $D`` needs. A caller must treat a non-zero
+    size as "not fully read".
     """
-    values = {m.group(1): m.group(2).strip("\"'") for m in _SHELL_ASSIGN.finditer(cmd)}
-    if not values:
-        return ""
-    out = _SHELL_REF.sub(lambda m: values.get(m.group(1) or m.group(2), m.group(0)), cmd)
-    return out if out != cmd else ""
+    return _substitute_uses(text, {
+        m.start(): values[m.group(1) or m.group(2)]
+        for m in _SHELL_REF.finditer(text) if (m.group(1) or m.group(2)) in values})
+
+
+def _substitute_uses(text: str, values: Dict[int, str]) -> Tuple[str, int]:
+    """_substitute_vars with a value per use, by its offset in ``text``."""
+    from prismor.runtime import payload_bounds
+    refs = []
+    seen: Set[str] = set()
+    for m in _SHELL_REF.finditer(text):
+        name = m.group(1) or m.group(2)
+        if m.start() in values:
+            growth = len(values[m.start()]) - len(m.group(0))
+            refs.append((growth > 0, name in seen, growth, m.start()))
+            seen.add(name)
+    if not refs:
+        return text, 0
+    added = sum(r[2] for r in refs)
+
+    def fill(starts: Set[int]) -> str:
+        return _SHELL_REF.sub(
+            lambda m: values[m.start()] if m.start() in starts else m.group(0), text)
+
+    if added <= payload_bounds.substitution_cap():
+        out = fill({r[3] for r in refs})
+        if not payload_bounds.expanded_runs_too_long(text, out):
+            return out, 0
+    room, keep = payload_bounds.EXPANSION_FALLBACK, set()
+    for grows, _, growth, start in sorted(refs):
+        if grows:
+            if growth > room:
+                continue
+            room -= growth
+        keep.add(start)
+    return fill(keep), len(text) + added
+
+
+def _filled_texts(cmd: str, literal: bool = False, assigned_in: str = "",
+                  before: Optional[Dict[str, List[str]]] = None) -> Tuple[List[str], int]:
+    """``cmd`` with the variables it assigns itself substituted, one text per
+    combination of the values they can hold (see shell_vars), and the size of
+    the whole when some of it was left out (else 0). The environment the shell
+    inherits is unknown here and left as written.
+
+    ``assigned_in`` is ``cmd`` before parts of it were blanked, ``before`` the
+    values names may already hold. ``literal`` leaves a value holding shell
+    syntax as a reference: the shell does not parse it again, so
+    ``m='a; b'; echo $m`` is one command."""
+    source = assigned_in or cmd
+
+    def assignments(text: str) -> List[Tuple[int, int, str, str]]:
+        return [(m.start(1), m.end(), m.group(1), m.group(2).strip("\"'")) for m in _SHELL_ASSIGN.finditer(text)]
+
+    def fillable(value: str) -> bool:
+        return not (literal and _SHELL_SYNTAX.search(value))
+
+    found = assignments(source)
+    values = {name: value for _, _, name, value in found}
+    run = source
+    if "<<" in source and (literal or before or re.search(r"`\w+=", source) or len({(a[2], a[3]) for a in found}) > len(values)):
+        # ``S=`` in a heredoc no shell reads (a Python script) assigns nothing.
+        from prismor.runtime.shell_context import blank_keep_lines, data_heredoc_spans
+        run = blank_keep_lines(source, data_heredoc_spans(source))
+        outside = assignments(run)
+        names = {a[2] for a in outside}
+        found = outside if literal else outside + [a for a in found if a[2] not in names]
+        values = {name: value for _, _, name, value in found}
+
+    if not before and len({(a[2], a[3]) for a in found}) == len(values):
+        out, size = _substitute_vars(cmd, {k: v for k, v in values.items() if fillable(v)})
+        return [out] if out != cmd else [], size
+
+    from prismor.runtime import shell_vars
+    uses = [(m.start(), m.group(1) or m.group(2)) for m in _SHELL_REF.finditer(source)
+            if cmd.startswith(m.group(0), m.start())]
+    # Nor does the shell fill one in there: the last value will do.
+    fixed = {pos: values[name] for pos, name in uses if run[pos] != "$" and name in values}
+    plans, cut = shell_vars.readings(source, found, [u for u in uses if run[u[0]] == "$"], before or {})
+    texts: Dict[str, None] = {}
+    size = added = 0
+    for k, reading in enumerate(plans):
+        chosen = {pos: v for pos, v in {**fixed, **reading.values}.items() if fillable(v)}
+        for parts in (reading.statements, reading.lines):
+            filled = [_substitute_uses(cmd[start:end], {
+                pos - start: v for pos, v in chosen.items() if start <= pos < end}) for start, end in parts]
+            text = "\n".join(out for out, _ in filled)
+            if not k or added + len(text) <= shell_vars.MAX_ADDED:
+                break
+        size = max(size, *(unread for _, unread in filled))
+        if text == cmd or text in texts:
+            continue
+        added += len(text) if k else 0
+        if added > shell_vars.MAX_ADDED:
+            cut = True
+            break
+        texts[text] = None
+    return list(texts), size or (len(cmd) + added if cut else 0)
+
+
+def _assigned_values(cmd: str) -> Dict[str, List[str]]:
+    """Every value ``cmd`` gives each name."""
+    values: Dict[str, List[str]] = {}
+    for m in _SHELL_ASSIGN.finditer(cmd):
+        values.setdefault(m.group(1), []).append(m.group(2).strip("\"'"))
+    return values
+
+
+def _expand_command_vars(cmd: str) -> Tuple[str, int]:
+    """Every text of _filled_texts, one after the other."""
+    texts, size = _filled_texts(cmd)
+    return "\n".join(texts) or cmd, size
+
+
+def _expand_shell_vars(cmd: str) -> str:
+    """``CMD=rm; DIR=/; $CMD -rf $DIR`` with the variables substituted, or ""."""
+    return "\n".join(_filled_texts(cmd)[0])
+
+
+def _fill_literal_vars(cmd: str, assigned_in: str = "", before: Optional[Dict[str, List[str]]] = None) -> List[str]:
+    """``cmd`` with its plain-word variables substituted, per value they can hold."""
+    return _filled_texts(cmd, True, assigned_in, before)[0]
 
 
 def _looks_like_host(token: str) -> bool:
@@ -504,7 +628,9 @@ def _segments(command: str, groups: bool = False) -> List[str]:
     query string or a commit message is not cut apart - unless something in the
     command can execute quoted text, or the quoting does not close.
     """
-    command = command.replace("\\\n", "")  # the shell joins continued lines
+    from prismor.runtime.shell_context import join_lines
+
+    command = join_lines(command, "")  # the shell joins continued lines
     soft = "&()`" if groups else "&"
 
     def cut(quotes_live: bool) -> Optional[List[str]]:
@@ -558,32 +684,18 @@ _CODE_RUNNER_RE = re.compile(
     r"podman|kubectl|nsenter|chroot|timeout|gtimeout|nice|nohup|watch|parallel|awk|gawk|"
     r"make|npx|uvx|env|sudo|doas|command|time|script|expect|unbuffer)$"
 )
-_HEREDOC_OPEN_RE = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 # `gh <noun> <verb>` forms whose flags carry prose: a URL in a PR body is not
 # a destination, and gh itself only ever talks to GitHub.
 _GH_TEXT_VERBS = frozenset({"create", "edit", "comment", "review", "close", "merge", "view", "list"})
 
 
 def _strip_heredoc_bodies(command: str) -> str:
-    out: List[str] = []
-    lines = command.split("\n")
-    i = 0
-    while i < len(lines):
-        out.append(lines[i])
-        m = _HEREDOC_OPEN_RE.search(lines[i])
-        i += 1
-        if m:
-            # A backslash-continued opener line is still command, not body.
-            while i < len(lines) and (len(out[-1]) - len(out[-1].rstrip("\\"))) % 2:
-                out.append(lines[i])
-                i += 1
-            word = m.group(2)
-            while i < len(lines) and lines[i].strip() != word:
-                i += 1
-            if i < len(lines):
-                out.append(lines[i])
-                i += 1
-    return "\n".join(out)
+    from prismor.runtime.shell_context import heredocs
+    out, pos = [], 0
+    for h in heredocs(command):
+        out.append(command[pos:h.body_start])
+        pos = h.body_end
+    return "".join(out) + command[pos:]
 
 
 def _is_text_sink(argv0: str, args: List[str], seg: str) -> bool:
@@ -619,6 +731,14 @@ def _network_text(command: str) -> Tuple[str, str]:
         if not _is_text_sink(argv0, tokens[1:], seg):
             reachable.append(seg)
     return body_free, "\n".join(reachable)
+
+
+def _without_unsent_text(command: str) -> str:
+    """``command`` without the text it only prints, notes or writes down, even
+    when a program that could run text is beside it. _network_text keeps all of
+    it then, and stays that way: the vault guard and tag rules read it too."""
+    from prismor.runtime.shell_context import blank_keep_lines, printed_text_spans, written_text_spans
+    return blank_keep_lines(command, printed_text_spans(command) + written_text_spans(command))
 
 
 def _only_prismor_dry_runs(command: str) -> bool:
@@ -1118,8 +1238,12 @@ class EgressPolicy:
         default_mode: str = "observe",
         device_mode: Optional[str] = None,
         authoritative_sources: Sequence[str] = ("remote",),
+        every: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Screen an event's destinations. Returns policy findings."""
+        """Screen an event's destinations. Returns policy findings.
+
+        A shell command gets one finding, the strictest, unless ``every`` is set.
+        """
         if not self.enabled:
             return []
         etype = str(event.get("type", ""))
@@ -1135,12 +1259,23 @@ class EgressPolicy:
             return []
 
         findings: List[Dict[str, Any]] = []
+        sent: Optional[Set[Tuple[str, Optional[int]]]] = None
         for dest in destinations:
             action, entry = pol.verdict(dest, agent_name)
             if action == "allow":
                 continue
 
             explicit = entry is not None
+            # A host named only in printed or written text is reported, never
+            # blocked. Denied hosts and the org's own egress policy stay strict.
+            text_only = False
+            if etype == "shell" and not explicit and pol.source not in tuple(authoritative_sources):
+                if sent is None:
+                    command = str(event.get("command") or "")
+                    rest = _without_unsent_text(command)
+                    sent = {d.key() for d in (destinations if rest == command else
+                                              extract_destinations({**event, "command": rest}))}
+                text_only = dest.key() not in sent
             rule_id = RULE_EXPLICIT_DENY if explicit else RULE_OFF_ALLOWLIST
             mode = pol.effective_mode(action, entry, default_mode=default_mode, device_mode=device_mode)
 
@@ -1178,6 +1313,8 @@ class EgressPolicy:
                 # cannot lift a block the org's policy owns.
                 "egressSource": pol.source or "default",
             }
+            if text_only:
+                finding["contextInert"] = True
             if dest.port:
                 finding["egressPort"] = dest.port
             # Org-set enforce is authoritative: a local observe downgrade must
@@ -1189,8 +1326,9 @@ class EgressPolicy:
         # One finding per event is enough for a shell command — a compound
         # command with five off-list hosts is still one decision. It has to be
         # the strictest one: a warned host must not hide a denied one after it.
-        if etype == "shell" and findings:
-            return [min(findings, key=lambda f: (f["action"] != "block", not f.get("authoritative")))]
+        if etype == "shell" and findings and not every:
+            return [min(findings, key=lambda f: (
+                bool(f.get("contextInert")), f["action"] != "block", not f.get("authoritative")))]
         return findings
 
     # ── introspection (CLI / audit) ───────────────────────────────────────
