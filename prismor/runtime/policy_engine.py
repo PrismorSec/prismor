@@ -183,6 +183,7 @@ def _local_jurisdiction(rule_id: str) -> bool:
 # (vault/secret paths, /etc/sudoers, urllib fetches) stay out: Python really
 # does open those. See shell_context.is_inert_script_literal.
 _SHELL_SYNTAX_RULE_IDS = frozenset({
+    "docker-push",
     "destructive-command",
     "dos-resource-exhaustion",
     "remote-execution",
@@ -195,6 +196,7 @@ _SHELL_SYNTAX_RULE_IDS = frozenset({
     "git-stash-delete",
     "npm-publish",
     "twine-upload",
+    "gem-push",
     "pkg-install-from-url",
     "secret-exfiltration",
     "credential-aggregation",
@@ -2845,6 +2847,16 @@ class PolicyEngine:
 
             if matched_evidence is None:
                 continue
+
+            if rule.id == "git-amend-published":
+                # Today's HEAD says nothing about a past or completed command.
+                if self.stored or not _is_pre_action_event(event) or not self.workspace:
+                    continue
+                from prismor.runtime.command_facts import published_amend
+                fact = published_amend(str(event.get("command") or ""), self.workspace,
+                                       str((event.get("metadata") or {}).get("cwd") or ""))
+                if not fact:
+                    continue
 
             when_holds: Optional[bool] = None
             if rule.when is not None:
