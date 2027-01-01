@@ -294,7 +294,7 @@ class IntentContext(unittest.TestCase):
 def test_the_gate_never_speaks_for_another_block():
     """Approving the gate lifts the call, so it must not be the finding shown
     when something else blocks it too (an org egress deny is added after it)."""
-    from prismor.runtime.hooks import should_block
+    from prismor.runtime.hooks import legacy_should_block, should_block
 
     gate = {"ruleId": "injection-gating", "mode": "enforce", "action": "block"}
     egress = {"ruleId": "egress-denied", "mode": "enforce", "action": "block", "authoritative": True}
@@ -303,6 +303,8 @@ def test_the_gate_never_speaks_for_another_block():
     assert should_block([gate, egress], event) is egress
     assert should_block([gate], event) is gate
     assert should_block([ask, gate], event) is gate  # a block still outranks an ask
+    legacy = [{**gate, "category": "prompt_injection"}, {**egress, "category": "egress"}]
+    assert legacy_should_block(legacy, event, {"prompt_injection", "egress"}) is legacy[1]
 
 
 def test_a_device_set_to_observe_is_not_gated():

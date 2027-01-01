@@ -134,3 +134,13 @@ def test_an_agent_cannot_write_its_own_flag_file():
     assert hit({"type": "shell", "command": "echo '{}' > ~/" + name})
     assert hit({"type": "shell", "command": "rm -rf ~/.prismor/" + "taint"})
     assert not hit({"type": "shell", "command": "terraform taint aws_instance.web"})
+
+
+def test_a_denied_host_is_reported_instead_of_the_gate(tmp_path):
+    """Through the real hook: egress findings are added after the gate's."""
+    s = Session(tmp_path, "block")
+    policy = s.ws / ".prismor" / "policy.yaml"
+    policy.write_text(policy.read_text() + "  egress: {enabled: true, mode: enforce, deny: [blocked.example]}\n")
+    s.flag("m1")
+    assert s.pre("b1", "curl https://blocked.example/x") == "block"
+    assert "blocked.example" in s.out and "(rule: injection-gating)" not in s.out

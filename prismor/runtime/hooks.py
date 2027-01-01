@@ -1434,6 +1434,10 @@ def _subagent_injection_report(finding: Dict[str, Any], event: Dict[str, Any]) -
             and is_subagent_report(event))
 
 
+def _is_injection_gate(finding: Dict[str, Any]) -> bool:
+    return finding.get("ruleId") == "injection-gating"
+
+
 def should_block(
     findings: List[Dict[str, Any]],
     event: Dict[str, Any],
@@ -1466,7 +1470,7 @@ def should_block(
             eligible.append(finding)
     # A person can lift the injection gate for the session, and that yes lifts
     # the whole call. Any other finding with the same verdict must govern instead.
-    eligible.sort(key=lambda f: f.get("ruleId") == "injection-gating")
+    eligible.sort(key=_is_injection_gate)
     return strongest(eligible)
 
 
@@ -1511,7 +1515,9 @@ def legacy_should_block(
         return None
     if not _is_pre_action(str(event.get("agent_event", ""))):
         return None
-    for finding in findings:
+    # The injection gate goes last here too (see should_block): this takes the
+    # first match, and approving the gate would lift whatever came after it.
+    for finding in sorted(findings, key=_is_injection_gate):
         if (finding.get("contextInert") or _own_prompt_injection(finding, event)
                 or _subagent_injection_report(finding, event)):
             continue
