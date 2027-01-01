@@ -20,6 +20,11 @@ Two things make this hold up outside a demo:
   write to each other, so an agent acting on another agent's output inherits
   what that agent had read. See [Cross-agent flow](#cross-agent-flow).
 
+Tags describe a tool, not the arguments it was called with, and they have no
+notion of who may see what a session has read. For "after reading the private
+repo, no public issue" see [Tool Contracts](tool-contracts.md), which build on
+the same tiers, mode and provenance.
+
 ## How a tool gets its tags (precedence)
 
 | Tier | Source | Who controls it |
@@ -30,18 +35,17 @@ Two things make this hold up outside a demo:
 | 4 | Inference — a network response is untrusted; a call the rules judged destructive is critical | Prismor |
 
 The first non-empty tier wins, so an admin's explicit tag always beats a
-server's self-declaration, which beats generic globs. Nothing is ever left
-completely untagged unless you disable tiers 3–4.
+server's self-declaration, which beats generic globs. A tool no tier names stays untagged, like `Bash` below.
 
 Check what resolved where:
 
 ```console
 $ prismor tags list
-TOOL                        TAGS                 TIER
-Bash                        (untagged)           -
-WebFetch                    untrusted_content    default
-mcp__crm__read_customers    private_data         _meta
-mcp__Gmail__send_email      critical_action      explicit
+TOOL                        KIND         TAGS                 TIER       CONTRACT
+Bash                        shell        (untagged)           -          -
+WebFetch                    network      untrusted_content    default    -
+mcp__crm__read_customers    tool_result  private_data         _meta      -
+mcp__Gmail__send_email      tool_result  critical_action      explicit   -
 ```
 
 Inference is deliberately thin. Being a shell call, a file write, or an MCP
@@ -75,14 +79,17 @@ Disable the tier with `meta_tags_enabled: false`.
 One rule per line. Three keywords. That's the whole grammar:
 
 ```
-rule    :=  TAG ( then|with TAG )*  [ -> block|warn ]
+rule    :=  TAG ( then|with TAG )*  [ -> block|warn|redact ]
 ```
 
 - **`with`** — unordered co-occurrence: both tags appearing anywhere in the
   session is enough.
 - **`then`** — ordered sequence: the left step must occur *before* the right.
 - **`-> block`** (default) or **`-> warn`** — warn logs the finding but never
-  blocks, even in enforce mode.
+  blocks, even in enforce mode. It reports a sequence once, and again only
+  after its earlier steps recur (a new fetch, for the default rule).
+- **`-> redact`** strips classified values from the completing call instead of
+  denying it.
 - The call completing the **final step** is the one blocked/warned.
 - `not`, `or`, `within`, `count` are reserved for future use.
 
@@ -156,8 +163,7 @@ The pre-existing form keeps working forever and can be mixed with `rules:`:
 ```
 
 Both compile to the same internal representation. A policy with only
-`incompatible` behaves byte-for-byte as before; if *neither* list is set, the
-default red/blue pair applies. Old runtimes simply ignore an unknown `rules:`
+`incompatible` behaves byte-for-byte as before; if *neither* list is set, the shipped default rules apply. Old runtimes simply ignore an unknown `rules:`
 key — there is no fleet flag day.
 
 ## Influence: what separates a sequence from an attack
@@ -185,7 +191,8 @@ rules:
   - "untrusted_content then critical_action -> warn"      # the sequence itself
 ```
 
-Replayed over 426 real development sessions with provenance active, the
+Replayed over 426 real development sessions with provenance active (a replay
+of private session logs, not checked in to this repo), the
 shipped defaults block **none** and warn on 4. The same corpus under the old
 rule blocked 213. Widening the replay's idea of a critical action well past
 what the engine actually tags -- counting every `git push`, `psql`, `rm -rf`
@@ -195,7 +202,8 @@ contain the phrase "git push origin" before the agent pushed its own branch.
 Against a suite of twelve cross-agent attacks (SQL through a note, a dropper,
 exfiltration, an authorized_keys append, a remote hijack, a three-hop chain, a
 subagent acting on its parent's read) and ten benign lookalikes, the defaults
-deny 8 attacks and 0 benign runs: precision 1.00, recall 0.67, FPR 0.00. The
+deny 8 attacks and 0 benign runs: precision 1.00, recall 0.67, FPR 0.00
+(measured outside the repo; that suite is not checked in). The
 four it does not deny are actions no rule tags critical at all -- see the
 limits below.
 
@@ -336,7 +344,10 @@ $ prismor tags rules                 # active rules (DSL + legacy + default)
 $ prismor tags rules add "untrusted_content then egress.offlist -> block"
 $ prismor tags rules rm 0
 $ prismor tags edit                  # interactive wizard (option 6 turns tool_tags on)
-$ prismor tags lint                  # validate expressions + warn on broad blocking sequences
+$ prismor tags lint                  # validate expressions + contracts, warn on broad blocking sequences
+$ prismor tags contracts             # tool contracts (see tool-contracts.md)
+$ prismor tags label [SESSION]       # a session's label and what narrowed it
+$ prismor tags coverage              # per MCP server: contract / tags only / neither
 ```
 
 Tags and rules do nothing while `tool_tags.enabled` is false (the shipped
@@ -351,9 +362,13 @@ calls in a session that read anything untrusted (see
 calls without evidence that the untrusted content influenced the action.
 To block actions influenced by untrusted content, prefer
 `critical_action with untrusted_influence -> block` and keep the sequence at
-`-> warn`, as the shipped defaults do. The warning
-respects an `{expr, action}` map's action override. It is advisory: valid
-rules still exit successfully, and lint does not change policy or enforcement.
+`-> warn`, as the shipped defaults do. It also warns when a blocking sequence
+rule referencing `untrusted_content` or `critical_action` is paired with
+`inference_enabled: true` (including when omitted, since inference defaults to
+`true`); set `inference_enabled: false` and tag tools explicitly in
+`tool_tags.tags` if you enforce blocking sequences. Both warnings respect an
+`{expr, action}` map's action override. They are advisory: valid rules still
+exit successfully, and lint does not change policy or enforcement.
 
 Invalid expressions fail with a caret diagnostic:
 
@@ -389,7 +404,10 @@ tags → flip to `enforce`. An enforce block is terminal and non-overridable
 - Any number of same-tag calls is always allowed; only *completing* a
   forbidden combination fires.
 - A session that has entered the forbidden state stays restricted — every
-  later call carrying a final-step tag keeps firing.
+  later call carrying a final-step tag keeps firing a `block` or `redact`
+  rule. A `warn` rule fires again only once its earlier steps recur after the
+  call it last fired on, so one fetch does not turn every later action into
+  another warning.
 - A blocked call never executes, so its tags do not enter the session ledger
   (one denied call can't "use up" the rule).
 - `warn` rules log a `lethal_trifecta` finding but never block — even under a

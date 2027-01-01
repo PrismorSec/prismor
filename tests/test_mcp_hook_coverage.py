@@ -32,8 +32,9 @@ class ClaudeMcpMatcher(unittest.TestCase):
         return [e.get("matcher", "") for e in cfg["hooks"][event]]
 
     def test_pretooluse_matches_mcp(self):
+        # PreToolUse matches every tool ("*"), which covers mcp__ tools too.
         self.assertTrue(
-            any("mcp__" in m for m in self._matchers("PreToolUse")),
+            any(m == "*" or "mcp__" in m for m in self._matchers("PreToolUse")),
             "PreToolUse matcher must cover mcp__ tools",
         )
 
@@ -45,9 +46,16 @@ class ClaudeMcpMatcher(unittest.TestCase):
 
     def test_core_tools_still_matched(self):
         # The fix must not drop the existing coverage.
-        m = " ".join(self._matchers("PreToolUse"))
+        ms = self._matchers("PreToolUse")
+        for tool in ("Bash", "Read", "Edit", "Write", "WebFetch"):
+            self.assertTrue(any(m == "*" or tool in m for m in ms), tool)
+        m = " ".join(self._matchers("PostToolUse"))
         for tool in ("Bash", "Read", "Edit", "Write", "WebFetch"):
             self.assertIn(tool, m)
+
+    def test_pretooluse_matches_every_tool(self):
+        # New or renamed tools must not slip past the deny gate.
+        self.assertEqual(self._matchers("PreToolUse"), ["*"])
 
 
 _POLICY = """

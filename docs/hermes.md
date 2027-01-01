@@ -83,5 +83,5 @@ Decloaking needs Hermes' `tool_execution` middleware. On a Hermes too old to hav
 ### Code
 
 - `prismor/runtime/hooks.py`: the generated `prismor` policy plugin (`_HERMES_PLUGIN_PY`) and its installer.
-- `prismor/runtime/cloaking/hermes_plugin_entry.py`: the cloaking plugin. `hermes-plugin/__init__.py` is a verbatim copy so the filesystem plugin loads without importing `prismor`; `tests/test_hermes_plugin_sync.py` fails if they drift.
+- `prismor/runtime/cloaking/hermes_plugin_entry.py`: the cloaking plugin. The installer writes it as the filesystem plugin's `__init__.py`, so it must load without importing `prismor`; `tests/test_hermes_plugin_sync.py` checks that.
 - `prismor/runtime/cloaking/hermes_installer.py`: `install()` / `uninstall()` / `status()` for the cloaking plugin.

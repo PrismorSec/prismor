@@ -125,6 +125,8 @@ def _merge_agent_entry(global_entry: Any, project_entry: Any) -> Dict[str, Any]:
     out = {**g, **p}
     if "enabled" in g or "enabled" in p:
         out["enabled"] = bool(g.get("enabled", True)) and bool(p.get("enabled", True))
+    if "enforce" in (g.get("mode"), p.get("mode")):
+        out["mode"] = "enforce"  # a repo's file must not undo a device-wide block
     for key in ("deny_tools", "ask_tools"):
         if g.get(key) or p.get(key):
             out[key] = list(dict.fromkeys([*(g.get(key) or ()), *(p.get(key) or ())]))
@@ -193,6 +195,28 @@ def inherit_control(child: AgentControl, parent: AgentControl) -> AgentControl:
 _DEFAULT = AgentControl(name="")  # sentinel — used for agents not in the registry
 
 
+#: ``settings.agent_controls`` key whose controls apply to every agent name.
+WILDCARD = "*"
+
+
+def _merge_wildcard(named: Any, wild: Any) -> Dict[str, Any]:
+    """The named org entry tightened by the ``"*"`` entry: disabled if either
+    is, enforce over observe, deny/ask lists unioned, the named iam_profile
+    first."""
+    named = named if isinstance(named, dict) else {}
+    if not isinstance(wild, dict) or not wild:
+        return named
+    modes = {named.get("mode"), wild.get("mode")}
+    return {
+        **wild, **named,
+        "enabled": bool(named.get("enabled", True)) and bool(wild.get("enabled", True)),
+        "mode": "enforce" if "enforce" in modes else "observe" if "observe" in modes else None,
+        "iam_profile": named.get("iam_profile") or wild.get("iam_profile"),
+        "deny_tools": list(dict.fromkeys([*(named.get("deny_tools") or ()), *(wild.get("deny_tools") or ())])),
+        "ask_tools": list(dict.fromkeys([*(named.get("ask_tools") or ()), *(wild.get("ask_tools") or ())])),
+    }
+
+
 def resolve_agent_control(
     name: str,
     workspace: Optional[Path] = None,
@@ -212,6 +236,11 @@ def resolve_agent_control(
       defined in the local/project iam.yaml (remote selects among locally
       defined profiles; it doesn't ship definitions).
 
+    A ``"*"`` entry in ``remote_controls`` applies to every name, merged
+    tighten-only with the named entry. The console sends one only for an agent
+    key bound to a single agent, so an agent that renames itself still gets its
+    controls (kill switch included).
+
     Returns a permissive default (enabled=True, mode=None, iam_profile=None)
     when the agent is in neither registry, so unregistered agents are
     unaffected by the control layer.
@@ -220,8 +249,7 @@ def resolve_agent_control(
         return AgentControl(name=name)
     config = load_agents_config(workspace)
     entry = config.get("agents", {}).get(name) or {}
-    remote = (remote_controls or {}).get(name)
-    remote = remote if isinstance(remote, dict) else {}
+    remote = _merge_wildcard((remote_controls or {}).get(name), (remote_controls or {}).get(WILDCARD))
     _global_deny = tuple(config.get("global_deny_tools") or ())
     _global_ask = tuple(config.get("global_ask_tools") or ())
     if not entry and not remote:
@@ -278,39 +306,60 @@ def list_agents(
     config = load_agents_config(workspace)
     names = set(config.get("agents", {}).keys())
     if isinstance(remote_controls, dict):
-        names.update(remote_controls.keys())
+        names.update(k for k in remote_controls if k != WILDCARD)
     return [resolve_agent_control(name, workspace, remote_controls) for name in sorted(names)]
 
 
 # ── Writes ────────────────────────────────────────────────────────────────────
 
-def _write_project_config(workspace: Path, config: Dict[str, Any]) -> None:
-    """Write the project agents.yaml atomically."""
+def _write_project_config(workspace: Path, config: Dict[str, Any], path: Optional[Path] = None) -> None:
+    """Write the project agents.yaml (or the one at ``path``)."""
     try:
         import yaml
     except ImportError:
         sys.stderr.write("[prismor/runtime/agents] PyYAML not available; cannot write agents.yaml\n")
         return
-    path = workspace / ".prismor" / _PROJECT_AGENTS_FILE
+    path = path or workspace / ".prismor" / _PROJECT_AGENTS_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.dump(config, default_flow_style=False, sort_keys=True), encoding="utf-8")
     # Bust cache so next read picks up the change
     _CONFIG_CACHE.clear()
 
 
-def upsert_agent(name: str, workspace: Path, **fields: Any) -> AgentControl:
+def set_agent_everywhere(name: str, workspace: Path, **fields: Any) -> AgentControl:
+    """Set ``enabled`` / ``mode`` for ``name`` in every project on this device.
+
+    Writes the global agents.yaml, and drops this project's own value for the
+    same field: the stricter of the two wins, so a project entry left behind
+    would keep an agent stopped after the switch said Watch.
+    """
+    upsert_agent(name, workspace, path=_global_agents_path(), **fields)
+    project_path = workspace / ".prismor" / _PROJECT_AGENTS_FILE
+    if project_path.resolve() == _global_agents_path().resolve():  # started in the home folder
+        return resolve_agent_control(name, workspace)
+    project = _load_yaml(project_path) or {}
+    own = (project.get("agents") or {}).get(name) or {}
+    if any(k in own for k in fields):
+        upsert_agent(name, workspace, **{k: None for k in fields if k in own})
+    return resolve_agent_control(name, workspace)
+
+
+def upsert_agent(name: str, workspace: Path, *, path: Optional[Path] = None, **fields: Any) -> AgentControl:
     """Write/merge control fields for ``name`` into the project agents.yaml.
 
     Accepted fields: ``enabled`` (bool), ``mode`` (str|None),
     ``iam_profile`` (str|None), ``framework`` (str), ``last_seen`` (str).
+    ``path`` writes another agents.yaml instead (see set_agent_everywhere).
     Returns the updated AgentControl.
     """
     # Load current project config (not the merged global+project, so we only
     # persist project-level overrides).
-    project_path = workspace / ".prismor" / _PROJECT_AGENTS_FILE
+    project_path = path or workspace / ".prismor" / _PROJECT_AGENTS_FILE
     existing: Dict[str, Any] = {}
     if project_path.exists():
         loaded = _load_yaml(project_path)
+        if loaded is None:  # unreadable: writing would erase everyone else's entries
+            raise ValueError(f"{project_path} could not be read, so it was not changed")
         if loaded:
             existing = loaded
 
@@ -327,7 +376,7 @@ def upsert_agent(name: str, workspace: Path, **fields: Any) -> AgentControl:
     agents[name] = entry
     existing["agents"] = agents
 
-    _write_project_config(workspace, existing)
+    _write_project_config(workspace, existing, path)
     return resolve_agent_control(name, workspace)
 
 
@@ -423,8 +472,11 @@ def _register_remote(
             continue
         if source not in {"observed", "scoped", "declared"}:
             source = "observed"
-        process_key = (framework, remote_name, session_id, tool)
-        disk_key = f"tool|{framework}|{remote_name}|{session_id[:80]}|{tool}"
+        kind = str(raw.get("type") or "")[:32] if isinstance(raw, dict) else ""
+        # The type is part of the key: a reclassified tool reports its new type
+        # at once instead of after the debounce window.
+        process_key = (framework, remote_name, session_id, tool, kind)
+        disk_key = f"tool|{framework}|{remote_name}|{session_id[:80]}|{tool}|{kind}"
         if process_key in _TOOLS_SEEN_THIS_PROCESS:
             continue
         if now - float(data.get(disk_key, 0) or 0) < _REGISTER_DEBOUNCE_SECONDS:
@@ -432,7 +484,7 @@ def _register_remote(
             continue
         _TOOLS_SEEN_THIS_PROCESS.add(process_key)
         data[disk_key] = now
-        normalized_tools.append({"name": tool, "source": source})
+        normalized_tools.append({"name": tool, "source": source, **({"type": kind} if kind else {})})
     if not agent_due and not normalized_tools:
         return
     # Keep the debounce file bounded: drop entries older than a day.
@@ -500,8 +552,11 @@ def make_disabled_finding(
             f"then: prismor agents set {name} --enabled"
         )
     else:
-        evidence = f"agent '{name}' is disabled in .prismor/agents.yaml"
-        remediation = f"Re-enable via dashboard or: prismor agents set {name} --enabled"
+        evidence = f"agent '{name}' is switched off on this computer or in this project (agents.yaml)"
+        remediation = (
+            f"Switch it back on from the dashboard's Agents page. If only this project "
+            f"stops it: prismor agents set {name} --enabled"
+        )
     return {
         "id": f"{session_id}:agent-disabled:{name}",
         "ruleId": "agent-disabled",
@@ -620,6 +675,7 @@ def make_agent_tool_step_up_finding(
     return {
         "id": f"{session_id}:{rule_id}:{name}:{tool}",
         "ruleId": rule_id,
+        "toolName": tool,
         "action": "step_up",
         "severity": "high",
         "category": "agent-control",  # applies regardless of observe/enforce

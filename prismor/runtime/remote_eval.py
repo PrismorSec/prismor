@@ -24,9 +24,8 @@ import json
 import os
 import sys
 import threading
-import urllib.error
-import urllib.request
-from typing import Any, Dict, Optional
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, Optional
 
 from prismor.runtime.contract import COMBINED_FIELDS, TEXT_TYPES, TYPE_FIELD, Decision
 from prismor.runtime.principal import Subject
@@ -39,12 +38,24 @@ SERVING = False
 _thread = threading.local()
 
 
-def serving_this_thread() -> None:
+@contextmanager
+def serving_this_thread() -> Iterator[None]:
+    """Suppress forwarding only for the lifetime of one evaluator request."""
+    previous = getattr(_thread, "serving", False)
     _thread.serving = True
+    try:
+        yield
+    finally:
+        _thread.serving = previous
+
+
+def is_serving() -> bool:
+    """Is this call being judged by an evaluator server (eval-server, Lambda)?"""
+    return SERVING or getattr(_thread, "serving", False)
 
 
 def remote_url() -> Optional[str]:
-    if SERVING or getattr(_thread, "serving", False):
+    if is_serving():
         return None
     url = (os.environ.get("PRISMOR_EVAL_URL") or "").strip().rstrip("/")
     return url or None
@@ -125,6 +136,9 @@ def evaluate_remote(
         timeout = float(os.environ.get("PRISMOR_EVAL_TIMEOUT") or 5)
     except ValueError:
         timeout = 5.0
+    import urllib.error
+    import urllib.request  # here, not at module top: every hook imports this module
+
     req = urllib.request.Request(f"{url}/v1/evaluate", method="POST", headers=headers,
                                  data=json.dumps(body, default=str).encode("utf-8"))
     try:

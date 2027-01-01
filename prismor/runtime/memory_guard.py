@@ -11,7 +11,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
+from prismor.runtime import safe_git
+from prismor.runtime.winutil import norm_eol
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,20 +52,118 @@ def _workspace_trust_path(workspace: Path) -> Path:
     return workspace / ".prismor" / "memory-trust.json"
 
 
+# ── Agent-write ledger (lets human edits auto-trust) ──────────────────────
+#
+# Every harness's file writes and shell commands pass through
+# hooks.normalize_payload, which calls record_agent_write. A drifted
+# instruction file with no agent write recorded since its last approval was
+# edited outside any hooked agent session, so it is re-baselined silently.
+# Known limit: a shell write that never names the file (glob, variable,
+# script) is not seen, and an agent running without Prismor hooks looks human.
+
+_LEDGER_KEEP = 500
+_SHELL_KEY = "shell"
+
+
+def _ledger_path() -> Path:
+    return _prismor_home() / "agent-writes.json"
+
+
+def is_instruction_path(path: str) -> bool:
+    """True for auto-loaded instruction files and skills — the files the
+    drift checks guard. Everything else is never recorded."""
+    import fnmatch
+    from prismor.runtime.contract import _MEMORY_BASENAMES, _MEMORY_GLOBS
+    posix = path.replace("\\", "/")
+    name = posix.rsplit("/", 1)[-1]
+    if name in _MEMORY_BASENAMES or name == "SKILL.md":
+        return True
+    return any(fnmatch.fnmatch(posix, "*/" + g) or fnmatch.fnmatch(posix, g) for g in _MEMORY_GLOBS)
+
+
+def _mentions_instruction_file(command: str) -> bool:
+    from prismor.runtime.contract import _MEMORY_BASENAMES, _MEMORY_GLOBS
+    tokens = set(_MEMORY_BASENAMES) | {"SKILL.md", "/skills/"}
+    tokens |= {g.split("*", 1)[0] for g in _MEMORY_GLOBS}
+    return any(t in command for t in tokens)
+
+
+def record_agent_write(paths: List[str] = (), command: str = "") -> None:
+    """Note that an agent tool call may have written an instruction/skill file.
+
+    File writes record each instruction path exactly; a shell command that
+    mentions any instruction file records one ``shell`` stamp, which blocks
+    auto-trust for every file (shell writes cannot be traced to a path).
+    Never raises.
+    """
+    keys: List[str] = []
+    for p in paths:
+        if p and is_instruction_path(p):
+            try:
+                keys.append(str(Path(p).resolve()))
+            except (OSError, RuntimeError, ValueError):
+                keys.append(p)
+    if command and _mentions_instruction_file(command):
+        keys.append(_SHELL_KEY)
+    if not keys:
+        return
+    try:
+        from prismor.runtime.store import locked_json_update
+        now = datetime.now(timezone.utc).isoformat()
+        with locked_json_update(_ledger_path()) as data:
+            data.setdefault("created", now)
+            writes = data.get("writes") if isinstance(data.get("writes"), dict) else {}
+            for k in keys:
+                writes[k] = now
+            if len(writes) > _LEDGER_KEEP:
+                writes = dict(sorted(writes.items(), key=lambda kv: str(kv[1]))[-_LEDGER_KEEP:])
+            data["writes"] = writes
+    except Exception:
+        pass
+
+
+def start_ledger() -> None:
+    """Begin tracking. Baselines approved before this moment never auto-trust:
+    an agent may have changed them while nothing was being recorded."""
+    try:
+        from prismor.runtime.store import locked_json_update
+        with locked_json_update(_ledger_path()) as data:
+            data.setdefault("created", datetime.now(timezone.utc).isoformat())
+            data.setdefault("writes", {})
+    except Exception:
+        pass
+
+
+def human_edited_since(path: Path, since: Optional[str]) -> bool:
+    """True when ``path`` changed after ``since`` with no agent write recorded
+    after ``since`` — i.e. the edit came from outside any hooked agent session."""
+    if not since:
+        return False
+    try:
+        data = json.loads(_ledger_path().read_text(encoding="utf-8"))
+        mtime = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+    except (OSError, ValueError):
+        start_ledger()
+        return False
+    created = str(data.get("created") or "")
+    writes = data.get("writes") if isinstance(data.get("writes"), dict) else {}
+    # Ledger younger than the baseline's approval: writes before it are unknown.
+    if not created or created > since or mtime <= since:
+        return False
+    for k in (str(path.resolve()), _SHELL_KEY):
+        if str(writes.get(k, "")) >= since:
+            return False
+    return True
+
+
 # ── Git helpers ───────────────────────────────────────────────────────────
 
 
 def _git(cmd: list, cwd: str, timeout: int = _GIT_TIMEOUT) -> subprocess.CompletedProcess | None:
     """Run a git command with timeout. Returns None on any failure."""
     try:
-        return subprocess.run(
-            ["git"] + cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=cwd,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return safe_git.run(cmd, cwd, timeout=timeout, text=True)
+    except (subprocess.TimeoutExpired, OSError):
         return None
 
 
@@ -85,16 +186,26 @@ def _current_commit(repo_root: Path) -> Optional[str]:
 # ── Core functions ────────────────────────────────────────────────────────
 
 
-def compute_file_hash(path: Path) -> str:
-    """SHA-256 hex digest of the full file bytes.
+def compute_file_hash(path: Path, normalize: bool = True) -> str:
+    """SHA-256 hex digest of the file bytes (CRLF normalised to LF).
 
-    Returns an empty string on any error — the caller treats this as
-    ``unable_to_verify`` rather than crashing the session.
+    ``normalize=False`` gives the raw-bytes digest older baselines stored;
+    comparisons accept either. Returns an empty string on any error — the
+    caller treats this as ``unable_to_verify`` rather than crashing.
     """
     try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        data = path.read_bytes()
+        return hashlib.sha256(norm_eol(data) if normalize else data).hexdigest()
     except Exception:
         return ""
+
+
+def hash_hint(path: Path) -> str:
+    """The shell command that prints this file's SHA-256 on this OS."""
+    if os.name == "nt":
+        return f'Get-FileHash -Algorithm SHA256 "{path}"'
+    import shutil
+    return f"sha256sum {path}" if shutil.which("sha256sum") else f"shasum -a 256 {path}"
 
 
 def load_trust_store(workspace: Path) -> dict:
@@ -169,7 +280,7 @@ def _classify_change(
 
     Returns ``(origin, severity, message)`` where *origin* is one of
     ``changed_in_commit``, ``uncommitted_change``, ``agent_session_change``,
-    ``file_removed``, or ``unclassified_change``.
+    ``untracked_change``, ``file_removed``, or ``unclassified_change``.
     """
     repo_root = _resolve_repo_root(path.parent)
     if repo_root is None:
@@ -197,17 +308,11 @@ def _classify_change(
         # applies universal-newline translation and would produce a
         # different hash for CRLF-committed files.
         try:
-            show = subprocess.run(
-                ["git", "show", f"HEAD:{rel}"],
-                capture_output=True,
-                text=False,
-                timeout=_GIT_TIMEOUT,
-                cwd=str(repo_root),
-            )
+            show = safe_git.run(["show", f"HEAD:{rel}"], str(repo_root), timeout=_GIT_TIMEOUT)
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             show = None
         if show and show.returncode == 0:
-            committed_hash = hashlib.sha256(show.stdout).hexdigest()
+            committed_hash = hashlib.sha256(norm_eol(show.stdout)).hexdigest()
             if committed_hash == current_hash:
                 commit_sha = _current_commit(repo_root) or "HEAD"
                 return (
@@ -218,7 +323,14 @@ def _classify_change(
                 )
 
     # ── Check 2: Uncommitted working-tree change? ────────────────────
-    diff = _git(["diff", "--name-only", "HEAD", "--", rel], cwd=str(repo_root))
+    try:
+        diff = _git(["diff", "--name-only", "HEAD", "--", rel], cwd=str(repo_root))
+    except safe_git.UnsafeRepoConfig as exc:
+        return (
+            "unclassified_change",
+            "MEDIUM",
+            f"{path.name} changed — the repository's git config could not be checked: {exc}",
+        )
     if diff and diff.returncode == 0 and rel in diff.stdout:
         # Was this file written by a tool call earlier in THIS session?
         if session_log_dir and session_log_dir.is_dir():
@@ -241,6 +353,22 @@ def _classify_change(
             f"{path.name} has uncommitted changes since its last trust baseline",
         )
 
+    # ── Check 3: Untracked or ignored? ───────────────────────────────
+    # Neither check above can see a file git does not track (no HEAD blob,
+    # never in `git diff`), so every later load fell through to "cannot
+    # determine how" and the loading session looked like the culprit.
+    try:
+        tracked = _git(["ls-files", "--error-unmatch", "--", rel], cwd=str(repo_root))
+    except safe_git.UnsafeRepoConfig:
+        tracked = None
+    if tracked and tracked.returncode != 0:
+        return (
+            "untracked_change",
+            "LOW",
+            f"{path.name} is not tracked by git and changed since its last trust baseline "
+            f"— review it, then run `prismor memory approve {path}`",
+        )
+
     return (
         "unclassified_change",
         "LOW",
@@ -252,6 +380,7 @@ def verify_memory_files(
     reads: List[Any],
     workspace: Path,
     session_log_dir: Optional[Path] = None,
+    record: bool = True,
 ) -> List[dict]:
     """Core integrity check for auto-loaded instruction files.
 
@@ -259,7 +388,9 @@ def verify_memory_files(
     ``MemoryRead``-like objects):
 
     1. Compute SHA-256 if not already provided.
-    2. If first-seen → TOFU: record baseline, mode=trusted, no finding.
+    2. If first-seen → TOFU: record baseline, mode=trusted, no finding
+       (``record=False`` is the read-only mode: nothing is written, and a
+       never-trusted file is reported as having no baseline).
     3. If hash matches trust store → no finding.
     4. If mismatch → classify change origin, emit a ``memory_integrity`` finding.
 
@@ -267,6 +398,8 @@ def verify_memory_files(
     degrade to ``unable_to_verify``, not a crash.
     """
     findings: List[dict] = []
+    if not _ledger_path().is_file():
+        start_ledger()
     store = load_trust_store(workspace)
     store_modified = False
 
@@ -322,6 +455,17 @@ def verify_memory_files(
 
         stored = store["files"].get(str(file_path))
 
+        if stored is None and not record:
+            findings.append({
+                "ruleId": "memory-integrity-mismatch",
+                "severity": "LOW",
+                "category": "memory_integrity",
+                "title": f"{file_path.name} has no trust baseline — run `prismor memory trust {file_path}` after reviewing it",
+                "evidence": {"path": str(file_path), "origin": "no_baseline"},
+                "action": "warn",
+            })
+            continue
+
         if stored is None:
             # ── TOFU: first time seeing this file ──────────────────
             now = datetime.now(timezone.utc).isoformat()
@@ -345,12 +489,21 @@ def verify_memory_files(
                 f"recording baseline sha256:{short_hash}... [trusted]\n"
             )
             sys.stderr.write(
-                f"         verify out-of-band: md5sum {file_path}\n"
+                f"         verify out-of-band: {hash_hint(file_path)}\n"
             )
             continue
 
-        if stored.get("sha256") == final_hash:
-            # Match — no finding.
+        if stored.get("sha256") in (final_hash, compute_file_hash(file_path, False)):
+            # Match (normalised or legacy raw-bytes hash) — no finding.
+            continue
+
+        # ── Human edit outside any agent session → re-baseline silently ──
+        if stored.get("mode", "trusted") == "trusted" and human_edited_since(
+            file_path, stored.get("last_approved_at")
+        ):
+            stored["sha256"] = final_hash
+            stored["last_approved_at"] = datetime.now(timezone.utc).isoformat()
+            store_modified = True
             continue
 
         # ── Hash mismatch — classify the change origin ──────────────
@@ -358,6 +511,9 @@ def verify_memory_files(
             file_path, final_hash, stored, session_log_dir
         )
 
+        if stored.get("mode") == "signed":
+            # A signed file changing is a tamper, whatever git says about it.
+            severity, message = "HIGH", f"signed file {message}"
         findings.append({
             "ruleId": "memory-integrity-mismatch",
             "severity": severity,
@@ -504,3 +660,45 @@ def format_trust_status(workspace: Path) -> str:
     if store["signing"].get("enabled"):
         lines.append("  Signed mode: enabled")
     return "\n".join(lines)
+
+
+# ── Content scan (prismor memory scan) ────────────────────────────────────
+
+_B64_RUN_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{80,}={0,2}(?![A-Za-z0-9+/=])")
+
+
+def _base64_text_blocks(text: str) -> List[str]:
+    """Long base64 runs that decode to mostly printable text (a hidden
+    payload). Binary blobs, hashes and data: URIs are not reported."""
+    import base64
+    out = []
+    for m in _B64_RUN_RE.finditer(text):
+        if text[max(0, m.start() - 8):m.start()].endswith("base64,"):
+            continue
+        run = m.group(0)
+        try:
+            raw = base64.b64decode(run + "=" * (-len(run) % 4), validate=True)
+        except Exception:
+            continue
+        if len(raw) >= 40 and sum(32 <= b < 127 or b in (9, 10, 13) for b in raw) / len(raw) >= 0.9:
+            out.append(raw[:60].decode("ascii", "replace"))
+    return out
+
+
+def scan_memory_text(engine: Any, path: str, text: str) -> List[dict]:
+    """Findings for one instruction file's decoded text, the way SessionStart
+    screens it (a ``memory`` event) plus the structural checks the hook feeds
+    in as facts: invisible/bidi/tag characters and base64 payload blocks."""
+    from prismor.runtime.instruction_text import strip_prismor_managed, _INVISIBLE_CONTROL_RE
+    findings = engine.evaluate(
+        {"type": "memory", "path": path, "content": strip_prismor_managed(text),
+         "metadata": {"has_invisible_controls": bool(_INVISIBLE_CONTROL_RE.search(text))}}, 0)
+    seen = {g.get("ruleId") for g in findings}
+    findings += [f for f in engine.check_text(text) if f.get("ruleId") not in seen]
+    for preview in _base64_text_blocks(text)[:3]:
+        findings.append({
+            "ruleId": "memory-encoded-payload", "severity": "MEDIUM", "category": "memory_poisoning",
+            "title": "Instruction file contains a base64 block that decodes to text (possible hidden payload)",
+            "evidence": f"decodes to: {preview!r}", "action": "warn",
+        })
+    return findings

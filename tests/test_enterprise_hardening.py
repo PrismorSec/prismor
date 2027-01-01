@@ -68,7 +68,8 @@ def test_revocation_marker_roundtrip():
     assert identity.revoked_info() is None
     assert not identity.revoked_backoff_active()
 
-    identity.mark_revoked("telemetry upload rejected (401)")
+    identity.save_identity({"device_id": "d1", "device_key": "prism_dev_x"})
+    identity.mark_revoked("policy fetch rejected (401)", confirmed=True)
     info = identity.revoked_info()
     assert info and "401" in info["reason"]
     assert identity.revoked_backoff_active()
@@ -115,7 +116,7 @@ def test_enroll_status_reports_before_remote_check(tmp_path, monkeypatch, capsys
     identity.save_identity({"device_id": "d1", "org_id": "o1",
                             "device_key": "prism_dev_test", "api_base": "https://example.test"})
     if revoked:
-        identity.mark_revoked("rejected (401)")
+        identity.mark_revoked("rejected (401)", confirmed=True)
 
     def verify():
         assert not revoked, "a locally revoked device should report without a network call"
@@ -244,3 +245,29 @@ def test_current_device_mode_parses_cached_policy(monkeypatch):
 
     monkeypatch.setattr(remote_policy, "verify_and_load", lambda: None)
     assert remote_policy._current_device_mode() == ""
+
+
+def test_status_and_doctor_say_revoked_not_just_observe(tmp_path, capsys, monkeypatch):
+    """A revoked device's status/doctor showed only "observe": say the org
+    revoked it and its policy no longer applies."""
+    from datetime import datetime, timezone
+    from prismor.runtime import cli
+    from prismor.runtime.enterprise import identity
+
+    assert cli._revoked_note() == ""
+    identity.save_identity({"device_id": "d1", "device_key": "prism_dev_x"})
+    identity.mark_revoked("rejected (401)", confirmed=True)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    assert cli._revoked_note() == f" — revoked by org on {today}, org policy no longer applies"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    from prismor.runtime import hooks
+    monkeypatch.setattr(hooks, "hook_health", lambda w, **k: [
+        {"configured": True, "scope": "global", "agent": "claude", "mode": "observe", "state": "ok", "detail": ""}])
+    cli._print_status_overview(ws)
+    assert "observe — revoked by org" in capsys.readouterr().out
+    try:
+        cli._run_doctor(ws, as_json=True)
+    except SystemExit:
+        pass  # doctor exits non-zero on a revoked device; the policy line is what matters
+    assert "org policy no longer applies" in capsys.readouterr().out

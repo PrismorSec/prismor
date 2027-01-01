@@ -325,6 +325,7 @@ SECRET_VENDORS: Dict[str, Tuple[str, ...]] = {
     "openai": ("openai.com",),
     "anthropic": ("anthropic.com",),
     "jwt": (),          # bearer of unknown origin — vendor cannot be inferred
+    "private_key": (),  # a private key has no legitimate destination
     "custom": (),
 }
 _SECRET_PATTERNS: List[Tuple[re.Pattern, str]] = [
@@ -339,8 +340,22 @@ _SECRET_PATTERNS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r'\bsk-ant-(?:api|admin)\d{2}-[A-Za-z0-9_\-]{80,}'), "anthropic"),
     # An AWS secret access key is 40 base64 chars with no prefix of its own, so
     # it is only recognisable by the name it is assigned to. Only the value
-    # (group "secret") is the match.
-    (re.compile(r'(?i)aws_?secret_?access_?key["\']?\s*[:=]\s*["\']?(?P<secret>[A-Za-z0-9/+]{40})(?![A-Za-z0-9/+])'), "aws"),
+    # (group "secret") is the match. The name covers env/ini spelling
+    # (aws_secret_access_key) and the JSON key STS and ~/.aws/cli/cache print
+    # (SecretAccessKey).
+    (re.compile(r'(?i)(?:aws_?)?secret_?access_?key["\']?\s*[:=]\s*["\']?(?P<secret>[A-Za-z0-9/+]{40})(?![A-Za-z0-9/+])'), "aws"),
+    # ...or by sitting right after its access key id, as in the credentials
+    # CSV, `aws configure list` and "key AKIA…, secret …" pastes. The id may
+    # already be a cloak placeholder by the time this runs. Mixed case is
+    # required so a 40-hex git SHA after a key id is not taken for a secret.
+    (re.compile(r'(?:\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|@@SECRET:[A-Za-z0-9_.\-]+@@)[^\n]{1,40}?'
+                r'(?<![A-Za-z0-9/+])(?P<secret>(?=[A-Za-z0-9/+]{0,39}[a-z])(?=[A-Za-z0-9/+]{0,39}[A-Z])'
+                r'[A-Za-z0-9/+]{40})(?![A-Za-z0-9/+=])'), "aws"),
+    # PEM / OpenSSH private keys: the body is the secret. The BEGIN line stays
+    # so a reader still sees what kind of key was there; a paste cut off before
+    # its END line is masked to the end of the base64 run.
+    (re.compile(r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----'
+                r'(?P<secret>[A-Za-z0-9+/=\s:,\-]{16,}?)(?=-----END |[^A-Za-z0-9+/=\s:,\-]|\Z)'), "private_key"),
     (re.compile(r'\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}'), "jwt"),
 ]
 
@@ -384,14 +399,22 @@ _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.inte
 _FORMAT_SLOT_RE = re.compile(r'^\{[A-Za-z_][A-Za-z0-9_]*\}$')
 
 
+def _is_unreachable_host(host: str) -> bool:
+    """Loopback, or an RFC 2606 / 6761 documentation name: docs, type stubs
+    and tests use them (`http://abc:xyz@example.com`), nothing real answers."""
+    bare = host.split("@")[-1].lower()
+    bare = bare[1:].split("]")[0] if bare.startswith("[") else bare.split(":")[0]
+    return (bare in _LOOPBACK_HOSTS or bare == "::1" or bool(re.search(
+        r"(^|\.)example\.(com|org|net)$|\.(example|test|invalid|localhost)$", bare)))
+
+
 def _is_synthetic_creds(user: str, secret: str, host: str = "") -> bool:
     low = secret.lower()
-    if low in _PLACEHOLDER_CREDS or user.lower() in ("user", "username", "youruser"):
+    if low in _PLACEHOLDER_CREDS or user.lower() in ("user", "username", "youruser", "anonymous"):
         return True
     if _FORMAT_SLOT_RE.match(secret):
         return True
-    bare = host.split("@")[-1].split(":")[0].strip("[]").lower()
-    if bare in _LOOPBACK_HOSTS:
+    if _is_unreachable_host(host):
         return True
     # ${DB_PASS}, {{password}}, <password>, $PASSWORD, ALL_CAPS_TOKEN
     return bool(_PLACEHOLDER_RE.match(secret))
@@ -403,8 +426,8 @@ def _iter_secrets(text: str) -> Iterable[Tuple[re.Match, str]]:
             yield m, kind
     # Org custom cloak patterns (best-effort; never fail classification).
     try:
-        from prismor.runtime.cloaking.patterns import list_custom_patterns
-        for raw in list_custom_patterns():
+        from prismor.runtime.cloaking.patterns import list_custom_patterns, list_org_patterns
+        for raw in list_custom_patterns() + list_org_patterns():
             try:
                 for m in re.compile(raw).finditer(text):
                     yield m, "custom"
@@ -610,7 +633,7 @@ def _all_print_only(text: str, spans) -> bool:
 
 
 def _split_segments(command: str) -> List[str]:
-    """Split on `;` `&&` `||` `|` and newlines, except where the separator
+    """Split on `;` `&&` `||` `|` `&` and newlines, except where the separator
     sits in a quoted argument that is only printed (`echo '... | curl ...'`,
     a commit message). shell_context decides what is inert, and every command
     on the line must be print-only; anything else still splits, as before.
@@ -620,7 +643,7 @@ def _split_segments(command: str) -> List[str]:
     for s, e in bodies:
         text[s:e] = " " * (e - s)
     text = "".join(text)
-    all_spans = quoted_spans(text)
+    all_spans = quoted_spans(text, guess=True)
     spans = [(s, e) for s, e, payload, closed in all_spans if closed and not payload]
     if spans and not _all_print_only(text, all_spans):
         spans = []
@@ -630,6 +653,9 @@ def _split_segments(command: str) -> List[str]:
     start = 0
     for m in _SHELL_SEP_RE.finditer(command):
         pos = m.start()
+        # A quoted lone `&` is a query string, not a background job.
+        if m.group() == "&" and any(s < pos < e for s, e, _payload, closed in all_spans if closed):
+            continue
         span = next(((s, e) for s, e in spans if s < pos < e), None)
         if span is not None and not any(s <= pos < e for s, e in bodies):
             if span not in inert:
@@ -908,8 +934,8 @@ class DataBoundaryPolicy:
     """Compiled ``settings.data_boundary``. Inert unless enabled."""
 
     __slots__ = ("enabled", "mode", "trusted", "classes", "per_domain", "bulk_threshold",
-                 "self_identity", "unknown_cli", "source", "errors", "_trusted_policy",
-                 "handoffs", "handoffs_per_subagent")
+                 "_self_identity", "_discover_self", "unknown_cli", "source", "errors",
+                 "_trusted_policy", "handoffs", "handoffs_per_subagent")
 
     def __init__(self) -> None:
         self.enabled = False
@@ -918,7 +944,11 @@ class DataBoundaryPolicy:
         self.classes: Dict[str, Dict[str, str]] = {k: dict(v) for k, v in _DEFAULT_CLASS_ACTIONS.items()}
         self.per_domain: Dict[str, Dict[str, str]] = {}
         self.bulk_threshold = 10
-        self.self_identity: List[str] = []
+        self._self_identity: List[str] = []
+        # Workspace whose git/enrolment identity still has to be merged in (see
+        # discover_self_later). Discovery forks git twice, and most events never
+        # reach a data-boundary check.
+        self._discover_self: Optional[Tuple[Any]] = None
         self.unknown_cli = "observe"
         self.source = ""
         self.errors: List[str] = []
@@ -926,6 +956,26 @@ class DataBoundaryPolicy:
         # What may be handed to a subagent: class -> action, plus per-type overrides.
         self.handoffs: Dict[str, str] = {}
         self.handoffs_per_subagent: Dict[str, Dict[str, str]] = {}
+
+    @property
+    def self_identity(self) -> List[str]:
+        if self._discover_self is not None:
+            (workspace,), self._discover_self = self._discover_self, None
+            try:
+                for ident in discover_self_identity(workspace):
+                    if ident not in self._self_identity:
+                        self._self_identity.append(ident)
+            except Exception:
+                pass
+        return self._self_identity
+
+    @self_identity.setter
+    def self_identity(self, value: List[str]) -> None:
+        self._self_identity = value
+
+    def discover_self_later(self, workspace: Any) -> None:
+        """Add the user's own git/enrolment emails on first read of self_identity."""
+        self._discover_self = (workspace,)
 
     @classmethod
     def from_settings(cls, settings: Dict[str, Any], *, source: str = "") -> "DataBoundaryPolicy":
@@ -964,6 +1014,10 @@ class DataBoundaryPolicy:
             pol.errors.append("bulk_threshold must be an integer")
         pol.self_identity = [str(s).strip().lower() for s in (raw.get("self_identity") or []) if str(s).strip()]
         pol.unknown_cli = _norm_action(raw.get("unknown_cli"), "observe")
+        # A key handed to a subagent is blocked unless the policy says otherwise.
+        # Set here, not only in the shipped yaml: a block that sets `enabled`
+        # replaces that one, and the console always writes `enabled`.
+        pol.handoffs = {"secret": "block"}
         ho = raw.get("handoffs")
         if isinstance(ho, dict):
             for key, val in ho.items():

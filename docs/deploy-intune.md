@@ -1,7 +1,7 @@
 # Deploy with Microsoft Intune (Windows)
 
 The Prismor Windows package installs a [system install](system-install.md):
-one machine-wide setup that screens every user's Claude Code, Codex, Cursor
+one machine-wide setup that screens every user's Claude Code, Codex, Grok Build (Cursor)
 and Gemini CLI. It carries its own Python, so the device needs nothing else.
 The same folder works for SCCM and for a GPO startup script.
 
@@ -53,9 +53,12 @@ are set. Without them it ships the scripts unsigned.
 - `-Mode enforce|observe` (default `enforce`);
 - `-Rules id1,id2` (default: the recommended set);
 - `-ApiBase` (only for a self-hosted control plane);
-- `-Label` (default: the computer name).
+- `-Label` (default: the computer name);
+- `-Discover` turns on the daily endpoint inventory for every user. Sinks
+  go in `inventory.yaml`; their secrets stay in the environment.
 
-Leave out `-Token` to install without enrolling.
+Leave out `-Token` to install without enrolling. See
+[Shadow-agent discovery](shadow-discovery.md).
 
 Mint the token in the console (Devices → Fleet token). It has a use limit
 and an expiry, so the copy stored in the Intune app can't enroll machines
@@ -70,7 +73,11 @@ What gets installed:
 - `C:\Program Files\Prismor\bin\prismor.cmd`, added to the machine `PATH`;
 - the system install files in `C:\ProgramData\Prismor` and each agent's
   machine-wide hook file;
-- the scheduled task `Prismor System Sync`.
+- the scheduled task `Prismor System Sync`;
+- the scheduled task `Prismor WSL Sync`, which installs Prismor inside each
+  running WSL2 distro as the signed-in user, from the Linux runtime the package
+  carries in `wsl\` (copied to `C:\Program Files\Prismor\wsl`). Leave it out
+  with `-NoWsl`. See [WSL2 coverage](deploy-wsl.md) for requirements and removal.
 
 ## Remediations (optional)
 
@@ -79,7 +86,8 @@ PowerShell:
 
 - **Detection script:** `remediation-detect.ps1`. It reports drift: the marker,
   the launcher or the Claude Code / Codex hook file is missing, or no longer
-  points at Prismor.
+  points at Prismor. When an inventory scan exists it also prints the age of
+  `last.ndjson` and the count of records at each risk level.
 - **Remediation script:** `remediation-fix.ps1`. It re-runs
   `prismor setup --system` with the mode the device was installed with. The
   enrollment is untouched.
@@ -95,5 +103,6 @@ upgrade, and the enrollment is kept.
 ## Remove
 
 Uninstall the app from Intune, or run `uninstall.ps1` as SYSTEM. It removes
-the hooks, `C:\Program Files\Prismor`, `C:\ProgramData\Prismor`, the sync
-task and the `PATH` entry.
+the hooks, `C:\Program Files\Prismor`, `C:\ProgramData\Prismor`, both scheduled
+tasks and the `PATH` entry. The copy inside each WSL distro stays; see
+[WSL2 coverage](deploy-wsl.md#requirements-and-limits) to remove it.

@@ -160,3 +160,20 @@ def test_reason_lists_only_independent_blockers(tmp_path, monkeypatch, event_typ
     assert decision.additional_blocking_rules == expected
     assert ("Also blocked by: second." in decision.reason) == bool(expected)
     assert decision.as_dict()["reason"] == decision.reason
+
+
+def test_canary_rules_are_never_named_as_additional_blockers(tmp_path, monkeypatch):
+    from prismor.runtime import runtime
+    from prismor.runtime.canary import _AGENT_TITLES
+    from prismor.runtime.policy_engine import PolicyEngine
+
+    findings = [dict(ruleId=r, title=r, severity="HIGH", category="secret_access",
+                     mode="enforce", action="block") for r in ("first", *_AGENT_TITLES)]
+    monkeypatch.setattr(PolicyEngine, "evaluate", lambda *a, **kw: findings.copy())
+    decision = runtime.evaluate_tool_call(
+        event={"type": "shell", "agent_event": "PreToolUse", "command": "echo hi"},
+        workspace=tmp_path, agent="claude", mode="enforce", record=False,
+        persist=False, register_agent=False,
+    )
+    assert decision.additional_blocking_rules == []
+    assert not any(rule in decision.reason for rule in _AGENT_TITLES)
