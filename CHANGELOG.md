@@ -11,6 +11,16 @@
 ### Fixed
 - **Checks repeat much less work in long sessions and with many saved secrets.** Before a script ran, Prismor read every earlier command of the session in full to look for downloads. It now does that only for commands that can name a download tool. It no longer prepares a log-export copy of each event when no export is set up, it reads the vault once per call, and it keeps its place in a session log it has not finished reading. On a busy computer this work could use up the 8-second limit, which blocks the call. What is checked and recorded is the same.
 
+### Added
+- `prismor storage` shows what takes the space in Prismor's folder. A person can remove old session data with
+  `prismor storage remove --older-than 90d` and shrink the database with `prismor storage compact`.
+
+### Fixed
+- `prismor status` now says what happens to a call with the project hook, the global hook and the organization's
+  settings taken together, and says when a newer release is out.
+- An instruction file that changed outside a git repository is no longer reported as "git is unavailable", and the
+  same unchanged finding is stored once instead of in every session.
+
 ## [1.97.1] — 2026-12-31
 
 ### Changed

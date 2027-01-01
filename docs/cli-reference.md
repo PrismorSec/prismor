@@ -591,6 +591,7 @@ Full policy model, rule schema, and the default rule list: [Prismor](prismor-run
 | `prismor status --all` | `--days N` | Terminal overview of every registered workspace. See [Dashboard](dashboard.md). |
 | `prismor dashboard` | `--port`, `--host`, `--no-open` | Local web dashboard at `http://127.0.0.1:7070` (opens a browser tab). See [Dashboard](dashboard.md). |
 | `prismor query "SQL"` | `--schema`, `--path`, `--workspace`, `--limit`, `--format json\|jsonl\|table` | Read-only SQL over the local session store (SELECT/WITH/EXPLAIN only, output redacted). See [Query your data](query-your-data.md). |
+| `prismor storage [remove\|compact]` | `--older-than DAYS`, `--json` | What takes the space in Prismor's folder. `--older-than 90d` shows which sessions would go and changes nothing. `remove` deletes them and `compact` gives the space back to the disk; both need a terminal and the Prismor password. See [the FAQ](faq.md#how-do-i-delete-my-data). |
 | `prismor docs [NAME]` | | Print a bundled doc page in the terminal, or list them. |
 | `prismor serve` | `--port`, `--host`, `--no-open` | _Deprecated_ alias of `dashboard --no-open` (headless server only). |
 

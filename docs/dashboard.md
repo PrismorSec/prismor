@@ -24,6 +24,9 @@ Implementation: [`prismor/runtime/server.py`](../prismor/runtime/server.py), ses
 Every workspace writes to this one store (`$PRISMOR_HOME` moves it), so the
 dashboards can show all the projects you've protected.
 
+Nothing is deleted by itself. `prismor storage` shows what takes the space, and
+you can remove old sessions; see [the FAQ](faq.md#how-do-i-delete-my-data).
+
 ```
    workspace A ─┐
    workspace B ─┼─► ~/.prismor/prismor.db ─► status --all / dashboard ─► you
@@ -40,7 +43,9 @@ prismor status --all  # ALL workspaces: risk, findings, mode, last activity
 prismor status --perf # hook latency: p50/p95, slowest stages and rules
 ```
 
-- **`status`** is the per-workspace health check — run it first every session. It
+- **`status`** is the per-workspace health check — run it first every session.
+  The headline says what happens to a call here, with the project hook, the
+  global hook and your organization's settings taken together. It
   ends with the single next action that matters (install hooks, switch to
   enforce, review findings, or "clean").
 - **`status --all`** is the cross-project bird's-eye view: one line per registered

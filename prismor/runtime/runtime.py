@@ -1522,12 +1522,19 @@ def evaluate_tool_call(
     # Long-lived surfaces persist their events themselves (persist=False).
     # Stateful rate decisions cannot be reconstructed from that history, so
     # preserve them as runtime findings before a proxy rebuilds its snapshot.
-    _to_persist = findings if persist else (
+    # An instruction file that is still changed is reported to the agent every
+    # session (it stays in ``findings``) but stored and shipped once.
+    from prismor.runtime import memory_guard
+    _scope_key = "org" if getattr(engine, "workspace_managed", False) else "local"
+    _to_record = memory_guard.unrecorded(findings, _scope_key)
+    _to_persist = _to_record if persist else (
         [f for f in findings if "rateLimit" in f or f.get("streamSpend")] if record else [])
+    _stored = False
     if _to_persist:
         if _budget_allows(1.0):
             try:
                 persist_runtime_findings(workspace, session_id, _to_persist, _session_seq)
+                _stored = persist
             except Exception as exc:
                 sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
         else:
@@ -1735,7 +1742,7 @@ def evaluate_tool_call(
     def _forward() -> None:
         _dispatch_telemetry(
             engine=engine,
-            findings=findings,
+            findings=[f for f in findings if f is blocking or any(f is g for g in _to_record)],
             event=event,
             workspace=workspace,
             agent=agent,
@@ -1748,6 +1755,8 @@ def evaluate_tool_call(
             capture=_cap,
             audit_record=_audit_record,
         )
+        if _stored:
+            memory_guard.note_recorded(_to_record, _scope_key)
         if _host_rate_report and _host_rate_findings:
             _owner, _owner_scope, _summary_event, _owner_subject = _host_rate_report
             # Selecting a different action workspace cannot silence the
