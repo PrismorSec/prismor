@@ -12,8 +12,9 @@ implementation:
 2. **Filesystem plugin** — when installed via ``prismor cloak install
    --agent hermes``, the plugin directory is copied to
    ``~/.hermes/plugins/prismor-cloak/`` with its own
-   ``plugin.yaml`` + ``__init__.py``. The ``__init__.py`` re-exports the
-   ``register()`` function from here.
+   ``plugin.yaml`` + ``__init__.py``. The installer writes this file as
+   that ``__init__.py``, so it must stay self-contained: it has to load
+   when Hermes' interpreter cannot import ``prismor``.
 
 Both paths converge on the same hook registration logic below.
 """
@@ -25,6 +26,7 @@ import json
 import logging
 import os
 import re
+import shlex
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -51,6 +53,12 @@ _BUILTIN_PATTERNS: List[re.Pattern] = [
 ]
 
 _VAULT_DIR = "auto_vault"
+
+# Hermes tools whose ``command`` argument is shell text. Placeholders are
+# resolved there and nowhere else - the Claude hook contract (#457/#616): a
+# placeholder in a URL, a message body or a file write stays literal, so an
+# injected placeholder can't be resolved into an outbound request.
+_SHELL_TOOLS = {"terminal"}
 _ALLOW_BYPASS_PREFIX = "!!allow "
 
 
@@ -160,8 +168,12 @@ def _is_scrubbable_secret(value: str) -> bool:
     ordinary text and is skipped. Mirrors is_scrubbable_secret() in runtime.py.
     """
     n = len(value or "")
-    if n < 8:
-        return False
+    if n < 8 or re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9.-]+(?::[0-9]+)?/?", value):
+        return False  # a bare origin is config, not a credential (#930)
+    if re.fullmatch(r"(?:~|\.\.?)/[A-Za-z0-9._/ -]*|/(?:Users|home|root|tmp|var|etc|opt|usr|private|mnt|Volumes|srv|Library|Applications|nix|snap)(?:/[A-Za-z0-9._ -]*)*|[A-Za-z]:[\\/][A-Za-z0-9._\\/ -]*", value):
+        return False  # a filesystem path is config, not a credential
+    if re.fullmatch(r"(us|eu|ap|sa|ca|me|af|il|mx|cn)(-gov|-iso[a-z]?)?-(north|south|east|west|central|northeast|northwest|southeast|southwest)-[0-9]|(test|live|dev|prod|sandbox|staging|production|development|preview|local)([_-](mode|env|environment))?", value):
+        return False  # a cloud region or deployment name is config
     if n >= 16:
         return True
     return (
@@ -213,25 +225,39 @@ def _scrub_secrets(text: str) -> str:
 # ── Hook Handlers ──────────────────────────────────────────────────────────
 
 
+# Hermes passes more keyword arguments with each release (turn_id,
+# api_request_id, middleware_trace, ...). Every handler takes **_ so a new one
+# can't raise TypeError, which Hermes logs and then runs the call unguarded.
+
+
 def on_pre_tool_call(
-    tool_name: str,
-    args: Dict[str, Any],
+    tool_name: str = "",
+    args: Optional[Dict[str, Any]] = None,
     task_id: str = "",
     session_id: str = "",
     tool_call_id: str = "",
+    **_: Any,
 ) -> Optional[Dict[str, Any]]:
-    """Pre-tool-call hook: handle secret placeholders and raw secret detection."""
+    """Pre-tool-call hook: check secret placeholders and block raw secrets.
+
+    Hermes honours only "block" / "approve" here, so placeholders are swapped
+    for their values later, in the tool_execution middleware (on_tool_execution),
+    after every hook and approval has seen the cloaked call."""
     search_text = json.dumps(args) if args else ""
 
     if not search_text:
         return None
 
-    # Phase 1: Resolve @@SECRET:name@@ placeholders
-    placeholder_matches = _SECRET_PLACEHOLDER_RE.findall(search_text)
+    # Phase 1: placeholders in a shell command must resolve. Other tools keep
+    # them literal (see _SHELL_TOOLS), so there is nothing to check.
+    command = (args or {}).get("command") if tool_name in _SHELL_TOOLS else None
+    placeholder_matches = _SECRET_PLACEHOLDER_RE.findall(command) if isinstance(command, str) else []
     if placeholder_matches:
         env_vars = {}
         for name in placeholder_matches:
             value = _read_secret(name)
+            if value is None and (_secrets_dir() / ".meta" / "mint" / name).is_file():
+                value = ""  # minted per call, by decloak-exec.sh
             if value is not None:
                 env_key = f"PRISMOR_SECRET_VALUE_{name.upper()}"
                 env_vars[env_key] = value
@@ -248,15 +274,22 @@ def on_pre_tool_call(
                     ),
                 }
 
-        if env_vars:
+        if env_vars and not _CAN_DECLOAK:
             return {
-                "action": "decloak",
-                "env": env_vars,
-                "placeholders": {
-                    name: env_vars[f"PRISMOR_SECRET_VALUE_{name.upper()}"]
-                    for name in placeholder_matches
-                    if f"PRISMOR_SECRET_VALUE_{name.upper()}" in env_vars
-                },
+                "action": "block",
+                "message": (
+                    "This Hermes version has no tool_execution middleware, so Prismor "
+                    "cannot substitute secret placeholders. Upgrade Hermes, or run "
+                    "the command without the secret."
+                ),
+            }
+        if env_vars and _resolver() is None:
+            return {
+                "action": "block",
+                "message": (
+                    "Prismor's placeholder resolver (decloak-exec.sh) is missing from "
+                    "the plugin; reinstall with: prismor cloak install --agent hermes"
+                ),
             }
 
     # Phase 2: Raw secret detection - always block, regardless of vault state.
@@ -282,27 +315,67 @@ def on_pre_tool_call(
     return None
 
 
+def _resolver() -> Optional[Path]:
+    """decloak-exec.sh: beside the installed plugin, else in the package hooks/."""
+    here = Path(__file__).resolve().parent
+    for p in (here / "decloak-exec.sh", here / "hooks" / "decloak-exec.sh",
+              here.parent / "hooks" / "decloak-exec.sh"):
+        if p.is_file():
+            return p
+    return None
+
+
+def _decloak_command(command: str) -> str:
+    """``command`` rewritten to run through decloak-exec.sh, which reads the
+    vault itself and turns each placeholder into a quoted reference to a
+    non-exported shell variable. No secret value is ever spliced into shell
+    text (a value holding ``"; touch pwned"`` would be re-parsed as code), and
+    the rewritten command Hermes may log holds only placeholders."""
+    resolver = _resolver()
+    if resolver is None or not _SECRET_PLACEHOLDER_RE.search(command):
+        return command
+    return (f"PRISMOR_SECRETS_DIR={shlex.quote(str(_secrets_dir()))} "
+            f"PRISMOR_CLOAK_CMD={shlex.quote(command)} bash {shlex.quote(str(resolver))}")
+
+
+def on_tool_execution(next_call: Any = None, args: Optional[Dict[str, Any]] = None,
+                      tool_name: str = "", **_: Any) -> Any:
+    """tool_execution middleware: run a shell tool with placeholders resolved.
+
+    Only the executed copy changes; the transcript, hooks and approvals keep
+    the placeholder form, and the transform hooks below scrub any value that
+    comes back in the output. Arguments of every other tool pass unchanged."""
+    args = dict(args or {})
+    if tool_name in _SHELL_TOOLS and isinstance(args.get("command"), str):
+        args["command"] = _decloak_command(args["command"])
+    return next_call(args)
+
+
 def on_post_tool_call(
-    tool_name: str,
-    args: Dict[str, Any],
-    result: str,
+    tool_name: str = "",
+    args: Optional[Dict[str, Any]] = None,
+    result: Any = "",
     task_id: str = "",
     session_id: str = "",
     tool_call_id: str = "",
     duration_ms: int = 0,
+    **_: Any,
 ) -> None:
     """Post-tool-call hook: observational audit log (currently a no-op)."""
     pass
 
 
 def on_transform_terminal_output(
-    command: str,
-    output: str,
-    returncode: int,
+    command: str = "",
+    output: str = "",
+    returncode: int = 0,
     task_id: str = "",
     env_type: str = "",
+    **_: Any,
 ) -> Optional[str]:
     """Transform terminal output: scrub secret values before they reach context."""
+    if not isinstance(output, str):
+        return None
     scrubbed = _scrub_secrets(output)
     if scrubbed != output:
         return scrubbed
@@ -310,15 +383,18 @@ def on_transform_terminal_output(
 
 
 def on_transform_tool_result(
-    tool_name: str,
-    args: Dict[str, Any],
-    result: str,
+    tool_name: str = "",
+    args: Optional[Dict[str, Any]] = None,
+    result: Any = "",
     task_id: str = "",
     session_id: str = "",
     tool_call_id: str = "",
     duration_ms: int = 0,
+    **_: Any,
 ) -> Optional[str]:
     """Transform tool result: scrub secret values from non-terminal tool output."""
+    if not isinstance(result, str):
+        return None
     scrubbed = _scrub_secrets(result)
     if scrubbed != result:
         return scrubbed
@@ -326,9 +402,10 @@ def on_transform_tool_result(
 
 
 def on_pre_gateway_dispatch(
-    event: Any,
-    gateway: Any,
-    session_store: Any,
+    event: Any = None,
+    gateway: Any = None,
+    session_store: Any = None,
+    **_: Any,
 ) -> Optional[Dict[str, Any]]:
     """Pre-gateway dispatch: detect and auto-cloak pasted secrets."""
     try:
@@ -370,8 +447,15 @@ def on_pre_gateway_dispatch(
 # ── Plugin Registration ────────────────────────────────────────────────────
 
 
+_CAN_DECLOAK = False
+
+
 def register(ctx) -> None:
     """Register all cloaking hooks with the Hermes plugin system."""
+    global _CAN_DECLOAK
+    if hasattr(ctx, "register_middleware"):
+        ctx.register_middleware("tool_execution", on_tool_execution)
+        _CAN_DECLOAK = True
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
     ctx.register_hook("post_tool_call", on_post_tool_call)
     ctx.register_hook("transform_terminal_output", on_transform_terminal_output)
@@ -381,5 +465,6 @@ def register(ctx) -> None:
     logger.info(
         "Prismor cloak plugin registered: "
         "pre_tool_call, post_tool_call, transform_terminal_output, "
-        "transform_tool_result, pre_gateway_dispatch"
+        "transform_tool_result, pre_gateway_dispatch%s",
+        ", tool_execution (decloak)" if _CAN_DECLOAK else " (no decloak: Hermes lacks middleware)"
     )

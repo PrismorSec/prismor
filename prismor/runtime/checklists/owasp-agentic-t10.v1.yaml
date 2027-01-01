@@ -1,9 +1,10 @@
 # OWASP Agentic AI Threats and Mitigations (Agentic Top 10)
 # https://genai.owasp.org/resource/agentic-ai-threats-and-mitigations/
 #
-# Agent-specific threats Prismor's runtime guards against. IDs follow the
-# OWASP Agentic threat (Txx) / ASIxx numbering the policy comments already
-# reference.
+# Agent-specific threats Prismor's runtime guards against. ASIxx IDs and
+# titles follow the OWASP Top 10 for Agentic Applications (2026): ASI01 Agent
+# Goal Hijack ... ASI06 Memory and Context Poisoning. Txx IDs are the earlier
+# Agentic AI Threats and Mitigations list, kept so existing references resolve.
 framework: owasp-agentic-t10
 title: OWASP Agentic AI Threats and Mitigations
 version: "1.0"
@@ -14,7 +15,9 @@ controls:
     title: Privilege Compromise
   - id: T04
     title: Resource Overload
+  - id: ASI01
+    title: Agent Goal Hijack
   - id: ASI04
-    title: Supply Chain and Dependency Attacks
+    title: Agentic Supply Chain Vulnerabilities
   - id: ASI06
-    title: Intent Breaking and Goal Manipulation
+    title: Memory and Context Poisoning

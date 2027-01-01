@@ -33,7 +33,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from prismor.runtime.transcripts.adapters import get_adapters
 from prismor.runtime.transcripts.base import DiscoveredSession, ParseStats
@@ -42,26 +42,13 @@ from prismor.runtime.transcripts.base import DiscoveredSession, ParseStats
 REPLAY_PREFIX = "replay"
 
 #: Source tag written to `sessions.source`, distinguishing reconstructed
-#: activity from live hook capture (`hook`) and from the pre-existing
-#: single-file `ingest --input` path (`ingest`).
+#: activity from live hook capture (`hook`). Older stores may also hold
+#: `ingest` rows, written by the removed single-file `ingest --input` path.
 REPLAY_SOURCE = "transcript"
 
 
 def replay_session_id(agent: str, session_id: str) -> str:
     return f"{REPLAY_PREFIX}:{agent}:{session_id}"
-
-
-def is_replay_session(session_id: str) -> bool:
-    return str(session_id).startswith(f"{REPLAY_PREFIX}:")
-
-
-def split_replay_session_id(session_id: str) -> Optional[Tuple[str, str]]:
-    """``replay:claude:abc`` -> ``("claude", "abc")``; None if not a replay id."""
-    if not is_replay_session(session_id):
-        return None
-    _, _, rest = str(session_id).partition(":")
-    agent, _, original = rest.partition(":")
-    return (agent, original) if original else None
 
 
 @dataclass
@@ -84,6 +71,9 @@ class SweepOptions:
     #: them; retaining by default would hold an entire history in memory for
     #: reports that never look at individual events.
     retain_events: bool = False
+    #: Called after each in-window transcript with (sessions_done,
+    #: events_evaluated), so a caller can draw progress on a long sweep.
+    progress: Optional[Callable[[int, int], None]] = None
 
 
 @dataclass
@@ -126,6 +116,10 @@ class SweepResult:
     #: Without this an agent whose history is all older than the window simply
     #: vanishes from the report, which reads as "this agent has no data".
     filtered_out: Dict[str, int] = field(default_factory=dict)
+    #: agent -> transcripts evaluated but not stored, because the live hooks
+    #: already recorded that session; storing a ``replay:`` copy doubled every
+    #: session count and let `audit judge` sample the same calls twice.
+    already_captured: Dict[str, int] = field(default_factory=dict)
 
     @property
     def total_events(self) -> int:
@@ -136,16 +130,12 @@ class SweepResult:
         return sum(len(s.findings) for s in self.sessions)
 
     @property
-    def total_would_block(self) -> int:
-        return sum(len(s.would_block) for s in self.sessions)
-
-    @property
     def silent_sessions(self) -> List[SessionResult]:
         return [s for s in self.sessions if s.silent]
 
 
 def _severity_weight() -> Dict[str, int]:
-    from prismor.runtime.cli import SEVERITY_WEIGHT
+    from prismor.runtime.analysis import SEVERITY_WEIGHT
 
     return SEVERITY_WEIGHT
 
@@ -158,13 +148,13 @@ def build_analysis(
 ) -> Dict[str, Any]:
     """Produce the analysis dict `save_session_snapshot` expects.
 
-    Mirrors `cli.analyze_events`'s output contract exactly. It is rebuilt here
+    Mirrors `analysis.analyze_events`'s output contract exactly. It is rebuilt here
     rather than called because a sweep needs one shared `PolicyEngine` across
     every session (`analyze_events` constructs its own per call, reloading and
     recompiling the policy each time) and needs the per-event `should_block`
     verdict, which that function does not return.
     """
-    from prismor.runtime.cli import severity_breakdown
+    from prismor.runtime.analysis import severity_breakdown
     from prismor.runtime.feed import load_feed, match_advisories
 
     weights = _severity_weight()
@@ -194,6 +184,17 @@ def _cutoff(since_days: Optional[float]) -> Optional[float]:
     return time.time() - (since_days * 86400)
 
 
+def pending(options: SweepOptions) -> List[DiscoveredSession]:
+    """The transcripts a sweep would read. Stats files only; nothing is parsed."""
+    cutoff = _cutoff(options.since_days)
+    return [
+        session
+        for adapter in get_adapters(options.agents)
+        for session in adapter.discover()
+        if cutoff is None or session.mtime >= cutoff
+    ]
+
+
 def sweep(options: SweepOptions) -> SweepResult:
     """Discover, evaluate and optionally persist every matching transcript."""
     from prismor.runtime.hooks import normalize_payload, should_block
@@ -208,6 +209,8 @@ def sweep(options: SweepOptions) -> SweepResult:
     cutoff = _cutoff(options.since_days)
     budget = options.max_events
     replay_ids: List[str] = []
+    done = 0
+    live_ids = _live_session_ids(options.workspace)
 
     for adapter in get_adapters(options.agents):
         found_any = False
@@ -230,8 +233,17 @@ def sweep(options: SweepOptions) -> SweepResult:
                 budget=budget,
                 normalize_payload=normalize_payload,
                 should_block=should_block,
+                persist=options.persist and session.session_id not in live_ids,
             )
+            if options.persist and session.session_id in live_ids:
+                # Still evaluated for the report; not stored a second time.
+                result.already_captured[adapter.agent] = (
+                    result.already_captured.get(adapter.agent, 0) + 1
+                )
             budget -= consumed
+            done += 1
+            if options.progress:
+                options.progress(done, options.max_events - budget)
             if outcome is None:
                 continue
             replay_ids.append(outcome.replay_session_id)
@@ -246,6 +258,30 @@ def sweep(options: SweepOptions) -> SweepResult:
     return result
 
 
+def _live_session_ids(workspace: Path, *, strict: bool = False) -> set:
+    """Session ids the hooks (or proxy, SDK adapters) recorded live.
+
+    An unreadable store reads as empty unless ``strict``, which raises: a caller
+    that counts what is missing must not mistake a locked database for no captures.
+    """
+    import sqlite3
+    from prismor.runtime.store import get_db_path
+    db = get_db_path(workspace)
+    if not db.exists():
+        return set()
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            return {r[0] for r in conn.execute(
+                "SELECT session_id FROM sessions WHERE COALESCE(source, '') != ?", (REPLAY_SOURCE,))}
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        if strict:
+            raise
+        return set()
+
+
 def _replay_session(
     *,
     adapter: Any,
@@ -255,6 +291,7 @@ def _replay_session(
     budget: int,
     normalize_payload: Any,
     should_block: Any,
+    persist: bool = True,
 ) -> Tuple[Optional[SessionResult], int]:
     replay_id = replay_session_id(adapter.agent, session.session_id)
     stats = ParseStats()
@@ -341,7 +378,7 @@ def _replay_session(
         clean_events=clean,
     )
 
-    if options.persist:
+    if persist:
         from prismor.runtime.store import save_session_snapshot
 
         save_session_snapshot(

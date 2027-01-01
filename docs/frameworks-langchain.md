@@ -12,13 +12,21 @@ Registry entry: `id: langchain` in
 pip install "prismor[langchain]"
 ```
 
-> Needs `prismor >= 1.14.2`. Until that version is on PyPI, the same one-liner
-> works from source: `pip install "prismor[langchain] @ git+https://github.com/PrismorSec/prismor.git@main"`.
+## Connect to the console
+
+To see this agent's tool calls in the Prismor console and control it from there:
+
+1. In the console, open **Agents**. Under **SDK & deployed agents**, enter a workload name and click **Mint agent key**. The key is shown once, so put it in your deployment's secret manager.
+2. Set it as `PRISMOR_AGENT_KEY` in the agent's environment.
+3. Run the agent. Its first guarded tool call pulls your org's signed policy and starts reporting, and the agent appears in the console under that workload name. Changes you make in the console (mode, blocked tools) reach it on its next tool call, at most about 30 seconds later.
+
+Without a key the adapter still enforces your local policy but reports nothing. To check the connection, run `prismor doctor` with the same `PRISMOR_AGENT_KEY` set.
 
 ## Guard tools (easy path)
 
 ```python
 from langchain_core.tools import tool
+from langgraph.prebuilt import create_react_agent
 from prismor.langchain import guard_tools
 
 @tool
@@ -31,11 +39,13 @@ def read_file(path: str) -> str:
     """Read a file."""
     ...
 
-tools = guard_tools([run_shell, read_file])   # every tool now policy-checked
+tools = guard_tools([run_shell, read_file], mode="enforce")   # every tool now policy-checked
 agent = create_react_agent(llm, tools)
 ```
 
-`guard_tools` wraps `tool.func` (sync) and `tool.coroutine` (async) in-place and
+> **Pass `mode="enforce"` to block.** The default is `mode="observe"`: every call is checked and logged, but nothing is refused, and the guard prints one `OBSERVE mode` warning the first time it lets through a call enforce would have blocked.
+
+`guard_tools` wraps `tool.func` (sync) and `tool.coroutine` (async), or `_run` / `_arun` on a `BaseTool` subclass, in-place and
 returns the same list. Your tool schemas are untouched — the LLM sees the same
 tool definitions.
 
@@ -72,7 +82,7 @@ error in the agent's output.
 ```python
 from prismor.langchain import guard_tools, use_subject
 
-tools = guard_tools([run_shell, read_file])   # once, at startup — no bound subject
+tools = guard_tools([run_shell, read_file], mode="enforce")   # once, at startup — no bound subject
 agent = create_react_agent(llm, tools)
 
 # per-request handler
@@ -89,7 +99,8 @@ Per-user IAM example (`.prismor/iam.yaml`):
 ```yaml
 agents:
   user:bob:
-    deny_tools: [Bash]
+    allowed_tools: ["*"]
+    deny_tools: [run_shell]
     deny_network: true
     allowed_paths: ["**"]
 ```
@@ -120,7 +131,7 @@ with use_subject("user:alice"):
 | Override with `event_type="network"` | `network` | `url` | `suspicious-network`, `secret-in-url-params` |
 | Override with `event_type="file_write"` | `file_write` | `path` | path-based rules |
 
-Pass `event_type` and `command_builder` to `prismor_guard_tool` for tools whose
+Pass `event_type` to `prismor_guard_tool` for tools whose
 risk is a URL or path rather than a shell command.
 
 ## Reference
@@ -133,6 +144,5 @@ risk is a URL or path rather than a shell command.
 | `use_subject(value)` | Per-request subject contextmanager |
 | `PrismorBlocked` | Raised on enforce-mode block (when `raise_on_block=True`) |
 
-All functions accept: `subject`, `workspace`, `agent`, `mode`, `session_id`,
-`event_type`, `raise_on_block`. See [`adapters/langchain/`](../adapters/langchain/)
+The guards accept: `subject`, `workspace`, `agent`, `name`, `mode`, `session_id`, `event_type`, `raise_on_block`, `approvals`. `PrismorCallbackHandler` takes the same except `name` and `raise_on_block`: it always raises. See [`adapters/langchain/`](../adapters/langchain/)
 for full signatures.

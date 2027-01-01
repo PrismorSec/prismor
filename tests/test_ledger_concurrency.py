@@ -24,11 +24,10 @@ from prismor.runtime.trifecta import (  # noqa: E402
     CRITICAL,
     UNTRUSTED,
     TagLedger,
-    normalize_incompatible,
 )
 
 SESSION = "sess"
-INCOMPATIBLE = normalize_incompatible(None)  # the default red/blue pair
+INCOMPATIBLE = [{UNTRUSTED, CRITICAL}]  # the red/blue pair
 
 
 def _record_worker(home: str, tag: str, index: int, tool: str, barrier: str) -> None:

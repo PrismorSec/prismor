@@ -7,15 +7,15 @@ the only thing that fed it was the hook dispatcher, so Prismor's knowledge
 started the moment you ran `install-hooks`.
 
 Every supported agent already writes a complete record of what it did to disk.
-`prismor ingest --discover` reads those records, replays them through the same
+`prismor analyze-history` reads those records, replays them through the same
 pipeline live tool calls take, and tells you what your policy would have done.
 
 ```bash
-prismor ingest --discover                      # last 30 days, all agents
-prismor ingest --discover --since 90d
-prismor ingest --discover --agent claude,codex
-prismor ingest --discover --coverage           # sessions that ran unmonitored
-prismor ingest --discover --show destructive-command
+prismor analyze-history                      # last 30 days, all agents
+prismor analyze-history --since 90d
+prismor analyze-history --agent claude,codex
+prismor analyze-history --coverage           # sessions that ran unmonitored
+prismor analyze-history --show destructive-command
 ```
 
 ## What it answers
@@ -62,7 +62,11 @@ run against real transcripts.
 |---|---|---|
 | Claude Code | `$CLAUDE_CONFIG_DIR/projects/**/*.jsonl` | Verified — 91 sessions / 101 MB |
 | Codex | `$CODEX_HOME/sessions/**/rollout-*.jsonl` | Verified — envelope and non-JSON tool arguments |
+| Cursor | `~/.cursor/projects/*/agent-transcripts/*/*.jsonl` | Verified: 16 sessions. Records carry no timestamps or workspace, so file times are used |
+| Copilot CLI | `$COPILOT_HOME/session-state/*/events.jsonl` | Verified: 15 sessions |
+| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.jsonl` (under `$GEMINI_CLI_HOME` when set) | Verified against a real Gemini CLI 0.72.0 session with a file read and a shell command. MCP calls and file edits were not in it |
 | Hermes | `$HERMES_HOME/sessions/**/*.jsonl` | **Unverified** — contract-tested only; no Hermes transcripts were available |
+| OpenCode | `$XDG_DATA_HOME/opencode/opencode.db` (default `~/.local/share/opencode/opencode.db`), opened read-only | Verified against a real OpenCode 1.x store |
 | Everything else | — | Not yet implemented; see below |
 
 Run with `--strict` to exit non-zero when a non-empty transcript produces zero
@@ -116,14 +120,13 @@ pattern, and the raw upstream payload is dropped entirely.
 - **Coverage gaps are evidence, not intent.** A session with no live record is
   consistent with hooks being removed, a different workspace, or a re-install.
   The report says what is missing and when; it does not assert why.
-- **`--coverage` compares against one workspace's store.** Sessions captured
-  under a different workspace read as gaps.
+- **`--coverage` compares against this user's store** (`~/.prismor`). Sessions
+  captured by another user account, or before the store was reset, read as gaps.
 
 ## Flags
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--discover` | off | Sweep the machine instead of reading `--input` |
 | `--agent` | all | Comma-separated adapters to run |
 | `--since` | `30d` | Window by file mtime; `all` for everything |
 | `--max-events` | 50000 | Ceiling per sweep |
@@ -135,5 +138,5 @@ pattern, and the raw upstream payload is dropped entirely.
 | `--semantic` | off | Allow the semantic guard to run |
 | `--json` | off | Machine-readable output |
 
-`prismor ingest --input <file>` is unchanged and still analyzes a single
-pre-normalized session file.
+To evaluate one session file without a sweep, use `prismor analyze --input
+<file>` (reports findings; does not write to the store).

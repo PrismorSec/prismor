@@ -1,16 +1,20 @@
 """Tests for the Prismor CLI entry points."""
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CLI = str(REPO_ROOT / "prismor" / "runtime" / "cli.py")
-IMMUNITY_CLI = str(REPO_ROOT / "bin" / "immunity")
+IMMUNITY_CLI = str(REPO_ROOT / "bin" / "prismor")
 SAMPLE = str(REPO_ROOT / "prismor" / "runtime" / "examples" / "sample-session.jsonl")
 
 
@@ -84,7 +88,7 @@ class TestCliExitCodes(unittest.TestCase):
     def test_sandbox_help(self):
         r = run_cli("sandbox", "--help")
         self.assertEqual(r.returncode, 0)
-        self.assertIn("Docker-backed sandbox", r.stdout)
+        self.assertIn("OS sandbox", r.stdout)
 
 
 class TestCliCommandConsolidation(unittest.TestCase):
@@ -104,6 +108,36 @@ class TestCliCommandConsolidation(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("--all", r.stdout)
         self.assertIn("--days", r.stdout)
+
+    def test_status_all_formats_day_labels_on_windows(self):
+        from prismor.runtime import cli
+
+        class WindowsDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 10, 3, 12, 0, tzinfo=tz)
+
+            def strftime(self, format_string):
+                if "%-d" in format_string:
+                    raise ValueError("Invalid format string")
+                return super().strftime(format_string)
+
+            def __format__(self, format_string):
+                if "%-d" in format_string:
+                    raise ValueError("Invalid format string")
+                return super().__format__(format_string)
+
+        output = io.StringIO()
+        expected_labels = "  ".join(
+            f"{datetime(2026, 10, day).strftime('%a')} {day}"
+            for day in range(1, 4)
+        )
+        with patch.object(cli, "datetime", WindowsDateTime):
+            with patch.object(cli, "list_registered_workspaces", return_value=[]):
+                with redirect_stdout(output):
+                    cli._print_dashboard(days=3)
+
+        self.assertIn(expected_labels, output.getvalue())
 
     def test_dashboard_serves_web_dashboard(self):
         # `dashboard` is now the web server, so it exposes --port/--host/--no-open.
@@ -223,6 +257,74 @@ class TestCloakEnvImport(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("requires either NAME or --env-file", r.stderr)
 
+    def test_cloak_add_from_file_success(self):
+        with tempfile.TemporaryDirectory() as td:
+            secret_file = Path(td) / "secret.txt"
+            secret_file.write_text("super_secret_value\n", encoding="utf-8")
+            env = os.environ.copy()
+            env["PRISMOR_HOME"] = td
+
+            r = run_cli_env("cloak", "add", "TEST_KEY", "--from-file", str(secret_file), env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Registered @@SECRET:TEST_KEY@@", r.stdout)
+            self.assertEqual((Path(td) / "secrets" / "TEST_KEY").read_text(encoding="utf-8"), "super_secret_value")
+
+    def test_cloak_add_from_file_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            missing_file = Path(td) / "does-not-exist.txt"
+            r = run_cli("cloak", "add", "MY_KEY", "--from-file", str(missing_file))
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("error: [Errno 2] No such file or directory", r.stderr)
+            self.assertIn(str(missing_file), r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
+    def test_cloak_add_from_file_invalid_utf8(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad_file = Path(td) / "secret.bin"
+            bad_file.write_bytes(b"\x80\x81\x82\xff")
+            env = os.environ.copy()
+            env["PRISMOR_HOME"] = td
+
+            r = run_cli_env("cloak", "add", "MY_KEY", "--from-file", str(bad_file), env=env)
+            self.assertEqual(r.returncode, 1)
+            self.assertTrue(r.stderr.startswith("error: "))
+            self.assertIn("codec can't decode byte", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
+    @unittest.skipIf(os.name != "posix" or getattr(os, "getuid", lambda: 0)() == 0,
+                     "Requires POSIX non-root user for file permission checks")
+    def test_cloak_add_from_file_permission_denied(self):
+        with tempfile.TemporaryDirectory() as td:
+            unreadable = Path(td) / "secret.txt"
+            unreadable.write_text("secret_val", encoding="utf-8")
+            unreadable.chmod(0o000)
+            try:
+                env = os.environ.copy()
+                env["PRISMOR_HOME"] = td
+
+                r = run_cli_env("cloak", "add", "MY_KEY", "--from-file", str(unreadable), env=env)
+                self.assertEqual(r.returncode, 1)
+                self.assertTrue(r.stderr.startswith("error: "))
+                self.assertIn("Permission denied", r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+            finally:
+                unreadable.chmod(0o600)
+
+
+    def test_cloak_add_store_write_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home-is-a-file"
+            home.write_text("", encoding="utf-8")
+            env = os.environ.copy()
+            env["PRISMOR_HOME"] = str(home)
+            secret_file = Path(td) / "secret.txt"
+            secret_file.write_text("secret_val_123456", encoding="utf-8")
+
+            r = run_cli_env("cloak", "add", "MY_KEY", "--from-file", str(secret_file), env=env)
+            self.assertEqual(r.returncode, 1)
+            self.assertTrue(r.stderr.startswith("error: "), r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
 
 class TestImmunityUmbrella(unittest.TestCase):
     """Test the unified `prismor` CLI dispatches to the right engine."""
@@ -247,7 +349,7 @@ class TestImmunityUmbrella(unittest.TestCase):
         from prismor.runtime.cli import build_parser
         r = run_immunity("--help")
         self.assertEqual(r.returncode, 0)
-        hidden = {"hook-dispatch"}  # internal, intentionally not listed
+        hidden = {"hook-dispatch", "exec-hook", "inference-hook-server", "pause-hard"}  # internal / aliases, intentionally not listed
         parser = build_parser()
         commands = []
         for action in parser._actions:
@@ -259,19 +361,18 @@ class TestImmunityUmbrella(unittest.TestCase):
                 continue
             self.assertIn(cmd, r.stdout, f"command '{cmd}' missing from --help")
 
-    def test_help_shows_subactions_and_modes(self):
-        # Sub-actions of domains and a command's "internal" mode flags must be
-        # discoverable straight from `prismor --help`.
-        r = run_immunity("--help")
+    def test_help_search_finds_subactions(self):
+        # The top-level map is one line per command; sub-actions stay
+        # discoverable by searching for them.
+        r = run_immunity("help", "plant")
         self.assertEqual(r.returncode, 0)
-        for token in ("install", "show", "plant", "--redact", "--all", "--no-open"):
-            self.assertIn(token, r.stdout, f"'{token}' missing from --help")
+        self.assertIn("canary", r.stdout)
 
     def test_bare_invocation_prints_help(self):
         r = run_immunity()
         self.assertEqual(r.returncode, 0)
-        self.assertIn("immunity", r.stdout)
-        self.assertIn("Quick start", r.stdout)
+        self.assertIn("prismor", r.stdout)
+        self.assertIn("Get started", r.stdout)
 
     def test_version_flag(self):
         r = run_immunity("--version")
@@ -336,7 +437,32 @@ class TestSkillInstall(unittest.TestCase):
             _install_skill(Path(ws))
             ok, detail = _install_skill(Path(ws))
             self.assertTrue(ok)
-            self.assertEqual(detail, "already present")
+            self.assertEqual(detail, "up to date")
+
+    def test_install_skill_refreshes_unedited_and_keeps_edited(self):
+        import hashlib
+        import tempfile
+        from prismor.runtime.setup_wizard import _install_skill
+        with tempfile.TemporaryDirectory() as ws:
+            skill = Path(ws) / ".claude" / "skills" / "immunity-agent"
+            _install_skill(Path(ws))
+            bundled = (skill / "SKILL.md").read_text()
+            # Unedited copy from an older release (stamp matches it) refreshes.
+            (skill / "SKILL.md").write_text("old guidance\n")
+            (skill / ".prismor-bundled").write_text(hashlib.sha256(b"old guidance\n").hexdigest())
+            self.assertEqual(_install_skill(Path(ws)), (True, "refreshed"))
+            self.assertEqual((skill / "SKILL.md").read_text(), bundled)
+            # A copy edited after install is kept.
+            (skill / "SKILL.md").write_text(bundled + "my note\n")
+            ok, detail = _install_skill(Path(ws))
+            self.assertTrue(detail.startswith("kept"))
+            self.assertIn("my note", (skill / "SKILL.md").read_text())
+            # Legacy copy with no stamp: refreshed, old one saved.
+            (skill / ".prismor-bundled").unlink()
+            ok, detail = _install_skill(Path(ws))
+            self.assertIn("SKILL.md.bak", detail)
+            self.assertIn("my note", (skill / "SKILL.md.bak").read_text())
+            self.assertEqual((skill / "SKILL.md").read_text(), bundled)
 
 
     def test_install_skill_runs_without_claude_agent(self):
@@ -400,6 +526,33 @@ class TestWriteAgentContext(unittest.TestCase):
         content = (self.ws / ".cursorrules").read_text()
         self.assertIn("# My existing rules", content)
         self.assertIn("prismor status", content)
+
+    def test_block_written_beside_cloak_section(self):
+        """The cloak section mentions Prismor; the Security block must still land."""
+        from prismor.runtime.setup_wizard import _upsert_security_block
+        md = self.ws / "CLAUDE.md"
+        md.write_text("## Secrets (Prismor Cloak)\n\nUse secret placeholders.\n")
+        self.assertEqual(_upsert_security_block(md), "appended")
+        content = md.read_text()
+        self.assertIn("## Secrets (Prismor Cloak)", content)
+        self.assertIn("## Security (Prismor)", content)
+        self.assertIn("don't reword and retry", content)
+        self.assertEqual(_upsert_security_block(md), "up to date")
+
+    def test_legacy_block_is_replaced_not_duplicated(self):
+        from prismor.runtime.setup_wizard import _upsert_security_block
+        md = self.ws / "AGENTS.md"
+        md.write_text("# Repo\n\n## Security (Prismor)\n\nold text\n\n## Build\n\nmake\n")
+        self.assertEqual(_upsert_security_block(md), "refreshed")
+        content = md.read_text()
+        self.assertNotIn("old text", content)
+        self.assertEqual(content.count("## Security (Prismor)"), 1)
+        self.assertIn("## Build\n\nmake", content)
+        self.assertTrue(content.startswith("# Repo"))
+        # Edited managed block is refreshed in place on the next run.
+        md.write_text(content.replace("prismor status", "prismor statusXX"))
+        self.assertEqual(_upsert_security_block(md), "refreshed")
+        self.assertEqual(md.read_text(), content)
 
     def test_claude_only_skips_cursor_and_windsurf(self):
         from prismor.runtime.setup_wizard import _write_agent_context
@@ -532,6 +685,40 @@ class TestPolicyExport(unittest.TestCase):
         r = run_cli("policy")
         self.assertEqual(r.returncode, 2)
         self.assertIn("export", r.stderr)
+
+
+
+def test_semantic_check_empty_piped_stdin_errors_fast():
+    """Empty piped input is a fast, clean error — never a hang."""
+    r = run_cli("semantic-check", stdin=subprocess.DEVNULL)
+    assert r.returncode == 1
+    assert "no text provided" in r.stderr
+
+
+def test_semantic_check_on_a_tty_does_not_hang():
+    """Regression: a bare `prismor semantic-check` on an interactive terminal
+    used to fall through to sys.stdin.read() and block forever. With a real tty
+    on stdin and nothing typed, it must fail fast with usage, not hang."""
+    import os, pty
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, CLI, "semantic-check"],
+            stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        os.close(slave)
+        try:
+            _, err = proc.communicate(timeout=15)  # old code hangs -> TimeoutExpired
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise AssertionError("semantic-check hung on a tty with no input")
+        assert proc.returncode == 1
+        assert "no text provided" in err
+    finally:
+        try:
+            os.close(master)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

@@ -53,7 +53,20 @@ class TestBackwardCompatibility(unittest.TestCase):
         # without `condition: "patterns and instruction_file"` it would flag any
         # document that merely discusses directive phrasing — including the
         # policy file that defines the patterns.
-        expected = {"memory-directive-on-write"}
+        #
+        # skill-self-persist needs one for the same reason: it fires on
+        # tool_result / file_write content, and "install this skill" is normal
+        # skill prose — only the remote-fetch AND overwrite AND auto-load
+        # combination is the remote-controlled-instructions shape it targets.
+        #
+        # ci-workflow-remote-exec: `curl | sh` is ordinary in install scripts and
+        # docs; only inside a CI workflow file does it run with the repo's secrets.
+        #
+        # agent-config-tampering-content: a script naming a hook config is
+        # common (installers, docs); only a script that ALSO writes or deletes
+        # is the write-then-run bypass.
+        expected = {"memory-directive-on-write", "skill-self-persist", "ci-workflow-remote-exec",
+                    "agent-config-tampering-content"}
         engine = PolicyEngine()
         actual = {r.id for r in engine.rules if r.condition is not None}
         self.assertEqual(actual, expected)

@@ -7,7 +7,7 @@ Local runtime security monitor for AI coding agents. Intercepts agent actions vi
 | Agent | Hook Events | Enforce Mode |
 |-------|------------|--------------|
 | Claude Code | PreToolUse, PostToolUse, UserPromptSubmit, Stop | Yes |
-| Cursor | before/afterShellCommand, before/afterFileWrite, beforeSubmitPrompt | Yes |
+| Cursor | preToolUse (writes, deletes, subagents, greps), before/afterShellExecution, before/afterMCPExecution, beforeReadFile, afterFileEdit, beforeSubmitPrompt, sessionStart | Yes |
 | Windsurf | pre/post_run_command, pre/post_write_code, pre/post_read_code, pre_user_prompt, pre/post_mcp_tool_use, post_cascade_response | Yes |
 
 ## Quick Start
@@ -31,7 +31,7 @@ python3 prismor/runtime/cli.py analyze --input prismor/runtime/examples/sample-s
 | Command | Description |
 |---------|-------------|
 | `analyze --input <file>` | Evaluate a JSONL session file and print findings |
-| `ingest --input <file>` | Analyze and store a session in the local database |
+| `analyze-history` | Replay on-disk agent transcripts through the live policy engine and store them |
 | `sessions` | List stored sessions |
 | `session --session-id <id>` | Show details for a specific session |
 | `install-hooks --agent <agent>` | Install Prismor hooks into agent config |

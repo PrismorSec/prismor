@@ -56,7 +56,7 @@ def test_revoked_device_falls_back_to_local(tmp_path, monkeypatch):
     from prismor.runtime.enterprise import workspace_scope as ws
     from prismor.runtime.enterprise import identity
     _enroll()
-    identity.mark_revoked("device deleted by admin")
+    identity.mark_revoked("device deleted by admin", confirmed=True)
     monkeypatch.setattr(ws, "org_managed_patterns", lambda: ["github.com/acme/*"])
     info = ws.resolve_scope(_git_repo(tmp_path, "https://github.com/acme/payments"))
     assert info["scope"] == "local" and info["reason"] == "revoked"
@@ -66,7 +66,7 @@ def test_revoked_device_is_not_reported_as_enrolled():
     from prismor.runtime.enterprise import identity
     from prismor.runtime.store import get_enrollment
     _enroll()
-    identity.mark_revoked("device deleted by admin")
+    identity.mark_revoked("device deleted by admin", confirmed=True)
     assert identity.is_enrolled() is False
     assert get_enrollment() is None
 
@@ -135,3 +135,69 @@ def test_policy_engine_skips_remote_for_personal(tmp_path, monkeypatch):
     assert engine.workspace_managed is False
     # No prismor telemetry sink should be present for a personal workspace.
     assert not any(str(o.get("type", "")).lower() == "prismor" for o in (engine.outputs or []))
+
+
+def test_org_can_disable_personal_workspaces(tmp_path, monkeypatch):
+    """allow_personal_workspaces=false → every workspace is managed: the
+    personal override, the env opt-out, and the non-claimed default all lose.
+    (Scope is keyed on the git remote, which a dev can rewrite — this is the
+    org's only way to close that.)"""
+    from prismor.runtime.enterprise import workspace_scope as ws
+    _enroll()
+    monkeypatch.setattr(ws, "_org_settings", lambda: {
+        "managed_repo_patterns": ["github.com/acme/*"], "allow_personal_workspaces": False})
+    repo = _git_repo(tmp_path, "https://github.com/me/remote-rewritten-to-dodge-acme")
+    ws.set_override(repo, "personal")
+    monkeypatch.setenv("PRISMOR_WORKSPACE_SCOPE", "personal")
+    info = ws.resolve_scope(repo)
+    assert info["scope"] == "managed" and info["reason"] == "org_no_personal"
+    # An org-claimed repo still reports the more specific reason.
+    assert ws.resolve_scope(_git_repo(tmp_path, "https://github.com/acme/x"))["reason"] == "org_claimed"
+    # Default stays permissive when the key is absent.
+    monkeypatch.setattr(ws, "_org_settings", lambda: {"managed_repo_patterns": ["github.com/acme/*"]})
+    monkeypatch.delenv("PRISMOR_WORKSPACE_SCOPE")
+    assert ws.resolve_scope(repo)["reason"] == "opt_out"
+
+
+def test_repull_sig_tracks_allow_personal_workspaces(monkeypatch):
+    """Flipping allow_personal_workspaces must change managedReposSig (else the
+    device never re-pulls); the default must leave the sig untouched."""
+    from prismor.runtime.enterprise import remote_policy as rp
+    pols = iter([
+        {"settings": {"managed_repo_patterns": ["github.com/acme/*"]}},
+        {"settings": {"managed_repo_patterns": ["github.com/acme/*"], "allow_personal_workspaces": True}},
+        {"settings": {"managed_repo_patterns": ["github.com/acme/*"], "allow_personal_workspaces": False}},
+        {"settings": {"allow_personal_workspaces": False}},
+    ])
+    monkeypatch.setattr(rp, "verify_and_load", lambda: next(pols))
+    base, explicit_true, off, off_no_patterns = (rp._current_managed_repos_sig() for _ in range(4))
+    assert base == explicit_true and base != off and off_no_patterns and off_no_patterns != off
+
+
+def test_switching_to_personal_reports_one_redacted_event(tmp_path, monkeypatch):
+    """A personal workspace goes silent; the org gets one content-free
+    workspace_scope_change event per switch, not one per call."""
+    from prismor.runtime import sinks
+    from prismor.runtime.enterprise import workspace_scope as ws
+    _enroll()
+    sent = []
+    monkeypatch.setattr(sinks, "upload_telemetry", lambda recs, **k: sent.extend(recs))
+    repo = _git_repo(tmp_path, "https://github.com/me/side.git")
+    ws.set_override(repo, "personal")
+    for _ in range(3):
+        assert ws.resolve_scope(repo)["reason"] == "opt_out"
+    assert len(sent) == 1
+    ev = sent[0]
+    assert ev["type"] == "workspace_scope_change" and ev["detail"] == {"scope": "personal", "reason": "opt_out"}
+    assert ev.get("hash") and str(repo) not in json.dumps(ev) and "side" not in json.dumps(ev)
+
+    ws.set_override(repo, None)   # back to managed, then out again: a new switch
+    ws.set_override(repo, "personal")
+    ws.resolve_scope(repo)
+    assert len(sent) == 2
+
+    monkeypatch.setenv("PRISMOR_WORKSPACE_SCOPE", "personal")
+    other = _git_repo(tmp_path, "https://github.com/me/other.git")
+    ws.resolve_scope(other)
+    ws.resolve_scope(other)
+    assert [e["detail"]["reason"] for e in sent[2:]] == ["env_opt_out"]

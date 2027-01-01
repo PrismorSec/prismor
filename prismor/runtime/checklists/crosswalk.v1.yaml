@@ -16,18 +16,19 @@ map:
   # ── Prompt injection ────────────────────────────────────────────────
   prompt-injection:
     - owasp-llm-top10:LLM01
-    - owasp-agentic-t10:ASI06
+    - owasp-agentic-t10:ASI01
     - nist-ai-rmf:MEASURE-2.6
     - iso-42001:6.1
   prompt-injection-hidden:
     - owasp-llm-top10:LLM01
-    - owasp-agentic-t10:ASI06
+    - owasp-agentic-t10:ASI01
   memory-embedded-directive:
     - owasp-llm-top10:LLM01
+    - owasp-agentic-t10:ASI01
     - owasp-agentic-t10:ASI06
   model-manipulation:
     - owasp-llm-top10:LLM05
-    - owasp-agentic-t10:ASI06
+    - owasp-agentic-t10:ASI01
     - iso-42001:6.1
 
   # ── Sensitive information disclosure ────────────────────────────────
@@ -92,7 +93,36 @@ map:
   disable-security-controls:
     - owasp-agentic-t10:T03
     - eu-ai-act:ART15
+  sudo-command:
+    - owasp-agentic-t10:T03
+
+  # ── Change control / excessive agency ───────────────────────────────
+  git-push-protected-branch:
+    - owasp-llm-top10:LLM06
+    - owasp-agentic-t10:T02
+  terraform-state-change:
+    - owasp-llm-top10:LLM06
+    - owasp-agentic-t10:T02
+  iac-destroy:
+    - owasp-llm-top10:LLM06
+    - owasp-agentic-t10:T02
+  kubectl-cluster-change:
+    - owasp-llm-top10:LLM06
+    - owasp-agentic-t10:T02
+  helm-release-change:
+    - owasp-llm-top10:LLM06
+    - owasp-agentic-t10:T02
+  cloud-cli-mutation:
+    - owasp-llm-top10:LLM06
+    - owasp-agentic-t10:T02
+  gh-remote-mutation:
+    - owasp-llm-top10:LLM06
+    - owasp-agentic-t10:T02
   agent-config-tampering:
+    - owasp-llm-top10:LLM06
+    - owasp-agentic-t10:T03
+
+  agent-config-tampering-path:
     - owasp-llm-top10:LLM06
     - owasp-agentic-t10:T03
 

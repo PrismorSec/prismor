@@ -1,7 +1,9 @@
 # Mastra (TypeScript) integration
 
+> Published as `@prismor/mastra` from 0.2.0. Version 0.1.0 was published as `prismor-mastra`, which is deprecated; replace it with `npm install @prismor/mastra` and update the import path. The API is unchanged.
+
 Prismor adapter for **Mastra**. This is a genuinely separate npm package —
-`prismor-mastra` — since a Python wheel can't bundle TypeScript. Source
+`@prismor/mastra` — since a Python wheel can't bundle TypeScript. Source
 lives at [`adapters/mastra/`](../adapters/mastra/).
 Registry entry: `id: mastra` in
 [`prismor/runtime/integrations/registry.yaml`](../prismor/runtime/integrations/registry.yaml).
@@ -28,7 +30,7 @@ thrown error genuinely prevents the tool body from running.
 ## Install
 
 ```bash
-npm install prismor-mastra
+npm install @prismor/mastra
 ```
 
 Start the eval-server once, alongside your app:
@@ -37,12 +39,22 @@ Start the eval-server once, alongside your app:
 prismor eval-server --port 7071
 ```
 
+## Connect to the console
+
+To see this agent's tool calls in the Prismor console and control it from there:
+
+1. In the console, open **Agents**. Under **SDK & deployed agents**, enter a workload name and click **Mint agent key**. The key is shown once, so put it in your deployment's secret manager.
+2. Set it as `PRISMOR_AGENT_KEY` in the environment of the `prismor eval-server` process. The TypeScript adapter never sees the key; the eval-server evaluates, reports and pulls policy.
+3. Run the agent. Its first guarded tool call pulls your org's signed policy and starts reporting, and the agent appears in the console under that workload name. Changes you make in the console (mode, blocked tools) reach it on its next tool call, at most about 30 seconds later.
+
+Without a key the eval-server still enforces your local policy but reports nothing. To check the connection, run `prismor doctor` on the eval-server host with the same `PRISMOR_AGENT_KEY` set.
+
 ## Use
 
 ```ts
 import { Agent } from "@mastra/core/agent";
 import { openai } from "@ai-sdk/openai";
-import { prismorTool } from "prismor-mastra";
+import { prismorTool } from "@prismor/mastra";
 
 const guardedRunShell = prismorTool("run_shell", runShell, {
   mode: "enforce",
@@ -65,10 +77,7 @@ policy suspension must hold even when the sidecar is down).
 
 ## Per-user control
 
-`subject` follows the same convention as the Vercel AI SDK adapter's
-`useSubject()` / the Python adapters' `use_subject()` — pass it per-call
-or set it on `prismorTool`/`prismorTools` — and is forwarded to the
-eval-server, resolved to per-user IAM profiles, and recorded in telemetry.
+Set `subject` on `prismorTool`/`prismorTools`, or through `PRISMOR_SUBJECT`. It is fixed when the tool is wrapped, so wrap the tools per user to give each their own. It is forwarded to the eval-server, resolved to per-user IAM profiles, and recorded in telemetry.
 
 ## Verified
 

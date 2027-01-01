@@ -13,6 +13,9 @@
 #   status      shipped | roadmap | sweep-only
 #   config_paths   {project, user, system} config locations (where applicable)
 #   events      lifecycle events hooked
+#   event_types canonical event types the adapter produces from what the agent
+#               actually sends; rules on other types never fire for this agent
+#               (pinned by tests/test_integration_event_coverage.py)
 #   blocking    exit-2 | json-permission | throw | proxy-deny | none
 #   normalizer  prismor/runtime/hooks.py function (coding agents) or adapter module (frameworks)
 #   sweep_dir   config dir scanned by `immunity sweep` (optional)
@@ -30,11 +33,17 @@ agents:
     surface: hook-config
     status: shipped
     config_paths: { project: ".claude/settings.json", user: "~/.claude/settings.json" }
-    events: [UserPromptSubmit, PreToolUse, PostToolUse]
+    events: [UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, SessionStart, InstructionsLoaded, SubagentStop, SessionEnd, Stop, StopFailure, PreSkillShellCommand]
+    event_types: [prompt, memory, subagent_spawn, shell, file_read, file_write, network, tool_result]
     blocking: exit-2
     normalizer: _normalize_claude
     sweep_dir: "~/.claude/"
     sources: ["https://docs.claude.com/en/docs/claude-code/hooks"]
+    mirror:
+      status: verified
+      scope: project
+      disable: "permissions.deny in .claude/settings.json"
+      verified: "2026-08-19"
 
   - id: cursor
     name: Cursor
@@ -42,11 +51,17 @@ agents:
     surface: hook-config
     status: shipped
     config_paths: { project: ".cursor/hooks.json" }
-    events: [beforeSubmitPrompt, beforeShellCommand, afterShellCommand, beforeFileWrite, afterFileWrite]
+    events: [sessionStart, preToolUse, beforeSubmitPrompt, beforeShellExecution, afterShellExecution, beforeMCPExecution, afterMCPExecution, beforeReadFile, afterFileEdit, afterAgentResponse, afterAgentThought]
+    event_types: [prompt, memory, subagent_spawn, shell, file_read, file_write, network, tool_result]
     blocking: json-permission
     normalizer: _normalize_cursor
     sweep_dir: "~/.config/Cursor/"
     sources: ["https://cursor.com/docs/agent/hooks"]
+    mirror:
+      status: possible
+      scope: project
+      disable: "permissions.deny"
+      notes: "accepted in config, not runtime-verified"
 
   - id: windsurf
     name: Windsurf (Codeium Cascade)
@@ -55,6 +70,7 @@ agents:
     status: shipped
     config_paths: { project: ".windsurf/hooks.json", user: "~/.codeium/windsurf/hooks.json" }
     events: [pre_user_prompt, pre_read_code, post_read_code, pre_write_code, post_write_code, pre_run_command, post_run_command, pre_mcp_tool_use, post_mcp_tool_use, post_cascade_response]
+    event_types: [prompt, shell, file_read, file_write, tool_result]
     blocking: json-permission
     normalizer: _normalize_windsurf
     sweep_dir: "~/.codeium/"
@@ -63,26 +79,30 @@ agents:
   - id: openclaw
     name: OpenClaw
     kind: coding-agent
-    surface: hook-config
+    surface: sdk
     status: shipped
-    config_paths: { user: "~/.openclaw/config.json" }
-    events: [before_tool_call, message_sending, "message:received"]
-    blocking: throw
+    config_paths: { project: ".openclaw/extensions/prismor/", user: "~/.openclaw/extensions/prismor/" }
+    events: [before_tool_call, after_tool_call, message_received]
+    event_types: [prompt, shell, file_read, file_write, network, tool_result]
+    blocking: return-block
     normalizer: _normalize_openclaw
     sweep_dir: "~/.openclaw/"
-    sources: ["internal"]
+    sources: ["https://docs.openclaw.ai/tools/plugin"]
+    notes: "Plugin module (index.js + openclaw.plugin.json). Live-verified against openclaw 2026.3.2 (2026-10-15)."
 
   - id: hermes
-    name: Hermes (NousResearch gateway)
+    name: Hermes Agent (Nous Research)
     kind: coding-agent
-    surface: hook-config
+    surface: sdk
     status: shipped
-    config_paths: { user: "~/.hermes/config.json" }
-    events: [before_tool_call, message_sending, "message:received"]
-    blocking: throw
+    config_paths: { project: ".hermes/plugins/prismor/", user: "~/.hermes/plugins/prismor/" }
+    events: [pre_tool_call, post_tool_call, pre_llm_call]
+    event_types: [prompt, shell, file_read, file_write, network, tool_result]
+    blocking: return-block
     normalizer: _normalize_hermes
     sweep_dir: "~/.hermes/"
-    sources: ["internal"]
+    sources: ["https://github.com/NousResearch/hermes-agent (hermes_cli/plugins.py)"]
+    notes: "Python plugin (plugin.yaml + __init__.py), enabled via plugins.enabled in ~/.hermes/config.yaml; project plugins need HERMES_ENABLE_PROJECT_PLUGINS=1. Live-verified against Hermes Agent v0.19.0 (2026-10-15)."
 
   - id: codex
     name: Codex (OpenAI)
@@ -90,23 +110,34 @@ agents:
     surface: hook-config
     status: shipped
     config_paths: { project: ".codex/hooks.json", user: "~/.codex/hooks.json" }
-    events: [UserPromptSubmit, PreToolUse, PermissionRequest, PostToolUse]
+    events: [UserPromptSubmit, PreToolUse, PermissionRequest, PostToolUse, SubagentStop, Stop]
+    event_types: [prompt, shell]
     blocking: exit-2
     normalizer: _normalize_codex
     sweep_dir: "~/.codex/"
     notes: "Requires codex-cli >= 0.141.0-alpha.1 for working hooks."
     sources: ["https://developers.openai.com/codex/hooks"]
+    mirror:
+      status: verified
+      scope: machine
+      disable: "features.shell_tool=false + features.unified_exec=false"
+      verified: "2026-08-19"
+      notes: "user-level config only; mirrored calls need a sandbox mode that permits them"
 
   - id: copilot
     name: GitHub Copilot CLI
     kind: coding-agent
     surface: hook-config
     status: shipped
-    config_paths: { project: ".github/copilot/hooks.json", user: "~/.copilot/hooks.json" }
-    events: [UserPromptSubmitted, PreToolUse, PostToolUse]
+    config_paths: { project: ".github/hooks/prismor.json", user: "~/.copilot/hooks/prismor.json" }
+    events: [UserPromptSubmit, PreToolUse, PostToolUse, Stop]
+    event_types: [prompt, subagent_spawn, shell, file_read, file_write, network, tool_result]
     blocking: json-permission
     normalizer: _normalize_copilot
     sources: ["https://docs.github.com/en/copilot/reference/hooks-configuration"]
+    mirror:
+      status: unsupported
+      notes: "per-command deny only, no first-class disablement"
 
   - id: grok
     name: Grok Build (xAI)
@@ -115,11 +146,17 @@ agents:
     status: shipped
     config_paths: { project: ".grok/hooks/prismor.json", user: "~/.grok/hooks/prismor.json" }
     events: [UserPromptSubmit, PreToolUse, PostToolUse]
+    event_types: [prompt, shell, file_read, file_write, network, tool_result]
     blocking: exit-2
     normalizer: _normalize_grok
     sweep_dir: "~/.grok/"
-    notes: "Also natively reads .claude/settings.json and .cursor/hooks.json. Tool-name matchers assume Claude-Code-compatible tool names (Bash/Read/Edit/Write/...) by analogy; not yet verified against a live grok binary."
+    notes: "Also natively reads .claude/settings.json and .cursor/hooks.json. Verified live (2026-11, grok 1.0.5 and 1.0.92): the Claude names in the matcher alias run_terminal_command/read_file/write/search_replace. PostToolUse matches every tool and carries toolResult; PreToolUse screens monitor as a shell command and does not match list_dir or grep."
     sources: ["https://docs.x.ai/build/features/hooks", "https://docs.x.ai/build/overview"]
+    mirror:
+      status: possible
+      scope: machine
+      disable: "--disallowed-tools"
+      notes: "flags exist, not runtime-verified"
 
   - id: kiro
     name: Kiro CLI (AWS)
@@ -128,11 +165,81 @@ agents:
     status: shipped
     config_paths: { project: ".kiro/agents/kiro_default.json", user: "~/.kiro/agents/kiro_default.json" }
     events: [userPromptSubmit, preToolUse, postToolUse]
+    event_types: [prompt, shell, file_read, file_write, network, tool_result]
     blocking: exit-2
     normalizer: _normalize_kiro
     sweep_dir: "~/.kiro/"
     notes: "Hooks live inside a named agent config, not a dedicated hooks file. Kiro's merge-vs-replace semantics for a partial kiro_default.json override are undocumented, so a fresh install seeds a self-contained config (explicit tools list included) rather than a hooks-only fragment. Not yet verified against a live kiro-cli binary."
     sources: ["https://kiro.dev/docs/cli/hooks/", "https://kiro.dev/docs/cli/custom-agents/configuration-reference/", "https://github.com/Ar9av/agent-manual/blob/main/tools/kiro/README.md"]
+    mirror:
+      status: possible
+      scope: project
+      disable: "custom-agent allowedTools"
+      notes: "from docs, not live-tested"
+
+  - id: jetbrains-ai
+    name: JetBrains AI Assistant
+    kind: coding-agent
+    surface: rules-only
+    status: sweep-only
+    config_paths: { user: "~/.config/JetBrains" }
+    events: []
+    blocking: none
+    normalizer: null
+    sweep_dir: "~/.config/JetBrains/"
+    notes: "Discovered from the IDE config directory and plugin id com.intellij.ml.llm (Marketplace 22282, verified 2026-11-03). No Prismor hook surface. Windows config is %APPDATA%\\JetBrains, found by the inventory collector. MCP servers in options/llm.mcpServers.xml are inventory-only."
+    sources: ["https://plugins.jetbrains.com/plugin/22282-jetbrains-ai-assistant", "https://www.jetbrains.com/help/ai-assistant/mcp.html"]
+    mirror:
+      status: unsupported
+      notes: "IDE plugin; MCP servers are the governable surface"
+
+  - id: junie
+    name: Junie
+    kind: coding-agent
+    surface: rules-only
+    status: sweep-only
+    config_paths: { project: ".junie/mcp/mcp.json", user: "~/.junie/mcp/mcp.json" }
+    events: []
+    blocking: none
+    normalizer: null
+    sweep_dir: "~/.junie/"
+    notes: "Plugin id org.jetbrains.junie (Marketplace 26104, verified 2026-11-03). MCP config is mcpServers JSON at ~/.junie/mcp/mcp.json and .junie/mcp/mcp.json. No Prismor hook surface."
+    sources: ["https://plugins.jetbrains.com/plugin/26104-junie-the-ai-coding-agent-by-jetbrains", "https://junie.jetbrains.com/docs/junie-cli-mcp-configuration.html"]
+    mirror:
+      status: unsupported
+      notes: "IDE plugin and CLI; MCP servers are the governable surface"
+
+  - id: copilot-jetbrains
+    name: GitHub Copilot for JetBrains
+    kind: coding-agent
+    surface: rules-only
+    status: sweep-only
+    config_paths: { user: "~/.config/github-copilot/intellij/mcp.json" }
+    events: []
+    blocking: none
+    normalizer: null
+    sweep_dir: "~/.config/github-copilot/"
+    notes: "Plugin id com.github.copilot (Marketplace 17718, verified 2026-11-03). MCP config root key is servers. Windows path is %LOCALAPPDATA%\\github-copilot\\intellij\\mcp.json, scanned by the inventory collector. Distinct from the Copilot CLI entry."
+    sources: ["https://plugins.jetbrains.com/plugin/17718-github-copilot--your-ai-pair-programmer", "https://docs.github.com/copilot/how-tos/provide-context/use-mcp/extend-copilot-chat-with-mcp"]
+    mirror:
+      status: unsupported
+      notes: "IDE plugin; MCP servers are the governable surface"
+
+  - id: roo
+    name: Roo Code
+    kind: coding-agent
+    surface: rules-only
+    status: sweep-only
+    config_paths: { user: "~/.roo/" }
+    events: []
+    blocking: none
+    normalizer: null
+    sweep_dir: "~/.roo/"
+    notes: "VS Code extension RooVeterinaryInc.roo-cline (Marketplace id verified 2026-11-03). Global MCP settings live under the extension globalStorage directory; that path is scanned by discover and was not re-checked against a current Roo doc page."
+    sources: ["https://marketplace.visualstudio.com/items?itemName=RooVeterinaryInc.roo-cline"]
+    mirror:
+      status: unsupported
+      notes: "VS Code extension"
 
   - id: crush
     name: Crush (Charmbracelet)
@@ -140,12 +247,17 @@ agents:
     surface: hook-config
     status: shipped
     config_paths: { project: "crush.json", user: "~/.config/crush/crush.json" }
-    events: [PreToolUse]
+    events: [PreToolUse, PostToolUse]
+    event_types: [shell, file_read, file_write, network, tool_result]
     blocking: exit-2
     normalizer: _normalize_crush
     sweep_dir: "~/.config/crush/"
-    notes: "Verified live (2026-07, crush v0.86.x): PreToolUse is the only hookable event (no PostToolUse/UserPromptSubmit hook surface exists despite the SDK's generic HookConfig type); a deny reason must come from stderr on exit 2, NOT a {\"decision\":\"block\"} stdout envelope (that shape is silently ignored — a different convention than several other agents in this table). Shell tool name is \"bash\"."
+    notes: "Verified live (2026-11, crush v0.102.0): PostToolUse carries the tool output in tool_response (added in v0.99; older builds ignore the entry); there is no prompt-submit event. Verified live (2026-07, crush v0.86.x): a deny reason must come from stderr on exit 2, NOT a {\"decision\":\"block\"} stdout envelope (that shape is silently ignored — a different convention than several other agents in this table). Shell tool name is \"bash\"."
     sources: ["https://github.com/charmbracelet/crush", "https://github.com/Ar9av/agent-manual/blob/main/tools/crush/README.md"]
+    mirror:
+      status: possible
+      scope: project
+      disable: "options.disabled_tools"
 
   - id: openhands
     name: OpenHands
@@ -153,12 +265,16 @@ agents:
     surface: hook-config
     status: shipped
     config_paths: { project: ".openhands/hooks.json" }
-    events: [PreToolUse, UserPromptSubmit]
+    events: [PreToolUse, PostToolUse, UserPromptSubmit]
+    event_types: [prompt, shell, file_read, file_write, tool_result]
     blocking: exit-2
     normalizer: _normalize_openhands
     sweep_dir: "~/.openhands/"
-    notes: "Verified live (2026-07, openhands v1.21.0): PreToolUse fires and a non-zero exit genuinely blocks the tool call. Shell tool name is \"terminal\" (not \"execute_bash\"). Payload's event-name field is \"event_type\", NOT \"hook_event_name\" like the Claude/Codex-family agents — a real schema difference, not a typo. No documented global/user-level hooks.json path exists; a \"global\"-scope install falls back to ~/.openhands/hooks.json (matches where other OpenHands global state lives) but this is unverified."
+    notes: "Verified live (2026-07, openhands v1.21.0): PreToolUse fires and a non-zero exit genuinely blocks the tool call. PostToolUse carries the tool output in tool_response (verified live, 2026-11, CLI 1.16.0). Shell tool name is \"terminal\" (not \"execute_bash\"). Payload's event-name field is \"event_type\", NOT \"hook_event_name\" like the Claude/Codex-family agents — a real schema difference, not a typo. No documented global/user-level hooks.json path exists; a \"global\"-scope install falls back to ~/.openhands/hooks.json (matches where other OpenHands global state lives) but this is unverified."
     sources: ["https://docs.openhands.dev/", "https://github.com/Ar9av/agent-manual/blob/main/tools/openhands/README.md"]
+    mirror:
+      status: unsupported
+      notes: "include_default_tools is SDK-only, not exposed by the CLI"
 
   - id: qwen
     name: Qwen Code (Alibaba)
@@ -167,11 +283,31 @@ agents:
     status: shipped
     config_paths: { project: ".qwen/settings.json", user: "~/.qwen/settings.json" }
     events: [UserPromptSubmit, PreToolUse, PostToolUse]
+    event_types: [prompt, shell, file_read, file_write, network, tool_result]
     blocking: json-permission
     normalizer: _normalize_qwen
     sweep_dir: "~/.qwen/"
     notes: "Hooks schema is Claude-Code-shaped (hookSpecificOutput.permissionDecision), but Qwen Code's own tool ids -- verified live (2026-07, qwen-code v0.20.1) the shell tool is \"run_shell_command\", NOT \"Bash\"; a matcher of \"Bash\" silently never fires. Deny is a NESTED stdout envelope ({\"hookSpecificOutput\":{\"hookEventName\":...,\"permissionDecision\":\"deny\",...}}), unlike Copilot's flat shape — needs its own cli.py branch, not the generic exit-2 or Copilot's json-permission path. Non-interactive (`-p`) runs require `-y`/`--yolo` for the shell tool to execute at all; without it, a small model may narrate a plausible-sounding fake result instead of genuinely failing, which can look like (but is not) a hook problem."
     sources: ["https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/", "https://github.com/Ar9av/agent-manual/blob/main/tools/qwen-code/README.md"]
+    mirror:
+      status: possible
+      scope: machine
+      disable: "coreTools / excludeTools"
+      notes: "from docs, not live-tested"
+
+  - id: muse
+    name: Muse Code (Meta)
+    kind: coding-agent
+    surface: hook-config
+    status: shipped
+    config_paths: { project: ".muse/hooks.json", user: "~/.config/muse/settings.json" }
+    events: [UserPromptSubmit, PreToolUse, PostToolUse]
+    event_types: [prompt, subagent_spawn, shell, file_read, file_write, network, tool_result]
+    blocking: json-permission
+    normalizer: _normalize_muse
+    sweep_dir: "~/.config/muse/"
+    notes: "Claude-shaped hooks and payloads. Verified live on muse 0.2.1 (2026-12-05): both config files load the nested matcher + hooks[] shape, and SessionStart/UserPromptSubmit payloads carry hook_event_name, session_id, turn_id, cwd, permission_mode. Deny is the nested hookSpecificOutput.permissionDecision envelope, read from the binary's own output validator: a deny needs a non-empty permissionDecisionReason, and a bare allow (no updatedInput) is rejected, so Prismor only prints allow alongside a rewrite. Tool ids come from the binary (bash, read_file, write_file, edit_file, apply_patch, search, web_fetch, subagent_spawn, mcp__*). A PreToolUse block has not been seen live yet: the test account's tool-using turns got HTTP 402 from Meta. settings.json must keep schema_version 1. Project hooks run only in a trusted workspace. Hooks run outside Muse's sandbox."
+    sources: ["https://dev.meta.ai/docs/muse-code/extending.md", "https://dev.meta.ai/docs/muse-code/configuration.md", "https://github.com/Ar9av/agent-manual/blob/main/tools/muse-code/README.md"]
 
   - id: continue
     name: Continue CLI
@@ -180,10 +316,11 @@ agents:
     status: shipped
     config_paths: { project: ".continue/settings.json", user: "~/.continue/settings.json" }
     events: [UserPromptSubmit, PreToolUse, PostToolUse]
+    event_types: [prompt, shell, file_read, file_write, network]
     blocking: exit-2
     normalizer: _normalize_continue
     sweep_dir: "~/.continue/"
-    notes: "WARNING — verified live (2026-07, cn v1.5.47): hooks configured exactly per this (Claude-Code-compatible) schema, in every documented config location (project/global, custom/default config path), did NOT fire in headless (`cn -p`) mode for ANY event, including UserPromptSubmit which needs no tool call at all. Traced to runHeadlessMode() in the CLI's own source, which does call initializeServices() before running the prompt, so this isn't an obvious ordering bug — root cause not fully pinned down. Shipped anyway (interactive-mode users may still be covered; this config is inert, not harmful, if the bug is present) but do not treat an installed Continue CLI hook as confirmed-active without testing it in your actual invocation mode first."
+    notes: "WARNING: installed hooks do not run. Verified live (2026-11, cn 1.5.47): no event fired in headless (`cn -p`) or in the interactive TUI. The published build defines a hook service whose fireEvent has no caller. The config is inert; do not treat Continue CLI as protected."
     sources: ["https://docs.continue.dev/cli/quickstart", "https://github.com/Ar9av/agent-manual/blob/main/tools/continue-cli/README.md"]
 
   - id: goose
@@ -193,6 +330,7 @@ agents:
     status: shipped
     config_paths: { project: ".agents/plugins/prismor/hooks/hooks.json", user: "~/.agents/plugins/prismor/hooks/hooks.json" }
     events: [PreToolUse, UserPromptSubmit]
+    event_types: [prompt, shell, file_write, tool_result]
     blocking: exit-2
     normalizer: _normalize_goose
     sweep_dir: "~/.config/goose/"
@@ -200,16 +338,28 @@ agents:
     sources: ["https://goose-docs.ai/docs/guides/context-engineering/hooks", "https://github.com/Ar9av/agent-manual/blob/main/tools/goose/README.md"]
 
   # ── Coding agents — roadmap (hook surface exists, adapter not built) ──────
+    mirror:
+      status: possible
+      scope: machine
+      disable: "disable each built-in extension individually"
+      notes: "seven separate extensions to turn off"
   - id: gemini
     name: Gemini CLI (Google)
     kind: coding-agent
     surface: hook-config
-    status: roadmap
+    status: shipped
     config_paths: { project: ".gemini/settings.json", user: "~/.gemini/settings.json", system: "/etc/gemini-cli/settings.json" }
-    events: [BeforeTool, AfterTool, BeforeAgent, AfterAgent, BeforeModel, BeforeToolSelection, AfterModel, SessionStart, SessionEnd]
+    events: [BeforeTool, AfterTool, SessionStart, BeforeAgent, AfterAgent]
+    event_types: [prompt, memory, shell, file_read, file_write, network, tool_result]
     blocking: exit-2
-    normalizer: null
+    normalizer: _normalize_gemini
+    notes: "Built from the public hooks reference; not yet verified against a live gemini binary. Gemini CLI also exposes BeforeModel, BeforeToolSelection, AfterModel and SessionEnd, which Prismor does not hook."
     sources: ["https://geminicli.com/docs/hooks/reference/"]
+    mirror:
+      status: possible
+      scope: machine
+      disable: "tools.core / tools.exclude"
+      notes: "from docs, not live-tested"
 
   - id: opencode
     name: OpenCode
@@ -218,9 +368,17 @@ agents:
     status: shipped
     config_paths: { project: ".opencode/plugins/", user: "~/.config/opencode/plugins/" }
     events: ["tool.execute.before", "tool.execute.after"]
+    event_types: [shell, file_read, file_write, network, tool_result]
     blocking: throw
     normalizer: _normalize_opencode
-    sources: ["https://opencode.ai/docs/plugins/"]
+    sources: ["https://opencode.ai/docs/plugins/", "https://github.com/sst/opencode/blob/dev/packages/plugin/src/index.ts"]
+    notes: "Plugin module auto-loaded from .opencode/plugins/ or ~/.config/opencode/plugins/; args on output.args. OpenCode only logs a plugin that fails to load, it never shows it. Checked against opencode 1.19.2."
+    mirror:
+      status: verified
+      scope: project
+      disable: "permission.<name>: deny, last in the project block and per built-in agent (tools.<name>: false loses to any permission allow)"
+      verified: "2026-10-16"
+      notes: "no trust gate - the project opencode.json both declares and grants the server"
 
   - id: factory-droid
     name: Factory Droid
@@ -232,6 +390,11 @@ agents:
     blocking: json-permission
     normalizer: null
     sources: ["https://docs.factory.ai/reference/hooks-reference"]
+    mirror:
+      status: possible
+      scope: machine
+      disable: "--restrict-tools (per-invocation only)"
+      notes: "not persistent, so it cannot be enforced from config"
 
   - id: pi-agent
     name: Pi Coding Agent
@@ -244,6 +407,11 @@ agents:
     normalizer: null
     notes: "Requires the community pi-yaml-hooks package (`pi install npm:pi-yaml-hooks`) — Pi has no built-in hooks.json of its own. Project-scope hooks additionally require trust (PI_YAML_HOOKS_TRUST_PROJECT=1 or a trusted-projects.json entry) before they load. CAUTION, verified live (2026-07, pi-coding-agent v0.81.1): hook firing and unconditional exit-2 blocking both work, but the documented ways to read the triggering command inside a hook — a $TOOL_INPUT env var, and {{tool_input}}/{{command}} mustache templating — were BOTH non-functional in testing (empty/unsubstituted). A real integration here could only do blanket policy (block everything matching an event), not command-aware policy, until the correct mechanism for reading tool input is found."
     sources: ["https://github.com/earendil-works/pi", "https://github.com/Ar9av/agent-manual/blob/main/tools/pi-agent/README.md"]
+    mirror:
+      status: possible
+      scope: machine
+      disable: "first-class disable flags"
+      notes: "MCP itself is a third-party adapter, not first-party"
 
   - id: amazon-q
     name: Amazon Q Developer CLI (AWS)
@@ -256,6 +424,11 @@ agents:
     normalizer: null
     notes: "Hooks live inside a named per-agent JSON config (like Kiro), not a dedicated hooks file — merging in a Prismor hook means editing whichever agent config is active, same structural complexity as Kiro's kiro_default.json. Only preToolUse blocks; deny is a plain exit-2 + stderr text, no structured JSON decision object (simpler than Claude-family agents, but also less expressive — no ask/modify verdict support). AWS has marked the underlying open-source CLI unmaintained (critical-fixes-only) in favor of the closed-source Kiro CLI, which Prismor already ships support for — that may make this lower priority than its own coverage gap suggests."
     sources: ["https://docs.aws.amazon.com/amazonq/latest/qdeveloper-ug/command-line-installing.html", "https://github.com/Ar9av/agent-manual/blob/main/tools/amazon-q-dev-cli/README.md"]
+    mirror:
+      status: possible
+      scope: machine
+      disable: "custom-agent tools array"
+      notes: "from docs, not live-tested"
 
   - id: amp
     name: Amp (Sourcegraph spinoff)
@@ -268,6 +441,10 @@ agents:
     normalizer: null
     notes: "No declarative hooks.json — extensibility is a TypeScript Plugin API (async function receiving a context, returning handlers keyed by event name). Architecturally closer to OpenCode's plugin model than to the JSON-hooks agents in this table: a real integration would need a scaffolded .ts plugin (like the OpenClaw/Hermes JS scaffolds) that shells out to the prismor dispatcher and returns a reject action, not a config-merge. Not yet verified against a live amp install."
     sources: ["https://ampcode.com/manual/plugin-api", "https://github.com/Ar9av/agent-manual/blob/main/tools/amp/README.md"]
+    mirror:
+      status: possible
+      scope: machine
+      disable: "amp.permissions reject rules"
 
   - id: auggie
     name: Auggie CLI (Augment Code)
@@ -280,6 +457,10 @@ agents:
     normalizer: null
     notes: "Documented as a JSON settings.json with a top-level hooks key, command-type handlers only — same shape family as Claude/Codex. Not yet verified against a live auggie install (this repo's own live-testing pass covered Goose/Crush/Continue/OpenHands/Codex/Aider/OpenCode/Pi Agent/Qwen Code/OpenClaw but not Auggie)."
     sources: ["https://docs.augmentcode.com/cli/hooks", "https://github.com/Ar9av/agent-manual/blob/main/tools/auggie/README.md"]
+    mirror:
+      status: possible
+      scope: machine
+      disable: "auggie tools remove"
 
   - id: kimi-code
     name: Kimi Code (Moonshot AI)
@@ -292,6 +473,10 @@ agents:
     normalizer: null
     notes: "TOML config like Codex, not JSON — a real integration would follow Codex's config.toml text-patch approach (_ensure_codex_hooks_feature_enabled) rather than the JSON read/merge/write path most other agents use. Not yet verified against a live kimi-code install."
     sources: ["https://www.kimi.com/code/docs/en/kimi-code-cli/", "https://github.com/Ar9av/agent-manual/blob/main/tools/kimi-code/README.md"]
+    mirror:
+      status: possible
+      scope: machine
+      disable: "[permission].deny + agent-profile allowlist"
 
   - id: devin
     name: Devin CLI (Cognition AI)
@@ -306,17 +491,26 @@ agents:
     sources: ["https://docs.devin.ai/cli/extensibility/hooks/overview", "https://github.com/Ar9av/agent-manual/blob/main/tools/devin-cli/README.md"]
 
   # ── Sweep / rules-only — no programmable pre-tool hook ────────────────────
+    mirror:
+      status: possible
+      scope: machine
+      disable: "permissions.deny (documented)"
+      notes: "not runtime-verified"
   - id: antigravity
     name: Google Antigravity
     kind: coding-agent
-    surface: rules-only
-    status: sweep-only
-    config_paths: { user: "~/.antigravity/" }
-    events: []
-    blocking: none
-    normalizer: null
+    surface: hook-config
+    status: shipped
+    config_paths: { project: ".agents/hooks.json", user: "~/.gemini/config/hooks.json" }
+    events: [PreToolUse, PreInvocation, PostInvocation, Stop]
+    event_types: [shell, file_read, file_write, network, tool_result]
+    blocking: json-permission
+    normalizer: _normalize_antigravity
     sweep_dir: "~/.antigravity/"
-    sources: ["https://discuss.ai.google.dev/t/hooks-in-antigravity/120458"]
+    sources: ["https://antigravity.google/docs/hooks/"]
+    mirror:
+      status: unsupported
+      notes: "no disablement mechanism found"
 
   - id: aider
     name: Aider
@@ -329,6 +523,9 @@ agents:
     normalizer: null
     sweep_dir: "~/.aider/"
     sources: ["https://aider.chat/docs/config/options.html"]
+    mirror:
+      status: unsupported
+      notes: "no MCP support at all"
 
   - id: trae
     name: Trae / Trae CN (ByteDance)
@@ -341,6 +538,9 @@ agents:
     normalizer: null
     sweep_dir: "~/.trae/"
     sources: ["https://docs.trae.ai/ide/rules?_lang=en"]
+    mirror:
+      status: unsupported
+      notes: "GUI only; disablement inferred, never confirmed"
 
   - id: warp
     name: Warp (Agent Mode)
@@ -354,6 +554,9 @@ agents:
     sweep_dir: "~/.warp/"
     notes: "Primarily a GUI terminal app (not an install-anywhere CLI); its own docs describe no lifecycle-event/hook system, only Agent Profiles/Permissions and command/MCP allow-deny lists. Rules files (WARP.md/AGENTS.md) and MCP config (.warp/.mcp.json) are the only sweepable static surface."
     sources: ["https://docs.warp.dev/agent-platform/", "https://github.com/Ar9av/agent-manual/blob/main/tools/warp/README.md"]
+    mirror:
+      status: unsupported
+      notes: "no native-tool removal, only ask/allow friction tiers"
 
   - id: kilocode
     name: Kilocode
@@ -369,6 +572,10 @@ agents:
     sources: ["https://deepwiki.com/Kilo-Org/kilocode/6.3-tool-filtering-and-permissions"]
 
   # ── Production frameworks — in-process SDK adapters ──────────────────────
+    mirror:
+      status: possible
+      scope: project
+      disable: "tools + permission block in kilo.jsonc"
   - id: openai-agents
     name: OpenAI Agents SDK
     kind: framework
@@ -477,6 +684,54 @@ agents:
     notes: "before_tool_callback(tool, args, tool_context) set on LlmAgent(before_tool_callback=fn) (or as a BasePlugin method, which take precedence over agent-level callbacks). Deny-by-substitution by default, not exception: returning None proceeds with the real tool call; returning a dict SKIPS tool execution and that dict becomes the result instead — the model never sees the tool actually run. raise_on_block=True raises PrismorBlocked instead. Verified live (2026-07) against a real LlmAgent using ADK's LiteLlm wrapper for openai/gpt-4o-mini with a genuine OpenAI key (pip install \"google-adk[extensions]\"): a destructive shell command was denied before the tool's Python implementation ever ran; a benign command executed normally. pip install \"prismor[google-adk]\"."
     sources: ["https://adk.dev/callbacks/types-of-callbacks/", "https://adk.dev/plugins/"]
 
+  - id: agent-framework
+    name: Microsoft Agent Framework
+    kind: framework
+    surface: sdk
+    status: shipped
+    config_paths: {}
+    events: [function_middleware]
+    blocking: throw
+    normalizer: "prismor_agent_framework"
+    notes: "PrismorMiddleware is a FunctionMiddleware passed as Agent(middleware=[...]); process(context, call_next) wraps every tool invocation and the innermost link runs the function. Deny by not awaiting call_next() and setting context.result to the denial, so the model sees a coherent tool response and the run continues (MiddlewareTermination would end the whole loop); raise_on_block=True raises PrismorBlocked. The tool's output is redacted after call_next. Verified live (2026-10) on agent-framework 1.22.0 with Agent(client=OpenAIChatClient(model='gpt-6-luna')) and a genuine OpenAI key: a curl -d @/etc/passwd upload was denied before the tool's Python implementation ran; a benign lookup executed normally. pip install \"prismor[agent-framework]\"."
+    sources: ["https://learn.microsoft.com/en-us/agent-framework/"]
+
+  - id: llamaindex
+    name: LlamaIndex
+    kind: framework
+    surface: sdk
+    status: shipped
+    config_paths: {}
+    events: [tool_call]
+    blocking: return-block
+    normalizer: "prismor_llamaindex"
+    notes: "guard_tools([...]) wraps each FunctionTool's _fn/_async_fn, which FunctionTool.call/acall run; FunctionAgent, ReActAgent and AgentWorkflow all execute tools through acall, so one wrap covers every agent type. Plain functions are wrapped in FunctionTool.from_defaults; other BaseTools are guarded at call/acall. A denial is returned as the tool output so the run continues; allowed output is redacted. pip install \"prismor[llamaindex]\"."
+    sources: ["https://docs.llamaindex.ai/en/stable/module_guides/deploying/agents/tools/"]
+
+  - id: smolagents
+    name: Hugging Face smolagents
+    kind: framework
+    surface: sdk
+    status: shipped
+    config_paths: {}
+    events: [tool_forward]
+    blocking: return-block
+    normalizer: "prismor_smolagents"
+    notes: "guard_agent(agent) / guard_tools([...]) wrap each Tool instance's forward, which Tool.__call__ runs. ToolCallingAgent calls tools directly and CodeAgent's LocalPythonExecutor hands the same tool objects to generated code, so both agent types are covered. CodeAgent's own Python (code that calls no tool) is not a tool call and stays with smolagents' import allowlist/sandbox; remote executors serialize tools and are not covered. final_answer is not screened. pip install \"prismor[smolagents]\"."
+    sources: ["https://huggingface.co/docs/smolagents/tutorials/tools"]
+
+  - id: ag2
+    name: AG2
+    kind: framework
+    surface: sdk
+    status: shipped
+    config_paths: {}
+    events: [on_tool_execution, function_map]
+    blocking: return-block
+    normalizer: "prismor_ag2"
+    notes: "AG2 1.x: prismor_middleware() is a Middleware factory for Agent(middleware=[...]); BaseMiddleware.on_tool_execution wraps every tool execution and a deny returns ToolResultEvent.from_call(event, denial) without awaiting call_next, the same shape as AG2's own approval_required. AG2 0.x (import autogen): guard_agent(executor) wraps every function in the executor's function_map. Distinct from autogen-core (id: autogen-core). pip install \"prismor[ag2]\"."
+    sources: ["https://docs.ag2.ai/"]
+
   - id: mastra
     name: Mastra (TypeScript)
     kind: framework
@@ -485,8 +740,8 @@ agents:
     config_paths: {}
     events: [execute]
     blocking: throw
-    normalizer: "prismor-mastra (npm)"
-    notes: "prismorTool()/prismorTools() wrap a tool's execute function directly (CrewAI/LangChain-style), calling the Prismor eval-server (surface: http sidecar, prismor eval-server --port 7071) before the body runs. CORRECTED FROM ROADMAP: the originally-planned processOutputStep + abort() hook was tested live and found NOT reliable — abort() throws a workflow-level error but the tool's execute function runs anyway regardless (confirmed with timestamped logging against a real agent run, @mastra/core v0.x, 2026-07). Direct execute-wrapping does reliably block, since the wrapped function is what Mastra actually calls. Verified live against a real Agent running gpt-4o-mini (via @ai-sdk/openai) with a genuine OpenAI key and a local eval-server: a destructive shell command was denied before the tool's JS implementation ever ran; a benign command executed normally. npm install prismor-mastra."
+    normalizer: "@prismor/mastra (npm)"
+    notes: "prismorTool()/prismorTools() wrap a tool's execute function directly (CrewAI/LangChain-style), calling the Prismor eval-server (surface: http sidecar, prismor eval-server --port 7071) before the body runs. CORRECTED FROM ROADMAP: the originally-planned processOutputStep + abort() hook was tested live and found NOT reliable — abort() throws a workflow-level error but the tool's execute function runs anyway regardless (confirmed with timestamped logging against a real agent run, @mastra/core v0.x, 2026-07). Direct execute-wrapping does reliably block, since the wrapped function is what Mastra actually calls. Verified live against a real Agent running gpt-4o-mini (via @ai-sdk/openai) with a genuine OpenAI key and a local eval-server: a destructive shell command was denied before the tool's JS implementation ever ran; a benign command executed normally. npm install @prismor/mastra."
     sources: ["https://mastra.ai/reference/processors/processor-interface", "https://mastra.ai/docs/agents/processors"]
 
   - id: beeai
@@ -552,6 +807,32 @@ agents:
     notes: "stdio/HTTP shim in front of downstream MCP servers; covers any MCP client."
     sources: ["https://modelcontextprotocol.io/"]
 
+  # ── Universal — provider-side inference hook ─────────────────────────────
+  - id: claude-inference-hooks
+    name: Claude Inference Hooks (claude.ai · Claude Code · Cowork)
+    kind: framework
+    surface: http
+    status: shipped
+    config_paths: {}
+    events: [prompt]
+    blocking: proxy-deny
+    normalizer: prismor.runtime.inference_hook
+    notes: "AI security server for Claude Enterprise Inference hooks (prismor inference-hook serve --port 7072). Anthropic POSTs a signed prompt frame per governed request; Prismor fans the transcript into canonical events, runs the policy pipeline and returns {action: allow|deny}. Covers web, desktop and CLI with nothing installed on user devices."
+    sources: ["https://platform.claude.com/docs/en/manage-claude/inference-hooks", "https://platform.claude.com/docs/en/manage-claude/inference-hooks-endpoint"]
+
+  # ── Hosted voice agents — routed through the LLM proxy ───────────────────
+  - id: elevenlabs
+    name: ElevenLabs Agents (voice)
+    kind: framework
+    surface: http
+    status: shipped
+    config_paths: {}
+    events: [prompt, tool_call]
+    blocking: proxy-deny
+    normalizer: prismor.runtime.proxy
+    notes: "Agents run in ElevenLabs' cloud; `prismor elevenlabs connect` points each agent's Custom LLM at `prismor proxy` with a per-agent virtual key, disables the backup LLM (a fail-open path around the proxy), threads each call into one session via X-Prismor-Session = system__conversation_id, and asks for spoken refusals. Webhook, client, MCP and system tools are all proposed by the model, so all are judged before ElevenLabs runs them. Verified live 2026-10-04 (websocket conversations, gpt-4o-mini upstream)."
+    sources: ["https://elevenlabs.io/docs/agents-platform/customization/llm/custom-llm"]
+
   # ── Multiplexers — pass-through, no dedicated adapter ────────────────────
   - id: herdr
     name: Herdr
@@ -563,5 +844,5 @@ agents:
     blocking: none
     normalizer: null
     sweep_dir: "~/.config/herdr/"
-    notes: "Terminal multiplexer that spawns coding agents in real PTY panes (not a proxy or sandbox); wrapped agents' own hooks fire unchanged, so there is no Herdr-specific interception surface. Verified live 2026-07-30 against herdr 0.7.5 + prismor 1.32.1 — hook dispatch and cloaking decloak/scrub both confirmed working identically inside a Herdr pane. See AGENT_INTEGRATIONS.md for the full test writeup."
+    notes: "Terminal multiplexer that spawns coding agents in real PTY panes (not a proxy or sandbox); wrapped agents' own hooks fire unchanged. Herdr does not intercept tool calls, but since ~0.8 `herdr integration install <agent>` adds its own SessionStart hook (herdr-agent-state.sh) to the agent's hook config (e.g. ~/.claude/settings.json, ~/.codex/hooks.json) for pane/session detection; the merge is additive and leaves Prismor's entries intact. Verified live 2026-07-30 (herdr 0.7.5 + prismor 1.32.1) and 2026-10-30 (herdr 0.9.5 + prismor 1.68.4) — hook dispatch and cloaking decloak/scrub confirmed working inside a Herdr pane. See AGENT_INTEGRATIONS.md for the full test writeup."
     sources: ["https://herdr.dev/"]

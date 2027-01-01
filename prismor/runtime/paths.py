@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Union
 
 # Bundled location inside an installed wheel.
 _BUNDLED_DATA = Path(__file__).resolve().parent / "data"
@@ -57,13 +57,6 @@ def _resolve(*relparts: str) -> Path:
     return _BUNDLED_DATA.joinpath(*relparts)
 
 
-def data_root() -> Path:
-    """Best-guess root that contains ``advisories/``, ``keys/`` and ``templates/``."""
-    feed = feed_path()
-    # feed == <root>/advisories/immunity-feed.json → root is two levels up.
-    return feed.parent.parent
-
-
 def feed_path() -> Path:
     return _resolve("advisories", "immunity-feed.json")
 
@@ -72,7 +65,26 @@ def feed_sig_path() -> Path:
     return _resolve("advisories", "immunity-feed.json.sig")
 
 
+def feed_cache_path() -> Path:
+    """The downloaded feed (``prismor feed update``); its ``.sig`` sits beside
+    it. State, not bundled data, so it lives under the Prismor home."""
+    home = os.environ.get("PRISMOR_HOME") or str(Path.home() / ".prismor")
+    return Path(home).expanduser() / "cache" / "feed" / "immunity-feed.json"
+
+
 def public_key_path() -> Path:
+    """The trust root for the feed and the org policy. On a system install it
+    comes only from the installed package: users control ``$PRISMOR_HOME``, and
+    another key there would make the machine's real policy fail to verify."""
+    from prismor.runtime import system_install
+    if system_install.is_system_managed():
+        home = os.environ.get("PRISMOR_HOME")
+        own = Path(home).expanduser() if home else None
+        for root in _candidate_roots():
+            candidate = root / "keys" / "public.pub"
+            if root != own and candidate.exists():
+                return candidate
+        return _BUNDLED_DATA / "keys" / "public.pub"
     return _resolve("keys", "public.pub")
 
 
@@ -91,3 +103,20 @@ def skill_manifest_path() -> Path:
 def skill_docs_dir() -> Path:
     """Locate the skill's ``docs/`` directory (reference material it links to)."""
     return _resolve("docs")
+
+
+def is_within(inner: Union[str, Path, None], outer: Union[str, Path, None]) -> bool:
+    """Whether ``inner`` resolves to ``outer`` or somewhere underneath it.
+
+    Both sides are resolved, so a symlink pointing out of ``outer`` correctly
+    reads as outside it. Comparing parent components rather than string
+    prefixes is what keeps ``/srv/apple`` from reading as inside ``/srv/app``.
+    Anything unresolvable is *not* within — callers decide what that means.
+    """
+    if not inner or not outer:
+        return False
+    try:
+        a, b = Path(inner).resolve(), Path(outer).resolve()
+    except (OSError, ValueError):
+        return False
+    return a == b or b in a.parents

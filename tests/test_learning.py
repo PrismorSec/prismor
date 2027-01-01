@@ -39,14 +39,14 @@ class TestMinePatterns(unittest.TestCase):
         # Regression for #146: docs/learning.md's own worked example
         # ("psql ... prod") could never fire because no database client was
         # in _SENSITIVE_COMMANDS.
-        self._record_sessions("psql -h prod-db.internal -U admin mydb", 5)
+        self._record_sessions("psql -h analytics-db.internal -U admin mydb", 5)
         candidates = mine_patterns(self.workspace, min_support=3)
         self.assertTrue(candidates, "psql should now be minable")
         self.assertEqual(candidates[0]["rule"]["id"], "learned-psql-0")
         self.assertEqual(candidates[0]["support_count"], 5)
 
     def test_below_min_support_is_not_proposed(self):
-        self._record_sessions("psql -h prod-db.internal -U admin mydb", 2)
+        self._record_sessions("psql -h analytics-db.internal -U admin mydb", 2)
         candidates = mine_patterns(self.workspace, min_support=3)
         self.assertEqual(candidates, [])
 
@@ -114,3 +114,42 @@ class TestAcceptCandidateWritesValidPolicy(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFixtureSessionsExcluded(unittest.TestCase):
+    """Sessions that drive Prismor's own hook or engine feed it attacks on
+    purpose; their findings must not count as false positives."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _session(self, sid: str, command: str):
+        events = [{"type": "shell", "command": command, "ts": "2026-01-01T00:00:00Z"}]
+        analysis = analyze_events(events, repo_root=self.workspace, workspace=self.workspace)
+        save_session_snapshot(
+            workspace=self.workspace, session_id=sid, agent="claude",
+            source="ingest", repo_url=None, events=events, analysis=analysis,
+        )
+
+    def test_fixture_session_dismissals_are_not_false_positives(self):
+        from prismor.runtime.learning import record_dismissal, track_false_positives
+        self._session("fixture", "printf '{}' | prismor hook-dispatch --agent claude")
+        self._session("real", "npm run build")
+        for _ in range(6):
+            record_dismissal(self.workspace, "fixture", "r-fixture", "rm -rf /", "allowlisted")
+            record_dismissal(self.workspace, "real", "r-real", "rm -rf .next", "allowlisted")
+        rules = {r["rule_id"] for r in track_false_positives(self.workspace, threshold=5)}
+        self.assertIn("r-real", rules)
+        self.assertNotIn("r-fixture", rules)
+
+    def test_observe_mode_surfacing_is_not_a_dismissal(self):
+        """Observe mode shows a finding and the call runs; nobody dismissed it."""
+        from prismor.runtime.learning import record_dismissal, track_false_positives
+        self._session("real", "npm run build")
+        for _ in range(6):
+            record_dismissal(self.workspace, "real", "semantic-guard-hybrid", "cat ~/.ssh/id_rsa", "observe_surfaced")
+        self.assertEqual(track_false_positives(self.workspace, threshold=5), [])

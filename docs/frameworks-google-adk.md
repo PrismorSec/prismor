@@ -12,6 +12,16 @@ Registry entry: `id: google-adk` in
 pip install "prismor[google-adk]"
 ```
 
+## Connect to the console
+
+To see this agent's tool calls in the Prismor console and control it from there:
+
+1. In the console, open **Agents**. Under **SDK & deployed agents**, enter a workload name and click **Mint agent key**. The key is shown once, so put it in your deployment's secret manager.
+2. Set it as `PRISMOR_AGENT_KEY` in the agent's environment.
+3. Run the agent. Its first guarded tool call pulls your org's signed policy and starts reporting, and the agent appears in the console under that workload name. Changes you make in the console (mode, blocked tools) reach it on its next tool call, at most about 30 seconds later.
+
+Without a key the adapter still enforces your local policy but reports nothing. To check the connection, run `prismor doctor` with the same `PRISMOR_AGENT_KEY` set.
+
 ## Why this hook point
 
 `before_tool_callback(tool, args, tool_context)`, set on
@@ -29,10 +39,31 @@ from google.adk.agents import LlmAgent
 from prismor.google_adk import make_before_tool_callback
 
 agent = LlmAgent(
-    model="gemini-2.0-flash",  # or a LiteLlm-wrapped model, e.g. openai/gpt-4o-mini
+    model="gemini-flash-latest",  # or a LiteLlm-wrapped model, e.g. openai/gpt-4o-mini
     name="ops",
     tools=[run_shell],
-    before_tool_callback=make_before_tool_callback(subject="user:alice", mode="enforce"),
+    before_tool_callback=make_before_tool_callback(
+        name="ops-bot", subject="user:alice", mode="enforce",
+    ),
+)
+```
+
+`name=` is the instance label the console shows and controls on its own;
+without it the agent reports as the unnamed "Google ADK" row.
+
+### Guard every agent with one plugin
+
+ADK plugins run before agent-level callbacks and apply to every agent a
+`Runner` hosts, sub-agents included. `PrismorPlugin` takes the same keyword
+arguments and also redacts tool results:
+
+```python
+from google.adk.runners import InMemoryRunner
+from prismor.google_adk import PrismorPlugin
+
+runner = InMemoryRunner(
+    agent=root_agent, app_name="support",
+    plugins=[PrismorPlugin(name="support-bot", mode="enforce")],
 )
 ```
 

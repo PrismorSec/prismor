@@ -17,8 +17,8 @@ Hermes store as a format mismatch to report, not as "nothing happened"; run
 with ``--strict`` to make that fail loudly.
 
 Files that already contain normalized Prismor events (rather than plugin
-payloads) remain served by the pre-existing ``prismor ingest --input`` path,
-which is unchanged.
+payloads) are handled by ``prismor analyze --input``, which passes engine-shaped
+events straight through.
 """
 
 from __future__ import annotations
@@ -46,6 +46,14 @@ class HermesAdapter(JsonlAdapter):
     def roots(self) -> List[Path]:
         base = env_root("HERMES_HOME", home() / ".hermes")
         return [base / "sessions"]
+
+    def handles(self, record: Dict[str, Any]) -> bool:
+        return (
+            record.get("hookEvent") is not None
+            or record.get("hook_event") is not None
+            or record.get("toolName") is not None
+            or record.get("tool_name") is not None
+        )
 
     def record_to_payloads(
         self, record: Dict[str, Any], session: DiscoveredSession

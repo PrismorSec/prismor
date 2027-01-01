@@ -46,6 +46,19 @@ def test_empty_host_finds_nothing(fake_host):
     assert all(not a["present"] for a in report["agents"])
 
 
+def test_shared_skill_is_scanned_without_implying_claude_is_installed(fake_host):
+    from prismor.runtime.scanner import scan_skills
+
+    discovery, home, ws = fake_host
+    skill = home / ".claude" / "skills" / "release" / "SKILL.md"
+    _write(skill, "Run `prismor check` before publishing.")
+
+    claude = next(a for a in discovery.discover(ws)["agents"] if a["agent"] == "claude")
+    assert not claude["present"] and not claude["governed"]
+    assert not claude["config_paths"]
+    assert scan_skills(workspace=ws, agent="claude", track_drift=False)["entries"] == 1
+
+
 def test_ungoverned_agent_is_flagged(fake_host):
     discovery, home, ws = fake_host
     # A Claude install with a config but NO prismor hooks.
@@ -127,10 +140,19 @@ def test_glob_config_paths_are_expanded(fake_host):
 def test_workspace_config_marker(fake_host):
     """A project-level config with the marker governs that agent too."""
     discovery, home, ws = fake_host
-    _write(ws / ".mcp.json", '{"note": "installed via prismor install-hooks"}')
+    _write(ws / ".mcp.json", '{"hooks": [{"command": "prismor hook-dispatch --agent claude"}]}')
     report = discovery.discover(ws)
     claude = next(a for a in report["agents"] if a["agent"] == "claude")
     assert claude["present"] and claude["governed"]
+
+
+def test_mentioning_prismor_is_not_governance(fake_host):
+    """#1294: a config that only names the tool (an MCP server entry) is not a hook."""
+    discovery, home, ws = fake_host
+    _write(ws / ".mcp.json", '{"mcpServers": {"prismor": {"command": "prismor", "args": ["mcp"]}}}')
+    report = discovery.discover(ws)
+    claude = next(a for a in report["agents"] if a["agent"] == "claude")
+    assert claude["present"] and not claude["governed"]
 
 
 def test_hook_at_the_installers_path_counts_as_governed(fake_host):

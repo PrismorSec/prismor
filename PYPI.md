@@ -1,5 +1,7 @@
 # Prismor
 
+<!-- mcp-name: io.github.PrismorSec/prismor -->
+
 > _formerly **Immunity Agent**_
 
 Runtime security for AI coding agents. Policy enforcement, secret prevention, supply-chain blocking, and session auditing — all running locally on your machine.
@@ -83,7 +85,7 @@ prismor dashboard   # opens http://127.0.0.1:7070 in your browser
 
 ## Detection coverage
 
-Prismor ships with 56 rules covering the [OWASP Top 10 for LLM Applications](https://genai.owasp.org/llm-top-10/):
+Prismor ships with 90+ rules (`prismor policy show` lists them) covering the [OWASP Top 10 for LLM Applications](https://genai.owasp.org/llm-top-10/):
 
 | Category | Severity | What it catches |
 |---|---|---|
@@ -153,5 +155,5 @@ prismor cloak run -- curl https://api.stripe.com -H "Authorization: Bearer @@SEC
 ## Links
 
 - **Repository**: https://github.com/PrismorSec/prismor
-- **Docs**: https://docs.prismor.dev
-- **Dashboard**: https://prismor.dev
+- **Docs**: https://www.prismor.dev/docs
+- **Dashboard**: https://www.prismor.dev

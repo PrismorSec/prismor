@@ -16,8 +16,15 @@ Playwright touches the browser.
 pip install "prismor[browser-use]"
 ```
 
-> Needs `prismor >= 1.14.2`. Until that version is on PyPI, the same one-liner
-> works from source: `pip install "prismor[browser-use] @ git+https://github.com/PrismorSec/prismor.git@main"`.
+## Connect to the console
+
+To see this agent's tool calls in the Prismor console and control it from there:
+
+1. In the console, open **Agents**. Under **SDK & deployed agents**, enter a workload name and click **Mint agent key**. The key is shown once, so put it in your deployment's secret manager.
+2. Set it as `PRISMOR_AGENT_KEY` in the agent's environment.
+3. Run the agent. Its first guarded tool call pulls your org's signed policy and starts reporting, and the agent appears in the console under that workload name. Changes you make in the console (mode, blocked tools) reach it on its next tool call, at most about 30 seconds later.
+
+Without a key the adapter still enforces your local policy but reports nothing. To check the connection, run `prismor doctor` with the same `PRISMOR_AGENT_KEY` set.
 
 ## Guard a controller (easy path)
 
@@ -59,7 +66,7 @@ flowchart TD
 from prismor.browser_use import guard_controller, use_subject
 
 controller = Controller()
-guard_controller(controller)   # once, at startup — no bound subject
+guard_controller(controller, mode="enforce")   # once, at startup — no bound subject
 
 agent = Agent(task="...", llm=llm, controller=controller)
 
@@ -76,10 +83,12 @@ Per-user IAM example (`.prismor/iam.yaml`):
 ```yaml
 agents:
   user:contractor:
+    allowed_tools: ["*"]
     deny_network: true          # can't navigate to external URLs
     allowed_paths: ["/tmp/**"]
   team:finance:
-    deny_tools: [Bash]
+    allowed_tools: ["*"]
+    deny_tools: [evaluate]      # no page JavaScript
     allowed_paths: ["/reports/**"]
 ```
 
@@ -90,9 +99,12 @@ policy evaluation:
 
 | Action | Event type | Field | Rules that apply |
 |---|---|---|---|
-| `go_to_url`, `search_google`, `open_tab` | `network` | `url` | `suspicious-network`, `secret-in-url-params`, custom domain rules |
-| `upload_file`, `save_pdf`, `download_file` | `file_write` | `path` | path-based rules |
-| `click_element`, `input_text`, `scroll`, `drag_drop`, `hover_element`, `extract_content`, … | `shell` | `command` | `destructive-command`, custom rules |
+| `navigate` / `go_to_url`, `open_tab` | `network` | `url` | `suspicious-network`, `secret-in-url-params`, custom domain rules |
+| `search` / `search_google` | `network` | the query, not treated as a destination | content rules |
+| `read_file`, `upload_file` | `file_read` | `path` | path-based rules |
+| `write_file`, `replace_file`, `save_as_pdf` / `save_pdf`, `download_file` | `file_write` | `path` | path-based rules |
+| `evaluate` (page JavaScript) | `shell` | `command` | `destructive-command`, custom rules |
+| `click`, `input`, `scroll`, `extract`, … | `shell` | `command` | `destructive-command`, custom rules |
 
 This means the existing `secret-in-url-params` rule automatically catches a
 prompt-injected agent trying to send your API key to an attacker's server via a
@@ -130,6 +142,5 @@ instead, which halts the run immediately.
 | `use_subject(value)` | Per-request subject contextmanager |
 | `PrismorBlocked` | Raised on enforce-mode block (when `raise_on_block=True`) |
 
-`guard_controller` accepts: `subject`, `workspace`, `agent`, `mode`,
-`session_id`, `raise_on_block`. See
+`guard_controller` accepts: `subject`, `workspace`, `agent`, `name`, `mode` (default `"observe"`: logs, blocks nothing), `session_id`, `raise_on_block`, `approvals`, `goal`. See
 [`adapters/browser-use/`](../adapters/browser-use/) for full signatures.

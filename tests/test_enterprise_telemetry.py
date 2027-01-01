@@ -103,6 +103,28 @@ def test_record_carries_agent_instance_name():
     telemetry.assert_redacted(named)  # names are labels, never evidence
 
 
+def test_tool_use_id_pairs_pre_and_post_records():
+    # One tool call produces a pre-call and a post-call record. Both must carry
+    # the agent's own call id so the dashboard folds them into one node instead
+    # of drawing the same command twice.
+    pre = {"type": "shell", "command": "cat secrets.txt",
+           "agent_event": "PreToolUse",
+           "metadata": {"tool_name": "Bash",
+                        "raw": {"tool_use_id": "toolu_014sX7Bh", "tool_name": "Bash"}}}
+    post = {**pre, "agent_event": "PostToolUse"}
+    a = telemetry.build_record(SECRET_FINDING, pre, extra={})
+    b = telemetry.build_record(SECRET_FINDING, post, extra={})
+    assert a["tool_use_id"] == b["tool_use_id"] == "toolu_014sX7Bh"
+    # Codex-style call_id on the raw payload, and the inference-hook path which
+    # sets it on metadata directly.
+    codex = {"type": "shell", "metadata": {"raw": {"call_id": "call_7"}}}
+    assert telemetry.build_record(SECRET_FINDING, codex, extra={})["tool_use_id"] == "call_7"
+    inline = {"type": "shell", "metadata": {"tool_use_id": "t1"}}
+    assert telemetry.build_record(SECRET_FINDING, inline, extra={})["tool_use_id"] == "t1"
+    # Absent on agents that do not report one - never invented.
+    assert telemetry.build_record(SECRET_FINDING, SECRET_EVENT, extra={})["tool_use_id"] is None
+
+
 def test_evidence_hash_is_stable_and_distinct():
     a = telemetry.build_record(SECRET_FINDING, SECRET_EVENT, extra={})
     b = telemetry.build_record(SECRET_FINDING, SECRET_EVENT, extra={})
@@ -125,6 +147,17 @@ def test_full_capture_includes_scrubbed_detail():
     # ...but the secret-shaped value was scrubbed as defense-in-depth.
     assert "wJalrXUtnFEMI" not in json.dumps(rec)
     assert "[REDACTED]" in rec["detail"]["stdout"]
+
+
+def test_full_capture_keeps_path_from_structured_evidence():
+    finding = {
+        "ruleId": "memory-integrity-mismatch", "action": "warn",
+        "evidence": {"path": "/repo/CLAUDE.md", "origin": "unclassified_change"},
+    }
+    rec = telemetry.build_record(finding, {"type": "memory"}, extra={}, full_capture=True)
+    assert rec["detail"]["path"] == "/repo/CLAUDE.md"
+    redacted = telemetry.build_record(finding, {"type": "memory"}, extra={})
+    assert "detail" not in redacted
 
 
 def test_assert_redacted_fails_closed_on_leak():
@@ -185,9 +218,35 @@ def test_prismor_sink_uploads_redacted(tmp_path, monkeypatch):
     assert captured["headers"]["authorization"] == "Bearer prism_dev_abc"
     assert captured["body"]["org_id"] == "org_1"
     assert captured["body"]["device_id"] == "dev_1"
-    ev = captured["body"]["events"][0]
+    # The first upload also carries the device_status coverage report.
+    ev = next(e for e in captured["body"]["events"] if e.get("type") != "device_status")
     assert ev["redacted"] is True
     assert ev["device_id"] == "dev_1"
     # The uploaded payload must not contain the raw command or secret.
     blob = json.dumps(captured["body"])
     assert "rm -rf" not in blob and "AWS_SECRET_ACCESS_KEY" not in blob
+
+
+def test_record_carries_applied_policy_version(tmp_path, monkeypatch):
+    """Events are stamped with the signed policy that decided them, so the
+    console can explain old events after a policy edit. Null on local-only."""
+    import prismor.runtime.sinks as sinks
+    from prismor.runtime.enterprise import remote_policy
+
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path))
+    identity.save_identity({"device_id": "d", "org_id": "o", "user_id": "u",
+                            "device_key": "prism_dev_x", "api_base": "http://127.0.0.1:1"})
+    uploads = []
+    monkeypatch.setattr(sinks, "upload_telemetry", lambda recs, **kw: uploads.extend(recs))
+    finding = {**SECRET_FINDING, "action": "block"}
+
+    sinks._dispatch_prismor({"type": "prismor"}, [finding], {"type": "shell"}, {})
+    assert uploads[-1]["policy_version"] is None
+    assert uploads[-1]["policy_profile_id"] is None
+
+    remote_policy._meta_path().write_text(json.dumps({"version": 7, "profile_id": "pp_1"}))
+    sinks._dispatch_prismor({"type": "prismor"}, [finding], {"type": "shell"}, {})
+    rec = uploads[-1]
+    assert rec["redacted"] is True
+    assert (rec["policy_version"], rec["policy_profile_id"]) == (7, "pp_1")
+    telemetry.assert_redacted(rec)

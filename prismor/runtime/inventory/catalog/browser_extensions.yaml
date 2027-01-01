@@ -1,0 +1,13 @@
+# Chromium extension ids that are known AI assistants. Matching is by id. Anything
+# not listed is still found if its manifest reaches an AI chat site (see
+# collectors/endpoint_browser.py), and is then flagged as an unknown publisher.
+#
+# `verified: true` means the id was read from an installed extension on
+# 2026-12-02, not from the Chrome Web Store listing.
+- id: claude-in-chrome
+  name: Claude
+  vendor: Anthropic
+  ai_capability: agent
+  match: {extension_id: fcoeoabgfenejglbffodgkkbkcdhcgfn}
+  source_url: https://claude.ai/
+  verified: true

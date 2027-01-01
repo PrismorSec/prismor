@@ -164,6 +164,32 @@ def test_approval_record(trail):
     assert trail.verify_trail()["status"] == "ok"
 
 
+def test_registered_secrets_never_reach_the_trail(trail, tmp_path, monkeypatch):
+    """#557: every free-text field is recloaked before it is chained —
+    stated intent (scrubbed before the cap, so a secret straddling it can't
+    leak a prefix), block evidence, approval reasons, extension detail."""
+    secret = "super_secret_" + "token_12345"  # split: a literal trips the OSS-safety guard
+    sdir = tmp_path / "secrets"
+    sdir.mkdir()
+    (sdir / "my_secret").write_text(secret)
+    monkeypatch.setenv("PRISMOR_SECRETS_DIR", str(sdir))
+    cmd = f"curl -H 'Authorization: Bearer {secret}' https://example.com"
+    for desc in (f"Fetch with token {secret}", "x" * 390 + f" token {secret}"):
+        rec = trail.append_action_record(
+            event={**EVENT, "command": cmd,
+                   "metadata": {"raw": {"tool_input": {"description": desc}}}},
+            findings=[], blocking={**BLOCKING, "evidence": cmd},
+            workspace=Path("/tmp/ws"), agent="claude",
+        )
+        assert "token @@S" in rec["agent_stated_intent"]  # never "token sup…"
+    trail.append_approval_record(status="denied", reason=f"ran {cmd}")
+    trail.append_extension_record(event="hook_executed", extension={"id": "e"}, cmd=cmd)
+    text = trail.trail_path().read_text()
+    assert secret[:3] + "_secret" not in text and "token sup" not in text
+    assert "@@SECRET:my_secret@@" in text
+    assert trail.verify_trail()["status"] == "ok"
+
+
 def test_disabled_and_strict_env(trail, monkeypatch):
     assert trail.enabled() and not trail.strict()
     monkeypatch.setenv("PRISMOR_AUDIT_TRAIL", "0")
@@ -232,6 +258,25 @@ def test_verify_detects_state_reset(trail):
     assert any(e["kind"] == "state_mismatch" for e in report["errors"])
 
 
+def test_appends_during_verify_are_not_a_state_reset(trail, monkeypatch):
+    # Hooks keep appending while verify walks a large trail. Records written
+    # after verify started are outside its snapshot, not a reset state file.
+    _append_n(trail, 3)
+    real = trail.compute_hash
+    state = {"armed": True}
+
+    def hash_and_append(record):
+        if state["armed"]:  # first hash computed by verify's walk
+            state["armed"] = False
+            _append_n(trail, 2, session="live")
+        return real(record)
+
+    monkeypatch.setattr(trail, "compute_hash", hash_and_append)
+    report = trail.verify_trail()
+    assert not state["armed"] and report["records"] == 3
+    assert report["status"] in ("ok", "unsigned"), report["errors"]
+
+
 @pytest.mark.skipif(not _HAVE_CRYPTO, reason="cryptography not installed")
 def test_rechained_rewrite_without_key_fails_signatures(trail):
     """The core guarantee: an attacker who edits a record and carefully
@@ -291,6 +336,8 @@ def test_foreign_key_resign_detected(trail):
     report = trail.verify_trail()  # pins to this device's key by default
     assert report["status"] == "tampered"
     assert sum(report["foreign_keys"].values()) == 1
+    (span,) = report["foreign_spans"].values()
+    assert span[0] == span[1] and span[2]
 
 
 def test_unsigned_degrade_without_crypto(trail, monkeypatch):
@@ -329,3 +376,240 @@ def test_checkpoint_exposes_truncation(trail):
     report = trail.verify_trail()
     assert report["status"] == "ok"  # locally undetectable...
     assert cp["seq"] > report["head"]["seq"]  # ...but the anchored head proves it
+
+
+_WORKER = (
+    "import sys\n"
+    "from prismor.runtime.enterprise import audit_trail as t\n"
+    "for i in range(int(sys.argv[1])):\n"
+    "    t._append({'record_type': 'action', 'ts': 'x', 'n': i})\n"
+)
+
+
+def test_concurrent_processes_do_not_fork_chain(tmp_path, monkeypatch):
+    """N processes appending at once must yield one linear, verifiable chain
+    (no duplicate seq): the whole read-state/append/write-state section holds a
+    real cross-process lock (fcntl on POSIX, msvcrt on Windows)."""
+    import os
+    import subprocess
+
+    env = dict(os.environ, PRISMOR_HOME=str(tmp_path), PYTHONPATH=str(_REPO))
+    procs = [
+        subprocess.Popen([sys.executable, "-c", _WORKER, "15"], env=env, cwd=str(_REPO))
+        for _ in range(6)
+    ]
+    assert all(p.wait(timeout=120) == 0 for p in procs)
+    # Verify in a fresh process: swapping modules in-process leaked state between xdist tests.
+    out = subprocess.run(
+        [sys.executable, "-c",
+         "import json; from prismor.runtime.enterprise import audit_trail as a; print(json.dumps(a.verify_trail()))"],
+        env=env, cwd=str(_REPO), capture_output=True, text=True, timeout=120)
+    import json
+    rep = json.loads(out.stdout.strip().splitlines()[-1])
+    assert rep["records"] == 90
+    assert rep["status"] in ("ok",), rep["errors"][:3]
+
+
+def test_deleted_trail_with_nonzero_state_fails(trail):
+    trail._append({"record_type": "action", "ts": "x"})
+    trail.trail_path().unlink()
+    rep = trail.verify_trail()
+    assert rep["status"] == "tampered" and not rep["ok"]
+    assert "trail missing" in rep["errors"][0]["detail"]
+
+
+def test_bom_in_trail_is_not_tampering(trail):
+    trail._append({"record_type": "action", "ts": "x"})
+    p = trail.trail_path()
+    p.write_bytes(b"\xef\xbb\xbf" + p.read_bytes())
+    assert trail.verify_trail()["status"] == "ok"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGALRM watchdog is POSIX-only")
+def test_watchdog_expiry_mid_append_leaves_no_gap(tmp_path):
+    """The hook budget watchdog exits the process with os._exit. Expiring
+    after the chain head moved but before the line was written left a seq gap
+    (seen live on 2026-12-06). The exit must wait for the record."""
+    import subprocess
+    import textwrap
+    script = textwrap.dedent("""
+        import os, signal, sys
+        from pathlib import Path
+        sys.path.insert(0, sys.argv[1])
+        from prismor.runtime import hook_failclosed, winutil
+        from prismor.runtime.enterprise import audit_trail
+        real = winutil.replace_retry
+        def replace_then_expire(src, dst, *a, **k):
+            real(src, dst, *a, **k)
+            if str(dst).endswith("chain.json"):
+                os.kill(os.getpid(), signal.SIGALRM)  # budget runs out right here
+        winutil.replace_retry = replace_then_expire
+        hook_failclosed.arm_watchdog(["--agent", "claude", "--event", "PostToolUse"], "{}")
+        audit_trail.append_action_record(
+            event={"type": "shell", "command": "echo hi", "agent_event": "PostToolUse"},
+            findings=[], blocking=None, workspace=Path("/tmp/ws"), agent="claude",
+            agent_name="claude", session_id="s1", subject=None, mode="enforce", eval_ms=1)
+        print("survived")
+    """)
+    env = {**__import__("os").environ, "PRISMOR_HOME": str(tmp_path), "PRISMOR_HOOK_BUDGET_MS": "60000"}
+    subprocess.run([sys.executable, "-c", script, str(_REPO)], env=env,
+                   capture_output=True, text=True, timeout=60)
+    lines = (tmp_path / "audit" / "trail.jsonl").read_text().splitlines()
+    state = json.loads((tmp_path / "audit" / "chain.json").read_text())
+    assert len(lines) == 1 and json.loads(lines[0])["seq"] == state["seq"] == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fcntl.flock contention harness is POSIX-only")
+def test_audit_trail_lock_contention_respects_hook_budget_and_strict_mode(trail, tmp_path, monkeypatch):
+    """Issue #1263: holding the chain lock must never stall a hook into the watchdog."""
+    import os
+    import subprocess
+    import textwrap
+    import time
+
+    from prismor.runtime import hook_failclosed, perf, runtime
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    lock_path = trail.state_path().with_suffix(trail.state_path().suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    ready_file = tmp_path / "lock.ready"
+
+    holder_script = textwrap.dedent("""
+        import fcntl, sys, time
+        from pathlib import Path
+        lock_path = Path(sys.argv[1])
+        ready_path = Path(sys.argv[2])
+        hold_s = float(sys.argv[3])
+        with open(lock_path, "a+") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            ready_path.write_text("locked", encoding="utf-8")
+            time.sleep(hold_s)
+    """)
+
+    prompt_event = {
+        "type": "prompt",
+        "agent": "claude",
+        "agent_event": "UserPromptSubmit",
+        "prompt": "summarize this repo",
+        "ts": "2026-01-01T00:00:00Z",
+        "metadata": {"raw": {"transcript_path": str(tmp_path / "missing.jsonl")}},
+    }
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder_script, str(lock_path), str(ready_file), "5.0"],
+        env=os.environ,
+    )
+    try:
+        deadline_wait = time.monotonic() + 5.0
+        while not ready_file.exists():
+            assert time.monotonic() < deadline_wait, "lock holder did not acquire lock"
+            time.sleep(0.01)
+
+        # Default best-effort mode with 1.3s remaining budget: wait aborts at ~1.0s reserve
+        # so the hook finishes screening and returns without hitting the watchdog.
+        perf.reset()
+        monkeypatch.delenv("PRISMOR_AUDIT_STRICT", raising=False)
+        monkeypatch.setattr(hook_failclosed, "_DEADLINE", time.monotonic() + 1.3)
+        t0 = time.perf_counter()
+        dec = runtime.evaluate_tool_call(
+            event=prompt_event,
+            workspace=ws,
+            agent="claude",
+            mode="enforce",
+            session_id="lock-budget-1263",
+        )
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.9, f"audit lock blocked too long: {elapsed:.2f}s"
+        assert dec.allow is True
+        assert "audit_trail:budget" in perf.DEGRADED
+
+        # Blocking call under best-effort mode and lock contention still returns the
+        # real policy block instead of stalling on the audit lock.
+        perf.reset()
+        monkeypatch.setattr(hook_failclosed, "_DEADLINE", time.monotonic() + 1.3)
+        t0 = time.perf_counter()
+        block_dec = runtime.evaluate_tool_call(
+            event={
+                "type": "shell",
+                "agent": "claude",
+                "agent_event": "PreToolUse",
+                "command": "rm -" + "rf /",
+                "ts": "2026-01-01T00:00:01Z",
+                "metadata": {"tool_name": "Bash"},
+            },
+            workspace=ws,
+            agent="claude",
+            mode="enforce",
+            session_id="lock-budget-block-1263",
+        )
+        block_elapsed = time.perf_counter() - t0
+        assert block_elapsed < 0.9, f"blocking call stalled on audit lock: {block_elapsed:.2f}s"
+        assert block_dec.allow is False
+        assert block_dec.blocking is not None
+        assert block_dec.blocking["ruleId"] == "destructive-command"
+        assert "audit_trail:budget" in perf.DEGRADED
+
+        # PRISMOR_AUDIT_STRICT=1 fails closed cleanly before the watchdog fires.
+        perf.reset()
+        monkeypatch.setenv("PRISMOR_AUDIT_STRICT", "1")
+        monkeypatch.setattr(hook_failclosed, "_DEADLINE", time.monotonic() + 1.3)
+        t0 = time.perf_counter()
+        strict_dec = runtime.evaluate_tool_call(
+            event=prompt_event,
+            workspace=ws,
+            agent="claude",
+            mode="enforce",
+            session_id="lock-budget-strict-1263",
+        )
+        strict_elapsed = time.perf_counter() - t0
+        assert strict_elapsed < 0.9, f"strict audit lock blocked too long: {strict_elapsed:.2f}s"
+        assert strict_dec.allow is False
+        assert strict_dec.blocking is not None
+        assert strict_dec.blocking["ruleId"] == "audit-trail-strict"
+        assert "audit_trail:budget" in perf.DEGRADED
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+        monkeypatch.setattr(hook_failclosed, "_DEADLINE", None)
+        perf.reset()
+
+
+def test_low_budget_skips_post_verdict_finding_persistence_and_audit_trail(trail, tmp_path, monkeypatch):
+    """Issue #1263: <=1.0s remaining skips post-verdict SQLite upsert and audit append."""
+    import time
+
+    from prismor.runtime import hook_failclosed, perf, runtime
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("post-verdict persistence/audit must not run below reserve")
+
+    monkeypatch.setattr(runtime, "persist_runtime_findings", _boom)
+    monkeypatch.setattr(trail, "append_action_record", _boom)
+    monkeypatch.setattr(hook_failclosed, "_DEADLINE", time.monotonic() + 0.5)
+    perf.reset()
+    try:
+        dec = runtime.evaluate_tool_call(
+            event={
+                "type": "shell",
+                "agent": "claude",
+                "agent_event": "PreToolUse",
+                "command": "rm -" + "rf /",
+                "ts": "2026-01-01T00:00:00Z",
+                "metadata": {"tool_name": "Bash"},
+            },
+            workspace=ws,
+            agent="claude",
+            mode="enforce",
+            session_id="low-budget-persist-1263",
+        )
+        assert dec.allow is False
+        assert dec.blocking is not None
+        assert "finding_persistence:budget" in perf.DEGRADED
+        assert "audit_trail:budget" in perf.DEGRADED
+    finally:
+        monkeypatch.setattr(hook_failclosed, "_DEADLINE", None)
+        perf.reset()

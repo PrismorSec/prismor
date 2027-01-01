@@ -15,18 +15,25 @@ and enable it via ``plugins.enabled`` in Hermes config.yaml.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import shutil
-from pathlib import Path, PureWindowsPath
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
 _PLUGIN_NAME = "prismor-cloak"
 _MARKER = "prismor-cloak"
-_BUNDLED_PLUGIN_DIR = Path(__file__).resolve().parent / "hermes-plugin"
+# A source checkout keeps the plugin next to this file; the wheel can't ship a
+# hyphenated non-package directory there, so it is force-included under
+# prismor/runtime/data/cloaking/ instead (pyproject.toml).
+_BUNDLED_PLUGIN_DIR = next(
+    (d for d in (Path(__file__).resolve().parent / "hermes-plugin",
+                 Path(__file__).resolve().parent.parent / "data" / "cloaking" / "hermes-plugin")
+     if d.is_dir()),
+    Path(__file__).resolve().parent / "hermes-plugin",
+)
 
 
 def _hermes_home() -> Path:
@@ -74,10 +81,12 @@ def _write_yaml_config(path: Path, data: dict) -> None:
 
 def _enable_plugin_in_config(name: str) -> bool:
     """Add a plugin name to Hermes' plugins.enabled list. Returns True if modified."""
+    # A missing config.yaml is created: Hermes merges it over its defaults, and
+    # without plugins.enabled it loads no user plugin at all.
     config_path = _hermes_config_path()
     config = _read_yaml_config(config_path)
-    if not config:
-        return False
+    if not config and config_path.exists():
+        return False  # unreadable or empty: never overwrite the user's file
     plugins = config.get("plugins")
     if not isinstance(plugins, dict):
         plugins = {}
@@ -129,37 +138,48 @@ def install(
     if target_dir.exists():
         shutil.rmtree(target_dir)
     shutil.copytree(_BUNDLED_PLUGIN_DIR, target_dir)
-
-    vault_dir = target_dir.parent.parent.parent / "auto_vault"
-    vault_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        vault_dir.chmod(0o700)
-    except PermissionError:
-        pass
+    # The plugin module is the entry-point module itself: it is self-contained,
+    # so it loads even when Hermes' interpreter cannot import prismor.
+    shutil.copy2(Path(__file__).resolve().parent / "hermes_plugin_entry.py", target_dir / "__init__.py")
+    # The plugin resolves shell placeholders through the same resolver as the
+    # Claude hook; ship it beside the plugin so it works without prismor importable.
+    shutil.copy2(Path(__file__).resolve().parent / "hooks" / "decloak-exec.sh", target_dir / "decloak-exec.sh")
+    # Its host-binding check: without it a bound secret is refused outright.
+    shutil.copy2(Path(__file__).resolve().parent / "bindings.py", target_dir / "bindings.py")
 
     _enable_plugin_in_config(_PLUGIN_NAME)
 
-    # Determine secrets dir path — preserve OS-native format
-    env_secrets = os.environ.get("PRISMOR_SECRETS_DIR", "")
-    if env_secrets:
-        secrets_dir_path = Path(env_secrets)
-    else:
-        secrets_dir_path = Path.home() / ".prismor" / "secrets"
-    secrets_dir_path.mkdir(parents=True, exist_ok=True)
-    try:
-        secrets_dir_path.chmod(0o700)
-    except PermissionError:
-        pass
+    # Determine secrets dir path — preserve OS-native format. Pinned in the
+    # Hermes config only when chosen on purpose (see pinned_secrets_dir); the
+    # plugin resolves the default from HOME itself.
+    from prismor.runtime.cloaking.secrets_store import pinned_secrets_dir
+    pinned = pinned_secrets_dir()
+    secrets_dir_path = pinned or Path.home() / ".prismor" / "secrets"
+    # The plugin auto-vaults pasted secrets under <secrets>/auto_vault.
+    (secrets_dir_path / "auto_vault").mkdir(parents=True, exist_ok=True)
+    for d in (secrets_dir_path, secrets_dir_path / "auto_vault"):
+        try:
+            d.chmod(0o700)
+        except PermissionError:
+            pass
 
     config_path = _hermes_config_path()
     config = _read_yaml_config(config_path)
+    readable = bool(config) or not config_path.exists()  # never overwrite an unreadable config
     env = config.get("env", {})
     if not isinstance(env, dict):
         env = {}
     # Use os.path.normpath to preserve OS-appropriate separators
-    env["PRISMOR_SECRETS_DIR"] = os.path.normpath(str(secrets_dir_path))
-    config["env"] = env
-    _write_yaml_config(config_path, config)
+    if pinned is not None:
+        env["PRISMOR_SECRETS_DIR"] = os.path.normpath(str(pinned))
+    else:
+        env.pop("PRISMOR_SECRETS_DIR", None)
+    if env:
+        config["env"] = env
+    else:
+        config.pop("env", None)
+    if readable and (config or config_path.exists()):
+        _write_yaml_config(config_path, config)
 
     return {
         "configPath": str(config_path),

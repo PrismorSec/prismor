@@ -16,10 +16,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import pytest
 
 _REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO))
@@ -54,7 +57,17 @@ def check(name: str, ok: bool, detail: str = "") -> None:
         print(f"  FAIL  {name}  {detail}")
 
 
+# The hook scripts are shell and parse their JSON payload with jq, failing
+# closed without it (decloak.sh denies outright). Skip rather than fail on a
+# box that hasn't got it — CI installs jq, so nothing is quietly lost there.
+# scrub-stream.sh degrades gracefully, so the tests that only use run_scrub
+# below still run.
+_HAVE_JQ = shutil.which("jq") is not None
+
+
 def run_hook(script: Path, payload: dict) -> dict | None:
+    if not _HAVE_JQ:
+        pytest.skip("jq not installed; cloaking hooks parse their payload with it")
     proc = subprocess.run(
         ["bash", str(script)],
         input=json.dumps(payload),
@@ -169,6 +182,40 @@ def test_exit_code_preserved():
           f"true={code_true} false={code_false}")
 
 
+def test_command_with_trailing_comment():
+    # Regression (#381): commands ending in an inline comment (# ...) used to
+    # swallow the trailing '; }' on a single-line brace group, causing EOF syntax errors.
+    out, code = execute_wrapped("echo hello # build step")
+    check("command with trailing comment executes cleanly", code == 0 and "hello" in out,
+          f"code={code} out={out.strip()}")
+
+
+def test_command_with_heredoc():
+    # Regression (#381): commands ending in a heredoc delimiter (EOF) used to have
+    # '; }' appended to the delimiter line, preventing bash from recognizing the end of heredoc.
+    heredoc_cmd = "cat << 'EOF'\nheredoc line\nEOF"
+    out, code = execute_wrapped(heredoc_cmd)
+    check("command ending with heredoc executes cleanly", code == 0 and "heredoc line" in out,
+          f"code={code} out={out.strip()}")
+
+
+
+def test_command_that_is_only_a_comment():
+    # Regression (#381): a command with nothing but a comment left an empty
+    # brace group `{ }` - a syntax error. Bare bash exits 0 on it, so must we.
+    out, code = execute_wrapped("# just a note")
+    check("comment-only command executes cleanly", code == 0 and out.strip() == "",
+          f"code={code} out={out.strip()}")
+
+
+def test_command_with_trailing_backslash():
+    # Regression (#381): a trailing line continuation joined the closing brace
+    # onto the command, so `}` became an argument and the group never closed.
+    out, code = execute_wrapped("echo a \\")
+    check("command with trailing backslash executes cleanly", code == 0 and "a" in out,
+          f"code={code} out={out.strip()}")
+
+
 # ── B'. decloak.sh placeholder substitution still works ───────────────────
 def test_placeholder_substituted_and_output_scrubbed():
     out, _ = execute_wrapped(f'echo "using {_PLACEHOLDER}"')
@@ -193,6 +240,33 @@ def test_unregistered_placeholder_denied():
     check("unknown placeholder is denied (fail closed)", dec == "deny", str(res))
 
 
+def test_escaped_placeholder_not_substituted():
+    # The escaped form @@SECRET\:CANARY@@ must be skipped by the placeholder
+    # regex and pass through verbatim — never substituted with the real value,
+    # even though CANARY is registered. This is how docs/commit messages write
+    # the literal syntax without tripping the guard.
+    res = run_hook(_DECLOAK, bash_payload('echo "@@SECRET\\:CANARY@@"'))
+    dec = (res or {}).get("hookSpecificOutput", {}).get("permissionDecision")
+    wrapped = (res or {}).get("hookSpecificOutput", {}).get("updatedInput", {}).get("command", "")
+    # The wrapper %q-quotes the command, so check what it runs, not its text.
+    out, _ = execute_wrapped('echo "@@SECRET\\:CANARY@@"')
+    check("escaped placeholder is not substituted",
+          dec != "deny" and _CANARY not in wrapped and "@@SECRET\\:CANARY@@" in out
+          and _CANARY not in out,
+          str(res))
+
+
+def test_escaped_unregistered_placeholder_not_denied():
+    # An escaped name that is not registered must NOT be denied: the escape
+    # signals "literal text", not "resolve this secret".
+    res = run_hook(_DECLOAK, bash_payload('echo "@@SECRET\\:NOPE@@"'))
+    dec = (res or {}).get("hookSpecificOutput", {}).get("permissionDecision")
+    wrapped = (res or {}).get("hookSpecificOutput", {}).get("updatedInput", {}).get("command", "")
+    check("escaped unregistered placeholder is not denied",
+          dec != "deny" and "NOPE@@" in wrapped,
+          str(res))
+
+
 # ── C. read-guard.sh ──────────────────────────────────────────────────────
 def read_payload(fp: str) -> dict:
     return {"hook_event_name": "PreToolUse", "tool_name": "Read",
@@ -214,6 +288,19 @@ def test_read_of_clean_file_allowed():
     check("Read of a clean file is allowed (no-op)", res is None, str(res))
 
 
+def test_no_secret_in_wrapped_command_when_placeholder_used():
+    # Regression (transcript leak): when a command references a placeholder,
+    # decloak.sh used to substitute the REAL value into the command string it
+    # handed back — and Claude Code records that string verbatim in
+    # ~/.claude/projects/*.jsonl. The value never reached the model but did
+    # reach disk. The wrapped command must now carry the placeholder, with
+    # resolution deferred to the child (decloak-exec.sh).
+    res = run_hook(_DECLOAK, bash_payload(f"echo using {_PLACEHOLDER}"))
+    wrapped = res["hookSpecificOutput"]["updatedInput"]["command"]
+    check("placeholder command: wrapped string holds no raw secret",
+          _CANARY not in wrapped and _PLACEHOLDER in wrapped, wrapped)
+
+
 def main() -> int:
     for fn in [
         test_scrub_masks_secret, test_scrub_passthrough_no_secret,
@@ -221,14 +308,69 @@ def main() -> int:
         test_scrub_preserves_trailing_and_missing_newline,
         test_grep_output_scrubbed, test_source_echo_scrubbed,
         test_no_secret_in_wrapped_command, test_exit_code_preserved,
+        test_command_with_trailing_comment, test_command_with_heredoc,
+        test_command_that_is_only_a_comment, test_command_with_trailing_backslash,
         test_placeholder_substituted_and_output_scrubbed,
+        test_no_secret_in_wrapped_command_when_placeholder_used,
         test_leading_env_assignment_decloaked_and_scrubbed,
         test_unregistered_placeholder_denied,
+        test_escaped_placeholder_not_substituted,
+        test_escaped_unregistered_placeholder_not_denied,
         test_read_of_secret_file_denied, test_read_of_clean_file_allowed,
     ]:
         fn()
     print(f"\n{_passed} passed, {_failed} failed")
     return 1 if _failed else 0
+
+_EXEC = _HOOKS / "decloak-exec.sh"
+_PH = "@@SECRET:{}@@".format
+
+
+def _exec(tmp_path, cmd, secrets):
+    vault = tmp_path / "vault"
+    vault.mkdir(exist_ok=True)
+    for name, value in secrets.items():
+        (vault / name).write_text(value, encoding="utf-8")
+    env = {**os.environ, "PRISMOR_SECRETS_DIR": str(vault), "PRISMOR_CLOAK_CMD": cmd}
+    return subprocess.run(["bash", str(_EXEC)], env=env, capture_output=True, text=True, cwd=tmp_path)
+
+
+# (command, secrets, expected stdout). `t` has a space, `q` a single quote.
+_EXEC_CASES = {
+    "unquoted": (f"printf '[%s]' {_PH('t')}", {"t": "a b"}, "[a b]"),
+    "double-quoted": (f'printf "[%s]" "x {_PH("t")} y"', {"t": "a b"}, "[x a b y]"),
+    "single-quoted": (f"printf '[%s]' 'Bearer {_PH('t')}'", {"t": "a b"}, "[Bearer a b]"),
+    "single quote in value": (f"printf '[%s]' '{_PH('q')}'", {"q": "it's"}, "[it's]"),
+    "ansi-c quoted": (f"printf '[%s]' $'x\\t{_PH('t')}'", {"t": "a b"}, "[x\ta b]"),
+    "adjacent text": (f"printf '[%s]' k={_PH('t')}/z", {"t": "a b"}, "[k=a b/z]"),
+    "repeated": (f"printf '[%s]' {_PH('t')} '{_PH('t')}'", {"t": "a b"}, "[a b][a b]"),
+    "heredoc": (f"cat <<EOF\nk={_PH('t')}\nEOF", {"t": "a b"}, "k=a b\n"),
+    "quoted heredoc": (f"cat <<'EOF'\nk={_PH('t')} $HOME\nEOF", {"t": "a b"}, "k=a b $HOME\n"),
+    "tab-stripped heredoc": (f"cat <<-EOF\n\tk={_PH('t')}\n\tEOF", {"t": "a b"}, "k=a b\n"),
+    "escaped colon": ("printf '[%s]' '@@SECRET\\:t@@'", {"t": "a b"}, "[@@SECRET\\:t@@]"),
+    "missing secret": (f"printf '[%s]' {_PH('gone')}", {}, f"[{_PH('gone')}]"),
+}
+
+
+@pytest.mark.parametrize("case", _EXEC_CASES)
+def test_decloak_exec_expands_in_every_quoting_context(tmp_path, case):
+    cmd, secrets, want = _EXEC_CASES[case]
+    assert _exec(tmp_path, cmd, secrets).stdout == want
+
+
+@pytest.mark.parametrize("cmd", [
+    "printf '%s' {}", "printf '%s' \"{}\"", "printf '%s' '{}'", "printf '%s' $'{}'",
+    "cat <<EOF\n{}\nEOF", "cat <<'EOF'\n{}\nEOF",
+])
+def test_decloak_exec_never_runs_secret_content(tmp_path, cmd):
+    # #457: a secret's own metacharacters must stay data in every context.
+    evil = "$(touch pwned1)`touch pwned2`'; touch pwned3; '\"; touch pwned4; \"\nEOF\ntouch pwned5"
+    res = _exec(tmp_path, cmd.format(_PH("evil")), {"evil": evil})
+    assert not list(tmp_path.glob("pwned*")), res.stderr
+
+
+def test_decloak_exec_preserves_exit_status(tmp_path):
+    assert _exec(tmp_path, f"test {_PH('t')} = 'a b' && exit 7", {"t": "a b"}).returncode == 7
 
 
 if __name__ == "__main__":

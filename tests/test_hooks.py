@@ -25,21 +25,18 @@ class TestIsPreAction(unittest.TestCase):
     def test_claude_stop(self):
         self.assertFalse(_is_pre_action("Stop"))
 
-    # Cursor events
-    def test_cursor_before_shell_command(self):
-        self.assertTrue(_is_pre_action("beforeShellCommand"))
+    # Cursor events (https://cursor.com/docs/agent/hooks)
+    def test_cursor_pre_events(self):
+        for name in ("beforeShellExecution", "beforeMCPExecution", "beforeReadFile",
+                     "beforeSubmitPrompt", "preToolUse"):
+            with self.subTest(name=name):
+                self.assertTrue(_is_pre_action(name))
 
-    def test_cursor_before_submit_prompt(self):
-        self.assertTrue(_is_pre_action("beforeSubmitPrompt"))
-
-    def test_cursor_before_file_write(self):
-        self.assertTrue(_is_pre_action("beforeFileWrite"))
-
-    def test_cursor_after_shell_command(self):
-        self.assertFalse(_is_pre_action("afterShellCommand"))
-
-    def test_cursor_after_file_write(self):
-        self.assertFalse(_is_pre_action("afterFileWrite"))
+    def test_cursor_post_events(self):
+        for name in ("afterShellExecution", "afterMCPExecution", "afterFileEdit",
+                     "postToolUse", "sessionStart", "stop"):
+            with self.subTest(name=name):
+                self.assertFalse(_is_pre_action(name))
 
     # Windsurf events
     def test_windsurf_pre_run_command(self):
@@ -76,7 +73,7 @@ class TestShouldBlock(unittest.TestCase):
 
     def test_blocks_enforce_rule_alt_event(self):
         findings = [{"category": "secret_exfiltration", "severity": "CRITICAL", "mode": "enforce"}]
-        event = {"agent_event": "beforeShellCommand", "type": "shell"}
+        event = {"agent_event": "beforeShellExecution", "type": "shell"}
         self.assertIsNotNone(should_block(findings, event))
 
     def test_observe_finding_does_not_block(self):
@@ -145,6 +142,47 @@ class TestLegacyEnforceBridge(unittest.TestCase):
         # ...but secret_access on a read still blocks.
         self.assertIsNotNone(legacy_should_block(
             [{"category": "secret_access"}], event, self.CATS))
+
+    def test_reporting_action_is_not_blocked(self):
+        """warn/log are reports, not verdicts — even inside a block category."""
+        event = {"agent_event": "PreToolUse", "type": "shell"}
+        for action in ("warn", "log"):
+            self.assertIsNone(legacy_should_block(
+                [{"category": "destructive_command", "action": action}], event, self.CATS),
+                f"action: {action} should not block")
+
+    def test_verdict_actions_still_block(self):
+        """Every real verdict keeps blocking; absent action still defaults to block."""
+        event = {"agent_event": "PreToolUse", "type": "shell"}
+        for action in ("block", "step_up", "defer", "modify"):
+            self.assertIsNotNone(legacy_should_block(
+                [{"category": "destructive_command", "action": action}], event, self.CATS),
+                f"action: {action} must still block")
+        self.assertIsNotNone(legacy_should_block(
+            [{"category": "destructive_command"}], event, self.CATS))
+
+    def test_warn_finding_does_not_mask_a_later_block(self):
+        """A warn finding is skipped, not treated as the decision for the event."""
+        event = {"agent_event": "PreToolUse", "type": "shell"}
+        findings = [
+            {"category": "destructive_command", "action": "warn"},
+            {"category": "secret_exfiltration", "action": "block"},
+        ]
+        blocking = legacy_should_block(findings, event, self.CATS)
+        self.assertIsNotNone(blocking)
+        self.assertEqual(blocking["category"], "secret_exfiltration")
+
+    def test_shipped_warn_rule_does_not_block_under_the_bridge(self):
+        """End-to-end: the bundled policy is legacy, and its action: warn rules
+        must not hard-block when installed --mode enforce."""
+        from prismor.runtime.policy_engine import PolicyEngine
+        engine = PolicyEngine()
+        self.assertTrue(engine.is_legacy_policy)
+        event = {"agent_event": "PreToolUse", "type": "shell",
+                 "command": "npm install -g typescript", "tool": "Bash"}
+        findings = engine.evaluate(event, 0)
+        self.assertTrue(any(f.get("ruleId") == "pkg-install-global" for f in findings))
+        self.assertIsNone(legacy_should_block(findings, event, engine.block_categories))
 
 
 class TestIsLegacyPolicy(unittest.TestCase):

@@ -46,6 +46,14 @@ url|content, metadata{tool_name, framework, args, kwargs} }`. `type` selects the
 matched field: `shell→command`, `file_read|file_write→path`, `network→url`,
 `prompt|tool_result→content`.
 
+> **Hosted evaluation (enterprise):** set `PRISMOR_EVAL_URL` and `PRISMOR_EVAL_KEY`
+> and the runtime sends each call to a Prismor-run evaluator instead of the
+> local engine. See [hosted-evaluation.md](hosted-evaluation.md).
+
+The guards for OpenAI Agents, LangChain, CrewAI, browser-use, LlamaIndex,
+smolagents and Vercel AI default to `mode="observe"`, which logs and blocks
+nothing. Pass `mode="enforce"` to block.
+
 ## Multi-tenant subjects
 
 One deployed agent serves many users. Attribute each call with `use_subject`
@@ -60,6 +68,17 @@ with use_subject("user:alice"):       # also "user=alice;team=data;org=acme"
 Priority: explicit `subject=` arg → `use_subject` context → `PRISMOR_SUBJECT` env
 → enrolled device identity → anonymous.
 
+These subjects are **asserted**: good for attribution, not proof. When the org
+verifies identity, pass the user's IdP token instead and the verified claims
+(user, team, roles) replace the asserted subject:
+
+```python
+with use_subject(token=user_jwt):
+    Runner.run_sync(agent, prompt)
+```
+
+See [identity-verification.md](identity-verification.md).
+
 ## Per framework
 
 | Framework | Wrap point (patched) | Guard call |
@@ -69,6 +88,8 @@ Priority: explicit `subject=` arg → `use_subject` context → `PRISMOR_SUBJECT
 | CrewAI | `tool.func` / `_run` / `run` | `guard_tools([...], subject=...)` |
 | browser-use | `Registry.execute_action` | `guard_controller(controller, subject=...)` |
 | Vercel AI (TS) | `tool.execute` → HTTP | `prismorTools({...}, { subject })` |
+
+The other adapters are in the [framework overview](frameworks-overview.md).
 
 ### OpenAI Agents
 ```python
@@ -104,7 +125,7 @@ with use_subject("user:alice"):
 ### Vercel AI SDK / any language (HTTP)
 Run the sidecar: `prismor eval-server --port 7071 --workspace .`
 ```ts
-import { prismorTools } from "prismor-warden";
+import { prismorTools } from "@prismor/vercel-ai";
 const tools = prismorTools({ run_shell, search_web }, { subject: `user:${userId}` });
 await generateText({ model, tools, prompt });
 ```
@@ -114,17 +135,17 @@ await generateText({ model, tools, prompt });
   "event_type":"shell", "agent":"vercel-ai", "mode":"enforce",
   "session_id":"req-1", "subject":"user:alice", "workspace":"/srv/app" }
 ```
+`workspace` is ignored unless the server runs with
+`PRISMOR_EVAL_ALLOW_REQUEST_WORKSPACE=1`; otherwise its own `--workspace` applies.
+
 → `200 {"allow":false,"reason":"[HIGH] …","findings":[…],"subject":{…}}`. Subject
 and agent name may also be sent as `X-Prismor-Subject` / `X-Prismor-Agent-Name`
-headers.
+headers; the user's IdP token goes in `X-Prismor-Identity: Bearer <jwt>`, and the
+call's target in a `resource` body field ([attribute conditions](attribute-conditions.md)).
 
 ## Failure behavior
 
-The eval-server is local; if it is unreachable the HTTP client treats the call as
-allowed so an infrastructure fault never breaks the agent. **Note:** failure
-handling is not yet uniform across all adapters — a known open item, with an
-intended single policy. For non-loopback binds of the eval-server, an auth
-follow-up is also planned.
+If the eval-server is unreachable, the TypeScript adapters fail closed in enforce mode and open in observe mode; `failMode` overrides either. A Python adapter pointed at a hosted evaluator does the same, without the override. For a non-loopback bind, require a bearer token with `--api-key` or `PRISMOR_EVAL_KEY`.
 
 ## Licensing
 

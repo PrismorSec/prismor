@@ -24,7 +24,20 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Protocol, runtime_checkable
+from typing import (
+    Any, ClassVar, Dict, Iterator, List, Optional, Protocol, Tuple,
+    runtime_checkable,
+)
+
+
+def subagent_parent(path: Path) -> Optional[str]:
+    """The parent session id when ``path`` is a subagent's transcript, else None.
+
+    Claude Code writes ``<session>/subagents/agent-*.jsonl`` beside the parent's
+    transcript, and the hooks capture that activity live under the parent's id.
+    Such a file is not a session of its own.
+    """
+    return path.parent.parent.name if path.parent.name == "subagents" else None
 
 
 @dataclass
@@ -49,13 +62,48 @@ class DiscoveredSession:
             return 0
 
 
+#: Fields that discriminate a record's kind across the supported transcript
+#: formats. Their VALUES are schema tags ("assistant", "summary",
+#: "function_call"), not user content, so they are safe to report.
+_SHAPE_KEYS = ("type", "role", "kind", "event")
+
+#: Longest discriminator value echoed back. Guards against a value that is
+#: really content sneaking into a report.
+_SHAPE_VALUE_MAX = 40
+
+
+def record_shape(record: Dict[str, Any]) -> str:
+    """A short, content-free description of why a record could be unrecognised.
+
+    Reported back to the user so a silent transcript can be triaged without
+    anyone handing over the transcript itself (issue #346). Emits a
+    discriminator such as ``type=summary`` when the record has one, else the
+    sorted top-level field names, which is what an adapter would have keyed on.
+    """
+    for key in _SHAPE_KEYS:
+        value = record.get(key)
+        if isinstance(value, str) and value:
+            if len(value) > _SHAPE_VALUE_MAX:
+                return f"{key}=<{len(value)} chars>"
+            return f"{key}={value}"
+    keys = sorted(k for k in record.keys() if isinstance(k, str))[:6]
+    return f"keys={','.join(keys)}" if keys else "empty-record"
+
+
 @dataclass
 class ParseStats:
     """Per-file parse accounting, surfaced so a silent adapter is detectable.
 
-    An adapter that yields zero payloads for a non-empty file is the failure
-    mode that matters most here: the sweep looks like it worked and quietly
-    protects nothing. `--strict` turns that into a non-zero exit.
+    An adapter that yields zero payloads for a file whose records it
+    *recognizes* is the failure mode that matters most here: the sweep looks
+    like it worked and quietly protects nothing. `--strict` turns that into a
+    non-zero exit.
+
+    Records outside the adapter's vocabulary are counted separately: a
+    transcript made only of those (Claude writes `attachment`, `system`,
+    `ai-title`, `queue-operation` bookkeeping lines for a session that was
+    opened and abandoned) has nothing to replay and is not evidence of a
+    mismatch.
     """
 
     records_read: int = 0
@@ -63,17 +111,52 @@ class ParseStats:
     malformed_lines: int = 0
     skipped_records: int = 0
     errors: List[str] = field(default_factory=list)
+    #: Record shape -> how many records of that shape emitted nothing. A bare
+    #: count told a user their transcripts were silent but not *what* about
+    #: them did not match, which is untriageable without handing over personal
+    #: transcripts (issue #346). Keys are schema only -- a discriminator value
+    #: like `type=summary` and top-level field NAMES -- never field values.
+    skip_reasons: Dict[str, int] = field(default_factory=dict)
+    #: Records the adapter does not claim at all. Excluded from the silence
+    #: test, which otherwise reported every abandoned session as a mismatch.
+    unclaimed_records: int = 0
+
+    #: Bound on distinct shapes tracked per file; the rest fold into `other`.
+    MAX_SKIP_REASONS: ClassVar[int] = 12
+
+    def note_skip(self, reason: str, *, claimed: bool = True) -> None:
+        self.skipped_records += 1
+        if not claimed:
+            self.unclaimed_records += 1
+        if reason not in self.skip_reasons and len(self.skip_reasons) >= self.MAX_SKIP_REASONS:
+            reason = "other"
+        self.skip_reasons[reason] = self.skip_reasons.get(reason, 0) + 1
 
     def merge(self, other: "ParseStats") -> None:
         self.records_read += other.records_read
         self.payloads_emitted += other.payloads_emitted
         self.malformed_lines += other.malformed_lines
         self.skipped_records += other.skipped_records
+        self.unclaimed_records += other.unclaimed_records
         self.errors.extend(other.errors)
+        for reason, count in other.skip_reasons.items():
+            if reason not in self.skip_reasons and len(self.skip_reasons) >= self.MAX_SKIP_REASONS:
+                reason = "other"
+            self.skip_reasons[reason] = self.skip_reasons.get(reason, 0) + count
+
+    @property
+    def claimed_records(self) -> int:
+        """Records whose shape the adapter is supposed to understand."""
+        return max(0, self.records_read - self.unclaimed_records)
 
     @property
     def looks_silent(self) -> bool:
-        return self.records_read > 0 and self.payloads_emitted == 0
+        return self.claimed_records > 0 and self.payloads_emitted == 0
+
+    @property
+    def top_skip_reasons(self) -> List[Tuple[str, int]]:
+        """Skip shapes, most common first."""
+        return sorted(self.skip_reasons.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
 @runtime_checkable
@@ -181,6 +264,16 @@ class JsonlAdapter:
     ) -> Iterator[Dict[str, Any]]:  # pragma: no cover - overridden
         raise NotImplementedError
 
+    def handles(self, record: Dict[str, Any]) -> bool:
+        """Is this record one the adapter is *meant* to turn into a payload?
+
+        Only a record the adapter claims can evidence a format mismatch, so
+        this is what separates "the format changed under us" from "this
+        session never contained a tool call". Default True keeps the
+        conservative behaviour for adapters that do not override it.
+        """
+        return True
+
     def iter_records(self, session: DiscoveredSession, stats: ParseStats) -> Iterator[Dict[str, Any]]:
         """Stream decoded records, tolerating malformed lines.
 
@@ -224,7 +317,7 @@ class JsonlAdapter:
                 stats.errors.append(f"{session.path}: {type(exc).__name__}: {exc}")
                 continue
             if not emitted:
-                stats.skipped_records += 1
+                stats.note_skip(record_shape(record), claimed=self.handles(record))
                 continue
             for payload in emitted:
                 stats.payloads_emitted += 1

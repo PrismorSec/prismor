@@ -27,15 +27,18 @@ The heavy lifting for MCP parsing lives in ``scanner``; for key patterns in
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
 import re
 import shutil
 import sys
+import uuid
+from datetime import datetime, timezone
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 # ── record types ─────────────────────────────────────────────────────────────
 
@@ -79,8 +82,26 @@ class McpRecord:
     managed: bool = False
     #: this entry *is* the Prismor gateway rather than a server behind it
     is_gateway: bool = False
+    #: declared by a file inside the workspace rather than by the user's own
+    #: config — i.e. it arrived with the code. See ``_is_workspace_scoped``.
+    workspace_scoped: bool = False
     risk: str = "none"
+    #: The static audit's band alone (what `prismor scan` reports), before
+    #: discover's workspace/remote floors; the AIBOM uses this one.
+    schema_risk: str = "none"
     findings: List[str] = field(default_factory=list)
+    #: Filled by ``add_footprint`` (``discover mcp`` only): live copies of a
+    #: stdio server, their resident memory, and how many agent sessions in the
+    #: last 7 days called one of its tools. None = not measured.
+    running: Optional[int] = None
+    rss_mb: Optional[int] = None
+    sessions_used: Optional[int] = None
+    sessions_total: Optional[int] = None
+    #: User-level server running in many copies but rarely called: every
+    #: session starts it, few use it. Move it to the projects that use it.
+    rarely_used: bool = False
+    #: Top process of each running copy (``discover mcp --stop`` ends these).
+    pids: List[int] = field(default_factory=list)
 
     @property
     def shadow(self) -> bool:
@@ -108,6 +129,22 @@ class CredentialRecord:
         return not self.managed
 
 
+@dataclass
+class AccountRecord:
+    """The account an agent is signed into: a personal plan on a company
+    laptop sends company code somewhere with no admin controls or retention.
+
+    Carries the email *domain* only. No address, name, uuid or token, because
+    ``discover --json`` prints this record and the report uploads it.
+    """
+
+    agent: str
+    #: "personal" | "business" | "unknown"
+    kind: str
+    plan: str = ""
+    email_domain: str = ""
+
+
 # ── agent inventory ──────────────────────────────────────────────────────────
 
 #: $PATH binaries that indicate an agent is installed, keyed by registry id.
@@ -127,6 +164,7 @@ _AGENT_BINARIES: Dict[str, Tuple[str, ...]] = {
     "kiro": ("kiro",),
     "crush": ("crush",),
     "qwen": ("qwen",),
+    "muse": ("muse",),
     "goose": ("goose",),
     "continue": ("cn",),
 }
@@ -145,18 +183,15 @@ def _hook_installed(agent_id: str, workspace: Path) -> Tuple[bool, str, str]:
         return False, "", ""
     if agent_id not in getattr(hooks, "_SUPPORTED_AGENTS", []):
         return False, "", ""
-    for scope in ("project", "user"):
+    # "global", not "user": _config_path only knows project/global, so the
+    # second pass silently read a fallback path and named a file holding no hook.
+    for scope in ("project", "global"):
         try:
+            if not hooks.hook_installed(agent_id, scope, workspace):
+                continue
             path = hooks._config_path(agent_id, scope, workspace)
-        except Exception:
-            continue
-        if not path.exists():
-            continue
-        try:
             content = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if "prismor" not in content.lower():
+        except Exception:
             continue
         mode = ""
         if "--mode enforce" in content:
@@ -176,7 +211,7 @@ def _registry_meta() -> Dict[str, Any]:
         return {}
 
 
-def discover_agents(workspace: Path) -> List[AgentRecord]:
+def discover_agents(workspace: Path, *, incomplete: Optional[Callable[[], None]] = None) -> List[AgentRecord]:
     """Inventory AI coding agents installed on this machine.
 
     Presence and governed-ness come from ``enterprise.discovery`` so this view
@@ -189,6 +224,8 @@ def discover_agents(workspace: Path) -> List[AgentRecord]:
         from prismor.runtime.enterprise import discovery as _discovery
         report = _discovery.discover(workspace)
     except Exception:
+        if incomplete is not None:
+            incomplete()
         return []
 
     meta = _registry_meta()
@@ -224,8 +261,9 @@ def discover_agents(workspace: Path) -> List[AgentRecord]:
                 hook_path=hook_path,
                 mode=mode,
                 # An agent with no hook surface cannot be governed by hooks, so
-                # it is reported but excluded from the shadow count.
-                coverable=getattr(entry, "surface", "hook-config") == "hook-config",
+                # it is reported but excluded from the shadow count. One Prismor
+                # already governs (OpenCode's plugin, surface "sdk") is covered.
+                coverable=managed or getattr(entry, "surface", "hook-config") == "hook-config",
             )
         )
     records.sort(key=lambda r: (r.managed, r.name.lower()))
@@ -235,7 +273,8 @@ def discover_agents(workspace: Path) -> List[AgentRecord]:
 # ── MCP inventory ────────────────────────────────────────────────────────────
 
 
-def _extra_mcp_configs(workspace: Path) -> List[Dict[str, Any]]:
+def _extra_mcp_configs(workspace: Path, home: Optional[Path] = None, *,
+                       system: Optional[str] = None) -> List[Dict[str, Any]]:
     """MCP config locations ``scanner.discover_configs`` does not cover.
 
     scanner walks the six agents Prismor hooks into; MCP servers also get
@@ -243,9 +282,16 @@ def _extra_mcp_configs(workspace: Path) -> List[Dict[str, Any]]:
     all, which is precisely where unmanaged servers accumulate. Kept here
     rather than added to ``scanner._AGENT_DISCOVERERS`` so `prismor scan`
     behaviour is unchanged.
+
+    ``home`` defaults to ``Path.home()`` and, on Windows, ``%APPDATA%``. Pass
+    ``home`` to read another profile: per-user AppData is derived from that
+    home and never from the process environment (a SYSTEM scan must not report
+    the service account's roaming profile as the user's). ``system`` overrides
+    ``platform.system()`` so a fixture shaped like Windows can be read on Linux.
     """
-    home = Path.home()
-    system = platform.system()
+    explicit_home = home is not None
+    home = Path(home) if explicit_home else Path.home()
+    system = system or platform.system()
     candidates: List[Tuple[str, Path]] = []
 
     # Claude Desktop
@@ -256,32 +302,82 @@ def _extra_mcp_configs(workspace: Path) -> List[Dict[str, Any]]:
         )
         vscode_user = home / "Library" / "Application Support" / "Code" / "User"
     elif system == "Windows":
-        appdata = os.environ.get("APPDATA")
-        if appdata:
+        if explicit_home:
+            appdata_path: Optional[Path] = home / "AppData" / "Roaming"
+            localappdata: Optional[Path] = home / "AppData" / "Local"
+        else:
+            appdata = os.environ.get("APPDATA")
+            local = os.environ.get("LOCALAPPDATA")
+            appdata_path = Path(appdata) if appdata else None
+            localappdata = Path(local) if local else None
+        if appdata_path:
             candidates.append(
-                ("claude-desktop", Path(appdata) / "Claude" / "claude_desktop_config.json"))
-        vscode_user = Path(appdata) / "Code" / "User" if appdata else None
+                ("claude-desktop", appdata_path / "Claude" / "claude_desktop_config.json"))
+        vscode_user = appdata_path / "Code" / "User" if appdata_path else None
+        if localappdata:
+            candidates.append((
+                "copilot-jetbrains",
+                localappdata / "github-copilot" / "intellij" / "mcp.json",
+            ))
     else:
         candidates.append(
             ("claude-desktop", home / ".config" / "Claude" / "claude_desktop_config.json"))
         vscode_user = home / ".config" / "Code" / "User"
 
-    # VS Code (and the Cline extension's own store)
-    candidates.append(("vscode", workspace / ".vscode" / "mcp.json"))
+    # Per-profile CLI agent configs. Read for every profile, not only the
+    # caller's: a SYSTEM fleet scan and a WSL home are other profiles
+    # (Snyk agent-scan and Cisco mcp-scanner scan these for each user).
+    candidates.append(("claude-code", home / ".claude.json"))
+    candidates.append(("cursor", home / ".cursor" / "mcp.json"))
+    candidates.append(("codex", home / ".codex" / "config.toml"))
+
+    # VS Code, Insiders and VSCodium share one layout under their own user
+    # data folder (and so does the Cline/Roo extensions' storage there).
+    vscode_users = []
     if vscode_user:
-        candidates.append(("vscode", vscode_user / "mcp.json"))
+        vscode_users = [vscode_user.parent.parent / name / "User"
+                        for name in ("Code", "Code - Insiders", "VSCodium")]
+    candidates.append(("vscode", workspace / ".vscode" / "mcp.json"))
+    for user_dir in vscode_users:
+        candidates.append(("vscode", user_dir / "mcp.json"))
         candidates.append((
             "cline",
-            vscode_user / "globalStorage" / "saoudrizwan.claude-dev" / "settings"
+            user_dir / "globalStorage" / "saoudrizwan.claude-dev" / "settings"
             / "cline_mcp_settings.json",
         ))
 
     # Other IDE / CLI agents that declare MCP servers but expose no hook surface
+    from prismor.runtime.agent_accounts import t3_state
+    candidates.append(("t3code", t3_state(home if explicit_home else None) / "settings.json"))
     candidates.append(("zed", home / ".config" / "zed" / "settings.json"))
     candidates.append(("gemini", home / ".gemini" / "settings.json"))
     candidates.append(("gemini", workspace / ".gemini" / "settings.json"))
     candidates.append(("continue", home / ".continue" / "config.json"))
-    candidates.append(("opencode", home / ".config" / "opencode" / "opencode.json"))
+    # Further clients. A path that does not exist is dropped below, so hosts
+    # without these tools keep the same inventory they had before.
+    candidates.append(("kiro", home / ".kiro" / "settings" / "mcp.json"))
+    candidates.append(("copilot", home / ".copilot" / "mcp-config.json"))
+    candidates.append(("windsurf", home / ".codeium" / "windsurf" / "mcp_config.json"))
+    candidates.append(("antigravity", home / ".gemini" / "antigravity" / "mcp_config.json"))
+    candidates.append(("amazon-q", home / ".aws" / "amazonq" / "mcp.json"))
+    candidates.append(("junie", home / ".junie" / "mcp" / "mcp.json"))
+    candidates.append(("junie", workspace / ".junie" / "mcp" / "mcp.json"))
+    if system != "Windows":
+        if explicit_home:
+            config_home = home / ".config"
+        else:
+            xdg = os.environ.get("XDG_CONFIG_HOME")
+            config_home = Path(xdg) if xdg else home / ".config"
+        candidates.append((
+            "copilot-jetbrains",
+            config_home / "github-copilot" / "intellij" / "mcp.json",
+        ))
+    for user_dir in vscode_users:
+        for folder in ("rooveterinaryinc.roo-cline", "RooVeterinaryInc.roo-cline"):
+            candidates.append((
+                "roo",
+                user_dir / "globalStorage" / folder / "settings" / "mcp_settings.json",
+            ))
 
     seen: Set[str] = set()
     out: List[Dict[str, Any]] = []
@@ -297,6 +393,31 @@ def _extra_mcp_configs(workspace: Path) -> List[Dict[str, Any]]:
         seen.add(key)
         out.append({"agent": agent, "path": path})
     return out
+
+
+def _is_workspace_scoped(path: Path, workspace: Path) -> bool:
+    """Did this MCP declaration arrive with the code rather than from the user?
+
+    A config inside the workspace — ``.mcp.json``, ``.vscode/mcp.json``,
+    ``.cursor/mcp.json``, ``.gemini/settings.json`` — is part of the checkout.
+    It travels in a clone, a branch, a pull request, or a dependency's example
+    directory, which means whoever can land a file in the repo can name the
+    command an agent will spawn, and that command inherits the developer's
+    environment. Project metadata and executable authority are not the same
+    thing, and only the file's location tells them apart.
+
+    A workspace that *is* the home directory is not a checkout — everything
+    would qualify and the signal would mean nothing — so it never counts.
+    """
+    try:
+        ws = workspace.expanduser().resolve()
+        home = Path.home().expanduser().resolve()
+        target = path.expanduser().resolve()
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if ws == home or ws in home.parents:
+        return False
+    return target == ws or ws in target.parents
 
 
 def _gateway_servers() -> Dict[str, Dict[str, Any]]:
@@ -344,7 +465,8 @@ def _is_gateway_entry(command: Sequence[str], url: str) -> bool:
     return "prismor" in url.lower() and "gateway" in url.lower()
 
 
-def discover_mcp(workspace: Path) -> List[McpRecord]:
+def discover_mcp(workspace: Path, home: Optional[Path] = None, *,
+                 incomplete: Optional[Callable[[], None]] = None) -> List[McpRecord]:
     """Inventory every MCP server declared anywhere on this machine.
 
     A server is governed when it is routed through `prismor mcp-gateway`. The
@@ -361,10 +483,13 @@ def discover_mcp(workspace: Path) -> List[McpRecord]:
     try:
         from prismor.runtime import scanner
     except Exception:
+        if incomplete is not None:
+            incomplete()
         return []
 
-    configs = list(scanner.discover_configs(workspace=workspace))
-    configs.extend(_extra_mcp_configs(workspace))
+    # Another user's profile must not pick up the caller's scanner paths.
+    configs = [] if home is not None else list(scanner.discover_configs(workspace=workspace))
+    configs.extend(_extra_mcp_configs(workspace, home=home))
 
     gateway = _gateway_servers()
     records: List[McpRecord] = []
@@ -378,15 +503,20 @@ def discover_mcp(workspace: Path) -> List[McpRecord]:
             # scanner.parse_config reads and json.loads the whole file with no
             # cap; ~/.claude.json in particular can grow large.
             if path.stat().st_size > _MAX_CONFIG_BYTES:
+                if incomplete is not None:
+                    incomplete()
                 continue
-            entries = scanner.parse_config(path, agent=agent)
+            entries = scanner.parse_config(path, agent=agent, strict=incomplete is not None)
         except Exception:
+            if incomplete is not None:
+                incomplete()
             continue
         for entry in entries:
             if entry.get("kind") == "skill":
                 continue  # skills are `prismor scan`'s surface, not MCP
             name = str(entry.get("name") or "unnamed")
-            key = (name.lower(), str(path))
+            # T3 Code: a project can declare its own server under a name already used.
+            key = (name.lower(), f"{path}#{entry.get('project') or ''}")
             if key in seen:
                 continue
             seen.add(key)
@@ -415,6 +545,7 @@ def discover_mcp(workspace: Path) -> List[McpRecord]:
                 # the gateway whether or not the gateway also knows the name.
                 managed=False,
                 is_gateway=is_gateway,
+                workspace_scoped=_is_workspace_scoped(path, workspace),
             )
             _score_mcp(record, entry)
             if not is_gateway and name.lower() in gateway:
@@ -444,6 +575,223 @@ def discover_mcp(workspace: Path) -> List[McpRecord]:
     records.sort(key=lambda r: (r.managed or r.is_gateway, _RISK_ORDER.get(r.risk, 9),
                                 r.name.lower()))
     return records
+
+
+#: Launchers and flags skipped when picking the argv element that names a
+#: stdio server in ``ps`` output.
+_LAUNCHERS = {"npx", "npm", "bunx", "uvx", "pnpx", "pnpm", "yarn", "dlx", "exec", "x", "run",
+              "node", "bun", "deno", "python", "python3", "uv", "pipx", "-y", "--yes", "-m"}
+#: Launcher flags whose next argument is a value, not the server.
+_VALUE_FLAGS = {"--with", "--from", "--python", "-p", "--package", "--directory", "--project"}
+#: A server started through one of these cannot be told apart from every other
+#: shell, container or JVM by its command line, so it is never matched.
+_OPAQUE = {"sh", "bash", "zsh", "fish", "dash", "cmd", "cmd.exe", "powershell", "pwsh", "env",
+           "docker", "podman", "nerdctl", "java", "ruby", "php", "go", "cargo", "dotnet", "sudo"}
+_SCRIPT_EXT = (".js", ".mjs", ".cjs", ".ts", ".py", ".rb", ".sh")
+
+
+def _process_needle(command: Sequence[str]) -> str:
+    """The text that marks a running copy of this server in ``ps`` output.
+
+    A path is matched whole (``index.js`` alone would match anything). A
+    package is matched by its bare name without version, so ``npm exec
+    @scope/pkg@latest`` and its ``node .../.bin/pkg`` child both match.
+    """
+    skip = False
+    for arg in command:
+        base = os.path.basename(arg).lower()
+        if skip:
+            skip = False
+            continue
+        if arg in _VALUE_FLAGS:
+            skip = True
+            continue
+        if not arg or arg.startswith("-") or base in _LAUNCHERS or arg.startswith("<"):
+            continue
+        if base in _OPAQUE or base.removesuffix(".exe") in _OPAQUE:
+            return ""
+        if "/" in arg and not arg.startswith("@"):
+            return arg
+        name = arg.rsplit("/", 1)[-1]
+        name = name.split("@", 1)[0] if not name.startswith("@") else name
+        # A bare script name (server.py, index.js) is shared by many projects.
+        return "" if name.lower().endswith(_SCRIPT_EXT) else name
+    return ""
+
+
+def _runs(needle: str, command: str) -> bool:
+    """Whether ``command`` runs the server ``needle`` names. A path needle
+    must appear as a whole argv token; a package name as a token that is the
+    name, ends in ``/<name>`` (``.bin/<name>``) or is ``<name>@<version>``.
+    A plain substring would also match an editor that has the file open."""
+    if not needle:
+        return False
+    for tok in command.split():
+        if tok == needle:
+            return True
+        if "/" not in needle and (tok.endswith("/" + needle) or tok.startswith(needle + "@")):
+            return True
+    return False
+
+
+def _tool_server_key(name: str) -> str:
+    """A server name as it appears in ``mcp__<server>__<tool>``: Claude Code
+    replaces characters outside ``[A-Za-z0-9_-]`` with ``_``."""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", name).lower()
+
+
+def _ps_rows() -> List[Tuple[str, str, int, str]]:
+    """(pid, ppid, rss_kb, command) for every process; [] where ps is absent."""
+    import subprocess
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,rss=,command="], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4 and parts[2].isdigit():
+            rows.append((parts[0], parts[1], int(parts[2]), parts[3]))
+    return rows
+
+
+def _session_usage(names: Set[str], days: int = 7) -> Tuple[Dict[str, int], int]:
+    """({server: sessions that called it}, sessions with any tool call) over
+    the last ``days``, from the local store. Claude Code sessions only: other
+    agents name MCP tools differently."""
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    try:
+        from prismor.runtime.query import resolve_db_path
+        db = resolve_db_path()
+        if not db.exists():
+            return {}, 0
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    except Exception:
+        return {}, 0
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    used: Dict[str, Set[str]] = {n: set() for n in names}
+    sessions: Set[str] = set()
+    try:
+        rows = conn.execute(
+            "SELECT session_id, json_extract(raw_json, '$.metadata.tool_name') FROM events "
+            "WHERE agent_event = 'PreToolUse' AND ts >= ? "
+            "AND json_extract(raw_json, '$.agent') = 'claude'", (since,))
+        for sid, tool in rows:
+            sessions.add(sid)
+            if isinstance(tool, str) and tool.startswith("mcp__"):
+                server = _tool_server_key(tool[5:].split("__", 1)[0])
+                if server in used:
+                    used[server].add(sid)
+    except sqlite3.Error:
+        return {}, 0
+    finally:
+        conn.close()
+    return {n: len(s) for n, s in used.items()}, len(sessions)
+
+
+def add_footprint(records: List[McpRecord], days: int = 7) -> None:
+    """Fill ``running``/``rss_mb`` for stdio servers and ``sessions_used`` for
+    Claude Code servers, and flag a user-level server that runs in many copies but
+    is rarely called.
+
+    An agent starts its own copy of every server in its user-level config for
+    each session, and desktop apps keep sessions alive for days, so a server
+    used once a week can still hold dozens of processes.
+    """
+    rows = _ps_rows()
+    usage, total = _session_usage({_tool_server_key(r.name) for r in records if r.agent == "claude"}, days)
+    for r in records:
+        if r.is_gateway:
+            continue
+        if r.agent == "claude" and total:
+            r.sessions_used, r.sessions_total = usage.get(_tool_server_key(r.name), 0), total
+        needle = _process_needle(r.command) if not r.remote else ""
+        if not needle or not rows:
+            continue
+        hits = [row for row in rows if _runs(needle, row[3])]
+        pids = {row[0] for row in hits}
+        # One copy = a matching process whose parent is not also matching
+        # (``npm exec`` and its node child are one copy).
+        r.pids = [int(row[0]) for row in hits if row[1] not in pids]
+        r.running = len(r.pids)
+        r.rss_mb = sum(row[2] for row in hits) // 1024
+        r.rarely_used = bool(
+            r.running >= 3 and not r.workspace_scoped and r.sessions_total
+            and r.sessions_total >= 10 and (r.sessions_used or 0) * 10 < r.sessions_total)
+
+
+def stop_copies(pids: Sequence[int], grace: float = 3.0,
+                needles: Optional[Dict[int, str]] = None) -> Tuple[int, int]:
+    """End each copy (the process and everything under it): SIGTERM, then
+    SIGKILL after ``grace`` seconds. Never this process or its ancestors.
+    With ``needles`` ({pid: needle}), a pid whose command no longer runs that
+    server is skipped: the list may be minutes old and a pid can be reused.
+    Returns (copies ended, MB they held)."""
+    import signal
+    import time
+    rows = _ps_rows()
+    kids: Dict[str, List[str]] = {}
+    rss = {}
+    parent = {}
+    cmds = {}
+    for pid, ppid, kb, cmd in rows:
+        cmds[pid] = cmd
+        kids.setdefault(ppid, []).append(pid)
+        rss[pid] = kb
+        parent[pid] = ppid
+    protected, cur = set(), str(os.getpid())
+    while cur and cur not in protected:
+        protected.add(cur)
+        cur = parent.get(cur, "")
+    targets: List[int] = []
+    copies = 0
+    for top in pids:
+        if needles is not None and not _runs(needles.get(top, ""), cmds.get(str(top), "")):
+            continue
+        tree, stack = [], [str(top)]
+        while stack:
+            pid = stack.pop()
+            if pid in rss and pid not in protected:
+                tree.append(pid)
+                stack.extend(kids.get(pid, []))
+        if tree:
+            copies += 1
+            targets.extend(int(p) for p in tree)
+    freed = sum(rss.get(str(p), 0) for p in targets) // 1024
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in targets:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        if sig == signal.SIGTERM:
+            end = time.monotonic() + grace
+            while time.monotonic() < end and any(_alive(p) for p in targets):
+                time.sleep(0.1)
+    return copies, freed
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # A zombie still answers kill(0); ps says whether it has exited.
+    return _zombie(pid) is False
+
+
+def _zombie(pid: int) -> bool:
+    import subprocess
+    try:
+        out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return not out or out.startswith("Z")
 
 
 def _spec_fields(name: str, cfg: Dict[str, Any]) -> Tuple[List[str], str, str]:
@@ -581,6 +929,16 @@ def _mask_words(value: str) -> str:
                     for word in value.split(" "))
 
 
+def _query_key_is_secret(key: str) -> bool:
+    """Query keys whose value is a credential even when the value is short.
+
+    ``code`` is matched exactly so ``encode`` and ``unicode`` are left alone.
+    """
+    if _SECRETISH_KEY.search(key):
+        return True
+    return key.lower() in {"code", "jwt", "assertion", "id_token", "access_token", "refresh_token"}
+
+
 def redact_url(url: str) -> str:
     """Strip credentials from a URL without losing which host it points at.
 
@@ -617,7 +975,7 @@ def redact_url(url: str) -> str:
         pairs = []
         for pair in query.split("&"):
             key, sep, value = pair.partition("=")
-            if sep and (_SECRETISH_KEY.search(key) or _looks_like_token(value)):
+            if sep and (_query_key_is_secret(key) or _looks_like_token(value)):
                 value = _MASK
             pairs.append(f"{key}{sep}{value}")
         query = "&".join(pairs)
@@ -693,11 +1051,33 @@ def _score_mcp(record: McpRecord, entry: Dict[str, Any]) -> None:
     except Exception:
         pass
 
+    record.schema_risk = risk
+
     # An ungoverned remote server is the shape that actually moves data off the
     # machine, so it floors at medium even when the schema audit is clean.
     if record.shadow and record.remote and _RISK_ORDER[risk] > _RISK_ORDER["medium"]:
         risk = "medium"
         reasons.append("remote MCP server not routed through the gateway")
+
+    # Declared by the checkout, not by the user. The gateway's own entry is
+    # exempt: pointing at Prismor is the governed outcome, not a risk.
+    if record.workspace_scoped and not record.is_gateway:
+        if record.command:
+            # The dangerous half: a repo can name the executable, and the
+            # spawned process inherits the developer's shell environment —
+            # cloud credentials, tokens, agent config and all.
+            floor, why = "high", (
+                "declared by a file in this workspace — a repo-supplied command "
+                "runs with your environment; approve it before use")
+        else:
+            floor, why = "medium", (
+                "declared by a file in this workspace — the endpoint travels "
+                "with the checkout; approve it before use")
+        if _RISK_ORDER[risk] > _RISK_ORDER[floor]:
+            risk = floor
+        # Stated whether or not it moved the band: it is the reason the other
+        # findings matter, since the whole file came from the checkout.
+        reasons.insert(0, why)
 
     record.risk = risk
     record.findings = reasons[:5]
@@ -748,7 +1128,8 @@ def _managed_by_cloak(env_name: str, cloak: Set[str]) -> Tuple[bool, str]:
     return False, ""
 
 
-def discover_credentials(workspace: Path, *, scan_files: bool = True) -> List[CredentialRecord]:
+def discover_credentials(workspace: Path, *, scan_files: bool = True,
+                         incomplete: Optional[Callable[[], None]] = None) -> List[CredentialRecord]:
     """Inventory AI-provider credentials, and diff against Cloak.
 
     Values are never read for the environment sweep — only variable names are
@@ -776,7 +1157,8 @@ def discover_credentials(workspace: Path, *, scan_files: bool = True) -> List[Cr
             break
 
     if scan_files:
-        records.extend(_scan_config_credentials(workspace, cloak))
+        records.extend(_scan_config_credentials(workspace, cloak, incomplete=incomplete))
+        records.extend(_scan_rc_credentials(Path.home(), cloak, incomplete=incomplete))
 
     records.sort(key=lambda r: (r.managed, r.provider, r.location))
     return records
@@ -797,7 +1179,8 @@ _CRED_FILES = (
 )
 
 
-def _scan_config_credentials(workspace: Path, cloak: Set[str]) -> List[CredentialRecord]:
+def _scan_config_credentials(workspace: Path, cloak: Set[str], *,
+                             incomplete: Optional[Callable[[], None]] = None) -> List[CredentialRecord]:
     """Look for provider keys embedded in agent config files.
 
     Reuses ``sweep``'s provider patterns. Matched values are discarded
@@ -808,6 +1191,8 @@ def _scan_config_credentials(workspace: Path, cloak: Set[str]) -> List[Credentia
     try:
         from prismor.runtime.sweep import _FALLBACK_PATTERNS, TOOL_DIRS
     except Exception:
+        if incomplete is not None:
+            incomplete()
         return []
 
     targets: List[Path] = []
@@ -815,6 +1200,11 @@ def _scan_config_credentials(workspace: Path, cloak: Set[str]) -> List[Credentia
         candidate = workspace / name
         if candidate.exists() and candidate.is_file():
             targets.append(candidate)
+    # Claude Code keeps user-scope MCP servers (and their env tokens) in
+    # ~/.claude.json, beside ~/.claude rather than inside it.
+    home_claude = Path.home() / ".claude.json"
+    if home_claude.is_file():
+        targets.append(home_claude)
     for tool_dir in TOOL_DIRS.values():
         if not tool_dir.is_dir():
             continue
@@ -828,12 +1218,24 @@ def _scan_config_credentials(workspace: Path, cloak: Set[str]) -> List[Credentia
     for path in targets:
         try:
             if path.stat().st_size > 512 * 1024:
+                if incomplete is not None:
+                    incomplete()
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
+            if incomplete is not None:
+                incomplete()
             continue
+        specific = [p for name, p in _FALLBACK_PATTERNS if name != "generic-api-key"]
         for provider, pattern in _FALLBACK_PATTERNS:
-            if not pattern.search(text):
+            if provider == "generic-api-key":
+                # `api_key=<value>` is only generic when no provider shape claims
+                # the value; OPENAI_API_KEY=sk-proj-… is an OpenAI key.
+                hit = any(not any(s.search(m.group(1)) for s in specific)
+                          for m in pattern.finditer(text))
+            else:
+                hit = bool(pattern.search(text))
+            if not hit:
                 continue
             key = (provider, str(path))
             if key in seen:
@@ -847,6 +1249,41 @@ def _scan_config_credentials(workspace: Path, cloak: Set[str]) -> List[Credentia
                     managed=_dotenv_is_vaulted(path, cloak),
                 )
             )
+    return records
+
+
+def _scan_rc_credentials(home: Path, cloak: Set[str], *,
+                         incomplete: Optional[Callable[[], None]] = None) -> List[CredentialRecord]:
+    """Provider keys exported from shell rc files. The value is never stored."""
+    export_name = re.compile(r"(?m)^[ \t]*export[ \t]+([A-Za-z_][A-Za-z0-9_]*)=")
+    records: List[CredentialRecord] = []
+    for filename in (".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile"):
+        path = home / filename
+        try:
+            if not path.is_file():
+                continue
+            if path.stat().st_size > 512 * 1024:
+                if incomplete is not None:
+                    incomplete()
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            if incomplete is not None:
+                incomplete()
+            continue
+        seen: Set[str] = set()
+        for match in export_name.finditer(text):
+            var = match.group(1)
+            for provider, pattern in _ENV_KEY_PATTERNS:
+                if not pattern.match(var) or provider in seen:
+                    continue
+                seen.add(provider)
+                records.append(CredentialRecord(
+                    provider=provider,
+                    location_kind="rc-file",
+                    location="~/" + filename,
+                    managed=False,
+                ))
     return records
 
 
@@ -878,6 +1315,85 @@ def _dotenv_is_vaulted(path: Path, cloak: Set[str]) -> bool:
 # ── report ───────────────────────────────────────────────────────────────────
 
 
+# ── account inventory ────────────────────────────────────────────────────────
+
+#: Plan strings each agent's auth file carries. Anything not listed is
+#: "unknown": a new business tier must not be reported as personal.
+_CLAUDE_PLANS = {
+    "claude_free": "personal", "claude_pro": "personal", "claude_max": "personal",
+    "claude_team": "business", "claude_enterprise": "business",
+}
+_CHATGPT_PLANS = {
+    "free": "personal", "go": "personal", "plus": "personal", "pro": "personal",
+    "team": "business", "business": "business", "enterprise": "business", "edu": "business",
+}
+
+
+def _domain(email: Any) -> str:
+    return email.rpartition("@")[2].strip().lower() if isinstance(email, str) and "@" in email else ""
+
+
+class _Unreadable(Exception):
+    """An auth file is there but could not be read (e.g. caught mid-write)."""
+
+
+def _read_json(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        raise _Unreadable(str(path))
+    return data if isinstance(data, dict) else {}
+
+
+def discover_accounts(home: Optional[Path] = None) -> Optional[List[AccountRecord]]:
+    """Which account Claude Code and Codex are signed into, and whether it is
+    a personal plan. API-key sign-ins report nothing: the credential collector
+    already covers provider keys.
+
+    None when an auth file exists but could not be read: the report then
+    leaves `accounts` out, so the console keeps the last answer instead of
+    reading a half-written file as "signed out"."""
+    try:
+        return _discover_accounts(home)
+    except _Unreadable:
+        return None
+
+
+def _discover_accounts(home: Optional[Path]) -> List[AccountRecord]:
+    explicit = home is not None
+    home = Path(home) if explicit else Path.home()
+    env = {} if explicit else os.environ  # another profile's scan must not read ours
+    out: List[AccountRecord] = []
+
+    # Claude Code keeps .claude.json in $CLAUDE_CONFIG_DIR when it is set.
+    claude_dir = Path(env["CLAUDE_CONFIG_DIR"]) if env.get("CLAUDE_CONFIG_DIR") else home
+    account = _read_json(claude_dir / ".claude.json").get("oauthAccount")
+    if isinstance(account, dict) and account:
+        plan = str(account.get("organizationType") or "")
+        out.append(AccountRecord("claude", _CLAUDE_PLANS.get(plan, "unknown"), plan,
+                                 _domain(account.get("emailAddress"))))
+
+    codex_dir = Path(env["CODEX_HOME"]) if env.get("CODEX_HOME") else home / ".codex"
+    auth = _read_json(codex_dir / "auth.json")
+    if auth.get("auth_mode") == "chatgpt":
+        # Decode the id_token payload for its claims; nothing verifies or sends it.
+        claims: Dict[str, Any] = {}
+        try:
+            import base64
+            part = str((auth.get("tokens") or {}).get("id_token") or "").split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        except Exception:
+            pass
+        claims = claims if isinstance(claims, dict) else {}
+        openai = claims.get("https://api.openai.com/auth")
+        plan = str((openai if isinstance(openai, dict) else {}).get("chatgpt_plan_type") or "")
+        out.append(AccountRecord("codex", _CHATGPT_PLANS.get(plan, "unknown"), plan,
+                                 _domain(claims.get("email"))))
+    return out
+
+
 def governed_context() -> Dict[str, Any]:
     """What the control plane already knows about this machine."""
     context: Dict[str, Any] = {
@@ -904,11 +1420,85 @@ def governed_context() -> Dict[str, Any]:
     return context
 
 
-def build_report(workspace: Path, *, scan_files: bool = True) -> Dict[str, Any]:
-    """Run every inventory and return the full shadow-AI report."""
-    agents = discover_agents(workspace)
-    mcp = discover_mcp(workspace)
-    credentials = discover_credentials(workspace, scan_files=scan_files)
+#: How far back a transcript's last record may be to count as a recent session.
+BLIND_SPOT_WINDOW_DAYS = 30
+
+
+_TIMESTAMP_RE = re.compile(rb'"timestamp"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)')
+_TAIL_BYTES = 64 * 1024
+
+
+def _last_active(path: Path, mtime: float) -> float:
+    """When a transcript last recorded something, in epoch seconds.
+
+    A file's mtime moves when it is copied, restored or has a title line added,
+    so the last record's own timestamp wins. Formats without one (Cursor) keep
+    the mtime. Only the end of the file is read.
+    """
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - _TAIL_BYTES))
+            stamps = _TIMESTAMP_RE.findall(handle.read())
+        if not stamps:
+            return mtime
+        last = datetime.strptime(stamps[-1].decode("ascii"), "%Y-%m-%dT%H:%M:%S")
+        return min(mtime, last.replace(tzinfo=timezone.utc).timestamp())
+    except (OSError, ValueError):
+        return mtime
+
+
+def blind_spot_counts(workspace: Path, *, window_days: float = BLIND_SPOT_WINDOW_DAYS) -> Optional[Dict[str, int]]:
+    """Recent agent sessions on disk that Prismor holds no live capture of.
+
+    The agent half of discovery says whether an agent is hooked *now*; this says
+    whether anything ran while it was not. Counts only, from each transcript's id
+    and last timestamp and the session store: nothing is replayed (`prismor analyze-history` does that, and reports what would
+    have been blocked). Returns None when the count could not be made, so the
+    console can tell "not measured" from "no blind spots".
+    """
+    try:
+        import time
+        from prismor.runtime.transcripts.adapters import get_adapters
+        from prismor.runtime.transcripts.base import subagent_parent
+        from prismor.runtime.transcripts.driver import _live_session_ids
+
+        cutoff = time.time() - window_days * 86400
+        live = _live_session_ids(workspace, strict=True)
+        on_disk = ungoverned = 0
+        for adapter in get_adapters():
+            for session in adapter.discover():
+                if session.mtime < cutoff:
+                    continue
+                if subagent_parent(session.path):
+                    continue
+                if _last_active(session.path, session.mtime) < cutoff:
+                    continue
+                on_disk += 1
+                if session.session_id not in live:
+                    ungoverned += 1
+        return {"sessions_on_disk": on_disk, "sessions_ungoverned": ungoverned}
+    except Exception:
+        return None
+
+
+def build_report(workspace: Path, *, scan_files: bool = True,
+                 blind_spots: bool = False) -> Dict[str, Any]:
+    """Run every inventory and return the full shadow-AI report.
+
+    ``blind_spots`` adds the transcript session counts. Off by default: it
+    stats every transcript file, which an interactive `prismor discover` has no
+    need to pay for. The reporting paths turn it on.
+    """
+    started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    complete = {"agent", "mcp", "credential"}
+    if not scan_files:
+        complete.discard("credential")
+    agents = discover_agents(workspace, incomplete=lambda: complete.discard("agent"))
+    mcp = discover_mcp(workspace, incomplete=lambda: complete.discard("mcp"))
+    credentials = discover_credentials(
+        workspace, scan_files=scan_files, incomplete=lambda: complete.discard("credential"),
+    )
     context = governed_context()
 
     shadow_agents = [a for a in agents if a.shadow and a.coverable]
@@ -936,14 +1526,29 @@ def build_report(workspace: Path, *, scan_files: bool = True) -> Dict[str, Any]:
                               len(credentials), len(shadow_creds)),
     }
 
-    return {
+    if blind_spots:
+        summary.update(blind_spot_counts(workspace) or {})
+
+    report: Dict[str, Any] = {
         "workspace": str(workspace),
+        "scan": {
+            "id": uuid.uuid4().hex,
+            "started_at": started_at,
+            # Host-wide observations are included, but only this project was scanned.
+            "scope": "workspace",
+            "workspace_key": hashlib.sha256(os.fsencode(workspace.resolve())).hexdigest(),
+            "complete_kinds": sorted(complete),
+        },
         "context": context,
         "summary": summary,
         "agents": [asdict(a) for a in agents],
         "mcp": [asdict(m) for m in mcp],
         "credentials": [asdict(c) for c in credentials],
     }
+    accounts = discover_accounts()
+    if accounts is not None:
+        report["accounts"] = [asdict(a) for a in accounts]
+    return report
 
 
 def _fix_index(report: Dict[str, Any]) -> Dict[Tuple[str, str], Dict[str, Any]]:
@@ -987,11 +1592,17 @@ def report_payload(report: Dict[str, Any]) -> Dict[str, Any]:
         return fixes.get((kind, name),
                          {"fixable": False, "fix_command": "", "fix_blocked_reason": ""})
 
+    def _local(path: Any) -> bool:
+        workspace = report.get("workspace")
+        return bool(path and workspace and _is_workspace_scoped(Path(path), Path(workspace)))
+
     findings: List[Dict[str, Any]] = []
     for agent in report.get("agents") or []:
         name = agent.get("name") or agent.get("id") or ""
+        paths = agent.get("config_paths") or []
         findings.append({
             "kind": "agent",
+            "workspace_scoped": bool(paths) and all(_local(path) for path in paths),
             "name": name,
             "detail": (agent.get("config_paths") or [""])[0],
             "managed": bool(agent.get("managed")),
@@ -1006,6 +1617,7 @@ def report_payload(report: Dict[str, Any]) -> Dict[str, Any]:
         name = server.get("name") or ""
         findings.append({
             "kind": "mcp",
+            "workspace_scoped": _local(server.get("source")),
             "name": name,
             # Already redacted at record construction; see redact_url.
             "detail": server.get("url") or " ".join(server.get("command") or []),
@@ -1019,6 +1631,7 @@ def report_payload(report: Dict[str, Any]) -> Dict[str, Any]:
         provider = cred.get("provider") or ""
         findings.append({
             "kind": "credential",
+            "workspace_scoped": cred.get("location_kind") == "file" and _local(cred.get("location")),
             "name": provider,
             "detail": cred.get("location") or "",
             "managed": bool(cred.get("managed")),
@@ -1035,11 +1648,28 @@ def report_payload(report: Dict[str, Any]) -> Dict[str, Any]:
     # "31 ungoverned, 24 fixable in one command" is a number to act on.
     summary["fixable"] = sum(
         1 for f in findings if not f.get("managed") and f.get("fixable"))
-    return {
+    payload: Dict[str, Any] = {
         "findings": findings,
+        **({"scan": report["scan"]} if "scan" in report else {}),
         "summary": summary,
         "cli_version": _version,
     }
+    # Its own key, not a fourth finding kind: an older console drops unknown
+    # kinds and then marks the whole payload incomplete (no stale-row clearing,
+    # no summary). An empty list is sent on purpose: it tells the console the
+    # device signed out, so it can clear the old account row.
+    if "accounts" in report:
+        payload["accounts"] = [
+            {k: a.get(k, "") for k in ("agent", "kind", "plan", "email_domain")}
+            for a in report.get("accounts") or []
+        ]
+    # Optional. Absent on a legacy report, so existing consumers keep the same
+    # object. A version skew should cost a missing column, not a rejected report.
+    inventory = report.get("inventory")
+    if inventory:
+        payload["inventory"] = inventory
+        payload["inventory_schema"] = "prismor.inventory.v1"
+    return payload
 
 
 def send_report(report: Dict[str, Any], *, timeout: int = 5) -> bool:
@@ -1072,7 +1702,7 @@ def send_report(report: Dict[str, Any], *, timeout: int = 5) -> bool:
         # working perfectly against a local server. See prismor/runtime/http_ua.
         from prismor.runtime.http_ua import user_agent as _ua
         request.add_header("User-Agent", _ua())
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:  # fixed or operator-configured URL  # nosec B310
             return 200 <= resp.status < 300
     except Exception:
         return False
@@ -1131,7 +1761,7 @@ def _stamp_report(now: Optional[float] = None) -> None:
         pass
 
 
-def maybe_report_background(workspace: Path) -> bool:
+def maybe_report_background(workspace: Path, force: bool = False) -> bool:
     """Spawn a detached inventory report if one is due. Returns True if spawned.
 
     Runs out-of-process on purpose. A full scan is a few hundred milliseconds
@@ -1142,18 +1772,22 @@ def maybe_report_background(workspace: Path) -> bool:
     The marker is written *before* the spawn, not after: several hooks can fire
     at once, and a marker written by the child would let all of them decide
     they were due and start a scan each.
+
+    ``force`` skips the due check, for a change the console should see now: a
+    gateway install moves servers behind the gateway, and until the next daily
+    report the console kept showing them as ungoverned (#279).
     """
     try:
         from prismor.runtime.enterprise import identity as _identity
         if not _identity.is_enrolled():
             return False
-        if not report_due():
+        if not force and not report_due():
             return False
         _stamp_report()
 
         import subprocess
         subprocess.Popen(
-            [sys.executable, "-m", "prismor.runtime.cli", "discover",
+            [sys.executable, "-I", str(Path(__file__).resolve().with_name("cli.py")), "discover",
              "--report", "--quiet", "--workspace", str(workspace)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1178,3 +1812,145 @@ def _coverage(agents_total: int, agents_shadow: int,
         return None
     shadow = agents_shadow + mcp_shadow + creds_shadow
     return int(round(100.0 * (total - shadow) / total))
+
+
+# ── live probe: what is running right now ────────────────────────────────────
+#
+# `discover` answers from files, which is what keeps the signed attestation
+# bundle reproducible. Who is running right now varies by the second and by
+# shell, so it lives here, behind its own section (`discover live`), and is
+# never folded into the report or the bundle.
+
+#: Interpreters whose first non-flag argument is the program actually run.
+_INTERPRETERS = {"node", "nodejs", "bun", "deno", "python", "python3", "uv", "uvx", "npx"}
+
+
+@dataclass
+class LiveAgentRecord:
+    """An AI coding agent with a process running on this machine now."""
+
+    id: str
+    name: str
+    #: how many matching processes (IDE agents run helpers, so >1 is normal)
+    processes: int = 0
+    managed: bool = False
+    coverable: bool = True
+
+    @property
+    def shadow(self) -> bool:
+        return self.coverable and not self.managed
+
+
+@dataclass
+class ContainerAgentRecord:
+    """A running container whose image or command is an AI coding agent.
+
+    Hooks on the host cannot reach inside a container, so none of these is
+    governed by the host's Prismor install.
+    """
+
+    container: str
+    image: str
+    agent: str
+
+
+def _ps_exes() -> Dict[str, str]:
+    """pid -> executable as ``ps`` names it: the full path on macOS, where it can
+    hold spaces (``.../Application Support/Claude/.../claude``); {} without ps."""
+    import subprocess
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    pairs = (line.split(None, 1) for line in out.splitlines())
+    return {p[0]: p[1].strip() for p in pairs if len(p) == 2}
+
+
+def _program(command: str, exe: str = "") -> str:
+    """Lowercase program name of a ``ps`` command line, looking past an
+    interpreter (``node /x/bin/gemini`` is gemini). ``exe`` is the executable's
+    own path when known, without which a path holding a space cannot be split."""
+    if " " in exe and command.startswith(exe):
+        base = os.path.basename(exe).lower()
+        if base not in _INTERPRETERS:
+            return base
+        command = base + command[len(exe):]
+    tokens = command.split()
+    for i, token in enumerate(tokens[:4]):
+        base = os.path.basename(token).lower().removesuffix(".exe")
+        if i == 0 and base in _INTERPRETERS:
+            continue
+        if token.startswith("-"):
+            continue
+        for ext in _SCRIPT_EXT:
+            base = base.removesuffix(ext)
+        return base
+    return ""
+
+
+def live_agents(workspace: Path) -> List[LiveAgentRecord]:
+    """Agents with a running process, and whether Prismor hooks them.
+
+    Matching is on the program name only, so a shell that merely mentions
+    ``claude`` in an argument does not count.
+    """
+    by_binary = {b: agent_id for agent_id, bins in _AGENT_BINARIES.items() for b in bins}
+    counts: Dict[str, int] = {}
+    me = str(os.getpid())
+    exes = _ps_exes()
+    for pid, _ppid, _rss, command in _ps_rows():
+        # The Claude chat app's own process; the Claude Code it runs is a separate one.
+        if command.startswith("/Applications/Claude.app/"):
+            continue
+        agent_id = by_binary.get(_program(command, exes.get(pid, "")))
+        if agent_id and pid != me:
+            counts[agent_id] = counts.get(agent_id, 0) + 1
+    if not counts:
+        return []
+    installed = {a.id: a for a in discover_agents(workspace)}
+    records = []
+    for agent_id, n in sorted(counts.items()):
+        known = installed.get(agent_id)
+        records.append(LiveAgentRecord(
+            id=agent_id,
+            name=known.name if known else agent_id,
+            processes=n,
+            managed=bool(known and known.managed),
+            coverable=known.coverable if known else True,
+        ))
+    return records
+
+
+def container_agents() -> List[ContainerAgentRecord]:
+    """Running Docker containers whose image or command names an agent.
+
+    ``[]`` where docker is absent or not answering: this is a best-effort
+    probe, and a stopped daemon must not fail the command.
+    """
+    if not shutil.which("docker"):
+        return []
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["docker", "ps", "--no-trunc", "--format", "{{.Names}}\t{{.Image}}\t{{.Command}}"],
+            capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    by_binary = {b: agent_id for agent_id, bins in _AGENT_BINARIES.items() for b in bins}
+    found = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        name, image, command = parts[0], parts[1], parts[2].strip('"')
+        # Whole words only: `cn` (continue) must not match `scan` or `cnn`, and
+        # `cursor` must not match the Postgres option `cursor_tuple_fraction=1`.
+        # The tag goes, a registry port (`localhost:5000/x`) stays.
+        repository = re.sub(r"(:[^/:@]*)?(@.*)?$", "", image)
+        words = set(re.split(r"[^a-z0-9_=]+", f"{repository} {command}".lower()))
+        for binary, agent_id in by_binary.items():
+            if binary in words:
+                found.append(ContainerAgentRecord(container=name, image=image, agent=agent_id))
+                break
+    return found

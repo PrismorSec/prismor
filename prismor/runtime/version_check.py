@@ -49,7 +49,7 @@ def fetch_latest(timeout: float = _TIMEOUT) -> Optional[str]:
     import urllib.request
 
     try:
-        with urllib.request.urlopen(
+        with urllib.request.urlopen(  # fixed or operator-configured URL  # nosec B310
             f"https://pypi.org/pypi/{_PACKAGE}/json", timeout=timeout
         ) as resp:
             return json.loads(resp.read())["info"]["version"]
@@ -87,3 +87,14 @@ def latest_known_version() -> Optional[str]:
         "latest_version": latest or cache.get("latest_version"),
     })
     return latest or cache.get("latest_version")
+
+
+def notice_due(latest: str) -> bool:
+    """True at most once per ``_CHECK_INTERVAL`` for the same version, and
+    records the showing; a newer release is shown at once."""
+    cache = _read_cache()
+    if cache.get("notified_version") == latest and time.time() - cache.get("notified_at", 0) < _CHECK_INTERVAL:
+        return False
+    cache.update(notified_version=latest, notified_at=time.time())
+    _write_cache(cache)
+    return True

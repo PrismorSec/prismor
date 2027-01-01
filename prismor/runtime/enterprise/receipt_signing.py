@@ -117,6 +117,8 @@ def _load_or_create_key() -> Any:
             tmp.chmod(0o600)
         except (PermissionError, OSError):
             pass
+        from prismor.runtime.winutil import restrict_to_current_user
+        restrict_to_current_user(tmp)  # Windows: chmod does not drop inherited ACLs
         tmp.replace(path)
         _CACHED_KEY = key
         return key
@@ -179,8 +181,10 @@ def signed_identity(record: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def signing_payload(record: Dict[str, Any]) -> Dict[str, Any]:
-    """The exact object that gets signed. Server reconstructs this from its
-    stored columns and verifies against the pinned pubkey."""
+    """The exact object that gets signed. The server rebuilds it from the raw
+    upload at ingest (its stored columns lose ``ts`` precision and cap the
+    identity strings), verifies it against the pinned pubkey, and keeps the
+    canonical bytes so the signature can be re-checked later."""
     return {
         "hash": record.get("hash"),
         "ts": record.get("ts"),
@@ -191,7 +195,7 @@ def signing_payload(record: Dict[str, Any]) -> Dict[str, Any]:
 def canonical(payload: Dict[str, Any]) -> bytes:
     return json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    ).encode("utf-8", "backslashreplace")  # see audit_trail._canonical
 
 
 def sign_record(record: Dict[str, Any]) -> Dict[str, Any]:

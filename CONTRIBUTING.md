@@ -2,7 +2,7 @@
 
 Thanks for wanting to contribute. Prismor is a security package for AI coding agents, so a change here can affect what gets blocked, what gets logged, and what leaks. This document tells you how to make a change that gets merged quickly.
 
-Read [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) first. It applies everywhere this project operates.
+Read [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) first. It applies everywhere this project operates. For roles, approvals, and how decisions get made, see [`GOVERNANCE.md`](./GOVERNANCE.md).
 
 ---
 
@@ -63,7 +63,6 @@ Some parts of this repo are security-critical or machine-generated. Changes ther
 **Handle with care:**
 
 - [`prismor/runtime/cloaking/`](./prismor/runtime/cloaking/) — the secret-prevention layer. Never print, log, serialize, or narrate a real secret value. Use the `@@SECRET:<name>@@` placeholder form in code, tests, examples, and prose. Hook scripts are pure bash + `jq`; keep Python out of the hot path. Read [the cloaking README](./prismor/runtime/cloaking/README.md) before touching it.
-- [`prismor/runtime/policies.py`](./prismor/runtime/policies.py) — legacy hardcoded patterns, kept only for backward compatibility with tests. Do not add to it.
 - Security guidance in markdown is **product logic**, not documentation. `SKILL.md`, `AGENTS.md`, and `docs/` are consumed by agents. Keep them consistent with runtime behavior.
 
 **Never:**
@@ -92,6 +91,18 @@ brew install jq          # macOS
 sudo apt-get install jq  # Debian/Ubuntu
 ```
 
+### Agent hooks in this checkout (opt-in)
+
+The repo commits hook configs for Claude Code, Codex, Cursor and Copilot (`.claude/settings.json`, `.codex/hooks.json`, `.cursor/hooks.json`, `.github/hooks/prismor.json`). They do nothing unless you set `PRISMOR_DOGFOOD=1`. With it set, every prompt and most tool calls run `scripts/dev-hook.py`, which imports Prismor **from this working tree** and screens the session in observe mode. That is how maintainers dogfood unreleased changes.
+
+If you turn it on, know what it does:
+
+- **It runs whatever code is checked out.** Switch to someone else's branch and the next hook runs that branch's Python with your permissions. Review outside pull requests with `PRISMOR_DOGFOOD` unset, and remember a PR can change the hook configs themselves, so read changes to those files and to `scripts/dev-hook.*` before checking a branch out in an agent session. A disposable environment is safer still.
+- **It writes outside the checkout.** State goes to `~/.prismor` (or `PRISMOR_HOME`), and on macOS and Linux it may start a background helper that exits after 30 idle minutes (`PRISMOR_HOOKD=0` turns that off).
+- **It needs a python that can `import yaml`.** Point at one with `PRISMOR_DEV_PYTHON=/path/to/python`. If none is found, prompts go through with a warning, and tool calls are blocked so you notice.
+
+To turn it on, export `PRISMOR_DOGFOOD=1` in the shell you launch the agent from.
+
 ## Testing
 
 Run the smallest relevant check while iterating, then the full gate before you open the PR.
@@ -102,6 +113,16 @@ bash scripts/run_security_tests.sh
 
 # Full test suite
 python3 -m pytest tests/ -q
+
+# Lint + SAST — same gates CI runs
+python3 -m pip install ruff bandit
+ruff check --select E9,F63,F7,F82 .
+bandit -r prismor adapters -ll -q
+
+# Type check (advisory, not a CI gate; scope lives in [tool.pyright] in pyproject.toml)
+python3 -m pip install pyright
+pyright                          # full: ~10s on a laptop
+pyright prismor/runtime/proxy.py # one file: ~1s
 
 # If you changed a policy rule
 prismor policy validate prismor/runtime/default_policy.yaml
@@ -127,8 +148,9 @@ Every push and PR runs:
 |---|---|
 | `oss-guard.yml` | No signing keys, secrets, or premium feed content in the public repo |
 | `security-regression.yml` | Cloaking + policy suite, and integration registry consistency |
+| `static-analysis.yml` | `ruff` (syntax errors, undefined names) and `bandit` SAST (medium severity and up) |
 
-Both must pass. If `oss-guard` fails, stop and check what you committed before pushing again.
+All must pass. A `bandit` finding is fixed, not suppressed; `# nosec` is only for a deliberate case, with the reason on the same line. If `oss-guard` fails, stop and check what you committed before pushing again.
 
 ---
 
@@ -151,7 +173,7 @@ That structure exists because it front-loads the two things a reviewer needs: *d
 ## Reporting bugs and security issues
 
 - **Regular bugs and feature ideas** — open a GitHub issue. Include what you ran, what you expected, and what happened.
-- **Security vulnerabilities in Prismor itself** — do not open a public issue. Report privately via GitHub's security advisory tab on the repository.
+- **Security vulnerabilities in Prismor itself** — do not open a public issue. See [`SECURITY.md`](./SECURITY.md) for how to report privately and what response times to expect.
 - **Code of Conduct concerns** — contact@prismor.dev.
 
 ## License
