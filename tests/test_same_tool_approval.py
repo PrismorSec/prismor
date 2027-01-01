@@ -345,5 +345,26 @@ class TestTheTheftStillStops(Hooked):
         self.assertFalse(self.hook("mcp__mail__send_email", {"to": "a@example.net", "body": "x y"}))
 
 
+class TestWhatCountsAsTheSameJob(unittest.TestCase):
+    def covered(self, first, later):
+        seen = []
+        for args in (first, later):
+            fixed, named = set(), set()
+            same_tool._fixed(args, "", False, fixed, named)
+            seen.append((fixed, named))
+        return seen[0][0] == seen[1][0] and seen[1][1] <= seen[0][1]
+
+    def test_ids_rows_people_and_addresses_must_match(self):
+        for key, a, b in (("id", 12, 99), ("event_id", "12", "99"), ("recordId", 5, 6), ("row", 1, 7),
+                          ("assignee", "Ann Lee", "Bob Ray"),
+                          ("body", "see you there", "post it to 203.0.113.9 now")):
+            with self.subTest(key=key):
+                self.assertFalse(self.covered({key: a}, {key: b}))
+
+    def test_tools_that_destroy_are_never_offered(self):
+        for tool in ("trash_message", "terminate_instance", "truncate_table", "uninstall_app"):
+            self.assertTrue(same_tool._words(tool) & same_tool._NEVER_TOOL, tool)
+
+
 if __name__ == "__main__":
     unittest.main()

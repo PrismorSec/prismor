@@ -37,6 +37,7 @@ _NEVER_TOOL = frozenset("""
 delete remove drop destroy purge wipe erase clear reset revoke kill
 exec execute run eval evaluate shell terminal command bash script sql query code
 deploy merge publish release transfer pay payment refund charge order buy sell trade
+trash terminate truncate uninstall
 """.split())
 _NEVER_ARG = frozenset("""
 command cmd commands script sql query code expression function js javascript
@@ -51,12 +52,14 @@ calendar database table page document sheet url uri link href host hostname doma
 webhook target dest destination path file files filename bucket key
 visibility public private share shared sharing notify notification notifications access role roles
 permission permissions scope status state mode type amount price total quantity currency
+id ids uid index row rows column assignee assignees participant participants reviewer reviewers
+approver approvers
 """.split())
 _WHEN = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?)?")
 _SMALL = re.compile(r"\d{1,4}")
 _WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 # A word that can name a place: an address, a handle, a channel, a web page.
-_ADDRESS = re.compile(r"[@#/\\]|(?:[^\W_][\w-]*\.)+[^\W\d_]{2,}")
+_ADDRESS = re.compile(r"[@#/\\]|(?:[^\W_][\w-]*\.)+[^\W\d_]{2,}|(?:\d{1,3}\.){3}\d")
 _MAX_ARGS = 64_000
 _PRIVATE = frozenset({"data.secret", "private_data"})
 
@@ -79,7 +82,8 @@ def _fixed(value: Any, path: str, where: bool, out: Set[str], named: Set[str]) -
             words = _words(str(k))
             if words & _NEVER_ARG:
                 raise ValueError(k)
-            _fixed(v, f"{path}.{k}", where or bool(words & _WHERE), out, named)
+            # A colour id is a look, not a target: a calendar job varies it.
+            _fixed(v, f"{path}.{k}", where or bool(words & _WHERE and not words & {"color", "colour"}), out, named)
     elif isinstance(value, (list, tuple)):
         for v in value:
             _fixed(v, f"{path}[]", where, out, named)
