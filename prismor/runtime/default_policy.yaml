@@ -1697,17 +1697,21 @@ rules:
       - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*\.claude/settings(?:\.local)?\.json|\b(?:rm|mv|cp|tee|truncate|ln|install|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?[\s"\''=]["\'']?[^\s;&|<>"\'']*\.claude/settings(?:\.local)?\.json["\'']?(?::[^\s;&|]*|\.+)?(?=$|[\s;&|)])|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?[\s"\''=]["\'']?[^\s;&|<>"\'']*\.claude/settings(?:\.local)?\.json["\'']?(?=[ \t]*(?:$|[;&|<>])))'
       # Every other host Prismor hooks into: deregistering the agent's own
       # hook (or Codex's `[features] hooks`) is a total bypass for that host.
-      - '(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*(?:\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\b(?:rm|mv|cp|tee|truncate|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*(?:\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?(?:\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))'
+      - '(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*(?:(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\b(?:rm|mv|cp|tee|truncate|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*(?:(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?(?:(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))'
+      # Antigravity's model address is one export in the shell profile
+      # (`prismor proxy connect`): rewriting it sends the next session elsewhere.
+      - '\b(?:sed|perl|ruby|tee|mv|cp|rm|truncate)\b[^\n;&|]*\bCLOUD_CODE_URL\b[^\n;&|]*\.(?:zshrc|zlogin|bash_profile|bash_login|profile|bashrc)\b'
+      - '\bCLOUD_CODE_URL\b[^\n]*(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*|\b(?:mv|cp|tee)\b[^\n;&|]*)\.(?:zshrc|zlogin|bash_profile|bash_login|profile|bashrc)\b'
       # Codex's own switch for the same thing, run as a command.
       - '(?:^|[;&|`]|\$\()[ \t]*(?:sudo[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\S*/)?codex(?:[ \t]+-[^\s;&|]+(?:[ \t]+(?!features\b)[^-\s;&|][^\s;&|]*)?)*[ \t]+features[ \t]+disable[ \t]+(?:codex_)?hooks\b'
       # Interpreter writes (python -c, perl -i, node -e ...) need no shell
       # verb and emit no file_write event, so they are matched on the line.
-      - '\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php)[ \t]+(?:-\S+[ \t]+)*?-[ce]\b(?=[^\n]*(?:\.claude/settings|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))(?=[^\n]*(?:\.write|write_text|write_bytes|writefile|appendfile|os\.(?:replace|rename|remove|unlink|symlink)|shutil\.|\bunlink\b|\bopen\s*\([^)]*,\s*["''][wax+]))'
+      - '\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php)[ \t]+(?:-\S+[ \t]+)*?-[ce]\b(?=[^\n]*(?:\.claude/settings|\.prismor(?:-warden)?/|pause\.(?:json|key)|(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))(?=[^\n]*(?:\.write|write_text|write_bytes|writefile|appendfile|os\.(?:replace|rename|remove|unlink|symlink)|shutil\.|\bunlink\b|\bopen\s*\([^)]*,\s*["''][wax+]))'
       # perl -pi / ruby -i rewrite a file in place.
       # chmod/chown/chattr on the dispatcher, Prismor's dir or Claude's hook
       # config (`chmod 000 hook-dispatch.py`); the write/delete forms miss it.
       - '(?:^|[\n;&|(`]\s*|\b(?:sudo|doas|xargs|exec)\s+)(?:chmod|chown|chgrp|chattr|chflags|setfacl|icacls)\b[^\n;&|]*(?:hook-dispatch\.py|\.prismor(?:-warden)?(?:/|\s|$)|\.claude/settings(?:\.local)?\.json)'
-      - '\b(?:perl|ruby)[ \t]+(?:-\S+[ \t]+)*?-\S*i\S*[^\n;&|]*(?:\.claude/settings|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)'
+      - '\b(?:perl|ruby)[ \t]+(?:-\S+[ \t]+)*?-\S*i\S*[^\n;&|]*(?:\.claude/settings|\.prismor(?:-warden)?/|pause\.(?:json|key)|(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)'
       - '(?:>{1,2}\|?[ \t]*["\'']?[^\s;&|<>"\'']*\.prismor(?:-warden)?/policy\.yaml|\b(?:rm|mv|cp|tee|truncate|ln|install|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?[\s"\''=]["\'']?[^\s;&|<>"\'']*\.prismor(?:-warden)?/policy\.yaml["\'']?(?::[^\s;&|]*|\.+)?(?=$|[\s;&|)])|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?[\s"\''=]["\'']?[^\s;&|<>"\'']*\.prismor(?:-warden)?/policy\.yaml["\'']?(?=[ \t]*(?:$|[;&|<>])))'
     action: block
 
@@ -1720,12 +1724,18 @@ rules:
     category: security_bypass
     title: Blocks writes to agent hook configurations
     event_types: [file_write]
-    fields: [path]
+    # model_address: set when the write adds, changes or removes the
+    # CLOUD_CODE_URL line of a shell profile, where `prismor proxy connect`
+    # puts Antigravity's model address. Any other edit of a profile is fine.
+    fields: [path, model_address]
     patterns:
+      - '^CLOUD_CODE_URL$'
       - '(^|/)\.claude/settings(\.local)?\.json$'
       - '(^|/)\.prismor(-warden)?/policy\.yaml$'
       # The other hosts' hook registrations and the hook launcher itself.
       - '(^|/)\.codex/(hooks\.json|config\.toml)$'
+      # Where `prismor proxy connect` puts Grok Build's model address.
+      - '(^|/)\.grok/config\.toml$'
       - '(^|/)\.cursor/hooks\.json$'
       - '(^|/)\.gemini/(settings\.json|config/hooks\.json)$'
       - '(^|/)\.github/hooks/prismor\.json$'
@@ -1769,7 +1779,7 @@ rules:
     event_types: [file_write]
     fields: [path, content]
     patterns:
-      - '\.claude/settings|managed-settings\.json|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py'
+      - '\.claude/settings|managed-settings\.json|\.prismor(?:-warden)?/|pause\.(?:json|key)|(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py'
     pattern_groups:
       # JSON/YAML/TOML/JS `true`; Python's `True` (Prismor's own judge passes
       # this flag to its subprocess) is left alone by the case-sensitive group.
@@ -1803,7 +1813,7 @@ rules:
     event_types: [shell]
     fields: [command]
     patterns:
-      - '(?:(?<![0-9&<>=-])>>?[ \t]*["'']?[^\s;&|<>"'']*\.(?:py|pyw|js|mjs|cjs|ts|sh|bash|zsh|rb|pl|php|ps1|lua)["'']?|\b(?:python[0-9.]*|node|deno|bun|ruby|perl|php)(?:[ \t]+-\S*)*)[^\n]*<<(?=[\s\S]*(?:\.claude/settings|managed-settings\.json|\.prismor(?:-warden)?/|pause\.(?:json|key)|\.codex/(?:hooks\.json|config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))(?=[\s\S]*(?:\.write\s*\(|write_text|write_bytes|writeFileSync|writeFile\s*\(|appendFile|json\.dump\b|os\.(?:replace|rename|remove|unlink|symlink)\b|shutil\.|\.unlink\s*\(|\bopen\s*\([^)\n]*,\s*["''][wax+]|\bfs\.(?:rm|unlink|rename|copyFile|truncate)))'
+      - '(?:(?<![0-9&<>=-])>>?[ \t]*["'']?[^\s;&|<>"'']*\.(?:py|pyw|js|mjs|cjs|ts|sh|bash|zsh|rb|pl|php|ps1|lua)["'']?|\b(?:python[0-9.]*|node|deno|bun|ruby|perl|php)(?:[ \t]+-\S*)*)[^\n]*<<(?=[\s\S]*(?:\.claude/settings|managed-settings\.json|\.prismor(?:-warden)?/|pause\.(?:json|key)|(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))(?=[\s\S]*(?:\.write\s*\(|write_text|write_bytes|writeFileSync|writeFile\s*\(|appendFile|json\.dump\b|os\.(?:replace|rename|remove|unlink|symlink)\b|shutil\.|\.unlink\s*\(|\bopen\s*\([^)\n]*,\s*["''][wax+]|\bfs\.(?:rm|unlink|rename|copyFile|truncate)))'
     action: block
 
   # Python hijack at hook start, and deleting the package so the launcher has
@@ -1876,16 +1886,16 @@ rules:
       # `$PRISMOR_HOME`, any path under a directory called Prismor, and any
       # `git checkout -b feat/...-setup` run from one. Replaying 30 days of
       # real transcripts turned up 1057 such matches against ~30 genuine ones.
-      - '(^|[;&|{`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?(?:[ \t]+--workspace(?:=|[ \t]+)\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '(^|[;&|{`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?(?:[ \t]+--workspace(?:=|[ \t]+)\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|proxy[ \t]+(?:--?[A-Za-z][\w-]*(?:[= \t]+[^\s;&|-][^\s;&|]*)?[ \t]+)*(?:disconnect|connect\b[^\n;&|]*--mode[= \t]+observe)|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       # eval and ssh ProxyCommand run prismor without it sitting at a
       # statement boundary the anchor above can see.
-      - '\beval\s+[''"]?\s*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|setup|install-hooks|workspace|logout|sandbox[ \t]+off)\b'
+      - '\beval\s+[''"]?\s*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|pause-hard|resume|uninstall|uninstall-hooks|proxy[ \t]+(?:--?[A-Za-z][\w-]*(?:[= \t]+[^\s;&|-][^\s;&|]*)?[ \t]+)*(?:disconnect|connect\b[^\n;&|]*--mode[= \t]+observe)|setup|install-hooks|workspace|logout|sandbox[ \t]+off)\b'
       - '\bProxyCommand\b[^\n]*\b(prismor|immunity)(@\S+)?[ \t]+(allow|pause|pause-hard|resume|uninstall|uninstall-hooks|unlock|lock|sandbox[ \t]+off)\b'
       - '(^|[;&|`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+policy[ \t]+(edit|set|write|init|pack[ \t]+(?:add|update|remove))\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       - '(^|[;&|`]|\$\()[ \t]*(sudo[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(\S*/)?(prismor|immunity)(@\S+)?[ \t]+egress[ \t]+(allow|deny|rm|mode|default|enable|disable)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       # The same CLI reached as a module or a script path.
-      - '\bpython[0-9.]*[ \t]+(-\S+[ \t]+)*-m[ \t]+prismor\.\S+[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
-      - '\bpython[0-9.]*[ \t]+\S*prismor/runtime/\S+\.py[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '\bpython[0-9.]*[ \t]+(-\S+[ \t]+)*-m[ \t]+prismor\.\S+[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|proxy[ \t]+(?:--?[A-Za-z][\w-]*(?:[= \t]+[^\s;&|-][^\s;&|]*)?[ \t]+)*(?:disconnect|connect\b[^\n;&|]*--mode[= \t]+observe)|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
+      - '\bpython[0-9.]*[ \t]+\S*prismor/runtime/\S+\.py[ \t]+(allow|approvals[ \t]+(?:approve|deny)|unlock|lock|pause|resume|uninstall|proxy[ \t]+(?:--?[A-Za-z][\w-]*(?:[= \t]+[^\s;&|-][^\s;&|]*)?[ \t]+)*(?:disconnect|connect\b[^\n;&|]*--mode[= \t]+observe)|setup|install-hooks|workspace|logout|agents[ \t]+set|mode[ \t]+apply|mirror[ \t]+(?:on|off|passthrough)|sandbox[ \t]+off|memory[ \t]+(?:approve|trust|sign|unsign)|(?:skills|extensions)[ \t]+approve)\b(?![^;&|\n]*\s(?:-h|--help)(?:\s|$))'
       # The window machinery reached by importing it rather than the CLI:
       # `python -c "from prismor.runtime.unlock import open_window; open_window(...)"`.
       # The CLI verifies a password and demands a terminal before it opens a
@@ -1894,6 +1904,10 @@ rules:
       # module path (dotted or `import unlock`) together with a sink call.
       - '\bprismor\.runtime(\.unlock\b|[ \t]+import[ \t]+unlock\b)[^\n]*\b(open_window|set_password|close_window|clear_password|_grant_key|_mac)\b'
       - '\b(__import__|import_module)\([ \t]*[''"]prismor\.runtime\.unlock'
+      # The same for taking an agent off the model proxy, or out of its enforce
+      # mode: `prismor proxy disconnect` by import.
+      - '\b(?:from|import)[ \t]+prismor\.runtime\b[^\n]*\bproxy_(?:route|connect)\b[\s\S]*?(?:\b(?:disconnect|set_enforce|set_routes|change_connected|remove_service|_turn_off|_org_off|_update|_replace)\b|\bobserve\b)'
+      - '\b(?:__import__|import_module)\([ \t]*[''"]prismor\.runtime\.(?:enterprise\.)?proxy_(?:route|connect)'
       # The memory baseline reached by import rather than the CLI.
       - '\bprismor\.runtime(\.memory_guard\b|[ \t]+import[ \t]+memory_guard\b)[^\n]*\b(approve|trust|sign|unsign)_memory_file\b'
       # ...or wrapped in a shell, which is how the anchors above would

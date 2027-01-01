@@ -118,7 +118,7 @@ def test_task_lands_on_the_event_but_a_plain_subject_adds_nothing():
 def test_turn_cost_reaches_the_charge_callback(monkeypatch):
     monkeypatch.setattr("prismor.runtime.token_usage.record_llm_usage", lambda **kw: 0.25)
     charged = []
-    screen = SimpleNamespace(workspace=Path("."), session_id="s", agent_name="")
+    screen = SimpleNamespace(workspace=Path("."), session_id="s", agent_name="", hooked=set())
     proxy_mod._meter(screen, {"id": "m1", "usage": {"input_tokens": 1}}, "gpt-x", "", on_cost=charged.append)
     assert charged == [0.25]
 
