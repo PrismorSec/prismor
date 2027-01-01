@@ -62,7 +62,7 @@ if [[ "$tool_name" == "Grep" ]]; then
     # grep -F matches per line; a multi-line value is caught by any of its lines.
     # Capped and run under LC_ALL=C: on macOS one pattern over 5117 bytes, or one
     # holding an invalid UTF-8 byte, makes grep exit 2 and find nothing at all.
-    while IFS= read -r l; do (( ${#l} >= 8 )) && pats+=("${l:0:1024}"); done <<< "$real"
+    while IFS= read -r l; do (( ${#l} >= 8 )) && pats+=("${l:0:1024}"); done < <(prismor_value_lines "$real")
   done
   [[ ${#pats[@]} -gt 0 ]] || exit 0
   hit="$(LC_ALL=C grep -rlIF --exclude-dir=.git --exclude-dir=node_modules ${incl[@]+"${incl[@]}"} \

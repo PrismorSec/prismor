@@ -553,6 +553,9 @@ def _auto_cloak_prompt_turn(
         }
         if agent == "claude":  # it repeats a blocked prompt under the reason, secret included
             block_json["hookSpecificOutput"] = {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True}
+            # No tool hook runs on a `!` command, so nothing fills a placeholder in it.
+            block_json["reason"] += (" In a command you type yourself after !, put `prismor cloak run --` in "
+                                     "front: placeholders are not filled in there.")
         return "", "", block_json
 
     agent_ctx = (
@@ -1086,13 +1089,15 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                 merge_scoped_rules as _merge_scoped,
                 apply_agent_invariants as _agent_invariants,
                 available_tools_for_scope as _available_tools_for_scope,
+                is_agent_report as _is_agent_report,
             )
             _existing_scoped = _load_scoped(workspace, normalized["sessionId"])
             _sc = _existing_scoped or {}
             # `prismor scope clear` leaves a cleared marker (operator_edited)
             # rather than deleting the file, so a cleared session is NOT
             # re-scoped here on the next prompt.
-            if event.get("prompt") and not _sc.get("paused") and not _sc.get("operator_edited") and not _sc.get("cleared"):
+            if (event.get("prompt") and not _is_agent_report(event)
+                    and not _sc.get("paused") and not _sc.get("operator_edited") and not _sc.get("cleared")):
                 # Built-in tags plus the MCP servers this agent can reach
                 # (as mcp__<server>__* families) — otherwise the synthesiser
                 # can never put an MCP tool in scope and every MCP call is
@@ -2103,7 +2108,12 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             _line = _color("[prismor] ", _YELLOW) + safe_text(f"[{_f['severity']}] {_f['title']}")
             if _f.get("remediation"):
                 _line += safe_text(f" → {_f['remediation']}")
-            if _f.get("guidance") and _f.get("action") != "instruct":
+            if _raw_f.get("contextInert"):
+                # The call ran as it should: no advice on what to do instead.
+                _line += (" (found in a script this runs, not blocked)" if _raw_f.get("execTarget")
+                          else " (matched quoted text, not blocked)" if event.get("type") == "shell"
+                          else " (not blocked)")
+            elif _f.get("guidance") and _f.get("action") != "instruct":
                 _line += safe_text(f" (instead: {_f['guidance']})")
             sys.stderr.write(_line + "\n")
             # stderr on exit 0 reaches no model. With settings.agent_notices the

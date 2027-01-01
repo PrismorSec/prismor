@@ -54,7 +54,8 @@ def explain_last(workspace: Path) -> Dict[str, Any]:
                             "SELECT f.event_index, f.title, f.severity, f.evidence, f.enrichment_json "
                             "FROM findings f WHERE f.session_id = ? AND json_valid(f.enrichment_json) "
                             "AND json_extract(f.enrichment_json, '$.mode') = 'enforce' "
-                            "AND json_extract(f.enrichment_json, '$.action') = 'block'", (sid,)).fetchall():
+                            "AND json_extract(f.enrichment_json, '$.action') = 'block' "
+                            "AND NOT COALESCE(json_extract(f.enrichment_json, '$.contextInert'), 0)", (sid,)).fetchall():
                         call = json.loads(enr).get("call") or {}
                         ts = call.get("ts")
                         if idx is None:

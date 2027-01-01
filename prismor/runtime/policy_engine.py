@@ -133,6 +133,8 @@ _RECOMMENDED_RULE_IDS = frozenset({
     "persistence-windows-autorun",
     "cloud-metadata-ssrf",
     "mcp-arg-metadata-endpoint",
+    "agent-mailbox-tampering",
+    "agent-mailbox-tampering-shell",
 })
 
 # Recommended rules that ask the user (step_up) instead of blocking: actions an
@@ -2506,6 +2508,8 @@ class PolicyEngine:
         # Full egress policy (settings.egress), falling back to the legacy list
         # with its historic warn-only semantics when only that is set.
         self.egress = EgressPolicy.from_settings(settings, source=self._egress_source)
+        # `prismor egress test` previews these while screening is off.
+        self.egress_settings = settings.get("egress")
         for _egress_err in self.egress.errors:
             sys.stderr.write(f"[prismor] egress policy: {_egress_err}\n")
         # Data boundary (settings.data_boundary): sensitive datum × destination
@@ -4864,10 +4868,15 @@ class PolicyEngine:
 
     def _extract_manifest_pins(self, content: str, ecosystem: str) -> List[Tuple[str, str]]:
         """Return [(name, version), ...] of exact-pinned dependencies for
-        `ecosystem` found anywhere in `content`. Range-specified versions
-        (^, ~, >=, caret-implied, ...) are skipped — they don't resolve to
-        a single OSV-queryable version.
+        `ecosystem` found anywhere in `content`, except on lines starting
+        with `-`. Range-specified versions (^, ~, >=, caret-implied, ...)
+        are skipped — they don't resolve to a single OSV-queryable version.
         """
+        # A patch's removed lines hold the old pins. The first pin of a name
+        # counts, so reading them would judge an upgrade by what it removes and
+        # let a downgrade through. In a whole file no `-` line holds a pin: in
+        # requirements.txt those are pip options (-r, -e, --index-url).
+        content = re.sub(r"(?m)^-.*", "", content)
         if ecosystem == "npm":
             return [(m.group(1), m.group(2)) for m in _NPM_MANIFEST_PIN_RE.finditer(content)]
         if ecosystem == "pip":
@@ -4882,6 +4891,7 @@ class PolicyEngine:
                     continue
                 version = m.group(2) or m.group(3)
                 out.append((name, version))
+            out.extend((m.group(1), m.group(2)) for m in _CARGO_TABLE_PIN_RE.finditer(content))
             return out
         return []
 
@@ -4929,8 +4939,8 @@ class PolicyEngine:
 
         Detective, not preventive: the tree only exists after `npm
         install` has already run, so this only ever produces a `warn`
-        finding with `mode: observe` — never `block`. Only reports names
-        that AREN'T already top-level/direct (those are covered by the
+        finding with `mode: observe` — never `block`. Leaves out npm's
+        direct dependencies (those are covered by the
         pre-action checks above); this is purely the additive,
         transitive-only signal.
         """
@@ -4938,20 +4948,16 @@ class PolicyEngine:
         if self.workspace is None:
             return findings
         try:
-            from prismor.runtime.deps import _read_npm_lockfile, read_js_lockfiles_full
+            from prismor.runtime.deps import read_transitive_js_pins
             from supplychain.scoring.osv_lookup import fetch_vulns_batch
         except Exception:
             return findings
 
-        full_tree = read_js_lockfiles_full(self.workspace)
-        if not full_tree:
-            return findings
-        top_level = _read_npm_lockfile(self.workspace)
-        transitive_only = {n: v for n, v in full_tree.items() if n not in top_level}
+        transitive_only = read_transitive_js_pins(self.workspace)
         if not transitive_only:
             return findings
 
-        items = sorted(transitive_only.items())
+        items = transitive_only
         truncated = len(items) > _TRANSITIVE_SCAN_MAX_PACKAGES
         if truncated:
             items = items[:_TRANSITIVE_SCAN_MAX_PACKAGES]
@@ -7400,9 +7406,20 @@ _PIP_MANIFEST_PIN_RE = re.compile(
 _GO_MANIFEST_PIN_RE = re.compile(
     r'([A-Za-z0-9.\-]+(?:/[A-Za-z0-9._~\-]+)+)\s+(v\d+\.\d+\.\d+[\w.\-+]*)'
 )
+# A leading `=` (Cargo's exact pin) is matched outside the version group.
 _CARGO_MANIFEST_PIN_RE = re.compile(
-    r'([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"(\d[0-9A-Za-z.\-+]*)"'
-    r'|\{[^}]*?version\s*=\s*"(\d[0-9A-Za-z.\-+]*)"[^}]*?\})'
+    r'([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"'
+    r'|\{[^}]*?version\s*=\s*"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"[^}]*?\})'
+)
+# The same pin written as its own table: `[dependencies.time]`, then `version`
+# on a later line. It reads snippets and patches too, so a line may start with
+# `+` or a space, and a header may be a hunk's `@@` anchor. Only the table's
+# first `version` counts, and only before the next header, hunk or file.
+_CARGO_TABLE_PIN_RE = re.compile(
+    r'^(?:@@|[+ ])?[ \t]*\[[^\]\n]*?dependencies\.["\']?([A-Za-z][A-Za-z0-9_-]*)["\']?\][^\n]*'
+    r'(?:\n(?![+ ]?[ \t]*(?:\[|version[ \t]*=)|@@|\*\*\*)[^\n]*)*'
+    r'\n[+ ]?[ \t]*version[ \t]*=[ \t]*"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"',
+    re.MULTILINE,
 )
 # Cargo.toml [package] metadata keys that look like `key = "value"` but
 # aren't dependencies — most importantly the crate's own `version =
@@ -7553,10 +7570,10 @@ def _within(seconds: float, call: Any) -> Any:
     return result
 
 
-# Bounds the transitive post-install scan: a lockfile can list hundreds
+# Bounds the transitive post-install scan: a lockfile can list thousands
 # of resolved packages, but OSV's batch+detail round trips (see
-# fetch_vulns_batch) should stay bounded regardless of tree size.
-_TRANSITIVE_SCAN_MAX_PACKAGES = 250
+# fetch_vulns_batch) should stay bounded regardless of tree size. Three batches.
+_TRANSITIVE_SCAN_MAX_PACKAGES = 3000
 
 _SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
@@ -7577,7 +7594,7 @@ def _is_completed_npm_install(command: str) -> bool:
     the project, so it does not count.
 
     Covers npm, pnpm and yarn: all three resolve from the same registry, so OSV
-    treats them as one `npm` ecosystem and `read_js_lockfiles_full` parses all
+    treats them as one `npm` ecosystem and `read_transitive_js_pins` parses all
     three lockfile formats. Bun is still excluded — its lockfile is binary.
     """
     if _BARE_JS_INSTALL_RE.search(command or ""):

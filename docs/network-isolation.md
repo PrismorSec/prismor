@@ -114,6 +114,8 @@ prismor egress mode enforce
 
 `prismor egress report` lists real destinations from recorded sessions with the verdict the current policy gives each one, so you can see exactly what enforcement would break before you turn it on. Use `--fail-on-block` to gate this in CI.
 
+`prismor egress test` answers `allow` only for a host on your allow list or a private address. A host that no entry matches is `not listed`: with `default: allow` the request goes through, but Prismor knows nothing about the host, so do not read it as safe. While screening is off, the command shows what your saved lists would do once it is on.
+
 The first network edit in a project copies the policy already in force there (from `~/.prismor/policy.yaml`) into the project's own policy. Later changes to the user policy do not reach that project's network settings.
 
 ### Per-agent scoping
@@ -141,7 +143,7 @@ An individual entry can also be scoped with `agents: [name, ...]` so only those 
 - **It propagates without a version bump.** The control plane exposes an `egressSig` on `/api/policy/version`, so widening or tightening the boundary reaches devices within one refresh debounce (~30s).
 - **Org enforce is authoritative.** When the org's signed policy sets `mode: enforce`, its verdicts are marked `authoritative` and survive a local observe-mode downgrade. A developer can silence a local detection on their own machine; they cannot opt their machine out of the fleet's egress boundary.
 
-The org layer is applied after the project layer, so an org egress policy overrides a project one. Egress only applies to org-managed workspaces — personal repos use default + project policy and report nothing to the org.
+The org layer is applied after the project layer, so an org egress policy overrides a project one. Egress only applies to org-managed workspaces — personal repos use default + project policy, and what they do is not reported to the org.
 
 Three consequences that surprise people:
 

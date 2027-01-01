@@ -175,6 +175,10 @@ prismor cloak status
 prismor cloak run -- curl https://api.example.com -H "Authorization: Bearer @@SECRET:api_key@@"
 ```
 
+Claude Code runs no tool hook on a command typed after `!`, so use the same form
+there: `! prismor cloak run -- <command>`. Without it the program receives the
+placeholder text.
+
 A `bash -c` or `sh -c` script goes through `decloak-exec.sh`, so a value is never
 parsed as shell. The model proxy hands commands over in this form when the agent
 has no hook to fill them ([docs](../../../docs/llm-proxy.md)).
@@ -288,6 +292,10 @@ Both guards detect secrets from a shared, file-based pattern set:
   known-prefix credential formats (Stripe, GitHub, AWS, Google, Slack, GitLab,
   JWT). This is the single source of truth shared by the bash hooks and the
   Python CLI — no duplicated regex.
+* **Prompts only** — `prompt_patterns.txt`: keys with no format of their own,
+  found by the name next to them (`DD_API_KEY=…`, "my key …"). They would stop
+  ordinary config in files and commands, so only the two prompt guards read them.
+  A bare 32-character key with no such words near it is not recognised.
 * **Custom** — `$PRISMOR_HOME/cloak_patterns.txt` (override with
   `$PRISMOR_CLOAK_PATTERNS`): your org-specific token formats.
 
@@ -352,6 +360,7 @@ prismor/runtime/cloaking/
 ├── env_guard.py            # unimported-entry check shared with env-guard.sh
 ├── patterns.py             # built-in + custom detection-pattern management
 ├── builtin_patterns.txt    # single source of truth for detection regexes
+├── prompt_patterns.txt     # keys known only by the words next to them, for prompts
 ├── hooks/
 │   ├── _patterns.sh        # shared bash loader (sourced by the guards)
 │   ├── decloak.sh          # PreToolUse:Bash — placeholder substitution + output scrub

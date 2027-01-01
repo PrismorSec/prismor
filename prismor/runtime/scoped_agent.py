@@ -616,6 +616,25 @@ def apply_agent_invariants(rules: Dict[str, Any], agent: str) -> Dict[str, Any]:
     return rules
 
 
+_AGENT_MESSAGE_INTRO = "Another Claude session sent a message:"
+
+
+def is_agent_report(event: Dict[str, Any]) -> bool:
+    """A prompt event that carries a subagent's report, not the person's words.
+
+    Claude Code delivers a background subagent's result as a prompt. A scope
+    comes from what the person asked for, so a report must not widen it: its
+    text can quote anything the subagent read. Covers the bare tag and the
+    one-line introduction Claude Code puts before ``<agent-message``; a tag
+    further into a typed prompt does not count.
+    """
+    from prismor.runtime.policy_engine import is_subagent_prompt
+    text = str(event.get("prompt") or "").lstrip()
+    if text.startswith(_AGENT_MESSAGE_INTRO):
+        event = {**event, "prompt": text[len(_AGENT_MESSAGE_INTRO):]}
+    return is_subagent_prompt(event)
+
+
 def merge_scoped_rules(existing: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, Any]:
     """Widen ``existing`` with rules synthesised from a later prompt.
 

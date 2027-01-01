@@ -54,7 +54,8 @@ if [[ "${#PATTERNS[@]}" -gt 0 ]]; then
   # LC_ALL=C: the patterns are ASCII and the bytes they match are the same in
   # any locale, but GNU grep in a UTF-8 locale decodes every byte of a
   # multi-MB response first: 4.4 s vs 0.12 s for the combined check on Linux.
-  if printf '%s' "$response" | LC_ALL=C grep -qE "${_gargs[@]}" 2>/dev/null; then
+  scan="$(prismor_drop_chance "$response")"
+  if printf '%s' "$scan" | LC_ALL=C grep -qE "${_gargs[@]}" 2>/dev/null; then
     mkdir -p "$SECRETS_DIR" && chmod 700 "$SECRETS_DIR" 2>/dev/null
     while IFS= read -r v; do
       [[ -n "$v" ]] || continue
@@ -63,7 +64,7 @@ if [[ "${#PATTERNS[@]}" -gt 0 ]]; then
       h="$(prismor_sha8 "$v")" || continue   # no sha256 tool: leave it unvaulted rather than name it auto_
       f="$SECRETS_DIR/auto_$h"
       [[ -f "$f" ]] || { printf '%s' "$v" > "$f"; chmod 600 "$f" 2>/dev/null; }
-    done < <(prismor_find_matches "$response")
+    done < <(prismor_find_matches "$scan")
   fi
 fi
 
