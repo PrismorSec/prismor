@@ -1374,6 +1374,41 @@ def _rule_hits(rule: "CompiledRule", text: str) -> bool:
     return rule.patterns.search(text) is not None
 
 
+def _layer_shape_error(raw: Dict[str, Any]) -> Optional[str]:
+    """Why a parsed policy layer has the wrong shape to merge, or None if it is fine.
+
+    Checks only what the merge and the compile step iterate or index. An empty
+    section (``rules:``) is fine; values are left to validate_policy.
+    """
+    if not isinstance(raw.get("settings") or {}, dict):
+        return "'settings' must be a mapping"
+    for section, required, lists in (
+        ("rules", ("id",), ("event_types", "fields", "patterns", "add_patterns", "disable_patterns")),
+        ("allowlists", ("id", "rule_ids", "patterns"), ("rule_ids", "patterns")),
+    ):
+        entries = raw.get(section)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            return f"'{section}' must be a list"
+        for i, entry in enumerate(entries):
+            prefix = f"{section}[{i}]"
+            if not isinstance(entry, dict):
+                return f"{prefix}: must be a mapping"
+            for field in required:
+                if entry.get(field) is None:
+                    return f"{prefix}: missing required field '{field}'"
+            if isinstance(entry["id"], (list, dict)):
+                return f"{prefix}.id: must be a string"
+            for field in lists:
+                value = entry.get(field)
+                if value is None and field != "event_types" or field not in entry:
+                    continue
+                if not isinstance(value, list) or any(isinstance(v, (list, dict)) for v in value):
+                    return f"{prefix}.{field}: must be a list of strings"
+    return None
+
+
 def _last_good_path(path: Path) -> Path:
     return path.with_name(f".{path.stem}.last-good{path.suffix}")
 
@@ -1395,7 +1430,8 @@ def _load_last_good(path: Path) -> Optional[Dict[str, Any]]:
         raw = _load_yaml(good) if good.exists() else None
     except Exception:
         return None
-    return raw if isinstance(raw, dict) else None
+    # A copy saved before the shape was checked may itself be broken.
+    return raw if isinstance(raw, dict) and not _layer_shape_error(raw) else None
 
 
 class AllowlistEntry:
@@ -2309,6 +2345,9 @@ class PolicyEngine:
                 override_raw = _load_yaml(layer_path)
                 if override_raw is not None and not isinstance(override_raw, dict):
                     raise ValueError("the top level must be a mapping (version:, rules:, settings:)")
+                _shape_error = _layer_shape_error(override_raw or {})
+                if _shape_error:
+                    raise ValueError(_shape_error)
                 _rate_settings = (override_raw or {}).get("settings") or {}
                 if "mcp_tool_repeat_limits" in _rate_settings:
                     from prismor.runtime.ratelimit import validate_repeat_limits
@@ -7882,6 +7921,10 @@ def validate_policy(path: Path) -> List[str]:
     # writes) is valid and adds no rules.
     if not isinstance(raw.get("rules", []), list):
         errors.append("'rules' must be a list")
+        return errors
+    shape_error = _layer_shape_error(raw)
+    if shape_error:
+        errors.append(shape_error)
         return errors
 
     if "mcp_tool_repeat_limits" in (raw.get("settings") or {}):
