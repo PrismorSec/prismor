@@ -133,7 +133,23 @@ def add_secret(name: str, value: str) -> Path:
         path.chmod(0o600)
     except PermissionError:
         pass
+    # A stored value replaces a recipe of the same name (mint.py).
+    (path.parent / ".meta" / "mint" / name).unlink(missing_ok=True)
     return path
+
+
+def is_registered(name: str) -> bool:
+    """Whether a placeholder resolves: to a stored value, or to one minted per call."""
+    base = secrets_dir()
+    return (base / name).is_file() or (base / ".meta" / "mint" / name).is_file()
+
+
+class _EmptyValue(ValueError):
+    """A well-formed ``KEY=`` line with nothing to store."""
+
+    def __init__(self, line_no: int, key: str):
+        super().__init__(f".env line {line_no}: empty value for {key!r}")
+        self.key = key
 
 
 def _parse_env_line(raw_line: str, line_no: int) -> tuple[str, str] | None:
@@ -163,28 +179,42 @@ def _parse_env_line(raw_line: str, line_no: int) -> tuple[str, str] | None:
         if comment_at != -1:
             value = value[:comment_at].rstrip()
     if not value:
-        raise ValueError(f".env line {line_no}: empty value for {key!r}")
+        raise _EmptyValue(line_no, key)
     return key, value
 
 
-def parse_env_file(path: Path) -> Dict[str, str]:
-    """Parse a dotenv-style file into placeholder -> secret mappings."""
+def parse_env_file(path: Path, skipped: Optional[List[str]] = None) -> Dict[str, str]:
+    """Parse a dotenv-style file into placeholder -> secret mappings.
+
+    Entries with an empty value are left out; their KEY names are appended to
+    ``skipped``. Any other malformed line still raises.
+    """
     parsed: "OrderedDict[str, str]" = OrderedDict()
+    empty: List[str] = []
     for line_no, raw_line in enumerate(decode_bytes(path.read_bytes(), strict=True).splitlines(), start=1):
-        item = _parse_env_line(raw_line, line_no)
+        try:
+            item = _parse_env_line(raw_line, line_no)
+        except _EmptyValue as exc:
+            empty.append(exc.key)
+            continue
         if item is None:
             continue
         key, value = item
         parsed[key] = value
+    # A later line can fill in a key that was blank earlier.
+    empty = [k for k in dict.fromkeys(empty) if k not in parsed]
     if not parsed:
-        raise ValueError(f"{path}: no KEY=VALUE entries found")
+        detail = f" (empty value for {', '.join(empty)})" if empty else ""
+        raise ValueError(f"{path}: no KEY=VALUE entries found{detail}")
+    if skipped is not None:
+        skipped.extend(empty)
     return dict(parsed)
 
 
-def add_env_secrets(path: Path) -> List[dict]:
+def add_env_secrets(path: Path, skipped: Optional[List[str]] = None) -> List[dict]:
     """Register every entry from a dotenv-style file as its own secret."""
     created: List[dict] = []
-    for name, value in parse_env_file(path).items():
+    for name, value in parse_env_file(path, skipped).items():
         secret_path = add_secret(name, value)
         created.append({"name": name, "bytes": len(value), "path": secret_path})
     return created
@@ -261,9 +291,10 @@ def list_secrets() -> List[dict]:
     path = secrets_dir()
     if not path.exists():
         return []
+    from prismor.runtime.cloaking.mint import is_entry
     entries: List[dict] = []
     for child in sorted(path.iterdir()):
-        if not child.is_file():
+        if not child.is_file() or is_entry(child.name):  # a credential one call is using
             continue
         try:
             st = child.stat()

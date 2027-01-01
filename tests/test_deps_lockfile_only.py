@@ -19,7 +19,9 @@ def test_package_lock_only(tmp_path):
 
 def test_other_lockfiles_only(tmp_path):
     (tmp_path / "poetry.lock").write_text('[[package]]\nname = "requests"\nversion = "2.31.0"\n')
-    (tmp_path / "Cargo.lock").write_text('[[package]]\nname = "serde"\nversion = "1.0.1"\n')
+    (tmp_path / "Cargo.lock").write_text(
+        '[[package]]\nname = "serde"\nversion = "1.0.1"\n'
+        'source = "registry+https://github.com/rust-lang/crates.io-index"\n')
     (tmp_path / "go.sum").write_text("github.com/x/y v1.2.3 h1:abc=\ngithub.com/x/y v1.2.3/go.mod h1:def=\n")
     (tmp_path / "Pipfile.lock").write_text(json.dumps({"default": {"flask": {"version": "==2.0.0"}}}))
     (tmp_path / "yarn.lock").write_text('lodash@^4.0.0:\n  version "4.17.21"\n')
@@ -53,3 +55,13 @@ def test_cli_exit_code_matches_between_text_and_json(tmp_path, capsys):
         with pytest.raises(SystemExit) as e:
             main(["deps", "--offline", "--workspace", str(tmp_path), *extra])
         assert e.value.code == 1
+
+
+def test_requirements_with_loose_versions_is_not_locked(tmp_path):
+    from prismor.runtime.deps import check_lockfile_presence
+    req = tmp_path / "requirements.txt"
+    req.write_text("# deps\nflask==2.0\nrequests>=2.31\nrich\n-r base.txt\n", encoding="utf-8")
+    msgs = [f["message"] for f in check_lockfile_presence(tmp_path)]
+    assert len(msgs) == 1 and "requests" in msgs[0] and "rich" in msgs[0] and "flask" not in msgs[0]
+    req.write_text("flask==2.0\nmypkg @ https://example.com/mypkg.whl\n", encoding="utf-8")
+    assert check_lockfile_presence(tmp_path) == []

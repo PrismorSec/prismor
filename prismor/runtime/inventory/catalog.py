@@ -40,6 +40,24 @@ def mcp_paths() -> List[Dict[str, Any]]:
 
 
 @lru_cache(maxsize=1)
+def desktop_apps() -> List[Dict[str, Any]]:
+    return _load("desktop_apps.yaml")
+
+
+@lru_cache(maxsize=1)
+def browser_extensions() -> List[Dict[str, Any]]:
+    return _load("browser_extensions.yaml")
+
+
+def match_browser_extension(extension_id: str) -> Optional[Dict[str, Any]]:
+    want = _norm(extension_id)
+    for entry in browser_extensions():
+        if _norm(str((entry.get("match") or {}).get("extension_id") or "")) == want:
+            return entry
+    return None
+
+
+@lru_cache(maxsize=1)
 def all_entries() -> List[Dict[str, Any]]:
     return ide_extensions() + jetbrains_plugins() + mcp_paths()
 

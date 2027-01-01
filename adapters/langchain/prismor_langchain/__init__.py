@@ -215,7 +215,8 @@ def prismor_guard_tool(
                 try:
                     from prismor.runtime.enterprise import approvals as _approvals
                     outcome = _approvals.await_step_up(
-                        decision, agent=agent, session_id=sid, tool=tool_name, agent_name=_agent_name
+                        decision, event={"metadata": {"kwargs": {**({"input": list(args)} if args else {}), **kwargs}}},
+                        agent=agent, session_id=sid, tool=tool_name, agent_name=_agent_name,
                     )
                     if outcome:
                         # "Approve redacted": the approver let the call through
@@ -443,7 +444,10 @@ class PrismorCallbackHandler(_BaseCB):  # type: ignore[misc]
             if self._approvals:
                 try:
                     from prismor.runtime.enterprise import approvals as _approvals
-                    if _approvals.await_step_up(decision, agent=self._agent, session_id=self._sid, tool=name):
+                    if _approvals.await_step_up(
+                        decision, event={"metadata": {"kwargs": inputs if isinstance(inputs, dict) else {"input": input_str}}},
+                        agent=self._agent, session_id=self._sid, tool=name,
+                    ):
                         return  # approved → allowed
                 except Exception:
                     pass

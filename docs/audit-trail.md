@@ -39,14 +39,14 @@ Without it, records are still hash-chained but unsigned.
 | `device_id`, `agent`, `agent_name`, `subject` | who: device, framework, agent instance, human principal |
 | `agent_version`, `prismor_version` | versions in play |
 | `session_id`, `workspace`, `phase` | where: session, repo, pre/post tool-use |
-| `event_type`, `tool_name`, `input_summary`, `evidence_hash` | what: the (secret-scrubbed) inputs and sources invoked |
+| `event_type`, `tool_name`, `input_summary`, `evidence_hash` | what: the inputs and sources invoked, with secrets, card numbers, SSNs, IBANs, phone numbers and email addresses masked |
 | `agent_stated_intent` | the agent's own description of the action (e.g. the Bash `description` param) |
 | `verdict`, `rules`, `reason`, `mode`, `eval_ms` | why: the policy decision in human-readable terms |
 | `authority_hash` | what the agent was permitted at that moment (see below) |
 | `seq`, `prev_hash`, `hash`, `signature`, `signing_key_id` | the chain + signature |
 
 Extension lifecycle events get their own records too (`record_type: "extension"`):
-`extension_installed`, `extension_changed`, `extension_invoked`, `remote_ref_drift`,
+`extension_installed`, `extension_changed`, `extension_invoked`, `extension_enabled`, `extension_disabled`, `remote_ref_drift`,
 `remote_ref_flagged` and `hook_executed`. An install is the one part of an agent's
 supply chain no tool call passes through. See [Extension Ledger](extensions.md).
 
@@ -55,6 +55,17 @@ headless approval path (`await_step_up`) writes the outcome, one of
 `approved`, `denied`, `expired`, `timeout`, or `request_failed`, along with the
 approval id. On interactive agents, an approved step-up shows up as the next
 `post` record for the tool that ran.
+
+Local policy edits get their own records (`record_type: "policy"`):
+`allowlist_added`, `allowlist_removed`, `rule_mode_changed` and
+`rule_enabled_changed` from `prismor allow`, and `decision_added` and
+`decision_removed` from the local dashboard. Each carries `before` and `after`
+(long values are cut), `source` (`cli` or `dashboard`), the OS user in
+`changed_by`, the resolved `subject`, `workspace`, `rules` and `reason`. An edit
+that changes nothing writes no record. A failed append is reported on stderr and
+does not undo the edit, also under `PRISMOR_AUDIT_STRICT`. Other ways of changing
+policy (editing the file, `prismor policy`, `setup`, `pause`, `unlock`,
+`/api/tool-policy`) are not recorded yet.
 
 > "Reasoning" here means the policy engine's rationale plus whatever the agent
 > said it was doing at the hook boundary. Hooks never see the model's
@@ -70,11 +81,14 @@ prismor trail show --last 50      # human-readable recent records
 prismor trail checkpoint          # signed chain head, for anchoring elsewhere
 ```
 
-`verify` reports one of three outcomes. `ok` means the chain checks out.
+`verify` reports one of four outcomes. `ok` means the chain checks out.
 `gaps` means records are missing; a crash and a deletion look identical from
 here, and an anchored checkpoint is what tells them apart. `tampered` covers a
 hash mismatch, broken linkage, reset chain state, an invalid signature, or a
-record signed by a foreign key.
+record signed by a foreign key. `unsigned` means the chain is consistent but some
+records carry no signature although this device can sign. Records written before
+`prismor[signing]` was installed look like that, and so does a chain somebody
+rebuilt, so it is not reported as `ok`.
 
 ## Authority scope
 
@@ -128,6 +142,85 @@ prismor trail checkpoint --out /path/outside/the/machine/head.json
 A private git remote, another host, a ticket. Any later `verify` whose head
 `seq` sits below an anchored checkpoint proves the trail was truncated.
 Enrolled devices also anchor finding receipts server-side through telemetry.
+
+### Off-host verification via SIEM
+
+When [telemetry sinks](telemetry-sinks.md) are configured under
+`settings.outputs`, Prismor writes the local audit record first and attaches its
+chain and signature provenance to each outbound generic sink event under an
+additive `audit` block:
+
+```json
+{
+  "audit": {
+    "session_id": "sess-71b4",
+    "seq": 1,
+    "ts": "2026-08-16T10:04:11.512834+00:00",
+    "record_hash": "873825ce4ff0...",
+    "prev_hash": "b0418022af36...",
+    "identity": {
+      "device_id": "dev-4a1e",
+      "agent": "claude",
+      "agent_name": "claude",
+      "subagent_id": null,
+      "user_id": "u-77",
+      "team_id": "t-3",
+      "org_id": "o-1"
+    },
+    "authority_hash": "a0066d3f...",
+    "signing_alg": "ed25519",
+    "key_id": "0d835451d9e089ff",
+    "signing_pubkey": "<base64 raw 32-byte Ed25519 public key>",
+    "signature": "<base64 Ed25519 signature>"
+  }
+}
+```
+
+Sink transport mapping:
+
+| Sink / format | Where provenance lives |
+|---|---|
+| `webhook`, `syslog`, `file` (`json`) | top-level `audit` object |
+| `splunk`, `datadog`, `elastic`, `sentinel`, `s3`, `file` (`ocsf`) | `unmapped.audit` |
+| `otel` | `prismor.audit` JSON string attribute |
+| `file` (`cef`) | `fileHash` (`record_hash`), `oldFileHash` (`prev_hash`), `cn1`/`cn1Label=auditSeq`, `cs1`/`cs1Label=auditKeyId`, `cs2`/`cs2Label=auditSignature`, `cs3`/`cs3Label=authorityHash` |
+
+On unsigned chains (when `prismor[signing]` is not installed), `signing_alg`,
+`key_id`, `signing_pubkey`, and `signature` (and CEF `cs1`/`cs2`) are omitted;
+SIEMs can still verify chain continuity (`seq` and `prev_hash` → `record_hash`)
+across a stream of events. When the local audit trail is disabled
+(`PRISMOR_AUDIT_TRAIL=0`), the `audit` block is omitted.
+
+A webhook or SIEM consumer can validate the Ed25519 signature off-host with the
+device's pinned public key (no access to the host filesystem, no Prismor
+import):
+
+```python
+import base64, hashlib, json
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+
+def verify_siem_audit(event, pinned_pubkey_b64):
+    audit = event["audit"]
+    raw_pub = base64.b64decode(pinned_pubkey_b64)
+    if audit.get("key_id") != hashlib.sha256(raw_pub).hexdigest()[:16]:
+        return False
+    payload = {
+        "hash": audit["record_hash"],
+        "ts": audit["ts"],
+        "identity": audit["identity"],
+    }
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    try:
+        Ed25519PublicKey.from_public_bytes(raw_pub).verify(
+            base64.b64decode(audit["signature"]), canonical
+        )
+        return True
+    except Exception:
+        return False
+```
 
 ## Configuration
 

@@ -33,7 +33,7 @@ agents:
     surface: hook-config
     status: shipped
     config_paths: { project: ".claude/settings.json", user: "~/.claude/settings.json" }
-    events: [UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, SessionStart, SubagentStop, SessionEnd, Stop, StopFailure]
+    events: [UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, SessionStart, InstructionsLoaded, SubagentStop, SessionEnd, Stop, StopFailure, PreSkillShellCommand]
     event_types: [prompt, memory, subagent_spawn, shell, file_read, file_write, network, tool_result]
     blocking: exit-2
     normalizer: _normalize_claude
@@ -51,8 +51,8 @@ agents:
     surface: hook-config
     status: shipped
     config_paths: { project: ".cursor/hooks.json" }
-    events: [sessionStart, beforeSubmitPrompt, beforeShellExecution, afterShellExecution, beforeMCPExecution, afterMCPExecution, beforeReadFile, afterFileEdit, afterAgentResponse, afterAgentThought]
-    event_types: [prompt, memory, shell, file_read, file_write, network, tool_result]
+    events: [sessionStart, preToolUse, beforeSubmitPrompt, beforeShellExecution, afterShellExecution, beforeMCPExecution, afterMCPExecution, beforeReadFile, afterFileEdit, afterAgentResponse, afterAgentThought]
+    event_types: [prompt, memory, subagent_spawn, shell, file_read, file_write, network, tool_result]
     blocking: json-permission
     normalizer: _normalize_cursor
     sweep_dir: "~/.config/Cursor/"
@@ -131,7 +131,7 @@ agents:
     status: shipped
     config_paths: { project: ".github/hooks/prismor.json", user: "~/.copilot/hooks/prismor.json" }
     events: [UserPromptSubmit, PreToolUse, PostToolUse, Stop]
-    event_types: [prompt, shell, file_read, file_write, network, tool_result]
+    event_types: [prompt, subagent_spawn, shell, file_read, file_write, network, tool_result]
     blocking: json-permission
     normalizer: _normalize_copilot
     sources: ["https://docs.github.com/en/copilot/reference/hooks-configuration"]
@@ -294,6 +294,20 @@ agents:
       scope: machine
       disable: "coreTools / excludeTools"
       notes: "from docs, not live-tested"
+
+  - id: muse
+    name: Muse Code (Meta)
+    kind: coding-agent
+    surface: hook-config
+    status: shipped
+    config_paths: { project: ".muse/hooks.json", user: "~/.config/muse/settings.json" }
+    events: [UserPromptSubmit, PreToolUse, PostToolUse]
+    event_types: [prompt, subagent_spawn, shell, file_read, file_write, network, tool_result]
+    blocking: json-permission
+    normalizer: _normalize_muse
+    sweep_dir: "~/.config/muse/"
+    notes: "Claude-shaped hooks and payloads. Verified live on muse 0.2.1 (2026-12-05): both config files load the nested matcher + hooks[] shape, and SessionStart/UserPromptSubmit payloads carry hook_event_name, session_id, turn_id, cwd, permission_mode. Deny is the nested hookSpecificOutput.permissionDecision envelope, read from the binary's own output validator: a deny needs a non-empty permissionDecisionReason, and a bare allow (no updatedInput) is rejected, so Prismor only prints allow alongside a rewrite. Tool ids come from the binary (bash, read_file, write_file, edit_file, apply_patch, search, web_fetch, subagent_spawn, mcp__*). A PreToolUse block has not been seen live yet: the test account's tool-using turns got HTTP 402 from Meta. settings.json must keep schema_version 1. Project hooks run only in a trusted workspace. Hooks run outside Muse's sandbox."
+    sources: ["https://dev.meta.ai/docs/muse-code/extending.md", "https://dev.meta.ai/docs/muse-code/configuration.md", "https://github.com/Ar9av/agent-manual/blob/main/tools/muse-code/README.md"]
 
   - id: continue
     name: Continue CLI
@@ -488,7 +502,7 @@ agents:
     surface: hook-config
     status: shipped
     config_paths: { project: ".agents/hooks.json", user: "~/.gemini/config/hooks.json" }
-    events: [PreToolUse, PostInvocation, Stop]
+    events: [PreToolUse, PreInvocation, PostInvocation, Stop]
     event_types: [shell, file_read, file_write, network, tool_result]
     blocking: json-permission
     normalizer: _normalize_antigravity

@@ -70,6 +70,13 @@ agents:
 | `deny_network` | If true, network tool calls are blocked. |
 | `allowed_paths` | Glob(s) of paths the identity may read/write. |
 
+If either file exists but cannot be read or parsed, Prismor cannot know who it
+restricts. Every call that carries an identity (`PRISMOR_AGENT_ID`, a user or
+team subject, or an assigned profile) is then limited to `Read`: other tools are
+blocked in enforce mode and reported in observe mode, and the reason names the
+file and the error. `prismor iam list` shows the same error and exits 1. Calls
+with no identity are not affected.
+
 ---
 
 ## Quick start

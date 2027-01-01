@@ -27,6 +27,8 @@ import zipfile
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional, Set, Tuple
 
+from prismor.runtime import safe_git
+
 _MAX_FILES = 20000
 _MAX_BYTES = 5 * 1024 * 1024
 _SKIP_DIRS = {".git", "node_modules", "target", "__pycache__", ".venv", "venv"}
@@ -237,7 +239,9 @@ def _compose_contexts(base: Path, files: List[str]) -> List[Path]:
 
 def _git_bytes(cwd: Path, *args: str) -> bytes:
     try:
-        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, timeout=15).stdout
+        return safe_git.run(args, cwd, timeout=15).stdout
+    except safe_git.UnsafeRepoConfig:
+        raise
     except Exception:  # noqa: BLE001
         return b""
 
@@ -284,9 +288,29 @@ def check(command: str, cwd: str, vault: Set[str]) -> Optional[str]:
         return None
     base = Path(cwd)
     packed: List[str] = []   # inputs of archives built earlier in this command
+    # `cd rig && docker build .` builds rig, not the session cwd: checking the
+    # cwd blocked on files the build never ships. Not followed when a subshell
+    # could restore the old directory; then the cwd is checked as before.
+    follow_cd = "(" not in tokens
+    prev = base
     for seg in _segments(tokens):
         k, name = _cmd_name(seg["words"])
         a = seg["words"][k + 1:]
+        if name == "cd" and follow_cd:
+            if a == ["-"]:
+                base, prev = prev, base
+                continue
+            dest = Path(os.path.expanduser(a[0])) if len(a) == 1 else None
+            if dest is not None and not dest.is_absolute():
+                dest = base / dest
+            # Fail closed: a flag, a variable, extra words or a directory that
+            # isn't there (`cd nope; docker build .` stays put) keep checking
+            # the directory we last knew.
+            if dest is None or a[0].startswith("-") or "$" in a[0] or not dest.is_dir():
+                follow_cd = False
+                continue
+            prev, base = base, dest
+            continue
         if name in ("tar", "zip", "7z", "gzip"):
             packed += [x for x in _positional(a, {"-C", "-f", "--file", "-x"}) if not x.endswith((".tgz", ".tar", ".gz", ".zip", ".7z"))]
             for i, x in enumerate(a):   # tar -C dir . packs dir
@@ -295,6 +319,8 @@ def check(command: str, cwd: str, vault: Set[str]) -> Optional[str]:
         reason = None
         try:
             reason = _check_one(name, a, base, vault, packed)
+        except safe_git.UnsafeRepoConfig as exc:
+            reason = f"`{name}` cannot be checked safely: {exc}"
         except Exception:  # noqa: BLE001
             reason = None
         if reason:

@@ -154,6 +154,24 @@ def _print_credentials(creds: List[Dict[str, Any]]) -> None:
     print()
 
 
+_ACCOUNT_BADGE = {"personal": ("PERSONAL", _RED), "business": ("business", _GREEN)}
+_AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex"}
+
+
+def _print_accounts(accounts: List[Dict[str, Any]]) -> None:
+    print(f"  {_c('AI ACCOUNTS', _BOLD)}")
+    if not accounts:
+        print(f"    {_c('none signed in', _DIM)}")
+    for acct in accounts:
+        label, color = _ACCOUNT_BADGE.get(acct["kind"], ("unknown", _YELLOW))
+        line = f"    {_c(label, color):<22} {_AGENT_NAMES.get(acct['agent'], acct['agent'])}"
+        line += _c(f"  {acct['plan'] or '?'}  {acct['email_domain']}", _DIM)
+        print(line)
+    if any(a["kind"] == "personal" for a in accounts):
+        print(f"    {_c('A personal plan has no admin controls or retention. Sign in with the company account.', _YELLOW)}")
+    print()
+
+
 def _print_summary(report: Dict[str, Any]) -> None:
     summary = report["summary"]
     context = report["context"]
@@ -301,7 +319,8 @@ def discover_all(workspace: Path, *, as_json: bool = False,
                  fix: bool = False, assume_yes: bool = False,
                  repo_root: Optional[Path] = None, mode: str = "observe") -> None:
     """Full report: agents, MCP servers, keys, and a coverage score."""
-    report = _discover.build_report(workspace, scan_files=scan_files)
+    report = _discover.build_report(workspace, scan_files=scan_files,
+                                    blind_spots=report_to_console)
     sent: Optional[bool] = None
     if report_to_console:
         sent = _discover.send_report(report)
@@ -319,6 +338,7 @@ def discover_all(workspace: Path, *, as_json: bool = False,
         _print_agents(report["agents"])
         _print_mcp(report["mcp"])
         _print_credentials(report["credentials"])
+        _print_accounts(report.get("accounts") or [])
         _print_summary(report)
         if sent is True:
             print(f"  {_c('Reported to your organization console.', _DIM)}")
@@ -428,3 +448,31 @@ def discover_keys(workspace: Path, *, as_json: bool = False,
         run_fix({"credentials": records}, workspace=workspace,
                 repo_root=repo_root or Path(__file__).resolve().parent.parent.parent,
                 mode=mode, kinds=("credential",), assume_yes=assume_yes)
+
+
+def discover_live(workspace: Path, *, as_json: bool = False) -> None:
+    """Agents running right now, and whether Prismor hooks them.
+
+    Not part of `all` or the console report: what is running changes by the
+    second, and the signed bundle has to stay reproducible.
+    """
+    agents = _discover.live_agents(workspace)
+    containers = _discover.container_agents()
+    if as_json:
+        print(json.dumps({"live_agents": [asdict(a) | {"shadow": a.shadow} for a in agents],
+                          "containers": [asdict(c) for c in containers]}, indent=2))
+        return
+    print()
+    print(f"  {_c('RUNNING NOW', _BOLD)}")
+    if not agents:
+        print(f"    {_c('no AI coding agent processes found', _DIM)}")
+    for a in agents:
+        badge = _badge(True) if a.managed else (_badge(False) if a.coverable
+                                                else _c("no coverage", _YELLOW))
+        print(f"    {badge:<22} {a.name}{_c(f'  ({a.processes} process' + ('es' if a.processes != 1 else '') + ')', _DIM)}")
+    if containers:
+        print()
+        print(f"  {_c('IN CONTAINERS', _BOLD)}  {_c('host hooks do not reach inside a container', _DIM)}")
+        for c in containers:
+            print(f"    {_c('not hooked', _RED):<22} {c.agent}  {_c(c.container + ' · ' + c.image, _DIM)}")
+    print()

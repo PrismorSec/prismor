@@ -43,3 +43,15 @@ def test_cloak_fix_not_offered_on_windows_without_shell(tmp_path, monkeypatch):
     monkeypatch.setattr("prismor.runtime.cloaking.list_secrets", lambda: [])
     found = au._check_cloaking(tmp_path)
     assert not any(f.fixable for f in found) and "Git Bash" in found[0].message
+
+
+def test_claude_cloak_finding_only_where_claude_code_is(tmp_path, monkeypatch):
+    # An opencode-only workspace must not get a HIGH (and an --fix that writes
+    # Claude hooks) for an agent that is not there.
+    monkeypatch.setattr(au, "_is_windows", lambda: False)
+    monkeypatch.setattr("prismor.runtime.cloaking.status", lambda **k: {"installed": False})
+    monkeypatch.setattr("prismor.runtime.cloaking.list_secrets", lambda: [])
+    monkeypatch.setattr("prismor.runtime.setup_wizard._detect_agents", lambda ws: {"claude": False})
+    assert not any("Claude Code" in f.message for f in au._check_cloaking(tmp_path))
+    monkeypatch.setattr("prismor.runtime.setup_wizard._detect_agents", lambda ws: {"claude": True})
+    assert any(f.severity == "HIGH" and f.fixable for f in au._check_cloaking(tmp_path))

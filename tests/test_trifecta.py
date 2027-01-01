@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from prismor.runtime.trifecta import (
-    UNTRUSTED, CRITICAL, classify_tool_tags, TagLedger, normalize_incompatible,
+    UNTRUSTED, CRITICAL, classify_tool_tags, TagLedger,
     TOOL_TAG_DEFAULTS, tool_tags_for_agent,
 )
 from prismor.runtime.runtime import evaluate_tool_call
@@ -113,7 +113,7 @@ def test_real_trifecta_still_blocks_after_the_narrowing(tmp_path):
         _ev("Bash", "shell"), "shell", {"destructive_command"}, tt)
     assert rm_tags == {CRITICAL}
 
-    trifecta_rule = normalize_incompatible([[UNTRUSTED, CRITICAL]])
+    trifecta_rule = [{UNTRUSTED, CRITICAL}]
     ledger = TagLedger(tmp_path, "s-" + uuid.uuid4().hex)
     ledger.record(fetch_tags, 0, "WebFetch")
     assert ledger.completes(rm_tags, trifecta_rule, 1)
@@ -163,13 +163,9 @@ def test_neutral_returns_empty():
     assert classify_tool_tags(_ev("mystery", "prompt"), "prompt", set(), tt) == set()
 
 
-def test_defaults_and_normalize_incompatible():
+def test_tool_tag_defaults_are_strings():
     for _, _, tags in TOOL_TAG_DEFAULTS:
         assert tags and all(isinstance(t, str) for t in tags)
-    # unset -> default red/blue pair; single-tag "sets" dropped
-    assert normalize_incompatible(None) == [{UNTRUSTED, CRITICAL}]
-    assert normalize_incompatible([["a"]]) == [{UNTRUSTED, CRITICAL}]
-    assert normalize_incompatible([["a", "b"], ["c", "d", "e"]]) == [{"a", "b"}, {"c", "d", "e"}]
 
 
 # ── ledger ────────────────────────────────────────────────────────────────────

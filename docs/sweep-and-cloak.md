@@ -1,5 +1,7 @@
 # Sweep and Cloak
 
+[![Assay: masks registered secrets, whole secrets only](https://img.shields.io/endpoint?url=https://assay.chalkbadger.com/badges/ASSAY-2026-0003.json)](https://assay.chalkbadger.com/assays/ASSAY-2026-0003/)
+
 Sweep and Cloak are complementary. Cloak prevents secrets from entering model
 context in the first place. Sweep cleans up anything that already leaked into AI
 tool caches.
@@ -42,6 +44,8 @@ You mostly do nothing. The flow is automatic:
   denied, the value is vaulted, and the model is told to use the placeholder.
 - **The model uses a placeholder** → Claude/Hermes hooks substitute and scrub
   automatically; in Codex, run the command through `prismor cloak run -- ...`.
+- **You use a placeholder after `!` in Claude Code** → no hook runs on those
+  commands, so type `! prismor cloak run -- <command>`.
 
 Register a secret deliberately (value read from stdin, never argv):
 
@@ -92,6 +96,40 @@ placeholder unlocks, so `prismor-self-edit` blocks an agent running
 `cloak add --from-ref` or editing `secret-sources.json`. An agent may run
 `prismor cloak sync`.
 
+### Minted per command
+
+Some references store no value at all. Prismor mints a short-lived credential
+when the placeholder is resolved, gives it to that one command or MCP request,
+and revokes it when the command ends.
+
+```bash
+prismor cloak add db --from-ref vault-lease://database/creds/readonly
+prismor cloak add gh_app_key --from-file ~/Downloads/my-app.pem
+prismor cloak add gh --from-ref 'github-app://<app_id>/<installation_id>?key=gh_app_key&permissions=contents:read&repos=web'
+prismor cloak add aws --from-ref 'aws-sts://us-east-1/arn:aws:iam::<account>:role/agent-readonly'
+```
+
+| Reference | Placeholders | Ends |
+|---|---|---|
+| `aws-sts://region/role_arn[?duration=900&policy_arn=…]` | `NAME_access_key_id`, `NAME_secret_access_key`, `NAME_session_token` | At expiry. AWS cannot revoke a session, and 15 minutes is its minimum. Needs `boto3` and AWS credentials allowed `sts:AssumeRole`. |
+| `github-app://app_id/installation_id?key=…&permissions=…[&repos=…][&api=…]` | `NAME` | Revoked when the command ends. `permissions` is required. `key` names the app's private key in the vault, which no agent can use directly. |
+| `vault-lease://mount/path`, `openbao-lease://mount/path` | `NAME_<field>`, e.g. `NAME_username` | Lease revoked when the command ends. Needs `VAULT_ADDR` and `VAULT_TOKEN`. |
+
+Adding one mints a test credential and revokes it. Minting happens after
+policy, approval, the secret's agent list and its host binding have passed. If
+it fails, the command does not run. Output is masked as for any other secret.
+
+Limits:
+
+- The credential that does the minting (AWS profile, GitHub App key, Vault
+  token) stays on this machine.
+- A process the command leaves in the background loses the credential when the
+  command ends.
+- A command that runs longer than the credential lives loses it partway. For AWS,
+  raise `duration`.
+- If revoking fails, or the command is killed with `SIGKILL`, the credential
+  lasts until it expires.
+
 ### From your org console
 
 On an enrolled machine, an org admin can hold a secret in the console instead
@@ -125,8 +163,9 @@ brings it back unless an admin removes access in the console.
 
 ### Bind a secret to its hosts
 
-The scrubber removes the value from output, also in base64, hex, URL-encoded
-and reversed form. A custom encoding (XOR, the value split into parts) still
+The scrubber removes the value from output, also in base64, base32, hex, URL, HTML, `\u`
+and reversed form, including when line wraps or spaces split it (`base64`,
+`xxd -p`, `od -tx1`). A custom encoding (XOR, the value split into parts) still
 gets past it. To stop a deliberate leak, bind the secret to the hosts it is
 for:
 
@@ -162,7 +201,7 @@ Limits:
 
 ### Custom detection patterns
 
-Built-in patterns cover Stripe, GitHub, AWS, Google, Slack, GitLab, and JWTs.
+Built-in patterns cover Stripe, GitHub, AWS, Google, Slack, GitLab, JWTs, the main AI providers, package registries, private keys, database URLs with a password, and more.
 Add your org's token formats:
 
 ```bash
@@ -197,7 +236,7 @@ the tool-call guard.
 | Secret in a pasted prompt | ✅ auto-vaulted, prompt re-sanitized |
 | Raw secret in a command / file write / MCP arg | ✅ denied + vaulted |
 | Model using a placeholder | ✅ resolved locally, output scrubbed |
-| Model re-encoding a resolved value (base64, hex, reversed) | ✅ scrubbed in those forms |
+| Model re-encoding a resolved value (base64, base32, hex, HTML, `\u`, reversed) | ✅ scrubbed in those forms |
 | Model sending a value off with a custom encoding or to another host | ✅ **only for a secret bound to its hosts** |
 | Agent directly reading a vault file | ✅ **only with the enforce-mode monitor** |
 | Secret with no recognizable shape (hand-typed, freshly generated) | ⚠️ may not match a pattern |
@@ -248,11 +287,61 @@ prismor sweep --clean             # delete files containing secrets (vault backu
 prismor sweep --restore --all     # restore all secrets from vault
 prismor sweep --restore --file <path>  # restore one file
 prismor sweep --show-vault        # inspect vault contents (requires passphrase)
-prismor sweep --purge             # redact with no vault backup (no recovery)
+prismor sweep --redact --purge             # redact with no vault backup (no recovery)
 ```
 
 Run `prismor sweep` dry first; if something looks like a false positive, check
 the cloak pattern list before reaching for `--purge`.
+
+Sweep sorts what it finds:
+
+- **Known vendor keys**, such as `sk-ant-…`, `ghp_…`, `AKIA…`, signed tokens
+  (JWTs) and private keys. `--redact` and `--clean` act on these.
+- **Possible secrets**, such as a random value after the word "key". An AWS
+  secret access key and a password are in this group. Sweep lists them and
+  changes them only with `--include-weak`. Look at the list first.
+- **Names, ids, hashes and dates** are ignored. Sweep prints how many.
+
+What sweep leaves alone:
+
+- **Live config files**, such as `settings.json`, `settings.local.json`,
+  `.credentials.json`, `config.toml` and `mcp.json`. The tools need the keys in
+  them. Sweep lists them; `--redact` and `--clean` do not touch them.
+- **SQLite databases** (`.db`, `.sqlite`, `.vscdb`). Sweep reports common vendor
+  keys in them but does not edit them. Rotate those keys.
+
+Each mask is as long as the key it covers and is written over it in place, so
+lines an agent adds to a transcript during a redact are kept. Sweep exits 1 if a
+file could not be changed, a path does not exist or the passphrase is wrong. If
+gitleaks fails, it says so and uses its basic patterns.
+
+### Forgot the vault passphrase?
+
+Once a vault exists, `--redact` and `--clean` ask for its passphrase:
+
+![prismor sweep asking for the vault passphrase](sweep-and-cloak/vault-passphrase.png)
+
+The passphrase is not stored anywhere and cannot be recovered or reset. Values
+already in that vault stay locked unless you remember it.
+
+1. Press `Ctrl+C`. A wrong passphrase changes no files, so you can also try the
+   one in your password manager first.
+2. Rename the old vault. Do not delete it, in case you remember the passphrase later:
+
+   ```bash
+   mv ~/.prismor/sweep.vault.enc ~/.prismor/sweep.vault.old.enc
+   ```
+
+3. Run `prismor sweep --redact` again. It asks you to choose a new passphrase.
+
+If you need a locked key and have no other copy, create a new one at the
+provider and revoke the old one.
+
+**For better durability**, do not rely on the sweep vault as the only copy of a
+key you still use. On Prismor Enterprise, an admin can hold it in the
+[org vault](#from-your-org-console), which syncs it back to enrolled devices.
+The org vault does not unlock a sweep vault, and its values cannot be read back
+from the console, so keep your own master copy in a secret manager.
 
 ---
 

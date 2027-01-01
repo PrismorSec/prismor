@@ -77,10 +77,7 @@ policy suspension must hold even when the sidecar is down).
 
 ## Per-user control
 
-`subject` follows the same convention as the Vercel AI SDK adapter's
-`useSubject()` / the Python adapters' `use_subject()` — pass it per-call
-or set it on `prismorTool`/`prismorTools` — and is forwarded to the
-eval-server, resolved to per-user IAM profiles, and recorded in telemetry.
+Set `subject` on `prismorTool`/`prismorTools`, or through `PRISMOR_SUBJECT`. It is fixed when the tool is wrapped, so wrap the tools per user to give each their own. It is forwarded to the eval-server, resolved to per-user IAM profiles, and recorded in telemetry.
 
 ## Verified
 

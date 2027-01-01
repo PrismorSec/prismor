@@ -12,7 +12,8 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 from prismor.runtime.inventory import correlate, risk
 from prismor.runtime.inventory.collectors import (
-    endpoint_core, endpoint_jetbrains, endpoint_wsl, ide_extensions,
+    cloud_aws, cloud_entra, cloud_m365, endpoint_apps, endpoint_browser, endpoint_core, endpoint_jetbrains,
+    endpoint_wsl, ide_extensions,
 )
 from prismor.runtime.inventory.context import ScanContext, machine_id_default, os_name_default
 from prismor.runtime.inventory.ids import record_id, scope_key_endpoint
@@ -25,16 +26,29 @@ _COLLECTORS: Dict[str, Collector] = {
     endpoint_jetbrains.SURFACE: endpoint_jetbrains.collect,
     ide_extensions.SURFACE: ide_extensions.collect,
     endpoint_wsl.SURFACE: endpoint_wsl.collect,
+    endpoint_apps.SURFACE: endpoint_apps.collect,
+    endpoint_browser.SURFACE: endpoint_browser.collect,
+    cloud_aws.SURFACE: cloud_aws.collect,
+    cloud_entra.SURFACE: cloud_entra.collect,
+    cloud_m365.SURFACE: cloud_m365.collect,
 }
 
 SURFACES = {
     "endpoint": [
         endpoint_core.SURFACE, endpoint_jetbrains.SURFACE,
         ide_extensions.SURFACE, endpoint_wsl.SURFACE,
+        endpoint_apps.SURFACE, endpoint_browser.SURFACE,
     ],
     "jetbrains": [endpoint_jetbrains.SURFACE],
     "extensions": [ide_extensions.SURFACE],
     "wsl": [endpoint_wsl.SURFACE],
+    "apps": [endpoint_apps.SURFACE],
+    "browser": [endpoint_browser.SURFACE],
+    # Credentialed and opt-in: never part of `endpoint`.
+    "aws": [cloud_aws.SURFACE],
+    "entra": [cloud_entra.SURFACE],
+    "m365": [cloud_m365.SURFACE],
+    "cloud": [cloud_aws.SURFACE, cloud_entra.SURFACE, cloud_m365.SURFACE],
 }
 
 #: Entry-point group for collectors shipped outside this package. Each entry
@@ -63,11 +77,6 @@ def _load_plugins() -> None:
             SURFACES.setdefault(ep.name, [surface])
         except Exception:
             continue
-
-
-def known_surfaces() -> List[str]:
-    _load_plugins()
-    return sorted(set(SURFACES) | set(_COLLECTORS))
 
 
 def surface_names(name: str, settings: Optional[dict] = None) -> List[str]:
@@ -116,7 +125,18 @@ def _seal(ctx: ScanContext, record: InventoryRecord) -> InventoryRecord:
 
 
 def _dedupe(records: List[InventoryRecord]) -> List[InventoryRecord]:
-    """Prefer a more specific collector when two rows describe one file."""
+    """Prefer a more specific row when two describe one thing."""
+    # AgentCore runs each harness on a runtime it creates and names
+    # ``harness_<harness name>``, and lists that runtime too. Same agent.
+    backing = {
+        (r.location.account, r.location.region, f"harness_{r.name}")
+        for r in records if r.product == "agentcore-harness"
+    }
+    records = [
+        r for r in records
+        if r.product != "agentcore-runtime"
+        or (r.location.account, r.location.region, r.name) not in backing
+    ]
     rank = {
         "endpoint.jetbrains": 3,
         "endpoint.extensions": 3,
@@ -243,7 +263,8 @@ def maybe_fleet_scan(now: Optional[float] = None) -> Dict[str, object]:
     The scan is skipped when inventory settings are absent. Jitter is 0–60
     minutes, stable per machine id. ``PRISMOR_INVENTORY_NO_JITTER=1`` disables
     it. ``PRISMOR_INVENTORY_INLINE=1`` runs in-process; otherwise a child
-    process is capped at 10 minutes.
+    process is capped at 10 minutes. Results go to ``last.ndjson`` and to every
+    configured sink, never to the console.
     """
     import hashlib
     import json
@@ -287,23 +308,31 @@ def maybe_fleet_scan(now: Optional[float] = None) -> Dict[str, object]:
     except OSError:
         return {"skipped": "unwritable"}
     dest = directory / "last.ndjson"
+    stamp = json.dumps({"last_run": current})
     try:
         if os.environ.get("PRISMOR_INVENTORY_INLINE") == "1":
             ctx = context_from_env(Path.cwd(), settings=settings)
             records = run(["inventory"], ctx)
             dest.write_text(to_ndjson(records), encoding="utf-8")
             count = len(records)
+            from prismor.runtime import inventory_cli  # it imports this module
+            inventory_cli._emit(inventory_cli._rows(records), ["*"], settings,
+                                report=False, workspace=ctx.workspace)
         else:
-            proc = subprocess.run(
-                [sys.executable, "-m", "prismor.runtime.cli", "discover", "inventory",
-                 "--format", "ndjson", "--out", str(dest), "--all-users"],
-                timeout=600, check=False, capture_output=True,
-            )
+            try:
+                # stderr stays the job's own, so a failing sink shows in its log.
+                proc = subprocess.run(
+                    [sys.executable, "-m", "prismor.runtime.cli", "discover", "inventory",
+                     "--format", "ndjson", "--out", str(dest), "--all-users", "--sink", "*"],
+                    timeout=600, check=False, stdout=subprocess.DEVNULL,
+                )
+            except subprocess.TimeoutExpired:
+                # Stamped too, or a slow sink gets the same rows again every minute.
+                stamp_path.write_text(stamp, encoding="utf-8")
+                return {"skipped": "timeout"}
             count = proc.returncode
-        stamp_path.write_text(json.dumps({"last_run": current}), encoding="utf-8")
+        stamp_path.write_text(stamp, encoding="utf-8")
         return {"wrote": str(dest), "count": count}
-    except subprocess.TimeoutExpired:
-        return {"skipped": "timeout"}
     except OSError as exc:
         return {"skipped": "failed", "error": exc.__class__.__name__}
     finally:

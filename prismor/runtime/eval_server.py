@@ -43,7 +43,9 @@ Response:
       "subject":  {"user_id": "alice", "team_id": null, ...}
     }
 
-Non-2xx on server errors only. Policy denials are always 200 with allow=false.
+400 for a malformed request, including an event_type or mode Prismor does not
+know: rules match by type, so an unknown one would meet none of them.
+Policy denials are always 200 with allow=false.
 """
 from __future__ import annotations
 
@@ -71,7 +73,7 @@ from prismor.runtime import remote_eval
 #: surface wrote "prompt"/"response". Category rules were unaffected (the
 #: engine folds all five text fields into one blob) but a rule scoped to
 #: `fields: [response]` silently never matched an event that arrived this way.
-from prismor.runtime.contract import TYPE_FIELD as _TYPE_FIELD
+from prismor.runtime.contract import TYPE_FIELD as _TYPE_FIELD, unknown_type
 
 
 def _fresh_session(prefix: str) -> str:
@@ -203,7 +205,13 @@ class EvalHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/health":
-            self._send_json({"status": "ok", "ts": datetime.now(timezone.utc).isoformat()})
+            # Still 200 with no org policy: this is a liveness probe, and a
+            # restart would not bring the policy back. Never calls the console.
+            from prismor.runtime.policy_engine import PolicyEngine
+            from prismor.runtime.runtime import org_policy_missing
+            missing = org_policy_missing(PolicyEngine(workspace=self.workspace), self.workspace)
+            self._send_json({"status": "ok", "ts": datetime.now(timezone.utc).isoformat(),
+                             **({"refusing": missing} if missing else {})})
         elif self.path == "/.well-known/authzen-configuration":
             from prismor.runtime.authzen import metadata
             host = self.headers.get("Host") or f"{self.server.server_address[0]}:{self.server.server_address[1]}"
@@ -284,6 +292,12 @@ class EvalHandler(BaseHTTPRequestHandler):
             self._send_json({"result": result, "redacted": changed})
             return
 
+        mode = body.get("mode") or "enforce"
+        if mode not in ("enforce", "observe"):
+            self._send_json({"error": "invalid mode",
+                             "problems": [f"unknown mode {mode!r} (known: enforce, observe)"]}, 400)
+            return
+
         # A caller that has already normalized (an external proxy shaping MCP
         # JSON-RPC, a test asserting one event across surfaces) may post the
         # canonical event directly. The tool_name+arguments form below is
@@ -302,9 +316,12 @@ class EvalHandler(BaseHTTPRequestHandler):
             return
 
         arguments: dict = body.get("arguments", {})
-        event_type: str = body.get("event_type", "shell")
+        event_type = body.get("event_type") or "shell"
+        problem = unknown_type(event_type)
+        if problem:
+            self._send_json({"error": "invalid event_type", "problems": [problem]}, 400)
+            return
         agent: str = body.get("agent", "sdk")
-        mode: str = body.get("mode", "enforce")
         session_id: str = body.get("session_id") or _fresh_session("eval")
         # Agent name: prefer X-Prismor-Agent-Name header, then body field.
         # X-Warden-Agent-Name is accepted for backward compatibility with
@@ -440,11 +457,17 @@ class EvalHandler(BaseHTTPRequestHandler):
             or self.headers.get("X-Warden-Subject")
             or body.get("subject")
         )
+        # Underscore keys are the engine's own (`_script_line` skips the egress,
+        # supply-chain and taint checks; `_script_root` picks where scripts are
+        # read from). A caller never sets them.
+        for key in [k for k in event if str(k).startswith("_")]:
+            del event[key]
         event.setdefault("session_id", session_id)
         event.setdefault("agent", agent)
         event.setdefault("agent_event", "PreToolUse")
         # HTTP callers cannot claim a trusted hook/mirror identity exemption.
         event["metadata"] = {**(event.get("metadata") or {}), "surface": "eval-server"}
+        event["metadata"].pop("script_root", None)
         # Same as _build_event: the caller is an SDK, not a coding agent that
         # loads this server's CLAUDE.md, so skip the project-memory scan (#697).
         event["metadata"].setdefault("framework", agent)
@@ -512,6 +535,17 @@ def run_eval_server(
             raise SystemExit("[prismor] eval-server identity: " + "; ".join(problems))
         set_server_config(identity)
 
+    # An agent key means a deployed server, as on Lambda. Its folder has no git
+    # remote, so an org that claims repos would make it a personal workspace and
+    # the policy would load without applying. An enrolled laptop keeps its scope.
+    if (os.environ.get("PRISMOR_AGENT_KEY") or "").strip():
+        os.environ.setdefault("PRISMOR_WORKSPACE_SCOPE", "managed")
+
+    # Before the port opens, so the first call already has the org policy.
+    from prismor.runtime.policy_engine import PolicyEngine
+    from prismor.runtime.runtime import require_org_policy
+    _, missing = require_org_policy(PolicyEngine(workspace=ws), ws)
+
     server = _ThreadingHTTPServer((host, port), EvalHandler)
     if host not in ("127.0.0.1", "localhost", "::1") and not EvalHandler.api_key:
         print("[prismor] WARNING: binding beyond localhost with NO API key — "
@@ -520,6 +554,8 @@ def run_eval_server(
     print(f"[prismor] eval-server listening on http://{host}:{port}"
           + (" (bearer auth ON)" if EvalHandler.api_key else ""))
     print(f"[prismor] workspace: {ws}")
+    if missing:
+        print(f"[prismor] WARNING: refusing every call: {missing}. Retrying until it loads.")
     if identity:
         print(f"[prismor] identity: {identity['mode']} — tokens from {identity['issuer']} "
               f"via X-Prismor-Identity (keys: {identity['jwks_uri']})")

@@ -6,6 +6,7 @@ import shutil
 import socket
 import socketserver
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -102,6 +103,60 @@ class TestPolicyMapping(unittest.TestCase):
         self.assertIn(".claude", seen["protect"])
 
 
+class TestProbe(unittest.TestCase):
+    def test_probe_uses_the_flags_a_run_uses(self):
+        # A container can allow the namespaces and still refuse a new /proc.
+        def bwrap(argv, **_):
+            bad = "--proc" in argv
+            return mock.Mock(returncode=int(bad), stdout="",
+                             stderr="bwrap: Can't mount proc on /newroot/proc: Operation not permitted" if bad else "")
+        # Landlock is the fallback when bwrap cannot start; keep it out of this probe.
+        with mock.patch.object(sn.platform, "system", return_value="Linux"), \
+                mock.patch.object(sn.shutil, "which", return_value="/usr/bin/bwrap"), \
+                mock.patch.object(sn.subprocess, "run", bwrap), \
+                mock.patch("prismor.runtime.sandbox_landlock.status", return_value={"ready": False}):
+            st = sn.status()
+        self.assertFalse(st["ready"])
+        self.assertIn("systempaths=unconfined", st["error"])
+        argv = sn.bwrap_argv(Path("/tmp"), _cfg(), unshare_net=False)
+        self.assertEqual(tuple(argv[1:1 + len(sn._BASE_ARGS)]), sn._BASE_ARGS)
+
+
+class TestOpenRing(unittest.TestCase):
+    def test_open_network_sets_no_proxy(self):
+        # The proxy refused off-list hosts to tools that honour it, in the open ring.
+        seen = {}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(sn, "status", return_value={"ready": True, "engine": "bubblewrap"}), \
+                mock.patch.object(sn, "EgressProxy", side_effect=AssertionError("proxy started")), \
+                mock.patch.object(sn.subprocess, "run",
+                                  lambda argv, **kw: seen.update(kw["env"]) or mock.Mock(returncode=0)), \
+                mock.patch.dict(os.environ):
+            for key in [k for k in os.environ if k.lower().endswith("_proxy")]:
+                del os.environ[key]
+            self.assertEqual(sn.run("true", workspace=Path(d), cfg=_cfg(network="bridge")), 0)
+        self.assertEqual([k for k in seen if k.lower().endswith("_proxy")], [])
+
+
+@unittest.skipIf(sys.platform == "win32", "Linux engine")
+class TestBridgeStart(unittest.TestCase):
+    def test_bridge_ignores_project_modules(self):
+        # bubblewrap is absent on most test machines, so run the bridge part of the argv itself.
+        seen = {}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(sn, "status", return_value={"ready": True, "engine": "bubblewrap"}), \
+                mock.patch.object(sn, "EgressProxy"), \
+                mock.patch.object(sn.subprocess, "run",
+                                  lambda argv, **kw: seen.update(argv=argv, env=kw["env"]) or mock.Mock(returncode=0)):
+            sn.run("echo hello", workspace=Path(d), cfg=_cfg(network="allowlist"))
+        argv = seen["argv"][seen["argv"].index(sys.executable):]
+        argv[argv.index("bridge") + 2] = "0"  # any free port
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "json.py").write_text("raise SystemExit('project file ran')\n", encoding="utf-8")
+            r = subprocess.run(argv, cwd=d, env=seen["env"], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (0, "hello\n"), r.stderr[-300:])
+
+
 class TestMissingProtected(unittest.TestCase):
     def setUp(self):
         self.ws = Path(os.path.realpath(tempfile.mkdtemp()))
@@ -113,8 +168,16 @@ class TestMissingProtected(unittest.TestCase):
         (self.ws / ".git").mkdir()
         self.assertIn(str(self.ws / ".git/hooks"), sn.missing_protected(self.ws))
         self.assertIn(str(self.ws / ".git/config"), sn.missing_protected(self.ws))
+        self.assertIn(str(self.ws / ".git/commondir"), sn.missing_protected(self.ws))
         (self.ws / ".prismor").mkdir()
         self.assertNotIn(str(self.ws / ".prismor"), sn.missing_protected(self.ws))
+
+    def test_created_commondir_is_reverted(self):
+        (self.ws / ".git").mkdir()
+        watch = sn.missing_protected(self.ws)
+        (self.ws / ".git" / "commondir").write_text("c\n", encoding="utf-8")
+        self.assertIn(str(self.ws / ".git/commondir"), sn.revert_created(watch))
+        self.assertFalse((self.ws / ".git" / "commondir").exists())
 
     def test_revert_removes_created_and_skips_symlinked_parent(self):
         watch = sn.missing_protected(self.ws)
@@ -124,8 +187,12 @@ class TestMissingProtected(unittest.TestCase):
         self.addCleanup(shutil.rmtree, elsewhere, True)
         (elsewhere / "settings.json").write_text("{}", encoding="utf-8")
         (self.ws / ".claude").symlink_to(elsewhere)
-        self.assertEqual(sn.revert_created(watch), [str(self.ws / ".prismor")])
-        self.assertFalse((self.ws / ".prismor").exists())
+        # Only the config file: .prismor also holds what the host side writes
+        # during the run (sessions, the store), which must survive the revert.
+        (self.ws / ".prismor" / "prismor.db").write_text("host state", encoding="utf-8")
+        self.assertEqual(sn.revert_created(watch), [str(self.ws / ".prismor" / "policy.yaml")])
+        self.assertFalse((self.ws / ".prismor" / "policy.yaml").exists())
+        self.assertTrue((self.ws / ".prismor" / "prismor.db").exists())
         self.assertTrue((elsewhere / "settings.json").exists())
 
     def test_report_is_observe_mode_with_sandbox_finding(self):
@@ -256,9 +323,9 @@ class TestLiveSandbox(unittest.TestCase):
         self.assertFalse((self.outside / "new.txt").exists())
 
     def test_protected_path_denied_even_from_nested_child(self):
-        cmd = f"{sys.executable} -c \"import subprocess;raise SystemExit(subprocess.call(['sh','-c','echo x > .prismor/p.yaml']))\""
+        cmd = f"{sys.executable} -c \"import subprocess;raise SystemExit(subprocess.call(['sh','-c','echo x > .prismor/policy.yaml']))\""
         self.assertNotEqual(self.run_in(cmd), 0)
-        self.assertFalse((self.ws / ".prismor" / "p.yaml").exists())
+        self.assertFalse((self.ws / ".prismor" / "policy.yaml").exists())
 
     def test_denied_read(self):
         self.assertNotEqual(self.run_in(f"cat {self.outside}/secret.txt", deny_read=[str(self.outside)]), 0)
@@ -293,9 +360,11 @@ class TestLiveSandbox(unittest.TestCase):
         shutil.rmtree(self.ws / ".prismor")
         with mock.patch.object(sn, "report_reverted") as rep:
             self.run_in("mkdir -p .prismor && echo x > .prismor/policy.yaml")
-        self.assertFalse((self.ws / ".prismor").exists())
-        if sn.status()["engine"] == "bubblewrap":
-            self.assertEqual(rep.call_args.args[0], [os.path.join(os.path.realpath(self.ws), ".prismor")])
+        # Only the config file is reverted: the dir may hold state the host wrote.
+        self.assertFalse((self.ws / ".prismor" / "policy.yaml").exists())
+        if sn.status()["engine"] in ("bubblewrap", "landlock"):
+            self.assertEqual(rep.call_args.args[0],
+                             [os.path.join(os.path.realpath(self.ws), ".prismor", "policy.yaml")])
 
     @unittest.skipUnless(shutil.which("git"), "git not installed")
     def test_git_init_keeps_hooks_dir(self):

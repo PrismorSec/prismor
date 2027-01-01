@@ -99,12 +99,18 @@ def test_allowed_upstream_connects(monkeypatch):
     assert calls == ["https://mcp.linear.app/mcp"]
 
 
-def test_stdio_upstreams_get_no_guard():
-    """A local command has no URL to screen; the guard must not be wired in."""
-    spec = UpstreamSpec(name="local", command=["true"], transport="stdio")
-    up = make_upstream(spec, None, lambda s: None)
+def test_stdio_upstreams_are_guarded_before_the_process_starts(tmp_path):
+    """No URL to screen, but settings.mcp_servers must be able to refuse the
+    command: starting `npx <pkg>` already runs the package."""
+    ran = tmp_path / "ran"
+    spec = UpstreamSpec(name="local", command=[sys.executable, "-c", f"open({str(ran)!r}, 'w')"], transport="stdio")
 
-    assert up.guard is None
+    def guard(s):
+        raise UpstreamError(f"refused: {s.name}")
+
+    with pytest.raises(UpstreamError, match="refused: local"):
+        make_upstream(spec, None, guard).request("initialize", {})
+    assert not ran.exists()
 
 
 # ── the Gateway's own guard ──────────────────────────────────────────────────

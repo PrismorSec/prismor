@@ -44,3 +44,26 @@ def test_search_matches_any_prompt_not_just_the_first(tmp_path, monkeypatch):
     conn.close()
 
     assert [r["sessionId"] for r in store.get_sessions_page(search="login bug")["items"]] == ["s1"]
+
+
+def test_sort_by_numeric_columns_with_zero_and_null(tmp_path, monkeypatch):
+    # 0 and NULL used to become "" in the sort key, so a mix of clean and
+    # flagged sessions raised TypeError (str < int) and the API returned 500.
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path))
+    db = store.initialize_database(tmp_path)
+    conn = sqlite3.connect(db)
+    conn.executemany(
+        "INSERT INTO sessions (session_id, agent, risk_score, findings_count, updated_at) "
+        "VALUES (?, 'claude', ?, ?, '2026-10-16T00:00:00+00:00')",
+        [("clean", 0, 0), ("high", 70, 3), ("legacy", None, None), ("low", 10, 1)],
+    )
+    conn.commit()
+    conn.close()
+
+    for sort in ("riskScore", "findingsCount"):
+        desc = [r["sessionId"] for r in store.get_sessions_page(sort=sort, direction="desc")["items"]]
+        asc = [r["sessionId"] for r in store.get_sessions_page(sort=sort, direction="asc")["items"]]
+        assert desc[:2] == ["high", "low"]
+        assert set(desc[2:]) == {"clean", "legacy"}
+        assert asc[2:] == ["low", "high"]
+        assert set(asc[:2]) == {"clean", "legacy"}

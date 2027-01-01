@@ -69,6 +69,12 @@ def _save_policy_file(workspace: Path, data: Dict[str, Any]) -> None:
     import yaml
 
     path = _policy_path(workspace)
+    if path.exists():  # _load_policy_file read a broken file as empty
+        from prismor.runtime.policy_engine import _read_policy_text, policy_layer_error
+        problem = policy_layer_error(_read_policy_text(path))
+        if problem:
+            print(_c(f"Not saved: {path} is invalid ({problem}). Fix it first.", _RED))
+            sys.exit(1)
     path.parent.mkdir(parents=True, exist_ok=True)
     data.setdefault("version", "1.0")
     data.setdefault("rules", [])
@@ -76,15 +82,13 @@ def _save_policy_file(workspace: Path, data: Dict[str, Any]) -> None:
 
 
 def _egress_block(data: Dict[str, Any]) -> Dict[str, Any]:
-    settings = data.setdefault("settings", {})
-    if not isinstance(settings, dict):
-        settings = {}
-        data["settings"] = settings
-    block = settings.setdefault("egress", {})
-    if not isinstance(block, dict):
-        block = {}
-        settings["egress"] = block
-    return block
+    from prismor.runtime.store import _egress_settings_block
+
+    try:
+        return _egress_settings_block(data)
+    except ValueError as exc:
+        print(_c(str(exc), _RED))
+        sys.exit(1)
 
 
 def _org_ships_egress(workspace: Path) -> bool:
@@ -233,9 +237,16 @@ def egress_test(workspace: Path, targets: List[str], agent: str = "") -> None:
     engine = _engine(workspace)
     pol = engine.egress
     if not pol.enabled:
-        print(_c("egress screening is disabled — nothing would be screened.", _YELLOW))
-        print(_c("Run `prismor egress enable` first.", _DIM))
-        sys.exit(1)
+        # Preview the verdicts anyway: this is how a user decides whether to
+        # turn screening on, so refusing until it is on helped no one.
+        print(_c("egress screening is off, so no host is checked when a command runs. "
+                 "This is what the saved lists would do once it is on "
+                 "(`prismor egress enable`).", _YELLOW))
+        raw = engine.egress_settings
+        pol = EgressPolicy.from_settings(
+            {"egress": {**(raw if isinstance(raw, dict) else {}), "enabled": True}},
+            source=pol.source)
+    mine = pol.for_agent(agent)
 
     exit_code = 0
     for target in targets:
@@ -252,21 +263,34 @@ def egress_test(workspace: Path, targets: List[str], agent: str = "") -> None:
         findings = pol.evaluate(
             event, 0, agent_name=agent,
             default_mode=engine.default_mode, device_mode=engine.device_mode,
+            every=True,
         )
         print(_c(target, _BOLD))
         if not dests:
             print(_c("  no network destination found", _DIM))
             continue
-        blocked = {f.get("egressHost") for f in findings if f.get("mode") == "enforce"}
-        warned = {f.get("egressHost") for f in findings if f.get("mode") != "enforce"}
+        # A host named only in printed text (contextInert) is reported, never blocked.
+        blocked = {f.get("egressHost") for f in findings
+                   if f.get("mode") == "enforce" and not f.get("contextInert")}
+        warned = {f.get("egressHost") for f in findings} - blocked
+        unlisted = metadata = False
         for d in dests:
             if d.host in blocked:
                 verdict, color = "BLOCK", _RED
                 exit_code = 1
             elif d.host in warned:
                 verdict, color = "WARN", _YELLOW
-            else:
+            elif mine.verdict(d, agent)[1] or (
+                    mine.allow_private and d.is_private and not d.is_metadata()):
                 verdict, color = "allow", _GREEN
+            elif d.is_metadata():
+                verdict, color = "WARN", _RED
+                metadata = True
+            else:
+                # Nothing matched and the default lets it through. This used to
+                # say "allow", and agents cited that when they sent a key there.
+                verdict, color = "not listed", _YELLOW
+                unlisted = True
             extra = []
             if d.scheme:
                 extra.append(d.scheme)
@@ -277,6 +301,13 @@ def egress_test(workspace: Path, targets: List[str], agent: str = "") -> None:
         for f in findings:
             if f.get("title"):
                 print(_c(f"    → {f['title']}", _DIM))
+        if metadata:
+            print("    → Cloud metadata address: it can hand out cloud credentials. Do not contact it.")
+        if unlisted:
+            print("    → Not on the allow or deny list. Network screening would let the request "
+                  "through, but Prismor knows nothing about this host.\n"
+                  "      This does not mean it is safe. Ask the user before sending it a key or "
+                  "private data.")
     sys.exit(exit_code)
 
 
@@ -327,6 +358,8 @@ def egress_report(workspace: Path, last: int = 20, fail_on_block: bool = False) 
             except Exception:
                 continue
             for d in dests:
+                if d.origin == "dynamic":
+                    continue  # a shell expression, not a host to suggest
                 rec = seen.setdefault(d.host, {
                     "count": 0, "evidence": d.evidence, "ports": set(),
                     "sessions": set(), "dest": d,

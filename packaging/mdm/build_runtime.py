@@ -7,6 +7,8 @@ machine needs neither Python nor network access to install. Runs on any host:
 ``pip --platform`` picks the target's wheels.
 
     python packaging/mdm/build_runtime.py --target macos-arm64 --wheel dist/prismor-X.whl --out build/rt
+
+``linux-x86_64`` is the runtime the Windows package carries into WSL2 distros.
 """
 from __future__ import annotations
 
@@ -41,7 +43,7 @@ def fetch(lock: dict, target: str, cache: Path) -> Path:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--target", required=True, choices=["macos-arm64", "macos-x86_64", "windows-x64"])
+    ap.add_argument("--target", required=True, choices=["macos-arm64", "macos-x86_64", "windows-x64", "linux-x86_64"])
     ap.add_argument("--wheel", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path, help="directory to create (the runtime root)")
     ap.add_argument("--cache", type=Path, default=Path.home() / ".cache" / "prismor-pbs")

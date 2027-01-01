@@ -9,8 +9,7 @@ and [docs/policy-layers-and-exemptions.md](policy-layers-and-exemptions.md).*
 
 ## The rule
 
-**Org policy is authoritative.** An admin's decision on `prismor.dev` (Admin →
-Connections → an agent's Tool access panel) always wins over a developer's
+**Org policy is authoritative.** An admin's decision on `prismor.dev` (Admin → Agents → an agent's Tool access panel) always wins over a developer's
 local `.prismor/agents.yaml` deny list and over a session's synthesized scope
 (`prismor scope edit`, the scoped-agent allowlist, the dashboard's MCP Servers
 toggles):
@@ -30,7 +29,8 @@ toggles):
   one condition nothing can override. It blocks *every* tool for that agent,
   not just one.
 - An **org deny** for a tool always blocks, regardless of what a local file
-  says.
+  says. It also beats an org **approval** rule that covers the same call, in
+  whichever order the two were added.
 - An **org allow** is a real override, not just "no deny exists." Toggling a
   tool to "Allowed" on the dashboard writes a signed rule that lifts a local
   `.prismor/agents.yaml` deny and a session's scoped-agent restriction for
@@ -67,6 +67,10 @@ is a different server: `mcp__posthog__*` does not match `mcp__posthog2__…`.
 The console's Extensions **Off** switch writes `Skill:<name>` and
 `mcp__<server>__*` entries. Allow entries stay exact: a server-wide tag can
 only tighten.
+
+A tag matches the name a server was given. To allow servers by what they run or
+connect to, see [Allowed MCP servers](mcp-allowlist.md). An org or local allow
+for a tool does not let a server past that list.
 
 ## Why this changed
 
@@ -107,7 +111,7 @@ Content-Type: application/json
 ```
 
 `scope` may be `org`, `agent`, `device`, or `session` — same scoping as tool
-denies. Tests: `prismor/tests/test_org_tool_denies.py`
+denies. Tests: `tests/test_org_tool_denies.py`
 (`test_org_allow_overrides_local_agent_deny`,
 `test_org_allow_overrides_session_scoped_deny`,
 `test_org_allow_does_not_lift_kill_switch`,

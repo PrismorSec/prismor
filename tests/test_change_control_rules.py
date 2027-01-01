@@ -132,6 +132,7 @@ MISSES = {
         "cargo publish -p my-crate --dry-run", "cargo publish --dry-run && cargo package",
         "cargo publish>build.log --dry-run",
         "cargo help publish", "cargo publish -h", "cargo package",
+        "cargo publish -n", "cargo publish -vn -p my-crate",
         'echo "cargo publish"', "git commit -m 'release: cargo package && cargo publish'",
     ],
     "git-reset-hard": [

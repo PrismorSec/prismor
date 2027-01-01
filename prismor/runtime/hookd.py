@@ -1,4 +1,4 @@
-"""Opt-in warm hook server: ``PRISMOR_HOOKD=1`` in the agent's environment.
+"""Warm hook server, on by default on POSIX; ``PRISMOR_HOOKD=0`` in the agent's environment turns it off.
 
 A hook process spends most of its life getting ready: interpreter start,
 ~300 module imports and ~450 regex compiles, then ~20 ms deciding. This keeps
@@ -32,6 +32,10 @@ CONNECT_TIMEOUT = 0.15
 IDLE_EXIT = 1800.0
 _V = 1
 _MAX_FRAME = 64 << 20
+
+#: True once this call was handed to the server. If it then runs in-process, it
+#: is the same call a second time, not a second install (_claim_hook_call).
+SENT = False
 
 
 def _sha256(data: bytes) -> bytes:
@@ -87,10 +91,57 @@ def _read_frame(conn) -> tuple:
 
 # ── client ──────────────────────────────────────────────────────────────────
 
+# Absolute markers of a root-managed (system) install, one per POSIX platform
+# that has fork (so the warm server could run): the Linux and macOS values of
+# system_install.SYSTEM_DIR / _MARKER. Kept here as literals, not imported, so
+# the per-call client path stays import-free; tests/test_hookd_system_off.py
+# asserts they stay in step with system_install.
+_SYSTEM_MARKERS = ("/etc/prismor/system.json",
+                   "/Library/Application Support/Prismor/system.json")
+
+
+def _system_managed() -> bool:
+    """True on a system install (a root-owned marker is present).
+
+    There policy, pause and unlock are root-owned, but the warm server's key
+    and socket would still be created in the *agent user's* own ``~/.prismor``
+    (the shim never sets ``PRISMOR_HOME``). A same-user agent -- exactly the
+    adversary a system install contains -- could then read that key, bind the
+    socket with a forged server and have every call answered "allow", floor
+    rules included. The client and the attacker are the same principal, so the
+    warm-server trust has no secret it can keep: fall back to in-process.
+    """
+    return any(os.path.isfile(marker) for marker in _SYSTEM_MARKERS)  # isfile swallows OSError itself
+
+
+def enabled() -> bool:
+    """On unless ``PRISMOR_HOOKD=0``; never without fork (Windows); never on a
+    system install, where the warm-server trust is forgeable (``PRISMOR_HOOKD``
+    cannot re-enable it, since a same-user agent controls its own environment).
+    """
+    return (os.environ.get("PRISMOR_HOOKD") != "0" and hasattr(os, "fork")
+            and not _system_managed())
+
+
+def _reply_timeout() -> float:
+    """How long to wait for the served call. The fork arms the same watchdog
+    as an in-process hook (``PRISMOR_HOOK_BUDGET_MS``, default 8000), so a
+    reply later than budget + 2 s means the server is stuck: fall back while
+    the agent's own hook timeout (15 s for some) still leaves room."""
+    raw = os.environ.get("PRISMOR_HOOKD_TIMEOUT")
+    if raw:
+        return float(raw)
+    try:
+        budget = max(int(os.environ.get("PRISMOR_HOOK_BUDGET_MS") or 8000), 0)
+    except ValueError:  # same fallback as hook_failclosed.hook_budget_ms
+        budget = 8000
+    return budget / 1000.0 + 2.0 if budget else 15.0
+
+
 def run_client():
     """Run this hook call on the warm server. Returns the exit code, or
     ``None`` (having written nothing) when the caller must run in-process."""
-    if os.environ.get("PRISMOR_HOOKD") != "1" or not hasattr(os, "fork") or sys.argv[1:2] != ["hook-dispatch"]:
+    if not enabled() or sys.argv[1:2] != ["hook-dispatch"]:
         return None
     import io
     enc, errs = "utf-8", "replace"  # never the locale codec (cp1252 on Windows)
@@ -112,6 +163,7 @@ def run_client():
 
 
 def _call(data: bytes, enc: str, errs: str):
+    global SENT
     import _socket
     from _operator import _compare_digest
     key_path, sock_path, marker = _paths()
@@ -137,16 +189,26 @@ def _call(data: bytes, enc: str, errs: str):
         nonce = os.urandom(16)
         umask = os.umask(0)
         os.umask(umask)
-        payload = marshal.dumps((_V, nonce, sys.argv[1:], dict(os.environ), os.getcwd(), umask, data,
+        # The fork's own parent is the server, so pass ours: agy_run.unattended()
+        # walks up from it to find the agent that launched this hook.
+        env = {**os.environ, "PRISMOR_HOOK_PPID": str(os.getppid())}
+        payload = marshal.dumps((_V, nonce, sys.argv[1:], env, os.getcwd(), umask, data,
                                  enc, errs, sys.argv[0]))
-        conn.settimeout(float(os.environ.get("PRISMOR_HOOKD_TIMEOUT") or 15))
+        conn.settimeout(_reply_timeout())
+        SENT = True
         conn.sendall(_frame(_mac(key, payload), payload))
-        mac, reply = _read_frame(conn)
+        while True:
+            mac, reply = _read_frame(conn)
+            if not _compare_digest(mac, _mac(key, nonce + reply)):
+                return None
+            answer = marshal.loads(reply)  # nosec B302 - only after its HMAC verified
+            if answer[0] != "waiting":
+                break
+            # A person is being asked (hook_failclosed.person_wait): that long on top.
+            conn.settimeout(float(answer[1]) + _reply_timeout())
     finally:
         conn.close()
-    if not _compare_digest(mac, _mac(key, nonce + reply)):
-        return None
-    code, out, err = marshal.loads(reply)  # nosec B302 - only after its HMAC verified
+    code, out, err = answer
     if type(code) is not int or type(out) is not bytes or type(err) is not bytes:
         return None
     for fd, chunk in ((1, out), (2, err)):
@@ -171,7 +233,7 @@ def _spawn(marker: str) -> None:
         return
     import subprocess
     code = f"import sys; sys.path[:] = {sys.path!r}; from prismor.runtime.hookd import serve; serve()"
-    subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    subprocess.Popen([sys.executable, "-I", "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, cwd=_home())
 
 
@@ -279,7 +341,7 @@ def serve() -> None:
     try:
         os.makedirs(os.path.dirname(key_path), exist_ok=True)
         try:
-            fd = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            fd = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
             os.write(fd, os.urandom(32))
             os.close(fd)
         except FileExistsError:
@@ -389,16 +451,23 @@ def _child(conn, key: bytes) -> None:
         if v != _V or argv[:1] != ["hook-dispatch"]:
             os._exit(0)
         conn.settimeout(None)
-        code, out, err = _run(argv0, argv, env, cwd, umask, data, enc, errs)
-        reply = marshal.dumps((code, out, err))
-        conn.sendall(_frame(_mac(key, nonce + reply), reply))
+
+        def send(result: tuple) -> None:
+            reply = marshal.dumps(result)
+            conn.sendall(_frame(_mac(key, nonce + reply), reply))
+
+        def hung_up() -> bool:
+            import select
+            import socket  # the client sends nothing after its request
+            return bool(select.select([conn], [], [], 0)[0]) and conn.recv(1, socket.MSG_PEEK) == b""
+        send(_run(argv0, argv, env, cwd, umask, data, enc, errs, send, hung_up))
     except BaseException:  # noqa: BLE001 - no reply: the client runs the call itself
         pass
     finally:
         os._exit(0)
 
 
-def _run(argv0, argv, env, cwd, umask, data, enc, errs) -> tuple:
+def _run(argv0, argv, env, cwd, umask, data, enc, errs, send=None, hung_up=None) -> tuple:
     """Become the hook process the client would have been, run it, and
     return (exit code, stdout bytes, stderr bytes)."""
     import atexit
@@ -422,8 +491,18 @@ def _run(argv0, argv, env, cwd, umask, data, enc, errs) -> tuple:
     sys.stderr = sys.__stderr__ = io.TextIOWrapper(io.open(2, "wb", closefd=False), encoding=enc,
                                                    errors="backslashreplace", newline="\n", line_buffering=True)
     sys.argv = [argv0, *argv]
-    from prismor.runtime import cli, perf
+    from prismor.runtime import cli, hook_failclosed, perf
     perf.reset()
+
+    def output(code: int) -> tuple:
+        # pread: the streams stay where they are, the watchdog may be mid-write.
+        return (code, *(os.pread(fh.fileno(), os.fstat(fh.fileno()).st_size, 0) for fh in files[1:]))
+    if send is not None:
+        # The watchdog ends this process without returning here: its answer is
+        # the call's answer, sent before the timeout is recorded (#1328).
+        hook_failclosed.ANSWER = lambda code: send(output(code))
+        hook_failclosed.WAITING = lambda seconds: send(("waiting", seconds))
+        hook_failclosed.CALLER_GONE = hung_up
     try:
         cli._HOOK_T0 = float(env.get("PRISMOR_HOOK_T0") or 0) or cli._HOOK_T0
     except ValueError:
@@ -456,9 +535,7 @@ def _run(argv0, argv, env, cwd, umask, data, enc, errs) -> tuple:
             stream.flush()
         except Exception:  # nosec B110 - as at shutdown: a failed flush is dropped
             pass
-    files[1].seek(0)
-    files[2].seek(0)
-    return code, files[1].read(), files[2].read()
+    return output(code)
 
 
 if __name__ == "__main__":

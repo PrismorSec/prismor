@@ -195,7 +195,7 @@ def signing_payload(record: Dict[str, Any]) -> Dict[str, Any]:
 def canonical(payload: Dict[str, Any]) -> bytes:
     return json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    ).encode("utf-8", "backslashreplace")  # see audit_trail._canonical
 
 
 def sign_record(record: Dict[str, Any]) -> Dict[str, Any]:

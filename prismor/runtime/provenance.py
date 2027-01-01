@@ -318,6 +318,7 @@ def read_tags(entry: Dict[str, Any], session: str) -> Set[str]:
 
 _WRITE_FLAGS = {"-o", "--output", "-O", "--output-document"}
 _COPY_CMDS = {"cp", "mv", "install"}
+_DELETE_CMDS = {"rm", "unlink", "shred"}
 _FETCH_CMDS = {"curl", "wget"}
 # The short flag naming the output file, ending a cluster (`curl -sSLo f`,
 # `wget -qO f`). ponytail: only as the last letter of the cluster; an
@@ -350,12 +351,43 @@ _MARK_RE = re.compile("\x00(\\d+)\x00")
 _MAX_DEPTH = 4
 
 
+_REMOTE_NAME = re.compile(r"-[A-Za-z#]*O[A-Za-z#]*|--remote-name(?:-all)?")
+_NO_FILE = re.compile(r"-[A-Za-z]*O|--output-document|--spider")
+
+
+def _named_by_url(cmd: str, args: List[str]) -> List[str]:
+    """Files a fetch names after its URLs: ``curl -O URL``, and ``wget URL``
+    unless it is told where to write. ponytail: a server-chosen name (``curl
+    -J``, a redirect) is not followed."""
+    if cmd == "curl" and not any(_REMOTE_NAME.fullmatch(a) for a in args):
+        return []
+    if cmd == "wget" and any(_NO_FILE.match(a) for a in args):
+        return []
+    folder = ""
+    names: List[str] = []
+    for a, nxt in zip(args, args[1:] + [""]):
+        if a in ("--output-dir", "--directory-prefix") or (cmd == "wget" and a == "-P"):
+            folder = nxt
+        elif a.startswith(("--output-dir=", "--directory-prefix=")):
+            folder = a.split("=", 1)[1]
+        elif _word(a) and not a.startswith("-") and ("://" in a or "/" in a):
+            path = re.sub(r"^[A-Za-z][\w+.-]*://", "", a)
+            path = re.split(r"[?#]", path, maxsplit=1)[0] if cmd == "curl" else path.split("#", 1)[0]
+            name = path.rsplit("/", 1)[1] if "/" in path else ""
+            if name or cmd == "wget":
+                names.append(name or "index.html")
+    return [os.path.join(folder, n) for n in names]
+
+
 class ShellScan(NamedTuple):
     """What one shell command touches, as resolved artifact keys."""
 
     reads: Set[str]
     writes: Set[str]
     fetched: Set[str]  # the writes that are a fetch landing on disk
+    # Paths it removes (`rm`, `unlink`, `git rm`, a `mv` source), as written:
+    # a glob or a directory stays one key, matched against known files later.
+    deleted: Set[str] = frozenset()  # type: ignore[assignment]
 
 
 def _closing_paren(text: str, start: int) -> int:
@@ -601,7 +633,7 @@ class _Scanner:
         self.cwd = cwd
         # False after `cd $S` / `cd -`: relative paths then name no known file.
         self.cwd_known = True
-        self.out = ShellScan(set(), set(), set())
+        self.out = ShellScan(set(), set(), set(), set())
         self.tainted: Set[str] = set()
         self.parts: List[Tuple[str, str]] = []
         self.evaluated: Dict[int, bool] = {}
@@ -699,6 +731,8 @@ class _Scanner:
                         skip_next = True
                     elif tok in _SKIP_NEXT:
                         skip_next = True
+                    elif tok == "-O" and cmd == "curl":
+                        pass  # takes no value; see _named_by_url
                     elif tok in _WRITE_FLAGS and cmd in _FETCH_CMDS:
                         seg_writes.add(self.path(nxt))
                         skip_next = True
@@ -713,6 +747,9 @@ class _Scanner:
                     elif _word(tok) and not tok.startswith("-"):
                         positional.append(tok)
 
+                if cmd in _FETCH_CMDS:
+                    seg_writes |= {self.path(n) for n in _named_by_url(cmd, args)}
+
                 # Fetched content reaches this segment from a fetch it runs,
                 # from the pipe, or from a word that expands to one.
                 seg_carries = (
@@ -721,6 +758,12 @@ class _Scanner:
                 )
                 if cmd in _READ_CMDS and seg_carries:
                     self.tainted.update(positional)
+
+                if cmd in _DELETE_CMDS or (cmd == "git" and positional[:1] == ["rm"]):
+                    gone = positional[1:] if cmd == "git" else positional
+                    out.deleted.update(self.path(a) for a in gone)
+                elif cmd == "mv" and len(positional) >= 2:
+                    out.deleted.update(self.path(a) for a in positional[:-1])
 
                 if cmd == "tee":
                     seg_writes |= {self.path(a) for a in positional}

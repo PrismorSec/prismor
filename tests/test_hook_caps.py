@@ -209,7 +209,11 @@ def test_modify_verdict_per_agent(agent, tmp_path):
     proc, out = _dispatch(agent, ws, tmp_path / "home", {"session_id": f"mod-{agent}", **_MODIFY_PAYLOADS[agent]},
                          extra_env={"PRISMOR_REWRITE_AUTO_APPROVE": "1"})
     if agent in ("copilot", "kiro"):
-        assert proc.returncode == 2 and out is None  # cannot rewrite: fail closed to DENY
+        assert proc.returncode == 2  # cannot rewrite: fail closed to DENY
+        if agent == "copilot":  # in the JSON both Copilot hosts read
+            assert out["permissionDecision"] == out["hookSpecificOutput"]["permissionDecision"] == "deny"
+        else:
+            assert out is None
         return
     assert proc.returncode == 0, proc.stderr
     hso = out["hookSpecificOutput"]

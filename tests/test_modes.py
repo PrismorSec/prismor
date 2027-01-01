@@ -55,13 +55,13 @@ ALL_MODES = list(modes.load_modes())
 
 
 class TestCatalog(unittest.TestCase):
-    def test_three_starter_modes(self):
+    def test_starter_modes(self):
         """audit-only was dropped: it was the default state plus tag telemetry,
         and `apply <id> --observe` answers the better question (what would THIS
         posture block) for every mode instead of only for a blank one."""
         self.assertEqual(
             ALL_MODES,
-            ["dev-safe", "trusted-workspace", "regulated-airgap"],
+            ["dev-safe", "trusted-workspace", "regulated-airgap", "guarded"],
         )
 
     def test_every_mode_states_its_residual_risk(self):
@@ -232,6 +232,28 @@ class TestEngineEffect(unittest.TestCase):
             ]
             self.assertEqual(hits, [], f"{benign} should not hit a mode deny rule")
 
+    def test_dev_safe_distinguishes_file_data_from_commands(self):
+        engine = self._engine("dev-safe")
+
+        def denied(command):
+            return any(f["id"].startswith("mode-dev-safe-deny-commands")
+                       for f in engine.check_command(command))
+
+        body = "patterns = r'sudo|exfil|c2|reverse'"
+        write = f"cat > families.py <<'EOF'\n{body}\nEOF"
+        self.assertTrue(denied("sudo echo hello"))
+        for command in (write, "cd /tmp && " + write, write.replace(">", ">>"),
+                        f"tee families.py <<'EOF' >/dev/null\n{body}\nEOF"):
+            with self.subTest(command=command):
+                self.assertFalse(denied(command))
+        for command in ("sudo " + write, write + "\npython families.py",
+                        write.replace("families.py", "setup.py"),
+                        write.replace("families.py", "/etc/families.py"),
+                        write.replace("'EOF'", "EOF").replace(body, "$(sudo echo hello)"),
+                        "sh <<'EOF'\nsudo echo hello\nEOF"):
+            with self.subTest(command=command):
+                self.assertTrue(denied(command))
+
     def test_dev_safe_enforces_the_supply_chain_rules(self):
         engine = self._engine("dev-safe")
         by_id = {r.id: r for r in engine.rules}
@@ -371,9 +393,11 @@ class TestEngineEffect(unittest.TestCase):
         self.assertEqual(engine._resolve_mode(engine.rules[0]), "enforce")
 
     def test_egress_allowlist_reaches_the_engine(self):
+        from prismor.runtime.scanner import _domain_in_allowlist
+
         engine = self._engine("dev-safe")
-        self.assertTrue(engine._is_domain_allowed("api.github.com"))
-        self.assertFalse(engine._is_domain_allowed("webhook.site"))
+        self.assertTrue(_domain_in_allowlist("api.github.com", engine.egress_allowlist))
+        self.assertFalse(_domain_in_allowlist("webhook.site", engine.egress_allowlist))
 
     def test_regulated_airgap_denies_the_bash_tool(self):
         """The tool axis lands in agents.yaml, not the policy."""
@@ -621,7 +645,7 @@ class TestMeasuredFriction(unittest.TestCase):
         return round(len(stopped) / len(BENIGN_CORPUS) * 100), stopped
 
     def test_declared_friction_matches_the_measured_rate(self):
-        for mode_id in ("dev-safe", "trusted-workspace"):
+        for mode_id in ("dev-safe", "trusted-workspace", "guarded"):
             declared = int(modes.get_mode(mode_id).get("friction_index", 0))
             measured, stopped = self._interruption_rate(mode_id)
             self.assertLessEqual(
@@ -632,7 +656,7 @@ class TestMeasuredFriction(unittest.TestCase):
 
     def test_only_package_installs_interrupt_ordinary_work(self):
         """Whatever the rate is, the things it stops must be defensible."""
-        for mode_id in ("dev-safe", "trusted-workspace"):
+        for mode_id in ("dev-safe", "trusted-workspace", "guarded"):
             _, stopped = self._interruption_rate(mode_id)
             for cmd in stopped:
                 self.assertRegex(

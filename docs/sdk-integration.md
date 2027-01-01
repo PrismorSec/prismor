@@ -50,6 +50,10 @@ matched field: `shell→command`, `file_read|file_write→path`, `network→url`
 > and the runtime sends each call to a Prismor-run evaluator instead of the
 > local engine. See [hosted-evaluation.md](hosted-evaluation.md).
 
+The guards for OpenAI Agents, LangChain, CrewAI, browser-use, LlamaIndex,
+smolagents and Vercel AI default to `mode="observe"`, which logs and blocks
+nothing. Pass `mode="enforce"` to block.
+
 ## Multi-tenant subjects
 
 One deployed agent serves many users. Attribute each call with `use_subject`
@@ -84,6 +88,8 @@ See [identity-verification.md](identity-verification.md).
 | CrewAI | `tool.func` / `_run` / `run` | `guard_tools([...], subject=...)` |
 | browser-use | `Registry.execute_action` | `guard_controller(controller, subject=...)` |
 | Vercel AI (TS) | `tool.execute` → HTTP | `prismorTools({...}, { subject })` |
+
+The other adapters are in the [framework overview](frameworks-overview.md).
 
 ### OpenAI Agents
 ```python
@@ -129,6 +135,9 @@ await generateText({ model, tools, prompt });
   "event_type":"shell", "agent":"vercel-ai", "mode":"enforce",
   "session_id":"req-1", "subject":"user:alice", "workspace":"/srv/app" }
 ```
+`workspace` is ignored unless the server runs with
+`PRISMOR_EVAL_ALLOW_REQUEST_WORKSPACE=1`; otherwise its own `--workspace` applies.
+
 → `200 {"allow":false,"reason":"[HIGH] …","findings":[…],"subject":{…}}`. Subject
 and agent name may also be sent as `X-Prismor-Subject` / `X-Prismor-Agent-Name`
 headers; the user's IdP token goes in `X-Prismor-Identity: Bearer <jwt>`, and the
@@ -136,11 +145,7 @@ call's target in a `resource` body field ([attribute conditions](attribute-condi
 
 ## Failure behavior
 
-The eval-server is local; if it is unreachable the HTTP client treats the call as
-allowed so an infrastructure fault never breaks the agent. **Note:** failure
-handling is not yet uniform across all adapters — a known open item, with an
-intended single policy. For non-loopback binds of the eval-server, an auth
-follow-up is also planned.
+If the eval-server is unreachable, the TypeScript adapters fail closed in enforce mode and open in observe mode; `failMode` overrides either. A Python adapter pointed at a hosted evaluator does the same, without the override. For a non-loopback bind, require a bearer token with `--api-key` or `PRISMOR_EVAL_KEY`.
 
 ## Licensing
 
