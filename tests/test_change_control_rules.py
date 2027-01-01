@@ -16,6 +16,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from prismor.runtime.policy_engine import PolicyEngine
 
 HITS = {
+    "cargo-publish": [
+        "cargo publish", "cargo +stable publish -p my-crate --registry staging",
+        "cargo publish --dry-run && cargo publish",
+        "cargo publish # --dry-run",
+        'cargo publish --manifest-path "--dry-run example/Cargo.toml"',
+    ],
     "gem-push": [
         "gem push pkg/example.gem",
         'gem push --host https://gems.example "pkg/my gem.gem"',
@@ -152,6 +158,13 @@ HITS = {
 }
 
 MISSES = {
+    "cargo-publish": [
+        "cargo publish -p my-crate --dry-run", "cargo publish --dry-run && cargo package",
+        "cargo publish>build.log --dry-run",
+        "cargo help publish", "cargo publish -h", "cargo package",
+        "cargo publish -n", "cargo publish -vn -p my-crate",
+        'echo "cargo publish"', "git commit -m 'release: cargo package && cargo publish'",
+    ],
     "gem-push": [
         "gem build example.gemspec", "gem help push", "gem push pkg/example.gem -h",
         "gem push --host https://gems.example",
@@ -324,6 +337,7 @@ class ChangeControlRules(unittest.TestCase):
 
 
 @pytest.mark.parametrize("rule,command,safe_command", [
+    ("cargo-publish", "cargo publish --dry-run && cargo publish", "cargo publish --dry-run"),
     ("gem-push", "gem push --help && gem push pkg/example.gem", "gem push --help"),
     ("git-clean-force", "git clean -fdx", "git clean -ndx"),
     ("git-stash-delete", "git stash clear", "git stash list"),

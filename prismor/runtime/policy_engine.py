@@ -188,6 +188,7 @@ _SHELL_SYNTAX_RULE_IDS = frozenset({
     "dos-resource-exhaustion",
     "remote-execution",
     "rce-canary",
+    "cargo-publish",
     "git-remote-hijack",
     "nudge-git-force-push",
     "git-branch-force-delete",
