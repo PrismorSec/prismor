@@ -74,6 +74,8 @@ HITS = {
     ],
     "twine-upload": [
         "twine upload dist/*",
+        "uv run twine upload dist/*", "uvx twine upload dist/*", "poetry run twine upload dist/*",
+        "uv run python -m twine upload dist/*", "python -u -m twine upload dist/*",
         ".venv/bin/python3 -m twine upload --repository testpypi dist/*.whl",
         "python -m twine check dist/* && python -m twine upload dist/*",
         "twine upload --help && twine upload dist/*",
@@ -201,6 +203,7 @@ MISSES = {
     ],
     "twine-upload": [
         "twine check dist/*", "python -m twine check dist/*",
+        "uv run twine check dist/*", "uv add twine", "uvx twine upload --help",
         "twine --help", "twine upload dist/* --help", "python -m twine upload -h",
         'echo "twine upload dist/*"', "git commit -m 'release: build && twine upload dist/*'",
         "printf '%s' 'example:\ntwine upload dist/*\n'",

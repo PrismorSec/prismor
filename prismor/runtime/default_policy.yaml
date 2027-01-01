@@ -3199,7 +3199,9 @@ rules:
              (?:[\n;&|(`]|(?<![^\s;&|()])\#[^\n]*\n))*[ \t]*
           (?:(?:sudo|env|exec|command)[ \t]+|\w+=[^\s;&|]+[ \t]+)*
           (?:(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+['"])?
-          (?:[^\s;&|'"]*/)?(?:twine|python(?:3(?:\.\d+)?)?[ \t]+-m[ \t]+twine)
+          # Project and tool runners start Twine too.
+          (?:(?:(?:uv|poetry|pdm|pipenv|hatch|pipx)[ \t]+run|uvx)[ \t]+)?
+          (?:[^\s;&|'"]*/)?(?:twine|python(?:3(?:\.\d+)?)?(?:[ \t]+-[uBIE])*[ \t]+-m[ \t]+twine)
           (?:[ \t]+--no-color)*[ \t]+upload(?=[\s;&|()<>'"]|$)
           # Help anywhere in this invocation stops the upload. After -- it is a filename.
           (?!(?:[ \t]+(?!['"]?--['"]?(?=\s|$)|\#)
