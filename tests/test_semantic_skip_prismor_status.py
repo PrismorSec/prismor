@@ -132,7 +132,7 @@ def test_top_level_help_does_not_trip_the_keyword_heuristic(capsys):
     assert _heuristic_analyze(text).risk_score < 0.45
 
 
-# ── #882: subcommand help pages still tripped the heuristic ───────────────
+# ── #882: subcommand help pages must stay below the heuristic ───────────────
 
 def _help_pages():
     import argparse
@@ -148,7 +148,8 @@ def _help_pages():
 
 
 # Inside a chain like `prismor cloak --help; ls` no exemption applies, so the
-# help text itself has to score clean. `prismor cloak --help` scored 0.88.
+# help text itself has to score clean. This keeps a new help string from
+# bringing that back.
 # COLUMNS moves argparse's line wraps, and a signal can match across a wrap.
 @pytest.mark.parametrize("columns", ["60", "200"])
 def test_no_help_page_trips_the_keyword_heuristic(monkeypatch, columns):
