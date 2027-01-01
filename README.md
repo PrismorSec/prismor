@@ -185,7 +185,7 @@ The judge runs on a login you already have — no API key needed. `prismor setup
 ```bash
 prismor setup --non-interactive --judge claude   # Claude Code CLI, your Claude login
 prismor setup --non-interactive --judge codex    # Codex CLI, your ChatGPT login
-prismor setup --non-interactive --judge api --judge-model gpt-4o-mini   # any litellm model + key
+prismor setup --non-interactive --judge api --judge-model gpt-6-luna   # any litellm model + key
 ```
 
 ```yaml
@@ -218,7 +218,7 @@ Sessions, findings, threat categories, agent breakdowns, and a live event feed -
 
 <h3>Local dashboard as an agent control plane</h3>
 
-<img src="assets/session-flow.png" width="90%" alt="Prismor dashboard: a session's flow with problems, changes and the tool-call detail panel showing a blocked command"/>
+<img src="assets/session-flow.png" width="90%" alt="Prismor dashboard: a session's subagents drawn as a map, its calls below, and the detail panel showing a blocked command"/>
 
 
 ---

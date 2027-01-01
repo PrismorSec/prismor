@@ -89,36 +89,43 @@ def stamp(event: Dict[str, Any], agent_name: str, session_id: str, *, reserve: b
         with file_lock(path):
             recs = records(session_id)
             now = time.time()
+            # One rid for every line this call adds: a blocked call releases all.
+            rid = uuid.uuid4().hex[:16]
+            added: List[Dict[str, Any]] = []
+            parent = str(meta.get("parent_agent_name") or agent_name)
             if sub_id:
-                parent = str(meta.get("parent_agent_name") or agent_name)
                 mine = next((r for r in recs if r.get("kind") == "start" and r.get("id") == sub_id), None)
                 if mine is not None:
                     meta.setdefault("subagent_number", mine.get("number", 1))
                     meta.setdefault("subagent_age", max(0, int(now - float(mine.get("ts", now)))))
-                    return
-                line = {"kind": "start", "id": str(sub_id), "type": meta.get("subagent_type"), "parent": parent,
-                        "chain": meta.get("subagent_chain") or [], "number": _number(recs, "start", parent)}
-                meta.setdefault("subagent_age", 0)
-            else:
+                else:
+                    added.append({"kind": "start", "id": str(sub_id), "type": meta.get("subagent_type"),
+                                  "parent": parent, "chain": meta.get("subagent_chain") or [],
+                                  "number": _number(recs, "start", parent)})
+                    meta.setdefault("subagent_number", added[0]["number"])
+                    meta.setdefault("subagent_age", 0)
+            if _is_spawn(event):
+                # A launch made by a subagent counts against the same parent, so
+                # a cap holds for the whole tree and nesting cannot multiply it.
                 key = _spawn_key(event)
                 mine = next((r for r in recs if key and r.get("kind") == "spawn" and r.get("key") == key), None)
                 if mine is not None:
-                    meta.setdefault("subagent_number", mine.get("number", 1))
-                    return
-                # A call that launches several (agy `swarm add` with n or tasks)
-                # takes that many numbers; the call reads the last one.
-                count = max(1, int(meta.get("spawn_count") or 1))
-                line = {"kind": "spawn", "key": key, "type": str(event.get("subagent_type") or ""),
-                        "parent": agent_name, "number": _number(recs, "spawn", agent_name) + count - 1,
-                        **({"count": count} if count > 1 else {})}
-            meta.setdefault("subagent_number", line["number"])
-            if not reserve:
+                    meta["subagent_number"] = mine.get("number", 1)
+                else:
+                    # A call that launches several (agy `swarm add` with n or
+                    # tasks) takes that many numbers; the call reads the last one.
+                    count = max(1, int(meta.get("spawn_count") or 1))
+                    added.append({"kind": "spawn", "key": key, "type": str(event.get("subagent_type") or ""),
+                                  "parent": parent, "number": _number(recs, "spawn", parent) + count - 1,
+                                  **({"count": count} if count > 1 else {})})
+                    meta["subagent_number"] = added[-1]["number"]
+            if not reserve or not added:
                 return
-            line.update(ts=now, rid=uuid.uuid4().hex[:16])
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(line) + "\n")
-            meta["_delegation_rid"] = line["rid"]
+                for line in added:
+                    fh.write(json.dumps({**line, "ts": now, "rid": rid}) + "\n")
+            meta["_delegation_rid"] = rid
     except Exception:
         pass
 
