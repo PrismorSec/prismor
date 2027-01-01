@@ -557,8 +557,8 @@ def _poetry_deps(data: Dict[str, Any]) -> Iterator[Dict[str, str]]:
             version = one.get("version") if isinstance(one, dict) else one
             if isinstance(version, str):
                 version = version.strip()
-                if version[:1].isdigit():  # Poetry reads a bare version as an exact one
-                    version = f"=={version}"
+                if re.match(r"=?\s*\d", version):  # Poetry reads "2.4.6" and "=2.4.6" as exact
+                    version = "==" + version.lstrip("= ")
                 yield {"name": name, "version": "" if version == "*" else version, "ecosystem": "pip"}
 
 

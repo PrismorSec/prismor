@@ -83,6 +83,7 @@ def _pyproject(tmp_path: Path, body: str) -> list[tuple[str, str]]:
 @pytest.mark.parametrize("body", [
     '[tool.poetry.dependencies]\npython = "^3.10"\nmistralai = "2.4.6"\n',
     '[tool.poetry.dependencies]\nmistralai = "==2.4.6"\n',
+    '[tool.poetry.dependencies]\nmistralai = "=2.4.6"\n',
     '[tool.poetry.dependencies.mistralai]\nversion = "2.4.6"\nextras = ["agents"]\n',
     '[tool.poetry.dependencies]\nmistralai = [{ version = "2.4.6", python = ">=3.10" }]\n',
     '[tool.poetry.dev-dependencies]\nmistralai = "2.4.6"\n',
