@@ -73,6 +73,24 @@ def _org_enforces(agent: str) -> bool:
     return False
 
 
+def _busy_note() -> str:
+    """What to do when the machine, not the call, is why time ran out; else "".
+
+    Twice as many waiting processes as cores: a rewritten command would time
+    out as well, so do not ask for one. The agent reads this, so it says to ask
+    the user, not to close things itself. Windows has no load average.
+    """
+    try:
+        load, cores = os.getloadavg()[0], os.cpu_count() or 1
+    except (AttributeError, OSError):
+        return ""
+    if load < 2 * cores:
+        return ""
+    return (f"This computer is overloaded (load {load:.0f} on {cores} cores), so the call itself is "
+            "probably not the cause. Ask the user to close idle agent sessions or heavy jobs, then "
+            "try it again. ")
+
+
 def handle_crash(rest: List[str], crash: BaseException, data: Optional[str] = None) -> None:
     """Turn a crash into a deny when the hook enforces. Always raises SystemExit.
 
@@ -113,9 +131,11 @@ def handle_crash(rest: List[str], crash: BaseException, data: Optional[str] = No
             sys.stdout.write("{}\n")  # no opinion; failClosed counts empty output as a failure
         raise SystemExit(_pass_code(agent))
     _DENIED = True
-    fix = ("Shorten the command or payload, or raise PRISMOR_HOOK_BUDGET_MS. "
-           "`prismor query` on hook_timings shows which stage was slow."
-           if isinstance(crash, TimeoutError) else "Reinstall or upgrade prismor to fix it.")
+    if not isinstance(crash, TimeoutError):
+        fix = "Reinstall or upgrade prismor to fix it."
+    else:
+        fix = _busy_note() or "Shorten the command or payload, or raise PRISMOR_HOOK_BUDGET_MS. "
+        fix += "`prismor status --perf` shows how slow recent calls were."
     reason = msg + "blocked because this hook enforces and could not decide. " + fix
     sys.stderr.write(reason + "\n")
     codex_windows = agent == "codex" and os.name == "nt"
@@ -559,6 +579,9 @@ def arm_watchdog(rest: List[str], data: Optional[str]):
                 # The timer fires once: if something in the work swallows this,
                 # the real deadline must still come.
                 _SET_TIMER(max(hard + _EXTRA - time.monotonic(), 0.001))
+            perf = sys.modules.get("prismor.runtime.perf")
+            if perf is not None:
+                perf.CUTS = getattr(perf, "CUTS", 0) + 1  # the rule under way is not at fault
             raise SoftDeadline()
         state["live"] = False
         code: object = 1

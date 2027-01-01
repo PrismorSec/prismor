@@ -234,6 +234,8 @@ def _was_block(enrichment_json: Optional[str]) -> bool:
         meta = json.loads(enrichment_json) or {}
     except (ValueError, TypeError):
         return True
+    if meta.get("contextInert"):
+        return False  # matched quoted text; the call ran
     return meta.get("action") == "block" and meta.get("mode") != "observe"
 
 

@@ -360,7 +360,8 @@ approve`, `prismor extensions approve` and `prismor memory approve` do the same
 for the files they accept, and stop if a file changed while you were typing.
 
 With no password set, approving refuses; set one with
-`prismor unlock --set-password`.
+`prismor unlock --set-password`. See
+[what else changes without one](pause-and-login.md#with-no-password-set).
 
 The approval covers the same agent making the same tool call with the same
 input in the same session and working directory, even when global and project
@@ -470,7 +471,7 @@ outside all of this, the same as every other Prismor control.
 | `prismor sandbox <status\|check\|on\|off\|try\|run>` | `--workspace` | OS sandbox (Seatbelt on macOS, bubblewrap or Landlock on Linux) for allowed shell commands: show what is confined, check the engine, turn it on or off for this workspace, or run one command confined. See [Prismor Sandbox](sandbox.md). |
 | `prismor egress show` | `--workspace` | Effective network egress policy, its mode, and which layer (default / project / org) set it. See [Network Isolation](network-isolation.md). |
 | `prismor egress report` | `--last N`, `--fail-on-block`, `--workspace` | Every destination recorded sessions actually contacted, with the verdict the current policy gives it. The on-ramp before flipping to enforce; `--fail-on-block` gates CI. |
-| `prismor egress test <target>...` | `--agent <name>`, `--workspace` | Dry-run a URL, host, or whole shell command against the policy. Exit `1` if anything would be blocked. |
+| `prismor egress test <target>...` | `--agent <name>`, `--workspace` | Dry-run a URL, host, or whole shell command against the policy. `not listed` means no entry matches: the request would go through, but the host has not been checked. Exit `1` if anything would be blocked. |
 | `prismor egress allow <host>...` | `--reason`, `--workspace` | Add hosts, wildcards, IPs, or CIDRs to `settings.egress.allow` (`egress deny` / `egress rm` for the others). |
 | `prismor egress mode <observe\|enforce>` | `--workspace` | Flip enforcement (`egress default <allow\|deny>` sets the no-match verdict; `egress enable` / `disable` toggle screening). |
 | `prismor mirror on` | `--mode <enforce\|observe>`, `--agent <claude\|codex\|opencode\|claude-desktop>`, `--allow-tools`, `--workspace` | Serve `Bash`/`Read`/`Write`/`Edit`/`Glob`/`Grep`/`WebFetch` through Prismor instead of Claude Code's own: registers the `prismor-tools` MCP server and denies the native tools in `.claude/settings.json` (backups as `*.pre-mirror.bak`, nothing else touched). Also trusts the server for this project and carries your existing tool permissions onto the mirrored names — without those the agent boots with no tools at all. `--allow-tools` pre-allows the whole roster for headless runs. Verifies the server starts before denying anything. Takes effect on the next session. `--agent codex` and `--agent claude-desktop` wire those hosts machine-wide instead; the desktop app has no deny-list, so there the mirror adds governed tools without removing the app's own. Claude Code keeps its native `WebFetch` (already hook-screened, and it summarises the page); OpenCode's is disabled too, so a session started without plugins (`opencode --pure`) still fetches through Prismor. See [MCP Gateway](mcp-gateway.md#mirrored-built-ins---mirror-prismor-mirror). |
@@ -610,7 +611,7 @@ Full policy model, rule schema, and the default rule list: [Prismor](prismor-run
 | `prismor cloak status` | `--scope` | Show whether cloaking hooks are installed + secret count. |
 | `prismor cloak run -- <command>` | — | Run a command with `@@SECRET:name@@` placeholders resolved locally and stdout/stderr scrubbed. Use this for Codex, whose hooks are block-only. |
 | `prismor cloak pattern <list\|add\|remove>` | — | Manage the secret-detection regexes. |
-| `prismor sweep [PATH…]` | `--redact`, `--clean`, `--restore`, `--show-vault`, `--purge`, `--all`, `--file FILE` | Find secrets already leaked into AI tool configs and vault/redact them. Scans the AI tool config directories, or the paths you pass. `--all` and `--file` apply to `--restore`: restore every vault entry, or only one file. `--purge` goes with `--redact` and skips the vault, so nothing can be recovered. `--dirs` is a deprecated spelling of the positional paths. |
+| `prismor sweep [PATH…]` | `--redact`, `--clean`, `--include-weak`, `--restore`, `--show-vault`, `--purge`, `--all`, `--file FILE` | Find secrets already leaked into AI tool configs and vault/redact them. Scans the AI tool config directories, or the paths you pass. `--all` and `--file` apply to `--restore`: restore every vault entry, or only one file. `--redact` and `--clean` act only on known vendor key formats; `--include-weak` adds the other possible secrets. `--purge` goes with `--redact` and skips the vault, so nothing can be recovered. `--dirs` is a deprecated spelling of the positional paths. |
 
 Design, setup, best practices, and threat model: [Sweep & Cloak](sweep-and-cloak.md).
 

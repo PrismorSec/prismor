@@ -165,9 +165,9 @@ A few things do make network requests:
 
 - **Update check.** Prismor asks PyPI for the latest version at most once a
   day. Set `PRISMOR_NO_UPDATE_CHECK=1` to stop it.
-- **Dashboard icons.** Your browser loads agent icons from `thesvg.org`, and the
-  favicon of each site an agent read from that site. Session data is not sent,
-  but those sites see the request.
+- **Site icons in the dashboard.** Your browser loads the favicon of each site an
+  agent read, from that site. Session data is not sent, but those sites see the
+  request. All other icons ship with Prismor.
 - **Cost prices.** To estimate token cost, Prismor downloads a public price
   list at most every 12 hours. Set `PRISMOR_PRICING_OFFLINE=1` to never fetch.
 - **Advisory feed, only when you ask.** The feed that shipped with your
@@ -195,7 +195,8 @@ on, which also sends commands, command output, file paths, URLs, file contents,
 prompts and responses, with secrets stripped. An admin can turn it off, and then
 none of that is sent, except for an MCP server set to `logPayloads: true`.
 `prismor enroll-status` shows `capture: FULL` while it is on. Personal projects
-send nothing.
+send nothing. If one session works in both kinds of project, the control plane
+is told that part of it stayed on your machine, and nothing about that part.
 Details: [Connecting to the platform](connecting-to-the-platform.md#3-redacted-telemetry-what-leaves-the-box)
 and [Telemetry receipts](telemetry-receipts.md).
 

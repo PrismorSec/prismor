@@ -17,6 +17,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
 OSV_QUERY_URL = "https://api.osv.dev/v1/query"
@@ -315,7 +316,7 @@ def fetch_vulns_batch(
     # Phase 1: batch-query IDs only.
     id_map: Dict[Tuple[str, str, str], List[str]] = {}
     all_ids: set = set()
-    chunk_size = 100
+    chunk_size = 1000  # the most OSV takes; it answers this about as fast as 100
     for start in range(0, len(to_query), chunk_size):
         chunk = to_query[start:start + chunk_size]
         body = {
@@ -334,9 +335,9 @@ def fetch_vulns_batch(
     # Phase 2: full details for each distinct ID, capped. Malware first: "MAL-"
     # sorts after "GHSA-", so a big tree's malware records were the ones cut.
     ids_to_fetch = sorted(all_ids, key=lambda i: (not i.startswith("MAL-"), i))[:_BATCH_DETAIL_FETCH_CAP]
-    detail_cache: Dict[str, Optional[dict]] = {}
-    for vid in ids_to_fetch:
-        detail_cache[vid] = _get_json(OSV_VULN_URL_TEMPLATE.format(id=vid), timeout=4)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        detail_cache: Dict[str, Optional[dict]] = dict(zip(ids_to_fetch, pool.map(
+            lambda vid: _get_json(OSV_VULN_URL_TEMPLATE.format(id=vid), timeout=4), ids_to_fetch)))
 
     # Phase 3: assemble per-package results.
     for (name, ecosystem, version, _osv_eco, cache_key) in to_query:

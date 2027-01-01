@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
 import time
 import unicodedata
@@ -132,6 +133,8 @@ _RECOMMENDED_RULE_IDS = frozenset({
     "persistence-windows-autorun",
     "cloud-metadata-ssrf",
     "mcp-arg-metadata-endpoint",
+    "agent-mailbox-tampering",
+    "agent-mailbox-tampering-shell",
 })
 
 # Recommended rules that ask the user (step_up) instead of blocking: actions an
@@ -1122,12 +1125,15 @@ class CompiledRule:
         "fields", "_patterns", "_joined", "raw_patterns", "action", "enabled", "mode", "warn_only", "when_invalid",
         "transform", "guidance",
         "severity_on_write", "severity_on_manifest",
-        "pattern_groups", "condition", "layer", "mode_layer", "when", "match_all", "flags",
+        "pattern_groups", "condition", "layer", "mode_layer", "when", "match_all", "flags", "owner",
     )
 
     def __init__(self, raw: Dict[str, Any], named: Optional[Dict[str, AttrCondition]] = None,
                  shipped: Optional[List[str]] = None) -> None:
         self.id: str = raw["id"]
+        # The engine that decides this rule's mode and exceptions, when it is
+        # not the one evaluating it (see PolicyEngine._parent_rules).
+        self.owner: Optional["PolicyEngine"] = None
         # Which policy layer last wrote this rule: default, project,
         # remote (signed org) or exemption. Answers "why is this rule
         # here, and who set it to that?" without reading four files.
@@ -1571,6 +1577,9 @@ class PolicyEngine:
     ) -> None:
         self.workspace: Optional[Path] = workspace
         self.rules: List[CompiledRule] = []
+        # Blocking rules of the nearest parent policy (see _parent_rules).
+        # Apart from ``rules``, whose ids are unique.
+        self.parent_rules: List[CompiledRule] = []
         self.allowlists: List[AllowlistEntry] = []
         # Rule ids the signed org policy sets. Local layers can't loosen them.
         self._org_rule_ids: set[str] = set()
@@ -1642,6 +1651,46 @@ class PolicyEngine:
         # choice is locally authoritative. See _resolve_mode.
         self.explicit_selection: bool = False
         self._load(workspace, policy_path)
+        if workspace is not None and policy_path is None:
+            try:
+                self.parent_rules = self._parent_rules(workspace)
+            except Exception as exc:  # it can only add blocks: go on without it
+                sys.stderr.write(f"[prismor] parent policy not applied: {exc}\n")
+
+    def _parent_rules(self, workspace: Path) -> List[CompiledRule]:
+        """Blocking rules from the nearest parent policy, for a folder that has
+        neither a policy nor a .git of its own.
+
+        The CLI treats such a folder as part of the parent (see
+        ``infer_default_workspace``); a global hook treats it as its own
+        workspace. Reading the parent's file as this folder's policy would let
+        one planted in a shared parent switch rules off, so only rules that
+        block there are taken, next to this folder's own rules and never in
+        place of them. The parent's exceptions apply to the parent's rules only.
+        ponytail: rules only; settings (egress, sandbox, ...) and an old-style
+        parent policy that blocks through ``block_categories`` are not taken."""
+        from prismor.runtime.store import infer_default_workspace
+        parent = infer_default_workspace(workspace)
+        if parent == workspace.resolve() or not _own_policy_file(parent):
+            return []
+        theirs = PolicyEngine(workspace=parent)
+
+        def raw(engine: "PolicyEngine", rule_id: str) -> Dict[str, Any]:
+            return {k: v for k, v in (engine.merged_rules.get(rule_id) or {}).items() if k[:1] != "_"}
+
+        mine = {r.id: r for r in self.rules}
+        out: List[CompiledRule] = []
+        for rule in theirs.rules:
+            # `modify` rewrites the command, which is more than a block.
+            if rule.action == "modify" or theirs._resolve_mode(rule) != "enforce":
+                continue
+            own = mine.get(rule.id)
+            if (own is not None and self._resolve_mode(own) == "enforce"
+                    and raw(self, rule.id) == raw(theirs, rule.id)):
+                continue
+            rule.owner = theirs
+            out.append(rule)
+        return out
 
     @property
     def is_legacy_policy(self) -> bool:
@@ -1694,6 +1743,8 @@ class PolicyEngine:
         working out which of five levers decided that meant reading this file,
         ``hooks.should_block`` and the policy YAML together.
         """
+        if rule.owner is not None and rule.owner is not self:
+            return rule.owner.explain_mode(rule)
         if rule.id in _SELF_PROTECTION_RULE_IDS:
             return "enforce", "self-protection rule — always enforces"
         if (
@@ -1734,6 +1785,8 @@ class PolicyEngine:
         safety floor), device (console device override), or the layer that set
         the rule's own mode / the policy default_mode -- local (~/.prismor),
         project, org (signed remote) or repo_exemption."""
+        if rule.owner is not None and rule.owner is not self:
+            return rule.owner.decision_layer(rule)
         mode, why = self.explain_mode(rule)
         if why.startswith(("self-protection", "safety floor")):
             return "builtin"
@@ -2398,6 +2451,8 @@ class PolicyEngine:
         # Full egress policy (settings.egress), falling back to the legacy list
         # with its historic warn-only semantics when only that is set.
         self.egress = EgressPolicy.from_settings(settings, source=self._egress_source)
+        # `prismor egress test` previews these while screening is off.
+        self.egress_settings = settings.get("egress")
         for _egress_err in self.egress.errors:
             sys.stderr.write(f"[prismor] egress policy: {_egress_err}\n")
         # Data boundary (settings.data_boundary): sensitive datum × destination
@@ -2646,7 +2701,7 @@ class PolicyEngine:
         if event_type == "shell":
             from prismor.runtime.egress import _only_prismor_dry_runs
             _dry_run = _only_prismor_dry_runs(str(event.get("command") or ""))
-        for rule in _perf.timed_rules(self.rules, findings):
+        for rule in _perf.timed_rules([*self.rules, *self.parent_rules], findings):
             matched_via_mcp_alias = False
             # A synthetic "text" event has no rules of its own; route it through
             # the agent-I/O content rules so check_text / `--type text` actually
@@ -3060,7 +3115,7 @@ class PolicyEngine:
                 if _only_prismor_dry_runs(str(event.get("command") or "")):
                     continue
 
-            finding_id = f"{rule.id}-{index}"
+            finding_id = f"{rule.id}-{index}" + ("-parent" if rule.owner is not None else "")
             prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
 
             finding = {
@@ -3111,6 +3166,14 @@ class PolicyEngine:
             # path never sees these, so the finding shape there is unchanged.
             if _suppressed_by is not None:
                 finding["suppressedBy"] = _suppressed_by
+
+            if rule.owner is not None:
+                finding["policyWorkspace"] = str(rule.owner.workspace)
+                # Replaces this folder's report-only copy, unless that copy can
+                # block harder than the parent's (see legacy_should_block).
+                if (not context_inert and _suppressed_by is None
+                        and rule.action not in ("step_up", "defer")):
+                    findings[:] = [f for f in findings if f.get("ruleId") != rule.id or f.get("mode") == "enforce"]
 
             findings.append(finding)
 
@@ -4571,7 +4634,7 @@ class PolicyEngine:
                     "too many folders and files to check every one this could run", "target"))
 
         for line in collect(command, cwd, targets=targets):
-            for rule in self.rules:
+            for rule in [*self.rules, *self.parent_rules]:
                 if "shell" not in rule.event_types:
                     continue
                 match = rule.patterns.search(line.text)
@@ -4583,11 +4646,11 @@ class PolicyEngine:
                     match = rule.patterns.search(line.tail, 0, len(line.tail))
                     if match is None or match.start() >= len(line.text):
                         continue
-                if self._is_allowlisted(rule.id, line.text):
+                if (rule.owner or self)._is_allowlisted(rule.id, line.text):
                     continue
                 if is_inert_match(line.text, match.start(), match.end()):
                     continue
-                key = (rule.id, line.origin)
+                key = (rule.id + ("-parent" if rule.owner is not None else ""), line.origin)
                 if key in seen:
                     continue
                 seen.add(key)
@@ -4616,6 +4679,7 @@ class PolicyEngine:
                     # same as one typed at the prompt.
                     "mode": "observe" if advisory else self._resolve_mode(rule),
                     "policyLayer": self.decision_layer(rule),
+                    **({"policyWorkspace": str(rule.owner.workspace)} if rule.owner is not None else {}),
                     # Advisory findings never block, by the same flag the
                     # inline contextual verifier uses.
                     "contextInert": advisory,
@@ -4747,10 +4811,15 @@ class PolicyEngine:
 
     def _extract_manifest_pins(self, content: str, ecosystem: str) -> List[Tuple[str, str]]:
         """Return [(name, version), ...] of exact-pinned dependencies for
-        `ecosystem` found anywhere in `content`. Range-specified versions
-        (^, ~, >=, caret-implied, ...) are skipped — they don't resolve to
-        a single OSV-queryable version.
+        `ecosystem` found anywhere in `content`, except on lines starting
+        with `-`. Range-specified versions (^, ~, >=, caret-implied, ...)
+        are skipped — they don't resolve to a single OSV-queryable version.
         """
+        # A patch's removed lines hold the old pins. The first pin of a name
+        # counts, so reading them would judge an upgrade by what it removes and
+        # let a downgrade through. In a whole file no `-` line holds a pin: in
+        # requirements.txt those are pip options (-r, -e, --index-url).
+        content = re.sub(r"(?m)^-.*", "", content)
         if ecosystem == "npm":
             return [(m.group(1), m.group(2)) for m in _NPM_MANIFEST_PIN_RE.finditer(content)]
         if ecosystem == "pip":
@@ -4765,6 +4834,7 @@ class PolicyEngine:
                     continue
                 version = m.group(2) or m.group(3)
                 out.append((name, version))
+            out.extend((m.group(1), m.group(2)) for m in _CARGO_TABLE_PIN_RE.finditer(content))
             return out
         return []
 
@@ -4812,8 +4882,8 @@ class PolicyEngine:
 
         Detective, not preventive: the tree only exists after `npm
         install` has already run, so this only ever produces a `warn`
-        finding with `mode: observe` — never `block`. Only reports names
-        that AREN'T already top-level/direct (those are covered by the
+        finding with `mode: observe` — never `block`. Leaves out npm's
+        direct dependencies (those are covered by the
         pre-action checks above); this is purely the additive,
         transitive-only signal.
         """
@@ -4821,20 +4891,16 @@ class PolicyEngine:
         if self.workspace is None:
             return findings
         try:
-            from prismor.runtime.deps import _read_npm_lockfile, read_js_lockfiles_full
+            from prismor.runtime.deps import read_transitive_js_pins
             from supplychain.scoring.osv_lookup import fetch_vulns_batch
         except Exception:
             return findings
 
-        full_tree = read_js_lockfiles_full(self.workspace)
-        if not full_tree:
-            return findings
-        top_level = _read_npm_lockfile(self.workspace)
-        transitive_only = {n: v for n, v in full_tree.items() if n not in top_level}
+        transitive_only = read_transitive_js_pins(self.workspace)
         if not transitive_only:
             return findings
 
-        items = sorted(transitive_only.items())
+        items = transitive_only
         truncated = len(items) > _TRANSITIVE_SCAN_MAX_PACKAGES
         if truncated:
             items = items[:_TRANSITIVE_SCAN_MAX_PACKAGES]
@@ -5263,7 +5329,8 @@ class PolicyEngine:
         honors the safety floor (remote_execution is core) and any
         explicit-selection waiver exactly as an inline finding would. Returns
         None if that rule is absent or disabled (a stripped-down policy)."""
-        rule = next((r for r in self.rules if r.id == "obfuscated-execution"), None)
+        found = [r for r in [*self.rules, *self.parent_rules] if r.id == "obfuscated-execution"]
+        rule = next((r for r in found if self._resolve_mode(r) == "enforce"), found[0] if found else None)
         if rule is None or not rule.enabled:
             return None
         finding_id = f"{rule.id}-{index}"
@@ -5327,6 +5394,8 @@ class PolicyEngine:
         exception swallowed a match: a silently dropped finding is
         indistinguishable from a rule that never fired.
         """
+        if rule is not None and rule.owner is not None and rule.owner is not self:
+            return rule.owner.allowlist_match(rule_id, evidence, rule, shell, whole_call=whole_call)
         # Vetoes are resolved first and unconditionally: a veto that matches
         # means no allowlist may suppress this finding, whatever order the
         # entries appear in the merged policy. Without the two passes a
@@ -7280,9 +7349,20 @@ _PIP_MANIFEST_PIN_RE = re.compile(
 _GO_MANIFEST_PIN_RE = re.compile(
     r'([A-Za-z0-9.\-]+(?:/[A-Za-z0-9._~\-]+)+)\s+(v\d+\.\d+\.\d+[\w.\-+]*)'
 )
+# A leading `=` (Cargo's exact pin) is matched outside the version group.
 _CARGO_MANIFEST_PIN_RE = re.compile(
-    r'([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"(\d[0-9A-Za-z.\-+]*)"'
-    r'|\{[^}]*?version\s*=\s*"(\d[0-9A-Za-z.\-+]*)"[^}]*?\})'
+    r'([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"'
+    r'|\{[^}]*?version\s*=\s*"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"[^}]*?\})'
+)
+# The same pin written as its own table: `[dependencies.time]`, then `version`
+# on a later line. It reads snippets and patches too, so a line may start with
+# `+` or a space, and a header may be a hunk's `@@` anchor. Only the table's
+# first `version` counts, and only before the next header, hunk or file.
+_CARGO_TABLE_PIN_RE = re.compile(
+    r'^(?:@@|[+ ])?[ \t]*\[[^\]\n]*?dependencies\.["\']?([A-Za-z][A-Za-z0-9_-]*)["\']?\][^\n]*'
+    r'(?:\n(?![+ ]?[ \t]*(?:\[|version[ \t]*=)|@@|\*\*\*)[^\n]*)*'
+    r'\n[+ ]?[ \t]*version[ \t]*=[ \t]*"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"',
+    re.MULTILINE,
 )
 # Cargo.toml [package] metadata keys that look like `key = "value"` but
 # aren't dependencies — most importantly the crate's own `version =
@@ -7433,10 +7513,10 @@ def _within(seconds: float, call: Any) -> Any:
     return result
 
 
-# Bounds the transitive post-install scan: a lockfile can list hundreds
+# Bounds the transitive post-install scan: a lockfile can list thousands
 # of resolved packages, but OSV's batch+detail round trips (see
-# fetch_vulns_batch) should stay bounded regardless of tree size.
-_TRANSITIVE_SCAN_MAX_PACKAGES = 250
+# fetch_vulns_batch) should stay bounded regardless of tree size. Three batches.
+_TRANSITIVE_SCAN_MAX_PACKAGES = 3000
 
 _SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
@@ -7457,7 +7537,7 @@ def _is_completed_npm_install(command: str) -> bool:
     the project, so it does not count.
 
     Covers npm, pnpm and yarn: all three resolve from the same registry, so OSV
-    treats them as one `npm` ecosystem and `read_js_lockfiles_full` parses all
+    treats them as one `npm` ecosystem and `read_transitive_js_pins` parses all
     three lockfile formats. Bun is still excluded — its lockfile is binary.
     """
     if _BARE_JS_INSTALL_RE.search(command or ""):
@@ -7524,6 +7604,24 @@ try:  # pragma: no cover - depends on the installed PyYAML build
     from yaml import CSafeLoader as _SafeLoader  # type: ignore
 except Exception:  # pragma: no cover
     _SafeLoader = getattr(yaml, "SafeLoader", None) if yaml is not None else None
+
+
+def _own_policy_file(workspace: Path) -> bool:
+    """Whether ``workspace``'s policy file is one this user (or root) wrote.
+    A parent folder may be shared, like /tmp, where anyone can leave a file.
+    Group-writable is accepted: umask 002 makes every file that way.
+    ponytail: POSIX only; Windows has no uid, so any parent file counts there
+    (it can still only add blocks)."""
+    folder = workspace / ".prismor"
+    for path in (folder, folder / "policy.yaml"):
+        try:
+            st = path.lstat()
+        except OSError:
+            return False
+        if hasattr(os, "getuid") and (st.st_uid not in (os.getuid(), 0) or st.st_mode & 0o002
+                                      or stat.S_ISLNK(st.st_mode)):
+            return False
+    return True
 
 
 # Project-policy parse errors already reported on stderr in this process.

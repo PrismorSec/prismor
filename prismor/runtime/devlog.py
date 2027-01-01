@@ -208,20 +208,20 @@ def _detail(tool: str, inp: Dict[str, Any]) -> str:
     return " ".join(str(text).split())[:400]
 
 
-def _error_line(text: str) -> str:
+def _error_line(text: str, limit: int = 300) -> str:
     """The line that names the cause: "Exit code 1" or a runner's banner alone says nothing."""
     text = re.sub(r"</?tool_use_error>", "", text or "")
     if "Traceback (most recent call last)" in text:  # the cause is the last line
         tail = [l.strip() for l in text.splitlines() if l.strip()]
-        return tail[-1][:300] if tail else ""
+        return tail[-1][:limit] if tail else ""
     cause = _PYTEST_CAUSE.search(text) or _OUTPUT_FAIL.search(text)
     if cause:
-        return (cause.group(1) if cause.re is _PYTEST_CAUSE else cause.group(0)).strip()[:300]
+        return (cause.group(1) if cause.re is _PYTEST_CAUSE else cause.group(0)).strip()[:limit]
     for line in text.splitlines():
         line = line.strip()
         if line and not re.fullmatch(r"(Error: )?Exit code \d+|=+.*=+", line):
-            return line[:300]
-    return text.strip()[:300]
+            return line[:limit]
+    return text.strip()[:limit]
 
 
 def _transcript_path(conn: sqlite3.Connection, session_id: str) -> str:
@@ -667,7 +667,8 @@ def changes(session_id: str, session: Optional[_Session] = None) -> Dict[str, An
     for c in calls:
         if _is_shell(c) and not c["error"] and c["detail"] not in commands:
             commands.append(c["detail"])
-    asks = [p["text"].strip().splitlines()[0][:200] for p in meta.get("prompts", []) if p["text"].strip()]
+    from prismor.runtime.attribution import prompt_label
+    asks = [t.splitlines()[0][:200] for t in (prompt_label(p["text"]).strip() for p in meta.get("prompts", [])) if t]
     md = ["## Summary", *([f"- {a}" for a in asks[:8]] or ["- (no prompts recorded)"]),
           "", "## Files changed",
           *([f"- `{f}` (+{_diff_stats(diffs[f])['added']} −{_removed(_diff_stats(diffs[f]))})"
@@ -1124,14 +1125,18 @@ def _asked(conn: sqlite3.Connection, sid: str, before_id: int) -> str:
 
     A background task finishing or a subagent reporting back arrives as a
     prompt too, so "asked:" showed a wall of escaped XML instead of the
-    request that led to the write.
+    request that led to the write. A message from another session is that
+    request, so it stays, with its sender named.
     """
+    from prismor.runtime.attribution import prompt_label
     for (text,) in conn.execute(
         "SELECT json_extract(raw_json, '$.metadata.raw.prompt') FROM events WHERE session_id = ? "
         "AND type = 'prompt' AND id < ? ORDER BY id DESC LIMIT 50", (sid, before_id),
     ):
-        text = html.unescape(str(text or "")).strip()
-        if text and not text.startswith(_INJECTED_PROMPT):
+        if html.unescape(str(text or "")).lstrip().startswith(_INJECTED_PROMPT):
+            continue
+        text = html.unescape(prompt_label(str(text or ""))).strip()
+        if text:
             return text[:600]
     return ""
 

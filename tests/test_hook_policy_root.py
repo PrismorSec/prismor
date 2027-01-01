@@ -93,10 +93,10 @@ def test_allow_names_the_folder_the_global_hook_reads(tmp_path, home):
     sub = proj / "sub"
     sub.mkdir()
     out = _allow(home, sub)
-    assert "will not see this change" in out
+    assert "takes only blocking rules" in out
     assert f"--workspace {sub.resolve()}" in out
     # The command it suggests clears the block, and has nothing left to say.
-    assert "will not see" not in _allow(home, sub, "--workspace", str(sub))
+    assert "Note:" not in _allow(home, sub, "--workspace", str(sub))
     assert _hook(home, sub) == 0
 
 
@@ -111,6 +111,6 @@ def test_allow_notice_for_nested_policy_warns_it_covers_the_repo(tmp_path, home)
 def test_no_allow_notice_when_the_hook_reads_the_same_folder_or_is_not_global(tmp_path, home):
     proj = _policy(tmp_path / "proj", "version: '1.0'\n")
     (proj / "sub").mkdir()
-    assert "will not see" not in _allow(home, proj / "sub")  # no global hook
+    assert "Note:" not in _allow(home, proj / "sub")  # no global hook
     _global_claude_hook(home)
-    assert "will not see" not in _allow(home, proj)
+    assert "Note:" not in _allow(home, proj)

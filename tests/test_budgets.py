@@ -89,6 +89,51 @@ def test_period_starts_are_utc_calendar_boundaries():
     assert budgets.period_start("monthly", t) == datetime(2026, 11, 1, tzinfo=timezone.utc)
 
 
+def test_hourly_budget_rolls_across_midnight(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 1, 0, 15, 0, 123000, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(budgets, "datetime", Clock)
+    caps = [{"scope": "device", "period": "daily", "usd": 10},
+            {"scope": "device", "period": "hourly", "usd": 5}]
+    policy(tmp_path, {"spend_budgets": caps})
+    # A transcript timestamp and a proxy timestamp use different UTC formats.
+    store.record_token_usage(workspace=tmp_path, session_id="s", message_id="m1",
+                             ts="2026-11-30T23:16:00.123Z", reported_cost_usd=4)
+    usage(tmp_path, "s", usd=1, ts=now)
+
+    d = decide(tmp_path, session_id="s")
+    assert d.blocking and d.blocking["ruleId"] == "spend-budget-exceeded"
+    assert "last 60 minutes" in d.blocking["evidence"]
+    assert [b["used"] for b in budgets.status(caps)["budgets"]] == [1, 5]
+
+    now += timedelta(minutes=1)
+    assert decide(tmp_path, session_id="s").blocking is None
+    assert budgets.status(caps)["budgets"][1]["used"] == 1
+
+
+@pytest.mark.parametrize("age, fmt, used", [
+    (5, "%Y-%m-%dT%H:%M:%S", 1),                # no timezone: read as UTC
+    (61, "%Y-%m-%dT%H:%M:%S", 0),
+    (5, "%Y-%m-%dT%H:%M:%S.123456789Z", 1),     # Python < 3.11 cannot parse these two
+    (5, "%Y-%m-%dT%H:%M:%S.5Z", 1),
+    (61, "%Y-%m-%dT%H:%M:%S.5Z", 0),
+    (5, "unknown", 1),                          # counted, as the calendar periods do
+])
+def test_an_odd_timestamp_does_not_fail_the_hourly_budget(tmp_path, age, fmt, used):
+    ts = (datetime.now(timezone.utc) - timedelta(minutes=age)).strftime(fmt)
+    store.record_token_usage(workspace=tmp_path, session_id="s", message_id="m", ts=ts, reported_cost_usd=1)
+    caps = [{"scope": "device", "period": "hourly", "usd": 5}]
+    policy(tmp_path, {"spend_budgets": caps})
+    assert decide(tmp_path, session_id="s").blocking is None
+    report = budgets.status(caps)
+    assert report["error"] is None and report["budgets"][0]["used"] == used
+
+
 def test_each_scope_counts_its_own_seat_and_tightest_wins(tmp_path):
     usage(tmp_path, "s1", usd=3, agent="claude-code", subject="alice")
     usage(tmp_path, "s2", usd=4, agent="codex", subject="bob")
@@ -199,4 +244,5 @@ def test_default_rules_conform_to_published_schema():
     }
     jsonschema.validate({"version": "1.0", "rules": rules, "settings": {
         "models": {"allow": ["claude-*"]},
-        "spend_budgets": [{"scope": "user", "usd": 200, "period": "monthly"}]}}, schema)
+        "spend_budgets": [{"scope": "user", "usd": 200, "period": "monthly"},
+                          {"scope": "agent", "usd": 5, "period": "hourly"}]}}, schema)

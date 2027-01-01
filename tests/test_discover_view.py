@@ -81,3 +81,18 @@ def test_the_page_escapes_every_name_it_prints():
                   "c.agent", "c.container", "c.image"):
         assert f"safe({field}" in body or f"safe({field})" in body, field
     assert "innerHTML = " in body and "${" not in body            # no template-literal interpolation
+
+
+def test_mode_is_what_happens_to_a_call_not_the_hooks_flag(scan, monkeypatch):
+    """An enrolled computer blocks even with an observe hook."""
+    from prismor.runtime.enterprise import identity
+
+    _, ws = scan
+    discover.build_report(ws, blind_spots=True)["agents"].append(
+        {"id": "claude", "name": "Claude Code", "managed": True, "mode": "observe"})
+    shown = lambda: {a["name"]: a["mode"] for a in discover_view.discovery_payload(ws, fresh=True)["agents"]}  # noqa: E731
+    monkeypatch.setenv("PRISMOR_HOME", str(ws / "home"))
+    monkeypatch.setattr(identity, "is_enrolled", lambda: False)
+    assert shown() == {"Gemini CLI": "", "Claude Code": "observe"}
+    monkeypatch.setattr(identity, "is_enrolled", lambda: True)
+    assert shown() == {"Gemini CLI": "", "Claude Code": "enforce"}

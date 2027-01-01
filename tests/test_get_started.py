@@ -165,6 +165,12 @@ assert.equal(draw('done', 5).action, '');
 assert.match(draw('done', 5, true).rows, /Your organization sets these limits/);
 assert.match(draw('done', 5, false).rows, /Nothing to suggest from your history/);
 assert.match(draw('reading', 0, true).rows, /Still reading/);
+// Enrolled, but this folder is outside what the org manages: its limits are the user's, the block is not.
+const blocked = /Harmful calls are already blocked, because your organization manages this computer/;
+assert.doesNotMatch(draw('done', 5, false).rows, blocked);
+_gs.agents = [{lockedBy: 'org', state: 'block'}];
+assert.match(gsStepLimits().rows, blocked);
+assert.doesNotMatch(gsStepLimits().sub, /Your organization sets the rules here/);
 """
     r = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr

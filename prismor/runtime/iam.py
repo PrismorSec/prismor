@@ -356,6 +356,7 @@ def check_iam(
         # An org suspension deserves its own copy — "not in scope" undersells
         # "an admin turned this principal off".
         if profile.get("__suspended__"):
+            finding["suspended"] = True  # the LLM proxy refuses these outright (Screen.blocking)
             who = scope[4:]  # strip the "for " prefix → "user 'alice'"
             finding["title"] = f"[iam:{agent_id}] {who} is suspended by org policy"
             finding["evidence"] = f"{who} is suspended by org policy (subject_controls)"

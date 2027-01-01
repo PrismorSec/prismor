@@ -1185,8 +1185,9 @@ def _cmd_workspace(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
         why = {"opt_out": "you marked it personal", "personal": "not an org-claimed repo",
                "env_opt_out": "PRISMOR_WORKSPACE_SCOPE opts this process out"}.get(reason, reason)
         print(f"  scope:      personal / local-only — {why}")
-        print("  → Local protection is active, but NOTHING is reported to your org")
+        print("  → Local protection is active, but what you do here is not reported to your org")
         print("    and no org policy applies. Use `prismor workspace managed` to opt in.")
+        print("    A session that also works in an org repo is marked as partial on the console.")
     pats = _scope.org_managed_patterns()
     if pats:
         print(f"  org claims: {', '.join(pats)}")
@@ -1878,7 +1879,8 @@ def _cmd_spend(args: argparse.Namespace, parser: argparse.ArgumentParser, worksp
     if report["models"] is not None:
         print(f"Models: allow {report['models'].get('allow', 'any')}, deny {report['models'].get('deny', [])}")
     for b in report["budgets"]:
-        per = f" per {b['period'][:-2].replace('dai', 'day')}" if b["period"] else ""
+        per = {"hourly": " per rolling hour", "daily": " per day",
+               "weekly": " per week", "monthly": " per month"}.get(b["period"], "")
         head = f"{b['scope']}{' ' + b['match'] if b['match'] else ''}: ${b['limit']:.2f}{per}"
         if "used" in b:
             print(f"  {head}, ${b['used']:.2f} used")
@@ -2168,6 +2170,7 @@ def _cmd_install_hooks(args: argparse.Namespace, workspace: Path, repo_root: Pat
                   "the Copilot cloud agent would run it where that path does not exist. "
                   "For a committed copy, run install-hooks --portable.")
     _note_scope_precedence(workspace, args.scope, [item["agent"] for item in results])
+    _print_no_password_notice()
     return
 
 
@@ -2519,6 +2522,7 @@ def _cmd_setup(args: argparse.Namespace, repo_root: Path, **_: Any) -> Any:
         run_non_interactive(target, scope="global", agents=det_agents)
     else:
         run_wizard(target)
+    _print_no_password_notice()
 
     backfill = getattr(args, "backfill", None)
     _offer_transcript_backfill(
@@ -2744,6 +2748,9 @@ def _cmd_sweep(args: argparse.Namespace, **_: Any) -> Any:
         CI / hook contexts."""
         try:
             return _prompt_passphrase(confirm=confirm)
+        except (KeyboardInterrupt, EOFError):
+            sys.stderr.write("\n" + _color("[sweep] ", _RED) + "Cancelled. No files were changed.\n")
+            raise SystemExit(1)
         except RuntimeError as exc:
             sys.stderr.write(
                 _color("[sweep] ", _RED)
@@ -2762,6 +2769,10 @@ def _cmd_sweep(args: argparse.Namespace, **_: Any) -> Any:
         if message:
             print(json.dumps({"systemMessage": message}))
         return
+
+    if (getattr(args, "show_vault", False) or getattr(args, "restore", False)) and not _vault_exists():
+        sys.stderr.write(_color("[sweep] ", _RED) + "No vault found: nothing has been redacted on this machine.\n")
+        raise SystemExit(1)
 
     # Show vault contents
     if getattr(args, "show_vault", False):
@@ -2782,16 +2793,20 @@ def _cmd_sweep(args: argparse.Namespace, **_: Any) -> Any:
     # Scan first (needed for redact, clean, and dry-run)
     findings = scan(custom_dirs=custom_dirs)
     if not findings:
+        report_findings(findings)
         return
+    weak = getattr(args, "include_weak", False)
 
     # Clean mode (delete residue files)
     if getattr(args, "clean", False):
+        report_findings(findings)
+        print()
         sweep_info("Passphrase required to authorize deletion and update vault.")
         if _vault_exists():
             passphrase = _need_passphrase()
         else:
             passphrase = _need_passphrase(confirm=True)
-        clean(findings, passphrase)
+        clean(findings, passphrase, include_weak=weak)
         return
 
     # Redact mode
@@ -2813,7 +2828,7 @@ def _cmd_sweep(args: argparse.Namespace, **_: Any) -> Any:
             sweep_info("First-time vault setup — creating encrypted vault for secret recovery.")
             passphrase = _need_passphrase(confirm=True)
 
-        count = redact(findings, passphrase, purge=purge)
+        count = redact(findings, passphrase, purge=purge, include_weak=weak)
         if count:
             print()
             sweep_ok(f"Redacted {count} secret(s)")
@@ -3479,12 +3494,19 @@ def _warn_global_hook_reads_elsewhere(workspace: Path) -> None:
             return
     except Exception:  # the exception is already saved; a notice must not fail it
         return
-    whole_repo = " (the whole repo)" if (hook_root / ".git").exists() else ""
+    again = f"run the same command again with: --workspace {shlex.quote(str(hook_root))}"
     print(f"\nNote: this was saved in {workspace / '.prismor' / 'policy.yaml'}.")
-    print(f"For an agent working in {cwd}, your global hook reads the policy in {hook_root}, "
-          "so it will not see this change.")
-    print(f"To cover {hook_root}{whole_repo}, run the same command again with: "
-          f"--workspace {shlex.quote(str(hook_root))}")
+    if (hook_root / ".git").exists():
+        print(f"For an agent working in {cwd}, your global hook reads the policy in {hook_root}, "
+              "so it will not see this change.")
+        print(f"To cover {hook_root} (the whole repo), {again}")
+        return
+    # Outside git: see PolicyEngine._parent_rules.
+    print(f"For an agent working in {cwd}, your global hook takes only blocking rules from that "
+          "policy, so this change lifts only the blocks that come from it.")
+    print(f"To lift any other block there, {again}")
+    print(f"{hook_root} then has its own policy, and the blocking rules in {workspace} "
+          "no longer apply to it.")
 
 
 # ── policy subcommands ─────────────────────────────────────────────
@@ -4476,7 +4498,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--format", choices=["table", "json", "ndjson"], default=None,
         help="Inventory output format (default: table on a TTY, otherwise ndjson)")
     discover_parser.add_argument("--out", help="Write inventory output to FILE")
-    discover_parser.add_argument("--sink", help="Comma-separated inventory sink names from settings")
+    discover_parser.add_argument("--sink", help='Comma-separated inventory sink names from settings, or "*" for all of them')
     discover_parser.add_argument(
         "--fail-on", choices=["none", "low", "medium", "high", "critical"], default=None,
         help="Exit 1 when any inventory record is at or above this risk level")
@@ -5206,6 +5228,8 @@ def build_parser() -> argparse.ArgumentParser:
     sweep_parser.add_argument("--clean", action="store_true", help="Delete residue files containing secrets (vault backup first)")
     sweep_parser.add_argument("--restore", action="store_true", help="Restore secrets from the encrypted vault")
     sweep_parser.add_argument("--show-vault", action="store_true", help="Show vault contents (requires passphrase)")
+    sweep_parser.add_argument("--include-weak", action="store_true",
+                              help="With --redact or --clean: also act on possible secrets that are not in a known vendor's key format")
     sweep_parser.add_argument("--purge", action="store_true", help="With --redact: skip vault, no recovery possible")
     sweep_parser.add_argument("--all", action="store_true", help="With --restore: restore all entries")
     sweep_parser.add_argument("--file", help="With --restore: restore only this file")
@@ -7057,6 +7081,7 @@ def _print_status_overview(workspace: Path) -> None:
             _pmsg += f"  ({_pstate['reason']})"
         print(f"  {_color('Paused:', _YELLOW)}      {_color(_pmsg, _YELLOW)}")
         print(f"               {_pause.hard_note(_pstate) if _pause.lifts_floor(_pstate) else _pause.FLOOR_NOTE}")
+    _print_no_password_notice()
 
     try:
         from prismor.runtime.enterprise import proxy_route as _route
@@ -7298,6 +7323,13 @@ def _policy_test(workspace: Path, test_file: Optional[str] = None, policy_file: 
     print()
     if result["failed"]:
         raise SystemExit(1)
+
+
+def _print_no_password_notice() -> None:
+    from prismor.runtime.unlock import no_password_notice
+    notice = no_password_notice()
+    if notice:
+        print(f"  {_color('Password:', _YELLOW)}    {notice}")
 
 
 def _pause_refusal(command: str, workspace: Path, floor: bool = False,

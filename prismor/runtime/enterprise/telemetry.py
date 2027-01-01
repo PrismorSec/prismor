@@ -101,6 +101,9 @@ def _call_hash(event: Dict[str, Any]) -> Optional[str]:
 
 
 def _verdict(finding: Dict[str, Any]) -> str:
+    # Matched quoted text: hooks.should_block lets the call run in every mode.
+    if finding.get("contextInert"):
+        return "observed"
     # Enforcement is per-rule via `mode`: an enforced finding blocks (on a
     # pre-action event), everything else is observed (detected + logged). This is
     # the authoritative signal — the legacy `action` field is decorative, so a

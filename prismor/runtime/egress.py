@@ -1238,8 +1238,12 @@ class EgressPolicy:
         default_mode: str = "observe",
         device_mode: Optional[str] = None,
         authoritative_sources: Sequence[str] = ("remote",),
+        every: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Screen an event's destinations. Returns policy findings."""
+        """Screen an event's destinations. Returns policy findings.
+
+        A shell command gets one finding, the strictest, unless ``every`` is set.
+        """
         if not self.enabled:
             return []
         etype = str(event.get("type", ""))
@@ -1322,7 +1326,7 @@ class EgressPolicy:
         # One finding per event is enough for a shell command — a compound
         # command with five off-list hosts is still one decision. It has to be
         # the strictest one: a warned host must not hide a denied one after it.
-        if etype == "shell" and findings:
+        if etype == "shell" and findings and not every:
             return [min(findings, key=lambda f: (
                 bool(f.get("contextInert")), f["action"] != "block", not f.get("authoritative")))]
         return findings

@@ -13,6 +13,12 @@ from __future__ import annotations
 import json
 import os
 import re
+try:
+    # First, because it reads TOML 1.1, which Cargo accepts. Before Python 3.15
+    # the standard library reads only 1.0.
+    import tomli as tomllib
+except ModuleNotFoundError:
+    import tomllib  # type: ignore[no-redef]
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -187,22 +193,28 @@ _LOCKFILE_ECO = {
 }
 
 
-def _read_toml_lock(path: Path) -> Dict[str, str]:
-    """poetry.lock / uv.lock / Cargo.lock: [[package]] blocks with name+version."""
-    pins: Dict[str, str] = {}
-    name = None
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
-        line = line.strip()
-        if line == "[[package]]":
-            name = None
+def _read_toml_lock(path: Path) -> List[Tuple[str, str]]:
+    """poetry.lock / uv.lock / Cargo.lock: the (name, version) of every package that
+    comes from a registry. The project's own packages and path or git ones do not,
+    and their names stay out of the OSV lookup."""
+    try:
+        packages = tomllib.loads(path.read_text(encoding="utf-8-sig")).get("package")
+    except (ValueError, RecursionError) as exc:
+        raise ManifestParseError(f"{path.name} is not valid TOML ({exc})")
+    pins = set()
+    for package in packages if isinstance(packages, list) else ():
+        if not isinstance(package, dict):
             continue
-        m = re.match(r'^(name|version)\s*=\s*"([^"]*)"', line)
-        if m and m.group(1) == "name":
-            name = m.group(2)
-        elif m and name:
-            pins[name] = m.group(2)
-            name = None
-    return pins
+        name, version, source = (package.get(key) for key in ("name", "version", "source"))
+        if path.name == "Cargo.lock":
+            registry = str(source).startswith(("registry+", "sparse+"))
+        elif isinstance(source, dict):  # uv: {registry = url}; Poetry: a type, "legacy" for an index
+            registry = "registry" in source or source.get("type") == "legacy"
+        else:
+            registry = True  # Poetry writes no source for PyPI
+        if registry and isinstance(name, str) and isinstance(version, str):
+            pins.add((name, version))
+    return sorted(pins)
 
 
 def read_lockfile_deps(lock: Path) -> List[Dict[str, str]]:
@@ -236,17 +248,39 @@ def read_lockfile_deps(lock: Path) -> List[Dict[str, str]]:
                 pins[parts[0]] = parts[1].split("/")[0]
         return [{"name": n, "version": v, "ecosystem": eco} for n, v in pins.items()]
     prefix = "=" if eco == "cargo" else "=="
-    return [{"name": n, "version": prefix + v, "ecosystem": eco} for n, v in _read_toml_lock(lock).items()]
+    return [{"name": n, "version": prefix + v, "ecosystem": eco} for n, v in _read_toml_lock(lock)]
 
 
-def find_lockfile_only(workspace: Path, manifests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Lockfiles whose directory has no manifest of the same ecosystem."""
+def find_lockfiles_to_read(workspace: Path, manifests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Every Python and Cargo lockfile, and the others whose directory has no manifest
+    of the same ecosystem: go.mod states exact versions, and package.json is read
+    together with its lockfile."""
     have = {(m["path"].parent, m["ecosystem"]) for m in manifests}
     return [
         {"path": lock, "name": lock.name, "ecosystem": _LOCKFILE_ECO[lock.name], "lockfile": True}
         for lock in _iter_workspace_files(workspace, *_LOCKFILE_ECO)
-        if lock.is_file() and (lock.parent, _LOCKFILE_ECO[lock.name]) not in have
+        if lock.is_file() and (_LOCKFILE_ECO[lock.name] in ("pip", "cargo")
+                               or (lock.parent, _LOCKFILE_ECO[lock.name]) not in have)
     ]
+
+
+def _lock_key(dep: Dict[str, str]) -> str:
+    """The name as both files agree on it: PyPI treats ``Foo_Bar`` and ``foo-bar`` alike."""
+    return re.sub(r"[-_.]+", "-", dep["name"]).lower() if dep["ecosystem"] == "pip" else dep["name"]
+
+
+def _drop_locked(manifest: Dict[str, Any], deps: List[Dict[str, str]],
+                 locked: Dict[Tuple[Path, str], Dict[str, set]]) -> List[Dict[str, str]]:
+    """Leave out what the project's lockfile already answers: a range it resolves,
+    or the same exact version. The lockfile is the nearest one at or above the
+    manifest, as workspace members share the one at the root."""
+    if manifest["name"] not in ("pyproject.toml", "Cargo.toml"):
+        return deps
+    pins = next((locked[key] for folder in manifest["path"].parents
+                 if (key := (folder, manifest["ecosystem"])) in locked), {})
+    return [dep for dep in deps
+            if not (found := pins.get(_lock_key(dep)))
+            or (_osv_exact_version(dep) and dep["version"] not in found)]
 
 
 def parse_dependencies(
@@ -277,6 +311,11 @@ def parse_dependencies(
     return []
 
 
+# The sections in which a project picks its own versions. peerDependencies are left
+# out: they state a wide range for whoever installs this package.
+_NPM_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies")
+
+
 def _parse_package_json(text: str, lockfile_map: Optional[Dict[str, str]] = None) -> List[Dict[str, str]]:
     """Parse package.json dependencies. If lockfile_map is supplied, replace
     each floating range with the pinned version it resolves to.
@@ -290,7 +329,7 @@ def _parse_package_json(text: str, lockfile_map: Optional[Dict[str, str]] = None
 
     lockfile_map = lockfile_map or {}
     deps: List[Dict[str, Any]] = []
-    for section in ("dependencies", "devDependencies"):
+    for section in _NPM_SECTIONS:
         for name, raw_version in (data.get(section) or {}).items():
             raw = str(raw_version)
             pinned = lockfile_map.get(name)
@@ -468,20 +507,26 @@ def read_yarn_lockfile_full(workspace: Path) -> Dict[str, str]:
     return pins
 
 
-def read_js_lockfiles_full(workspace: Path) -> Dict[str, str]:
-    """Union of every JS lockfile's resolved tree as {name: version}.
+def read_transitive_js_pins(workspace: Path) -> List[Tuple[str, str]]:
+    """Every (name, version) the workspace's JS lockfiles list, less the direct
+    dependencies of an npm project. A name's second version is its own entry.
 
-    npm, pnpm and yarn all resolve from the same registry, so OSV treats them
-    as one ``npm`` ecosystem — a CVE in a transitive dependency is the same
-    finding regardless of which client installed it. Merged newest-parser-last;
-    duplicates across lockfiles in one workspace are rare and either version is
-    adequate for "does any resolved version of this name have a known CVE".
+    npm hoists most transitive packages to the top of ``node_modules`` beside the
+    direct ones, so only a ``package.json`` tells the two apart.
     """
-    pins: Dict[str, str] = {}
-    pins.update(read_npm_lockfile_full(workspace))
-    pins.update(read_pnpm_lockfile_full(workspace))
-    pins.update(read_yarn_lockfile_full(workspace))
-    return pins
+    from supplychain.manifest import _LOCKFILES, _SECTIONS, Wanted, _load_json, read_lockfile
+
+    wanted = Wanted()
+    for lock in _iter_workspace_files(workspace, *_LOCKFILES):
+        read_lockfile(lock, wanted)
+    top_level = _read_npm_lockfile(workspace)
+    for manifest in _iter_workspace_files(workspace, "package.json") if top_level else ():
+        data = _load_json(manifest)
+        for section in _SECTIONS:
+            block = data.get(section)
+            for name in block if isinstance(block, dict) else ():
+                wanted.pins.pop((name, top_level.get(name, "")), None)
+    return sorted(wanted.pins)
 
 
 def _parse_requirements_txt(text: str) -> List[Dict[str, str]]:
@@ -495,8 +540,11 @@ def _parse_requirements_txt(text: str) -> List[Dict[str, str]]:
         # optional PEP 508 extras (name[extra]==version) and PEP 440 tags such
         # as rc1/post1 that are not purely digits and dots. The \s* after the
         # operator keeps the spaced form pip also accepts ("flask == 2.0").
-        # Stops at an environment marker (";") or trailing comment ("#").
-        match = re.match(r'^([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?\s*([><=!~]+\s*[^\s;#]*)?', line)
+        # Stops at an environment marker (";") or trailing comment ("#"). The range
+        # may be spaced after its commas, and in parentheses as Poetry writes it.
+        match = re.match(
+            r'^([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?\s*\(?\s*'
+            r'([><=!~]+\s*[^\s;#,)]*(?:\s*,\s*[><=!~]+\s*[^\s;#,)]*)*)?', line)
         if match:
             name = match.group(1)
             version = (match.group(2) or "").strip()
@@ -504,34 +552,28 @@ def _parse_requirements_txt(text: str) -> List[Dict[str, str]]:
     return deps
 
 
+def _pyproject_specs(table: Dict[str, Any]) -> Iterator[str]:
+    """Every requirement string in a pyproject table: ``dependencies`` arrays at
+    any depth (``[project]``, a tool's environments), extras and dependency groups."""
+    for key, value in table.items():
+        if key == "dependencies" and isinstance(value, list):
+            yield from (spec for spec in value if isinstance(spec, str))
+        elif key in ("optional-dependencies", "dependency-groups") and isinstance(value, dict):
+            for group in value.values():
+                yield from _pyproject_specs({"dependencies": group})
+        else:  # a table, or an array of tables ([[tool.x.env]])
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, dict):
+                    yield from _pyproject_specs(item)
+
+
 def _parse_pyproject_toml(text: str) -> List[Dict[str, str]]:
-    """Parse pyproject.toml dependencies (simple regex, no TOML parser)."""
-    deps: List[Dict[str, str]] = []
-    # Match lines like: "requests>=2.28", "flask", etc. inside dependencies array
-    in_deps = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if re.match(r'^dependencies\s*=\s*\[', stripped):
-            in_deps = True
-            continue
-        if in_deps:
-            if stripped.startswith("]"):
-                in_deps = False
-                continue
-            # Extract package spec from quoted string. The optional
-            # "[extra,extra]" group keeps PEP 508 extras from dropping the whole
-            # dependency (e.g. "requests[security]>=2.28").
-            match = re.match(
-                r'^["\']([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?\s*([><=!~].*?)?["\']',
-                stripped,
-            )
-            if match:
-                deps.append({
-                    "name": match.group(1),
-                    "version": (match.group(2) or "").strip(),
-                    "ecosystem": "pip",
-                })
-    return deps
+    """Parse pyproject.toml dependencies. Each one is a requirements.txt line."""
+    try:
+        specs = "\n".join(_pyproject_specs(tomllib.loads(text)))
+    except (ValueError, RecursionError) as exc:  # ValueError: also an integer too long to convert
+        raise ManifestParseError(f"pyproject.toml is not valid TOML ({exc})")
+    return _parse_requirements_txt(specs)
 
 
 def _parse_go_mod(text: str) -> List[Dict[str, str]]:
@@ -558,29 +600,25 @@ def _parse_go_mod(text: str) -> List[Dict[str, str]]:
 
 
 def _parse_cargo_toml(text: str) -> List[Dict[str, str]]:
-    """Parse Cargo.toml [dependencies] section."""
+    """Parse Cargo.toml: normal, dev and build dependencies of the package, of the
+    workspace and of each ``[target.*]``. One without a version (path, git, or
+    ``workspace = true``, which the workspace table states) is left out."""
+    try:
+        data = tomllib.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise ManifestParseError(f"Cargo.toml is not valid TOML ({exc})")
+    targets = data.get("target")
     deps: List[Dict[str, str]] = []
-    in_deps = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if re.match(r'^\[dependencies\]', stripped, re.IGNORECASE):
-            in_deps = True
-            continue
-        if in_deps:
-            if stripped.startswith("["):
-                in_deps = False
-                continue
-            if not stripped or stripped.startswith("#"):
-                continue
-            # name = "version" or name = { version = "..." }
-            match = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"', stripped)
-            if match:
-                deps.append({"name": match.group(1), "version": match.group(2), "ecosystem": "cargo"})
-            else:
-                # name = { version = "..." }
-                match = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*\{.*version\s*=\s*"([^"]*)"', stripped)
-                if match:
-                    deps.append({"name": match.group(1), "version": match.group(2), "ecosystem": "cargo"})
+    for table in (data, data.get("workspace"), *(targets.values() if isinstance(targets, dict) else ())):
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            block = table.get(section) if isinstance(table, dict) else None
+            for name, spec in block.items() if isinstance(block, dict) else ():
+                if not isinstance(spec, dict):
+                    spec = {"version": spec}
+                if isinstance(spec.get("version"), str):
+                    # `package` is the crate's real name when the key is an alias.
+                    deps.append({"name": str(spec.get("package", name)), "version": spec["version"],
+                                 "ecosystem": "cargo"})
     return deps
 
 
@@ -698,7 +736,7 @@ def check_floating_ranges(
             data = json.loads(pkg_json.read_text(encoding="utf-8-sig"))
         except (json.JSONDecodeError, OSError):
             continue
-        for section in ("dependencies", "devDependencies"):
+        for section in _NPM_SECTIONS:
             for name, raw in (data.get(section) or {}).items():
                 raw_str = str(raw)
                 if not is_floating(raw_str):
@@ -1069,19 +1107,27 @@ def scan_workspace(
     lockfile_map = _read_npm_lockfile(workspace)
     all_deps: List[Dict[str, str]] = []
     parse_errors: List[Dict[str, str]] = []
+    locks = find_lockfiles_to_read(workspace, manifests)
+    locked: Dict[Tuple[Path, str], Dict[str, set]] = {}
+    for m in locks:
+        try:
+            found = read_lockfile_deps(m["path"])
+        except (ManifestParseError, OSError) as exc:
+            parse_errors.append({"path": str(m["path"]), "error": str(exc)})
+            continue
+        all_deps.extend(found)
+        pins = locked.setdefault((m["path"].parent, m["ecosystem"]), {})
+        for dep in found:
+            pins.setdefault(_lock_key(dep), set()).add(dep["version"])
     for m in manifests:
         lock = lockfile_map if m["ecosystem"] == "npm" else None
         try:
-            all_deps.extend(parse_dependencies(m["path"], m["ecosystem"], lockfile_map=lock))
+            found = parse_dependencies(m["path"], m["ecosystem"], lockfile_map=lock)
         except ManifestParseError as exc:
             parse_errors.append({"path": str(m["path"]), "error": str(exc)})
-    # Lockfile-only directories (no manifest next to the lockfile).
-    for m in find_lockfile_only(workspace, manifests):
-        try:
-            all_deps.extend(read_lockfile_deps(m["path"]))
-        except (ManifestParseError, OSError) as exc:
-            parse_errors.append({"path": str(m["path"]), "error": str(exc)})
-        manifests.append(m)
+            continue
+        all_deps.extend(_drop_locked(m, found, locked))
+    manifests += locks
 
     feed_matches = check_against_feed(all_deps, feed)
     # The signed feed carries no dependency_vulnerability advisories today, so
