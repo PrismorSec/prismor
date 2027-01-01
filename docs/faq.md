@@ -165,9 +165,9 @@ A few things do make network requests:
 
 - **Update check.** Prismor asks PyPI for the latest version at most once a
   day. Set `PRISMOR_NO_UPDATE_CHECK=1` to stop it.
-- **Dashboard icons.** Your browser loads agent icons from `thesvg.org`, and the
-  favicon of each site an agent read from that site. Session data is not sent,
-  but those sites see the request.
+- **Site icons in the dashboard.** Your browser loads the favicon of each site an
+  agent read, from that site. Session data is not sent, but those sites see the
+  request. All other icons ship with Prismor.
 - **Cost prices.** To estimate token cost, Prismor downloads a public price
   list at most every 12 hours. Set `PRISMOR_PRICING_OFFLINE=1` to never fetch.
 - **Advisory feed, only when you ask.** The feed that shipped with your

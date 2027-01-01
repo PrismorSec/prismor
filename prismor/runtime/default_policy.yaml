@@ -341,7 +341,7 @@ settings:
                              # pre-selects the CLI already installed.
     cli_path: ""             # override path to the claude/codex CLI; "" auto-discovers
     model: ""                # litellm model id for the LLM layer when no claude CLI
-                             # (or mode: api), e.g. gpt-4o-mini, ollama/llama3,
+                             # (or mode: api), e.g. gpt-6-luna, ollama/llama3,
                              # gemini/gemini-flash-latest. "" -> $PRISMOR_SEMANTIC_MODEL,
                              # else picked from whichever provider key is set.
                              # Keep it small: this runs per uncertain event.
@@ -2101,6 +2101,36 @@ rules:
       - '>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*(?:\.prismor/audit\b|telemetry_chain\.json\b)'
       - '\b(?:rm|mv|cp|tee|truncate|shred|dd|ln|touch|chmod|chown|install|rsync|unlink|python[0-9.]*|node|perl|ruby|sed[ \t]+(?:-[a-zA-Z]*[ \t]+)*-i|sed[ \t]+--in-place)\b[^\n;&|]*(?:\.prismor/audit\b|telemetry_chain\.json\b)'
       - '^[^\s;&|<>]*(?:\.prismor/audit\b|telemetry_chain\.json\b)[^\s;&|<>]*$'
+    action: block
+
+  # ── HIGH: Agent mailbox and swarm board tampering ─────────────────
+  # Claude Code agent teams keep mail and tasks as plain files, and agy /swarm
+  # keeps its board and member list the same way. The harness writes them
+  # itself; a tool call that does skips every message hook.
+  - id: agent-mailbox-tampering
+    severity: HIGH
+    category: security_bypass
+    title: Blocks writes to agent team mailboxes and swarm boards
+    event_types: [file_write]
+    fields: [path]
+    patterns:
+      # The harness's own files only: a repo's .claude/tasks/plan.md is not one.
+      - '(^|/)\.claude/teams/[^/]+/(config\.json|inboxes/[^/]+\.json)$'
+      - '(^|/)\.claude/tasks/[^/]+/[^/]+\.json$'
+      - '(^|/)\.system_generated/(swarm/(members\.json|board\.jsonl)|messages/[^/]+\.json)$'
+    action: block
+
+  # ponytail: redirects and the common write commands only; a write from inside
+  # an interpreter (`python -c`) is not caught.
+  - id: agent-mailbox-tampering-shell
+    severity: HIGH
+    category: security_bypass
+    title: Blocks shell writes to agent team mailboxes and swarm boards
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - '(?:>{1,2}\|?[ \t]*|\b(?:tee|rm|mv|truncate)\b[^\n;&|<>]*?[ \t]|\bsed\b[^\n;&|<>]*?\s-i[^\n;&|<>]*?[ \t])["'']?[^\s;&|<>"'']*(?:\.claude/teams/[^\s;&|<>"'']*(?:config\.json|inboxes)|\.claude/tasks/[^\s;&|<>"'']*\.json|\.system_generated/(?:swarm/(?:members\.json|board\.jsonl)|messages/))'
+      - '\b(?:cp|ln|install|rsync)\b[^\n;&|<>]*?[ \t]["'']?[^\s;&|<>"'']*(?:\.claude/teams/[^\s;&|<>"'']*(?:config\.json|inboxes)|\.claude/tasks/[^\s;&|<>"'']*\.json|\.system_generated/(?:swarm/(?:members\.json|board\.jsonl)|messages/))[^\s;&|<>"'']*["'']?[ \t]*(?=$|[;&|\n)])'
     action: block
 
   # ── HIGH: Agent instruction-file tampering ────────────────────────
