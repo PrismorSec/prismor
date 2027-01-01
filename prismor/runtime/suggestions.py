@@ -380,6 +380,8 @@ def payload(workspace: Path, *, fresh: bool = False) -> Dict[str, Any]:
     managed = not is_policy_editable(workspace)["editable"]
     rows = switches(workspace, PolicyEngine(workspace=workspace))
     found = scan(workspace, fresh=fresh)
+    from prismor.runtime import proxy_connect
     from prismor.runtime.security_skills import status
     return {"workspace": workspace.name, "managed": managed, "agents": rows, "scan": found.progress(),
-            "suggestions": suggest(workspace, rows, found, managed=managed), "skills": status(rows)}
+            "suggestions": suggest(workspace, rows, found, managed=managed), "skills": status(rows),
+            "proxy": proxy_connect.rows()}

@@ -516,11 +516,27 @@ def _cmd_proxy_mint(args: argparse.Namespace, rest: List[str]) -> Any:
 
 
 # ── proxy: the LLM lane ──────────────────────────────────────────────
+#: The parser's defaults, to tell which options were given.
+_PROXY_DEFAULTS = {"port": 7080, "host": "127.0.0.1", "mode": None, "config": None,
+                   "session_id": "", "agent_name": "", "judge": "", "judge_budget_ms": 0, "lock_network": False}
+
+
 def _cmd_proxy(args: argparse.Namespace, **_: Any) -> Any:
     from pathlib import Path as _Path
     warp_cmd = [a for a in (getattr(args, "warp_command", None) or [])]
     if warp_cmd and warp_cmd[0] == "mint":
         return _cmd_proxy_mint(args, warp_cmd[1:])
+    if warp_cmd and warp_cmd[0] in ("connect", "disconnect", "status"):
+        from prismor.runtime.proxy_connect import main as _connect
+        # These words take their own options; one written before them belongs to
+        # running a proxy and would be dropped without a word.
+        early = [f"--{k.replace('_', '-')}" for k, v in _PROXY_DEFAULTS.items() if getattr(args, k, v) != v]
+        if early:
+            sys.exit(f"prismor proxy: {', '.join(early)} does nothing before `{warp_cmd[0]}`. Options go after "
+                     f"it: prismor proxy {' '.join(warp_cmd)}"
+                     + (f" --mode {args.mode}" if args.mode and warp_cmd[0] == "connect" else ""))
+        sys.exit(_connect(warp_cmd))
+    args.mode = args.mode or "observe"
     if warp_cmd and warp_cmd[0] == "--":
         warp_cmd = warp_cmd[1:]
     if warp_cmd:
@@ -4078,7 +4094,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _pp.add_argument("--port", type=int, default=7080, help="Port to listen on (default: 7080)")
     _pp.add_argument("--host", default="127.0.0.1", help="Host to bind (default: 127.0.0.1)")
-    _pp.add_argument("--mode", choices=["observe", "enforce"], default="observe",
+    _pp.add_argument("--mode", choices=["observe", "enforce"], default=None,
                      help="observe=log only (default), enforce=block policy violations")
     _pp.add_argument("--workspace", default=None,
                      help="Workspace for policy + session store (default: $PRISMOR_HOME/surfaces/proxy). "
@@ -4106,7 +4122,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Optional: `-- <agent> [args...]` runs the agent behind the proxy "
                           "with no base URL (HTTPS_PROXY + a local CA trusted by that agent only), "
                           "so Claude Code keeps /remote-control and connectors. Needs openssl. Or "
-                          "`mint --task ID [--ttl 2h] [--max-usd 10]`: print a key that works for one task")
+                          "`mint --task ID [--ttl 2h] [--max-usd 10]`: print a key that works for one task. "
+                          "Or `connect <agent>...|all`, `disconnect <agent>...|all`, `status`: keep Claude Code, "
+                          "Codex, Grok Build or Antigravity on the proxy")
 
     # ── elevenlabs: route ElevenLabs voice agents through the proxy ──────
     _elp = subparsers.add_parser(
@@ -6327,6 +6345,21 @@ def _run_trail(args) -> None:
             span = f"record {lo}" if lo == hi else f"records {lo}–{hi}"
             print(f"  ⚠ gap: {span} missing — crash and deletion look identical locally; "
                   f"compare against a saved checkpoint (prismor trail checkpoint) to tell them apart")
+        _lost = report["unrecorded"]
+        for note in _lost[:_cap]:
+            _when = datetime.fromtimestamp(note["t"]).strftime("%Y-%m-%d %H:%M:%S") if isinstance(
+                note.get("t"), (int, float)) else "unknown time"
+            print(f"  ⚠ no record: {note.get('tool_name') or 'a call'} started {_when} by "
+                  f"{note.get('agent') or 'an agent'}, session {note.get('session_id') or '-'}")
+        if len(_lost) > _cap:
+            print(f"  … and {len(_lost) - _cap} more call(s) with no record (--json for all)")
+        if _lost:
+            print("  These calls were started, and their verdict was never written. The hook may have been "
+                  "stopped, run out of time, or failed to write. Set PRISMOR_AUDIT_STRICT=1 to refuse a call "
+                  "whose record cannot be written.")
+        if report["starts_missing"]:
+            print(f"  ⚠ {report['starts_missing']} record(s) have no start note: "
+                  "started.jsonl was cut or replaced, so calls with no record may be missing from this list")
         for err in report["errors"]:
             where = f"seq {err['seq']}" if err.get("seq") is not None else f"line {err.get('line')}"
             if err.get("seq") is None and err.get("line") is None:
@@ -7112,12 +7145,12 @@ def _print_status_overview(workspace: Path) -> None:
 
     try:
         from prismor.runtime.enterprise import proxy_route as _route
-        _routing = _route.status()
+        _routing = _route.status(every=True)
     except Exception:
         _routing = None
     if _routing is not None:
         _up = "running" if _routing["up"] else _color("not running", _RED)
-        print(f"  Org proxy:   {_up}  ({', '.join(f'{a}: {v}' for a, v in _routing['agents'].items()) or 'no agents'})")
+        print(f"  Proxy:       {_up}  ({', '.join(f'{a}: {v}' for a, v in _routing['agents'].items()) or 'no agents'})")
 
     # Cloaking — lazy import so the cloaking subsystem stays optional
     cloak_state = "unknown"
