@@ -239,6 +239,15 @@ def test_proxy_estimate_is_opt_in(rig, estimate):
         assert r.post("/v1/chat/completions", body)[0] == 200
 
 
+def test_proxy_estimate_reads_gemini_output_cap(rig):
+    r = rig()
+    policy(r.ws, {"spend_budgets": [{"scope": "device", "usd": 0.01}]}, estimate="enforce")
+    body = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"maxOutputTokens": 60000, "candidateCount": 2}}
+    status, out, sent = r.post("/v1beta/models/gemini-2.5-pro:generateContent", body)
+    assert status == 403 and b"spend-budget-projected" in out and sent is None
+
+
 def test_invalid_settings_report_unavailable_instead_of_silently_passing(tmp_path):
     policy(tmp_path, {"spend_budgets": [{"scope": "team", "usd": 1}]})
     engine = PolicyEngine(workspace=tmp_path)

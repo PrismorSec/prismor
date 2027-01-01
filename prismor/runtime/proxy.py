@@ -3869,11 +3869,15 @@ def _estimate_cost(model: str, body: Dict[str, Any], rules: Optional[Dict[str, A
     if isinstance(rules, dict):
         body = apply_body_rules(body.copy(), rules)
         model = str(body.get("model") or model)
-    caps = (body.get(k) for k in ("max_tokens", "max_completion_tokens", "max_output_tokens"))
+    # Gemini nests the cap and the completion count, in either spelling.
+    gen = body.get("generationConfig") or body.get("generation_config")
+    gen = gen if isinstance(gen, dict) else {}
+    caps = [body.get(k) for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")]
+    caps += [gen.get("maxOutputTokens"), gen.get("max_output_tokens")]
     cap = max((v for v in caps if type(v) is int and v > 0), default=0)
     if not cap:
         return None
-    n = body.get("n", 1)
+    n = body.get("n") or gen.get("candidateCount") or gen.get("candidate_count") or 1
     tokens = {"input": -(-_request_chars(body) // _CHARS_PER_TOKEN),
               "output": cap * (n if type(n) is int and n > 0 else 1),
               "tier": "fast" if body.get("speed") == "fast" else body.get("service_tier")}

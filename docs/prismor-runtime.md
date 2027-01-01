@@ -370,8 +370,8 @@ to `rules` alongside the spend rules above. It is off by default.
 ```
 
 The proxy estimates input at four characters per token and prices the full
-output cap (`max_tokens`, `max_completion_tokens` or `max_output_tokens`) for
-each requested completion. If the estimate exceeds the smallest remaining
+output cap (`max_tokens`, `max_completion_tokens`, `max_output_tokens` or
+Gemini's `generationConfig.maxOutputTokens`) for each requested completion. If the estimate exceeds the smallest remaining
 budget, `enforce` refuses the request and `observe` only records a finding.
 An exact fit passes. With this rule enabled, screening finishes before
 forwarding even when the client requests parallel screening.
