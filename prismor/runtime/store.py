@@ -216,19 +216,13 @@ def _load_secret_map() -> List[tuple[str, str]]:
     value which is a substring of another is replaced after the longer one.
     Only values of length >= 8 are considered, to avoid over-eager replacement
     of short, low-entropy strings."""
-    sdir = _secrets_dir()
-    if not sdir.is_dir():
-        return []
+    # One hook call asks up to seven times; files are read again only when one changed.
+    from prismor.runtime.cloaking.runtime import _read_secret_map
     pairs: List[tuple[str, str]] = []
-    for f in sdir.iterdir():
-        if not f.is_file():
-            continue
-        try:
-            value = f.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeDecodeError):
-            continue
+    for name, raw in _read_secret_map(_secrets_dir()).items():
+        value = raw.strip()
         if len(value) >= 8:
-            pairs.append((value, f"@@SECRET:{f.name}@@"))
+            pairs.append((value, f"@@SECRET:{name}@@"))
     pairs.sort(key=lambda p: len(p[0]), reverse=True)
     return pairs
 
@@ -811,6 +805,16 @@ class SessionEvents(Sequence):
         self._starts: Optional[List[int]] = None
         self._cache: Dict[int, Dict[str, Any]] = {}
         self.clean_end, self.clean_count = clean_end, clean_count
+
+    def clean_offset(self, count: int) -> Optional[int]:
+        """Bytes that hold exactly the first ``count`` events, one per line, or
+        None when the log is not clean that far."""
+        if not 0 < count <= self.clean_count:
+            return None
+        end = self.clean_end
+        for _ in range(self.clean_count - count):
+            end = self._raw.rfind(b"\n", 0, end - 1) + 1
+        return end
 
     def __len__(self) -> int:
         return self._n + len(self._tail)

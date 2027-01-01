@@ -8,6 +8,9 @@
 ### Fixed
 - **Saving a page or a JavaScript file with `cat > film.js <<'EOF'` is no longer refused as too large.** Prismor read the text as shell: it filled in `${x}`, put the working folder in front of each word and copied the whole file for each change, so 15 KB could become 460 KB. Such a file is now matched once, as written, when nothing in the same command can run it as shell. A file that a shell in the command could read is still expanded, and one that grows too large is still refused. The message now names the limit that was reached and what to do.
 
+### Fixed
+- **Checks repeat much less work in long sessions and with many saved secrets.** Before a script ran, Prismor read every earlier command of the session in full to look for downloads. It now does that only for commands that can name a download tool. It no longer prepares a log-export copy of each event when no export is set up, it reads the vault once per call, and it keeps its place in a session log it has not finished reading. On a busy computer this work could use up the 8-second limit, which blocks the call. What is checked and recorded is the same.
+
 ## [1.97.1] — 2026-12-31
 
 ### Changed
