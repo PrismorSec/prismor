@@ -3071,6 +3071,19 @@ rules:
     guidance: "work on a branch and open a PR; if history really has to change, say exactly which branch and why so a person can approve it."
     action: warn
 
+  - id: git-amend-published
+    severity: HIGH
+    category: change_control
+    title: Amends a commit already on a remote branch
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      # Candidate only. Confirm the commit options and remote-tracking refs
+      # for the repository the command targets (command_facts.py).
+      - '--amend\b'
+    guidance: "make a follow-up commit to preserve the published history."
+    action: warn
+
   - id: git-branch-force-delete
     severity: HIGH
     category: change_control

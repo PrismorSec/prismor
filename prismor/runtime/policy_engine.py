@@ -2846,6 +2846,16 @@ class PolicyEngine:
             if matched_evidence is None:
                 continue
 
+            if rule.id == "git-amend-published":
+                # Today's HEAD says nothing about a past or completed command.
+                if self.stored or not _is_pre_action_event(event) or not self.workspace:
+                    continue
+                from prismor.runtime.command_facts import published_amend
+                fact = published_amend(str(event.get("command") or ""), self.workspace,
+                                       str((event.get("metadata") or {}).get("cwd") or ""))
+                if not fact:
+                    continue
+
             when_holds: Optional[bool] = None
             if rule.when is not None:
                 if when_ctx is None:

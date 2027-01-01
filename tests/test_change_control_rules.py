@@ -3,6 +3,7 @@ gh mutations, sudo. Each rule must fire on the real command and stay quiet on
 read-only siblings and on text that merely mentions the command."""
 
 import os
+import subprocess
 import re
 import sys
 import time
@@ -321,6 +322,41 @@ def test_change_control_approval_is_opt_in(tmp_path, rule, command, safe_command
     assert check().allow
     event["command"] = f"cat <<'EOF' > notes.txt\n{command}\nEOF"
     assert check().allow
+
+
+def test_amend_requires_a_remote_branch_containing_head(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = tmp_path / "my repo"
+    repo.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+                       cwd=repo, capture_output=True, check=True)
+
+    git("init", "-q")
+    git("commit", "--allow-empty", "-m", "first")
+    engine = PolicyEngine(workspace=tmp_path)
+    commit = 'git -C "my repo" commit'
+
+    def flagged(command):
+        return any(f["ruleId"] == "git-amend-published" for f in engine.check_command(command))
+
+    git("update-ref", "refs/remotes/origin/topic", "HEAD")
+    finding = next(f for f in engine.check_command(f"{commit} --amend --no-edit")
+                   if f["ruleId"] == "git-amend-published")
+    assert finding["action"] == "warn" and finding["mode"] == "observe"
+    for args in ("--dry-run --amend", "--amend --short", "--amend -h", "--help --amend",
+                 "-am '--amend'", "-- --amend", f"-m local && {commit} --amend"):
+        assert not flagged(f"{commit} {args}"), args
+    assert not flagged(f"echo '{commit} --amend'")
+    assert flagged(f"{commit} --amend --dry-run && {commit} --amend")
+
+    git("commit", "--allow-empty", "-m", "local")
+    assert not flagged(f"{commit} --amend")
+    git("update-ref", "refs/remotes/origin/topic", "HEAD")
+    git("checkout", "-q", "--detach", "HEAD~1")
+    assert flagged("cd 'my repo' && git commit --amend")
 
 
 if __name__ == "__main__":
