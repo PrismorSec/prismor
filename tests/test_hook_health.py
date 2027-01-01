@@ -406,11 +406,18 @@ def test_self_test_rejects_wrong_agent_verdict(tmp_path, monkeypatch, agent, std
     assert check["state"] == "fail" and "expected allow/block" in check["detail"]
 
 
-def test_unsupported_protocol_is_not_probed_as_claude(tmp_path, monkeypatch):
+@pytest.mark.parametrize("import_code,state,detail", [
+    (0, "warn", "gemini protocol self-test not supported"),
+    (1, "fail", "cannot import dispatcher dependencies"),
+])
+def test_unsupported_protocol_is_import_checked_only(tmp_path, monkeypatch, import_code, state, detail):
     configure(tmp_path, "gemini", generated_launcher(tmp_path))
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unsupported agent was probed"))
+    def run(argv, **kwargs):
+        assert "hook-dispatch" not in argv, "unsupported agent was probed as another protocol"
+        return subprocess.CompletedProcess(argv, import_code, "", "")
+    monkeypatch.setattr(subprocess, "run", run)
     check = hooks.hook_health(tmp_path, self_test=True)[0]
-    assert check["state"] == "warn" and "gemini protocol self-test not supported" in check["detail"]
+    assert check["state"] == state and detail in check["detail"]
 
 
 def test_muse_global_settings_keep_schema_version(tmp_path, monkeypatch):

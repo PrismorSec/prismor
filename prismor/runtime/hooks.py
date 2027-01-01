@@ -500,8 +500,6 @@ def _dispatcher_self_test(executable: str, shim: Path, agent: str) -> Tuple[str,
             return "warn", "custom dispatcher script; self-test skipped"
     except (OSError, ValueError, SyntaxError):
         return "fail", "dispatcher script cannot be read or parsed"
-    if agent not in ("claude", "codex", "copilot", "qwen", "muse"):
-        return "warn", f"{agent} protocol self-test not supported; runtime not verified"
     with tempfile.TemporaryDirectory(prefix="prismor-doctor-") as scratch:
         ws = Path(scratch)
         env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP") if k in os.environ}
@@ -514,6 +512,8 @@ def _dispatcher_self_test(executable: str, shim: Path, agent: str) -> Tuple[str,
                                       encoding="utf-8", errors="replace", timeout=10)
             if imported.returncode:
                 return "fail", "configured interpreter cannot import dispatcher dependencies in the isolated environment"
+            if agent not in ("claude", "codex", "copilot", "qwen", "muse"):
+                return "warn", f"imports verified; {agent} protocol self-test not supported, verdicts not checked"
             # Match the registered PreToolUse payload and the client's deny
             # signal. No client is launched and no shell command is executed.
             nested = agent in ("qwen", "muse") or (agent == "codex" and os.name == "nt")
