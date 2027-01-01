@@ -341,7 +341,7 @@ settings:
                              # pre-selects the CLI already installed.
     cli_path: ""             # override path to the claude/codex CLI; "" auto-discovers
     model: ""                # litellm model id for the LLM layer when no claude CLI
-                             # (or mode: api), e.g. gpt-4o-mini, ollama/llama3,
+                             # (or mode: api), e.g. gpt-6-luna, ollama/llama3,
                              # gemini/gemini-flash-latest. "" -> $PRISMOR_SEMANTIC_MODEL,
                              # else picked from whichever provider key is set.
                              # Keep it small: this runs per uncertain event.

@@ -185,7 +185,7 @@ The judge runs on a login you already have — no API key needed. `prismor setup
 ```bash
 prismor setup --non-interactive --judge claude   # Claude Code CLI, your Claude login
 prismor setup --non-interactive --judge codex    # Codex CLI, your ChatGPT login
-prismor setup --non-interactive --judge api --judge-model gpt-4o-mini   # any litellm model + key
+prismor setup --non-interactive --judge api --judge-model gpt-6-luna   # any litellm model + key
 ```
 
 ```yaml
