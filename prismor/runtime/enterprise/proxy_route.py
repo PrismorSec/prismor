@@ -186,7 +186,14 @@ def _configs(agent: str) -> List[Path]:
 def shell_profile() -> Optional[Path]:
     """Where the user's shell reads exports: agy takes its address from nowhere else.
     None for a shell we do not write for."""
-    shell, home = os.path.basename(os.environ.get("SHELL") or ""), Path.home()
+    shell, home = os.environ.get("SHELL") or "", Path.home()
+    if not shell and os.name != "nt":       # a program started at login has none
+        import pwd
+        try:
+            shell = pwd.getpwuid(os.getuid()).pw_shell
+        except KeyError:
+            pass
+    shell = os.path.basename(shell)
     if shell == "zsh":
         return Path(os.environ.get("ZDOTDIR") or home) / ".zshrc"
     # ponytail: zsh and bash only; fish needs `set -gx` in its own file.

@@ -1593,6 +1593,38 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                             status=200 if r.returncode == 0 else 500)
             return
 
+        # POST /api/proxy/connect {"agents": ["claude"], "on": true}: put agents on the
+        # local proxy, or take them off. Off loosens, and an agent may not run
+        # `prismor proxy disconnect`, so that takes the password.
+        if path == "/api/proxy/connect":
+            from prismor.runtime import proxy_connect
+            try:
+                body = self._read_json_body()
+                agents, on = body.get("agents"), body.get("on")
+                if (not isinstance(agents, list) or not agents or not isinstance(on, bool)
+                        or any(not isinstance(a, str) or a not in proxy_connect.NAMES for a in agents)):
+                    raise ValueError("`agents` must name agents the proxy can be connected to, and `on` be true or false")
+            except (ValueError, AttributeError) as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            if not on and self._person_refused(body, "prismor proxy disconnect " + " ".join(agents)):
+                return
+            said: List[str] = []
+            try:
+                code = (proxy_connect.connect if on else proxy_connect.disconnect)(agents, say=said.append)
+            except Exception as exc:
+                self._send_json({"error": f"{type(exc).__name__}: {exc}"}, status=500)
+                return
+            # The lines that say what did not work are the ones a person needs.
+            wrong = [ln for ln in said if "not connected" in ln or "did not start" in ln
+                     or "your organization" in ln.lower()] if code else []
+            # What connected but still needs a person. "this terminal" is the server's here.
+            notes = [ln.strip() for ln in said if "could not be set to start" in ln or "nothing blocks" in ln
+                     or ("  Note: " in ln and "this terminal" not in ln)]
+            self._send_json({"ok": not code, "said": said, "notes": notes, **({"error": " ".join(wrong or said)} if code else {}),
+                             "proxy": proxy_connect.rows()}, status=409 if code else 200)
+            return
+
         # POST /api/extensions/approve — a human accepts an extension after review
         if path == "/api/extensions/approve":
             length = int(self.headers.get("Content-Length", 0))

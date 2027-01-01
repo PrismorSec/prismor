@@ -43,6 +43,9 @@ prismor proxy status --probe     # does each agent's own setting reach the runni
 prismor proxy disconnect claude
 ```
 
+The dashboard does the same in one click: **Get started**, step 2, **Connect all** or one
+switch per agent (`prismor dashboard`). Switching one off there takes your Prismor password.
+
 `connect` starts the proxy in the background and at every login, then points the agent
 at it in the agent's own settings. Logins stay as they are, subscriptions included.
 `disconnect` takes out only what Prismor wrote. Each file is copied as it was to
@@ -116,7 +119,9 @@ is refused so that the client falls back to HTTPS. Live audio sessions
 (`/v1/realtime`, Gemini Live) have no HTTPS form to fall back to: enforce refuses
 them, observe logs them and lets them through.
 
-The decrypted hosts are the built-in list, plus the Bedrock, Vertex or Foundry
+The built-in list has Anthropic, OpenAI, ChatGPT, Gemini, OpenRouter, Groq, Mistral, DeepSeek,
+xAI, Together, Fireworks, Cerebras, the Hugging Face router and the coding agents' own hosts.
+The decrypted hosts are that list, plus the Bedrock, Vertex or Foundry
 host that Claude Code's own variables name (`CLAUDE_CODE_USE_BEDROCK` with
 `AWS_REGION`, and so on). Add any other model host to `$PRISMOR_HOME/proxy.json`:
 
@@ -153,6 +158,14 @@ already listening on loopback, which could itself relay traffic.
 | Antigravity CLI | `prismor proxy -- agy` | daily-cloudcode-pa.googleapis.com | prompts + tool calls screened (CloudCode envelope unwrapped; agy tools mapped as in the Antigravity hook: `run_command` → shell, `write_file`/`edit_file` (agy 1.5; `write_to_file`/`replace_file_content` in older builds) → file write, `read_file` → file read, `run_workflow` → shell (`python3 …`), `call_mcp_tool` → MCP) |
 | cursor-agent | — | api2.cursor.sh | own protocol, not screened |
 
+Checked 2026-12-31 against a scripted model, not the real providers, in enforce. In each, a
+token in the prompt was masked, an allowed command ran, and a denied one did not run and the
+agent was told: Claude Code 2.1.358, Codex 0.177.1, OpenCode 1.18.16, Goose 1.46.0, Qwen Code
+0.24.4, OpenHands CLI 1.16.0, Grok Build 1.0.92.
+
+If no model call came through by the time the command ends, Prismor says so. The command then
+used a host outside the list, or a client that ignores `HTTPS_PROXY`.
+
 One agent run is one proxy session when the agent sends its own session id
 (`X-Claude-Code-Session-Id`, Codex `session-id`, `x-opencode-session`). Each
 event carries `client_session_id`, the id the agent's hooks log under, and
@@ -182,6 +195,16 @@ in observe it is forwarded, masked.
 The same run as an animation: [demo.gif](llm-proxy/demo.gif).
 
 ## Pointing an SDK or framework at it
+
+The shortest way changes no code. Start your app with Prismor in front:
+
+```bash
+prismor proxy --mode enforce -- python app.py
+prismor proxy --mode enforce -- node app.mjs     # Node 22.21 or newer
+```
+
+Older Node versions have no way to send `fetch` through a proxy, so there set a base URL. To
+run the proxy as a service of its own, set a base URL too.
 
 Every client below needs only its base URL changed. `$P` is the proxy,
 `http://127.0.0.1:7080`. Copy the suffix exactly, since it differs between
@@ -237,6 +260,14 @@ llama-index-llms-openai 0.9.1, litellm 1.113.1, smolagents 1.26.0, agno 3.3.2,
 ollama 0.6.5. TypeScript: openai 7.72.0, @anthropic-ai/sdk 1.19.0,
 @google/genai 3.9.0, ai 7.1.4, @openai/agents 0.23.2, @langchain/langgraph
 1.7.8, @mastra/core 1.89.0, ollama 0.6.4.
+
+Checked 2026-12-31 under `prismor proxy --mode enforce --` with no change to the app's code, against
+a scripted model: a masked token, an allowed call and a denied call. Python: openai 3.77.0,
+anthropic 2.25.0, google-genai 3.12.0, openai-agents 0.30.0, langgraph 1.3.6, pydantic-ai 2.85.0,
+llama-index-llms-openai 0.9.1, litellm 1.116.0, smolagents 1.26.2, agno 3.3.7, dspy 3.5.1,
+strands-agents 1.72.0, haystack-ai 3.6.0, google-adk 2.17.1, crewai 1.15.56, autogen-agentchat
+0.7.5. Node 24.8: openai 7.83.0, @anthropic-ai/sdk 1.25.0, @google/genai 3.12.0, ai 7.1.23,
+@openai/agents 0.25.0, @langchain/langgraph 1.8.2, @mastra/core 1.91.0.
 
 ## What it screens
 

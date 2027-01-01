@@ -517,3 +517,67 @@ def test_enforce_blocks_for_the_agent_that_asked_and_no_other(home, capsys):
         if pr._read().get("pid"):
             os.kill(pr._read()["pid"], signal.SIGTERM)
         srv.shutdown()
+
+
+@pytest.fixture
+def dashboard(running, monkeypatch):
+    """The dashboard's own routes, called as its page or a local script would."""
+    from prismor.runtime import server as srv
+    monkeypatch.setattr(pc, "install_service", lambda: False)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.PrismorRequestHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def post(**body):
+        req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/api/proxy/connect",
+                                     json.dumps(body).encode(), {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+    yield post
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def test_the_dashboard_connects_in_one_call_and_says_what_is_left(dashboard, home):
+    status, out = dashboard(agents=["claude", "codex"], on=True)
+    assert status == 200 and _claude(home)
+    assert {a["id"] for a in out["proxy"]["agents"] if a["on"]} == {"claude", "codex"}
+    assert any("could not be set to start at login" in n for n in out["notes"])
+
+
+def test_an_agent_cannot_take_itself_off_through_the_dashboard(dashboard, home):
+    """It may not run `prismor proxy disconnect`, and curl reaches this route too."""
+    from prismor.runtime import unlock
+    dashboard(agents=["claude"], on=True)
+    assert dashboard(agents=["claude"], on=False)[0] == 401 and _claude(home)
+    unlock.set_password("correct horse battery")
+    status, out = dashboard(agents=["claude"], on=False)
+    assert status == 401 and out["needs_password"] and _claude(home)
+    status, out = dashboard(agents=["claude"], on=False, password="correct horse battery")
+    assert status == 200 and _claude(home) is None
+    assert not any(a["on"] for a in out["proxy"]["agents"])
+
+
+def test_the_dashboard_says_why_an_agent_was_not_connected(dashboard, home):
+    (home / ".claude/settings.json").write_text("{not json")
+    status, out = dashboard(agents=["claude"], on=True)
+    assert status == 409 and "not connected" in out["error"]
+
+
+@pytest.mark.parametrize("body", [{}, {"agents": [], "on": True}, {"agents": ["claude"]}, {"agents": "claude", "on": True},
+                                  {"agents": ["claude"], "on": "no"}, {"agents": ["../x"], "on": True}, {"agents": [["claude"]], "on": True}])
+def test_a_malformed_connect_changes_nothing(dashboard, home, body):
+    assert dashboard(**body)[0] == 400 and _claude(home) is None
+
+
+def test_agents_are_found_from_a_dashboard_started_at_login(tmp_path, monkeypatch):
+    (tmp_path / ".local/bin").mkdir(parents=True)
+    exe = tmp_path / ".local/bin" / ("claude.exe" if os.name == "nt" else "claude")
+    exe.write_text("")
+    exe.chmod(0o755)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin" if os.name != "nt" else "C:\\Windows")
+    assert pc.installed("claude")

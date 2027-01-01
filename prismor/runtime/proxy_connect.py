@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import List
+from typing import Any, Callable, Dict, List
 
 from prismor.runtime.enterprise import proxy_route as route
 
@@ -37,7 +37,11 @@ LABEL = "dev.prismor.proxy-connect"
 
 
 def installed(agent: str) -> bool:
-    return bool(shutil.which(BINARIES.get(agent, agent)))
+    # A dashboard started at login has a bare PATH, without the folders agents install to.
+    home = Path.home()
+    more = [home / ".local/bin", home / f".{agent}/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+    path = os.pathsep.join([os.environ.get("PATH") or os.defpath, *map(str, more)])
+    return bool(shutil.which(BINARIES.get(agent, agent), path=path))
 
 
 # ── start at login ──────────────────────────────────────────────────────────
@@ -170,7 +174,26 @@ def preview(agents: List[str]) -> int:
     return 0
 
 
-def connect(agents: List[str], service: bool = True, mode: str = "") -> int:
+def _org_keeps(agent: str) -> bool:
+    """The organization routes this agent, or did when its policy could last be read."""
+    want = route.desired()
+    return agent in route.AGENTS and bool(want or (want is None and route._read().get("org")))
+
+
+def rows() -> Dict[str, Any]:
+    """Each agent here and whether it is connected, for the dashboard."""
+    now, mine = (route.status(every=True) or {}).get("agents") or {}, route.connected()
+    out = []
+    for agent, name in NAMES.items():
+        locked = _org_keeps(agent)
+        if installed(agent) or agent in mine:
+            state = str(now.get(agent) or "") if agent in mine or locked else ""
+            out.append({"id": agent, "name": name, "on": agent in mine or locked, "state": state,
+                        "why": WHY.get(state, ""), "locked": locked})
+    return {"up": route.healthy(), "agents": out}
+
+
+def connect(agents: List[str], service: bool = True, mode: str = "", say: Callable[[str], Any] = print) -> int:
     from prismor.runtime.hooks import hook_installed
     # Before the proxy starts: its first check takes out the lines of an agent nobody asked for.
     before = route.connected()
@@ -180,7 +203,7 @@ def connect(agents: List[str], service: bool = True, mode: str = "") -> int:
         route._update(spawned_at=0)
         route._spawn()
         if not route._wait(20):
-            print(f"The proxy did not start, so nothing was changed. Log: {route._file().with_suffix('.log')}")
+            say(f"The proxy did not start, so nothing was changed. Log: {route._file().with_suffix('.log')}")
             if not route.change_connected(drop=tuple(a for a in agents if a not in before)) and at_login:
                 remove_service()
             return 1
@@ -190,26 +213,26 @@ def connect(agents: List[str], service: bool = True, mode: str = "") -> int:
         why = [r for r in reasons.get(agent, ["no_config"]) if r]
         if why and len(why) == len(reasons.get(agent, ["no_config"])):
             failed.append(agent)
-            print(f"{NAMES[agent]}: not connected, {WHY.get(why[0], why[0])}.")
+            say(f"{NAMES[agent]}: not connected, {WHY.get(why[0], why[0])}.")
             continue
         paths = route._read()["paths"][agent]
-        print(f"{NAMES[agent]}: connected. Changed: {', '.join(paths)}")
+        say(f"{NAMES[agent]}: connected. Changed: {', '.join(paths)}")
         kept = [str(b) for b in (route.backup_of(agent, Path(p)) for p in paths) if b.exists()]
         if kept:
-            print(f"  As it was before: {', '.join(kept)}")
+            say(f"  As it was before: {', '.join(kept)}")
         for note in overrides(agent):
-            print(f"  Note: {note}.")
+            say(f"  Note: {note}.")
         if mode and agent in route.ENFORCE:
             route.set_enforce((agent,), mode == "enforce")
         elif mode == "enforce":
-            print(f"  The proxy only masks and logs for {NAMES[agent]}: blocking there is for "
+            say(f"  The proxy only masks and logs for {NAMES[agent]}: blocking there is for "
                   f"{' and '.join(NAMES[a] for a in route.ENFORCE)}.")
         if agent in route.enforced():
-            print("  The proxy blocks what your policy blocks: prompts, tool calls the model asks for, "
+            say("  The proxy blocks what your policy blocks: prompts, tool calls the model asks for, "
                   "and tool results. A session stops if the proxy is not running.")
         elif agent not in ("claude", "codex") or not route._hooked(agent):
             if not hook_installed(agent, "global", Path.home()):
-                print(f"  Secrets are masked, but nothing blocks its tool calls yet. To add that: "
+                say(f"  Secrets are masked, but nothing blocks its tool calls yet. To add that: "
                       f"prismor install-hooks --agent {agent} --scope global")
     if failed:
         route.change_connected(drop=tuple(a for a in failed if a not in before))
@@ -217,30 +240,30 @@ def connect(agents: List[str], service: bool = True, mode: str = "") -> int:
         remove_service()
         return 1
     if len(failed) < len(agents):
-        print("Restart open sessions, then check with: prismor proxy status")
+        say("Restart open sessions, then check with: prismor proxy status")
         if "claude" in agents and "claude" not in failed:
-            print("While connected, Claude Code turns off /remote-control and claude.ai connectors. "
+            say("While connected, Claude Code turns off /remote-control and claude.ai connectors. "
                   "Sessions in the Claude desktop app go around the proxy.")
         if service and not at_login:
-            print("The proxy could not be set to start at login here. After a restart, run this command again.")
+            say("The proxy could not be set to start at login here. After a restart, connect again.")
     return 1 if failed else 0
 
 
-def disconnect(agents: List[str]) -> int:
+def disconnect(agents: List[str], say: Callable[[str], Any] = print) -> int:
     want = route.desired()
     route.change_connected(drop=tuple(agents))
     code = 0
     for agent in agents:
-        if agent in route.AGENTS and (want or (want is None and route._read().get("org"))):
-            print(f"{NAMES[agent]}: your organization keeps it on the proxy." if want else
+        if _org_keeps(agent):
+            say(f"{NAMES[agent]}: your organization keeps it on the proxy." if want else
                   f"{NAMES[agent]}: left on the proxy. Your organization had it there, and its policy "
                   "cannot be read right now.")
             code = 1
             continue
         route.set_routes(None, (agent,))
-        print(f"{NAMES[agent]}: disconnected. Open sessions change over when you restart them.")
+        say(f"{NAMES[agent]}: disconnected. Open sessions change over when you restart them.")
         if agent == "antigravity":
-            print("  Open a new terminal too: this one still has the old address.")
+            say("  Open a new terminal too: this one still has the old address.")
     left = route.connected()
     reasons = {a: r for a, r in (route._read().get("reasons") or {}).items()
                if a in left or (want is not False and a in route.AGENTS)}
