@@ -300,15 +300,26 @@ Sweep sorts what it finds:
 - **Possible secrets**, such as a random value after the word "key". An AWS
   secret access key and a password are in this group. Sweep lists them and
   changes them only with `--include-weak`. Look at the list first.
-- **Names, ids, hashes and dates** are ignored. Sweep prints how many.
+- **Connection passwords** (`connection-password`), the password part of an
+  address such as `postgres://`, `mysql://`, `mongodb+srv://` or `redis://`, are
+  also possible secrets. `--redact --include-weak` masks only the password in
+  the address. The user, the host and other copies of the same word stay.
+- **Names, ids, hashes, dates and example passwords** are ignored. Sweep prints
+  how many. An example password is a reference such as `${DB_PASSWORD}`, a word
+  in capitals, or any password for `localhost` or an `example.com` host. So a
+  real password for a local database is not listed.
 
 What sweep leaves alone:
 
 - **Live config files**, such as `settings.json`, `settings.local.json`,
-  `.credentials.json`, `config.toml` and `mcp.json`. The tools need the keys in
-  them. Sweep lists them; `--redact` and `--clean` do not touch them.
+  `.credentials.json`, `.env`, `config.toml` and `mcp.json`. A tool may need the
+  key to work, so `--redact` and `--clean` do not touch these files. That does
+  not make the key safe there. Agents also save real keys in them by accident,
+  for example inside a permission rule in `.claude/settings.local.json`. Sweep
+  lists each key's type, file and line. If the tool does not need the key,
+  delete it from the file and replace it at its provider.
 - **SQLite databases** (`.db`, `.sqlite`, `.vscdb`). Sweep reports common vendor
-  keys in them but does not edit them. Rotate those keys.
+  keys and connection passwords in them but does not edit them. Rotate those keys.
 
 Each mask is as long as the key it covers and is written over it in place, so
 lines an agent adds to a transcript during a redact are kept. Sweep exits 1 if a
