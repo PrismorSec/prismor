@@ -520,7 +520,12 @@ def test_enforce_blocks_for_the_agent_that_asked_and_no_other(home, capsys):
 
 
 @pytest.fixture
-def dashboard(running, monkeypatch):
+def dashboard(running, post):
+    return post
+
+
+@pytest.fixture
+def post(home, monkeypatch):
     """The dashboard's own routes, called as its page or a local script would."""
     from prismor.runtime import server as srv
     monkeypatch.setattr(pc, "install_service", lambda: False)
@@ -581,3 +586,47 @@ def test_agents_are_found_from_a_dashboard_started_at_login(tmp_path, monkeypatc
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("PATH", "/usr/bin:/bin" if os.name != "nt" else "C:\\Windows")
     assert pc.installed("claude")
+
+
+def test_one_dashboard_click_starts_a_proxy_that_serves_the_agent(home, post):
+    """No stand-ins but the login service: the address the click wrote reaches the provider."""
+    from prismor.runtime import unlock
+    got = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            got.append((self.path, self.rfile.read(int(self.headers["content-length"])).decode()))
+            body = b'{"type": "message", "role": "assistant", "content": [{"type": "text", "text": "hello"}]}'
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    threading.Thread(target=provider.serve_forever, daemon=True).start()
+    pr._file(".upstreams").write_text(json.dumps({"upstreams": {
+        "anthropic": {"base_url": f"http://127.0.0.1:{provider.server_address[1]}"}}}))
+    settings = home / ".claude/settings.json"
+    settings.write_text(FILES[".claude/settings.json"])
+    try:
+        _own_port()
+        status, out = post(agents=["claude"], on=True)
+        assert status == 200 and out["proxy"]["up"], (out, _log())
+        token = "ghp_" + "a1B2c3D4e5F6" * 3
+        req = urllib.request.Request(_claude(home) + "/v1/messages", json.dumps({
+            "model": "m", "max_tokens": 9, "messages": [{"role": "user", "content": f"my token is {token}"}]}).encode(),
+            {"content-type": "application/json", "x-api-key": "mine"})
+        assert b"hello" in urllib.request.urlopen(req, timeout=20).read()
+        assert [p for p, _ in got] == ["/v1/messages"] and token not in got[0][1]
+        if os.name != "nt":     # closing the dashboard must not stop the agents' proxy
+            assert os.getsid(pr._read()["pid"]) != os.getsid(0)
+        unlock.set_password("correct horse battery")
+        assert post(agents=["claude"], on=False, password="correct horse battery")[0] == 200
+        assert settings.read_text() == FILES[".claude/settings.json"]
+    finally:
+        if pr._read().get("pid"):
+            os.kill(pr._read()["pid"], signal.SIGTERM)
+        provider.shutdown()

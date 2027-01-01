@@ -11641,7 +11641,7 @@ function gsStepProxy() {
         + gsCmd('An app built on a Python agent framework:', 'prismor proxy --mode enforce -- python app.py')
         + gsCmd('An app built on a Node agent framework (Node 22.21 or newer):', 'prismor proxy --mode enforce -- node app.mjs'))});
   return gsCard({n: 2, done: all.length > 0 && !off.length, title: 'Send model calls through Prismor',
-    sub: 'Prismor masks secrets in each prompt and records the call before it leaves this computer. Logins and subscriptions keep working.',
+    sub: 'Prismor masks secrets in each prompt and records the call before it leaves this computer. Your logins are not changed.',
     meta: all.length ? fmtNum(on.length) + ' of ' + fmtNum(all.length) + ' connected' : '',
     action: off.length > 1 ? gsBtn('Connect all', 'gsProxy(' + gsIds(off) + ',true)', true) : '',
     rows, foot: 'Starts a small proxy on this computer, now and at every login. Turning it off puts the agent\'s settings back.'
