@@ -272,7 +272,7 @@ def test_installer_matchers_cover_grep_and_replace_old_ones(tmp_path, monkeypatc
     by = {e["matcher"]: e for e in pre}
     assert "Read" not in by and "Read|Bash" not in by
     assert "read-guard.sh" in json.dumps(by["Read|Grep|Edit|MultiEdit"])
-    assert "env-guard.sh" in json.dumps(by["Read|Bash|Grep"])
+    assert "env-guard.sh" in json.dumps(by[installer._ENV_GUARD_MATCHER])
 
 
 # ── M2: env-guard tokenizes instead of matching reader names ─────────────────

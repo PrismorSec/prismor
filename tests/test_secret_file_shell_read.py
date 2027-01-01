@@ -25,6 +25,15 @@ def _hits(cmd):
     "less ~/.aws/credentials",
     "cd app && cat .env",
     "sed -n 1,5p .npmrc",
+    # Issue #1205: <name>.env files
+    "cat secrets.env",
+    "cat prod.env",
+    "cat app.env",
+    "cat config/prod.env",
+    "head -5 ./secrets.env",
+    "tail -n 20 /srv/app/prod.env",
+    "grep API_KEY secrets.env",
+    "cat prod.env.local",
 ])
 def test_flags(cmd):
     hits = _hits(cmd)
@@ -48,6 +57,18 @@ def test_flags(cmd):
     "cat <<EOF > out.txt\nsee .env\nEOF",
     "grep -oE '^[A-Z_]+=' .env | tr -d '='",
     "cut -d= -f1 .env",
+    # Issue #1205: <name>.env exclusions and look-alikes
+    "cat secrets.env.example",
+    "cat prod.env.sample",
+    "cat app.env.template",
+    "cat config/prod.env.example",
+    "cat example.env",
+    "cat sample.env",
+    "cat template.env",
+    "cat foo.environment",
+    "cat .envrc",
+    "grep -q '^KEY=' secrets.env",
+    "prismor cloak add --env-file secrets.env",
 ])
 def test_quiet(cmd):
     # Inert matches (a heredoc fed to cat) may still be reported, never blocked.
@@ -92,9 +113,42 @@ def test_newline_split_exfil_still_blocks():
     r"Get-Content .env | ConvertFrom-StringData",
     r'powershell -Command "Get-Content .env"',
     r'powershell -c "gc .env"',
+    r"Get-Content secrets.env",
+    r"type C:\work\prod.env",
+    r'[IO.File]::ReadAllText("secrets.env")',
+    r"copy prod.env CON",
+    r"certutil -encode secrets.env x.b64",
 ])
 def test_windows_spellings_flag(cmd):
     assert _hits(cmd), cmd
+
+
+@pytest.mark.parametrize("path", [
+    "secrets.env",
+    "prod.env",
+    "app.env",
+    "config/prod.env",
+    "/srv/app/secrets.env.local",
+])
+def test_secret_access_flags_name_env_files(path):
+    hits = [f for f in ENGINE.evaluate({"type": "file_read", "path": path}, 0)
+            if f["ruleId"] == "secret-access"]
+    assert hits and hits[0]["severity"] == "HIGH", path
+
+
+@pytest.mark.parametrize("path", [
+    "secrets.env.example",
+    "prod.env.sample",
+    "app.env.template",
+    "config/prod.env.example",
+    "example.env",
+    "foo.environment",
+    ".envrc",
+])
+def test_secret_access_ignores_name_env_exclusions_and_lookalikes(path):
+    hits = [f for f in ENGINE.evaluate({"type": "file_read", "path": path}, 0)
+            if f["ruleId"] == "secret-access"]
+    assert not hits, path
 
 
 @pytest.mark.parametrize("cmd", [

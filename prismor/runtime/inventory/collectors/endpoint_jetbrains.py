@@ -21,7 +21,6 @@ from prismor.runtime.inventory.schema import (
 )
 
 SURFACE = "endpoint.jetbrains"
-REQUIRES = {"os": ["windows", "darwin", "linux"], "auth": None, "extras": []}
 
 _AGENT_BY_PLUGIN = {
     "com.intellij.ml.llm": ("jetbrains-ai", "JetBrains AI Assistant", "JetBrains"),

@@ -186,13 +186,15 @@ def record_dismissal(
     reason: str,
 ) -> None:
     """Record that a finding was dismissed or allowlisted."""
+    from prismor.runtime.store import _recloak_event
+    evidence = _recloak_event({"evidence": evidence or ""})["evidence"]
     db_path = initialize_database(workspace)
     conn = sqlite3.connect(db_path)
     try:
         initialize_learning_tables(conn)
         conn.execute(
             "INSERT INTO dismissals (session_id, rule_id, evidence, dismissed_at, reason) VALUES (?, ?, ?, ?, ?)",
-            (session_id, rule_id, evidence[:4000] if evidence else "",
+            (session_id, rule_id, evidence[:4000],
              datetime.now(timezone.utc).isoformat(), reason),
         )
         conn.commit()
@@ -213,7 +215,7 @@ _STATEFUL_RULES = (
     "staged-execution", "staged-exec", "evasion-detection", "evasion",
     "tag-rule", "tool-contract", "tool-category-crossover", "cross-agent-flow",
     "taint-escalation", "memory-self-reinforcement", "scoped-agent",
-    "agent-tool-deny", "agent-disabled", "identity-unverified", "iam",
+    "agent-tool-deny", "agent-disabled", "identity-unverified", "org-policy-missing", "iam",
 )
 
 def _is_stateful_rule(rule_id: str) -> bool:
@@ -230,6 +232,8 @@ def _was_block(enrichment_json: Optional[str]) -> bool:
         meta = json.loads(enrichment_json) or {}
     except (ValueError, TypeError):
         return True
+    if meta.get("contextInert"):
+        return False  # matched quoted text; the call ran
     return meta.get("action") == "block" and meta.get("mode") != "observe"
 
 
@@ -394,7 +398,7 @@ _INTERP = r"(?:bash|sh|zsh|ksh|dash|python3?|node|nodejs|ruby|perl|php|deno|bun)
 _RE_INTERP_EXEC = re.compile(r"\b" + _INTERP + r"\b((?:\s+-{1,2}[^\s]+)*)\s+(" + _PATH_TOK + r")")
 # Command position only: `gh repo create --source .` is a flag, not `source .`.
 _RE_SOURCE_EXEC = re.compile(r"(?:^|[;&|(\n]\s*)(?:source|\.)\s+(" + _PATH_TOK + r")")
-_RE_DIRECT_EXEC = re.compile(r"(?:^|[;&|]\s*)(\./" + _PATH_TOK + r"|/" + _PATH_TOK + r")")
+_RE_DIRECT_EXEC = re.compile(r"(?:^|[;&|\n]\s*)(\./" + _PATH_TOK + r"|/" + _PATH_TOK + r")")
 
 # EXFIL extractors (scp / rsync local-source args).
 _RE_SCP = re.compile(r"\bscp\b\s+(.*)")
@@ -410,7 +414,6 @@ _GENERIC_BASENAMES = {"", "a.out", "main", "index.js", "setup.py", "__init__.py"
                       "manage.py", "app.py", "run.py", "main.py"}
 
 
-_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
 _SHELL_BEFORE = re.compile(r"(?:^|[|;&(]\s*)(?:\S*/)?(?:bash|sh|zsh|dash|ksh|ssh)\b[^|;&\n]*$")
 
 
@@ -418,10 +421,14 @@ def _strip_heredocs(command: str) -> str:
     """Drop heredoc bodies: `cat > f <<EOF` data and `python3 - <<EOF` code are
     not shell commands, so `Run: python3 x.py` inside one runs nothing. A body
     fed to a shell (`bash <<EOF`, `ssh h <<EOF`) is kept: it does run."""
-    def sub(m: "re.Match[str]") -> str:
-        line = command[:m.start()].rsplit("\n", 1)[-1]
-        return m.group(0) if _SHELL_BEFORE.search(line) else "<<" + m.group(2)
-    return _HEREDOC.sub(sub, command)
+    from prismor.runtime.shell_context import heredocs
+    out, pos = [], 0
+    for h in heredocs(command):
+        if h.start < pos or _SHELL_BEFORE.search(command[:h.start].rsplit("\n", 1)[-1]):
+            continue
+        out.append(command[pos:h.start] + "<<" + re.sub(r"^<<-?[ \t]*|['\"\\]", "", command[h.start:h.op_end]))
+        pos = h.end
+    return "".join(out) + command[pos:]
 
 
 def _clean_token(tok: str) -> str:
@@ -617,29 +624,41 @@ def _match_command(
 
 
 def _scan_intra_command(
-    command: str, session_id: str, cwd: Path
+    command: str, session_id: str, cwd: Path, stripped: Optional[str] = None
 ) -> Optional[Tuple[Dict[str, Any], Tuple[str, str, str, str, str]]]:
     """Catch the single-command chained form: `curl -o x && bash x`."""
+    cleaned = _strip_heredocs(command) if stripped is None else stripped
+    if not _extract_executed_paths(cleaned) and not _extract_exfil_paths(cleaned):
+        return None
     seen: Dict[str, str] = {}
+    scanned_upto = 0
     start = 0
-    # Scan each prefix so pipelines retain their fetch provenance without
-    # letting a later download taint an earlier execution of the same path.
-    boundaries = [(m.start(), m.end()) for m in _SHELL_SPLIT.finditer(command)]
-    for end, next_start in boundaries + [(len(command), len(command))]:
-        seg = command[start:end]
+    # Scan prefixes lazily (only before segments that actually execute or
+    # exfiltrate a path) so large multi-heredoc commands stay linear while
+    # retaining prefix ordering and pipeline/variable fetch provenance (#1104).
+    boundaries = [(m.start(), m.end()) for m in _SHELL_SPLIT.finditer(cleaned)]
+    for end, next_start in boundaries + [(len(cleaned), len(cleaned))]:
+        seg = cleaned[start:end]
+        seg_start = start
         start = next_start
+        executed = _extract_executed_paths(seg)
+        exfil = _extract_exfil_paths(seg)
+        if not executed and not exfil:
+            continue
+        if seg_start > scanned_upto:
+            for cp, origin in _extract_created_paths(cleaned[:seg_start], cwd):
+                if origin == "download" or cp not in seen:
+                    seen[cp] = origin
+            scanned_upto = seg_start
         downloads = {path: origin for path, origin in seen.items() if origin == "download"}
-        for ex in _extract_executed_paths(seg):
+        for ex in executed:
             hit = _match_against(provenance.resolve(ex, cwd), downloads)
             if hit:
                 return _build_staged(session_id, command, hit[0], hit[1], ex, exfil=False)
-        for ex in _extract_exfil_paths(seg):
+        for ex in exfil:
             hit = _match_against(ex, seen) or _match_against(provenance.resolve(ex, cwd), seen)
             if hit:
                 return _build_staged(session_id, command, hit[0], hit[1], ex, exfil=True)
-        for cp, origin in _extract_created_paths(command[:end], cwd):
-            if origin == "download" or cp not in seen:
-                seen[cp] = origin
     return None
 
 
@@ -701,7 +720,14 @@ def detect_staged_execution(
         return []
     cwd = Path((event.get("metadata") or {}).get("cwd") or workspace)
 
-    intra = _scan_intra_command(command, session_id, cwd)
+    stripped = _strip_heredocs(command)
+    # Fast path (#1104): commands that neither execute a script path nor run
+    # scp/rsync cannot trigger staged execution, so skip the SQLite scan of
+    # every prior event in the session.
+    if not _extract_executed_paths(stripped) and not _extract_exfil_paths(stripped):
+        return []
+
+    intra = _scan_intra_command(command, session_id, cwd, stripped=stripped)
     if intra is not None:
         finding, record = intra
         _persist_staged(workspace, session_id, [record])
@@ -713,18 +739,23 @@ def detect_staged_execution(
         conn = sqlite3.connect(db_path)
         try:
             rows = conn.execute(
-                "SELECT type, command_text, path_text FROM events "
+                "SELECT type, command_text, path_text, ts FROM events "
                 "WHERE session_id = ? ORDER BY id ASC",
                 (session_id,),
             ).fetchall()
         finally:
             conn.close()
-        # The current event was already persisted by save_session_snapshot.
-        for etype, cmd_text, path_text in rows[:-1]:
+        # Exclude the current event only when it was already snapshotted into
+        # SQLite; when PreToolUse defers save_session_snapshot past the verdict,
+        # the last stored row is a prior event and must not be dropped.
+        ev_ts = event.get("ts")
+        if rows and rows[-1][0] == "shell" and rows[-1][1] == command and (not ev_ts or rows[-1][3] == ev_ts):
+            rows = rows[:-1]
+        for etype, cmd_text, path_text, _row_ts in rows:
             if etype == "file_write" and path_text:
                 created.setdefault(_norm_path(path_text), "write")
             elif etype == "shell" and cmd_text:
-                for cp, origin in _extract_created_paths(cmd_text, cwd):
+                for cp, origin in _extract_created_paths(_strip_heredocs(cmd_text), cwd):
                     if origin == "download" or cp not in created:
                         created[cp] = origin
 

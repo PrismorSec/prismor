@@ -7,9 +7,12 @@ was silently truncated to ``41.0.0``.
 """
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
-from prismor.runtime.deps import parse_dependencies
+import pytest
+
+from prismor.runtime.deps import ManifestParseError, check_against_ioc, parse_dependencies
 
 
 def _write(ws: Path, name: str, body: str) -> Path:
@@ -50,7 +53,59 @@ def test_pyproject_plain_dependency_still_parses(tmp_path: Path) -> None:
     assert found == {"flask": "", "cryptography": "==41.0.0rc1"}
 
 
+@pytest.mark.parametrize("body", [
+    'dependencies = ["requests==2.19.0", "flask==0.5"]\n',
+    'dependencies = ["requests==2.19.0",\n  "flask==0.5"]\n[tool.x]\nk = [\n  "not-a-dep",\n]\n',
+    'dependencies = [\n  "requests==2.19.0", "flask==0.5",\n]\n',
+    'dependencies = [\n  "requests==2.19.0; python_version < \'4\'",\n  "flask (==0.5)",\n]\n',
+    'dependencies = ["requests==2.19.0"]\n[project.optional-dependencies]\nweb = ["flask==0.5"]\n',
+    'dependencies = ["requests==2.19.0"]\n[dependency-groups]\n'
+    'web = ["flask==0.5", {include-group = "x"}]\nx = []\n',
+], ids=["one-line", "bracket-on-item-line", "two-per-line", "marker-and-parens", "extras", "groups"])
+def test_pyproject_finds_every_pin_however_it_is_laid_out(tmp_path: Path, body: str) -> None:
+    manifest = _write(tmp_path, "pyproject.toml", "[project]\n" + body)
+    found = _by_name(parse_dependencies(manifest, "pip"))
+    assert found == {"requests": "==2.19.0", "flask": "==0.5"}
+
+
+def test_pyproject_one_line_malicious_pin_is_reported(tmp_path: Path) -> None:
+    """The scan said a project with this pin had no dependencies at all."""
+    manifest = _write(tmp_path, "pyproject.toml", '[project]\ndependencies = ["mistralai==2.4.6"]\n')
+    matches = check_against_ioc(parse_dependencies(manifest, "pip"))
+    assert [m["severity"] for m in matches] == ["critical"]
+
+
+def test_pyproject_tool_environment_dependencies_still_parse(tmp_path: Path) -> None:
+    """Unchanged behaviour: a Hatch environment's own ``dependencies`` array is read."""
+    manifest = _write(
+        tmp_path, "pyproject.toml", '[tool.hatch.envs.test]\ndependencies = [\n  "flask==0.5",\n]\n')
+    assert _by_name(parse_dependencies(manifest, "pip")) == {"flask": "==0.5"}
+
+
+def test_pyproject_dependencies_in_an_array_of_tables_still_parse(tmp_path: Path) -> None:
+    manifest = _write(tmp_path, "pyproject.toml", '[[tool.x.env]]\ndependencies = [\n  "flask==0.5",\n]\n')
+    assert _by_name(parse_dependencies(manifest, "pip")) == {"flask": "==0.5"}
+
+
+@pytest.mark.parametrize("body", [
+    'dependencies = ["flask==0.5"\n',
+    pytest.param("x = " + "9" * 5000 + "\n", marks=pytest.mark.skipif(
+        not hasattr(sys, "get_int_max_str_digits"), reason="this Python has no integer length limit")),
+], ids=["unclosed", "huge-integer"])
+def test_pyproject_broken_toml_is_an_error_not_zero_dependencies(tmp_path: Path, body: str) -> None:
+    """A huge integer raises a bare ValueError, which would stop the whole scan."""
+    manifest = _write(tmp_path, "pyproject.toml", "[project]\n" + body)
+    with pytest.raises(ManifestParseError):
+        parse_dependencies(manifest, "pip")
+
+
 # --- requirements.txt ------------------------------------------------------
+
+
+def test_requirements_range_keeps_its_upper_bound(tmp_path: Path) -> None:
+    """A space after the comma cut the range down to ``>=2.0,``."""
+    manifest = _write(tmp_path, "requirements.txt", "flask >=2.0, <3  # web\nrequests (>=2.32,<3)\n")
+    assert _by_name(parse_dependencies(manifest, "pip")) == {"flask": ">=2.0, <3", "requests": ">=2.32,<3"}
 
 
 def test_requirements_extras_keep_their_version(tmp_path: Path) -> None:

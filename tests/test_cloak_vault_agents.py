@@ -93,7 +93,12 @@ def test_api_is_write_only(tmp_path, monkeypatch):
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.PrismorRequestHandler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
+    from prismor.runtime import unlock
+    unlock.set_password("correct horse battery staple")
+
     def call(method, path, body=None):
+        if body is not None:  # vault writes take the Prismor password
+            body = {**body, "password": "correct horse battery staple"}
         conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
         conn.request(method, path, body=json.dumps(body) if body is not None else None,
                      headers={"Content-Type": "application/json"})
@@ -129,3 +134,7 @@ def test_agents_cannot_write_the_vault(tmp_path):
     assert blocked("echo codex >> ~/.prismor/secrets/.meta/agents/K")
     assert blocked("rm ~/.prismor/secrets/.meta/agents/K")
     assert not blocked("curl -s localhost:7070/api/vault")   # a GET: names only
+    # Another local app's route that only starts with a dashboard route name.
+    assert not blocked("curl -s -H X-T:me -d '{\"name\":\"Work\"}' http://127.0.0.1:8799/api/vaults")
+    assert blocked("curl -s -d '{}' http://127.0.0.1:7070/api/vault?x=1")
+    assert blocked("curl -s -d '{}' http://127.0.0.1:7070/api/sessions/abc/label")

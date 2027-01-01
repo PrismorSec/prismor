@@ -16,11 +16,14 @@ def _run(argv, monkeypatch, tmp_path):
     return exc.value.code
 
 
-def test_pause_with_unreadable_duration_exits_2(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("raw", ["xyz", "invalid", "0", "-5m", "0s"])  # issue #999
+def test_pause_with_bad_duration_exits_2(raw, monkeypatch, tmp_path, capsys):
+    from prismor.runtime import pause as _pause
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_pause_refusal", lambda *a, **k: None)  # pause needs a TTY by design
+    monkeypatch.setattr(_pause, "set_paused", lambda *a, **k: pytest.fail("pause marker written"))
     with pytest.raises(SystemExit) as exc:
-        cli.main(["pause", "--for", "xyz"])
+        cli.main(["pause", f"--for={raw}"])
     assert exc.value.code == 2
     assert "Could not read duration" in capsys.readouterr().out
 

@@ -80,23 +80,23 @@ deny:
     reason: "link-local block — belt-and-braces catch-all for cloud metadata"
 ```
 
-These are **default deny entries, not hardcoded blocks.** Operators who need legitimate metadata access can remove individual entries in their project's `.prismor/policy.yaml`:
+These are **default deny entries, not hardcoded blocks.** A project's `egress` block replaces the default one as a whole, so repeat the entries you want to keep. To allow AWS IMDS, leave out both its own entry and the `/16` that covers it:
 
 ```yaml
 # .prismor/policy.yaml — allow AWS IMDS access for a deployment agent
 settings:
   egress:
+    enabled: true
     deny:
+      - host: "169.254.169.253"
+        reason: "AWS Route 53 resolver"
       - host: "metadata.google.internal"
         reason: "GCP metadata server"
       - host: "100.100.100.200"
         reason: "Alibaba Cloud metadata endpoint"
-      - host: "169.254.0.0/16"
-        reason: "link-local block"
-      # 169.254.169.254 intentionally omitted — this agent needs EC2 tags
 ```
 
-This keeps the belt-and-braces `/16` block while allowing the specific endpoint the agent needs. The agent's session is still screened by the `allow` list and `default` verdict — removing the deny entry just means the endpoint returns to normal evaluation instead of an automatic block.
+The `cloud-metadata-ssrf` rule covers the same endpoints separately, whether or not egress is enabled. Relax it too, for example with `prismor allow cloud-metadata-ssrf --observe`.
 
 ### Rolling it out
 
@@ -113,6 +113,10 @@ prismor egress mode enforce
 ```
 
 `prismor egress report` lists real destinations from recorded sessions with the verdict the current policy gives each one, so you can see exactly what enforcement would break before you turn it on. Use `--fail-on-block` to gate this in CI.
+
+`prismor egress test` answers `allow` only for a host on your allow list or a private address. A host that no entry matches is `not listed`: with `default: allow` the request goes through, but Prismor knows nothing about the host, so do not read it as safe. While screening is off, the command shows what your saved lists would do once it is on.
+
+The first network edit in a project copies the policy already in force there (from `~/.prismor/policy.yaml`) into the project's own policy. Later changes to the user policy do not reach that project's network settings.
 
 ### Per-agent scoping
 
@@ -139,7 +143,7 @@ An individual entry can also be scoped with `agents: [name, ...]` so only those 
 - **It propagates without a version bump.** The control plane exposes an `egressSig` on `/api/policy/version`, so widening or tightening the boundary reaches devices within one refresh debounce (~30s).
 - **Org enforce is authoritative.** When the org's signed policy sets `mode: enforce`, its verdicts are marked `authoritative` and survive a local observe-mode downgrade. A developer can silence a local detection on their own machine; they cannot opt their machine out of the fleet's egress boundary.
 
-The org layer is applied after the project layer, so an org egress policy overrides a project one. Egress only applies to org-managed workspaces — personal repos use default + project policy and report nothing to the org.
+The org layer is applied after the project layer, so an org egress policy overrides a project one. Egress only applies to org-managed workspaces — personal repos use default + project policy, and what they do is not reported to the org.
 
 Three consequences that surprise people:
 
@@ -157,7 +161,7 @@ When an agent hits an egress block, the block message says who owns the verdict 
   prismor egress request www.linkedin.com --reason "prospect research for the growth team"
   ```
 
-  The request appears in the Prismor console under **Policy → Requests** (owners also get an email). When an admin approves it, the host is added to the egress allowlist of the policy that governs your device, and your device picks it up within about 30 seconds — then retry. If that policy's egress is Disabled, the admin can approve and turn egress on (Observe) in one step. The agent itself may file the request for you: asking is not editing, so `prismor egress request` is not a self-protected command.
+  The request appears in the Prismor console under **Policies → Requests** (owners also get an email). When an admin approves it, the host is added to the egress allowlist of the policy that governs your device, and your device picks it up within about 30 seconds — then retry. If that policy's egress is Disabled, the admin can approve and turn egress on (Observe) in one step. The agent itself may file the request for you: asking is not editing, so `prismor egress request` is not a self-protected command.
 
 - **Your repo's own policy blocked it** (`source project`): `prismor egress allow <host>` in that repo fixes it. On an enrolled device the message also offers `prismor egress request`, for when the host should be allowed for everyone.
 
@@ -196,7 +200,7 @@ The `0.0.0.0` bind detection is particularly important. If an agent starts a dev
 
 A call to a remote MCP server (`mcp__<server>__<tool>`) is an outbound network request, but the tool name hides the destination. Prismor resolves the server's endpoint from your MCP config and treats a call to a remote (HTTP/SSE/streamable-HTTP) server as a network event — so the same controls that apply to `WebFetch` and `curl` apply to MCP:
 
-- The **egress allowlist** is enforced against the MCP server's domain. A call to a server not on the list produces a warning, exactly like any other off-allowlist request.
+- The **egress allowlist** is enforced against the MCP server's domain. A call to a server not on the list is logged in `observe` and blocked in `enforce`, exactly like any other off-allowlist request.
 - **Raw-IP** and **suspicious-destination** rules apply to the MCP endpoint.
 - **Taint escalation:** if a prompt injection was detected earlier in the session, any subsequent remote MCP call is escalated to a CRITICAL block — this catches response-blind exfiltration where an injected agent quietly ships data out through a tool call.
 - The tool's **arguments** are scanned for enrolled cloaking secrets, so a secret sent as an MCP parameter is caught the same way as a secret in a URL.

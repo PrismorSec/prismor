@@ -33,6 +33,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from prismor.runtime.inline_images import strip_images
+
 SCHEMA = "prismor.runtime.telemetry.v1"
 
 # Finding/event fields that may contain user-controlled free text. In redacted
@@ -93,7 +95,15 @@ def _hash(value: Any) -> Optional[str]:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
+def _call_hash(event: Dict[str, Any]) -> Optional[str]:
+    from prismor.runtime.contract import call_hash, call_text
+    return call_hash(call_text(event))
+
+
 def _verdict(finding: Dict[str, Any]) -> str:
+    # Matched quoted text: hooks.should_block lets the call run in every mode.
+    if finding.get("contextInert"):
+        return "observed"
     # Enforcement is per-rule via `mode`: an enforced finding blocks (on a
     # pre-action event), everything else is observed (detected + logged). This is
     # the authoritative signal — the legacy `action` field is decorative, so a
@@ -132,7 +142,8 @@ def scrub(text: str, scrubbers: List[re.Pattern[str]]) -> str:
     """
     if not text:
         return text
-    out = text
+    from prismor.runtime.cloaking.patterns import mask_private_keys
+    out = mask_private_keys(text)  # first: the patterns know only a key's first line
     for rx in scrubbers:
         out = rx.sub(_REDACTED, out)
     return out
@@ -155,16 +166,18 @@ def _catalog_titles() -> tuple:
     text, so redaction must not touch them: "chmod/chown -R" and "agent I/O"
     were being uploaded as "chmod[path] -R" and "agent I[path]" (#278)."""
     try:
-        import yaml
-        from prismor.runtime.policy_engine import _DEFAULT_POLICY_PATH
-        rules = (yaml.safe_load(_DEFAULT_POLICY_PATH.read_text(encoding="utf-8")) or {}).get("rules") or []
+        # The engine's loader: libyaml when present (~10x faster) and cached. A
+        # cold pure-Python parse cost ~0.15 s, enough under load to overrun the
+        # hook-timeout handler's 0.5 s and drop its telemetry event.
+        from prismor.runtime.policy_engine import _DEFAULT_POLICY_PATH, _load_yaml
+        rules = (_load_yaml(_DEFAULT_POLICY_PATH) or {}).get("rules") or []
         titles = {str(r.get("title")) for r in rules if isinstance(r, dict) and r.get("title")}
     except Exception:
         return ()
     return tuple(sorted(titles, key=len, reverse=True))
 
 
-def _safe_title(title: Any, scrubbers: List[re.Pattern[str]]) -> Any:
+def _safe_title(title: Any, scrubbers: List[re.Pattern[str]], mask: Any = None) -> Any:
     """Strip secrets / URLs / file paths / hostnames from a title so a redacted
     record carries only the static, non-sensitive description.
 
@@ -173,17 +186,18 @@ def _safe_title(title: Any, scrubbers: List[re.Pattern[str]]) -> Any:
     scrubbed."""
     if not isinstance(title, str) or not title:
         return title
+    from prismor.runtime.cloaking.patterns import mask_private_keys
     kept: List[str] = []
 
     def _hold(m: "re.Match[str]") -> str:
         kept.append(m.group(0))
         return f"\x00{len(kept) - 1}\x00"
 
-    t = title
+    t = mask_private_keys(title)
     for static in _catalog_titles():
         if static in t:
             t = re.sub(re.escape(static), _hold, t)
-    t = scrub(t, scrubbers)
+    t = scrub(mask(t) if mask is not None else t, scrubbers)
     t = _URL_RE.sub("[url]", t)
     t = _WINPATH_RE.sub("[path]", t)
     t = _UNIXPATH_RE.sub("[path]", t)
@@ -229,6 +243,7 @@ def build_record(
     *,
     full_capture: bool = False,
     scrub_patterns: Optional[List[str]] = None,
+    mask: Any = None,
 ) -> Dict[str, Any]:
     """Build a single cloud telemetry record from a finding + its event.
 
@@ -236,16 +251,30 @@ def build_record(
     metadata and hashes — no user free text. In full mode, scrubbed raw
     evidence/content is added under ``detail``.
     """
+    from prismor.runtime.cloaking.patterns import mask_private_keys
+
     extra = extra or {}
     event_type = str(event.get("type", "")).lower() or None
     # Compile scrubbers up front — used to sanitize the title in redacted mode
     # (and the detail in full mode below).
     scrubbers = _compile_scrubbers(scrub_patterns)
+    # Extended capture (capture.py): present only when the flag is on.
+    cap = extra.get("capture")
+    verdict = _verdict(finding)
+    if isinstance(cap, dict):
+        from prismor.runtime.enterprise import capture as _capture
+        verdict = _capture.honest_verdict(verdict, cap)
     # In redacted mode the title is sanitized to its static, non-sensitive form;
     # in full mode the raw title is kept (full capture already ships raw data),
     # but secret-shaped substrings are still scrubbed as defense-in-depth.
     raw_title = finding.get("title")
-    title = _safe_title(raw_title, scrubbers) if not full_capture else scrub(raw_title, scrubbers) if isinstance(raw_title, str) else raw_title
+    # ``mask`` first, and before any cut below: half a value matches nothing.
+    # Private keys before that: a masked digit run would split the key body.
+    def clean(text: str) -> str:
+        text = mask_private_keys(text)
+        return scrub(mask(text) if mask is not None else text, scrubbers)
+
+    title = _safe_title(raw_title, scrubbers, mask) if not full_capture else clean(raw_title) if isinstance(raw_title, str) else raw_title
 
     record: Dict[str, Any] = {
         "schema": SCHEMA,
@@ -267,7 +296,7 @@ def build_record(
         "agent_name": extra.get("agent_name"),
         "mode": extra.get("mode"),
         "type": event_type,
-        "verdict": _verdict(finding),
+        "verdict": verdict,
         "severity": finding.get("severity"),
         "category": finding.get("category"),
         "rule_id": finding.get("ruleId"),
@@ -318,6 +347,11 @@ def build_record(
         # Hash of the matched evidence: lets the cloud count distinct hits and
         # build "top patterns" without ever seeing the underlying text.
         "evidence_hash": _hash(finding.get("evidence")),
+        # sha256 of the exact call (command, path or URL, whitespace-normalised):
+        # what an exact-call rule exemption can pin when the record carries no
+        # call text (redacted capture, or an over-cap detail). A hash, like
+        # evidence_hash, so it survives redaction.
+        "call_hash": _call_hash(event),
         # The specific rule pattern that fired. Static policy text (the org's
         # own rule configuration), so it survives redaction — it lets the
         # dashboard's event inspector show WHY a call was flagged without
@@ -397,23 +431,45 @@ def build_record(
             record["risk_score"] = round(float(_judge["riskScore"]), 3)
         record["model"] = str(_judge.get("model") or "")[:80] or None
 
+    if isinstance(cap, dict):
+        record.update(_capture.record_fields(cap))
+        record.update(_capture.call_facts(event))
+        # What the rule matched is the user's text: full capture only. Its own
+        # field, so an oversized detail cannot take it down with it.
+        if full_capture and finding.get("matchedText"):
+            record["matched_text"] = clean(str(finding["matchedText"]))[:_capture.MATCHED_TEXT_MAX]
+
     if full_capture:
         if finding.get("destHost"):
-            record["dest_host"] = scrub(str(finding.get("destHost")), scrubbers)
+            record["dest_host"] = clean(str(finding.get("destHost")))
         if isinstance(_prov, dict) and _prov.get("ref"):
-            record["provenance_ref"] = scrub(str(_prov.get("ref")), scrubbers)
+            record["provenance_ref"] = clean(str(_prov.get("ref")))
         detail: Dict[str, Any] = {}
         ev = finding.get("evidence")
         if isinstance(ev, str) and ev:
-            detail["evidence"] = scrub(ev, scrubbers)
+            detail["evidence"] = clean(ev)
         elif isinstance(ev, dict) and isinstance(ev.get("path"), str) and ev["path"]:
             # Structured evidence (memory-integrity findings) has no command;
             # the file path is what the console shows instead.
-            detail["path"] = scrub(ev["path"], scrubbers)
+            detail["path"] = clean(ev["path"])
+        # Image bytes never leave the device: the console reads "[image: png,
+        # 84 KB]", and a screenshot no longer pushes the whole detail past the
+        # server's 16 KB cap (it drops oversized detail outright).
         for fld in _SENSITIVE_EVENT_FIELDS:
             val = event.get(fld)
             if isinstance(val, str) and val:
-                detail[fld] = scrub(val, scrubbers)
+                detail[fld] = clean(strip_images(val, keep=False)[0])
+        # A launch and a finish are about another agent: what it was called, and
+        # which one it is. The launch's own subagent_id is whoever launched it.
+        if event.get("type") in ("subagent_spawn", "subagent_stop") and isinstance(event.get("description"), str) and event["description"]:
+            detail["description"] = clean(event["description"])[:200]
+        from prismor.runtime.enterprise.capture import peer_session, started_agent
+        started = started_agent(event)
+        if started:
+            detail["started_agent_id"] = started
+        peer = peer_session(event)
+        if peer:
+            detail["peer_session_id"] = peer
         if detail:
             record["detail"] = detail
 
@@ -426,7 +482,7 @@ def build_record(
         for key in ("arguments", "result"):
             val = _payload.get(key)
             if isinstance(val, str) and val:
-                detail[key] = scrub(val[:LOG_PAYLOAD_MAX], scrubbers)
+                detail[key] = clean(strip_images(val, keep=False)[0])[:LOG_PAYLOAD_MAX]
         record["redacted"] = False
 
     return record
@@ -501,6 +557,8 @@ def assert_redacted(record: Dict[str, Any]) -> None:
         return
     if "detail" in record:
         raise AssertionError("redacted telemetry record must not contain 'detail'")
+    if "matched_text" in record:
+        raise AssertionError("redacted telemetry record must not contain 'matched_text'")
     # matched_pattern must be policy text, never the captured evidence itself.
     # The evidence is hashed away; if the pattern ever equals what the hash was
     # computed from, the redaction boundary has been miswired upstream.
@@ -510,6 +568,13 @@ def assert_redacted(record: Dict[str, Any]) -> None:
             raise AssertionError(
                 "redacted telemetry matched_pattern equals the hashed evidence"
             )
+    # llm_usage context: item names are identifiers, never paths.
+    ctx = record.get("context")
+    for part in (ctx.get("parts") or []) if isinstance(ctx, dict) else []:
+        for item in (part.get("items") or []) if isinstance(part, dict) else []:
+            n = item.get("name") if isinstance(item, dict) else None
+            if isinstance(n, str) and ("/" in n or "\\" in n):
+                raise AssertionError("redacted telemetry context item name looks like a path")
     wp = record.get("workspace_path")
     if isinstance(wp, str) and ("/" in wp or "\\" in wp):
         raise AssertionError("redacted telemetry workspace_path must be a folder name, not a path")

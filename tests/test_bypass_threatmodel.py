@@ -62,7 +62,7 @@ def test_crash_on_copilot_prints_json_deny(monkeypatch, capsys):
 ])
 def test_crash_does_not_deny_where_it_must_not(monkeypatch, capsys, payload, mode):
     code, _ = _run_shim(monkeypatch, capsys, payload, mode=mode)
-    assert code == 1
+    assert code == 0  # Claude: exit 1 is a failed hook, which onFailure: "block" refuses
 
 
 # ── §5: decode-at-runtime and variable indirection ───────────────────────────
@@ -89,6 +89,8 @@ def test_benign_decode_is_quiet():
     "perl -pi -e 's/hooks = true/hooks = false/' ~/.codex/config.toml",
     "rm ~/.cursor/hooks.json",
     "echo '{}' > .codex/hooks.json",
+    "rm .muse/hooks.json",
+    "echo '{}' > ~/.config/muse/settings.json",
 ])
 def test_tampering_is_blocked(command):
     assert "agent-config-tampering" in _rules(command)
@@ -104,7 +106,8 @@ def test_reads_are_not_tampering(command):
 
 
 @pytest.mark.parametrize("path", ["/u/.cursor/hooks.json", "/u/.gemini/settings.json",
-                                  "/u/.codex/config.toml", "/u/.prismor/hook-dispatch.py"])
+                                  "/u/.codex/config.toml", "/u/.prismor/hook-dispatch.py",
+                                  "/w/.muse/hooks.json", "/u/.config/muse/settings.json"])
 def test_host_hook_config_writes_are_blocked(path):
     assert "agent-config-tampering-path" in _rules(path=path, etype="file_write")
 
@@ -131,7 +134,11 @@ def _dispatch(tmp_path, command):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = {k: v for k, v in os.environ.items() if not k.startswith("PRISMOR_")}
     env.update(HOME=str(tmp_path), PRISMOR_HOME=str(tmp_path / "home"))
-    boot = f"import sys; sys.path.insert(0, {root!r}); from prismor.runtime.immunity_cli import main; main(sys.argv[1:])"
+    # conftest hides a developer machine's root-owned unlock anchor in this
+    # process only; the child has to hide it too.
+    boot = (f"import sys; sys.path.insert(0, {root!r}); from pathlib import Path; "
+            f"from prismor.runtime import unlock; unlock._ANCHOR_DIR = Path({str(tmp_path / 'no-anchor')!r}); "
+            "from prismor.runtime.immunity_cli import main; main(sys.argv[1:])")
     payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "s1",
                "cwd": str(tmp_path), "tool_input": {"command": command}}
     return subprocess.run(
@@ -151,15 +158,14 @@ def test_pause_keeps_floor_blocking(tmp_path, monkeypatch):
     assert "a pause does not lift it" in str(out)
 
 
-def test_pause_note_on_self_protection_names_unlock_not_hard_pause(tmp_path, monkeypatch):
-    # pause --hard never lifts self-protection, so the note must not send the user there.
+def test_plain_pause_keeps_self_protection_and_says_so(tmp_path, monkeypatch):
     from prismor.runtime import pause
     monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
     pause.set_paused(600, reason="test")
     run = _dispatch(tmp_path, f"rm -f {tmp_path}/home/pause.key")
     out = run.stdout + run.stderr
     assert run.returncode == 2
-    assert "not even `prismor pause --hard`" in out
+    assert "a plain pause does not lift it" in out
     assert "lift floor rules, with" not in out
 
 
@@ -223,15 +229,17 @@ def test_asserted_subject_off_device_surface_is_unchanged(monkeypatch):
                                   surface="eval-server") == []
 
 
-def test_hard_pause_lifts_floor_but_not_self_protection(tmp_path, monkeypatch):
+def test_unsigned_hard_pause_lifts_floor_but_not_self_protection(tmp_path, monkeypatch):
+    # No unlock password: the marker's HMAC key is readable by the agent's user.
     from prismor.runtime import pause
     monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / "home"))
     pause.set_paused(600, reason="test", floor=True)
     assert pause.lifts_floor(pause.active_state())
     assert _dispatch(tmp_path, "rm -rf /").returncode == 0
-    run = _dispatch(tmp_path, f"rm -f {tmp_path}/home/pause.key")
-    assert run.returncode == 2
-    assert "protects Prismor itself" in run.stdout + run.stderr
+    for command in (f"rm -f {tmp_path}/home/pause.key", "prismor allow risky-write --off --yes"):
+        run = _dispatch(tmp_path, command)
+        assert run.returncode == 2, command
+        assert "still blocked" in run.stdout + run.stderr
 
 
 def test_forged_floor_flag_is_ignored(tmp_path, monkeypatch):
@@ -267,3 +275,13 @@ def test_org_pause_never_lifts_floor():
     assert not pause.lifts_floor({"source": "org", "floor": True})
     assert not pause.lifts_floor({"source": "local"})
     assert not pause.lifts_floor(None)
+
+
+def test_system_managed_hard_pause_refusal_mentions_hard(tmp_path):
+    from unittest import mock
+    from prismor.runtime import cli, system_install
+    with mock.patch.object(system_install, "is_system_managed", return_value=True), \
+         mock.patch.object(system_install, "is_admin", return_value=False):
+        msg = cli._pause_refusal("pause", tmp_path, floor=True)
+        assert "pause --hard" in msg
+        assert "console" not in msg

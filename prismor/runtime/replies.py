@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -226,47 +227,147 @@ def reply_event(agent: str, payload: Dict[str, Any], session_id: str) -> Dict[st
     return event
 
 
-# ── Antigravity tool output ─────────────────────────────────────────────────
-# Antigravity hooks carry no tool output, and the transcript row for a call is
-# written only after its PostToolUse hook returns
+# ── Antigravity transcript ──────────────────────────────────────────────────
+# Antigravity hooks carry no prompt, reply or tool output, and the transcript
+# row for a call is written only after its PostToolUse hook returns
 # (google-antigravity/antigravity-cli#1138; seen live on agy 1.5.17), so it is
-# read back by the next PreToolUse, PostInvocation or Stop. Rows already taken
-# are remembered per session by digest, not by a step_index high-water mark: a
-# rewound conversation reuses step numbers.
+# all read back by the next PreToolUse, PostInvocation or Stop. Rows already
+# taken are remembered per session by digest, not by a step_index high-water
+# mark: a rewound conversation reuses step numbers.
+#
+# A result's ``step_index`` is the ``stepIdx`` its PreToolUse payload carried,
+# and a background command's ``task-N`` is the step of the call that started
+# it: ``antigravity_outcome`` reads both, ``pair_antigravity`` joins them.
 # ponytail: same tail window as above.
 
-def antigravity_results(payload: Dict[str, Any], session_id: str) -> List[Dict[str, Any]]:
-    """``tool_result`` events for transcript rows not yet recorded, oldest first.
+#: Prompt and reply rows recorded by one hook. Results are never held back (the
+#: next call is judged with them); a long session's first hook after an upgrade
+#: would otherwise evaluate hundreds of rows inside its own time limit.
+_AG_TRACE_BATCH = 25
+_AG_REQUEST = re.compile(r"\s*<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.S)
+_AG_TASK = re.compile(r"/task-(\d+)\" finished with result:")
+_AG_EXIT = re.compile(r"^Command exited with code (-?\d+)\.\n\nCommand output:\n?", re.M)
+_AG_DONE = re.compile(r"^Completed At: (\S+)$", re.M)
+_AG_STAMPS = re.compile(r"\A(?:(?:Created|Completed) At: \S+\n)+")
+
+
+def _ag_ts(row: Dict[str, Any]) -> str:
+    """``created_at`` in the form hook events use. The trail sorts these as
+    text, and ``...56Z`` sorts after ``...56.18+00:00``."""
+    ts = str(row.get("created_at") or "")
+    return ts[:-1] + "+00:00" if ts.endswith("Z") else ts or datetime.now(timezone.utc).isoformat()
+
+
+def antigravity_outcome(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """What a stored Antigravity ``tool_result`` says about its call: ``step``
+    (the call's ``stepIdx``), ``at`` (epoch by which it had run), ``output``, ``exit_code`` (None when the text
+    gives none) and ``failed``. None for any other event. Read from the stored
+    text, so sessions recorded before this existed are paired as well.
+
+    ``exit_code`` only means something for a shell call: the caller knows which
+    call this was, and a file that was read can hold the same words."""
+    meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    if (event.get("agent") != "antigravity" or event.get("agent_event") != "PostToolUse"
+            or meta.get("step_index") is None):
+        return None
+    text = str(event.get("response") or "")
+    task = _AG_TASK.search(text[:2000]) if "<SYSTEM_MESSAGE>" in text[:400] else None
+    code = _AG_EXIT.search(text[:2000])
+    done = _AG_DONE.search(text[:300])
+    from prismor.runtime.store import _epoch_of
+    return {
+        "at": _epoch_of(done.group(1)) if done else _epoch_of(event.get("ts")),
+        "step": int(task.group(1)) if task else meta["step_index"],
+        "output": text[code.end():] if code else _AG_STAMPS.sub("", text),
+        "exit_code": int(code.group(1)) if code else meta.get("exit_code"),
+        "failed": meta.get("status") == "ERROR",
+    }
+
+
+def pair_antigravity(calls: List[tuple], results: List[tuple]) -> Dict[int, int]:
+    """{index in ``results``: index in ``calls``}; each item is ``(epoch, step)``.
+
+    A rewound conversation reuses step numbers, so a result belongs to the
+    latest call of its step made before it finished. A result with no finish
+    time is stamped when agy starts the step, up to a minute before our hook
+    runs when the model sends calls in a batch; it falls to the first call."""
+    out: Dict[int, int] = {}
+    by_step: Dict[Any, List[tuple]] = {}
+    for i, (at, step) in enumerate(calls):
+        if step is not None:
+            by_step.setdefault(step, []).append((at or 0.0, i))
+    for i, (at, step) in enumerate(results):
+        same = by_step.get(step)
+        if same:  # + 1: the finish time is in whole seconds
+            out[i] = max([c for c in same if c[0] <= (at or 0.0) + 1] or [min(same)])[1]
+    return out
+
+
+def antigravity_events(payload: Dict[str, Any], session_id: str) -> List[Dict[str, Any]]:
+    """Events for the transcript rows not yet recorded, oldest first: what the
+    person asked (``prompt``), what the model said and thought
+    (``assistant_response``) and what each call returned (``tool_result``).
     The caller marks them with ``mark_seen`` (``metadata.row``)."""
     transcript = str(payload.get("transcriptPath") or "")
     if not (transcript and session_id):
         return []
     seen = _seen(session_id)
     roots = payload.get("workspacePaths") or [None]
+    root = str(payload.get("rootConversationId") or "")
+    child = bool(root) and root != str(payload.get("conversationId") or "")
     out = []
+    traced = 0
     for row in _tail_rows(transcript):
         text = str(row.get("content") or "")
         kind = row.get("type")
+        thinking = str(row.get("thinking") or "")
+        event: Dict[str, Any]
+        meta: Dict[str, Any] = {}
+        if kind == "USER_INPUT" and row.get("source") == "USER_EXPLICIT":
+            asked = _AG_REQUEST.match(text)
+            said = (asked.group(1) if asked else text).strip()
+            if not said:
+                continue
+            # agy wraps the request in its own metadata; only the request was typed.
+            event = {"agent_event": "UserPromptSubmit", "type": "prompt", "prompt": said}
+            # A subagent's "user" is the agent that started it.
+            meta = {"origin": "session" if child else "user", "raw": {"prompt": said}}
+        elif kind == "PLANNER_RESPONSE" and (text.strip() or thinking.strip()):
+            event = {"agent_event": "PostInvocation", "type": "assistant_response", "response": text[:_TEXT_LIMIT]}
+            if thinking.strip():
+                event["reasoning"] = thinking[:_REASONING_LIMIT]
+            meta = {"model": row.get("model"), "output_tokens": row.get("output_tokens"),
+                    "response_chars": len(text), "reasoning_chars": len(thinking),
+                    "truncated": len(text) > _TEXT_LIMIT or len(thinking) > _REASONING_LIMIT or None}
         # GENERIC is a tool result; a background command's output arrives later
         # as a system message. A call a hook denied ran nothing, and its "output"
-        # is the block reason, which reads like the attack it describes.
-        if not (kind == "GENERIC" or (kind == "SYSTEM_MESSAGE" and "finished with result:" in text)):
+        # is the block reason, which reads like the attack it describes. Other
+        # system messages (a subagent reporting back) are nobody's prompt.
+        elif kind == "GENERIC" or (kind == "SYSTEM_MESSAGE" and "finished with result:" in text):
+            if not text.strip() or str(row.get("error") or "").startswith("tool call denied by pre-tool hook"):
+                continue
+            event = {"agent_event": "PostToolUse", "type": "tool_result", "response": text[:_TEXT_LIMIT]}
+            meta = {"exit_code": row.get("exit_code")}
+        else:
             continue
-        if not text.strip() or str(row.get("error") or "").startswith("tool call denied by pre-tool hook"):
-            continue
-        d = _digest(f"{row.get('step_index')}|{row.get('created_at')}|{text}")
+        # Results keep the digest they had before prompts and replies were
+        # read, so an upgrade does not record them twice.
+        d = _digest(f"{row.get('step_index')}|{row.get('created_at')}|{text or thinking}")
         if d in seen:
             continue
+        if event["type"] != "tool_result":
+            if traced >= _AG_TRACE_BATCH:
+                continue  # the next hook takes it
+            traced += 1
         seen.add(d)
         out.append({
-            "ts": row.get("created_at") or datetime.now(timezone.utc).isoformat(),
+            "ts": _ag_ts(row),
             "session_id": session_id,
             "agent": "antigravity",
-            "agent_event": "PostToolUse",
-            "type": "tool_result",
-            "response": text[:_TEXT_LIMIT],
+            **event,
             "metadata": {"row": d, "step_index": row.get("step_index"), "status": row.get("status"),
-                         "cwd": roots[0], "transcript_path": transcript},
+                         "cwd": roots[0], "transcript_path": transcript,
+                         **{k: v for k, v in meta.items() if v not in (None, "")}},
         })
     return out
 

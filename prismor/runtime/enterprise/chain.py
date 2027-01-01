@@ -75,7 +75,9 @@ def _norm_str(value: Any, cap: int) -> Optional[str]:
     """Mirror the ingest endpoint's `str()` helper: non-empty strings are
     truncated to ``cap``; everything else stores as null."""
     if isinstance(value, str) and value:
-        return value[:cap]
+        # The console cuts with JavaScript's slice, which counts UTF-16 units,
+        # and stores a cut-in-half character as U+FFFD.
+        return value.encode("utf-16-le", "surrogatepass")[:cap * 2].decode("utf-16-le", "replace")
     return None
 
 

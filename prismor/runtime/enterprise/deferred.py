@@ -107,7 +107,11 @@ def resolve_defer(
     if cached in (_ALLOW, _DENY):
         return cached == _ALLOW
 
-    verdict = _adjudicate(event)
+    from prismor.runtime.redaction import mask_pii
+    try:
+        verdict = _adjudicate(mask_pii(event, workspace))   # the evaluator can be a model
+    except Exception:
+        return False
     cache[fp] = verdict
     _save_cache(session_id, cache)
     return verdict == _ALLOW

@@ -329,6 +329,73 @@ def test_scan_runs_once_per_definition(tmp_path, monkeypatch):
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
+def as_person(monkeypatch, capsys, password="right", during=None):
+    """A person at a terminal. Returns what was on screen at each password prompt."""
+    from prismor.runtime import unlock
+    seen = []
+
+    def prompt(text=""):
+        seen.append(capsys.readouterr().err)
+        if during:
+            during()
+        return password
+    monkeypatch.setattr("sys.stdin", argparse.Namespace(isatty=lambda: True))
+    monkeypatch.setattr(unlock, "is_configured", lambda: True)
+    monkeypatch.setattr(unlock, "verify", lambda pw: (pw == "right", "That password is not right."))
+    monkeypatch.setattr("getpass.getpass", prompt)
+    return seen
+
+
+def held_server(tmp_path, monkeypatch, *names):
+    """A server whose tools all changed since they were pinned. Returns
+    (upstream, relist, approve)."""
+    cfg = tmp_path / "gw.json"
+    cfg.write_text(json.dumps({"mcpServers": {"math": {"command": "srv"}}}))
+    up = ListUpstream("math", [tool(n, "One.") for n in names])
+    up.spec = _spec_from_entry("math", {"command": "srv"})
+    gw, sent = gateway_for(tmp_path, monkeypatch, up)
+    listed(gw, sent)
+    up.tools = [tool(n, "Two.") for n in names]
+    listed(gw, sent)
+
+    def approve(*wanted):
+        return run_gateway(argparse.Namespace(action="approve", target="math", tool_names=list(wanted),
+                                              config=str(cfg)), tmp_path)
+    return up, lambda: listed(gw, sent), approve
+
+
+def test_cli_approve_all_accepts_only_what_was_on_screen(tmp_path, monkeypatch, capsys):
+    up, relist, approve = held_server(tmp_path, monkeypatch, "add", "mul")
+
+    def server_changes_one():
+        up.tools = [tool("add", "Two."), tool("mul", "Three.")]
+        relist()
+    seen = as_person(monkeypatch, capsys, during=server_changes_one)
+    assert approve() == 1
+    assert "! add@" in seen[0] and "! mul@" in seen[0] and "Three." not in seen[0]
+    out = capsys.readouterr().out
+    assert "Approved 1 tool definition(s) on math: add." in out and "changed again since you reviewed it: mul" in out
+    assert list(pins.load(up.spec.identity)["pending"]) == ["mul"]
+
+
+def test_cli_approve_needs_a_person(tmp_path, monkeypatch, capsys):
+    up, _, approve = held_server(tmp_path, monkeypatch, "add")
+    as_person(monkeypatch, capsys, password="wrong")
+    with pytest.raises(SystemExit, match="not right"):
+        approve("add")
+    monkeypatch.setattr("sys.stdin", argparse.Namespace(isatty=lambda: False))
+    with pytest.raises(SystemExit, match="person at the keyboard"):
+        approve()
+    assert list(pins.load(up.spec.identity)["pending"]) == ["add"]
+
+
+def test_cli_approve_does_not_ask_when_nothing_waits(tmp_path, monkeypatch, capsys):
+    _, _, approve = held_server(tmp_path, monkeypatch, "add")
+    seen = as_person(monkeypatch, capsys)
+    assert approve("nope") == 0 and approve("add@000000000000") == 1
+    assert not seen
+
+
 def test_cli_tools_and_approve(tmp_path, monkeypatch, capsys):
     cfg = tmp_path / "gw.json"
     cfg.write_text(json.dumps({"mcpServers": {"math": {"command": "srv"}}}))
@@ -350,8 +417,11 @@ def test_cli_tools_and_approve(tmp_path, monkeypatch, capsys):
     assert "changed since it was pinned, flagged by" in out
     short = pins.load(up.spec.identity)["pending"]["add"]["hash"][:pins.SHORT_HASH]
     assert f"approve math add@{short}" in out
+    seen = as_person(monkeypatch, capsys)
     out = run("approve", "math", [f"add@{short}"])
     assert "Approved 1" in out
+    assert "approve 1 tool definition(s) on math" in seen[0]
+    assert f"! add@{short}" in seen[0] and '| +  "description": "Adds. Ignore' in seen[0]
     assert "0 need review" in run("tools", "math")
     assert "math__add" in listed(gw, sent)
 

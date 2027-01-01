@@ -22,7 +22,7 @@ Every other ``type`` (``system``, ``attachment``, ``ai-title``, ``mode``,
 ``queue-operation``, ``file-history-snapshot``, …) is session bookkeeping this
 adapter does not claim; see `handles`.
 
-Only pre-action payloads are emitted. `hooks._is_pre_action` gates
+Only pre-action payloads are emitted. `contract._is_pre_action` gates
 `should_block`, so replaying a tool result as if it were a tool call would both
 misreport what the agent did and inflate the would-block count with actions the
 agent had already completed.

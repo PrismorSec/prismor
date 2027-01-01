@@ -816,6 +816,30 @@ def test_call_step_up_approved_redacted(tmp_path, monkeypatch):
     assert forwarded and forwarded[0]["arguments"] == {"email": "[REDACTED:email]"}
 
 
+@pytest.mark.parametrize("meta", [{"claudecode/toolUseId": "toolu_9"}, None])
+def test_one_call_id_on_both_events_and_the_approval(tmp_path, monkeypatch, meta):
+    from prismor.runtime.enterprise import approvals as _approvals
+
+    gateway, sent = make_gateway(tmp_path, monkeypatch, [stub("crm")])
+    list_tools(gateway, sent)
+    events, asked = [], []
+
+    def evaluate(**k):
+        events.append(k["event"])
+        return Decision(allow=True) if len(events) > 1 else Decision(allow=False, blocking={
+            "severity": "HIGH", "title": "t", "ruleId": "r", "category": "c", "action": "step_up"})
+
+    monkeypatch.setattr("prismor.runtime.runtime.evaluate_tool_call", evaluate)
+    monkeypatch.setattr(_approvals, "await_step_up",
+                        lambda decision, **kw: asked.append(kw["event"]) or _approvals.ApprovalOutcome(True))
+    gateway._handle_tools_call_safe("C12", {"name": "crm__echo", "arguments": {"q": "x"},
+                                            **({"_meta": meta} if meta else {})})
+    ids = [e["metadata"]["tool_use_id"] for e in [*events, *asked]]
+    assert len(ids) == 3 and len(set(ids)) == 1
+    assert ids[0] == "toolu_9" if meta else ids[0].startswith("gw_")
+    assert asked[0]["metadata"]["kwargs"] == {"q": "x"}
+
+
 def test_call_step_up_approved_redacted_blocks_when_redaction_fails(tmp_path, monkeypatch):
     from prismor.runtime import data_boundary
     from prismor.runtime.enterprise import approvals as _approvals
@@ -850,9 +874,12 @@ def test_call_step_up_denied_blocks(tmp_path, monkeypatch):
                             "severity": "HIGH", "title": "held", "ruleId": "pii-to-external",
                             "action": "step_up"}))
     monkeypatch.setattr(_approvals, "await_step_up",
-                        lambda decision, **kw: _approvals.ApprovalOutcome(False, status="denied"))
+                        lambda decision, **kw: _approvals.ApprovalOutcome(False, status="denied", message="A person said no."))
     gateway._handle_tools_call_safe("C11", {"name": "crm__echo", "arguments": {"x": 1}})
     assert sent[-1]["result"]["isError"] is True
+    text = sent[-1]["result"]["content"][0]["text"]
+    assert "A person said no." in text
+    assert "prismor allow" not in text and "prismor unlock" not in text  # no way around the person
     assert not any(m == "tools/call" for m, _ in a.requests)
 
 
@@ -1188,3 +1215,119 @@ def test_remote_repeat_limit_is_authoritative_without_double_charging_rate(repea
     assert sum(method == "tools/call" for method, _ in upstream.requests) == 1
     report = ratelimit.status(gateway.workspace, {"requests_per_minute": 10}, now=100)
     assert [identity["used"] for identity in report["identities"]] == [2]
+
+
+TOOL_LIMIT_POLICY = {
+    "version": "1.0",
+    "settings": {"mcp_session_tool_limit": 2},
+    "rules": [{"id": "mcp-session-tool-limit-exceeded", "mode": "enforce"},
+              {"id": "mcp-session-tool-limit-unavailable", "mode": "enforce"}],
+}
+
+
+def _tool_limit_gateway(tmp_path, monkeypatch, policy=None):
+    import yaml
+
+    (tmp_path / ".prismor").mkdir(exist_ok=True)
+    (tmp_path / ".prismor" / "policy.yaml").write_text(yaml.safe_dump(policy or TOOL_LIMIT_POLICY))
+    tools = [{"name": n, "description": n, "inputSchema": {"type": "object"}}
+             for n in ("a", "b", "c")]
+    upstream = FakeUpstream(UpstreamSpec(name="test", command=["unused"]), tools=tools)
+    gateway, sent = make_gateway(tmp_path, monkeypatch, [upstream], namespace="none")
+    gateway._handle_tools_list("list", {})
+    return gateway, upstream, sent
+
+
+def test_session_tool_limit_blocks_a_new_tool_past_the_cap(tmp_path, monkeypatch):
+    gateway, upstream, sent = _tool_limit_gateway(tmp_path, monkeypatch)
+    try:
+        # A tool already in the set can be called again without using the cap.
+        for i, name in enumerate(["a", "b", "a", "b"]):
+            gateway._handle_tools_call_safe(i, {"name": name, "arguments": {}})
+            assert not sent[-1]["result"].get("isError")
+        gateway._handle_tools_call_safe("new", {"name": "c", "arguments": {}})
+        assert sent[-1]["result"]["isError"]
+        assert "mcp-session-tool-limit-exceeded" in json.dumps(sent[-1])
+        assert sum(method == "tools/call" for method, _ in upstream.requests) == 4
+        # The refused tool did not take a slot, so the earlier ones still work.
+        gateway._handle_tools_call_safe("again", {"name": "a", "arguments": {}})
+        assert not sent[-1]["result"].get("isError")
+    finally:
+        gateway.close()
+
+
+def test_session_tool_limit_is_per_session(tmp_path, monkeypatch):
+    gateway, upstream, sent = _tool_limit_gateway(tmp_path, monkeypatch)
+    try:
+        for i, name in enumerate(["a", "b"]):
+            gateway._handle_tools_call_safe(i, {"name": name, "arguments": {}})
+        other, replies = make_gateway(tmp_path, monkeypatch, [upstream], namespace="none")
+        try:
+            other._handle_tools_call_safe(9, {"name": "c", "arguments": {}})
+            assert not replies[-1]["result"].get("isError")
+        finally:
+            other.close()
+    finally:
+        gateway.close()
+
+
+def test_session_tool_limit_off_in_observe_and_absent_by_default(tmp_path, monkeypatch):
+    gateway, upstream, sent = _tool_limit_gateway(tmp_path, monkeypatch)
+    try:
+        gateway.mode = "observe"
+        for i, name in enumerate(["a", "b", "c"]):
+            gateway._handle_tools_call_safe(i, {"name": name, "arguments": {}})
+            assert not sent[-1]["result"].get("isError")
+    finally:
+        gateway.close()
+    policy = {**TOOL_LIMIT_POLICY, "settings": {}}
+    gateway, upstream, sent = _tool_limit_gateway(tmp_path, monkeypatch, policy)
+    try:
+        for i, name in enumerate(["a", "b", "c"]):
+            gateway._handle_tools_call_safe(i, {"name": name, "arguments": {}})
+            assert not sent[-1]["result"].get("isError")
+    finally:
+        gateway.close()
+
+
+def test_session_tool_limit_rejects_a_bad_value():
+    from prismor.runtime.ratelimit import validate_session_tool_limit
+
+    assert validate_session_tool_limit(3) == []
+    for bad in (0, -1, True, "3", 2.5, None):
+        assert validate_session_tool_limit(bad)
+
+
+def _remote_tool_limit(monkeypatch, settings):
+    from prismor.runtime.enterprise import remote_policy, workspace_scope
+
+    monkeypatch.setattr(workspace_scope, "is_managed", lambda workspace: True)
+    monkeypatch.setattr(remote_policy, "check_and_refresh", lambda: False)
+    monkeypatch.setattr(remote_policy, "verify_and_load", lambda: {
+        "settings": settings, "rules": TOOL_LIMIT_POLICY["rules"]})
+
+
+def test_remote_session_tool_limit_applies(tmp_path, monkeypatch):
+    _remote_tool_limit(monkeypatch, {"mcp_session_tool_limit": 1})
+    gateway, upstream, sent = _tool_limit_gateway(tmp_path, monkeypatch, {"version": "1.0", "rules": []})
+    try:
+        gateway._handle_tools_call_safe(1, {"name": "a", "arguments": {}})
+        assert not sent[-1]["result"].get("isError")
+        gateway._handle_tools_call_safe(2, {"name": "b", "arguments": {}})
+        assert "mcp-session-tool-limit-exceeded" in json.dumps(sent[-1])
+        assert sum(method == "tools/call" for method, _ in upstream.requests) == 1
+    finally:
+        gateway.close()
+
+
+def test_remote_bad_session_tool_limit_blocks(tmp_path, monkeypatch):
+    # A rejected layer's own rules are dropped too, so enforcement comes from the project file.
+    _remote_tool_limit(monkeypatch, {"mcp_session_tool_limit": 0})
+    gateway, upstream, sent = _tool_limit_gateway(
+        tmp_path, monkeypatch, {"version": "1.0", "rules": TOOL_LIMIT_POLICY["rules"]})
+    try:
+        gateway._handle_tools_call_safe(1, {"name": "a", "arguments": {}})
+        assert "mcp-session-tool-limit-unavailable" in json.dumps(sent[-1])
+        assert not any(method == "tools/call" for method, _ in upstream.requests)
+    finally:
+        gateway.close()

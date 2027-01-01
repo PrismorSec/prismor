@@ -36,6 +36,8 @@ allowlists:
 
 Commit the policy file to share rules across your team. CI picks it up automatically.
 
+For a safety-floor rule, an allowlist entry in the repo's file must spell out one complete command. Wildcards and partial matches are ignored there, so a cloned repo cannot switch the rule off.
+
 ### Rule actions
 
 `action` selects what happens when a rule matches a pre-action event in enforce mode:
@@ -181,11 +183,13 @@ With no `fields:`, a rule matches the full `mcp__server__tool` tag, which is wha
 
 #### What it doesn't cover yet
 
-Two limits to know before you lean on this.
+Three limits to know before you lean on this.
 
-**Agent coverage.** Prismor tags MCP calls for Claude, Copilot, Codex, Grok, Kiro, Windsurf, Qwen Code, Continue CLI, and Antigravity. Cursor, Hermes, OpenClaw, Crush, OpenHands, and Goose don't tag them yet, so an `mcp` rule stays silent on those six. If your team runs one of them, the rule won't fire and nothing tells you it didn't.
+**Names.** These rules match the name a server was given, not what it runs. To allow only servers you know, use [Allowed MCP servers](mcp-allowlist.md).
 
-**Where approval actually prompts.** Only Claude, Copilot, Qwen Code, and Antigravity have an inline approval surface (Qwen's hooks are Claude-Code-shaped and its `hookSpecificOutput.permissionDecision` also documents an `"ask"` value; Antigravity gets `"force_ask"`, which prompts even when the user chose "Always Allow"), so `step_up` shows a real "ask" prompt there. On Codex, Grok, Kiro, Windsurf, Crush, OpenHands, Continue CLI, and Goose there's nowhere to draw the prompt, so the open-source runtime fails the call closed: it blocks instead of asking, which is the safe direction, but the human never sees the question. The enterprise build adds an async approval queue for exactly this case: the held action is posted to the control plane, an admin approves or denies it from the console (Approvals tab), and the agent blocks on that decision — failing closed on timeout, denial, or a network error. The runtime primitive is `await_step_up` (see [audit-trail.md](audit-trail.md)). The LangChain, CrewAI, browser-use, and OpenAI Agents adapters route a headless `step_up` through it automatically; the async surfaces use `await_step_up_async`, which runs the wait in a worker thread so a pending approval never stalls the event loop the agent is running on. The other framework adapters treat `step_up` as a deny.
+**Agent coverage.** Prismor tags MCP calls for Claude, Copilot, Codex, Grok, Windsurf, Cursor, Gemini CLI, OpenCode, Qwen Code, Muse Code, Continue CLI, and Antigravity. Kiro, Hermes, OpenClaw, Crush, OpenHands, and Goose don't tag them yet, so an `mcp` rule stays silent on those six. If your team runs one of them, the rule won't fire and nothing tells you it didn't. Grok, Windsurf, Cursor, Gemini CLI, OpenCode and Antigravity keep their own tool names, so a `^mcp__` pattern misses there: match on `fields: [mcp_server]` or `[mcp_tool]`.
+
+**Where approval actually prompts.** Only Claude, Copilot, Qwen Code, Muse Code, and Antigravity have an inline approval surface (Qwen's hooks are Claude-Code-shaped and its `hookSpecificOutput.permissionDecision` also documents an `"ask"` value; Antigravity gets `"force_ask"`, which prompts even when the user chose "Always Allow"), so `step_up` shows a real "ask" prompt there. On Codex, Grok, Kiro, Windsurf, Crush, OpenHands, Continue CLI, and Goose there's nowhere to draw the prompt, so the open-source runtime fails the call closed: it blocks instead of asking, which is the safe direction, but the human never sees the question. The enterprise build adds an async approval queue for exactly this case: the held action is posted to the control plane, an admin approves or denies it from the console (Approvals tab), and the agent blocks on that decision — failing closed on timeout, denial, or a network error. The runtime primitive is `await_step_up` (see [audit-trail.md](audit-trail.md)). The LangChain, CrewAI, browser-use, and OpenAI Agents adapters route a headless `step_up` through it automatically; the async surfaces use `await_step_up_async`, which runs the wait in a worker thread so a pending approval never stalls the event loop the agent is running on. The other framework adapters treat `step_up` as a deny.
 
 Approvals are configurable at two levels. `PRISMOR_APPROVALS=0` (or `false`/`off`) disables escalation fleet-wide: a `step_up` verdict then fails closed with no control-plane round trip, the same posture as an unenrolled install. Per integration, every escalating guard accepts `approvals=False` to opt that surface out. `PRISMOR_APPROVAL_TIMEOUT` (seconds, default 300) bounds how long the agent waits and `PRISMOR_APPROVAL_POLL` (default 3) sets the poll interval; timeout, denial, and network error all fail closed.
 
@@ -306,6 +310,7 @@ settings:
     deny: ["*opus*"]                       # deny wins over allow
   spend_budgets:
     - {scope: session, usd: 5}                               # each session
+    - {scope: agent, usd: 5, period: hourly}                 # last 60 minutes
     - {scope: agent, usd: 50, period: daily}                 # each agent
     - {scope: agent, usd: 10, period: daily, match: ci-bot}  # one agent
     - {scope: user, usd: 200, period: monthly}               # each user
@@ -317,6 +322,8 @@ rules:
     mode: enforce
   - id: spend-budget-unavailable
     mode: enforce
+  - id: stream-spend-budget-exceeded
+    mode: enforce
 ```
 
 Model globs match the model id as sent and its normalized name
@@ -324,10 +331,12 @@ Model globs match the model id as sent and its normalized name
 `claude-sonnet-*`).
 
 A budget is per seat, not a shared pool: `scope: user` gives every user their
-own cap. `period` is `daily`, `weekly` (from Monday) or `monthly` (the default).
-Periods reset at 00:00 UTC. A session budget covers the whole session. `usd: 0`
-blocks every call. When several budgets apply, the one closest to its cap is
-reported.
+own cap. With `period: hourly`, each charge counts for 60 minutes. For example,
+a charge at 10:55 UTC still counts at 11:00 and drops out at 11:55.
+`daily`, `weekly` (from Monday) and `monthly` (the default) reset at 00:00 UTC
+on their calendar boundaries. A session budget covers the whole session.
+`usd: 0` blocks every call. When several budgets apply, the one closest to
+its cap is reported.
 
 | Scope | Counts the spend of |
 | --- | --- |
@@ -345,10 +354,24 @@ Where each check runs:
 
 - **LLM proxy.** It checks each request before the request goes to the
   provider. In enforce mode the proxy refuses the request (403) with the reason.
+  A streamed reply is also priced as its output arrives. Once the tightest budget
+  is reached, `stream-spend-budget-exceeded` (CRITICAL) ends the stream with an
+  error in the provider's format in enforce mode; observe mode records it once
+  and lets the stream finish. The running estimate counts output only (4
+  characters per token). A reply that is cut is recorded as spend before the
+  error is sent, with an estimate for the counts the provider had not reported
+  yet, so `spend-budget-exceeded` in enforce mode refuses the retry. Reasoning the provider hides cannot be counted.
 - **Hooks.** They check before each tool call and each prompt. A turn is priced
   only when it ends, so a budget that a turn crosses blocks the next call, not
   the turn itself. Hooks do not see the model on each call, so the model check
   uses the model that the session's last turn used.
+
+  Only Claude Code turns are recorded as they end. For Codex, Copilot, Gemini,
+  OpenCode and Antigravity, Prismor reads usage from the agent's own files,
+  mainly when you open the dashboard or run `prismor tokens`. Each charge keeps
+  its original time, so an hourly budget never counts one that is read more than
+  60 minutes late. Daily and longer budgets count it once it is read, if their
+  period has not ended. For an hourly cap on these agents, use the LLM proxy.
 
 ```bash
 prismor spend status
@@ -361,20 +384,31 @@ per model the requests, tokens, cost and median latency (proxy calls only).
 An invalid `models` or `spend_budgets` value is dropped. It then reports
 `spend-budget-unavailable` and does not pass calls without a check.
 
+Version 1.96.0 and earlier do not know `period: hourly`. They drop the whole
+`spend_budgets` list, so the other budgets stop working too: enforce mode
+refuses every checked call, and observe mode applies no cap. Upgrade every
+device before you add an hourly budget to an organization policy.
+
+## Allowed MCP servers
+
+`settings.mcp_servers` allows MCP servers by URL, package or exact command, and
+refuses every other one. A server cannot get in by taking an allowed name. See
+[Allowed MCP servers](mcp-allowlist.md).
+
 ## Semantic Guard
 
 The regex rules above catch injection attempts that match known patterns. The semantic guard adds a second layer for paraphrased, social-engineered, and in-content injections.
 
-It is **opt-in and off by default.** Enable it per workspace:
+It is **on by default.** To turn it off for a workspace, set `enabled: false`:
 
 ```yaml
 # .prismor/policy.yaml
 settings:
   semantic_guard:
-    enabled: true
+    enabled: false
 ```
 
-The hybrid mode (default) uses a local Claude Code CLI subagent for intent disambiguation — no API key needed. The heuristic pre-screen runs in under a millisecond; the LLM is only called for the uncertain zone.
+The default mode is `auto`: a heuristic pre-screen runs on every event, and only the uncertain zone goes to a model over the API. With no model configured, it stays heuristic-only. `hybrid` also allows the local Claude Code CLI as the judge, which needs no API key but takes about 22 seconds a call.
 
 See [docs/semantic-guard.md](semantic-guard.md) for the full setup guide, configuration reference, and agent-specific instructions.
 
@@ -411,7 +445,7 @@ All events are stored under `.prismor/` in your project:
 
 ### Tamper-evident, signed receipts (enrolled devices)
 
-When a device is enrolled against the control plane, each telemetry receipt is linked into a per-device **hash chain** (a retroactively edited or deleted record breaks the recomputed linkage) and **signed with the device's Ed25519 key**. The signature covers the chain hash plus the receipt's identity (device, agent, human principal) and timestamp — so a forged or identity-swapped receipt cannot verify without the device's private key. The public key is registered at enrollment and pinned by the control plane. Signing uses the optional `cryptography` extra (`pip install "prismor[signing]"`); without it, receipts fall back to the keyless hash chain.
+When a device is enrolled against the control plane, each telemetry receipt is linked into a per-device **hash chain** (a retroactively edited or deleted record breaks the recomputed linkage) and **signed with the device's Ed25519 key**. The signature covers the chain hash plus the receipt's identity (device, agent, human principal) and timestamp — so a forged or identity-swapped receipt cannot verify without the device's private key. The public key is registered at enrollment and pinned by the control plane. Signing uses the `cryptography` package, which installs with Prismor.
 
 ## Security Audit
 
@@ -483,6 +517,7 @@ prismor cloak run -- <command>                  # Codex-safe decloak + execute +
 
 # CI/export
 prismor analyze --json                          # output most recent session as JSON
+prismor analyze --semantic                      # also ask the LLM judge (off by default: slow on long sessions)
 prismor analyze --sarif                         # output most recent session as SARIF
 prismor analyze --input session.jsonl --sarif   # analyze a specific JSONL file
 ```

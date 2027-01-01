@@ -36,6 +36,14 @@ _UNCLEAN = ("osv_", "unverified_", "git_source", "tarball_source")
 # A version was asked for but not an exact one (express@^4, requests>=2,
 # serde@1): the package manager picks, so what OSV checked may not be what lands.
 _VERSION_QUERY_RE = re.compile(r"[@:=<>~^! ]")
+# A name on the registry, with any version: no URL, git host, alias or folder.
+_REGISTRY_SPEC_RE = re.compile(r"(@[^/:]+/)?[^/:]+")
+
+
+def only_warns_when_unverified(spec: PackageSpec, event: InstallEvent) -> bool:
+    """`npx tsc` is an everyday command: a CVE, an open version or a failed
+    lookup only warns there. The score and an IOC still block."""
+    return event.run_once and bool(_REGISTRY_SPEC_RE.fullmatch(spec.raw))
 
 
 def _asks_for_range(spec: PackageSpec) -> bool:
@@ -108,13 +116,13 @@ class RiskScorer:
                 # there's no human to review them, so <2d single-maintainer
                 # crosses BLOCK on its own (50 + 10 = 60).
                 if meta.age_days < 2:
-                    add("extreme_new_package", 50, f"published {meta.age_days}d ago — unreviewed")
+                    add("extreme_new_package", 50, f"first published {meta.age_days}d ago — unreviewed")
                 elif meta.age_days < 7:
                     # 35 pts: enough to WARN alone but not BLOCK; a single-maintainer
                     # <7d package (35 + 10 = 45) still needs a second signal to cross 60.
-                    add("very_new_package", 35, f"published {meta.age_days}d ago")
+                    add("very_new_package", 35, f"first published {meta.age_days}d ago")
                 elif meta.age_days < 30:
-                    add("new_package", 15, f"published {meta.age_days}d ago")
+                    add("new_package", 15, f"first published {meta.age_days}d ago")
 
             # A brand-new release of an established package is the hijacked-
             # maintainer pattern (a stolen token publishes x.y.z+1), but busy
@@ -125,8 +133,17 @@ class RiskScorer:
             va = meta.version_age_days
             if (va is not None and va < 7 and meta.age_days is not None
                     and meta.age_days >= 30 and meta.install_script_added):
-                add("new_install_script", 40,
-                    f"version {meta.version} ({va}d old) adds an install script the previous release did not have")
+                change = ("ships no wheel, unlike the previous release"
+                          if meta.ecosystem in ("pip", "uv")
+                          else "adds an install script the previous release did not have")
+                add("new_install_script", 40, f"version {meta.version} ({va}d old) {change}")
+
+            # A release under a day old on a package under 30 days old: nobody
+            # has had time to look at either, so it blocks on its own.
+            # Established packages are left out because many publish daily.
+            if va is not None and va < 1 and meta.age_days is not None and meta.age_days < 30:
+                add("fresh_release_new_package", 60,
+                    f"version {meta.version} released under a day ago on a package under 30d old")
 
             if meta.not_found and not event.custom_registry:
                 # The install will fail, but an agent that guessed a name will
@@ -183,7 +200,9 @@ class RiskScorer:
         # Prefer the user-requested version (spec.version) because meta.version
         # is fetched from the registry and may differ — e.g. "pip install pkg==2.4.6"
         # where the registry currently advertises 2.4.5 as the latest.
-        ioc_check_version = spec.version or meta.version
+        # A run-once tool asked for by a range is not refused as unverified, so
+        # there any listed version counts.
+        ioc_check_version = spec.version or (None if event.run_once and _asks_for_range(spec) else meta.version)
         ioc_match = _ioc.check_package(spec.name, ioc_check_version)
         if ioc_match:
             points = 100 if ioc_match.force_block else 40
@@ -200,9 +219,10 @@ class RiskScorer:
         # Force block on any IOC, known CVE or unverifiable version, regardless of threshold
         has_ioc = any(s.id.startswith("ioc_") for s in signals)
         unclean = any(s.id.startswith(_UNCLEAN) for s in signals)
-        if has_ioc or unclean or total >= self.BLOCK_THRESHOLD:
+        lenient = only_warns_when_unverified(spec, event)
+        if has_ioc or (unclean and not lenient) or total >= self.BLOCK_THRESHOLD:
             verdict: Literal["allow", "warn", "block"] = "block"
-        elif total >= self.WARN_THRESHOLD:
+        elif unclean or total >= self.WARN_THRESHOLD:
             verdict = "warn"
         else:
             verdict = "allow"

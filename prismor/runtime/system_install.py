@@ -50,6 +50,12 @@ def known_folder(guid: str) -> Path:
         _fields_ = [("d1", wintypes.DWORD), ("d2", wintypes.WORD), ("d3", wintypes.WORD),
                     ("d4", ctypes.c_ubyte * 8)]
 
+    if "SYSTEMDRIVE" not in os.environ:
+        # The folder's registry value is %SystemDrive%-relative. A caller that
+        # trims the environment (doctor's self-test does) failed the import.
+        windir = ctypes.create_unicode_buffer(260)
+        ctypes.windll.kernel32.GetSystemWindowsDirectoryW(windir, 260)
+        os.environ["SYSTEMDRIVE"] = os.path.splitdrive(windir.value)[0]
     u = uuid.UUID(guid)
     g = _GUID(u.fields[0], u.fields[1], u.fields[2], (ctypes.c_ubyte * 8)(*u.bytes[8:]))
     out = ctypes.c_wchar_p()
@@ -194,7 +200,7 @@ def is_admin() -> bool:
     return is_system_managed() and is_elevated()
 
 
-def write_marker(*, mode: str, selected: int) -> Path:
+def write_marker(*, mode: str, selected: int, wsl: bool = True) -> Path:
     mkdir_public(SYSTEM_DIR)
     if IS_WINDOWS:
         lock_down(SYSTEM_DIR)  # ours even if it already existed
@@ -203,6 +209,9 @@ def write_marker(*, mode: str, selected: int) -> Path:
         "schema": _SCHEMA,
         "mode": mode,
         "enforced_rules": selected,
+        # Windows only: the "Prismor WSL Sync" task installs Prismor inside
+        # each running WSL2 distro (see prismor.runtime.wsl). False turns it off.
+        "wsl": wsl,
         "python": sys.executable,
         "prismor_version": _v,
         "installed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -219,11 +228,25 @@ def write_shared(path: Path, text: str) -> None:
         mkdir_public(path.parent)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    # Atomic: hooks read these files while a sync or another hook writes them.
+    from prismor.runtime.winutil import replace_retry
+    target = Path(os.path.realpath(path))  # keep a symlinked file a symlink
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     try:
-        path.chmod(shared_file_mode())
+        fd = os.open(str(tmp), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            tmp.chmod(shared_file_mode())
+        except OSError:
+            pass
+        replace_retry(tmp, target)
     except OSError:
-        pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def permission_hint(exc: BaseException) -> Optional[str]:
@@ -350,7 +373,18 @@ def install_sync_schedule() -> str:
         subprocess.run(["schtasks", "/Create", "/TN", _TASK, "/SC", "MINUTE", "/MO", "1",
                         "/RU", "SYSTEM", "/RL", "HIGHEST", "/TR", tr, "/F"],
                        check=True, capture_output=True)
-        return f"scheduled task '{_TASK}' (every minute, as SYSTEM)"
+        done = f"scheduled task '{_TASK}' (every minute, as SYSTEM)"
+        # WSL distros belong to the signed-in user, so their coverage runs in
+        # that user's session, not as SYSTEM (see prismor.runtime.wsl).
+        from prismor.runtime import wsl
+        if (info() or {}).get("wsl", True) is not False:
+            try:
+                done += "; " + wsl.install_user_task(sys.executable)
+            except (OSError, subprocess.SubprocessError) as exc:
+                done += f"; WSL task not registered ({exc.__class__.__name__})"
+        else:
+            wsl.remove_user_task()
+        return done
     if IS_MAC:
         import plistlib
         _LAUNCHD_PLIST.write_bytes(plistlib.dumps({
@@ -380,6 +414,8 @@ def install_sync_schedule() -> str:
 def remove_sync_schedule() -> None:
     if IS_WINDOWS:
         subprocess.run(["schtasks", "/Delete", "/TN", _TASK, "/F"], capture_output=True)
+        from prismor.runtime import wsl
+        wsl.remove_user_task()
         return
     if IS_MAC:
         subprocess.run(["launchctl", "bootout", f"system/{_LAUNCHD}"], capture_output=True)

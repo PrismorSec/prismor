@@ -2,7 +2,7 @@
 
 Prismor wraps your package manager so every install is evaluated before it runs. The `prismor` CLI intercepts the command, scores each package against live threat intelligence, then either passes through to the real package manager or blocks with a reason.
 
-See [LLM_FRAMEWORK_COVERAGE.md](../LLM_FRAMEWORK_COVERAGE.md) for which LLM app frameworks/libraries (LangChain, CrewAI, Langfuse, etc.) currently have NVD advisory tracking and typosquat protection.
+See [LLM frameworks without a runtime adapter](#llm-frameworks-without-a-runtime-adapter) for which LLM app frameworks and libraries have NVD advisory tracking and typosquat protection.
 
 ---
 
@@ -68,8 +68,10 @@ Each package is scored additively. IOC matches, known vulnerabilities and versio
 | Package published < 2 days ago | +50 |
 | Package published < 7 days ago | +35 |
 | Package published < 30 days ago | +15 |
-| Version being installed is < 7 days old and adds an install script the previous release did not have (package older than 30 days, npm) | +40 |
+| Version being installed was released < 1 day ago and the package is < 30 days old | +60 |
+| Version being installed is < 7 days old and adds an install script the previous release did not have, or on PyPI ships no wheel where the previous release did (package older than 30 days) | +40 |
 | Package not found on the public registry (no custom registry) | +30 |
+| Name resembles a popular package (typosquat) | +40 |
 | Runs code at install: npm pre/postinstall script, or a PyPI release with no wheel | +20 |
 | Single maintainer | +10 |
 | Custom `--registry` flag | +10 |
@@ -92,6 +94,20 @@ Without a pinned version, the registry's latest version is used
 (npm, PyPI, crates.io, RubyGems, Packagist and the Go proxy). When no version
 can be resolved (Maven), only malicious-package advisories count, since every
 historical advisory would otherwise score a current, patched package 100/100.
+
+**Where the lookup goes, and what Prismor counts.** OSV questions go to
+Prismor's cache of OSV (`assets.prismor.dev/osv/`) first and to `api.osv.dev`
+when that does not answer. Prismor counts each lookup as ecosystem, package
+name, version and result (clean, vulnerable or malicious) to see which packages
+are checked and which are blocked. It stores nothing about who asked: no IP
+address, device, user or organization. This is on for everyone and has no
+setting of its own; `prismor deps --offline` and an offline machine make no
+lookup at all.
+
+The malware check on a plain project install (`npm install`, `npm ci`,
+`pip install -r`) is different: it sends the project's full dependency list,
+private package names included, straight to `api.osv.dev`, and Prismor neither
+sees nor counts it. See [Bare installs](#bare-installs-npm-install-npm-ci-pip-install--r).
 
 **Malicious packages block in every mode.** An install that matches the IOC
 list or an OSV/GitHub malware advisory (`MAL-*`, CWE-506 "is malware") is the
@@ -119,7 +135,7 @@ blocks when:
 | OSV could not be reached, so the version is unverified | network down |
 | The exact version is unknown | `express@^4`, `requests>=2`, `serde@1`, or a bare name while the registry is unreachable |
 | The source is a git repo or tarball URL | `npm install github:user/repo` (a local path such as `pip install .` installs) |
-| The agent's command names more packages than the hook checks (8) | split the install |
+| The agent's command names more packages than the hook checks (32) | split the install |
 
 A bare package name is checked at the version the registry calls latest, which
 is what the package manager installs. A blocked install suggests the newest
@@ -131,9 +147,63 @@ anyway, add it to `supply_chain.allowlist` (it installs with a warning);
 `settings.supply_chain_install_check: false` turns the hook's check off.
 
 This covers packages named on the command line and versions pinned by a
-manifest edit. Not yet: transitive dependencies before install, and bare
-`npm install` / `pip install -r requirements.txt`, which install from the
-manifest or lockfile.
+manifest edit. Installs that read the manifest or lockfile are checked for known
+malware only, as described next.
+
+### Bare installs: `npm install`, `npm ci`, `pip install -r`
+
+These name no package, so Prismor reads what they are about to fetch: every
+entry in the lockfile, transitive ones included, and the direct dependencies in
+the manifest, including workspace members. It covers npm, pnpm, yarn and bun
+(`package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`,
+`bun.lock`), and requirements files given to `pip` or `uv pip` with `-r`.
+`npm install express` in a project installs the rest of the project too, so the
+same check runs there.
+
+- **Known malware blocks** in every mode, in the hook and in `prismor supplychain`.
+- **Vulnerable versions do not block here.** Most projects have some.
+- **An unpinned range with no lockfile entry** (`"chalk": "^5"`) is judged by the
+  version the registry would serve now. `chalk` had one malicious release, and
+  that does not block the others.
+- **The lookup goes straight to `api.osv.dev`**, not through Prismor's cache, so
+  Prismor does not count or see a project's dependency list. OSV does see it: every
+  name and version, private packages included.
+- **An update** (`npm update`) is judged by the newest version it may fetch, not by
+  the locked one.
+- **No answer from OSV gives a warning**, so `npm ci` still works offline. The hook
+  gives the check at most 4 seconds; a lockfile of 2,500 packages takes about one.
+- **npm's empty placeholder packages** (`fs@0.0.1-security`) do not block, unless
+  GitHub reviewed the name as malware, as with `crossenv`.
+- A private package that shares its name with known malware gives a warning, when
+  npm never had that name or that version.
+
+Not checked before install: the dependencies of a package that no lockfile lists
+yet, bun's binary `bun.lockb`, and installs by `uv sync`, `uv pip sync`,
+`poetry install`, `pip install .`, `cargo`, `go`, `bundle install`,
+`composer install` and `mvn`.
+`prismor deps` makes the same malware check over all npm-family lockfiles and
+requirements files in the workspace.
+
+### Tools run once: `npx`, `dlx`, `bunx`, `create`, `uvx`
+
+Only the tool's package is checked, not the words after it. If the project
+already has the tool, `npx` and `bunx` run that copy, so nothing is looked up.
+Otherwise the package is scored like an install, with one difference: a known
+vulnerability, an open version (`npx eslint@8`) or an unreachable OSV gives a
+warning, so `npx tsc` still works when a lookup fails. Known malware, code from
+git or a URL, and a score of 60 or more are blocked.
+
+The same rules apply to:
+
+- **`npm create foo`** and the same command in yarn, pnpm and bun. The package
+  checked is the one the tool downloads: `create-foo`, or `@scope/create` for
+  `@scope`. `npm init -y` downloads nothing and is not checked.
+- **`npm link foo`**, which installs `foo` when it is not linked yet.
+- **`uvx`, `uv tool run`, `pipx run` and `uv run --with`**, including the
+  packages added with `--with`.
+
+A command started this way is checked too: `uv run pip install foo` is checked
+like `pip install foo`.
 
 ---
 
@@ -141,15 +211,18 @@ manifest or lockfile.
 
 | Ecosystem | Commands intercepted |
 |---|---|
-| npm | `npm install`, `npm i`, `npm add` |
-| pnpm | `pnpm install`, `pnpm add`, `pnpm i` |
-| yarn | `yarn add` |
-| bun | `bun add`, `bun install` |
-| pip | `pip install`, `pip3 install` |
-| uv | `uv add`, `uv pip install` |
+| npm | `npm install` and its aliases (`npm i`, `npm add`, …), `npm update <pkg>`, `npx`, `npm exec`, `npm create <name>`, `npm link <pkg>` |
+| pnpm | `pnpm install`, `pnpm add`, `pnpm i`, `pnpm update <pkg>`, `pnpm dlx`, `pnpx`, `pnpm create <name>` |
+| yarn | `yarn add`, `yarn upgrade <pkg>`, `yarn up <pkg>`, `yarn dlx`, `yarn create <name>` |
+| bun | `bun add`, `bun install`, `bun update <pkg>`, `bunx`, `bun x`, `bun create <name>` |
+| pip | `pip install`, `pip3 install`, `python -m pip install`, `pipx install`, `pipx run` |
+| uv | `uv add`, `uv pip install`, `uv tool install`, `uvx`, `uv tool run`, `uv run --with <pkg>` |
 | poetry | `poetry add` |
 | cargo | `cargo add`, `cargo install` |
 | go | `go get`, `go install` |
+| gem | `gem install`, `gem i`, `bundle add` |
+| composer | `composer require`, `composer global require` |
+| maven | `mvn dependency:get` |
 
 ---
 
@@ -302,3 +375,35 @@ supplychain/scoring/engine.py        - additive signal scoring → allow/warn/bl
 ```
 
 The `prismor` binary at the repo root is a thin shebang wrapper over `supplychain/cli.py`. Non-install commands (`npm run build`, `pip freeze`, etc.) skip evaluation entirely and exec directly.
+
+## LLM frameworks without a runtime adapter
+
+For frameworks with no runtime adapter, coverage comes from two mechanisms in `supplychain/` and `pipeline/`:
+
+- **Vulnerability lookups at install time.** `prismor supplychain <pm> install <pkg>` checks the version being installed against OSV and the signed IOC feed. `pipeline/fetch_nvd_intel.py` also tracks NVD CVEs for the names in its `KEYWORDS` list.
+- **Typosquat checks** (`supplychain/scoring/typosquat.py`): an install name that is a near-miss of a popular package is flagged.
+
+| Framework | NVD keyword | Typosquat target (PyPI) |
+|---|---|---|
+| LlamaIndex | ✅ | ✅ `llama-index` |
+| AutoGen (classic) | ✅ | ✅ `pyautogen` |
+| smolagents | ✅ | ✅ `smolagents` |
+| Haystack | ✅ | ✅ `haystack-ai` |
+| LiteLLM | — | ✅ `litellm` |
+| Instructor | ✅ | ✅ `instructor` |
+| DSPy | ✅ | ✅ `dspy` |
+| Mirascope | ✅ | ✅ `mirascope` |
+| Ollama | ✅ | ✅ `ollama` |
+| Amazon Bedrock | ✅ | ✅ `boto3` |
+| Langflow | ✅ | ✅ `langflow` |
+| Promptfoo | ✅ | ✅ `promptfoo` |
+| Gradio | ✅ | ✅ `gradio` |
+| Flowise, Dify, OpenWebUI, LobeChat | ✅ | — (usually self-hosted, not installed with pip/npm) |
+| Vapi, Inferable | ✅ | — (hosted platforms) |
+| Goose | ✅ | — (ships as a binary) |
+
+CrewAI, LangChain and Mastra have supply-chain coverage on top of their adapters; the two layers are independent.
+
+**Deliberately not added:** `ai` (the Vercel AI SDK's npm package name) and `@mastra/core` are not typosquat targets. Both reduce to a 2–4 character comparison string (`ai`, `core`) after the scope is stripped, and checking names that short would flag many unrelated legitimate packages.
+
+Runtime adapters (LangChain, CrewAI, OpenAI Agents and the rest) are covered in [frameworks-overview.md](frameworks-overview.md).

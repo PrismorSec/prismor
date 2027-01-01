@@ -12,9 +12,9 @@ implementation:
 2. **Filesystem plugin** — when installed via ``prismor cloak install
    --agent hermes``, the plugin directory is copied to
    ``~/.hermes/plugins/prismor-cloak/`` with its own
-   ``plugin.yaml`` + ``__init__.py``. That ``__init__.py`` carries a
-   verbatim copy of this module's code (enforced by
-   tests/test_hermes_plugin_sync.py).
+   ``plugin.yaml`` + ``__init__.py``. The installer writes this file as
+   that ``__init__.py``, so it must stay self-contained: it has to load
+   when Hermes' interpreter cannot import ``prismor``.
 
 Both paths converge on the same hook registration logic below.
 """
@@ -170,6 +170,10 @@ def _is_scrubbable_secret(value: str) -> bool:
     n = len(value or "")
     if n < 8 or re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9.-]+(?::[0-9]+)?/?", value):
         return False  # a bare origin is config, not a credential (#930)
+    if re.fullmatch(r"(?:~|\.\.?)/[A-Za-z0-9._/ -]*|/(?:Users|home|root|tmp|var|etc|opt|usr|private|mnt|Volumes|srv|Library|Applications|nix|snap)(?:/[A-Za-z0-9._ -]*)*|[A-Za-z]:[\\/][A-Za-z0-9._\\/ -]*", value):
+        return False  # a filesystem path is config, not a credential
+    if re.fullmatch(r"(us|eu|ap|sa|ca|me|af|il|mx|cn)(-gov|-iso[a-z]?)?-(north|south|east|west|central|northeast|northwest|southeast|southwest)-[0-9]|(test|live|dev|prod|sandbox|staging|production|development|preview|local)([_-](mode|env|environment))?", value):
+        return False  # a cloud region or deployment name is config
     if n >= 16:
         return True
     return (
@@ -252,6 +256,8 @@ def on_pre_tool_call(
         env_vars = {}
         for name in placeholder_matches:
             value = _read_secret(name)
+            if value is None and (_secrets_dir() / ".meta" / "mint" / name).is_file():
+                value = ""  # minted per call, by decloak-exec.sh
             if value is not None:
                 env_key = f"PRISMOR_SECRET_VALUE_{name.upper()}"
                 env_vars[env_key] = value

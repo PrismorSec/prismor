@@ -63,11 +63,47 @@ def test_lint_ok_and_fail(tmp_path, capsys):
     (["untrusted_content then critical_action with dest.external -> block"], False),
 ])
 def test_lint_sequence_warning_uses_effective_rule(tmp_path, capsys, rules, warns):
-    ws = _ws(tmp_path, {"rules": rules})
+    ws = _ws(tmp_path, {"rules": rules, "inference_enabled": False})
     tags_cli.tags_lint(ws, None)
     out = capsys.readouterr().out
     assert "all good" in out
     assert ("warning:" in out) == warns
+
+
+@pytest.mark.parametrize("tt, warns, default_note", [
+    ({"rules": ["untrusted_content then critical_action -> block"]}, True, True),
+    ({"rules": ["untrusted_content then critical_action -> block"], "inference_enabled": True}, True, False),
+    ({"rules": ["untrusted_content then critical_action -> block"], "inference_enabled": False}, False, False),
+    ({"rules": [{"expr": "untrusted_content then critical_action -> warn", "action": "block"}]}, True, True),
+    ({"rules": [{"expr": "untrusted_content then critical_action -> block", "action": "warn"}]}, False, False),
+    ({"rules": ["untrusted_content then critical_action with dest.external -> block"]}, True, True),
+    ({"rules": ["untrusted_content then egress.offlist -> block"]}, True, True),
+    ({"rules": ["private_data then external_comms -> block"]}, False, False),
+    ({"rules": ["untrusted_content with critical_action -> block"]}, False, False),
+    ({"rules": ["untrusted_content then critical_action -> redact"]}, False, False),
+    ({"rules": DEFAULT_RULES}, False, False),
+])
+def test_lint_warns_when_blocking_sequence_paired_with_inference(
+    tmp_path, capsys, tt, warns, default_note
+):
+    ws = _ws(tmp_path, tt)
+    tags_cli.tags_lint(ws, None)
+    out = capsys.readouterr().out
+    assert "all good" in out
+    assert ("tool_tags.inference_enabled is" in out) == warns
+    assert ("true (default)" in out) == default_note
+
+
+def test_lint_inference_warning_emitted_once_for_multiple_rules(tmp_path, capsys):
+    ws = _ws(tmp_path, {
+        "rules": [
+            "untrusted_content then critical_action -> block",
+            "critical_action then untrusted_content -> block",
+        ],
+    })
+    tags_cli.tags_lint(ws, None)
+    out = capsys.readouterr().out
+    assert out.count("tool_tags.inference_enabled is") == 1
 
 
 def test_lint_flags_bad_legacy_sets(tmp_path, capsys):

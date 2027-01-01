@@ -68,7 +68,8 @@ def test_codex_on_windows_uses_the_json_deny(monkeypatch, capsys):
 ])
 def test_where_a_deny_would_do_harm_the_call_goes_through(monkeypatch, capsys, payload, mode):
     code, _, err = _crash(monkeypatch, capsys, payload, mode=mode)
-    assert code == 1 and "not screened" in err
+    # Claude passes with 0: an enforce install's onFailure: "block" refuses on 1.
+    assert code == 0 and "not screened" in err
 
 
 @pytest.mark.parametrize("raw", ["", "not json", "[1, 2]", "null"])
@@ -92,7 +93,7 @@ def test_missing_mode_means_observe(monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(PRE)))
     with pytest.raises(SystemExit) as exc:
         hfc.handle_crash(["--agent", "claude"], RuntimeError("boom"))
-    assert exc.value.code == 1
+    assert exc.value.code == 0
 
 
 # ── crash points inside immunity_cli that used to sit outside the guard ──────
@@ -114,7 +115,7 @@ def test_cli_module_that_cannot_import_denies_on_enforce(monkeypatch):
 
 def test_cli_module_that_cannot_import_passes_on_observe(monkeypatch):
     monkeypatch.setitem(sys.modules, "prismor.runtime.cli", None)
-    assert _dispatch(monkeypatch, ["hook-dispatch", "--agent", "claude", "--mode", "observe"]) == 1
+    assert _dispatch(monkeypatch, ["hook-dispatch", "--agent", "claude", "--mode", "observe"]) == 0
 
 
 def test_stdin_failure_inside_the_dispatcher_denies(monkeypatch):
@@ -177,6 +178,7 @@ def _install(tmp_path, runtime_init="", immunity_cli_src='raise ImportError("boo
 
 def _run(shim, agent="claude", mode="enforce", payload=PRE, env_extra=None):
     env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
+    env["PRISMOR_HOOKD"] = "0"  # these fake installs test the main import, not the warm server
     env.update(env_extra or {})
     # -S: no site-packages, so the real prismor cannot stand in for the fake one.
     return subprocess.run([sys.executable, "-S", str(shim), "hook-dispatch", "--agent", agent, "--mode", mode],
@@ -211,7 +213,7 @@ def test_broken_import_uses_the_hosts_own_protocol(tmp_path):
 ])
 def test_broken_import_does_not_deny_where_it_must_not(tmp_path, payload, mode):
     r = _run(_install(tmp_path), payload=payload, mode=mode)
-    assert r.returncode == 1 and "not screened" in r.stderr
+    assert r.returncode == 0 and "not screened" in r.stderr
 
 
 def test_broken_hookd_denies_too(tmp_path):
@@ -243,6 +245,39 @@ def test_prismor_not_installed_blocks_when_required(tmp_path):
 def test_handler_file_missing_falls_back_to_the_loud_pass_through(tmp_path):
     r = _run(_install(tmp_path, failclosed=False))
     assert r.returncode == 1 and "could not be loaded" in r.stderr
+
+
+def test_antigravity_crash_that_must_not_deny_exits_0(monkeypatch, capsys):
+    # The Antigravity app refuses every call on exit 1; empty stdout + exit 0 runs it.
+    code, out, err = _crash(monkeypatch, capsys, {"toolCall": {"name": "run_command"}},
+                            agent="antigravity", mode="observe")
+    assert code == 0 and out == "" and "not screened" in err
+
+
+def test_prismor_not_installed_lets_an_antigravity_call_through(tmp_path):
+    shim = tmp_path / "hook-dispatch.py"
+    shim.write_text(hooks._SHIM_TEMPLATE.format(repo_root=str(tmp_path / "gone")), encoding="utf-8")
+    r = _run(shim, agent="antigravity", payload={"toolCall": {"name": "run_command"}})
+    assert r.returncode == 0 and r.stdout == "" and "not screened" in r.stderr
+
+
+def test_another_prismor_imported_at_startup_does_not_shadow_the_launchers(tmp_path):
+    # prismor's .pth imports prismor.runtime when the interpreter starts; in a venv
+    # holding an older prismor that copy was cached before the launcher's path insert.
+    shim = _install(tmp_path, immunity_cli_src="def main():\n    return 7\n")
+    stale = tmp_path / "stale"
+    (stale / "prismor" / "runtime").mkdir(parents=True)
+    (stale / "prismor" / "__init__.py").write_text("")
+    (stale / "prismor" / "runtime" / "__init__.py").write_text("")
+    (stale / "prismor" / "runtime" / "immunity_cli.py").write_text('raise ImportError("stale copy")')
+    boot = ("import runpy, sys; sys.path.insert(0, sys.argv[1]); import prismor.runtime; "
+            "sys.argv = [sys.argv[2], 'hook-dispatch', '--agent', 'claude', '--mode', 'enforce']; "
+            "runpy.run_path(sys.argv[0], run_name='__main__')")
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
+    env["PRISMOR_HOOKD"] = "0"
+    r = subprocess.run([sys.executable, "-S", "-c", boot, str(stale), str(shim)], input=json.dumps(PRE),
+                       capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == 7, r.stderr
 
 
 # ── the launcher template must stay readable by the doctor's self-test ───────
@@ -317,6 +352,17 @@ def test_old_launcher_is_rewritten_with_the_same_root_and_mode(tmp_path):
     assert shim.read_text(encoding="utf-8") == hooks._SHIM_TEMPLATE.format(repo_root="/opt/prismor's root")
     assert (shim.stat().st_mode & 0o777) == 0o640
     assert [p.name for p in tmp_path.iterdir()] == ["hook-dispatch.py"]  # no temp file left
+
+
+def test_launcher_2_is_rewritten(tmp_path):
+    """Launcher 2 only used the warm server with PRISMOR_HOOKD=1; 3 uses it by default."""
+    shim = tmp_path / "hook-dispatch.py"
+    old = hooks._SHIM_TEMPLATE.format(repo_root="/x").replace("# launcher: 5", "# launcher: 2").replace(
+        "os.environ.get('PRISMOR_HOOKD') != '0' and hasattr(os, 'fork')", "os.environ.get('PRISMOR_HOOKD') == '1'")
+    assert old != hooks._SHIM_TEMPLATE.format(repo_root="/x")
+    shim.write_text(old, encoding="utf-8")
+    hooks.refresh_dispatch_shim(str(shim))
+    assert shim.read_text(encoding="utf-8") == hooks._SHIM_TEMPLATE.format(repo_root="/x")
 
 
 def test_current_launcher_is_not_touched(tmp_path):

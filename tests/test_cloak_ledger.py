@@ -59,10 +59,13 @@ def test_prompt_secret_is_logged_by_name_not_value(home):
 
 
 def test_tool_input_secret_and_output_scrub(home):
-    _run("secret-guard.sh", {"session_id": "s2", "tool_name": "Bash",
-                             "tool_input": {"command": f"echo {_CANARY}"}})
+    out = _run("secret-guard.sh", {"session_id": "s2", "tool_name": "Bash", "tool_use_id": "toolu_1",
+                                   "tool_input": {"command": f"echo {_CANARY}"}})
     [line] = _lines(home)
     assert (line["source"], line["tool"]) == ("tool_input", "Bash")
+    # The call was denied, so the ledger says so and names the call it stopped.
+    assert '"deny"' in out and (line["action"], line["tool_use_id"]) == ("blocked", "toolu_1")
+    assert _CANARY not in line["reason"]
     # The value is vaulted now, so a later command printing it gets scrubbed.
     env = {**os.environ, "PRISMOR_CLOAK_SESSION": "s2"}
     out = subprocess.run(["bash", str(_HOOKS / "scrub-stream.sh")], input=f"key={_CANARY}\n",
@@ -91,6 +94,27 @@ def test_drain_empties_ledger_and_builds_record(home):
     assert rec["matched_pattern"].startswith("gsk_")
     telemetry.assert_redacted(rec)
     assert _CANARY not in json.dumps(rec)
+
+
+def test_denied_call_ships_as_blocked_on_its_own_call(home, monkeypatch):
+    """A pasted key was reported as `observed`, so the console said the denied call was allowed."""
+    from prismor.runtime import runtime
+
+    other = "gsk_" + ("CANARY1" * 8)[:52]
+    (home / "secrets" / "db_password").write_text("pw-" + "Zq8" * 6)
+    _run("secret-guard.sh", {"session_id": "s4", "tool_name": "Bash", "tool_use_id": "toolu_2",
+                             "tool_input": {"command": f"echo {_CANARY} {other}"}})
+    _run("secret-guard.sh", {"session_id": "s4", "tool_name": "Write", "tool_use_id": "toolu_3",
+                             "tool_input": {"file_path": "a", "content": "pw-" + "Zq8" * 6}})
+    sent = []
+    monkeypatch.setattr(runtime, "persist_runtime_findings", lambda *a, **k: None)
+    monkeypatch.setattr(runtime, "_dispatch_telemetry", lambda **k: sent.append(telemetry.build_record(
+        k["findings"][0], k["event"], {"session_id": k["session_id"], "agent": k["agent"]})))
+    runtime._dispatch_cloak_ledger(engine=None, workspace=home, agent="claude", session_id="later", subject=None)
+    assert [(r["rule_id"], r["verdict"], r["tool_use_id"]) for r in sent] == \
+        [("cloak-tool-input", "blocked", c) for c in ("toolu_2", "toolu_2", "toolu_3")]
+    assert not any(r.get("redaction_applied") for r in sent)
+    assert _CANARY not in json.dumps(sent) and other not in json.dumps(sent)
 
 
 def test_used_placeholder_reports_allowed(home):
@@ -125,3 +149,82 @@ def test_malformed_and_unknown_lines_are_dropped(home):
     [rec] = ledger.drain()
     assert rec["name"] == "db_pass"
     assert ledger.to_finding(rec)["mode"] == "enforce"
+
+
+def test_env_guard_deny_is_queryable_and_holds_no_value(home, monkeypatch):
+    from prismor.runtime import query, runtime, store
+    from prismor.runtime.cloaking import installer
+
+    value = "pw-" + "Zq8" * 6
+    (home / "secrets" / "db_password").write_text(value)
+    repo = home / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / "blog.md").write_text(f"title\n\nconnect with {value}\n")
+    (repo / ".env").write_text("OTHER_TOKEN=" + "x9" * 12 + "\n")
+
+    def call(cmd):
+        return {"session_id": "s9", "tool_name": "Bash", "cwd": str(repo), "tool_input": {"command": cmd}}
+
+    # `prismor check` runs the same hook but blocks nothing: nothing recorded.
+    settings = repo / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+        {"type": "command", "command": f"bash {installer._ENV_GUARD}"}]}]}}))
+    assert installer.precheck("Bash", {"command": "cat .env"}, workspace=repo, cwd=str(repo))
+    assert _lines(home) == []
+
+    out = _run("env-guard.sh", call("git add blog.md"))
+    assert '"deny"' in out and "@@SECRET:db_password@@" in out and "'blog.md' line 3" in out
+    assert value not in out
+    assert '"deny"' in _run("env-guard.sh", call("cat .env"))
+    assert [(l["source"], l["action"], l["session_id"]) for l in _lines(home)] == [("env_guard", "blocked", "s9")] * 2
+    assert _lines(home)[0]["name"] == "db_password"
+    assert value not in (home / "cloak_events.jsonl").read_text()
+
+    # No sinks configured: the catches must still reach the local store.
+    runtime._dispatch_cloak_ledger(engine=None, workspace=repo, agent="claude",
+                                   session_id="later", subject=None)
+    db = store.initialize_database(repo)
+    rows = query.run_query("SELECT session_id, evidence FROM findings", db, workspace=repo)
+    text = json.dumps(rows, default=str)
+    assert len(rows) == 2 and "s9" in text
+    assert "publish gate" in text and "db_password" in text and "OTHER_TOKEN" in text
+    for f in Path(db).parent.glob(Path(db).name + "*"):
+        assert value.encode() not in f.read_bytes()
+    assert "x9" * 12 not in text
+
+
+def test_push_deny_names_entry_file_and_line(home):
+    from prismor.runtime.cloaking import publish_gate
+
+    value = "pw-" + "Zq8" * 6
+    (home / "secrets" / "db_password").write_text(value)
+    repo = home / "repo"
+    (repo / "posts").mkdir(parents=True)
+
+    def git(*a):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=repo,
+                       check=True, capture_output=True)
+    git("init", "-q")
+    (repo / "posts" / "a.md").write_text(f"one\n{value}\n")
+    git("add", "-A")
+    git("commit", "-qm", "post")
+    reason = publish_gate.check("git push origin main", str(repo), {value})
+    assert "@@SECRET:db_password@@ (in 'posts/a.md' line 2)" in reason and value not in reason
+
+
+def test_publish_gate_follows_cd_to_the_build_context(tmp_path):
+    from prismor.runtime.cloaking import publish_gate
+    value = "tok_" + "Hv72" * 8
+    (tmp_path / "dump.csv").write_text(f"key={value}\n")   # in the session cwd, not the build
+    rig = tmp_path / "rig"
+    rig.mkdir()
+    (rig / "Dockerfile").write_text("FROM scratch\nCOPY . /app\n")
+    assert publish_gate.check("docker build .", str(tmp_path), {value})
+    assert publish_gate.check("cd rig && docker build .", str(tmp_path), {value}) is None
+    assert publish_gate.check("cd rig && cd - && docker build .", str(tmp_path), {value})
+    assert publish_gate.check("(cd rig) && docker build .", str(tmp_path), {value})
+    for cmd in ('cd "$PWD" && docker build .', "cd -P . && docker build .",
+                "cd -- rig && docker build .", "cd nope; docker build ."):
+        assert publish_gate.check(cmd, str(tmp_path), {value}), cmd

@@ -27,7 +27,7 @@ def _fail(exc, payload, agent):
     event = str(payload.get("hook_event_name") or payload.get("hookEventName") or "")
     msg = (
         f"prismor dogfood hook: the working tree at {ROOT} is broken ({exc!r}), so this "
-        "session is not being screened by it. Fix it, or relaunch with PRISMOR_DOGFOOD=0."
+        "session is not being screened by it. Fix it, or relaunch without PRISMOR_DOGFOOD=1."
     )
     print(msg, file=sys.stderr)
     low = event.lower()
@@ -60,9 +60,9 @@ def run():
     sys.stdin = io.StringIO(data)
     sys.path.insert(0, ROOT)
     try:
-        if os.environ.get("PRISMOR_HOOKD") == "1":  # opt-in warm server (prismor/runtime/hookd.py)
-            from prismor.runtime.hookd import run_client
-            code = run_client()
+        from prismor.runtime import hookd
+        if hookd.enabled():  # warm server (prismor/runtime/hookd.py); PRISMOR_HOOKD=0 turns it off
+            code = hookd.run_client()
             if code is not None:
                 return code
         from prismor.runtime.immunity_cli import main

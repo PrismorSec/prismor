@@ -2,7 +2,7 @@
 
 Workspace ONE UEM installs the same packages as [Jamf](deploy-jamf.md) and
 [Intune](deploy-intune.md): a [system install](system-install.md) that screens
-every user's Claude Code, Codex, Cursor and Gemini CLI, with its own Python
+every user's Claude Code, Codex, Grok Build (Cursor) and Gemini CLI, with its own Python
 bundled. Build the packages as those pages describe, or take
 `prismor-<version>-macos.pkg` and `prismor-<version>-windows.zip` from the
 GitHub Release (each has a `.sha256` file).

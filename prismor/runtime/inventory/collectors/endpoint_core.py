@@ -19,7 +19,6 @@ from prismor.runtime.inventory.schema import (
 )
 
 SURFACE = "endpoint.core"
-REQUIRES = {"os": ["windows", "darwin", "linux"], "auth": None, "extras": []}
 
 _RC_FILES = (".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile")
 

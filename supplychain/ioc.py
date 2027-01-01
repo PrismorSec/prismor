@@ -389,12 +389,6 @@ def check_script(script_content: str) -> List[Tuple[str, str]]:
     return hits
 
 
-def is_c2_domain(domain: str) -> bool:
-    """Return True if the domain matches known C2 infrastructure."""
-    d = domain.lower().strip().lstrip("*.")
-    return any(d == c2 or d.endswith("." + c2) for c2 in C2_DOMAINS)
-
-
 # ── Internal helpers ──────────────────────────────────────────────────────────
 
 def _in_range(version: str, min_v: str, max_v: str) -> bool:

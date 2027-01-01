@@ -148,3 +148,24 @@ class AgentConnectionsRefreshTrigger(PauseRefreshTrigger):
             with self._respond({**STEADY_STATE, "agentConnectionsSig": "0123456789abcdef"}):
                 self.assertTrue(remote_policy.check_and_refresh(interval=0))
         self.fetch.assert_called_once_with(force=True)
+
+
+class ExtendedCaptureRefreshTrigger(PauseRefreshTrigger):
+    """Same wiring check for settings.telemetry.extended_capture: an admin's
+    switch reaches the device without a policy version bump, and a device that
+    already has the answer does not pull again."""
+
+    def test_flipping_the_switch_triggers_a_signed_repull(self):
+        for had, now in ((None, False), (True, False), (False, True), (None, True)):
+            self.fetch.reset_mock()
+            with patch.object(remote_policy, "current_extended_capture", return_value=had):
+                with self._respond({**STEADY_STATE, "extendedCapture": now}):
+                    self.assertTrue(remote_policy.check_and_refresh(interval=0))
+            self.fetch.assert_called_once_with(force=True)
+
+    def test_the_same_answer_is_not_a_change(self):
+        for value in (True, False):
+            with patch.object(remote_policy, "current_extended_capture", return_value=value):
+                with self._respond({**STEADY_STATE, "extendedCapture": value}):
+                    self.assertFalse(remote_policy.check_and_refresh(interval=0))
+        self.fetch.assert_not_called()

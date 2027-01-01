@@ -399,14 +399,22 @@ _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.inte
 _FORMAT_SLOT_RE = re.compile(r'^\{[A-Za-z_][A-Za-z0-9_]*\}$')
 
 
+def _is_unreachable_host(host: str) -> bool:
+    """Loopback, or an RFC 2606 / 6761 documentation name: docs, type stubs
+    and tests use them (`http://abc:xyz@example.com`), nothing real answers."""
+    bare = host.split("@")[-1].lower()
+    bare = bare[1:].split("]")[0] if bare.startswith("[") else bare.split(":")[0]
+    return (bare in _LOOPBACK_HOSTS or bare == "::1" or bool(re.search(
+        r"(^|\.)example\.(com|org|net)$|\.(example|test|invalid|localhost)$", bare)))
+
+
 def _is_synthetic_creds(user: str, secret: str, host: str = "") -> bool:
     low = secret.lower()
-    if low in _PLACEHOLDER_CREDS or user.lower() in ("user", "username", "youruser"):
+    if low in _PLACEHOLDER_CREDS or user.lower() in ("user", "username", "youruser", "anonymous"):
         return True
     if _FORMAT_SLOT_RE.match(secret):
         return True
-    bare = host.split("@")[-1].split(":")[0].strip("[]").lower()
-    if bare in _LOOPBACK_HOSTS:
+    if _is_unreachable_host(host):
         return True
     # ${DB_PASS}, {{password}}, <password>, $PASSWORD, ALL_CAPS_TOKEN
     return bool(_PLACEHOLDER_RE.match(secret))
@@ -418,8 +426,8 @@ def _iter_secrets(text: str) -> Iterable[Tuple[re.Match, str]]:
             yield m, kind
     # Org custom cloak patterns (best-effort; never fail classification).
     try:
-        from prismor.runtime.cloaking.patterns import list_custom_patterns
-        for raw in list_custom_patterns():
+        from prismor.runtime.cloaking.patterns import list_custom_patterns, list_org_patterns
+        for raw in list_custom_patterns() + list_org_patterns():
             try:
                 for m in re.compile(raw).finditer(text):
                     yield m, "custom"
@@ -625,7 +633,7 @@ def _all_print_only(text: str, spans) -> bool:
 
 
 def _split_segments(command: str) -> List[str]:
-    """Split on `;` `&&` `||` `|` and newlines, except where the separator
+    """Split on `;` `&&` `||` `|` `&` and newlines, except where the separator
     sits in a quoted argument that is only printed (`echo '... | curl ...'`,
     a commit message). shell_context decides what is inert, and every command
     on the line must be print-only; anything else still splits, as before.
@@ -635,7 +643,7 @@ def _split_segments(command: str) -> List[str]:
     for s, e in bodies:
         text[s:e] = " " * (e - s)
     text = "".join(text)
-    all_spans = quoted_spans(text)
+    all_spans = quoted_spans(text, guess=True)
     spans = [(s, e) for s, e, payload, closed in all_spans if closed and not payload]
     if spans and not _all_print_only(text, all_spans):
         spans = []
@@ -645,6 +653,9 @@ def _split_segments(command: str) -> List[str]:
     start = 0
     for m in _SHELL_SEP_RE.finditer(command):
         pos = m.start()
+        # A quoted lone `&` is a query string, not a background job.
+        if m.group() == "&" and any(s < pos < e for s, e, _payload, closed in all_spans if closed):
+            continue
         span = next(((s, e) for s, e in spans if s < pos < e), None)
         if span is not None and not any(s <= pos < e for s, e in bodies):
             if span not in inert:
@@ -1003,6 +1014,10 @@ class DataBoundaryPolicy:
             pol.errors.append("bulk_threshold must be an integer")
         pol.self_identity = [str(s).strip().lower() for s in (raw.get("self_identity") or []) if str(s).strip()]
         pol.unknown_cli = _norm_action(raw.get("unknown_cli"), "observe")
+        # A key handed to a subagent is blocked unless the policy says otherwise.
+        # Set here, not only in the shipped yaml: a block that sets `enabled`
+        # replaces that one, and the console always writes `enabled`.
+        pol.handoffs = {"secret": "block"}
         ho = raw.get("handoffs")
         if isinstance(ho, dict):
             for key, val in ho.items():

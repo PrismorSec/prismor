@@ -6,7 +6,6 @@ environment / header maps contribute names only.
 """
 from __future__ import annotations
 
-import json
 import re
 import shlex
 import xml.etree.ElementTree as ET
@@ -111,18 +110,24 @@ def _env_names(cfg: Dict[str, Any]) -> List[str]:
 
 def servers_from_mapping(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Pull server entries out of an MCP JSON object. Values of env/headers are dropped."""
-    block = data.get("mcpServers") or data.get("mcp_servers") or data.get("servers") or {}
-    if not isinstance(block, dict):
-        return []
+    blocks = [data[k] for k in ("mcpServers", "mcp_servers", "servers") if isinstance(data.get(k), dict)]
+    # Claude Code's default (local) scope: ~/.claude.json keeps each project's
+    # servers under projects.<path>.mcpServers (code.claude.com/docs/en/mcp;
+    # Snyk agent-scan reads the same block). `claude mcp add` writes there.
+    projects = data.get("projects")
+    if isinstance(projects, dict):
+        blocks += [proj["mcpServers"] for proj in projects.values()
+                   if isinstance(proj, dict) and isinstance(proj.get("mcpServers"), dict)]
     out: List[Dict[str, Any]] = []
-    for name, cfg in block.items():
+    for name, cfg in (item for block in blocks for item in block.items()):
         if not isinstance(cfg, dict):
             continue
-        raw_command = cfg.get("command")
+        raw_command, args = cfg.get("command"), cfg.get("args")
+        args = [str(a) for a in args] if isinstance(args, list) else []
         if isinstance(raw_command, str):
-            command = [raw_command] + [str(a) for a in cfg.get("args") or []]
+            command = [raw_command] + args
         elif isinstance(raw_command, list):
-            command = [str(a) for a in raw_command] + [str(a) for a in cfg.get("args") or []]
+            command = [str(a) for a in raw_command] + args
         else:
             command = []
         url = ""
@@ -151,18 +156,25 @@ def read_mcp_file(path: Path) -> List[Dict[str, Any]]:
     """
     if path.stat().st_size > 8 * 1024 * 1024:
         raise ValueError("too_large")
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
     suffix = path.suffix.lower()
     if suffix == ".xml":
         servers = parse_jetbrains_mcp_xml(text)
     else:
         # Codex keeps [mcp_servers.*] in config.toml; opencode writes JSONC.
         # TOMLDecodeError is a ValueError, so the caller's diagnostic still fires.
-        from prismor.runtime.scanner import loads_jsonc, tomllib
-        data = tomllib.loads(text) if suffix == ".toml" else loads_jsonc(text) if suffix == ".jsonc" else json.loads(text)
+        from prismor.runtime.scanner import is_t3_settings, loads_jsonc, t3_mcp_servers, tomllib
+        try:
+            data = tomllib.loads(text) if suffix == ".toml" else loads_jsonc(text)
+        except RecursionError:  # nested too deep; not a ValueError, so it would end the scan
+            raise ValueError("too_deep") from None
         if not isinstance(data, dict):
             raise ValueError("not_object")
-        servers = servers_from_mapping(data)
+        if is_t3_settings(path):
+            servers = [s for name, _, cfg in t3_mcp_servers(data)
+                       for s in servers_from_mapping({"mcpServers": {name: cfg}})]
+        else:
+            servers = servers_from_mapping(data)
     secret = file_has_provider_secret(text)
     for server in servers:
         server["secret_in_config"] = secret
@@ -182,6 +194,7 @@ def mcp_records(
     os_name: str = "",
 ) -> Iterable[InventoryRecord]:
     from prismor.runtime.discover import _is_workspace_scoped
+    from prismor.runtime.mcp_gateway import is_gateway_command
 
     for server in servers:
         command = [str(a) for a in server.get("command") or []]
@@ -208,8 +221,7 @@ def mcp_records(
             attrs["pinned"] = pinned
         if wsl_distro:
             attrs["wsl_distro"] = wsl_distro
-        joined = " ".join(redacted_cmd).lower()
-        if "prismor" in joined and "mcp-gateway" in joined:
+        if is_gateway_command(command):
             attrs["is_gateway"] = True
         yield InventoryRecord(
             kind="mcp_server",

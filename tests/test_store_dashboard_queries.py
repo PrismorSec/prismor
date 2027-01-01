@@ -115,6 +115,14 @@ class TestDashboardQueries(unittest.TestCase):
         self.assertIn("shell: rm -rf /", actions)
         self.assertNotIn("shell: ls -la", actions)
 
+    def test_events_page_rule_filter_and_rule_list(self):
+        blocked = get_events_page(verdict="blocked")
+        rule_id = blocked["items"][0]["policy"]["ruleId"]
+        self.assertTrue(rule_id)
+        self.assertEqual(blocked["rules"], [{"id": rule_id, "count": 1}])
+        self.assertEqual(get_events_page(verdict="blocked", rule=rule_id)["total"], 1)
+        self.assertEqual(get_events_page(verdict="blocked", rule="no-such-rule")["total"], 0)
+
     def test_events_page_infers_scoped_agent_blocks(self):
         session_id = "scoped-session"
         save_scoped_rules(
@@ -284,8 +292,8 @@ class TestDashboardQueries(unittest.TestCase):
         write_policy_layer("global", 'version: "1.0"\nsettings:\n  default_mode: observe\n')
         write_policy_layer("project", 'version: "1.0"\nsettings:\n  default_mode: enforce\n', self.workspace)
 
-        with patch("prismor.runtime.store.get_enrollment", return_value={"org_id": "org_123", "device_id": "dev_123"}), \
-             patch("prismor.runtime.store._enterprise_remote_cache", return_value='version: "1.0"\nsettings:\n  default_mode: enforce\n'):
+        org = {"exists": True, "yaml": 'version: "1.0"\nsettings:\n  default_mode: enforce\n'}
+        with patch("prismor.runtime.store._read_org_policy", return_value=org):
             precedence = get_policy_precedence(
                 self.workspace,
                 {"allowed_tools": ["Read"], "deny_tools": ["Bash"], "deny_network": True},
@@ -296,6 +304,131 @@ class TestDashboardQueries(unittest.TestCase):
         self.assertTrue(precedence["chain"][0]["exists"])
         self.assertTrue(precedence["chain"][0]["winning"])
         self.assertEqual(next(item for item in precedence["chain"] if item["scope"] == "enterprise")["mode"], "enforce")
+
+    def test_events_page_keeps_older_agent_and_consistent_totals_across_pages(self):
+        # Regression for #1290: get_events_page() used to slice the global events
+        # table by a page-dependent fetch_limit before filtering by agent, so a
+        # busy agent hid older agents and page 1 vs page 8 reported different totals.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            with patch.dict(os.environ, {"PRISMOR_HOME": str(ws / ".prismor-home")}), \
+                 patch("prismor.runtime.store.list_registered_workspaces", return_value=[ws]):
+                save_session_snapshot(
+                    workspace=ws,
+                    session_id="codex-1",
+                    agent="codex",
+                    source="ingest",
+                    repo_url=None,
+                    events=[{"type": "shell", "command": "echo codex", "ts": "2026-01-01T00:00:00Z"}],
+                    analysis={"summary": {"riskScore": 0, "totalFindings": 0}, "findings": []},
+                )
+                claude_events = [
+                    {
+                        "type": "shell",
+                        "command": f"echo claude-{i}",
+                        "ts": f"2026-01-01T00:{1 + i // 60:02d}:{i % 60:02d}Z",
+                    }
+                    for i in range(301)
+                ]
+                save_session_snapshot(
+                    workspace=ws,
+                    session_id="claude-1",
+                    agent="claude",
+                    source="ingest",
+                    repo_url=None,
+                    events=claude_events,
+                    analysis={"summary": {"riskScore": 0, "totalFindings": 0}, "findings": []},
+                )
+
+                codex_page = get_events_page(agent="codex")
+                self.assertEqual(codex_page["total"], 1)
+                self.assertEqual(codex_page["pages"], 1)
+                self.assertEqual(codex_page["agents"], ["codex"])
+                self.assertEqual(len(codex_page["items"]), 1)
+                self.assertEqual(codex_page["items"][0]["action"], "shell: echo codex")
+
+                page1 = get_events_page(page=1, limit=30)
+                page8 = get_events_page(page=8, limit=30)
+                self.assertEqual(page1["total"], 302)
+                self.assertEqual(page1["pages"], 11)
+                self.assertEqual(page1["agents"], ["claude", "codex"])
+                self.assertEqual(page8["total"], 302)
+                self.assertEqual(page8["pages"], 11)
+                self.assertEqual(page8["agents"], ["claude", "codex"])
+
+    def test_events_page_since_hours_preserves_session_event_index_for_findings(self):
+        old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        recent = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        events = [
+            {"type": "shell", "command": "echo old-0", "ts": old},
+            {"type": "shell", "command": "echo old-1", "ts": old},
+            {"type": "shell", "command": "rm -rf /", "ts": recent},
+        ]
+        analysis = analyze_events(events, repo_root=self.workspace, workspace=self.workspace)
+        save_session_snapshot(
+            workspace=self.workspace,
+            session_id="spanning-window",
+            agent="codex",
+            source="ingest",
+            repo_url=None,
+            events=events,
+            analysis=analysis,
+        )
+
+        recent_page = get_events_page(agent="codex", since_hours=24)
+        self.assertEqual(recent_page["total"], 1)
+        item = recent_page["items"][0]
+        self.assertEqual(item["eventIndex"], 2)
+        self.assertEqual(item["verdict"], "blocked")
+
+    def test_events_page_orders_equal_timestamps_deterministically(self):
+        same_ts = "2026-01-02T00:00:00Z"
+        save_session_snapshot(
+            workspace=self.workspace,
+            session_id="tied-ts-session",
+            agent="cursor",
+            source="ingest",
+            repo_url=None,
+            events=[
+                {"type": "shell", "command": "echo first", "ts": same_ts},
+                {"type": "shell", "command": "echo second", "ts": same_ts},
+                {"type": "shell", "command": "echo third", "ts": same_ts},
+            ],
+            analysis={"summary": {"riskScore": 0, "totalFindings": 0}, "findings": []},
+        )
+        page = get_events_page(agent="cursor")
+        self.assertEqual(
+            [item["action"] for item in page["items"]],
+            ["shell: echo third", "shell: echo second", "shell: echo first"],
+        )
+        for item in page["items"]:
+            self.assertNotIn("_eventId", item)
+            self.assertNotIn("_tsRaw", item)
+
+    def test_events_page_numbers_ids_without_reading_event_rows(self):
+        # Event rows carry the raw hook payload. Numbering whole rows instead of
+        # ids from the covering index took this query from 0.1 s to 18 s on a
+        # 5.5 GB store, past the dashboard's request timeout.
+        from prismor.runtime import store
+        statements = []
+        connect = store._connect_ro
+
+        def traced(path):
+            conn = connect(path)
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        for agent in ("", "claude"):
+            statements.clear()
+            with patch("prismor.runtime.store._connect_ro", side_effect=traced):
+                get_events_page(agent=agent)
+            query = next(q for q in statements if "ROW_NUMBER" in q)
+            conn = connect(store.get_db_path(self.workspace))
+            try:
+                plan = [r["detail"] for r in conn.execute("EXPLAIN QUERY PLAN " + query)]
+            finally:
+                conn.close()
+            self.assertTrue(any("COVERING INDEX idx_events_session_id" in step for step in plan), plan)
 
 
 class TestSupplyChainEventIndex(unittest.TestCase):
@@ -557,6 +690,41 @@ class TestNetworkCalls(unittest.TestCase):
 
     def test_window_excludes_anything_older_than_the_window(self):
         self.assertEqual(get_network_calls(hours=0)["hosts"], [])
+
+def test_hook_input_is_written_only_for_rows_that_keep_it(tmp_path, monkeypatch):
+    """A long session wrote out every row's payload, screenshots included, and
+    then threw all but the newest rows' text away."""
+    import json
+
+    from prismor.runtime import store
+
+    calls = store._TRAIL_FULL + 50
+    events = []
+    for n in range(calls):
+        ts = f"2026-01-01T{n // 60:02d}:{n % 60:02d}:"
+        hook = {"tool_use_id": f"t{n}", "tool_name": "Bash", "tool_input": {"command": f"run {n}"}}
+        shot = {"tool_response": {"data": "iVBORw0KGgo" + "A" * 400, "n": n}}
+        for phase, sec, raw in (("PreToolUse", "00", hook), ("PostToolUse", "01", {**hook, **shot})):
+            events.append({"ts": ts + sec + "+00:00", "type": "shell", "agent_event": phase, "command": f"run {n}",
+                           "metadata": {"tool_name": "Bash", "raw": raw}})
+    save_session_snapshot(
+        workspace=tmp_path, session_id="long", agent="claude", source="hook", repo_url=None, events=events,
+        analysis={"summary": {"riskScore": 0, "totalFindings": 0}, "findings": []})
+
+    written, real = [], store._strip_images
+    monkeypatch.setattr(store, "_strip_images",
+                        lambda text, **kw: (text.startswith("{\n") and written.append(text)) or real(text, **kw))
+    rows = get_session_scoped_detail(tmp_path, "long")["recent_events"]
+
+    assert len(rows) == calls
+    for n, row in zip(range(calls - 1, -1, -1), rows[:store._TRAIL_FULL]):  # newest first
+        before, after = json.loads(row["hookInput"]), json.loads(row["postHookInput"])
+        assert before["tool_use_id"] == after["tool_use_id"] == f"t{n}"
+        assert "tool_response" not in before
+        assert after["tool_response"] == {"data": "[image: png, 1 KB]", "n": n}
+    assert not any("hookInput" in r or "postHookInput" in r for r in rows[store._TRAIL_FULL:])
+    assert len(written) == 2 * store._TRAIL_FULL
+
 
 if __name__ == "__main__":
     unittest.main()

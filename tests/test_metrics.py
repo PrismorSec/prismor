@@ -54,14 +54,14 @@ def samples(text: str, name: str):
 
 def test_a_name_gets_exactly_one_type_line(reg):
     reg.set_gauge("prismor_blocked_total", 7)
-    reg.inc_counter("prismor_blocked_total", 1, labels={"rule": "secret_leak"})
+    reg.set_counter("prismor_blocked_total", 1, labels={"rule": "secret_leak"})
     out = reg.generate_prometheus_text()
     assert len(type_lines(out, "prismor_blocked_total")) == 1
     assert families(out)["prismor_blocked_total"] == "gauge"
 
 
 def test_conflicting_registration_is_dropped_not_merged(reg):
-    reg.inc_counter("m", 3)
+    reg.set_counter("m", 3)
     reg.set_gauge("m", 99)
     out = reg.generate_prometheus_text()
     assert families(out)["m"] == "counter"
@@ -80,9 +80,8 @@ def test_type_line_immediately_precedes_its_family(reg):
 
 # ── values & formatting ─────────────────────────────────────────────────────
 
-def test_counter_accumulates_and_gauge_replaces(reg):
-    reg.inc_counter("c", 1.0, labels={"s": "ok"})
-    reg.inc_counter("c", 2.0, labels={"s": "ok"})
+def test_counter_and_gauge_values(reg):
+    reg.set_counter("c", 3.0, labels={"s": "ok"})
     reg.set_gauge("g", 5)
     reg.set_gauge("g", 8)
     out = reg.generate_prometheus_text()
@@ -109,7 +108,7 @@ def test_label_values_are_escaped(reg):
 def test_reset_drops_series_and_frees_the_name(reg):
     reg.set_gauge("x", 1)
     reg.reset()
-    reg.inc_counter("x", 4)
+    reg.set_counter("x", 4)
     out = reg.generate_prometheus_text()
     assert families(out)["x"] == "counter"
 

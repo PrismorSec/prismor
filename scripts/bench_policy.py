@@ -57,6 +57,8 @@ def _event(kind: str, value: Any) -> Dict[str, Any]:
         return {"type": "network", "url": value, "agent_event": "PreToolUse"}
     if kind == "prompt":
         return {"type": "prompt", "prompt": value, "agent_event": "UserPromptSubmit"}
+    if kind == "read_result":  # text the agent has just read from a file
+        return {"type": "file_read", "path": "README.md", "agent_event": "PostToolUse", "response": value}
     if kind == "mcp":
         # A local stdio MCP pre-call, shaped as hooks._classify_mcp_event does.
         s, t = value["server"], value["tool"]
