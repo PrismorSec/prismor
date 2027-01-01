@@ -132,6 +132,12 @@ Telemetry flows only for **org-managed** workspaces (`workspace_scope.py`).
 Personal repos emit nothing — but the local security floor still applies to them;
 "personal" removes org visibility and the org overlay, never protection.
 
+One exception: a session that works in both an org repo and a personal folder
+sends one marker, so the console can label it **Partial** instead of showing
+the uploaded part as the whole. The marker carries the session id, the agent
+and the time it was sent. It does not name the folder or say why or how much
+was left out. A session that stays in personal folders sends no marker.
+
 Scope is decided by the git remote matching an org-claimed pattern
 (`settings.managed_repo_patterns`). That is a developer-privacy convenience,
 not a security boundary: a developer can rewrite or drop `origin` so a repo no

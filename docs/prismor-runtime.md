@@ -143,6 +143,13 @@ and `action: step_up` on the rule to require approval. `npm pack`, help and
 explicit dry runs stay quiet. In `npm publish --dry-run && npm publish`, the
 second command requires approval. The rule reads options from the command line.
 
+### Approval before publishing a Ruby gem
+
+`gem-push` warns on explicit `gem push` commands, including pushes to a custom host.
+Set `mode: enforce` and `action: step_up` to require approval. Building a gem or
+showing help stays quiet. In `gem push --help && gem push pkg/example.gem`, only
+the second command triggers the rule.
+
 ### Custom guardrails for MCP tools
 
 Say you want a human to sign off before the agent merges a PR through the GitHub MCP, and you want the production database MCP off-limits entirely. Write a rule with the `mcp` event type and Prismor gates the call before it runs:
@@ -315,6 +322,7 @@ settings:
     deny: ["*opus*"]                       # deny wins over allow
   spend_budgets:
     - {scope: session, usd: 5}                               # each session
+    - {scope: agent, usd: 5, period: hourly}                 # last 60 minutes
     - {scope: agent, usd: 50, period: daily}                 # each agent
     - {scope: agent, usd: 10, period: daily, match: ci-bot}  # one agent
     - {scope: user, usd: 200, period: monthly}               # each user
@@ -335,10 +343,12 @@ Model globs match the model id as sent and its normalized name
 `claude-sonnet-*`).
 
 A budget is per seat, not a shared pool: `scope: user` gives every user their
-own cap. `period` is `daily`, `weekly` (from Monday) or `monthly` (the default).
-Periods reset at 00:00 UTC. A session budget covers the whole session. `usd: 0`
-blocks every call. When several budgets apply, the one closest to its cap is
-reported.
+own cap. With `period: hourly`, each charge counts for 60 minutes. For example,
+a charge at 10:55 UTC still counts at 11:00 and drops out at 11:55.
+`daily`, `weekly` (from Monday) and `monthly` (the default) reset at 00:00 UTC
+on their calendar boundaries. A session budget covers the whole session.
+`usd: 0` blocks every call. When several budgets apply, the one closest to
+its cap is reported.
 
 | Scope | Counts the spend of |
 | --- | --- |
@@ -368,6 +378,13 @@ Where each check runs:
   the turn itself. Hooks do not see the model on each call, so the model check
   uses the model that the session's last turn used.
 
+  Only Claude Code turns are recorded as they end. For Codex, Copilot, Gemini,
+  OpenCode and Antigravity, Prismor reads usage from the agent's own files,
+  mainly when you open the dashboard or run `prismor tokens`. Each charge keeps
+  its original time, so an hourly budget never counts one that is read more than
+  60 minutes late. Daily and longer budgets count it once it is read, if their
+  period has not ended. For an hourly cap on these agents, use the LLM proxy.
+
 ```bash
 prismor spend status
 prismor spend status --workspace /path/to/project --agent ci-bot --json
@@ -378,6 +395,11 @@ dashboard Logs page shows spend today and this month, each budget's use, and
 per model the requests, tokens, cost and median latency (proxy calls only).
 An invalid `models` or `spend_budgets` value is dropped. It then reports
 `spend-budget-unavailable` and does not pass calls without a check.
+
+Version 1.96.0 and earlier do not know `period: hourly`. They drop the whole
+`spend_budgets` list, so the other budgets stop working too: enforce mode
+refuses every checked call, and observe mode applies no cap. Upgrade every
+device before you add an hourly budget to an organization policy.
 
 ## Allowed MCP servers
 

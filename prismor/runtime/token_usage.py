@@ -295,6 +295,9 @@ def _spool_usage(session_id: str, agent: str, row: Dict[str, Any], reasoning: in
             # turn surfaced in the console as a second, unnamed agent (#543).
             "agent_name": agent_name or None,
             "session_id": session_id,
+            # The end user of an app that serves many. With full capture off a
+            # clean call sends no other record, so this is what names them.
+            **({"subject": {"user_id": row["subject"], "source": "explicit"}} if row.get("subject") else {}),
             "provider": provider,
             "model": row["model"],
             "tool_name": f"llm__{provider}__{row['model'] or 'unknown'}",

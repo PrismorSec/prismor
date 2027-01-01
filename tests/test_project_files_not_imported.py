@@ -78,7 +78,7 @@ def test_env_guard_without_planted_files(project):
 
 def _own_starts(monkeypatch, tmp_path):
     """The argv of each Python that Prismor starts from inside a hook."""
-    from prismor.runtime import discover, pricing
+    from prismor.runtime import discover, extensions, pricing
     from prismor.runtime.enterprise import identity
     seen = []
     monkeypatch.setattr(subprocess, "Popen", lambda argv, **k: seen.append(argv))
@@ -88,12 +88,15 @@ def _own_starts(monkeypatch, tmp_path):
     monkeypatch.setattr(identity, "is_enrolled", lambda: True)
     monkeypatch.setattr(discover, "_stamp_report", lambda: None)
     discover.maybe_report_background(tmp_path, force=True)
+    monkeypatch.setattr(identity, "load_identity", lambda: {"device_key": "k"})
+    monkeypatch.setattr(identity, "revoked_info", lambda: None)
+    extensions._report_detached(tmp_path)
     return seen
 
 
 def test_background_starts_are_isolated(monkeypatch, tmp_path):
     starts = _own_starts(monkeypatch, tmp_path)
-    assert len(starts) == 2
+    assert len(starts) == 3
     assert all(argv[:2] == [sys.executable, "-I"] for argv in starts), starts
 
 

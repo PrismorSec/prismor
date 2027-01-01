@@ -48,6 +48,8 @@ the number the new subagent would get.
 Numbers are counted per parent, per session. For an SDK subagent, the session
 is the main agent's: frameworks often give each agent run its own session id,
 and Prismor counts a subagent under the main agent's call that launched it.
+In Claude Code and Codex, a launch made by a subagent counts against the main
+agent too, so there the cap holds for the whole tree.
 
 Launches that run in parallel (Claude Code often starts several subagents
 at once) each reserve their own number, so a cap holds for them too.

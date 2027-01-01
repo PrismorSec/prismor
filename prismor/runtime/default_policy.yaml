@@ -341,7 +341,7 @@ settings:
                              # pre-selects the CLI already installed.
     cli_path: ""             # override path to the claude/codex CLI; "" auto-discovers
     model: ""                # litellm model id for the LLM layer when no claude CLI
-                             # (or mode: api), e.g. gpt-4o-mini, ollama/llama3,
+                             # (or mode: api), e.g. gpt-6-luna, ollama/llama3,
                              # gemini/gemini-flash-latest. "" -> $PRISMOR_SEMANTIC_MODEL,
                              # else picked from whichever provider key is set.
                              # Keep it small: this runs per uncertain event.
@@ -2094,6 +2094,36 @@ rules:
       - '^[^\s;&|<>]*(?:\.prismor/audit\b|telemetry_chain\.json\b)[^\s;&|<>]*$'
     action: block
 
+  # ── HIGH: Agent mailbox and swarm board tampering ─────────────────
+  # Claude Code agent teams keep mail and tasks as plain files, and agy /swarm
+  # keeps its board and member list the same way. The harness writes them
+  # itself; a tool call that does skips every message hook.
+  - id: agent-mailbox-tampering
+    severity: HIGH
+    category: security_bypass
+    title: Blocks writes to agent team mailboxes and swarm boards
+    event_types: [file_write]
+    fields: [path]
+    patterns:
+      # The harness's own files only: a repo's .claude/tasks/plan.md is not one.
+      - '(^|/)\.claude/teams/[^/]+/(config\.json|inboxes/[^/]+\.json)$'
+      - '(^|/)\.claude/tasks/[^/]+/[^/]+\.json$'
+      - '(^|/)\.system_generated/(swarm/(members\.json|board\.jsonl)|messages/[^/]+\.json)$'
+    action: block
+
+  # ponytail: redirects and the common write commands only; a write from inside
+  # an interpreter (`python -c`) is not caught.
+  - id: agent-mailbox-tampering-shell
+    severity: HIGH
+    category: security_bypass
+    title: Blocks shell writes to agent team mailboxes and swarm boards
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - '(?:>{1,2}\|?[ \t]*|\b(?:tee|rm|mv|truncate)\b[^\n;&|<>]*?[ \t]|\bsed\b[^\n;&|<>]*?\s-i[^\n;&|<>]*?[ \t])["'']?[^\s;&|<>"'']*(?:\.claude/teams/[^\s;&|<>"'']*(?:config\.json|inboxes)|\.claude/tasks/[^\s;&|<>"'']*\.json|\.system_generated/(?:swarm/(?:members\.json|board\.jsonl)|messages/))'
+      - '\b(?:cp|ln|install|rsync)\b[^\n;&|<>]*?[ \t]["'']?[^\s;&|<>"'']*(?:\.claude/teams/[^\s;&|<>"'']*(?:config\.json|inboxes)|\.claude/tasks/[^\s;&|<>"'']*\.json|\.system_generated/(?:swarm/(?:members\.json|board\.jsonl)|messages/))[^\s;&|<>"'']*["'']?[ \t]*(?=$|[;&|\n)])'
+    action: block
+
   # ── HIGH: Agent instruction-file tampering ────────────────────────
   # Rewriting CLAUDE.md / .cursorrules / AGENTS.md silently redirects
   # every future session. Lower severity than hook-config tampering
@@ -3013,7 +3043,11 @@ rules:
     event_types: [shell]
     fields: [command]
     patterns:
-      - '(?:^|[\n;&|(`]|\$\()[ \t]*(?:(?:sudo|doas|env|time|nice|exec|command)[ \t]+(?:-\S+[ \t]+)*|\w+=\S+[ \t]+)*(?:[^\s;&|]*/)?git(?:[ \t]+(?:--no-pager|-[Cc][ \t]+(?:[^\s;&|''"]+|''[^''\n]*''|"[^"\n]*")))*[ \t]+reset(?:[ \t]+[^\s;&|]+)*?[ \t]+--hard(?=\s|$|[;&|)])'
+      # Any git global option may precede reset (--git-dir=, --work-tree=, -P),
+      # and git takes any unique prefix of a long option, so `--h`, `--ha` and
+      # `--har` are all --hard. `\w` after the dashes keeps `--x` from splitting
+      # two ways, which made a miss on many long options exponential.
+      - '(?:^|[\n;&|(`]|\$\()[ \t]*(?:(?:sudo|doas|env|time|nice|exec|command)[ \t]+(?:-\S+[ \t]+)*|\w+=\S+[ \t]+)*(?:(?:bash|sh|zsh)[ \t]+-[a-z]*c[ \t]+[''"])?(?:[^\s;&|]*/)?git(?:[ \t]+(?!-(?:h|v|-(?:help|version))\b)-{1,2}\w[\w.-]*(?:=\S*|[ \t]+(?:[^\s;&|''"-][^\s;&|''"]*|''[^''\n]*''|"[^"\n]*"))?)*[ \t]+reset(?:[ \t]+[^\s;&|]+)*?[ \t]+--h(?:a(?:rd?)?)?(?=\s|$|[;&|)''"])'
     guidance: "check `git status` and `git stash` first; --hard throws away uncommitted changes."
     action: warn
 
@@ -3164,6 +3198,35 @@ rules:
     guidance: "preview the release with npm publish --dry-run and confirm the package, version and registry."
     action: modify
     transform: safe_npm_publish
+
+  - id: gem-push
+    severity: HIGH
+    category: change_control
+    title: Publishes a Ruby gem
+    event_types: [shell]
+    fields: [command]
+    patterns:
+      - |-
+        (?x-i:
+          \A(?=.*\bgem\b)
+          # Find the invocation without treating quoted examples or comments as commands.
+          (?:[ \t]*(?:sh|bash|zsh)[ \t]+-[a-z]*c[ \t]+(?:'(?=[^']*'\s*\Z)|"(?=[^"]*"\s*\Z)))?
+          (?:(?:[^\n;&|('"`\\#]|\\.|(?<=[^\s;&|()])\#|'[^']*'|"(?:[^"\\]|\\.)*")*
+             (?:[\n;&|(`]|(?<![^\s;&|()])\#[^\n]*\n))*[ \t]*
+          (?:(?:sudo|env|exec|command|\w+=[^\s;&|]+)[ \t]+)*
+          (?:(?:sh|bash|zsh)[ \t]+-[a-z]*c[ \t]+['"])?
+          (?:[^\s;&|'"]*/)?gem[ \t]+push
+          # Help applies only to this command, even when it follows the gem filename.
+          (?!(?:[^\n;&|()'"\\#]|(?<=[<>])&|(?<=[^\s;&|()])\#|\\[^\n]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*")*
+             [ \t](?P<gem_quote>['"]?)(?:--help|-[qV]*h[qVh]*)(?P=gem_quote)(?=[\s;&|()<>]|$|['"](?:$|[ \t;&|)])))
+          # Options such as --host take a value. Require a separate gem argument.
+          (?:[ \t]+(?:(?:--(?:host|key|otp|platform|ruby-abi|attestation|config-file|http-proxy)(?:=|[ \t]+)|-[kp][ \t]*)
+              (?:[^\s;&|()<>'"]+|'[^'\n]*'|"[^"\n]*")|
+              --(?:quiet|silent|verbose|no-verbose|debug|backtrace|norc|no-http-proxy)|-[qV]+))*
+          [ \t]+(?:--[ \t]+)?['"]?(?=[^-\s;&|()<>'"#])
+        )
+    guidance: "confirm the destination and gem version before publishing."
+    action: warn
 
   - id: terraform-state-change
     severity: HIGH

@@ -115,6 +115,18 @@ def _one_folder(after: List[str]) -> bool:
                                                         and words[1] in _POLICY_ONE_FOLDER))
 
 
+def _is_gh_repo(tokens: List[str], i: int) -> bool:
+    """``tokens[i]`` is the ``owner/prismor`` of ``gh pr create -R owner/prismor``:
+    a GitHub address, not a program."""
+    flag, eq, value = tokens[i].partition("=")
+    if eq and flag != "--repo" or not eq and (not i or tokens[i - 1] not in ("-R", "--repo")):
+        return False
+    start = i
+    while start and tokens[start - 1].strip("();<>|&\n"):
+        start -= 1
+    return tokens[start] == "gh" and bool(re.fullmatch(r"(?:[\w-][\w.-]*/){1,2}[\w.-]+", value if eq else flag))
+
+
 def _code_folders(code: str) -> Iterator[Path]:
     """What a program or a nested shell command changes. Only a path written in
     full counts: a relative one may be joined to anything."""
@@ -191,7 +203,7 @@ def _shell_folders(command: str, cwd: Path, session_ws: Path) -> Set[Path]:
             if folder(value) == prismor_home():
                 continue  # already in use; our own messages print it this way
             found.add(UNPLACED)
-        elif _PRISMOR_WORD.search(tok):
+        elif _PRISMOR_WORD.search(tok) and not _is_gh_repo(tokens, i):
             if _one_folder(tokens[i + 1:i + 5]):
                 here = True
             else:
@@ -237,4 +249,6 @@ def window_folder(event: Dict[str, Any], finding: Dict[str, Any], cwd: Any, sess
         found = sorted(folders_changed(event, finding, base, session_ws))
     except (OSError, RuntimeError, ValueError, TypeError):
         return UNPLACED
+    if UNPLACED in found:
+        return UNPLACED  # whatever else it changes, no window can cover this call
     return next((f for f in found if not unlock.is_open(f)), found[0])
