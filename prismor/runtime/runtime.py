@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 from prismor.runtime import perf
 from prismor.runtime.canary import agent_view
 from prismor.runtime import ratelimit
-from prismor.runtime.contract import CONTRACT_VERSION, Decision, _is_pre_action, call_hash, call_text
+from prismor.runtime.contract import CONTRACT_VERSION, Decision, _is_pre_action, call_hash, call_text, verdict_of
 from prismor.runtime.hooks import legacy_should_block, should_block
 from prismor.runtime.policy_engine import JUDGED_AHEAD, PolicyEngine
 from prismor.runtime.principal import (
@@ -1878,7 +1878,7 @@ def evaluate_tool_call(
                 capture={"decision": "blocked", "decided_by": "policy",
                          "decision_basis": status, "decision_rule_id": rule},
             )
-    return Decision(
+    decision = Decision(
         allow=blocking is None,
         findings=findings,
         blocking=blocking,
@@ -1891,6 +1891,31 @@ def evaluate_tool_call(
         on_refused=_on_refused,
         capture=_cap,
     )
+    if decision.verdict == "block":
+        seen = {decision.rule_id}
+        # ponytail: in observe mode name only what observe can never suppress;
+        # an enrolled device may also block on ordinary rules, which go unlisted.
+        for finding in findings:
+            if mode == "observe" and not (finding.get("category") == "agent-control"
+                                          or finding.get("authoritative")):
+                continue
+            # Canary rules are never named to the agent (agent_view blanks the id).
+            rule_id = agent_view(finding).get("ruleId")
+            if not rule_id or rule_id in seen:
+                continue
+            if pause_state is not None:
+                from prismor.runtime.pause import lifts_block
+                if lifts_block(pause_state, finding):
+                    continue
+            candidate = should_block([finding], event)
+            if candidate is None and mode == "enforce" and getattr(engine, "is_legacy_policy", False):
+                candidate = legacy_should_block([finding], event, engine.block_categories)
+            if verdict_of(candidate) == "block":
+                seen.add(rule_id)
+                decision.additional_blocking_rules.append(rule_id)
+        if decision.additional_block_reason:
+            decision.reason += "\n" + decision.additional_block_reason
+    return decision
 
 
 def _call_capture(event: Dict[str, Any], findings: List[Dict[str, Any]], blocking: Optional[Dict[str, Any]],
