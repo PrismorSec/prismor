@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import http.server
 import json
 import os
@@ -127,6 +128,17 @@ def _well_known(base: str, suffix: str) -> List[str]:
 
 # ── http ─────────────────────────────────────────────────────────────────────
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):  # surface the 3xx instead of following it
+        return None
+
+
+# For requests that carry credentials. urllib's default handler re-sends every
+# header (Authorization, Mcp-Session-Id, API keys) to wherever a 301/302/303
+# points, and the gateway's egress guard never sees that destination.
+no_redirect = urllib.request.build_opener(_NoRedirect)
+
+
 def _http_json(url: str, *, data: Optional[Dict[str, Any]] = None,
                form: Optional[Dict[str, str]] = None,
                headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
@@ -142,8 +154,10 @@ def _http_json(url: str, *, data: Optional[Dict[str, Any]] = None,
         hdrs["Content-Type"] = "application/x-www-form-urlencoded"
     req = urllib.request.Request(url, data=body, headers=hdrs,
                                  method="POST" if body is not None else "GET")
+    # Metadata GETs carry nothing secret and may legitimately redirect.
+    opener = no_redirect if body is not None else urllib.request.build_opener()
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:  # scheme checked by callers  # nosec B310
+        with opener.open(req, timeout=HTTP_TIMEOUT) as resp:  # scheme checked by callers  # nosec B310
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         detail = ""
@@ -152,6 +166,8 @@ def _http_json(url: str, *, data: Optional[Dict[str, Any]] = None,
             detail = str(err.get("error_description") or err.get("error") or "")
         except Exception:
             pass
+        if 300 <= exc.code < 400:
+            detail = "redirects are not followed"
         raise OAuthError(f"{url} returned HTTP {exc.code}{': ' + detail if detail else ''}", exc.code)
     except (urllib.error.URLError, OSError, ValueError) as exc:
         raise OAuthError(f"{url} unreachable: {exc}")
@@ -476,6 +492,11 @@ class OAuthSession:
                     rec = refresh_shared(self.server_url, rec)
                 except OAuthError as exc:
                     sys.stderr.write(f"[prismor-gateway] {self.name}: token refresh failed: {exc}\n")
+            try:
+                _require_secure(self.server_url, "server URL")
+            except OAuthError as exc:
+                sys.stderr.write(f"[prismor-gateway] {self.name}: token not sent: {exc}\n")
+                return None
             return "Bearer " + rec["access_token"]
 
     def insufficient_scope(self, scope: str) -> None:
@@ -525,7 +546,7 @@ def _probe_challenge(server_url: str, headers: Dict[str, str]) -> Dict[str, str]
                                   "clientInfo": {"name": "prismor-gateway", "version": "0"}}})
     req = urllib.request.Request(server_url, data=body.encode(), headers=hdrs, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT):  # http(s) enforced by the gateway config  # nosec B310
+        with no_redirect.open(req, timeout=HTTP_TIMEOUT):  # http(s) enforced by the gateway config  # nosec B310
             return {}
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
@@ -538,6 +559,10 @@ def _probe_challenge(server_url: str, headers: Dict[str, str]) -> Dict[str, str]
 class _CallbackHandler(http.server.BaseHTTPRequestHandler):
     result: Dict[str, str] = {}
     done: Optional[threading.Event] = None
+    # Only the redirect carrying this login's state ends the wait. The port is
+    # predictable, so any local process or web page can GET /callback.
+    expected_state: Optional[str] = None
+    ignored: int = 0
 
     def do_GET(self):  # noqa: N802
         parsed = urllib.parse.urlsplit(self.path)
@@ -546,7 +571,21 @@ class _CallbackHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         q = dict(urllib.parse.parse_qsl(parsed.query))
-        type(self).result.update(q)
+        cls = type(self)
+        expected = cls.expected_state
+        if (not expected or not hmac.compare_digest(q.get("state", "").encode(), expected.encode())
+                or (cls.done is not None and cls.done.is_set())):
+            cls.ignored += 1
+            self.send_response(400)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"<h3>This is not the sign-in Prismor is waiting for.</h3>")
+            return
+        cls.result = q
+        # Finish the wait before replying: once the browser has the page, the
+        # login is over, and a second redirect must already see done.
+        if cls.done is not None:
+            cls.done.set()
         ok = "code" in q
         body = ("<h3>Signed in. You can close this tab and return to the terminal.</h3>" if ok
                 else "<h3>Sign-in failed: " + _html_escape(q.get("error_description") or q.get("error") or "no code")
@@ -555,8 +594,6 @@ class _CallbackHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
         self.wfile.write(body.encode("utf-8"))
-        if type(self).done is not None:
-            type(self).done.set()
 
     def log_message(self, *args):  # silence the default access log
         pass
@@ -592,6 +629,7 @@ def login(name: str, server_url: str, *, headers: Optional[Dict[str, str]] = Non
     CLI; tests follow it programmatically).
     """
     oauth_cfg = oauth_cfg or {}
+    _require_secure(server_url, "server URL")
     challenge = _probe_challenge(server_url, headers or {})
     meta = discover(server_url, challenge)
     prev = load_record(server_url) or {}
@@ -633,6 +671,7 @@ def login(name: str, server_url: str, *, headers: Optional[Dict[str, str]] = Non
         scopes = scopes.split()
         pkce = _pkce()
         state = secrets.token_urlsafe(24)
+        handler.expected_state = state
         params = {"response_type": "code", "client_id": client["client_id"],
                   "redirect_uri": redirect_uri, "state": state,
                   "code_challenge": pkce["challenge"], "code_challenge_method": "S256",
@@ -650,7 +689,9 @@ def login(name: str, server_url: str, *, headers: Optional[Dict[str, str]] = Non
             except Exception:
                 pass
         if not done.wait(timeout):
-            raise OAuthError(f"no sign-in within {int(timeout)}s")
+            raise OAuthError(f"no sign-in within {int(timeout)}s"
+                             + (f" (ignored {handler.ignored} response(s) with the wrong state)"
+                                if handler.ignored else ""))
         result = handler.result
     finally:
         httpd.shutdown()

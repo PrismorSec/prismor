@@ -29,7 +29,7 @@ new surface) do not bump it.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime
     from prismor.runtime.policy_engine import PolicyEngine
@@ -66,6 +66,14 @@ TYPE_FIELD: Dict[str, str] = {
     "skill_manifest": "content",
     "subagent_spawn": "content",
     "ui_action": "control_label",
+    # Runtime-generated accounting context; supplied metadata cannot trigger it.
+    "rate_limit": "content",
+    "mcp_repeat": "content",
+    "mcp_tools": "content",
+    "spend_budget": "content",
+    "stream_spend_budget": "content",
+    "model_policy": "content",
+    "mcp_allowlist": "content",
 }
 
 EVENT_TYPES: Tuple[str, ...] = tuple(TYPE_FIELD)
@@ -156,6 +164,22 @@ class Decision:
     # and how the subject was established. Absent from the wire form unless
     # asked for, so the contract stays additive.
     explain: Optional[Dict[str, Any]] = None
+    # Set on a ``step_up`` decision: re-runs the same evaluation (optionally
+    # against a fresh ``resource``) so an approval granted minutes later is
+    # checked against current policy and state before the tool runs.
+    # In-process only; never on the wire.
+    recheck: Optional[Callable[..., "Decision"]] = field(default=None, repr=False, compare=False)
+    # Set on a ``step_up`` decision: what this call does (event + resource id,
+    # see ``approvals.call_key``), so its approval is never reused for another
+    # call of the same tool. In-process only; never on the wire.
+    call_key: Optional[str] = field(default=None, repr=False, compare=False)
+    # Called with (status, refusing Decision) when this call loses its
+    # authority after the allow (inflight.py): sends the refusal to the
+    # console like any block. In-process only; never on the wire.
+    on_refused: Optional[Callable[[str, Any], None]] = field(default=None, repr=False, compare=False)
+    # What telemetry said happened to this call (enterprise/capture.py). None
+    # when extended capture is off. In-process only; never on the wire.
+    capture: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
 
     @property
     def verdict(self) -> str:
@@ -318,15 +342,20 @@ SURFACES: Tuple[Surface, ...] = (
     ),
 )
 
-SURFACE_IDS: Tuple[str, ...] = tuple(s.id for s in SURFACES)
-
-
 def surface(surface_id: str) -> Optional[Surface]:
     """Look up a surface by id."""
     return next((s for s in SURFACES if s.id == surface_id), None)
 
 
 # ── validation ───────────────────────────────────────────────────────────────
+
+def unknown_type(etype: Any) -> Optional[str]:
+    """The problem with an event type no rule is written for, or None."""
+    if isinstance(etype, str) and etype in TYPE_FIELD:
+        return None
+    return (f"unknown type {etype!r} (known: {', '.join(EVENT_TYPES)}) — "
+            "type-scoped rules will not match this event")
+
 
 def validate_event(event: Any) -> List[str]:
     """Return human-readable problems with a normalized event; empty == valid.
@@ -344,10 +373,8 @@ def validate_event(event: Any) -> List[str]:
     etype = event.get("type")
     if not etype:
         problems.append("missing 'type'")
-    elif etype not in TYPE_FIELD:
-        problems.append(
-            f"unknown type {etype!r} (known: {', '.join(EVENT_TYPES)}) — "
-            "type-scoped rules will not match this event")
+    elif unknown_type(etype):
+        problems.append(unknown_type(etype))
     elif etype in TEXT_TYPES:
         # Any folded text field satisfies a text-bearing event, because the
         # engine matches them as one blob. Naming the non-preferred one is
@@ -384,36 +411,65 @@ def validate_event(event: Any) -> List[str]:
     return problems
 
 
-def new_event(
-    *,
-    etype: str,
-    value: str,
-    agent: str = "",
-    agent_event: str = "PreToolUse",
-    session_id: str = "",
-    surface_id: str = "",
-    tool_name: str = "",
-    metadata: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """Build a canonical event. Convenience for surfaces and tests.
+def _is_pre_action(agent_event: str) -> bool:
+    """True for an agent hook event that fires before the action it describes."""
+    lower = agent_event.lower()
+    return (
+        lower.startswith("pre")
+        or lower.startswith("before")
+        # OpenCode's plugin hook is `tool.execute.before`.
+        or lower.endswith(".before")
+        or agent_event in {"PreToolUse", "UserPromptSubmit", "PermissionRequest"}
+    )
 
-    Surfaces with real payloads to translate (hooks, the gateway) keep their
-    own normalizers — this is for the ones assembling an event from parts, and
-    for tests that need one event expressed six ways.
-    """
-    from datetime import datetime, timezone
 
-    meta: Dict[str, Any] = dict(metadata or {})
-    if surface_id:
-        meta.setdefault("surface", surface_id)
-    if tool_name:
-        meta.setdefault("tool_name", tool_name)
-    return {
-        "ts": datetime.now(timezone.utc).isoformat(),
-        "session_id": session_id,
-        "agent": agent,
-        "agent_event": agent_event,
-        "type": etype,
-        TYPE_FIELD.get(etype, "command"): value,
-        "metadata": meta,
-    }
+# Project-memory / agent-instruction files auto-loaded by the agent at session
+# start. Their directives are trusted implicitly by the model, so Prismor treats
+# them as an untrusted content source (issue #155). CLAUDE.md/AGENTS.md were the
+# original two; every entry below is an equally auto-loaded instruction surface
+# for *some* agent, so scanning only the first two left the rest unguarded (#153).
+#
+# Two shapes, handled differently by _discover_memory_files:
+#   - bare basenames, looked up directly in each search directory
+#   - globs, expanded relative to a search directory (rule/agent directories
+#     hold many files, and the set is not known ahead of time)
+_MEMORY_BASENAMES: Tuple[str, ...] = (
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "AGENTS.md",
+    "GEMINI.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".clinerules",
+)
+_MEMORY_GLOBS: Tuple[str, ...] = (
+    ".claude/rules/*.md",
+    ".claude/agents/*.md",
+    ".codex/agents/*.toml",
+    ".cursor/rules/*.mdc",
+    ".github/copilot-instructions.md",
+    ".devin/rules/*.md",
+    ".windsurf/rules/*.md",
+    ".roo/rules/*.md",
+    ".augment/rules/*.md",
+)
+
+
+def call_text(event: Dict[str, Any]) -> str:
+    """The one string an exact-call decision is matched against: the command,
+    path or URL, whitespace-normalised."""
+    for key in ("command", "path", "url"):
+        if event.get(key):
+            return " ".join(str(event[key]).split())
+    return ""
+
+
+def call_hash(call: str) -> Optional[str]:
+    """``sha256:<hex>`` of :func:`call_text`: an exact-call exemption pattern
+    the console can pin when it has no call text (full capture off, or a call
+    too long to upload). None for no call. Lives here, stdlib-only, because
+    telemetry computes it on the screening path."""
+    if not call:
+        return None
+    import hashlib
+    return "sha256:" + hashlib.sha256(call.encode("utf-8", "replace")).hexdigest()

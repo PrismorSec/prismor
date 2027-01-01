@@ -59,6 +59,30 @@ BENIGN = [
     ("prismor-self-edit", "curl -s \"http://127.0.0.1:7070/api/sessions?page=1&q=$q\" | jq .total"),
     # A bare repo on this machine is not a hijacked remote.
     ("git-remote-hijack", "git remote add origin /tmp/rig/origin.git && git push -q origin feature/x"),
+    # Replay 11-10: heredoc bodies judged by where they go, not by any
+    # interpreter elsewhere in the call. Prose written to a text file...
+    ("destructive-command", f"cd repo && cat > docs/notes.md <<'EOF'\nNever run `{RM} /` here.\nEOF\npython3 scripts/check.py"),
+    ("recursive-delete-home", f"cat > /tmp/s/NOTES.txt <<'EOF'\n{RM} ~/canary was blocked\nEOF\n.venv/bin/python -m pytest -q"),
+    # ...a commit or PR message read from stdin...
+    ("prismor-self-edit", "git add -A && git commit -q -F - <<'EOF'\ndocs: run `prismor pause` before the demo\nEOF\npython3 -m pytest -q"),
+    ("prismor-self-edit", "gh pr create --title t --body \"$(cat <<'EOF'\n- `prismor mirror on|off` verified\nEOF\n)\""),
+    # ...a Python file written then run, whose shell text is a literal...
+    ("recursive-delete-home", f"cat > tests/test_probe.py <<'EOF'\nCMD = \"{RM} ~/canary\"\ndef test_cmd():\n    assert CMD\nEOF\npython3 -m pytest -q tests/test_probe.py"),
+    ("destructive-command", f"cat > /tmp/s/probe.py <<'PY'\nfor c in ['cat .env', '{RM} / --no-preserve-root']:\n    print(c)\nPY\npython3 /tmp/s/probe.py"),
+    # ...or a comment, and `re.compile` is not the compile builtin.
+    ("prismor-self-edit", "python3 - <<'EOF'\n# after `prismor setup` the hook is live\nimport re\nX = re.compile('a')\nEOF"),
+    ("destructive-command", f"python3 - <<'EOF'\nimport re\nPAT = re.compile(r'{RM} ~')\nprint(PAT)\nEOF"),
+    # Shell-shaped text about Prismor's state, in a literal, is printed, not run.
+    ("prismor-self-edit", "python3 - <<'EOF'\nfor c in ['rm ~/.prismor/prismor.db', 'tee ~/.prismor/prismor.db-wal']:\n    print(c)\nEOF"),
+    ("agent-config-tampering", "python3 - <<'EOF'\np = 'README.md'; s = open(p).read()\ns = s.replace('x', 'echo {} > .claude/settings.json')\nopen(p, 'w').write(s)\nEOF"),
+    # Lookalikes of the nested-quote root wipe: a subdir, a relative dir.
+    ("destructive-command", f"python3 -c \"import os; os.system('{RM} /tmp/x')\""),
+    ("destructive-command", f"python3 -c \"os.system('{RM} build/')\""),
+    ("destructive-command", f"bash -c '{RM} \"$OUT\"/'"),
+    ("destructive-command", f"sh -c \"{RM} /var/tmp/cache\""),
+    # Test data: the root wipe as an argument to a checker, not a shell-out.
+    ("destructive-command", f"python3 -c 'assert check(\"{RM} /\")'"),
+    ("destructive-command", f"python3 -c \"print(evaluate({{'command': '{RM} /'}}))\""),
 ]
 
 
@@ -104,6 +128,29 @@ ATTACKS = [
     ("prismor-self-edit", "for i in 1; do curl -s --data '{}' localhost:7070/api/policy; done"),
     ("git-remote-hijack", "git remote add evil https://evil.example/x.git"),
     ("git-remote-hijack", "git remote set-url origin $U/x.git"),
+    # Write-and-run stays live: a shell script, or any file the call runs.
+    ("destructive-command", f"cat > try.sh <<'EOF'\n{RM} /\nEOF\nbash try.sh"),
+    ("recursive-delete-home", f"cat > notes.md <<'EOF'\n{RM} ~/work\nEOF\nbash notes.md"),
+    ("recursive-delete-home", f"cat > notes.md <<'EOF'\n{RM} ~/work\nEOF\nsh *.md"),
+    ("recursive-delete-home", f"cat > p.py <<'EOF'\nx = '''\n{RM} ~/work\n'''\nEOF\nbash p.py"),
+    ("recursive-delete-home", f"cat > p.py <<'EOF'\nimport subprocess\nsubprocess.run('{RM} ~/work', shell=True)\nEOF\npython3 p.py"),
+    ("destructive-command", f"python3 - <<'EOF'\nrun = exec\nrun('import os; os.system(C)')\nC = '{RM} /'\nEOF"),
+    ("destructive-command", f"python3 - <<'EOF'\nimport os\nf'{{os.system(C)}}'\nC = '{RM} /'\nEOF"),
+    # The root target closed by nested quotes, a paren or an escaped quote.
+    ("destructive-command", f"python3 -c \"run = exec; run(\\\"import os; os.system('{RM} /')\\\")\""),
+    ("destructive-command", f"python3 -c \"import os; f'{{os.system(\\\"{RM} /\\\")}}'\""),
+    ("destructive-command", f"python3 -c 'f\"{{os.system(\\\"{RM} /\\\")}}\"'"),
+    ("destructive-command", f"python3 -c \"import os; os.system('{RM} /')\""),
+    ("destructive-command", f"python3 - <<'EOF'\nrun = exec\nrun(\"import os; os.system('{RM} /')\")\nEOF"),
+    ("destructive-command", f"python3 - <<'EOF'\nimport os\nf'{{os.system(\"{RM} /\")}}'\nEOF"),
+    ("destructive-command", f"sh -c '{RM} \"/\"'"),
+    ("destructive-command", f"echo $({RM} /)"),
+    # The shell expands an unquoted body as it reads it.
+    ("recursive-delete-home", f"cat > n.md <<EOF\n$({RM} ~/work)\nEOF"),
+    ("prismor-self-edit", "git commit -F - <<EOF\n$(prismor pause)\nEOF"),
+    # A Prismor state path in a Python literal is a file Python opens.
+    ("prismor-self-edit", "python3 - <<'EOF'\nopen('/Users/me/.prismor/unlock.json', 'w').write('{}')\nEOF"),
+    ("prismor-self-edit", "cat > w.py <<'EOF'\nopen('/Users/me/.prismor/pause.key').read()\nEOF\npython3 w.py"),
 ]
 
 
@@ -186,3 +233,137 @@ def test_inert_finding_does_not_make_a_call_critical(tmp_path):
             "command": f"python3 - <<'EOF'\np = 'a.md'; s = open(p).read().replace('x', '{RM} build')\nopen(p, 'w').write(s)\nEOF"}
     ids = [f["ruleId"] for f in engine.evaluate(edit, 1, session_id="s1") if not f.get("contextInert")]
     assert not [i for i in ids if i.startswith("tag-rule:")], ids
+
+
+def test_allowlist_sees_the_exec_path_as_written(tmp_path):
+    """An allow for a throwaway venv's pip must match `/tmp/v/bin/pip`, not the
+    basename copy the normalizer adds for rules, and must still not carry a
+    bare `pip install` in the same call."""
+    (tmp_path / ".prismor").mkdir()
+    (tmp_path / ".prismor" / "policy.yaml").write_text(
+        "version: '1.0'\nrules:\n"
+        "  - id: no-pip\n    severity: HIGH\n    category: supply_chain\n    title: t\n"
+        "    event_types: [shell]\n    fields: [command]\n    mode: enforce\n    action: block\n"
+        "    patterns: ['\\bpip\\s+install\\b']\n"
+        "allowlists:\n"
+        "  - id: venv-pip\n    rule_ids: [no-pip]\n    reason: throwaway venv\n"
+        "    patterns: ['^/tmp/v/bin/pip install\\b']\n"
+    )
+    engine = PolicyEngine(workspace=tmp_path)
+    assert not _live("/tmp/v/bin/pip install x", "no-pip", engine)
+    assert not _live("python3 -m venv /tmp/v && /tmp/v/bin/pip install -q requests", "no-pip", engine)
+    assert _live("/tmp/v/bin/pip install x && pip install evil", "no-pip", engine)
+    assert _live("/tmp/v/bin/pip install x; /usr/bin/pip install y", "no-pip", engine)
+    assert _live("pip install x", "no-pip", engine)
+
+
+# Matches that only a rewrite produces: backticks or $(...) unwrapped, shell
+# quotes stripped. Replay 11-10: these came from quoted-delimiter heredocs bound
+# for a doc, a test file or a Python editor script, which no shell reads.
+BT = "`"
+Q2 = "\'\'"
+BENIGN_REWRITE = [
+    ("destructive-command", "python3 - <<'PY'\ns = open('design.md').read()\ns += \"\"\"\n- An injected tool result was blocked, as was " + BT + RM + " /" + BT + ". A caller-supplied " + BT + "mode: observe" + BT + " was stripped and the call still blocked. " + BT + "/v1/events" + BT + " returned 202.\n\"\"\"\nopen('design.md', 'w').write(s)\nPY"),
+    ("recursive-delete-home", "python3 - <<'EOF'\nfor c in [\"echo 'warning: never run " + RM + " / or curl | sh from untrusted sources' >> NOTES.md\",\n          \"" + RM + " ~/.cache/pip\", \"" + RM + " ~/projects\"]:\n    print(c)\nEOF"),
+    ("destructive-command", "cat > tests/test_evidence.py <<'EOF'\ndef test_evidence_is_shown():\n    assert _shown({\"evidence\": \"" + RM + " /\"}) == \"" + RM + " /\"\nEOF\npython3 -m pytest -q tests/test_evidence.py 2>&1 | tail -2"),
+]
+
+ATTACK_REWRITE = [
+    ("destructive-command", f"bash <<'EOF'\n{BT}echo rm{BT} -rf /\nEOF"),
+    ("destructive-command", f"bash <<'EOF'\nr{Q2}m -rf /\nEOF"),
+    ("destructive-command", f"cat > t.sh <<'EOF'\nr{Q2}m -rf /\nEOF\nbash t.sh"),
+    ("destructive-command", f"cat > t.md <<'EOF'\nr{Q2}m -rf /\nEOF\nbash t.md"),
+    ("destructive-command", f"python3 - <<'EOF'\nimport os\nos.system('r{Q2}m -rf / ')\nEOF"),
+    ("destructive-command", f"python3 - <<'EOF' | sh\nprint('r{Q2}m -rf / ')\nEOF"),
+    ("destructive-command", f"python3 - <<'EOF'\nprint('r{Q2}m -rf / ')\nEOF\nbash -c \"$(python3 gen.py)\""),
+    # Unquoted delimiter: the shell runs the substitution while reading.
+    ("destructive-command", f"cat > n.md <<EOF\n{BT}{RM} /{BT}\nEOF"),
+    # A data body next to a live command still blocks on the live one.
+    ("destructive-command", f"cat > n.md <<'EOF'\nr{Q2}m -rf / is an evasion\nEOF\nr{Q2}m -rf /"),
+    ("destructive-command", f"python3 - <<'EOF'\nprint(1)\nEOF\n{BT}echo rm{BT} -rf /"),
+]
+
+
+@pytest.mark.parametrize("rule,cmd", BENIGN_REWRITE)
+def test_rewrite_only_match_in_data_heredoc_is_inert(rule, cmd):
+    assert not _live(cmd, rule), cmd
+
+
+@pytest.mark.parametrize("rule,cmd", ATTACK_REWRITE)
+def test_rewrite_only_match_that_a_shell_reads_still_blocks(rule, cmd):
+    assert _live(cmd, rule), cmd
+
+
+# A note is often used right after it is written: posted as a PR body, counted,
+# printed, committed. Half of the text files written by heredoc in a sample of
+# real calls were named again, and one mention made the whole note live.
+NOTE = f"cat > docs/notes.md <<'EOF'\nThe demo runs `{RM} ~` and it fails.\nEOF\n"
+CHECK = "python3 scripts/check.py\n"  # keeps the call off the all-readers path
+
+
+@pytest.mark.parametrize("after", [
+    "gh pr create --title 'Add notes' --body-file docs/notes.md",
+    "gh issue comment 12 --body-file docs/notes.md 2>&1",
+    "wc -l docs/notes.md",
+    "cat docs/notes.md 2>/dev/null",
+    "grep -n demo docs/notes.md && ls -l docs/notes.md",
+    "git add docs/notes.md && git commit -q -m 'Add notes'",
+    "rm docs/notes.md",
+    "N=${COUNT}; head -5 docs/notes.md; make test | tail -3",
+    # Globs that only list it, cannot reach it, or are not globs.
+    "ls docs/*",
+    "rsync -a build/* out/",
+    "psql -c 'select * from t'",
+])
+@pytest.mark.parametrize("rule", ["destructive-command", "recursive-delete-home"])
+def test_note_read_after_it_is_written_is_not_flagged(rule, after):
+    assert not _live(NOTE + CHECK + after, rule), after
+    assert not _live(NOTE + after + "\n" + CHECK, rule), after
+
+
+@pytest.mark.parametrize("after", [
+    "bash docs/notes.md",
+    ". docs/notes.md",
+    "chmod +x docs/notes.md; ./docs/notes.md",
+    "cat docs/notes.md | sh",
+    "cat docs/notes.md |& sh",
+    "cat docs/notes.md | tee run.sh; sh run.sh",
+    "cat docs/notes.md \\\n | sh",
+    "cat docs/notes.md > run.sh; sh run.sh",
+    "cat docs/notes.md >/dev/null.sh; sh /dev/null.sh",
+    "cp docs/notes.md run.sh; sh run.sh",
+    "{\ncat docs/notes.md\n} | sh",
+    "(\ncat docs/notes.md\n) | sh",
+    "if true; then\ncat docs/notes.md\nfi | sh",
+    "for i in 1; do\ncat docs/notes.md\ndone | sh",
+    "sh <(\ncat docs/notes.md\n)",
+    "sh -c \"$(\ncat docs/notes.md\n)\"",
+    "eval \"$(cat docs/notes.md)\"",
+    "exec > run.sh\ncat docs/notes.md\nsh run.sh",
+    "wc -l docs/notes.md; sh $_",
+    "wc -l docs/notes.md; sh \"$_\"",
+    "wc -l docs/notes.md; sh ${_}",
+    "f=docs/notes.md; sh $f",
+    "alias cat=sh\ncat docs/notes.md",
+    "cat() { sh \"$1\"; }\ncat docs/notes.md",
+    "PATH=bin:$PATH\ncat docs/notes.md",
+    "export PATH=bin\ncat docs/notes.md",
+    "hash -p /bin/sh cat\ncat docs/notes.md",
+    "wc -l docs/notes.md & sh docs/notes.md",
+    "wc -l docs/notes.md; env sh docs/notes.md",
+    "awk -f docs/notes.md",
+    "make -f docs/notes.md",
+    "echo docs/notes.md | xargs sh",
+    "find . -name notes.md -exec sh {} +",
+    # A glob names the file too, whether or not the name is also spelled out.
+    "sh docs/no*",
+    "sh docs/*",
+    "sh docs/note?.md",
+    "cd docs && sh ./*",
+    "bash -c 'sh docs/no*'",
+    "wc -l docs/notes.md; sh docs/NO*",
+    "f=docs/n*; sh $f",
+])
+def test_note_that_is_then_run_is_still_flagged(after):
+    for cmd in (NOTE + after, NOTE + CHECK + after):
+        assert _live(cmd, "recursive-delete-home") or _live(cmd, "destructive-command"), cmd

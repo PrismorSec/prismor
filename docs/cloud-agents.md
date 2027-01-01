@@ -1,7 +1,7 @@
 # Governing agents that run in a hosted VM
 
-Codex cloud, Claude Code on the web, Cursor cloud agents, the Copilot coding
-agent, OpenHands Cloud, Replicas: the agent runs on a machine you never log
+Codex cloud, Claude Code on the web, Grok Build (Cursor) cloud agents, the
+Copilot coding agent, OpenHands Cloud, Replicas: the agent runs on a machine you never log
 into. `prismor setup` on your laptop does nothing for it.
 
 Two facts decide how Prismor gets there.
@@ -11,7 +11,7 @@ is where Prismor gets installed.
 
 **Most of them load hooks only from the cloned repo.** Claude Code on the web
 reads the repo's `.claude/settings.json` and nothing from a home directory; the
-Copilot coding agent reads only `.github/hooks/*.json`; Cursor cloud agents read
+Copilot coding agent reads only `.github/hooks/*.json`; Grok Build (Cursor) cloud agents read
 the repo's `.cursor/hooks.json`. A hook config that a setup script writes into
 `$HOME` is ignored there. So the hook config has to be *committed*, and the
 command `prismor install-hooks` normally writes cannot be: it embeds this
@@ -58,7 +58,7 @@ a failed setup script is a silently unscreened agent. With
 | | Platform | Setup script goes in | Hook config the cloud agent loads |
 |---|---|---|---|
 | <img src="https://thesvg.org/icons/claude-code/default.svg" width="16" height="16" alt=""> | Claude Code on the web | Environment dialog, "Setup script" (runs as root, snapshotted) | Repo `.claude/settings.json`, org server-managed settings |
-| <img src="https://thesvg.org/icons/cursor/light.svg" width="16" height="16" alt=""> | Cursor cloud agents | `.cursor/environment.json` `install` / `start` | Repo `.cursor/hooks.json`, dashboard team hooks |
+| <img src="https://thesvg.org/icons/cursor/light.svg" width="16" height="16" alt=""> | Grok Build (Cursor) cloud agents | `.cursor/environment.json` `install` / `start` | Repo `.cursor/hooks.json`, dashboard team hooks |
 | <img src="https://thesvg.org/icons/github-copilot/light.svg" width="16" height="16" alt=""> | Copilot coding agent | `.github/workflows/copilot-setup-steps.yml` | Repo `.github/hooks/*.json` |
 | <img src="https://thesvg.org/icons/openhands/default.svg" width="16" height="16" alt=""> | OpenHands Cloud | `.openhands/setup.sh` | Repo `.openhands/hooks.json` |
 | <img src="https://thesvg.org/icons/codex/light.svg" width="16" height="16" alt=""> | Codex cloud | Settings → Environments → Setup script | See [Codex](#codex) |
@@ -205,7 +205,7 @@ only (the shape Claude Code on the web documents) blocked the `chmod`;
 **OpenHands** headless, in a fresh home directory, ran it without the binary and blocked it after the
 setup script; **Codex** blocked it only with the hook-trust flag, as above.
 
-Not run on the platform itself: Claude Code on the web, Cursor cloud agents, the
+Not run on the platform itself: Claude Code on the web, Grok Build (Cursor) cloud agents, the
 Copilot coding agent, OpenHands Cloud and Codex cloud. What this page says about
 where they take a setup script and which hook files they load is from their
 documentation.

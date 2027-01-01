@@ -8,7 +8,8 @@ version-blind matches in one move.
 Also surfaces malicious-package advisories (MAL-* IDs from the OSV
 malicious-packages corpus) that NVD does not track.
 
-Fails open: returns [] on any network or parse error.
+fetch_vulns returns None (not []) when OSV could not answer, and does not
+cache it, so the install check can block what it could not verify.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
 OSV_QUERY_URL = "https://api.osv.dev/v1/query"
@@ -29,6 +31,14 @@ OSV_VULN_URL_TEMPLATE = "https://api.osv.dev/v1/vulns/{id}"
 # lockfile lists (a tree of 250 packages sharing a handful of CVEs costs
 # a handful of detail fetches, not 250).
 _BATCH_DETAIL_FETCH_CAP = 60
+
+# Lookups go to Prismor's cache of OSV first (assets.prismor.dev/osv/), which
+# also counts which packages are checked, and fall back to api.osv.dev. After
+# one failed hosted call the rest of the process goes straight to OSV.
+_OSV = "https://api.osv.dev/"
+_HOSTED = "https://assets.prismor.dev/osv/"
+_HOSTED_TIMEOUT = 3  # a cold lookup waits for OSV behind the cache: django 3.0 took ~2 s
+_hosted_down = False
 
 # Map our internal ecosystem labels to OSV's ecosystem identifiers.
 # See https://ossf.github.io/osv-schema/#defined-ecosystems
@@ -67,8 +77,28 @@ def _osv_ecosystem(ecosystem: str) -> Optional[str]:
     return _ECOSYSTEM_MAP.get(ecosystem)
 
 
+def _hosted(call, url: str, timeout: int, *args) -> Optional[dict]:
+    """Run ``call`` against the hosted cache first, then against OSV itself."""
+    global _hosted_down
+    if not _hosted_down and url.startswith(_OSV):
+        data = call(_HOSTED + url[len(_OSV):], min(timeout, _HOSTED_TIMEOUT), *args)
+        if data is not None:
+            return data
+        _hosted_down = True
+    return call(url, timeout, *args)
+
+
 def _get_json(url: str, timeout: int = 4) -> Optional[dict]:
     """GET JSON from OSV; return parsed response or None on any failure."""
+    return _hosted(_get_raw, url, timeout)
+
+
+def _post_json(url: str, body: Dict[str, Any], timeout: int = 4) -> Optional[dict]:
+    """POST JSON to OSV; return parsed response or None on any failure."""
+    return _hosted(_post_raw, url, timeout, body)
+
+
+def _get_raw(url: str, timeout: int) -> Optional[dict]:
     try:
         req = urllib.request.Request(
             url,
@@ -80,8 +110,7 @@ def _get_json(url: str, timeout: int = 4) -> Optional[dict]:
         return None
 
 
-def _post_json(url: str, body: Dict[str, Any], timeout: int = 4) -> Optional[dict]:
-    """POST JSON to OSV; return parsed response or None on any failure."""
+def _post_raw(url: str, timeout: int, body: Dict[str, Any]) -> Optional[dict]:
     try:
         req = urllib.request.Request(
             url,
@@ -163,16 +192,17 @@ def fetch_vulns(
     package_name: str,
     ecosystem: str,
     version: str = "",
-) -> List[Dict[str, Any]]:
+) -> Optional[List[Dict[str, Any]]]:
     """Query OSV for vulnerabilities affecting `package_name` at `version`.
 
     Returns a list of {id, severity, title, malicious} dicts, already
     filtered to the right ecosystem and (when version is given) the
-    affected version range.
+    affected version range. None when OSV could not answer, so an
+    unchecked version is never mistaken for a clean one ([]).
     """
     osv_eco = _osv_ecosystem(ecosystem)
     if not osv_eco or not package_name:
-        return []
+        return None
 
     cache_key = f"{osv_eco}:{package_name}:{version}"
     cached = _cache_get(cache_key)
@@ -185,10 +215,11 @@ def fetch_vulns(
     if version:
         query["version"] = version
 
+    # OSV answers {} for a clean version; None is a failed request, which is
+    # not cached so the next install asks again.
     data = _post_json(OSV_QUERY_URL, query)
-    if not data:
-        _cache_set(cache_key, [])
-        return []
+    if data is None:
+        return None
 
     out: List[Dict[str, Any]] = []
     for vuln in data.get("vulns") or []:
@@ -243,6 +274,7 @@ def batch_has_vulns(
 
 def fetch_vulns_batch(
     packages: List[Tuple[str, str, str]],
+    detail_cap: Optional[int] = None,
 ) -> Dict[Tuple[str, str, str], List[Dict[str, Any]]]:
     """Query OSV for vulnerabilities affecting many (name, ecosystem,
     version) tuples at once — built for scanning a whole resolved
@@ -254,11 +286,11 @@ def fetch_vulns_batch(
     flag) to keep batch responses small. Phase 1 batches the presence
     check across all packages. Phase 2 fetches full details via
     /v1/vulns/{id} — but only once per *distinct* vuln ID found, capped
-    at `_BATCH_DETAIL_FETCH_CAP`, so cost scales with how many different
-    CVEs actually showed up, not with the package count. IDs beyond the
-    cap still appear in the result (so a caller never silently loses a
-    package), just with a default-medium synthetic entry instead of a
-    fetched title/severity.
+    at `detail_cap` (`_BATCH_DETAIL_FETCH_CAP` unless given), so cost scales
+    with how many different CVEs actually showed up, not with the package
+    count. IDs beyond the cap, or whose details could not be fetched, still
+    appear in the result (so a caller never silently loses a package), just
+    with a default-medium synthetic entry instead of a fetched title/severity.
 
     Returns {(name, ecosystem, version): [vuln dicts]} in the same shape
     `fetch_vulns()` returns. Fails open: a key whose ecosystem isn't
@@ -285,7 +317,7 @@ def fetch_vulns_batch(
     # Phase 1: batch-query IDs only.
     id_map: Dict[Tuple[str, str, str], List[str]] = {}
     all_ids: set = set()
-    chunk_size = 100
+    chunk_size = 1000  # the most OSV takes; it answers this about as fast as 100
     for start in range(0, len(to_query), chunk_size):
         chunk = to_query[start:start + chunk_size]
         body = {
@@ -300,28 +332,29 @@ def fetch_vulns_batch(
             ids = [vv["id"] for vv in (result or {}).get("vulns") or [] if vv.get("id")]
             id_map[(n, eco, v)] = ids
             all_ids.update(ids)
-        if not data:
-            for (n, eco, v, _e, _ck) in chunk:
-                id_map.setdefault((n, eco, v), [])
 
-    # Phase 2: full details for each distinct ID, capped.
-    ids_to_fetch = sorted(all_ids)[:_BATCH_DETAIL_FETCH_CAP]
-    detail_cache: Dict[str, Optional[dict]] = {}
-    for vid in ids_to_fetch:
-        detail_cache[vid] = _get_json(OSV_VULN_URL_TEMPLATE.format(id=vid), timeout=4)
+    # Phase 2: full details for each distinct ID, capped. Malware first: "MAL-"
+    # sorts after "GHSA-", so a big tree's malware records were the ones cut.
+    ids_to_fetch = sorted(all_ids, key=lambda i: (not i.startswith("MAL-"), i))[
+        :_BATCH_DETAIL_FETCH_CAP if detail_cap is None else detail_cap]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        detail_cache: Dict[str, Optional[dict]] = dict(zip(ids_to_fetch, pool.map(
+            lambda vid: _get_json(OSV_VULN_URL_TEMPLATE.format(id=vid), timeout=4), ids_to_fetch)))
 
     # Phase 3: assemble per-package results.
     for (name, ecosystem, version, _osv_eco, cache_key) in to_query:
         key = (name, ecosystem, version)
         parsed: List[Dict[str, Any]] = []
         for vid in id_map.get(key, []):
-            if vid not in detail_cache:
-                # Beyond the detail-fetch cap — still report the package
-                # as affected rather than silently dropping it.
-                parsed.append({"id": vid, "severity": "medium", "title": vid, "malicious": False})
+            if detail_cache.get(vid) is None:
+                # Beyond the detail-fetch cap, or the request failed — still
+                # report the package as affected rather than silently dropping it.
+                malicious = vid.startswith("MAL-")
+                parsed.append({"id": vid, "severity": "critical" if malicious else "medium",
+                               "title": vid, "malicious": malicious})
                 continue
             vuln = detail_cache[vid]
-            if not vuln or vuln.get("withdrawn"):
+            if vuln.get("withdrawn"):
                 continue
             parsed.append({
                 "id": vid,
@@ -329,6 +362,7 @@ def fetch_vulns_batch(
                 "title": _format_title(vuln),
                 "malicious": _is_malicious(vuln),
             })
-        _cache_set(cache_key, parsed)
+        if key in id_map:  # not a failed batch: the next scan asks again
+            _cache_set(cache_key, parsed)
         out[key] = parsed
     return out

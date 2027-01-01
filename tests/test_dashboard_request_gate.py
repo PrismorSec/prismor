@@ -26,6 +26,8 @@ class TestDashboardRequestGate(unittest.TestCase):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.PrismorRequestHandler)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.port = self.httpd.server_address[1]
+        from prismor.runtime import unlock
+        unlock.set_password("correct horse battery staple")  # policy writes take it
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -44,7 +46,7 @@ class TestDashboardRequestGate(unittest.TestCase):
         return r.status, dict(r.getheaders())
 
     def put_global(self, headers):
-        return self.req("PUT", "/api/policy/global", headers, {"yaml": "# cleared\n"})
+        return self.req("PUT", "/api/policy/global", headers, {"yaml": "# cleared\n", "password": "correct horse battery staple"})
 
     def policy_written(self):
         return (Path(self.home) / "policy.yaml").exists()

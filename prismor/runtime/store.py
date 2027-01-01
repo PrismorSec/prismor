@@ -3,38 +3,87 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import functools
 import re
 import shutil
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
+
+from prismor.runtime.inline_images import is_image as _is_image, strip_images as _strip_images
 
 try:  # POSIX advisory locks; absent on Windows.
     import fcntl
 except ImportError:  # pragma: no cover - platform dependent
     fcntl = None  # type: ignore[assignment]
+try:  # Windows byte-range locks.
+    import msvcrt
+except ImportError:  # pragma: no cover - platform dependent
+    msvcrt = None  # type: ignore[assignment]
 
 
 @contextmanager
-def _locked(handle) -> Iterator[None]:
+def _locked(handle, wait_s: Optional[float] = None) -> Iterator[bool]:
     """Hold an exclusive advisory lock on an open file for the block.
+
+    ``wait_s`` bounds the wait: the block then runs with ``False`` and no lock
+    when another process still holds it. Without it the wait is unbounded.
 
     Best effort: on a platform without fcntl, or a filesystem that refuses the
     lock (some network mounts), the write still proceeds unserialized rather
     than failing the caller. Logging an event must never break the tool call it
     is recording.
     """
+    if fcntl is None and msvcrt is not None:
+        import time
+        handle.seek(0)
+        deadline = time.monotonic() + (30 if wait_s is None else wait_s)
+        got = False
+        while True:
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                got = True
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    break  # best effort: proceed unserialized
+                time.sleep(0.005)
+        try:
+            yield got or wait_s is None
+        finally:
+            if got:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        return
     if fcntl is None:
-        yield
+        yield True
         return
+    busy = False
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        if wait_s is None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        else:
+            import time
+            deadline = time.monotonic() + wait_s
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        busy = True
+                        break
+                    time.sleep(0.01)
     except OSError:
-        yield
-        return
+        pass  # best effort: proceed unserialized
     try:
-        yield
+        yield not busy
     finally:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
@@ -43,7 +92,7 @@ def _locked(handle) -> Iterator[None]:
 
 
 @contextmanager
-def file_lock(path: Path) -> Iterator[None]:
+def file_lock(path: Path, wait_s: Optional[float] = None) -> Iterator[bool]:
     """Exclusive advisory lock for ``path``, keyed on a sibling ``.lock`` file.
 
     Same best-effort contract as :func:`_locked`: where the lock cannot be
@@ -60,8 +109,8 @@ def file_lock(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_suffix(path.suffix + ".lock")
     with open(lock, "a+", encoding="utf-8") as handle:
-        with _locked(handle):
-            yield
+        with _locked(handle, wait_s) as got:
+            yield got
 
 
 @contextmanager
@@ -100,13 +149,14 @@ def locked_json_update(path: Path) -> Iterator[Dict[str, Any]]:
                     loaded = json.loads(path.read_text(encoding="utf-8"))
                     if isinstance(loaded, dict):
                         state = loaded
-                except (json.JSONDecodeError, OSError):
+                except (ValueError, OSError):  # bad JSON or bad UTF-8
                     state = {}
             yield state
             tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
             try:
                 tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-                os.replace(tmp, path)
+                from prismor.runtime.winutil import replace_retry
+                replace_retry(tmp, path)
             except OSError:
                 try:
                     tmp.unlink()
@@ -183,28 +233,102 @@ def _load_secret_map() -> List[tuple[str, str]]:
     return pairs
 
 
-def _recloak_event(event: Dict[str, Any]) -> Dict[str, Any]:
+@functools.lru_cache(maxsize=4)
+def _compile_secret_patterns(patterns: Tuple[str, ...]) -> Optional["re.Pattern[str]"]:
+    ok = []
+    for pat in patterns:
+        try:
+            re.compile(pat)
+            ok.append(f"(?:{pat})")
+        except re.error:
+            continue
+    return re.compile("|".join(ok)) if ok else None
+
+
+_URL_IN_TEXT = re.compile(r"(?:https?|wss?)://[^\s\"'<>`]+")
+_URL_PARAM = re.compile(r"[?&;]([A-Za-z0-9_.\-]+)=([^&;#\s\"'<>`]+)")
+
+
+def mask_secret_patterns(text: str) -> str:
+    """Mask credentials that match a cloak detection pattern but were never
+    registered in the vault: a key pasted straight into a prompt otherwise
+    reaches the store, and the session title, in plaintext."""
+    if not isinstance(text, str) or not text:
+        return text
+    try:
+        from prismor.runtime.cloaking.patterns import all_patterns, private_key_spans
+        keys = private_key_spans(text)
+        rx = _compile_secret_patterns(tuple(all_patterns()))
+    except Exception:
+        keys, rx = [], None
+    # Spans from both pattern sets are taken on the original text, then merged:
+    # masking in sequence would hide the key id the AWS id+secret pattern
+    # anchors on. The data_boundary set is what the proxy uses toward the
+    # upstream (URL passwords, AWS secret keys, PEM bodies) and goes beyond the
+    # cloak set, so the log never keeps what the upstream was spared.
+    spans = keys + ([m.span() for m in rx.finditer(text)] if rx else [])
+    # A key in a URL parameter (``?exaApiKey=<uuid>``) has no recognisable
+    # shape, only a recognisable name. MCP servers put keys there routinely.
+    if "://" in text:
+        try:
+            from prismor.runtime.discover import _query_key_is_secret
+            for u in _URL_IN_TEXT.finditer(text):
+                for m in _URL_PARAM.finditer(u.group(0)):
+                    if _query_key_is_secret(m.group(1)):
+                        spans.append((u.start() + m.start(2), u.start() + m.end(2)))
+        except Exception:
+            pass
+    try:
+        from prismor.runtime.data_boundary import _SECRET_PATTERNS
+        from prismor.runtime.redaction import _URL_PASSWORD
+        spans += [m.span(2) for m in _URL_PASSWORD.finditer(text)]
+        for pat, _kind in _SECRET_PATTERNS:
+            grp = "secret" if "secret" in pat.groupindex else 0
+            spans += [m.span(grp) for m in pat.finditer(text) if m.group(grp)]
+    except Exception:
+        pass
+    if not spans:
+        return text
+    out, pos = [], 0
+    for start, end in sorted(spans):
+        if end <= pos:
+            continue
+        if start >= pos:
+            out.append(text[pos:start])
+            out.append("[REDACTED:secret]")
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _recloak_event(event: Dict[str, Any], secret_map: Optional[List[tuple[str, str]]] = None) -> Dict[str, Any]:
     """Replace any raw secret value with its placeholder across all string
-    fields of an event (recursively). Returns a scrubbed copy; the input is not
-    mutated. A no-op when the vault is empty or no value appears in the event."""
-    secret_map = _load_secret_map()
-    if not secret_map:
-        return event
+    fields of an event (recursively), then mask anything else shaped like a
+    credential. Returns a scrubbed copy; the input is not mutated.
+
+    Pass ``secret_map`` when scrubbing many events: loading it reads every
+    vault file."""
+    from prismor.runtime.cloaking.patterns import mask_private_keys
+    if secret_map is None:
+        secret_map = _load_secret_map()
 
     def scrub(obj: Any) -> Any:
         if isinstance(obj, str):
-            s = obj
+            # Before the vault values: one of them can be a key's first line only.
+            s = mask_private_keys(obj, (real for real, _ in secret_map))
             for real, placeholder in secret_map:
                 if real in s:
                     s = s.replace(real, placeholder)
-            return s
-        if isinstance(obj, list):
+            # No credential to find in an image, and looking took 0.4 s per 0.8 MB.
+            return s if _is_image(s) else mask_secret_patterns(s)
+        if isinstance(obj, (list, tuple)):
             return [scrub(x) for x in obj]
         if isinstance(obj, dict):
-            return {k: scrub(v) for k, v in obj.items()}
+            return {scrub(k) if isinstance(k, str) and len(k) >= 8 else k: scrub(v) for k, v in obj.items()}
         return obj
 
-    return scrub(event)
+    # The event's own field names are ours, not data from the agent.
+    return {k: scrub(v) for k, v in event.items()} if isinstance(event, dict) else scrub(event)
 
 
 # ── Global workspace registry ────────────────────────────────────────────────
@@ -281,10 +405,16 @@ def list_registered_workspaces() -> List[Path]:
 
 def infer_default_workspace(cwd: Path) -> Path:
     resolved = cwd.resolve()
-    # Standing inside the runtime package checkout (prismor/runtime): the
-    # workspace is the repo root two levels up.
-    if resolved.name == "runtime" and resolved.parent.name == "prismor":
-        return resolved.parent.parent
+    # Run from a subdirectory, the workspace is the nearest ancestor that holds
+    # a project policy (.prismor/policy.yaml) or a git checkout (.git): the
+    # closest one wins. $HOME is never a workspace just because ~/.prismor
+    # (Prismor's own state) lives there.
+    home = Path.home().resolve()
+    for cand in (resolved, *resolved.parents):
+        if cand == home:
+            break
+        if (cand / ".prismor" / "policy.yaml").is_file() or (cand / ".git").exists():
+            return cand
     return resolved
 
 
@@ -421,6 +551,11 @@ def _migrate_workspace_runtime_state(workspace: Path, data_dir: Path) -> None:
         # marker never verified and every hook re-merged the legacy DBs.
         if project_dir.resolve() == data_dir.resolve():
             roots.remove(project_dir)
+        elif project_dir.resolve() == (Path.home() / ".prismor").resolve():
+            # With $PRISMOR_HOME moved, ~/.prismor is still another home's live
+            # store. A demo home started from $HOME got a copy of all of it.
+            # ~/.prismor-warden is that home's own older data.
+            roots = [previous_central_dir]
     except OSError:
         pass
     src_dbs = [
@@ -499,6 +634,28 @@ def get_db_path(workspace: Path) -> Path:
     return new
 
 
+def existing_db_path() -> Optional[Path]:
+    """Resolve an existing store without migration, directory creation or writes."""
+    for name in ("prismor.db", _LEGACY_DB_NAME):
+        path = prismor_home() / name
+        if path.is_file():
+            return path.resolve()
+    return None
+
+
+def agents_seen() -> set:
+    """Agents with at least one recorded session: proof their hook really ran.
+    Read-only; an empty set when there is no store yet or it can't be read."""
+    path = existing_db_path()
+    if not path:
+        return set()
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1) as con:
+            return {r[0] for r in con.execute("SELECT DISTINCT agent FROM sessions") if r[0]}
+    except sqlite3.Error:
+        return set()
+
+
 def get_sessions_dir(workspace: Path) -> Path:
     return get_data_dir(workspace) / "sessions"
 
@@ -512,6 +669,48 @@ def ensure_data_dirs(workspace: Path) -> None:
 def session_log_path(workspace: Path, session_id: str) -> Path:
     safe = "".join(character if character.isalnum() or character in "._-" else "_" for character in session_id)
     return get_sessions_dir(workspace) / f"{safe}.jsonl"
+
+
+# How long a hook waits for a parallel call's session analysis.
+_SNAPSHOT_LOCK_WAIT_S = 1.0
+
+
+@contextmanager
+def session_snapshot_lock(workspace: Path, session_id: str) -> Iterator[bool]:
+    """Serialize live read -> analyze -> save_session_snapshot pipelines per session.
+
+    In a hook the wait is short, and the block gets ``False`` when a parallel
+    call still holds the lock: skip the analysis then, a later call catches up.
+    Waiting it out got harmless calls refused at the hook's time limit."""
+    from prismor.runtime.hook_failclosed import time_left
+    left = time_left()
+    wait_s = None if left is None else min(_SNAPSHOT_LOCK_WAIT_S, left)
+    snap_lock_path = session_log_path(workspace, session_id).with_suffix(".snapshot.lock")
+    with file_lock(snap_lock_path, wait_s) as got:
+        yield got
+
+
+_RERUN_TAIL_BYTES = 16 << 20
+
+
+def _logged_by_first_run(log_path: Path, event: Dict[str, Any]) -> bool:
+    """True when the warm server's run of this same call, which never answered,
+    got as far as logging it. Only the log line is skipped then: the audit
+    record, findings and telemetry come later in a run and may be missing.
+
+    ponytail: needs the agent's own call id; a call without one can be logged twice."""
+    def ident(e: Dict[str, Any]) -> tuple:
+        raw = (e.get("metadata") or {}).get("raw")
+        raw = raw if isinstance(raw, dict) else {}
+        return e.get("agent_event"), raw.get("tool_use_id") or raw.get("toolUseId")
+    want = ident(event)
+    if not want[1]:
+        return False
+    needle = json.dumps(want[1]).encode("utf-8")
+    with log_path.open("rb") as fh:
+        fh.seek(max(0, os.fstat(fh.fileno()).st_size - _RERUN_TAIL_BYTES))
+        return any(needle in line and any(ident(e) == want for e in _parse_log_line(line.decode("utf-8", "replace")))
+                   for line in fh)
 
 
 def append_session_event(workspace: Path, session_id: str, event: Dict[str, Any]) -> Path:
@@ -529,8 +728,11 @@ def append_session_event(workspace: Path, session_id: str, event: Dict[str, Any]
     # atomic, so the payload alone can also tear. Build the line first, then
     # take an advisory lock so cooperating writers serialize.
     payload = json.dumps(event) + "\n"
+    from prismor.runtime import hookd
     with log_path.open("a", encoding="utf-8") as handle:
         with _locked(handle):
+            if hookd.SENT and _logged_by_first_run(log_path, event):
+                return log_path
             handle.write(payload)
             handle.flush()
     return log_path
@@ -562,30 +764,130 @@ def _decode_welded_line(line: str) -> List[Dict[str, Any]]:
     return events
 
 
+def _parse_log_line(line: str) -> List[Dict[str, Any]]:
+    if not line.strip():
+        return []
+    try:
+        return [json.loads(line)]
+    except json.JSONDecodeError:
+        # A pre-existing welded or truncated line. Salvage what parses:
+        # this runs inside the hook path, so raising here would fail the
+        # tool call and leave the agent unguarded for the rest of the
+        # session.
+        return _decode_welded_line(line)
+
+
 def read_session_events(workspace: Path, session_id: str) -> List[Dict[str, Any]]:
     log_path = session_log_path(workspace, session_id)
     with log_path.open("r", encoding="utf-8") as handle:
         raw = handle.read()
     events: List[Dict[str, Any]] = []
     for line in raw.splitlines():
-        if not line.strip():
-            continue
-        try:
-            events.append(json.loads(line))
-        except json.JSONDecodeError:
-            # A pre-existing welded or truncated line. Salvage what parses:
-            # this runs inside the hook path, so raising here would fail the
-            # tool call and leave the agent unguarded for the rest of the
-            # session.
-            events.extend(_decode_welded_line(line))
+        events.extend(_parse_log_line(line))
     return events
+
+
+def session_analysis_path(workspace: Path, session_id: str) -> Path:
+    """Sidecar next to the session log where incremental analysis keeps state."""
+    return session_log_path(workspace, session_id).with_suffix(".analysis.json")
+
+
+class SessionEvents(Sequence):
+    """A session log read for one hook call (``read_session_events_since``).
+
+    Events in the trusted prefix -- bytes the last analysis found to hold
+    exactly one event per line -- are JSON-decoded only when indexed. A hook
+    call touches the new events and the few before them it looks back at, so
+    a long session (tens of MB of tool output) no longer costs a full decode
+    on every call. Indexes and contents match ``read_session_events``.
+
+    ``clean_end``/``clean_count``: how far one-event-per-line now holds from
+    the start of the log, for the next call to trust.
+    """
+
+    def __init__(self, raw: bytes, prefix_end: int, prefix_count: int,
+                 tail: List[Dict[str, Any]], clean_end: int, clean_count: int) -> None:
+        self._raw, self._prefix_end, self._n, self._tail = raw, prefix_end, prefix_count, tail
+        self._starts: Optional[List[int]] = None
+        self._cache: Dict[int, Dict[str, Any]] = {}
+        self.clean_end, self.clean_count = clean_end, clean_count
+
+    def __len__(self) -> int:
+        return self._n + len(self._tail)
+
+    def __getitem__(self, index):  # type: ignore[override]
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        if index >= self._n:
+            return self._tail[index - self._n]
+        event = self._cache.get(index)
+        if event is None:
+            if self._starts is None:
+                starts, pos = [0], 0
+                while True:
+                    pos = self._raw.find(b"\n", pos, self._prefix_end) + 1
+                    if not pos:
+                        break
+                    starts.append(pos)
+                self._starts = starts
+            event = self._cache[index] = json.loads(self._raw[self._starts[index]:self._starts[index + 1]])
+        return event
+
+
+def read_session_events_since(workspace: Path, session_id: str) -> SessionEvents:
+    """``read_session_events`` for the hook path: decodes only what changed
+    since the last analysis recorded a clean prefix in the sidecar.
+
+    The sidecar is a hint, checked against the log: the prefix must end on a
+    newline and hold exactly the recorded number of lines. Anything else (no
+    sidecar, a log that was replaced or truncated, a welded line) reads the
+    whole log the eager way.
+    """
+    raw = session_log_path(workspace, session_id).read_bytes()
+    offset = count = 0
+    try:
+        state = json.loads(session_analysis_path(workspace, session_id).read_text(encoding="utf-8"))
+        offset, count = state.get("offset"), state.get("events")
+        if not (type(offset) is int and type(count) is int and 0 < offset <= len(raw)
+                and raw[offset - 1:offset] == b"\n" and raw.count(b"\n", 0, offset) == count):
+            offset = count = 0
+    except (OSError, ValueError, AttributeError):
+        offset = count = 0
+    tail: List[Dict[str, Any]] = []
+    clean_end, clean_count, clean = offset, count, True
+    pos = offset
+    while pos < len(raw):
+        nl = raw.find(b"\n", pos)
+        end = len(raw) if nl == -1 else nl + 1
+        line = raw[pos:end].decode("utf-8")
+        parsed: List[Dict[str, Any]] = []
+        for piece in line.splitlines():  # same splitting as read_session_events
+            parsed.extend(_parse_log_line(piece))
+        tail.extend(parsed)
+        if clean and nl != -1 and len(parsed) == 1 and len(line.splitlines()) == 1:
+            try:
+                clean = json.loads(line) == parsed[0]  # one whole object, not a salvaged piece
+            except json.JSONDecodeError:
+                clean = False
+        else:
+            clean = False
+        if clean:
+            clean_end, clean_count = end, clean_count + 1
+        pos = end
+    return SessionEvents(raw, offset, count, tail, clean_end, clean_count)
 
 
 # Expected column set per managed table. NOT NULL is intentionally omitted —
 # SQLite can't ADD COLUMN NOT NULL without a default, and fresh DBs already get
 # the constraint via CREATE TABLE.
 _EXPECTED_COLUMNS: Dict[str, List[tuple]] = {
-    "token_usage": [("cache_1h_tokens", "INTEGER DEFAULT 0")],
+    "token_usage": [("cache_1h_tokens", "INTEGER DEFAULT 0"), ("reported_cost_usd", "REAL"),
+                    ("agent", "TEXT"), ("subject", "TEXT"), ("latency_ms", "INTEGER"),
+                    ("tier", "TEXT"), ("reasoning_tokens", "INTEGER DEFAULT 0")],
     "sessions": [
         ("session_id", "TEXT"), ("agent", "TEXT"), ("agent_name", "TEXT"),
         ("source", "TEXT"), ("workspace_path", "TEXT"), ("repo_url", "TEXT"),
@@ -701,10 +1003,53 @@ def _canonicalize_workspace_paths_once(connection: sqlite3.Connection, db_path: 
         pass
 
 
+def _recloak_learning_rows_once(connection: sqlite3.Connection, db_path: Path) -> None:
+    """Re-cloak raw secrets that older versions wrote into the learning tables.
+
+    Before #808 the evasion and staged-execution detectors stored the decloaked
+    PostToolUse command verbatim.
+    """
+    marker = db_path.parent / "migrations" / "runtime-state" / "recloak-learning-rows-v1.json"
+    if marker.exists():
+        return
+    columns = {
+        "evasion_attempts": ("blocked_command", "evading_command"),
+        "staged_executions": ("created_path", "created_evidence", "executing_command"),
+    }
+    try:
+        if _load_secret_map():
+            for table, cols in columns.items():
+                try:
+                    rows = connection.execute(f"SELECT id, {', '.join(cols)} FROM {table}").fetchall()  # identifiers are constants  # nosec B608
+                except sqlite3.OperationalError:
+                    continue  # table not created yet
+                for row_id, *values in rows:
+                    scrubbed = _recloak_event(list(values))
+                    if scrubbed != values:
+                        connection.execute(
+                            f"UPDATE {table} SET {', '.join(c + ' = ?' for c in cols)} WHERE id = ?",  # nosec B608
+                            (*scrubbed, row_id),
+                        )
+            connection.commit()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"version": 1}, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _connect(db_path: Path) -> sqlite3.Connection:
+    """``sqlite3.connect`` that waits for a busy database for at most half of
+    what the hook has left. The 5 s default sits in C, where the watchdog's
+    signal is not seen until the wait is over."""
+    from prismor.runtime.hook_failclosed import time_left
+    left = time_left()
+    return sqlite3.connect(db_path, timeout=5.0 if left is None else min(5.0, max(left / 2, 0.05)))
+
+
 def initialize_database(workspace: Path) -> Path:
     ensure_data_dirs(workspace)
     db_path = get_db_path(workspace)
-    connection = sqlite3.connect(db_path)
+    connection = _connect(db_path)
     try:
         # WAL, so a reader (dashboard, `prismor sessions`) no longer blocks hook
         # writes. With the default rollback journal one read held for over 5 s
@@ -778,7 +1123,13 @@ def initialize_database(workspace: Path) -> Path:
                 output_tokens INTEGER,
                 cache_read_tokens INTEGER,
                 cache_creation_tokens INTEGER,
-                cache_1h_tokens INTEGER DEFAULT 0
+                cache_1h_tokens INTEGER DEFAULT 0,
+                reported_cost_usd REAL,
+                agent TEXT,
+                subject TEXT,
+                latency_ms INTEGER,
+                tier TEXT,
+                reasoning_tokens INTEGER DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS tool_output_size (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -807,6 +1158,7 @@ def initialize_database(workspace: Path) -> Path:
         _migrate_schema(connection)
         _dedupe_runtime_events_once(connection, db_path)
         _canonicalize_workspace_paths_once(connection, db_path)
+        _recloak_learning_rows_once(connection, db_path)
         connection.executescript(
             """
             CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id);
@@ -829,11 +1181,18 @@ def initialize_database(workspace: Path) -> Path:
         initialize_learning_tables(connection)
         from prismor.runtime.judge_audit import DDL as _JUDGE_AUDIT_DDL
         connection.executescript(_JUDGE_AUDIT_DDL)
+        from prismor.runtime.ratelimit import DDL as _RATE_LIMIT_DDL
+        connection.executescript(_RATE_LIMIT_DDL)
 
         connection.commit()
     finally:
         connection.close()
     return db_path
+
+
+# Hook time kept back for the writes after masking, and the least one call stores.
+_SNAPSHOT_RESERVE_S = 2.0
+_SNAPSHOT_MIN_EVENTS = 25
 
 
 def save_session_snapshot(
@@ -849,13 +1208,47 @@ def save_session_snapshot(
     append_only: bool = False,
 ) -> Path:
     db_path = initialize_database(workspace)
-    timestamps = sorted(event.get("ts") for event in events if event.get("ts"))
-    started_at = timestamps[0] if timestamps else None
-    updated_at = timestamps[-1] if timestamps else None
 
-    connection = sqlite3.connect(db_path)
+    connection = _connect(db_path)
     try:
         cursor = connection.cursor()
+        # append_only: ``events`` is an append-only session log (hook, proxy), so
+        # only the rows not stored yet are inserted -- those callers snapshot
+        # after every event, and rewriting the whole session made each call
+        # O(session). Re-parsed sessions (ingest, replay) are rewritten in full,
+        # as is a log that no longer lines up with the stored rows.
+        stored = cursor.execute(
+            "SELECT COUNT(*) FROM events WHERE session_id = ?", (session_id,)
+        ).fetchone()[0] if append_only else 0
+        if stored > len(events):
+            stored = 0
+        # The session's first/last timestamps: stored rows already count in the
+        # session row, so only the new events are read (a lazily decoded log
+        # stays undecoded).
+        timestamps = [event.get("ts") for event in events[stored:] if event.get("ts")]
+        if stored:
+            row = cursor.execute(
+                "SELECT started_at, updated_at FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            timestamps += [ts for ts in (row or ()) if ts]
+        timestamps.sort()
+        # Defense in depth: ensure no raw secret value reaches the SQLite store,
+        # even if a caller passes events that did not pass through append_session_event.
+        # Done before the first write, so the database lock is not held for it.
+        # A hook killed mid-save rolls the whole transaction back, so near the
+        # deadline an append-only log stores what it has: the next call resumes
+        # from the row count.
+        from prismor.runtime.hook_failclosed import time_left
+        secret_map = _load_secret_map()
+        new_events: List[Dict[str, Any]] = []
+        for event in events[stored:]:
+            if append_only and len(new_events) >= _SNAPSHOT_MIN_EVENTS:
+                left = time_left()
+                if left is not None and left < _SNAPSHOT_RESERVE_S:
+                    break
+            new_events.append(_recloak_event(event, secret_map))
+        started_at = timestamps[0] if timestamps else None
+        updated_at = timestamps[-1] if timestamps else None
         cursor.execute(
             """
             INSERT OR REPLACE INTO sessions (
@@ -877,20 +1270,8 @@ def save_session_snapshot(
                 json.dumps(analysis["summary"]),
             ),
         )
-        # append_only: ``events`` is an append-only session log (hook, proxy), so
-        # only the rows not stored yet are inserted -- those callers snapshot
-        # after every event, and rewriting the whole session made each call
-        # O(session). Re-parsed sessions (ingest, replay) are rewritten in full,
-        # as is a log that no longer lines up with the stored rows.
-        stored = cursor.execute(
-            "SELECT COUNT(*) FROM events WHERE session_id = ?", (session_id,)
-        ).fetchone()[0] if append_only else 0
-        if not append_only or stored > len(events):
+        if not stored:
             cursor.execute("DELETE FROM events WHERE session_id = ?", (session_id,))
-            stored = 0
-        # Defense in depth: ensure no raw secret value reaches the SQLite store,
-        # even if a caller passes events that did not pass through append_session_event.
-        new_events = [_recloak_event(e) for e in events[stored:]]
         # Re-derive analysis findings, but KEEP runtime findings (scoped-agent,
         # IAM, kill-switch, org denies — persisted by persist_runtime_findings
         # with source=runtime). They are per-event enforcement decisions, not
@@ -966,6 +1347,8 @@ def save_session_snapshot(
                             "mode": finding.get("mode"),
                             "pattern": finding.get("pattern"),
                             "when": finding.get("when"),
+                            # Matched text that never runs: reported, not blocked.
+                            **({"contextInert": True} if finding.get("contextInert") else {}),
                         }
                     ),
                 )
@@ -1003,11 +1386,12 @@ def _sync_session_summary(cursor: sqlite3.Cursor, session_id: str, summary: Dict
 
 def _enforced(finding: Dict[str, Any]) -> bool:
     """Whether a finding stopped the call. A mode other than ``enforce`` or an
-    action other than ``block`` only warned. Missing fields (rows written before
+    action other than ``block`` only warned, and so did a ``contextInert`` match
+    (quoted text; see hooks.should_block). Missing fields (rows written before
     they were stored) count as a block, as they always have. Mirrors the
     dashboard's ``flowVerdict``."""
     mode, action = finding.get("mode"), finding.get("action")
-    return not (mode and mode != "enforce") and not (action and action != "block")
+    return not finding.get("contextInert") and not (mode and mode != "enforce") and not (action and action != "block")
 
 
 #: ``_enforced`` as a SQL predicate over ``findings f``, so dashboard counts of
@@ -1016,9 +1400,35 @@ _ENFORCED_SQL = (
     "(CASE WHEN json_valid(f.enrichment_json) THEN "
     "COALESCE(NULLIF(json_extract(f.enrichment_json, '$.mode'), ''), 'enforce') = 'enforce' "
     "AND COALESCE(NULLIF(json_extract(f.enrichment_json, '$.action'), ''), 'block') = 'block' "
+    "AND NOT COALESCE(json_extract(f.enrichment_json, '$.contextInert'), 0) "
     "ELSE 1 END)"
 )
 
+
+# A hooked agent stores both phases of a tool call -- the pre-call row and the
+# post-call row -- with the same type and text, so counting rows counts every
+# call twice. Count a post-call row only for a session with no pre-call rows
+# (an agent that only reports after the fact). Needs alias `e` for events.
+# ponytail: a post row whose own pre row was lost still drops out; match on
+# tool_use_id if that ever shows up in the numbers.
+# Written out literally, not built from tuples, so bandit (B608) has nothing to flag.
+_ONE_ROW_PER_CALL_SQL = (
+    "(COALESCE(e.agent_event, '') NOT IN ('PostToolUse', 'PostToolUseFailure', 'postToolUse',"
+    " 'AfterTool', 'afterShellExecution', 'afterMCPExecution')"
+    " OR NOT EXISTS (SELECT 1 FROM events pre WHERE pre.session_id = e.session_id"
+    " AND pre.agent_event IN ('PreToolUse', 'preToolUse', 'BeforeTool',"
+    " 'beforeShellExecution', 'beforeMCPExecution')))"
+    # Cursor writes got a pre-call event later than its shell calls did, so an
+    # older session has the after row only.
+    " AND (COALESCE(e.agent_event, '') != 'afterFileEdit'"
+    " OR NOT EXISTS (SELECT 1 FROM events pre WHERE pre.session_id = e.session_id"
+    " AND pre.agent_event = 'preToolUse'))"
+)
+
+# A blocked call can carry several enforced findings (one per rule that
+# matched); counting findings would count that call once per rule. The pair
+# (session, event index) is the call.
+_BLOCKED_CALLS_SQL = "COUNT(DISTINCT f.session_id || ':' || COALESCE(f.event_index, f.finding_id))"
 
 def persist_runtime_findings(
     workspace: Path,
@@ -1037,7 +1447,7 @@ def persist_runtime_findings(
     if not findings:
         return
     db_path = initialize_database(workspace)
-    connection = sqlite3.connect(db_path)
+    connection = _connect(db_path)
     try:
         cursor = connection.cursor()
         rows = []
@@ -1046,7 +1456,8 @@ def persist_runtime_findings(
             if idx is None:
                 idx = event_index
             fid = str(finding.get("id") or finding.get("finding_id") or f"{session_id}:runtime-{idx}-{i}")
-            for singleton in ("scoped-agent", "codex-cloak-placeholder", "codex-cloak-read-guard"):
+            for singleton in ("scoped-agent", "codex-cloak-placeholder", "codex-cloak-read-guard",
+                              "antigravity-cloak-read-guard"):
                 if fid == f"{session_id}:{singleton}":
                     fid = f"{session_id}:{singleton}-{idx}"
                     break
@@ -1057,7 +1468,8 @@ def persist_runtime_findings(
                 finding.get("severity"),
                 finding.get("category"),
                 finding.get("title"),
-                _truncate(finding.get("evidence", "")),
+                # Evidence quotes the event, and so any secret in it.
+                _truncate(_recloak_event({"e": finding.get("evidence", "")})["e"]),
                 json.dumps({
                     "ruleId": finding.get("ruleId") or finding.get("rule_id"),
                     "action": finding.get("action"),
@@ -1068,6 +1480,13 @@ def persist_runtime_findings(
                     # blocked row saying only that some rule said no.
                     "pattern": finding.get("pattern"),
                     "when": finding.get("when"),
+                    # Matched text that never runs: reported, not blocked.
+                    **({"contextInert": True} if finding.get("contextInert") else {}),
+                    **({"matchedText": finding["matchedText"]} if finding.get("matchedText") else {}),
+                    # A call a bash cloak hook stopped has no event row to look it up in.
+                    **({"call": _recloak_event(finding["call"])} if finding.get("call") else {}),
+                    # Same id as the console's event row (see runtime.py).
+                    "eventId": finding.get("eventId"),
                     "source": "runtime",
                 }),
             ))
@@ -1245,16 +1664,25 @@ def _session_from_row(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
-def _truncate(value: str, max_length: int = 4000) -> str:
-    if len(value) <= max_length:
-        return value
-    return f"{value[: max_length - 3]}..."
+def _truncate(value: Any, max_length: int = 4000) -> str:
+    if value is None:
+        text = ""
+    elif isinstance(value, str):
+        text = value
+    elif isinstance(value, (dict, list)):
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    else:
+        text = str(value)
+    if len(text) <= max_length:
+        return text
+    return f"{text[: max_length - 3]}..."
 
 
 # ── Dashboard aggregate stats ─────────────────────────────────────────────────
 
 _CATEGORY_MAP: Dict[str, str] = {
     "prompt_injection":        "prompt_injection",
+    "prompt_injection_semantic": "prompt_injection",  # the same finding, made by the judge
     "jailbreak":               "jailbreak_attempt",
     "remote_execution":        "tool_call_abuse",
     "privilege_escalation":    "tool_call_abuse",
@@ -1305,6 +1733,7 @@ _EVENT_LANES = {
     "network": "network",
     "tool_result": "tools",
     "mcp_call": "mcp",
+    "assistant_response": "assistant",
 }
 
 
@@ -1339,10 +1768,23 @@ def event_artifacts(raw: Dict[str, Any]) -> Dict[str, Any]:
     meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
     out: Dict[str, Any] = {}
 
-    for key in ("prompt", "command", "description", "stdout", "stderr", "response", "content", "path", "url", "query"):
+    for key in ("prompt", "command", "description", "stdout", "stderr", "response", "content", "path", "url", "query",
+                "reasoning"):
         value = raw.get(key)
         if value not in (None, "", [], {}):
             out[key] = _clip(value)
+    # An unmapped tool's `response` is the whole hook envelope (policy screens
+    # all of it); the view shows the tool's own output, else its input.
+    hook = meta.get("raw") if isinstance(meta.get("raw"), dict) else {}
+    if meta.get("unmapped_tool") and hook:
+        body = hook.get("tool_response")
+        if body in (None, "", {}, []):
+            body = hook.get("tool_input")
+        if body not in (None, "", {}, []):
+            out["response"] = _clip(body if isinstance(body, str) else json.dumps(body, default=str))
+    # A reply's `response` is what the model said, not what a tool returned.
+    if raw.get("type") == "assistant_response" and "response" in out:
+        out["reply"] = out.pop("response")
 
     for key in ("mcp_server", "mcp_tool"):
         if raw.get(key):
@@ -1372,10 +1814,39 @@ def event_artifacts(raw: Dict[str, Any]) -> Dict[str, Any]:
             {"title": str(f.get("title") or "")[:200], "severity": str(f.get("severity") or "")}
             for f in findings[:_ARTIFACT_LIST] if isinstance(f, dict)
         ]
+    # Who started the turn: a person, a parent session's brief, an app wrapper,
+    # or a Stop hook that sent the agent back to work (attribution.py). Prompts
+    # recorded before the hook tagged them are worked out here, and so is a
+    # stored "user": older releases tagged peer messages and "Background (from
+    # the session …)" briefs that way.
+    if raw.get("type") == "prompt" and meta.get("origin") in (None, "", "user") and isinstance(raw.get("prompt"), str):
+        from prismor.runtime.attribution import prompt_origin
+        origin, said = prompt_origin(raw["prompt"])
+        meta = {**meta, "origin": origin}
+        if said and said != raw["prompt"].strip() and "user_message" not in out:
+            out["user_message"] = _clip(said)
+    if meta.get("origin"):
+        out["origin"] = str(meta["origin"])[:20]
+    # A message another desktop session sent: who sent it, linked when the app
+    # still knows which Claude session that was. Older rows are read from the text.
+    if out.get("origin") == "peer":
+        from prismor.runtime.attribution import claude_session_for, peer_sender
+        sender = ({"session": meta.get("from_session") or "", "name": meta.get("from_session_name") or ""}
+                  if meta.get("from_session") else peer_sender(str(raw.get("prompt") or "")) or {})
+        if sender.get("session"):
+            out["from_session"] = {"app_id": str(sender["session"])[:80], "name": str(sender.get("name") or "")[:200],
+                                   "session": claude_session_for(str(sender["session"]))}
+    if isinstance(meta.get("triggered_by"), dict):
+        out["triggered_by"] = {k: str(v)[:500] for k, v in meta["triggered_by"].items()}
     if meta.get("has_invisible_controls"):
         out["has_invisible_controls"] = True
     if meta.get("truncated"):
         out["truncated"] = True
+    # A base64 image reads as noise and is clipped mid-way; the Logs drawer
+    # draws it, so here it is only named.
+    for key, value in out.items():
+        if isinstance(value, str) and len(value) > 200:
+            out[key] = _strip_images(value, keep=False)[0]
     return out
 
 
@@ -1460,7 +1931,10 @@ def ensure_read_indexes() -> None:
     events(ts, type) lets the tool-call breakdown count from the index
     instead of reading every event row (7 s -> 30 ms on a 500 MB store).
     The partial prompt index does the same for the Sessions search, which
-    otherwise reads every event to find the prompts (8 s -> 50 ms, 2.9 GB)."""
+    otherwise reads every event to find the prompts (8 s -> 50 ms, 2.9 GB).
+    The partial findings index holds only findings that stopped a call, so the
+    blocked counts stop parsing every finding's JSON. SQLite keeps it right
+    whichever path writes a finding, which a stored counter would not be."""
     for ws in _state_query_workspaces():
         db_path = get_db_path(ws)
         if not db_path.exists():
@@ -1471,6 +1945,13 @@ def ensure_read_indexes() -> None:
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ts_type ON events(ts, type)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_events_prompt ON events(session_id) "
                              "WHERE type = 'prompt'")
+                conn.commit()
+                # Its WHERE must stay the text of _ENFORCED_SQL, or SQLite ignores it;
+                # a changed predicate needs a new index name.
+                conn.execute("DROP INDEX IF EXISTS idx_findings_enforced")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_stopped "
+                             "ON findings(session_id, event_index, finding_id) "
+                             "WHERE " + _ENFORCED_SQL.replace("f.", ""))
                 conn.commit()
             finally:
                 conn.close()
@@ -1502,6 +1983,47 @@ def _connect_ro(db_path: Path):
         return conn
     except Exception:
         return None
+
+
+class StoreReadError(RuntimeError):
+    """The database is there but could not be read."""
+
+
+_reads = threading.local()
+
+
+def _read_failed(db_path: Path, exc: Optional[Exception] = None) -> None:
+    """Note, for the reader that is running, that this database could not be
+    read (``exc`` None: not even opened). A missing file, and a table, column
+    or index an older version did not have, are not failures."""
+    if exc is None and not db_path.exists():
+        return
+    if isinstance(exc, sqlite3.OperationalError) and str(exc).startswith("no such "):
+        return
+    failed = getattr(_reads, "failed", None)
+    if failed is not None:
+        failed.setdefault(str(db_path), str(exc or "it could not be opened"))
+
+
+def _reports_failed_reads(read):
+    """For the dashboard's readers. Zeros from a database that could not be
+    read look like a quiet week: raise when none could be, and name the ones
+    left out under ``unreadable`` when others could. A short lock never gets
+    here, sqlite3 waits 5 s for it."""
+    @functools.wraps(read)
+    def wrapper(*args, **kwargs):
+        outer, failed = getattr(_reads, "failed", None), {}
+        _reads.failed = failed
+        try:
+            out = read(*args, **kwargs)
+        finally:
+            _reads.failed = outer
+        if failed and len(failed) >= len(_state_query_workspaces()):
+            raise StoreReadError("; ".join(f"Could not read {p}: {why}" for p, why in failed.items()))
+        if failed:
+            out["unreadable"] = sorted(failed)
+        return out
+    return wrapper
 
 
 def _state_query_workspaces() -> List[Path]:
@@ -1544,6 +2066,12 @@ def get_hook_latency_ms(limit: int = 5000) -> List[int]:
     return samples
 
 
+def pct_change(current: int, prior: Optional[int]) -> Optional[float]:
+    """None when there is nothing to compare with: 0% would say "no change"."""
+    return round((current - prior) / prior * 100, 1) if prior else None
+
+
+@_reports_failed_reads
 def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
     """Query all registered workspace DBs and return dashboard-shaped data.
 
@@ -1567,8 +2095,6 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
     threats_prev_acc = [0]  # boxed so nested scopes can mutate
     agent_blocks: Counter = Counter()
     tool_breakdown: Counter = Counter()
-    mcp_acc: Dict[str, Dict[str, Any]] = {}    # real MCP servers
-    skill_acc: Dict[str, Dict[str, Any]] = {}  # claude skills
 
     # keyed by date string → [total, flagged]
     timeseries_acc: Dict[str, List[int]] = {}
@@ -1578,43 +2104,51 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
     live_events_raw: List[Dict[str, Any]] = []
     top_users_acc: Dict[str, Dict[str, Any]] = {}
     severity_breakdown: Counter = Counter()
+    last_event_ts = ""
 
     for ws in workspaces:
         db_path = get_db_path(ws)
         conn = _connect_ro(db_path)
         if conn is None:
+            _read_failed(db_path)
             continue
         try:
+            row = conn.execute("SELECT MAX(ts) FROM events").fetchone()
+            last_event_ts = max(last_event_ts, row[0] or "")
+
             # ── KPIs ──────────────────────────────────────────────────────
             row = conn.execute(
-                "SELECT COUNT(*) FROM sessions WHERE updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)",
+                f"SELECT COUNT(*) FROM sessions s "  # nosec B608
+                f"WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
+                f"AND NOT ({_MCP_HANDSHAKE_SESSION_SQL})",
                 (f"-{hours} hours",),
             ).fetchone()
             active_sessions += (row[0] or 0)
 
             row = conn.execute(
-                "SELECT COUNT(*) FROM sessions WHERE updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
-                "AND updated_at < datetime('now', ?)",
+                f"SELECT COUNT(*) FROM sessions s "  # nosec B608
+                f"WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
+                f"AND s.updated_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
+                f"AND NOT ({_MCP_HANDSHAKE_SESSION_SQL})",
                 (f"-{hours * 2} hours", f"-{hours} hours"),
             ).fetchone()
             active_prev += (row[0] or 0)
 
-            row = conn.execute(
-                "SELECT COUNT(*) FROM events WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)",
-                (f"-{hours} hours",),
-            ).fetchone()
-            tool_calls_24h += (row[0] or 0)
-
-            row = conn.execute(
-                "SELECT COUNT(*) FROM events WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) "
-                "AND ts < datetime('now', ?)",
-                (f"-{hours * 2} hours", f"-{hours} hours"),
-            ).fetchone()
-            tool_calls_prev += (row[0] or 0)
+            from prismor.runtime import event_facts
+            counted = event_facts.count_calls(db_path, conn, hours)
+            if counted is None:  # not read into memory yet
+                counted = tuple(conn.execute(
+                    f"SELECT COALESCE(SUM(ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)), 0), "  # nosec B608
+                    f"COALESCE(SUM(ts < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)), 0) FROM events e "
+                    f"WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) AND {_ONE_ROW_PER_CALL_SQL}",  # module constant
+                    (f"-{hours} hours", f"-{hours} hours", f"-{hours * 2} hours"),
+                ).fetchone())
+            tool_calls_24h += counted[0]
+            tool_calls_prev += counted[1]
 
             row = conn.execute(
                 f"""
-                SELECT COUNT(*) FROM findings f
+                SELECT {_BLOCKED_CALLS_SQL} FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE {_ENFORCED_SQL}
                   AND s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
@@ -1625,11 +2159,11 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
 
             row = conn.execute(
                 f"""
-                SELECT COUNT(*) FROM findings f
+                SELECT {_BLOCKED_CALLS_SQL} FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE {_ENFORCED_SQL}
                   AND s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
-                  AND s.updated_at < datetime('now', ?)
+                  AND s.updated_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
                 """,  # _ENFORCED_SQL is a module constant  # nosec B608
                 (f"-{hours * 2} hours", f"-{hours} hours"),
             ).fetchone()
@@ -1659,7 +2193,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
                 FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
-                  AND s.updated_at <  datetime('now', ?)
+                  AND s.updated_at <  strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
                 """,
                 (f"-{hours * 2} hours", f"-{hours} hours"),
             ):
@@ -1680,7 +2214,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
                 timeseries_acc[day][0] += row["total_events"] or 0
             for row in conn.execute(
                 f"""
-                SELECT date(s.updated_at) as day, COUNT(*) as flagged_events
+                SELECT date(s.updated_at) as day, {_BLOCKED_CALLS_SQL} as flagged_events
                 FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-30 days') AND {_ENFORCED_SQL}
@@ -1697,7 +2231,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             # event_index — older join double-counted across the session.
             for row in conn.execute(
                 f"""
-                SELECT s.agent, COUNT(*) as blocked
+                SELECT s.agent, {_BLOCKED_CALLS_SQL} as blocked
                 FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
                 WHERE s.updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) AND {_ENFORCED_SQL}
@@ -1712,7 +2246,9 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             # Skip supply_chain events so they don't show up next to Bash/Read.
             for row in conn.execute(
                 "SELECT type, COUNT(*) as count FROM events "
-                "WHERE type != 'supply_chain' GROUP BY type"
+                "WHERE type != 'supply_chain' "
+                "AND ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) GROUP BY type",
+                (f"-{hours} hours",),
             ):
                 label = _TYPE_LABEL.get(row["type"] or "", row["type"] or "other")
                 tool_breakdown[label] += row["count"] or 0
@@ -1791,7 +2327,7 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             for row in conn.execute(
                 f"""
                 SELECT f.session_id as sid, s.agent, s.source,
-                       COUNT(f.finding_id) as blocked,
+                       {_BLOCKED_CALLS_SQL} as blocked,
                        MAX(s.updated_at) as last_seen_ts
                 FROM findings f
                 JOIN sessions s ON s.session_id = f.session_id
@@ -1818,40 +2354,6 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
                     top_users_acc[sid]["lastSeen"] = _relative_time_store(ts) if ts else ""
                     top_users_acc[sid]["lastSeenAbs"] = _absolute_time_store(ts) if ts else ""
 
-            # ── Top MCP servers + skills (parse raw_json — hook events
-            #    like Pre/PostToolUse are filtered out so the chart shows
-            #    real server / skill names instead of hook noise) ────────
-            for row in conn.execute(
-                f"""
-                SELECT e.raw_json, s.agent, (f.finding_id IS NOT NULL AND {_ENFORCED_SQL}) as blocked
-                FROM events e INDEXED BY idx_events_ts
-                JOIN sessions s ON s.session_id = e.session_id
-                LEFT JOIN findings f ON f.session_id = e.session_id
-                                    AND f.event_index = (
-                                      SELECT COUNT(*) FROM events e2
-                                      WHERE e2.session_id = e.session_id
-                                        AND e2.id < e.id
-                                    )
-                WHERE e.type != 'supply_chain'
-                  AND e.ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
-                  -- Only MCP and Skill calls are counted here; skip parsing the rest.
-                  AND (instr(e.raw_json, 'mcp__') > 0 OR instr(e.raw_json, 'mcp_server') > 0
-                       OR instr(e.raw_json, '"Skill"') > 0)
-                LIMIT 20000
-                """,  # _ENFORCED_SQL is a module constant  # nosec B608
-                (f"-{hours} hours",),
-            ):
-                info = _extract_mcp_or_tool(row["raw_json"] or "")
-                if info is None or info["kind"] == "tool":
-                    continue
-                acc = mcp_acc if info["kind"] == "mcp" else skill_acc
-                key = info["name"]
-                if key not in acc:
-                    acc[key] = {"name": key, "type": info["kind"], "calls": 0, "blocked": 0}
-                acc[key]["calls"] += 1
-                if row["blocked"]:
-                    acc[key]["blocked"] += 1
-
             # ── Severity breakdown (24h, gated on the finding's event ts) ─
             for row in conn.execute(
                 """
@@ -1864,19 +2366,15 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
                 (f"-{hours} hours",),
             ):
                 sev = (row["severity"] or "low").lower()
-                severity_breakdown[sev] += row["cnt"]
+                # Any other word (info) counts as low, so the four add up to every match.
+                severity_breakdown[sev if sev in ("critical", "high", "medium") else "low"] += row["cnt"]
 
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(db_path, exc)
         finally:
             conn.close()
 
     # ── Deltas ────────────────────────────────────────────────────────────────
-    def _pct_delta(current: int, prior: int) -> float:
-        if prior == 0:
-            return 0.0
-        return round((current - prior) / prior * 100, 1)
-
     # ── Block rate timeseries — fill 30-day window ────────────────────────────
     today = datetime.now(timezone.utc).date()
     timeseries: List[Dict[str, Any]] = []
@@ -1890,8 +2388,8 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             "passed": max(0, total - flagged),
         })
 
-    # ── Assemble threatsByCategory with all 6 keys always present ────────────
-    threats_out = {cat: threats_by_category.get(cat, 0) for cat in _DASH_CATEGORIES}
+    # ── Every category, plus the 6 usual ones at zero when absent ────────────
+    threats_out = {**dict.fromkeys(_DASH_CATEGORIES, 0), **threats_by_category}
 
     # ── Sort and trim ─────────────────────────────────────────────────────────
     top_patterns = sorted(patterns_acc.values(), key=lambda x: x["count"], reverse=True)[:20]
@@ -1901,14 +2399,6 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
     top_users = sorted(top_users_acc.values(), key=lambda x: x["blocked"], reverse=True)[:10]
     for u in top_users:
         u.pop("lastSeenTs", None)
-
-    # MCP + skills merged for the chart — MCP first (typically higher signal),
-    # then skills, capped at 15 entries.
-    combined = (
-        sorted(mcp_acc.values(),   key=lambda x: x["calls"], reverse=True) +
-        sorted(skill_acc.values(), key=lambda x: x["calls"], reverse=True)
-    )
-    top_mcp_and_skills = combined[:15]
 
     # Deduplicate live events (same ts+agent+action), keep 50
     seen = set()
@@ -1929,14 +2419,16 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
             "to": now_utc.isoformat(),
             "hours": hours,
         },
+        # Newest screened call, for the page's live dot.
+        "lastEventAbs": _absolute_time_store(last_event_ts),
         "kpis": {
             "activeSessions": active_sessions,
             "toolCallsInspected24h": tool_calls_24h,
             "dangerousCommandsPrevented24h": dangerous_prevented_24h,
             "deltas": {
-                "threats": _pct_delta(sum(threats_out.values()), threats_prev_acc[0]),
-                "tools": _pct_delta(tool_calls_24h, tool_calls_prev),
-                "dangerous": _pct_delta(dangerous_prevented_24h, dangerous_prev),
+                "threats": pct_change(sum(threats_out.values()), threats_prev_acc[0]),
+                "tools": pct_change(tool_calls_24h, tool_calls_prev),
+                "dangerous": pct_change(dangerous_prevented_24h, dangerous_prev),
             },
         },
         "threatsByCategory": threats_out,
@@ -1952,7 +2444,6 @@ def get_aggregate_stats(hours: int = 24) -> Dict[str, Any]:
         "topPatterns": top_patterns,
         "liveEvents": live_events_deduped,
         "topSessionsByBlocks": top_users,
-        "topMcpAndSkills": top_mcp_and_skills,
         "severityBreakdown": {
             "critical": severity_breakdown.get("critical", 0),
             "high": severity_breakdown.get("high", 0),
@@ -1983,6 +2474,21 @@ _VALID_SESSION_SORTS: Dict[str, str] = {
     "startedAt": "started_at",
     "updatedAt": "updated_at",
 }
+# Sorted as numbers: NULL counts as 0, never "" (mixing "" with ints breaks the sort).
+_NUMERIC_SESSION_SORTS = frozenset({"risk_score", "findings_count"})
+
+# An idle MCP gateway startup handshake: an ``mcp-gateway`` session with zero
+# findings whose recorded events are *only* ``mcp__*__connect`` network checks
+# (or no events at all). Historically written on every IDE reconnect/health-check
+# even when no MCP tool was ever invoked.
+_MCP_HANDSHAKE_SESSION_SQL = (
+    "s.agent = 'mcp-gateway' AND COALESCE(s.findings_count, 0) = 0 "
+    "AND NOT EXISTS ("
+    "  SELECT 1 FROM events e "
+    "  WHERE e.session_id = s.session_id "
+    "    AND (e.type != 'network' OR COALESCE(e.raw_json, '') NOT LIKE '%__connect\"%')"
+    ")"
+)
 
 
 def _since_filter(since_hours: int):
@@ -2003,6 +2509,7 @@ def _since_filter(since_hours: int):
     return keep
 
 
+@_reports_failed_reads
 def get_sessions_page(
     page: int = 1,
     limit: int = 20,
@@ -2014,14 +2521,18 @@ def get_sessions_page(
     findings: str = "",
     min_risk: int = 0,
     since_hours: int = 0,
+    include_mcp_handshakes: bool = False,
 ) -> Dict[str, Any]:
     """Return a paginated list of sessions across all registered workspaces.
 
     Filters apply before paging: ``agent`` and ``workspace`` match exactly,
     ``search`` is a substring of the session id or of any prompt in it,
     ``findings`` is ``with`` or ``clean``, ``min_risk`` is a floor on the risk score and ``since_hours``
-    keeps sessions active within that window. ``facets`` lists the agents and
-    workspaces of the unfiltered set so a picker can offer every value.
+    keeps sessions active within that window. Idle MCP gateway connect-only
+    handshakes are excluded unless ``include_mcp_handshakes`` is True; their
+    count is returned as ``hiddenMcpHandshakes`` so the UI can offer a toggle.
+    ``facets`` lists the agents and workspaces of the unfiltered set so a
+    picker can offer every value.
     """
     sort_col = _VALID_SESSION_SORTS.get(sort, "updated_at")
     reverse = direction.lower() != "asc"
@@ -2032,13 +2543,16 @@ def get_sessions_page(
         db_path = get_db_path(ws)
         conn = _connect_ro(db_path)
         if conn is None:
+            _read_failed(db_path)
             continue
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
-            name_col = "agent_name" if "agent_name" in cols else "agent"
+            name_col = "s.agent_name" if "agent_name" in cols else "s.agent"
             for row in conn.execute(
-                f"SELECT session_id, agent, {name_col} as agent_name, source, risk_score, findings_count, "  # nosec B608
-                "started_at, updated_at, workspace_path FROM sessions"
+                f"SELECT s.session_id, s.agent, {name_col} as agent_name, s.source, s.risk_score, s.findings_count, "  # nosec B608
+                f"s.started_at, s.updated_at, s.workspace_path, "
+                f"CASE WHEN {_MCP_HANDSHAKE_SESSION_SQL} THEN 1 ELSE 0 END AS is_mcp_handshake "
+                f"FROM sessions s"
             ):
                 workspace_path = row["workspace_path"] or str(ws)
                 rows.append({
@@ -2052,13 +2566,14 @@ def get_sessions_page(
                     "startedAtAbs": _absolute_time_store(row["started_at"] or ""),
                     "updatedAt": _relative_time_store(row["updated_at"]) if row["updated_at"] else "",
                     "updatedAtAbs": _absolute_time_store(row["updated_at"] or ""),
-                    "_sortRaw": row[sort_col] or "",
+                    "_sortRaw": row[sort_col] or (0 if sort_col in _NUMERIC_SESSION_SORTS else ""),
                     "_updatedRaw": row["updated_at"] or "",
+                    "isMcpHandshake": bool(row["is_mcp_handshake"]),
                     "workspace": workspace_path,
                     "workspaceName": Path(workspace_path).name if workspace_path else "",
                 })
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(db_path, exc)
         finally:
             conn.close()
 
@@ -2075,7 +2590,7 @@ def get_sessions_page(
     needle = (search or "").strip().lower()
     rows = [
         r for r in rows
-        if (not agent or r["agent"] == agent)
+        if (not agent or agent in (r["agent"], r["agentName"]))
         and (not workspace or r["workspace"] == workspace)
         and (findings != "with" or r["findingsCount"] > 0)
         and (findings != "clean" or r["findingsCount"] == 0)
@@ -2089,8 +2604,13 @@ def get_sessions_page(
         hits = _sessions_with_prompt(needle, workspaces)
         rows = [r for r in rows if needle in r["sessionId"].lower() or r["sessionId"] in hits]
 
-    rows.sort(key=lambda x: x["_sortRaw"] or "", reverse=reverse)
+    hidden_mcp_handshakes = sum(1 for r in rows if r["isMcpHandshake"])
+    if not include_mcp_handshakes:
+        rows = [r for r in rows if not r["isMcpHandshake"]]
+
+    rows.sort(key=lambda x: x["_sortRaw"], reverse=reverse)
     total = len(rows)
+    findings_total = sum(r["findingsCount"] for r in rows)
     limit = max(1, min(limit, 200))
     pages = max(1, (total + limit - 1) // limit)
     page = max(1, min(page, pages))
@@ -2103,7 +2623,16 @@ def get_sessions_page(
     for r in items:
         r["title"] = titles.get(r["sessionId"], "")
 
-    return {"items": items, "total": total, "page": page, "pages": pages, "limit": limit, "facets": facets}
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "pages": pages,
+        "limit": limit,
+        "facets": facets,
+        "findingsTotal": findings_total,
+        "hiddenMcpHandshakes": hidden_mcp_handshakes,
+    }
 
 
 def _sessions_with_prompt(needle: str, workspaces: List[Path]) -> set:
@@ -2113,6 +2642,7 @@ def _sessions_with_prompt(needle: str, workspaces: List[Path]) -> set:
     for ws in workspaces:
         conn = _connect_ro(get_db_path(ws))
         if conn is None:
+            _read_failed(get_db_path(ws))
             continue
         try:
             out.update(sid for (sid,) in conn.execute(
@@ -2120,8 +2650,8 @@ def _sessions_with_prompt(needle: str, workspaces: List[Path]) -> set:
                 "AND instr(lower(content_text), ?) > 0",
                 (needle,),
             ))
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            _read_failed(get_db_path(ws), exc)
         finally:
             conn.close()
     return out
@@ -2131,6 +2661,7 @@ def _first_prompts(session_ids: List[str], workspaces: List[Path]) -> Dict[str, 
     """What each session was started to do: its first real prompt, one line.
     A person recognises "fix the login bug" where a session id says nothing.
     Slash-command wrappers and pasted tags are skipped."""
+    from prismor.runtime.attribution import prompt_label
     want, out = set(session_ids), {}
     for ws in workspaces:
         if not want:
@@ -2141,12 +2672,19 @@ def _first_prompts(session_ids: List[str], workspaces: List[Path]) -> Dict[str, 
         try:
             for sid in list(want):
                 for (text,) in conn.execute(
-                    "SELECT substr(content_text, 1, 400) FROM events WHERE session_id = ? "
-                    "AND type = 'prompt' ORDER BY id LIMIT 5",
+                    "SELECT substr(content_text, 1, 20000) FROM events WHERE session_id = ? "
+                    "AND type = 'prompt' ORDER BY id LIMIT 20",
                     (sid,),
                 ):
-                    line = re.sub(r"<[^>]+>", " ", text or "")
-                    line = " ".join(line.split())
+                    # A finished background task or a subagent's hand-back is
+                    # a prompt row too; nobody typed it.
+                    if (text or "").lstrip().startswith(("<task-notification", "<agent-message")):
+                        continue
+                    # An app wrapper (<system-reminder>…) can fill the first KBs;
+                    # the title is what the person typed after it.
+                    line = re.sub(r"<[^>]+>", " ", prompt_label(text or ""))
+                    # Rows stored before patterned masking still hold raw keys.
+                    line = " ".join(mask_secret_patterns(line).split())
                     if line and not line.startswith("/") and not line.lower().startswith(("caveat:", "clear")):
                         out[sid] = line[:140]
                         want.discard(sid)
@@ -2156,6 +2694,75 @@ def _first_prompts(session_ids: List[str], workspaces: List[Path]) -> Dict[str, 
         finally:
             conn.close()
     return out
+
+
+# What each event row called, by row id: ("mcp"|"skill"|"tool"|"", name), or
+# None for a row that names no MCP server or skill. Finding out means reading and
+# parsing its JSON, but a stored row never changes and AUTOINCREMENT never
+# reuses an id, so each row is read once per dashboard run (event_facts.calls).
+_MCP_ROWS = 20000
+
+
+@_reports_failed_reads
+def get_top_mcp_and_skills(hours: int = 24) -> Dict[str, Any]:
+    """The busiest MCP servers and skills. Reads the newest ``_MCP_ROWS``
+    calls in the window; ``capped`` says when that left some out."""
+    from prismor.runtime.event_facts import facts_for
+    acc: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    matched = 0
+    for ws in _state_query_workspaces():
+        db_path = get_db_path(ws)
+        conn = _connect_ro(db_path)
+        if conn is None:
+            _read_failed(db_path)
+            continue
+        seen = facts_for(db_path).calls
+        try:
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM events WHERE type != 'supply_chain' "
+                "AND ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) ORDER BY ts DESC", (f"-{hours} hours",))]
+            # findings.event_index is the event's position in its whole session.
+            blocked = {r[0] for r in conn.execute(
+                f"""
+                WITH stopped AS (
+                    SELECT f.session_id, f.event_index FROM findings f
+                    WHERE {_ENFORCED_SQL} AND f.event_index IS NOT NULL
+                ), numbered AS (
+                    SELECT id, session_id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY id) - 1 AS rn
+                    FROM events WHERE session_id IN (SELECT session_id FROM stopped)
+                )
+                SELECT n.id FROM numbered n
+                WHERE (n.session_id, n.rn) IN (SELECT session_id, event_index FROM stopped)
+                """)}  # _ENFORCED_SQL is a module constant  # nosec B608
+            for at in range(0, len(ids), 500):
+                if matched >= _MCP_ROWS:
+                    break
+                chunk = ids[at:at + 500]
+                new = [i for i in chunk if i not in seen]
+                if new:
+                    found = {r[0]: r[1] for r in conn.execute(
+                        "SELECT id, raw_json FROM events WHERE id IN (" + ",".join("?" * len(new)) + ") "  # nosec B608
+                        "AND (instr(raw_json, 'mcp__') > 0 OR instr(raw_json, 'mcp_server') > 0 "
+                        "OR instr(raw_json, '\"Skill\"') > 0)", new)}
+                    for i in new:
+                        info = _extract_mcp_or_tool(found[i]) if i in found else None
+                        seen[i] = (info["kind"], info["name"]) if info else ("", "") if i in found else None
+                for i in chunk:
+                    call = seen.get(i)
+                    if call is None or matched >= _MCP_ROWS:
+                        continue
+                    matched += 1
+                    if call[0] in ("mcp", "skill"):
+                        row = acc.setdefault(call, {"name": call[1], "type": call[0], "calls": 0, "blocked": 0})
+                        row["calls"] += 1
+                        row["blocked"] += i in blocked
+        except Exception as exc:
+            _read_failed(db_path, exc)
+        finally:
+            conn.close()
+    # MCP first (typically higher signal), then skills.
+    items = sorted(acc.values(), key=lambda x: (x["type"] != "mcp", -x["calls"]))[:15]
+    return {"items": items, "capped": matched >= _MCP_ROWS}
 
 
 def get_mcp_usage(hours: int = 24 * 7) -> Dict[str, Dict[str, Any]]:
@@ -2227,38 +2834,26 @@ def get_mcp_usage(hours: int = 24 * 7) -> Dict[str, Dict[str, Any]]:
 # The finding join is narrowed to network decisions: an event can carry a
 # finding about something else entirely (a secret in the command, say), and
 # counting that as a blocked network call would overstate the number.
-
+#
 # `findings.event_index` is an event's position in its WHOLE session, so the
 # numbering must not be windowed: filtering by ts first restarts it at 0 and
 # silently joins a session's findings onto the wrong events whenever that
-# session began before the cutoff. Number everything, then filter.
-# Only the window's events are read, through the ts index; each one's
-# position in its session (what findings key on) is counted from the
-# (session_id, id) index. Numbering every event in the store instead read
-# the whole table and took seconds on a large one.
-_NET_SQL = """
-SELECT x.session_id, x.ts, x.type, x.command_text, x.url_text, f.enrichment_json
-FROM (
-    SELECT e.id, e.session_id, e.ts, e.type, e.command_text, e.url_text,
-           (SELECT COUNT(*) FROM events e2
-             WHERE e2.session_id = e.session_id AND e2.id < e.id) AS rn
-    FROM events e INDEXED BY idx_events_ts
-    WHERE e.ts >= ?
-      AND ((e.url_text IS NOT NULL AND e.url_text != '')
-       OR e.command_text LIKE '%://%' OR e.command_text LIKE '%curl%'
-       OR e.command_text LIKE '%wget%' OR e.command_text LIKE '%git %'
-       OR e.command_text LIKE '%ssh %' OR e.command_text LIKE '%scp %'
-       OR e.command_text LIKE '%nc %')
-    ORDER BY e.id DESC
-    LIMIT 40000
-) x
-LEFT JOIN findings f
-       ON f.session_id = x.session_id AND f.event_index = x.rn
-      AND (f.category = 'network_isolation' OR f.enrichment_json LIKE '%egressHost%')
-ORDER BY x.id DESC
+# session began before the cutoff.
+_NET_VERDICT_SQL = """
+WITH decided AS (
+    SELECT session_id, event_index, enrichment_json FROM findings
+    WHERE event_index IS NOT NULL
+      AND (category = 'network_isolation' OR enrichment_json LIKE '%egressHost%')
+), numbered AS (
+    SELECT id, session_id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY id) - 1 AS rn
+    FROM events WHERE session_id IN (SELECT session_id FROM decided)
+)
+SELECT n.id, d.enrichment_json FROM numbered n
+JOIN decided d ON d.session_id = n.session_id AND d.event_index = n.rn
 """
 
 
+@_reports_failed_reads
 def get_network_calls(hours: int = 24 * 7, limit: int = 50) -> Dict[str, Any]:
     """Destinations the recorded sessions reached, busiest first.
 
@@ -2269,42 +2864,38 @@ def get_network_calls(hours: int = 24 * 7, limit: int = 50) -> Dict[str, Any]:
     """
     from datetime import datetime, timedelta, timezone
 
-    from prismor.runtime.egress import extract_destinations
+    from prismor.runtime.event_facts import network_calls
 
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
     hosts: Dict[str, Dict[str, Any]] = {}
     total = 0
 
     for workspace in _state_query_workspaces():
-        conn = _connect_ro(get_db_path(workspace))
+        db_path = get_db_path(workspace)
+        conn = _connect_ro(db_path)
         if conn is None:
+            _read_failed(db_path)
             continue
         try:
             agents = {r["session_id"]: (r["agent"] or "unknown")
                       for r in conn.execute("SELECT session_id, agent FROM sessions")}
-            for row in conn.execute(_NET_SQL, (cutoff,)):
-                event = {"type": row["type"] or "", "command": row["command_text"] or "",
-                         "url": row["url_text"] or ""}
+            verdicts: Dict[int, str] = {}
+            for event_id, enrichment in conn.execute(_NET_VERDICT_SQL):
                 try:
-                    destinations = extract_destinations(event)
-                except Exception:
-                    continue
-                if not destinations:
-                    continue
-                verdict = ""
-                if row["enrichment_json"]:
-                    try:
-                        verdict = "blocked" if _enforced(json.loads(row["enrichment_json"])) else "warned"
-                    except ValueError:
-                        verdict = "blocked"
-                session, ts = row["session_id"], row["ts"] or ""
-                for dest in destinations:
-                    entry = hosts.get(dest.host)
+                    stopped = not enrichment or _enforced(json.loads(enrichment))
+                except ValueError:
+                    stopped = True
+                if stopped or event_id not in verdicts:
+                    verdicts[event_id] = "blocked" if stopped else "warned"
+            for event_id, session, ts, destinations in network_calls(db_path, conn, cutoff, 40000):
+                verdict = verdicts.get(event_id, "")
+                for host, private in destinations:
+                    entry = hosts.get(host)
                     if entry is None:
-                        entry = hosts[dest.host] = {
-                            "host": dest.host, "calls": 0, "blocked": 0, "warned": 0,
+                        entry = hosts[host] = {
+                            "host": host, "calls": 0, "blocked": 0, "warned": 0,
                             "sessions": set(), "agents": set(), "lastTs": ts,
-                            "private": dest.is_private,
+                            "private": private,
                         }
                     total += 1
                     entry["calls"] += 1
@@ -2313,8 +2904,8 @@ def get_network_calls(hours: int = 24 * 7, limit: int = 50) -> Dict[str, Any]:
                     entry["sessions"].add(session)
                     entry["agents"].add(agents.get(session, "unknown"))
                     entry["lastTs"] = max(entry["lastTs"] or ts, ts)
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(db_path, exc)
         finally:
             conn.close()
 
@@ -2344,25 +2935,28 @@ _PKG_NAME_RE = re.compile(r"^(?:@[a-z0-9._-]+/)?[A-Za-z][A-Za-z0-9._-]{1,100}$")
 
 # Narrow the scan in SQL: a dependency always leaves one of these marks, and
 # the alternative is a json.loads() of every tool call ever recorded.
-# Pinned to the ts index like _NET_SQL: left to itself SQLite walks the id
+# Pinned to the ts index: left to itself SQLite walks the id
 # order for the ORDER BY and reads the whole table (8s vs 1.6s on a 3GB store).
 _DEP_SQL = """
     SELECT session_id, ts, raw_json, command_text, url_text
-    FROM events INDEXED BY idx_events_ts
-    WHERE ts >= ? AND (
+    FROM events e INDEXED BY idx_events_ts
+    WHERE ts >= ? AND {one_row_per_call} AND (
         raw_json LIKE '%mcp__%' OR raw_json LIKE '%"Skill"%'
         OR command_text LIKE '%@@SECRET:%' OR url_text LIKE '%@@SECRET:%'
         OR command_text LIKE '%install%' OR command_text LIKE '%add %'
-        OR command_text LIKE '% get %')
+        OR command_text LIKE '% get %'
+        OR command_text LIKE '%npm i%' OR command_text LIKE '%npm up%'
+        OR command_text LIKE '%yarn up%' OR command_text LIKE '%bun %')
     ORDER BY id DESC
     LIMIT 40000
-"""
+""".replace("{one_row_per_call}", _ONE_ROW_PER_CALL_SQL)  # constant splice  # nosec B608
 
 
 def _installed_packages(command: str) -> List[Tuple[str, str, str]]:
     """``(ecosystem, name, version)`` for every registry install in a shell
     command. Reuses the parser the supply-chain rule gates installs with, so
-    this view and that verdict always agree on what counts as an install."""
+    this view and that verdict always agree on what counts as an install.
+    A tool run once (`npx jest`) is left out: it may be the project's own copy."""
     try:
         from prismor.runtime.policy_engine import _iter_install_argvs
         from supplychain.ecosystems.detector import detect_install
@@ -2374,7 +2968,7 @@ def _installed_packages(command: str) -> List[Tuple[str, str, str]]:
             event = detect_install(argv)
         except Exception:
             continue
-        for spec in (event.packages if event else []):
+        for spec in (event.packages if event and not event.run_once else []):
             # A redirection or a log path parses as an argument; only a
             # registry name with a plausible shape is a dependency.
             if spec.source == "registry" and _PKG_NAME_RE.match(spec.name):
@@ -2409,6 +3003,7 @@ def _service_of(command: str, hosts: List[str]) -> List[str]:
     return ["(local)"]
 
 
+@_reports_failed_reads
 def get_dependency_usage(hours: int = 24 * 30, limit: int = 5000) -> Dict[str, Any]:
     """Every external dependency an agent used in the window, one row per
     (part, name, target, session). See the block comment above for the grain."""
@@ -2450,6 +3045,7 @@ def get_dependency_usage(hours: int = 24 * 30, limit: int = 5000) -> Dict[str, A
     for workspace in _state_query_workspaces():
         conn = _connect_ro(get_db_path(workspace))
         if conn is None:
+            _read_failed(get_db_path(workspace))
             continue
         try:
             who_by_session = {
@@ -2502,8 +3098,8 @@ def get_dependency_usage(hours: int = 24 * 30, limit: int = 5000) -> Dict[str, A
                 add("package", row["package_name"] or "?", row["ecosystem"] or "unknown",
                     session, who_by_session.get(session, ("", str(workspace))), row["ts"] or "",
                     " ".join(filter(None, (row["package_version"], row["verdict"]))))
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(get_db_path(workspace), exc)
         finally:
             conn.close()
 
@@ -2513,6 +3109,7 @@ def get_dependency_usage(hours: int = 24 * 30, limit: int = 5000) -> Dict[str, A
     return {"rows": out[:limit], "hours": hours, "truncated": len(out) > limit}
 
 
+@_reports_failed_reads
 def get_findings_page(
     page: int = 1,
     limit: int = 25,
@@ -2525,7 +3122,8 @@ def get_findings_page(
     """Return a paginated, filtered list of findings across all registered workspaces,
     limited to the last ``since_hours`` when set (the dashboard's time window)."""
     severity_filter = severity.lower() if severity else ""
-    raw_cats = _REVERSE_CATEGORY_MAP.get(category, [category]) if category else []
+    # The name itself too: a rule can store a dashboard category as its own.
+    raw_cats = [*_REVERSE_CATEGORY_MAP.get(category, []), category] if category else []
     workspaces = _state_query_workspaces()
     rows: List[Dict[str, Any]] = []
 
@@ -2533,6 +3131,7 @@ def get_findings_page(
         db_path = get_db_path(ws)
         conn = _connect_ro(db_path)
         if conn is None:
+            _read_failed(db_path)
             continue
         try:
             where_clauses: List[str] = []
@@ -2606,8 +3205,8 @@ def get_findings_page(
                     "_db": db_path,
                     "_trigId": row["trig_id"],
                 })
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(db_path, exc)
         finally:
             conn.close()
 
@@ -2638,8 +3237,8 @@ def get_findings_page(
                     ids,
                 ):
                     found[ev["id"]] = ev
-            except Exception:
-                pass
+            except Exception as exc:
+                _read_failed(db_path, exc)
             finally:
                 conn.close()
         for r in page_rows:
@@ -2667,7 +3266,8 @@ _HOOK_TIMINGS_MIGRATED: Set[Path] = set()
 
 
 def record_hook_timing(workspace: Path, session_id: str, ts: str, hook_event: str, hook_ms: int,
-                       agent: str = "", detail: Optional[Dict[str, Any]] = None) -> None:
+                       agent: str = "", detail: Optional[Dict[str, Any]] = None,
+                       timeout: float = 2.0) -> None:
     """How long one hook process took, keyed to the event it screened.
 
     ``detail`` is prismor.runtime.perf.snapshot(): per-stage ms, per-rule
@@ -2682,7 +3282,7 @@ def record_hook_timing(workspace: Path, session_id: str, ts: str, hook_event: st
         return
     db_path = get_db_path(workspace)
     try:
-        conn = sqlite3.connect(db_path, timeout=2)
+        conn = sqlite3.connect(db_path, timeout=timeout)
         try:
             conn.execute(_HOOK_TIMINGS_DDL)
             if db_path not in _HOOK_TIMINGS_MIGRATED:
@@ -2781,78 +3381,89 @@ def _hook_timings(conn, session_id: str = "", limit: int = 5000) -> Dict[tuple, 
         return {}
 
 
+@_reports_failed_reads
 def get_events_page(
     page: int = 1,
     limit: int = 30,
     verdict: str = "",
     agent: str = "",
     since_hours: int = 0,
+    rule: str = "",
 ) -> Dict[str, Any]:
     """Return a paginated, filtered list of events across all registered workspaces,
-    limited to the last ``since_hours`` when set."""
+    limited to the last ``since_hours`` when set. ``rule`` narrows to events whose
+    ``policy.ruleId`` matches; ``rules`` lists the rule ids (with counts) among the
+    verdict-filtered events, for the dashboard's rule dropdown."""
     workspaces = _state_query_workspaces()
     rows: List[Dict[str, Any]] = []
+    limit = max(1, min(limit, 200))
+    page = max(1, page)
 
     for ws in workspaces:
         db_path = get_db_path(ws)
         conn = _connect_ro(db_path)
         if conn is None:
+            _read_failed(db_path)
             continue
         try:
             timings = _hook_timings(conn)
-            where_clauses: List[str] = []
+            scoped_rules: Dict[Tuple[str, str], Any] = {}  # one file read per session, not per event
+            agent_where = ""
+            event_where_clauses: List[str] = []
             params: List[Any] = []
-            limit = max(1, min(limit, 200))
-            page = max(1, page)
-            if verdict == "blocked":
-                fetch_limit = max(300, page * limit * 12)
-            elif verdict == "allowed" or agent:
-                fetch_limit = max(300, page * limit * 5)
-            else:
-                fetch_limit = max(200, page * limit * 3)
-            fetch_limit = min(fetch_limit, 1200)
             if agent:
-                where_clauses.append("s.agent = ?")
-                params.append(agent)
-            where = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+                by_agent = "session_id IN (SELECT session_id FROM sessions WHERE agent = ?)"
+                agent_where = f"WHERE {by_agent}"
+                event_where_clauses.append(by_agent)
+                params += [agent, agent]
+            if since_hours and since_hours > 0:
+                # Pad by 24 h in SQL so non-UTC ISO-8601 offsets are never
+                # dropped early; _since_filter() below enforces the exact cutoff.
+                event_where_clauses.append("ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)")
+                params.append(f"-{int(since_hours) + 24} hours")
+            event_where = ("WHERE " + " AND ".join(event_where_clauses)) if event_where_clauses else ""
             # verdict/severity must reflect THIS event, not the session as a
             # whole — the previous `s.findings_count > 0` check plus an
             # unscoped `LEFT JOIN findings ON session_id` marked every event
             # in a flagged session as "blocked", including ones that were
-            # actually allowed. Number events per session and join findings
-            # on the matching event_index instead — see PrismorSec/prismor#130.
+            # actually allowed. Number events across each full session before
+            # time-window filtering so findings.event_index still lines up, and
+            # avoid page-dependent pre-slicing so agent filters and totals stay
+            # accurate across pages — see PrismorSec/prismor#130 and #1290.
+            # Only ids are numbered (a covering index answers it), and event rows
+            # are read for the newest 20000 alone: they carry the raw hook payload,
+            # and numbering whole rows took ~14 s on a 5.5 GB store.
             for row in conn.execute(
                 f"""
-                WITH recent_events AS (
-                    SELECT *
+                WITH numbered AS (
+                    SELECT id, ROW_NUMBER() OVER (
+                        PARTITION BY session_id ORDER BY id
+                    ) - 1 AS rn
                     FROM events
-                    ORDER BY ts DESC
-                    LIMIT ?
+                    {agent_where}
                 ),
-                numbered_events AS (
-                    SELECT re.*,
-                           (
-                               SELECT COUNT(*)
-                               FROM events e2
-                               WHERE e2.session_id = re.session_id
-                                 AND e2.id < re.id
-                           ) AS rn
-                    FROM recent_events re
+                recent AS (
+                    SELECT id
+                    FROM events
+                    {event_where}
+                    ORDER BY ts DESC, id DESC
+                    LIMIT 20000
                 )
-                SELECT e.ts, e.session_id, s.agent, s.workspace_path,
-                       e.rn as event_index,
+                SELECT e.id as event_id, e.ts, e.session_id, s.agent, s.workspace_path,
+                       n.rn as event_index,
                        e.type as action_type,
                        e.command_text, e.path_text, e.url_text, e.raw_json,
                        f.finding_id, f.severity, f.category, f.title,
                        f.evidence, f.enrichment_json,
                        CASE WHEN f.finding_id IS NOT NULL THEN 'blocked' ELSE 'allowed' END as verdict
-                FROM numbered_events e
+                FROM recent r
+                CROSS JOIN events e ON e.id = r.id
+                JOIN numbered n ON n.id = e.id
                 JOIN sessions s ON s.session_id = e.session_id
-                LEFT JOIN findings f ON f.session_id = e.session_id AND f.event_index = e.rn
-                {where}
-                ORDER BY e.ts DESC LIMIT 5000
+                LEFT JOIN findings f ON f.session_id = e.session_id AND f.event_index = n.rn
+                ORDER BY e.ts DESC, e.id DESC
                 """,  # nosec B608
-                [fetch_limit] + params,
+                params,
             ):
                 action_parts = []
                 if row["action_type"]:
@@ -2885,7 +3496,10 @@ def get_events_page(
                 if not finding_id and isinstance(raw, dict):
                     try:
                         from prismor.runtime.scoped_agent import load_scoped_rules, check_scoped_rules
-                        scoped = load_scoped_rules(Path(row["workspace_path"] or str(ws)), row["session_id"] or "")
+                        key = (row["workspace_path"] or str(ws), row["session_id"] or "")
+                        if key not in scoped_rules:
+                            scoped_rules[key] = load_scoped_rules(Path(key[0]), key[1])
+                        scoped = scoped_rules[key]
                         if scoped:
                             inferred = check_scoped_rules(scoped, raw, session_id=row["session_id"] or "")
                             if inferred:
@@ -2913,6 +3527,7 @@ def get_events_page(
                     "ts": _relative_time_store(ts_raw) if ts_raw else "",
                     "tsAbs": _absolute_time_store(ts_raw),
                     "_tsRaw": ts_raw,
+                    "_eventId": row["event_id"],
                     "agent": row["agent"] or "unknown",
                     "action": ": ".join(action_parts) if action_parts else "event",
                     "toolTag": tool_tag,
@@ -2935,8 +3550,8 @@ def get_events_page(
                         "source": enrichment.get("source") or ("finding" if finding_id else ""),
                     },
                 })
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(db_path, exc)
         finally:
             conn.close()
 
@@ -2950,13 +3565,21 @@ def get_events_page(
             deduped.append(ev)
     keep = _since_filter(since_hours)
     deduped = [e for e in deduped if keep(e["_tsRaw"])]
-    deduped.sort(key=lambda x: x["_tsRaw"] or "", reverse=True)
+    deduped.sort(key=lambda x: (x["_tsRaw"] or "", x.get("_eventId", 0)), reverse=True)
     if verdict == "blocked":
         deduped = [ev for ev in deduped if ev.get("verdict") == "blocked"]
     elif verdict == "warned":
         deduped = [ev for ev in deduped if ev.get("verdict") == "warned"]
     elif verdict == "allowed":
         deduped = [ev for ev in deduped if ev.get("verdict") == "allowed"]
+
+    rule_counts: Dict[str, int] = {}
+    for ev in deduped:
+        rid = ev["policy"]["ruleId"]
+        if rid:
+            rule_counts[rid] = rule_counts.get(rid, 0) + 1
+    if rule:
+        deduped = [ev for ev in deduped if ev["policy"]["ruleId"] == rule]
 
     all_agents = sorted({ev["agent"] for ev in deduped})
     total = len(deduped)
@@ -2966,10 +3589,12 @@ def get_events_page(
     items = deduped[offset: offset + limit]
     for r in items:
         r.pop("_tsRaw", None)
+        r.pop("_eventId", None)
 
     return {
         "items": items, "total": total, "page": page, "pages": pages, "limit": limit,
         "agents": all_agents,
+        "rules": [{"id": k, "count": v} for k, v in sorted(rule_counts.items(), key=lambda kv: (-kv[1], kv[0]))],
     }
 
 
@@ -3128,6 +3753,7 @@ def _extract_advisory_ids(signals_json: str) -> List[str]:
 _HOOK_INSTALL_TITLE = re.compile(r"(\w+) install: (\S+) \(score (\d+)/100")
 
 
+@_reports_failed_reads
 def get_supply_chain_stats(hours: int = 24) -> Dict[str, Any]:
     """Aggregate supply chain enforcement data across all registered workspaces."""
     from collections import Counter
@@ -3150,6 +3776,7 @@ def get_supply_chain_stats(hours: int = 24) -> Dict[str, Any]:
         db_path = get_db_path(ws)
         conn = _connect_ro(db_path)
         if conn is None:
+            _read_failed(db_path)
             continue
         try:
             for row in conn.execute(
@@ -3302,8 +3929,8 @@ def get_supply_chain_stats(hours: int = 24) -> Dict[str, Any]:
                     "lastSeenAbs": _absolute_time_store(row["last_seen"] or ""),
                     "_tsRaw": row["last_seen"] or "",
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            _read_failed(db_path, exc)
         finally:
             conn.close()
 
@@ -3382,40 +4009,83 @@ def _insert_fail_open(workspace: Path, sql: str, params: tuple) -> int:
         return 0
 
 
-def record_token_usage(
-    *,
+_TOKEN_UPSERT = """
+    INSERT INTO token_usage (
+        message_id, session_id, workspace_path, ts, model,
+        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_1h_tokens,
+        reported_cost_usd, agent, subject, latency_ms, tier, reasoning_tokens
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(message_id) DO UPDATE SET
+        reported_cost_usd = COALESCE(excluded.reported_cost_usd, reported_cost_usd),
+        tier = COALESCE(excluded.tier, tier),
+        reasoning_tokens = MAX(COALESCE(reasoning_tokens, 0), excluded.reasoning_tokens),
+        agent = COALESCE(agent, excluded.agent),
+        subject = COALESCE(subject, excluded.subject),
+        latency_ms = COALESCE(latency_ms, excluded.latency_ms),
+        input_tokens = MAX(COALESCE(input_tokens, 0), excluded.input_tokens),
+        output_tokens = MAX(COALESCE(output_tokens, 0), excluded.output_tokens),
+        cache_read_tokens = MAX(COALESCE(cache_read_tokens, 0), excluded.cache_read_tokens),
+        cache_creation_tokens = MAX(COALESCE(cache_creation_tokens, 0), excluded.cache_creation_tokens),
+        cache_1h_tokens = MAX(COALESCE(cache_1h_tokens, 0), excluded.cache_1h_tokens)
+    WHERE excluded.input_tokens > COALESCE(input_tokens, 0) OR excluded.output_tokens > COALESCE(output_tokens, 0)
+       OR excluded.cache_read_tokens > COALESCE(cache_read_tokens, 0)
+       OR excluded.cache_creation_tokens > COALESCE(cache_creation_tokens, 0)
+       OR excluded.cache_1h_tokens > COALESCE(cache_1h_tokens, 0)
+       OR (excluded.reported_cost_usd IS NOT NULL AND reported_cost_usd IS NOT excluded.reported_cost_usd)
+"""
+
+
+def record_token_usages(
     workspace: Path,
     session_id: str,
-    ts: str,
-    message_id: str,
-    model: str,
-    input_tokens: int,
-    output_tokens: int,
-    cache_read_tokens: int,
-    cache_creation_tokens: int,
-    cache_1h_tokens: int = 0,
-) -> bool:
-    """Record one assistant turn's real Anthropic token usage. Fail-open.
+    rows: List[Dict[str, Any]],
+    *,
+    raise_on_error: bool = False,
+) -> List[bool]:
+    """Record assistant turns' token usage in one connection. Fail-open by default.
 
-    Deduped on ``message_id`` — a single assistant turn can trigger several
+    Deduped on ``message_id`` -- a single assistant turn can trigger several
     PostToolUse hooks (parallel tool calls), which would otherwise count the
-    same turn's usage multiple times. Returns True only for a new row.
+    same turn's usage multiple times. A repeat keeps the larger count per
+    bucket: subagent transcripts write one line per content block with
+    output_tokens still growing, so the first line seen undercounts.
+    Returns, per row, True for a new row or one whose counts grew.
+    Pass ``raise_on_error=True`` when the caller needs to distinguish a
+    transient write failure from an all-duplicate no-op (e.g. backfill stamps).
     """
-    if not message_id:
-        return False
-    return bool(_insert_fail_open(
-        workspace,
-        """
-        INSERT OR IGNORE INTO token_usage (
-            message_id, session_id, workspace_path, ts, model,
-            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_1h_tokens
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            message_id, session_id, canonical_workspace_path(workspace), ts, model,
-            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_1h_tokens,
-        ),
-    ))
+    rows = [r for r in rows if r.get("message_id")]
+    if not rows:
+        return []
+    ws = canonical_workspace_path(workspace)
+    try:
+        connection = sqlite3.connect(initialize_database(workspace))
+        try:
+            changed = [connection.execute(_TOKEN_UPSERT, (
+                r["message_id"], session_id, ws, r.get("ts") or "", r.get("model") or "",
+                r.get("input_tokens") or 0, r.get("output_tokens") or 0, r.get("cache_read_tokens") or 0,
+                r.get("cache_creation_tokens") or 0, r.get("cache_1h_tokens") or 0,
+                r.get("reported_cost_usd"), r.get("agent") or None, r.get("subject") or None,
+                r.get("latency_ms"), r.get("tier") or None, r.get("reasoning_tokens") or 0,
+            )).rowcount > 0 for r in rows]
+            connection.commit()
+            return changed
+        finally:
+            connection.close()
+    except (sqlite3.Error, OSError):
+        # A lock or a full disk passes; a caller that stamps what it read
+        # must not stamp this.
+        if raise_on_error:
+            raise
+        return [False] * len(rows)
+    except Exception:
+        # Bad data (a count past SQLite's INTEGER) fails the same way on every
+        # retry: stay fail-open, or one transcript breaks a whole report.
+        return [False] * len(rows)
+
+
+def record_token_usage(*, workspace: Path, session_id: str, **row: Any) -> bool:
+    """One turn; see :func:`record_token_usages`."""
+    return any(record_token_usages(workspace, session_id, [row]))
 
 
 def record_tool_output_size(
@@ -3465,7 +4135,7 @@ def get_sessions_token_usage(session_ids: List[str]) -> Dict[str, Dict[str, Any]
             "SELECT session_id, model, COALESCE(input_tokens,0) as input,"  # nosec B608 - only placeholders are interpolated
             "       COALESCE(output_tokens,0) as output, COALESCE(cache_read_tokens,0) as cache_read,"
             "       COALESCE(cache_creation_tokens,0) - COALESCE(cache_1h_tokens,0) as cache_5m,"
-            "       COALESCE(cache_1h_tokens,0) as cache_1h"
+            "       COALESCE(cache_1h_tokens,0) as cache_1h, reported_cost_usd as reported, tier"
             f"  FROM token_usage WHERE session_id IN ({marks})"
             "   AND COALESCE(input_tokens,0) + COALESCE(output_tokens,0) + COALESCE(cache_read_tokens,0)"
             "       + COALESCE(cache_creation_tokens,0) > 0",  # older rows from zero-usage placeholder turns
@@ -3475,13 +4145,88 @@ def get_sessions_token_usage(session_ids: List[str]) -> Dict[str, Dict[str, Any]
             model = r["model"] or "unknown"
             req = {k: r[k] for k in ("input", "output", "cache_read", "cache_5m", "cache_1h")}
             entry["turns"] += 1
-            entry["requests"].setdefault(model, []).append(req)
+            # provider-reported USD, when the response carried one; tier = fast/priority/flex
+            entry["requests"].setdefault(model, []).append({**req, "reported": r["reported"], "tier": r["tier"]})
             totals = entry["by_model"].setdefault(model, dict.fromkeys(req, 0))
             for k, v in req.items():
                 totals[k] += v
     finally:
         conn.close()
     return out
+
+
+def get_window_token_requests(hours: int, workspace: Optional[Path] = None) -> Dict[str, List[Dict[str, int]]]:
+    """{model: [per-request buckets]} for turns in the last ``hours``, so each
+    request can be priced at its own long-context tier."""
+    conn = _connect_ro(prismor_home() / "prismor.db")
+    if conn is None:
+        return {}
+    sql = ("SELECT model, COALESCE(input_tokens,0) as input, COALESCE(output_tokens,0) as output,"
+           "       COALESCE(cache_read_tokens,0) as cache_read,"
+           "       COALESCE(cache_creation_tokens,0) - COALESCE(cache_1h_tokens,0) as cache_5m,"
+           "       COALESCE(cache_1h_tokens,0) as cache_1h, reported_cost_usd as reported, tier"
+           "  FROM token_usage WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)")
+    args: List[Any] = [f"-{hours} hours"]
+    if workspace:
+        sql += " AND workspace_path IN (?, ?)"
+        args += [canonical_workspace_path(workspace), str(workspace)]
+    out: Dict[str, List[Dict[str, int]]] = {}
+    try:
+        for r in conn.execute(sql, args):
+            req = {k: r[k] for k in ("input", "output", "cache_read", "cache_5m", "cache_1h")}
+            if any(req.values()):
+                out.setdefault(r["model"] or "unknown", []).append({**req, "reported": r["reported"], "tier": r["tier"]})
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+    return out
+
+
+def get_token_rows(since: str, until: str, workspace: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Every recorded turn with ``since <= ts < until`` (UTC, ISO seconds),
+    with the columns ``token_usage.token_breakdown`` groups on."""
+    conn = _connect_ro(prismor_home() / "prismor.db")
+    if conn is None:
+        return []
+    # Rows stored before the agent column existed have none: take the session's.
+    sql = ("SELECT ts, model, workspace_path, session_id,"
+           "       COALESCE(agent, (SELECT s.agent FROM sessions s WHERE s.session_id = token_usage.session_id LIMIT 1)) as agent,"
+           "       COALESCE(input_tokens,0) as input, COALESCE(output_tokens,0) as output,"
+           "       COALESCE(cache_read_tokens,0) as cache_read,"
+           "       COALESCE(cache_creation_tokens,0) - COALESCE(cache_1h_tokens,0) as cache_5m,"
+           "       COALESCE(cache_1h_tokens,0) as cache_1h, reported_cost_usd as reported, tier"
+           "  FROM token_usage WHERE ts >= ? AND ts < ?")
+    args: List[Any] = [since, until]
+    if workspace:
+        sql += " AND workspace_path IN (?, ?)"
+        args += [canonical_workspace_path(workspace), str(workspace)]
+    try:
+        return [{"ts": r["ts"], "model": r["model"], "workspace": r["workspace_path"], "agent": r["agent"],
+                 "session": r["session_id"], "input": r["input"], "output": r["output"],
+                 "cache_read": r["cache_read"], "cache_5m": r["cache_5m"], "cache_1h": r["cache_1h"],
+                 "reported": r["reported"], "tier": r["tier"]} for r in conn.execute(sql, args)]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def get_active_sessions(hours: int) -> List[tuple]:
+    """(session_id, workspace_path) for sessions updated in the last ``hours``."""
+    conn = _connect_ro(prismor_home() / "prismor.db")
+    if conn is None:
+        return []
+    try:
+        return [(r[0], r[1]) for r in conn.execute(
+            "SELECT session_id, workspace_path FROM sessions"
+            " WHERE updated_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)",
+            (f"-{hours} hours",),
+        )]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
 
 
 def get_token_stats(workspace: Optional[Path] = None, hours: int = 24, limit: int = 8) -> Dict[str, Any]:
@@ -3686,15 +4431,26 @@ def get_enrollment() -> Optional[Dict[str, Any]]:
         return None
 
 
-def _enterprise_remote_cache() -> Optional[str]:
-    cache = prismor_home() / "remote_policy_cache.json"
-    if not cache.exists():
-        return None
-    try:
-        d = json.loads(cache.read_text(encoding="utf-8"))
-        return d.get("yaml") or d.get("policy_yaml")
-    except Exception:
-        return None
+def _read_org_policy(workspace: Optional[Path]) -> Dict[str, Any]:
+    """The signed org policy, by the runtime's own tests (``PolicyEngine._load``):
+    it counts only when it verifies and this workspace is managed. ``status``
+    says why a policy that is on this device is not in use."""
+    from prismor.runtime.enterprise import identity, remote_policy, workspace_scope
+    enrollment = get_enrollment()
+    layer: Dict[str, Any] = {"exists": False, "yaml": "", "enrollment": enrollment,
+                             "readonly": enrollment is not None}
+    if identity.revoked_info() or not remote_policy.cached_policy_path().exists():
+        return layer
+    policy = remote_policy.verify_and_load()
+    if policy is None:
+        return {**layer, "status": "Not valid"}
+    layer["version"] = (policy.pop("_remote_meta", None) or {}).get("version")
+    if not workspace_scope.is_managed(workspace):
+        return {**layer, "status": "Not used here"}
+    import yaml
+    # An output can carry a webhook token, and this text goes to a page.
+    text = yaml.safe_dump(policy, sort_keys=False, default_flow_style=False, allow_unicode=True, width=1000)
+    return {**layer, "exists": True, "yaml": mask_secret_patterns(text)}
 
 
 def read_policy_layer(scope: str, workspace: Optional[Path] = None) -> Dict[str, Any]:
@@ -3730,16 +4486,7 @@ def read_policy_layer(scope: str, workspace: Optional[Path] = None) -> Dict[str,
             return {"exists": False, "yaml": "", "path": str(path), "error": str(exc)}
 
     if scope == "enterprise":
-        if get_enrollment() is None:
-            return {"exists": False, "yaml": "", "enrollment": None, "readonly": False}
-        yaml_content = _enterprise_remote_cache()
-        enrollment = get_enrollment()
-        return {
-            "exists": yaml_content is not None,
-            "yaml": yaml_content or "",
-            "enrollment": enrollment,
-            "readonly": True,
-        }
+        return _read_org_policy(workspace)
 
     return {"exists": False, "yaml": "", "error": "unknown scope"}
 
@@ -3767,7 +4514,7 @@ def _session_scope_summary(scoped: Dict[str, Any]) -> str:
     if not scoped:
         return "No session scope. This session follows the base policy chain below."
     if scoped.get("paused"):
-        return "Prismor is paused for this session. No tool calls are blocked or flagged until resumed."
+        return "Scoped rules are paused for this session. Policy and floor rules still apply."
     parts: List[str] = []
     allowed = scoped.get("allowed_tools") or []
     denied = scoped.get("deny_tools") or []
@@ -3788,13 +4535,20 @@ def _policy_layer_summary(scope: str, layer: Dict[str, Any]) -> str:
     if scope == "default":
         return "Built-in Prismor defaults apply when no higher layer overrides them."
     if scope == "enterprise":
+        name = "Organization policy" + (f" v{layer['version']}" if layer.get("version") is not None else "")
+        if layer.get("status") == "Not valid":
+            return ("The organization policy saved on this device could not be verified, so it is not in use. "
+                    "Prismor fetches it again on its next check. See `prismor enroll-status`.")
+        if layer.get("status"):
+            return (f"{name} is on this device, but your organization does not manage this workspace, "
+                    "so it does not apply here.")
         if layer.get("exists"):
             return (
-                f"Org-managed policy is active. Default mode: {_policy_default_mode(layer.get('yaml') or '')}. "
+                f"{name} is active. Default mode: {_policy_default_mode(layer.get('yaml') or '')}. "
                 f"{_policy_rule_override_count(layer.get('yaml') or '')} explicit rule override(s)."
             )
         if layer.get("enrollment"):
-            return "This device is enrolled, but no enterprise policy has been pushed yet."
+            return "This device is enrolled, but no organization policy has reached it yet."
         return "No enterprise policy. Enroll this device to receive org-managed controls."
     if scope == "project":
         if layer.get("exists"):
@@ -3827,22 +4581,22 @@ def _policy_layer_summary(scope: str, layer: Dict[str, Any]) -> str:
             )
         return "No project override file for this workspace."
     if scope == "global":
-        # The engine merges defaults → project → org; it never reads this file
-        # (grep prismor_home in policy_engine.py). Listing it in the chain
-        # without saying so implies a layer that does not take part.
+        # Merge order in PolicyEngine._load: defaults, packs, this file, project, org.
         if layer.get("exists"):
+            text = layer.get("yaml") or ""
             return (
-                "This file exists but the policy engine does not currently merge it — "
-                "it changes nothing on its own. Use the project policy instead."
+                f"Applies to every project on this computer. Default mode: {_policy_default_mode(text)}. "
+                f"{_policy_rule_override_count(text)} explicit rule override(s). "
+                "A project or organization policy comes after it and wins where they differ."
             )
-        return "No custom global policy on this machine (this layer is not applied by the runtime)."
+        return "No Global policy on this computer. If you add one, it applies to every project."
     return ""
 
 
 def get_policy_precedence(workspace: Optional[Path] = None, scoped: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     global_layer = read_policy_layer("global")
     project_layer = read_policy_layer("project", workspace)
-    enterprise_layer = read_policy_layer("enterprise")
+    enterprise_layer = read_policy_layer("enterprise", workspace)
 
     winner = "default"
     for scope, layer in (
@@ -3886,6 +4640,7 @@ def get_policy_precedence(workspace: Optional[Path] = None, scoped: Optional[Dic
             "mode": _policy_default_mode(layer.get("yaml") or ""),
             "path": layer.get("path") or "",
             "summary": _policy_layer_summary(scope, layer),
+            "status": layer.get("status") or "",
         })
 
     chain.append({
@@ -3979,6 +4734,13 @@ def write_policy_layer(scope: str, content: str, workspace: Optional[Path] = Non
     else:
         return {"ok": False, "error": f"unknown scope: {scope}"}
 
+    # The engine skips a layer it cannot load and only says so on stderr, so a
+    # broken save would read "Saved" while the old policy kept applying.
+    from prismor.runtime.policy_engine import policy_layer_error
+    problem = policy_layer_error(content) if content.strip() else None
+    if problem:
+        return {"ok": False, "error": f"Not saved: the policy is invalid ({problem})"}
+
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
@@ -3996,15 +4758,43 @@ def write_policy_layer(scope: str, content: str, workspace: Optional[Path] = Non
 # makes the org-managed refusal apply here too.
 
 def _egress_settings_block(data: Dict[str, Any]) -> Dict[str, Any]:
+    """The project's egress block, for editing. A project without one starts
+    from the settings in force there, not from nothing."""
     settings = data.setdefault("settings", {})
     if not isinstance(settings, dict):
         settings = {}
         data["settings"] = settings
-    block = settings.setdefault("egress", {})
+    block = settings.get("egress")
     if not isinstance(block, dict):
-        block = {}
-        settings["egress"] = block
+        block = settings["egress"] = _inherited_egress(settings)
     return block
+
+
+def _inherited_egress(project_settings: Dict[str, Any]) -> Dict[str, Any]:
+    """The egress settings that apply to a project with no block of its own.
+
+    The engine takes ``settings.egress`` whole from the last layer that sets
+    it, so a new project block has to repeat what the user's (or, on a system
+    install, the machine's) policy says. Empty when egress is off. Raises
+    ValueError when that policy can't be read: there is nothing to repeat.
+    """
+    from prismor.runtime.policy_engine import _load_yaml, _read_policy_text, policy_layer_error
+    path = _global_policy_path()
+    raw: Dict[str, Any] = {}
+    if path.exists():
+        problem = policy_layer_error(_read_policy_text(path))
+        if problem:
+            raise ValueError(f"Not saved: {path} is invalid ({problem}). Fix it first.")
+        raw = _load_yaml(path) or {}
+    lower = raw.get("settings") or {}
+    block = lower.get("egress")
+    if isinstance(block, dict) and block.get("enabled"):
+        return block  # _load_yaml hands out a copy
+    # The deprecated flat list, as EgressPolicy.from_settings reads it.
+    legacy = {**lower, **project_settings}.get("egress_allowlist")
+    if legacy and isinstance(legacy, (list, tuple)):
+        return {"enabled": True, "mode": "observe", "default": "deny", "allow": list(legacy)}
+    return {}
 
 
 def _entry_to_dict(entry: Any) -> Dict[str, Any]:
@@ -4089,8 +4879,10 @@ def _load_project_policy(workspace: Path) -> Dict[str, Any]:
     ppath = _project_policy_path(workspace)
     if not ppath.exists():
         return {"version": "1.0"}
-    loaded = _load_yaml(ppath)
-    return loaded if isinstance(loaded, dict) else {"version": "1.0"}
+    loaded = _load_yaml(ppath) or {"version": "1.0"}
+    if not isinstance(loaded, dict):  # saving would replace all of it
+        raise ValueError(f"Not saved: {ppath} is invalid (the top level must be a mapping). Fix it first.")
+    return loaded
 
 
 def set_egress_option(workspace: Path, field: str, value: Any) -> Dict[str, Any]:
@@ -4218,151 +5010,120 @@ def remove_egress_host(workspace: Path, host: str) -> Dict[str, Any]:
     return result
 
 
-def get_policy_rule_catalog(workspace: Optional[Path] = None) -> List[Dict[str, Any]]:
-    """Return every rule from the bundled default policy with its current state
-    — the data behind the dashboard's per-rule list.
+def _rules_below_project(engine: Any, workspace: Optional[Path]) -> Dict[str, Dict[str, Any]]:
+    """Every rule as it stands before this project's own policy file."""
+    from prismor.runtime.policy_engine import PolicyEngine
+    if workspace and _project_policy_path(workspace).resolve() == _global_policy_path().resolve():
+        return engine._pre_local  # opened in the home folder: one file is both layers
+    return PolicyEngine().merged_rules
 
-    Two different states, and the difference matters: a rule is *off* when the
-    project override lists it with ``enabled: false``, and separately it either
+
+def get_policy_rule_catalog(workspace: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Return every rule the engine merged for this workspace (built-in, from a
+    pack, or defined in a policy layer) with its current state — the data behind
+    the dashboard's per-rule list.
+
+    Two different states, and the difference matters: a rule is *off* when a
+    layer says ``enabled: false`` (``offBy`` names it), and separately it either
     *blocks* or only *reports*, which is what the merged policy's resolved mode
     decides. Reporting only the first would show 78 identical green toggles for
     a policy where three rules actually stop anything.
     """
-    from prismor.runtime.policy_engine import (
-        PolicyEngine,
-        _load_yaml,
-        is_floor_protected_rule,
-        is_self_protection_rule,
-    )
+    from prismor.runtime.policy_engine import PolicyEngine, is_floor_protected_rule, is_self_protection_rule
 
-    disabled: set = set()
-    if workspace:
-        ppath = _project_policy_path(workspace)
-        if ppath.exists():
-            try:
-                pdata = _load_yaml(ppath) or {}
-                for r in pdata.get("rules", []):
-                    if isinstance(r, dict) and not r.get("enabled", True):
-                        disabled.add(r.get("id"))
-            except Exception:
-                pass
+    # All of it straight from the engine that decides at dispatch — never
+    # recomputed here, or the dashboard would drift from enforcement the first
+    # time the resolution rules change.
+    engine = PolicyEngine(workspace=workspace) if workspace else PolicyEngine()
+    compiled = {c.id: c for c in engine.rules}
+    below = _rules_below_project(engine, workspace)
+    floor_off = engine.floor_off
+    # Same condition the engine uses: the floor is local to waive only off-org.
+    floor_off_allowed = not engine.workspace_managed and not engine.remote_policy_meta
+    layer_names = {"user": "global", "remote": "org"}
 
-    # Effective mode per rule, straight from the engine that decides it at
-    # dispatch — never recomputed here, or the dashboard would drift from
-    # enforcement the first time the resolution rules change.
-    modes: Dict[str, str] = {}
-    floor_off: set = set()
-    floor_off_allowed = False
-    try:
-        engine = PolicyEngine(workspace=workspace) if workspace else PolicyEngine()
-        for compiled in engine.rules:
-            modes[compiled.id] = engine._resolve_mode(compiled)
-        floor_off = set(getattr(engine, "floor_off", set()))
-        # Same condition the engine uses: the floor is local to waive only off-org.
-        floor_off_allowed = not engine.workspace_managed and not engine.remote_policy_meta
-    except Exception:
-        modes = {}
-
-    default_path = Path(__file__).resolve().parent / "default_policy.yaml"
     rules: List[Dict[str, Any]] = []
-    try:
-        data = _load_yaml(default_path) or {}
-        for r in data.get("rules", []):
-            rid = r.get("id")
-            if not rid:
-                continue
-            locked = is_floor_protected_rule(rid, r)
-            self_protect = is_self_protection_rule(rid)
-            requested_enabled = rid not in disabled
-            enabled = True if locked else requested_enabled
-            if rid in floor_off:
-                enabled = False
-            mode = modes.get(rid, "")
-            rules.append({
-                "id": rid,
-                "severity": r.get("severity", "MEDIUM"),
-                "category": r.get("category", ""),
-                "title": r.get("title", rid),
-                "action": r.get("action", ""),
-                "enabled": enabled,
-                "locked": locked,
-                "selfProtect": self_protect,
-                # Pinned, but turned off with the unlock password (floor_off.py).
-                "floorOff": rid in floor_off,
-                "floorOffAllowed": bool(locked and not self_protect and floor_off_allowed),
-                "requestedEnabled": requested_enabled,
-                # What this rule does right now: stop the call, or report it.
-                "mode": mode,
-                "blocks": bool(enabled and mode == "enforce"),
-                "lockReason": (
-                    "Prismor guards its own configuration with this rule — it always blocks."
-                    if self_protect else
-                    "Pinned by Prismor's core safety floor and cannot be disabled at the project level."
-                    if locked else ""
-                ),
-            })
-    except Exception:
-        pass
+    for rid, r in engine.merged_rules.items():
+        builtin = bool(r.get("_builtin"))
+        locked = is_floor_protected_rule(rid, below.get(rid))
+        self_protect = is_self_protection_rule(rid)
+        requested_enabled = bool(r.get("enabled", True))
+        enabled = requested_enabled and rid not in floor_off
+        rule = compiled.get(rid)
+        mode = engine._resolve_mode(rule) if rule else ""
+        off_by = "" if requested_enabled else str(r.get("_enabled_layer") or "")
+        first = "" if builtin else "pack" if r.get("_pack") else str((below.get(rid) or r).get("_layer") or "")
+        rules.append({
+            "id": rid,
+            "severity": r.get("severity", "MEDIUM"),
+            "category": r.get("category", ""),
+            "title": r.get("title", rid),
+            "action": r.get("action", ""),
+            "enabled": enabled,
+            "locked": locked,
+            "selfProtect": self_protect,
+            # Pinned, but turned off with the unlock password (floor_off.py).
+            "floorOff": rid in floor_off,
+            "floorOffAllowed": bool(locked and builtin and not self_protect and floor_off_allowed),
+            "requestedEnabled": requested_enabled,
+            # Which layer switched it off, set its mode, and defined it when it is not built in.
+            "offBy": layer_names.get(off_by, off_by),
+            "modeBy": engine.decision_layer(rule) if rule else "",
+            "origin": layer_names.get(first, first),
+            # What this rule does right now: stop the call, or report it.
+            "mode": mode,
+            "blocks": bool(enabled and mode == "enforce"),
+            "lockReason": (
+                "Prismor guards its own configuration with this rule — it always blocks."
+                if self_protect else
+                "This rule is in a core safety category, so a project cannot switch it off. Change it in the Global policy."
+                if locked and not builtin else
+                "Pinned by Prismor's core safety floor and cannot be disabled at the project level."
+                if locked else ""
+            ),
+        })
     return rules
 
 
 def set_project_rule_states(workspace: Path, disabled_ids: List[str]) -> Dict[str, Any]:
     """Persist per-rule enable/disable to the project policy, preserving any
     other settings (mode, allowlists) already in the file. ``disabled_ids`` is
-    the list of rule ids to turn off; everything else stays enabled."""
+    the list of rule ids to turn off; everything else stays enabled.
+
+    Only a rule whose state changes is written, and only the difference from
+    the layers below: a rule the Global policy switched off is not copied into
+    the project, and turning it on here takes an explicit ``enabled: true``."""
     if not workspace:
         return {"ok": False, "error": "workspace required"}
-    from prismor.runtime.policy_engine import _load_yaml, is_floor_protected_rule
+    from prismor.runtime.policy_engine import PolicyEngine, is_floor_protected_rule
 
-    ppath = _project_policy_path(workspace)
-    data: Dict[str, Any] = {}
-    if ppath.exists():
-        try:
-            loaded = _load_yaml(ppath)
-            if isinstance(loaded, dict):
-                data = loaded
-        except Exception:
-            data = {}
-
-    default_rules_by_id: Dict[str, Dict[str, Any]] = {}
     try:
-        default_path = Path(__file__).resolve().parent / "default_policy.yaml"
-        default_data = _load_yaml(default_path) or {}
-        default_rules_by_id = {
-            str(rule.get("id")): rule
-            for rule in default_data.get("rules", [])
-            if isinstance(rule, dict) and rule.get("id")
-        }
-    except Exception:
-        default_rules_by_id = {}
+        data = _load_project_policy(workspace)
+    except Exception as exc:
+        # Saving now would replace the file with only these switches.
+        return {"ok": False, "error": f"Not saved: the project policy is not valid YAML. Fix it in the Project tab first. ({exc})"}
 
     data.setdefault("version", "1.0")
-    seen: List[str] = []
-    ignored: List[str] = []
-    wanted_off: List[str] = []
-    for rid in disabled_ids or []:
-        if not rid or rid in seen:
-            continue
-        seen.append(rid)
-        if is_floor_protected_rule(rid, default_rules_by_id.get(rid)):
-            ignored.append(rid)
-            continue
-        wanted_off.append(rid)
+    engine = PolicyEngine(workspace=workspace)
+    below = _rules_below_project(engine, workspace)
+    wanted_off = {rid for rid in disabled_ids or [] if rid}
+    ignored = [rid for rid in dict.fromkeys(disabled_ids or [])
+               if rid and is_floor_protected_rule(rid, below.get(rid))]
 
     # Merge into the existing entries rather than replacing them. The rules
     # block also carries the per-rule `mode` that `prismor setup --mode enforce`
     # writes to record which rules were chosen to block, and rewriting the block
     # from the enable/disable list alone would silently discard that selection.
-    existing: List[Dict[str, Any]] = [
-        dict(r) for r in (data.get("rules") or []) if isinstance(r, dict) and r.get("id")
-    ]
-    by_id = {str(r["id"]): r for r in existing}
-    for rid in wanted_off:
-        by_id.setdefault(rid, {"id": rid})
-        by_id[rid]["enabled"] = False
-    for rid, rule in by_id.items():
-        if rid not in wanted_off:
-            rule.pop("enabled", None)  # re-enabled: drop the override, keep mode
+    by_id = {str(r["id"]): dict(r) for r in (data.get("rules") or []) if isinstance(r, dict) and r.get("id")}
+    for rid, rule in engine.merged_rules.items():
+        want = rid not in wanted_off
+        if want == bool(rule.get("enabled", True)) or is_floor_protected_rule(rid, below.get(rid)):
+            continue
+        entry = by_id.setdefault(rid, {"id": rid})
+        if want == bool((below.get(rid) or {}).get("enabled", True)):
+            entry.pop("enabled", None)  # what the layers below already say
+        else:
+            entry["enabled"] = want
     rules_block = [r for r in by_id.values() if len(r) > 1]
     data["rules"] = rules_block
 
@@ -4374,7 +5135,7 @@ def set_project_rule_states(workspace: Path, disabled_ids: List[str]) -> Dict[st
         if rules_block:
             for r in rules_block:
                 lines.append(f"  - id: {r['id']}")
-                lines.append("    enabled: false")
+                lines.append(f"    enabled: {str(r.get('enabled', True)).lower()}")
         else:
             lines[-1] = "rules: []"
         content = "\n".join(lines) + "\n"
@@ -4412,13 +5173,16 @@ def _drop_duplicate_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     repeat (the agent running `ls` twice) is either slower than the window or
     genuinely worth showing twice.
     """
-    seen: Dict[Tuple[str, str, str], float] = {}
+    seen: Dict[Tuple[Any, ...], float] = {}
     out: List[Dict[str, Any]] = []
     for ev in events:
         # The phase is part of the key: a fast command's Pre and Post rows land
         # inside the window too, and collapsing them dropped the Pre row -- the
         # one carrying the verdict -- before _merge_tool_phases could fold them.
-        key = (str(ev.get("type") or ""), str(ev.get("agentEvent") or ""), str(ev.get("action") or "")[:400])
+        key = (str(ev.get("type") or ""), str(ev.get("agentEvent") or ""), str(ev.get("action") or "")[:400],
+               # Antigravity numbers its calls: two quick edits to one file are
+               # two calls, and both copies of one call carry the same number.
+               ev.pop("_agStep", None))
         stamp = _epoch_of(ev.get("_tsRaw"))
         previous = seen.get(key)
         if previous is not None and stamp is not None and abs(previous - stamp) <= _DUPLICATE_WINDOW_S:
@@ -4437,6 +5201,39 @@ def _epoch_of(value: Any) -> Optional[float]:
         return _dt.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
     except Exception:
         return None
+
+
+def _fold_antigravity_results(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Put an Antigravity result on the row of the call it belongs to.
+
+    The result is read from the transcript later, as a ``tool_result`` with no
+    tool name, so ``_merge_tool_phases`` cannot match it. A result a rule
+    flagged keeps its own row: the finding is about the output, not the call."""
+    from prismor.runtime.replies import pair_antigravity
+    calls = [e for e in events if e.get("_agStep") is not None]
+    results = [e for e in events if e.get("_agOutcome")]
+    results.sort(key=lambda e: e.get("_tsRaw") or "")  # a background finish goes last
+    pairs = pair_antigravity([(_epoch_of(e.get("_tsRaw")), e["_agStep"]) for e in calls],
+                             [(e["_agOutcome"]["at"], e["_agOutcome"]["step"]) for e in results])
+    folded = set()
+    for i, n in pairs.items():
+        post, call = results[i], calls[n]
+        outcome = post["_agOutcome"]
+        arts = call.setdefault("artifacts", {})
+        shell = call.get("type") == "shell"
+        arts["stdout" if shell else "response"] = _clip(outcome["output"])
+        if shell and outcome["exit_code"] is not None:
+            arts["exit_code"] = outcome["exit_code"]
+        if outcome["failed"]:
+            arts["failed"] = True
+        call["phases"] = ["PreToolUse", "PostToolUse"]
+        if post.get("verdict") == "allowed":
+            folded.add(id(post))
+        else:
+            post["toolTag"] = post.get("toolTag") or call.get("toolTag") or ""
+    for ev in events:
+        ev.pop("_agOutcome", None)
+    return [e for e in events if id(e) not in folded]
 
 
 def _merge_tool_phases(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -4473,6 +5270,47 @@ def _merge_tool_phases(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         merged.append(leftover)
     merged.sort(key=lambda e: e.get("tsAbs") or "", reverse=True)
     return merged[:_TRAIL_ROWS]
+
+
+_EDIT_DIFF_LINES = 400
+
+
+def _attach_edit_diffs(events: List[Dict[str, Any]]) -> None:
+    """Give each file write a unified diff (``diff`` lines, ``diffTruncated``):
+    Claude's own patch from the tool result when present, else old/new text
+    from the tool input. Same rendering as the session's Changes summary."""
+    from prismor.runtime.devlog import _call_diff
+    for ev in events:
+        inp = ev.pop("_toolInput", None)
+        if ev.get("type") != "file_write" or not isinstance(inp, dict):
+            continue
+        result = None
+        resp = (ev.get("artifacts") or {}).get("response")
+        if isinstance(resp, str) and resp.startswith("{"):
+            try:
+                result = json.loads(resp)
+            except ValueError:
+                result = None
+        try:
+            lines = _call_diff({"tool": ev.get("toolTag") or "", "input": inp}, result)
+        except Exception:
+            continue
+        if lines:
+            ev["diff"] = lines[:_EDIT_DIFF_LINES]
+            ev["diffTruncated"] = len(lines) > _EDIT_DIFF_LINES
+
+
+def _fill_hook_input(conn: sqlite3.Connection, events: List[Dict[str, Any]]) -> None:
+    """The JSON every hook of an event got on stdin, for the rows that still
+    carry it after ``_slim_old_trail``. A payload can hold a whole screenshot, so
+    writing out every row only to trim most of them was the slowest step."""
+    for ev in events[:_TRAIL_FULL]:
+        for field in ("hookInput", "postHookInput"):
+            if not isinstance(ev.get(field), int):
+                continue
+            row = conn.execute("SELECT raw_json FROM events WHERE id = ?", (ev[field],)).fetchone()
+            payload = json.loads(row[0])["metadata"]["raw"] if row else {}
+            ev[field] = _strip_images(json.dumps(payload, indent=1, default=str), keep=False)[0][:6000]
 
 
 def _slim_old_trail(events: List[Dict[str, Any]]) -> None:
@@ -4726,25 +5564,38 @@ def transcript_refusals(transcript: str) -> List[Dict[str, str]]:
     the refused prompt's text. The agent ran nothing for them, and the person
     usually edits and resends, so unmarked they read as near-identical empty
     turns. Claude Code logs each as a system record naming the refused message."""
-    texts: Dict[str, str] = {}
     found: List[Dict[str, str]] = []
     try:
         with open(transcript, encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                if '"type":"user"' not in line and "model_refusal_fallback" not in line:
+                if "model_refusal_fallback" not in line:
                     continue
                 try:
                     rec = json.loads(line)
                 except ValueError:
                     continue
-                if not isinstance(rec, dict):
-                    continue
-                if rec.get("subtype") == "model_refusal_fallback" and rec.get("refusedUserMessageUuid"):
+                if (
+                    isinstance(rec, dict)
+                    and rec.get("subtype") == "model_refusal_fallback"
+                    and rec.get("refusedUserMessageUuid")
+                ):
                     tag = re.search(r"Details: `\[([^\]]+)\]`", str(rec.get("content") or ""))
                     found.append({"uuid": str(rec.get("uuid") or ""), "ts": str(rec.get("timestamp") or ""),
                                   "category": tag[1] if tag else "policy",
                                   "refused": str(rec["refusedUserMessageUuid"])})
-                elif rec.get("type") == "user" and isinstance((rec.get("message") or {}).get("content"), str):
+        if not found:
+            return []
+        needed = {r["refused"] for r in found}
+        texts: Dict[str, str] = {}
+        with open(transcript, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not any(uid in line for uid in needed):
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("type") == "user" and isinstance((rec.get("message") or {}).get("content"), str):
                     texts[str(rec.get("uuid"))] = rec["message"]["content"].strip()
     except OSError:
         return []
@@ -4795,9 +5646,107 @@ def _attach_refusals(events: List[Dict[str, Any]], transcript: str) -> None:
     by_text = {r["prompt"]: r["category"] for r in transcript_refusals(transcript) if r["prompt"]}
     for ev in events:
         artifacts = ev.get("artifacts") or {}
-        text = str(artifacts.get("user_message") or artifacts.get("prompt") or "").strip()
-        if ev.get("type") == "prompt" and text in by_text:
-            artifacts["refused"] = by_text[text]
+        if ev.get("type") != "prompt":
+            continue
+        # The transcript has the prompt as sent; user_message is it unwrapped.
+        for key in ("prompt", "user_message"):
+            text = str(artifacts.get(key) or "").strip()
+            if text in by_text:
+                artifacts["refused"] = by_text[text]
+                break
+
+
+#: Phases the Problems row reads in a session with no transcript. A refusal in
+#: any other phase is left as it was recorded.
+_SETTLED_PHASES = frozenset(("PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit",
+                             "Stop", "SubagentStop"))
+
+
+def _settle_blocks(events: List[Dict[str, Any]], session_id: str) -> bool:
+    """Make "blocked" mean what the Problems row (`devlog.rca`) means, so the two
+    show one number: with a transcript, what it shows Prismor refused. A finding
+    is saved before a pause or an unlock window lets its call run, and one about
+    a command's output cannot stop it, so on its own it says only that a rule
+    matched. Without a transcript, a match before the call still counts.
+
+    A refusal with no row here (its timeout left none, or it is older than the
+    trail) gets one. Returns False, changing nothing, when there is nothing to
+    compare with."""
+    from prismor.runtime import devlog
+    calls, meta = devlog.session_calls(session_id, links=False)
+    prompts = meta.get("refusedPrompts") or []
+    if not calls and not prompts:
+        return False
+    seen = meta.get("source") == "transcript"
+    by_key = {c["id"] or c["ts"]: c for c in calls}
+    refused = {k: c for k, c in by_key.items() if c["denied"] and c.get("by") in ("prismor", "timeout")}
+
+    def key(ev: Dict[str, Any]) -> Any:
+        return ev.get("toolUseId") or ev.get("_tsRaw")
+
+    rows: Dict[Any, Dict[str, Any]] = {}  # the row that stands for each refused call: its pre-call one
+    for ev in events:
+        if key(ev) in refused and (key(ev) not in rows or ev.get("agentEvent") == "PreToolUse"):
+            rows[key(ev)] = ev
+    stand_in = {id(ev): refused[k] for k, ev in rows.items()}
+    missing = [c for k, c in refused.items() if k not in rows]
+    for p in prompts:  # a refused prompt has no id: the prompt row nearest before the refusal
+        at = _epoch_of(p["ts"]) or 0
+        near = [ev for ev in events if ev.get("type") == "prompt" and id(ev) not in stand_in
+                and -1 <= at - (_epoch_of(ev.get("_tsRaw")) or 0) <= 30]
+        call = {**p, "tool": "", "detail": "(prompt not sent)"}
+        if near:
+            stand_in[id(max(near, key=lambda ev: _epoch_of(ev.get("_tsRaw")) or 0))] = call
+        else:
+            missing.append(call)
+    for ev in events:
+        call, policy = stand_in.get(id(ev)), ev["policy"]
+        if call:
+            if ev.get("verdict") != "blocked":  # a guard or a timeout, which saves no finding of its own
+                ev["severity"] = "high"
+                policy.update(ruleId="", id="", category="runtime_policy", pattern="", when="",
+                              title=_refusal_title(call), evidence=_refusal_text(call)["error"])
+            ev["verdict"] = "blocked"
+            policy.update(action="block", mode="enforce")
+        elif ev.get("verdict") == "blocked" and (seen or (
+                ev.get("agentEvent") in _SETTLED_PHASES
+                # worked out from the session's scope, so there is no finding to compare with
+                and policy.get("source") != "inferred-scoped")):
+            real = by_key.get(key(ev)) or {}
+            ev["verdict"] = "warned"
+            ev["outcome"] = ("refused" if real.get("denied")
+                             else "ran" if real.get("done") or ev.get("agentEvent") not in ("PreToolUse", "")
+                             else "unknown")
+    for call in missing:
+        text = _refusal_text(call)
+        kind = ("prompt" if not call["tool"] else "shell" if call["tool"] == "Bash"
+                else "mcp_call" if call["tool"].startswith("mcp__") else "tool_result")
+        sub = str(call.get("agent") or "")  # a subagent's transcript is named agent-<id>.jsonl
+        events.append({
+            "_tsRaw": call["ts"], "ts": _relative_time_store(call["ts"]) if call["ts"] else "",
+            "tsAbs": _absolute_time_store(call["ts"]), "type": kind,
+            "agentEvent": "PreToolUse" if call["tool"] else "UserPromptSubmit",
+            "hookMs": None, "lane": event_lane(kind), "toolTag": call["tool"], "toolUseId": call.get("id"),
+            "extension": None, "hookInput": "", "action": f"{kind}: {text['detail']}",
+            "artifacts": {"command" if call["tool"] else "prompt": text["detail"],
+                          **({"subagent_id": sub[len("agent-"):]} if sub.startswith("agent-") else {})},
+            "verdict": "blocked", "severity": "high",
+            "policy": {"id": "", "ruleId": "", "category": "runtime_policy", "title": _refusal_title(call),
+                       "evidence": text["error"], "action": "block", "mode": "enforce",
+                       "source": "transcript", "pattern": "", "when": ""},
+        })
+    events.sort(key=lambda e: e.get("tsAbs") or "", reverse=True)
+    return True
+
+
+def _refusal_text(call: Dict[str, Any]) -> Dict[str, Any]:
+    """The call's text and why it was refused. Masked: a transcript is the agent's own file."""
+    from prismor.runtime import devlog
+    return devlog._redact(devlog._public(call))
+
+
+def _refusal_title(call: Dict[str, Any]) -> str:
+    return "Prismor's check timed out" if call.get("by") == "timeout" else "Blocked by Prismor"
 
 
 def _attach_task_durations(
@@ -4939,8 +5888,12 @@ def get_hook_calls(session_ids: List[str], matcher: str, limit: int = 200) -> Li
     return out
 
 
+@_reports_failed_reads
 def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any]:
     """Return scoped rules + recent blocked findings for a session."""
+    from prismor.runtime.attribution import prompt_label
+    from prismor.runtime.devlog import antigravity_input
+    from prismor.runtime.replies import antigravity_outcome
     from prismor.runtime.scoped_agent import load_scoped_rules, check_scoped_rules
     scoped = load_scoped_rules(workspace, session_id)
 
@@ -4971,7 +5924,8 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
                   -- warn/observe findings let the call through; not blocks.
                   AND NOT (json_valid(f.enrichment_json) AND (
                       COALESCE(NULLIF(json_extract(f.enrichment_json, '$.mode'), ''), 'enforce') <> 'enforce'
-                      OR COALESCE(NULLIF(json_extract(f.enrichment_json, '$.action'), ''), 'block') <> 'block'))
+                      OR COALESCE(NULLIF(json_extract(f.enrichment_json, '$.action'), ''), 'block') <> 'block'
+                      OR COALESCE(json_extract(f.enrichment_json, '$.contextInert'), 0)))
                 ORDER BY e.ts DESC LIMIT 5
                 """,
                 # Numbering the session's events once is linear. Counting the
@@ -4991,7 +5945,7 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
                     FROM events e
                     WHERE e.session_id = ?
                 )
-                SELECT e.ts, e.type, e.agent_event, e.command_text, e.path_text,
+                SELECT e.id, e.ts, e.type, e.agent_event, e.command_text, e.path_text,
                        e.url_text, e.raw_json, e.rn,
                        f.finding_id, f.severity, f.category, f.title, f.evidence,
                        f.enrichment_json
@@ -5055,6 +6009,7 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
                 # describe the most informative event in a session as the bare
                 # word "prompt".
                 detail = (row["command_text"] or row["path_text"] or row["url_text"]
+                          or prompt_label(artifacts.get("prompt") or "")
                           or artifacts.get("prompt") or artifacts.get("response") or "")
                 recent_events.append({
                     "_tsRaw": row["ts"],
@@ -5068,8 +6023,14 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
                     "toolTag": tool_tag or "",
                     "extension": meta.get("extension") if isinstance(meta, dict) else None,
                     "toolUseId": hook_payload.get("tool_use_id") if isinstance(hook_payload, dict) else None,
-                    # The JSON every hook of this event got on stdin.
-                    "hookInput": json.dumps(hook_payload, indent=1, default=str)[:6000] if isinstance(hook_payload, dict) else "",
+                    # The event's row id until _fill_hook_input writes the text.
+                    "hookInput": row["id"] if isinstance(hook_payload, dict) else "",
+                    # Full tool_input for _attach_edit_diffs; dropped before the response.
+                    "_toolInput": (hook_payload.get("tool_input") or antigravity_input(hook_payload)
+                                   if isinstance(hook_payload, dict) else None),
+                    "_agStep": (hook_payload.get("stepIdx") if isinstance(hook_payload, dict)
+                                and row["agent_event"] == "PreToolUse" else None),
+                    "_agOutcome": antigravity_outcome(raw) if isinstance(raw, dict) else None,
                     "action": (f"{row['type']}: {' '.join(str(detail).split())[:4000]}"
                                if detail else (row["type"] or "event")),
                     "verdict": verdict,
@@ -5087,13 +6048,18 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
                         "when": enrichment.get("when") or "",
                     },
                 })
-            recent_events = _merge_tool_phases(_drop_duplicate_events(recent_events))
+            recent_events = _merge_tool_phases(_drop_duplicate_events(
+                _fold_antigravity_results(recent_events)))
             _attach_task_durations(recent_events, tool_calls)
             _attach_hook_runs(recent_events, transcript)
             _attach_refusals(recent_events, transcript)
             _attach_matched_patterns(recent_events, workspace)
             _attach_prechecks(recent_events)
+            _attach_edit_diffs(recent_events)
+            if _settle_blocks(recent_events, session_id):
+                recent_blocked = []  # read from the findings, so it lists calls that ran
             _slim_old_trail(recent_events)
+            _fill_hook_input(conn, recent_events)
             # Dedupe on the raw timestamp: recent_blocked carries it, while an
             # event's "ts" is relative ("1m ago"), so the two never matched and
             # every block was listed twice.
@@ -5119,6 +6085,8 @@ def get_session_scoped_detail(workspace: Path, session_id: str) -> Dict[str, Any
             for item in recent_events:
                 item.pop("_tsRaw", None)
             conn.close()
+        except sqlite3.Error as exc:
+            _read_failed(db, exc)
         except Exception:
             pass
 

@@ -1,0 +1,101 @@
+# Desktop AI applications. `paths` are install locations relative to a home
+# directory (Windows, user installs) or absolute (macOS /Applications, which is
+# read only on the live host, never in a fixture scan).
+#
+# `verified_on` lists the platforms whose path was seen on a real install on
+# 2026-12-02. That is a presence check, not a vendor document, and an app absent
+# from `verified_on` for a platform still matches there. Unverified paths yield
+# `path_verified: false` on the record, not a lower-confidence match.
+#
+# `agent_id` names the coding agent the app is also, when Prismor has an agent
+# record for it. It is a correlation hint only: governance of those apps is on
+# the agent record, so these records are never marked coverable.
+- id: chatgpt-desktop
+  name: ChatGPT
+  vendor: OpenAI
+  ai_capability: chat
+  paths: {darwin: ["/Applications/ChatGPT.app"]}
+  verified_on: [darwin]
+  source_url: https://chatgpt.com/
+- id: claude-desktop
+  name: Claude
+  vendor: Anthropic
+  ai_capability: chat
+  paths: {darwin: ["/Applications/Claude.app"], windows: ["AppData/Local/AnthropicClaude"]}
+  verified_on: [darwin]
+  source_url: https://claude.ai/
+- id: cursor
+  name: Cursor
+  vendor: Anysphere
+  ai_capability: agent
+  agent_id: cursor
+  paths: {darwin: ["/Applications/Cursor.app"], windows: ["AppData/Local/Programs/cursor"]}
+  verified_on: [darwin]
+  source_url: https://cursor.com/
+- id: windsurf
+  name: Windsurf
+  vendor: Windsurf
+  ai_capability: agent
+  agent_id: windsurf
+  paths: {darwin: ["/Applications/Windsurf.app"], windows: ["AppData/Local/Programs/Windsurf"]}
+  verified_on: []
+  source_url: https://windsurf.com/
+- id: antigravity
+  name: Antigravity
+  vendor: Google
+  ai_capability: agent
+  agent_id: antigravity
+  paths: {darwin: ["/Applications/Antigravity.app", "/Applications/Antigravity IDE.app"]}
+  verified_on: [darwin]
+  source_url: https://antigravity.google/
+- id: github-copilot-desktop
+  name: GitHub Copilot
+  vendor: GitHub
+  ai_capability: agent
+  agent_id: copilot
+  paths: {darwin: ["/Applications/GitHub Copilot.app"]}
+  verified_on: [darwin]
+  source_url: https://github.com/features/copilot
+- id: kiro
+  name: Kiro
+  vendor: Amazon
+  ai_capability: agent
+  agent_id: kiro
+  paths: {darwin: ["/Applications/Kiro CLI.app", "/Applications/Kiro.app"]}
+  verified_on: [darwin]
+  source_url: https://kiro.dev/
+- id: warp
+  name: Warp
+  vendor: Warp
+  ai_capability: agent
+  paths: {darwin: ["/Applications/Warp.app"], windows: ["AppData/Local/Programs/Warp"]}
+  verified_on: [darwin]
+  source_url: https://www.warp.dev/
+- id: perplexity-desktop
+  name: Perplexity
+  vendor: Perplexity
+  ai_capability: chat
+  paths: {darwin: ["/Applications/Perplexity.app"]}
+  verified_on: []
+  source_url: https://www.perplexity.ai/
+- id: lm-studio
+  name: LM Studio
+  vendor: LM Studio
+  ai_capability: local-model
+  paths: {darwin: ["/Applications/LM Studio.app"], windows: ["AppData/Local/Programs/LM Studio"]}
+  verified_on: []
+  source_url: https://lmstudio.ai/
+- id: ollama-desktop
+  name: Ollama
+  vendor: Ollama
+  ai_capability: local-model
+  paths: {darwin: ["/Applications/Ollama.app"], windows: ["AppData/Local/Programs/Ollama"]}
+  verified_on: []
+  source_url: https://ollama.com/
+- id: jan
+  name: Jan
+  vendor: Jan
+  ai_capability: local-model
+  paths: {darwin: ["/Applications/Jan.app"], windows: ["AppData/Local/Programs/Jan"]}
+  verified_on: []
+  source_url: https://jan.ai/

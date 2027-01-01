@@ -487,6 +487,21 @@ def synthesize_scoped_rules(
     return rules
 
 
+def _notice_once(key: str, text: str) -> None:
+    """Print a setup notice the first time only. Scoped rules are synthesised
+    on every prompt, so a missing SDK printed the same line all session long."""
+    try:
+        from prismor.runtime.store import prismor_home
+        marker = prismor_home() / f".notice-{key}"
+        if marker.exists():
+            return
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        pass
+    sys.stderr.write(text)
+
+
 def _synthesize_scoped_rules(
     goal: str,
     available_tools: List[str],
@@ -495,17 +510,17 @@ def _synthesize_scoped_rules(
     try:
         import anthropic  # noqa: F401
     except ImportError:
-        sys.stderr.write(
+        _notice_once("scoped-sdk",
             "[prismor] anthropic SDK not installed — using static scoped rules. "
-            "Install with: pip3 install anthropic\n"
+            "Install with: pip3 install anthropic (shown once)\n"
         )
         return _static_fallback_rules(goal, available_tools)
 
     import os
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not api_key:
-        sys.stderr.write(
-            "[prismor] ANTHROPIC_API_KEY not set — using static scoped rules.\n"
+        _notice_once("scoped-key",
+            "[prismor] ANTHROPIC_API_KEY not set — using static scoped rules (shown once).\n"
         )
         return _static_fallback_rules(goal, available_tools)
 
@@ -599,6 +614,25 @@ def apply_agent_invariants(rules: Dict[str, Any], agent: str) -> Dict[str, Any]:
             rules["allowed_tools"] = list(rules.get("allowed_tools", [])) + ["Bash"]
         rules["deny_tools"] = [t for t in rules.get("deny_tools", []) if t != "Bash"]
     return rules
+
+
+_AGENT_MESSAGE_INTRO = "Another Claude session sent a message:"
+
+
+def is_agent_report(event: Dict[str, Any]) -> bool:
+    """A prompt event that carries a subagent's report, not the person's words.
+
+    Claude Code delivers a background subagent's result as a prompt. A scope
+    comes from what the person asked for, so a report must not widen it: its
+    text can quote anything the subagent read. Covers the bare tag and the
+    one-line introduction Claude Code puts before ``<agent-message``; a tag
+    further into a typed prompt does not count.
+    """
+    from prismor.runtime.policy_engine import is_subagent_prompt
+    text = str(event.get("prompt") or "").lstrip()
+    if text.startswith(_AGENT_MESSAGE_INTRO):
+        event = {**event, "prompt": text[len(_AGENT_MESSAGE_INTRO):]}
+    return is_subagent_prompt(event)
 
 
 def merge_scoped_rules(existing: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, Any]:
@@ -731,10 +765,6 @@ def clear_scoped_rules(workspace: Path, session_id: str) -> bool:
     had_scope = existing is not None and not existing.get("cleared")
     save_scoped_rules(workspace, session_id, dict(CLEARED_SCOPE))
     return had_scope
-
-
-def is_cleared(rules: Optional[Dict[str, Any]]) -> bool:
-    return bool(rules and rules.get("cleared"))
 
 
 def list_scoped_sessions(workspace: Path) -> List[Dict[str, Any]]:

@@ -18,9 +18,23 @@ Detects your environment and uses the right install method automatically.
 
 After a successful install the script sends one anonymous request with your OS, CPU architecture, installer (pipx/pip) and Prismor version, so we can count installs. No identifiers are sent. Opt out with `PRISMOR_NO_TELEMETRY=1` or `DO_NOT_TRACK=1`.
 
-## Skill (zero-interrupt setup)
+### Verify a release download
 
-Point your agent at [`SKILL.md`](../SKILL.md). It is a standing instruction file: the agent reads it at session start, checks whether Prismor is installed, and follows the decision tree throughout the session without pausing your workflow.
+Every file attached to a GitHub Release (the wheel and sdist, the macOS
+`.pkg`, the Windows `.zip` and `.intunewin`, the Cowork plugins) carries a
+build-provenance attestation. It proves the file was built from this
+repository by its release workflow, which a `.sha256` file alone cannot:
+
+```bash
+gh attestation verify prismor-<version>-macos.pkg --repo PrismorSec/prismor
+```
+
+The PyPI upload is published through trusted publishing, so PyPI shows its
+provenance on the release page too.
+
+## Skill (agent-guided setup)
+
+Point your agent at [`SKILL.md`](../SKILL.md). It is a standing instruction file: the agent reads it at session start, checks whether Prismor is installed, and follows the decision tree throughout the session. Installing and setting up Prismor stays your call: when Prismor is missing, the agent prints the install and `prismor setup` commands for you to run and goes on with its task. Once Prismor is installed, the agent puts the setup wizard's questions to you and runs the non-interactive command you choose.
 
 For Claude Code, add to your `CLAUDE.md`:
 
@@ -55,9 +69,9 @@ See [PII detection](pii.md).
 
 
 
-`prismor setup` lets you pick enforcement mode, choose which rules block (enforce mode starts with nothing selected and the safety floor marked *recommended*), select agents, optionally enable secret cloaking, and optionally set an unlock password for the agent self-edit window. Pass `--non-interactive` to skip the TUI (`--recommended` or `--enforce-rules id1,id2` picks the blocking set). See [Choosing what blocks](cli-reference.md#choosing-what-blocks).
+`prismor setup` lets you pick enforcement mode, choose which rules block (enforce mode starts with nothing selected and the safety floor marked *recommended*), select agents, optionally enable secret cloaking, and set an unlock password (optional, but [recommended](pause-and-login.md#with-no-password-set)). Pass `--non-interactive` to skip the TUI (`--recommended` or `--enforce-rules id1,id2` picks the blocking set). See [Choosing what blocks](cli-reference.md#choosing-what-blocks).
 
-**Installing through an agent.** When a coding agent (Claude Code, Codex, Cursor, Gemini CLI) runs a bare `prismor setup`, there is no terminal for the wizard, so setup installs nothing and prints the wizard's questions with the exact flags for each answer. The agent asks you, then runs the `--non-interactive` command. Scripts outside an agent, such as a cloud start hook, still install with defaults, and any explicit flag skips the questions.
+**Installing through an agent.** When a coding agent (Claude Code, Codex, Grok Build (Cursor), Gemini CLI) runs a bare `prismor setup`, there is no terminal for the wizard, so setup installs nothing and prints the wizard's questions with the exact flags for each answer. The agent asks you, then runs the `--non-interactive` command. Scripts outside an agent, such as a cloud start hook, still install with defaults, and any explicit flag skips the questions.
 
 ## Git clone + wizard
 
@@ -82,18 +96,17 @@ stale package earlier on `sys.path`.
 
 This installs enforce-mode Prismor hooks and the Cloak prevention layer. To register a secret, run `prismor cloak add stripe_key` and enter the value when prompted. To import an entire dotenv file at once, run `prismor cloak add --env-file .env`. Claude/Hermes can auto-decloak placeholders at the tool boundary. Codex hooks are block-only, so run placeholder commands through `prismor cloak run -- <command>`.
 
-### Codex needs a one-time trust step
+### Codex hook trust
 
-Codex refuses to run a hook until you have trusted it, and it records that consent
-per hook in `~/.codex/config.toml`. Until then the hooks Prismor installed are
-written, `prismor status` can list them, and **nothing is screened**: Codex logs
-each hook event and skips the command. Verified against codex-cli 0.145.0.
+Codex refuses to run a hook it does not trust, and it records that consent per
+hook in `~/.codex/config.toml`. `prismor setup` and
+`prismor install-hooks --agent codex` record it for the hooks they install.
 
-After `prismor setup` or `prismor install-hooks --agent codex`, open `codex`
-interactively once in the workspace and accept the hook-trust prompt. For headless
-or CI runs, pass `codex exec --dangerously-bypass-hook-trust`. `prismor status` and
-`prismor doctor` say when the hooks are still untrusted, and the install prints
-the same warning.
+Trust can still be missing, for example in a cloned repo that already contains
+Prismor's Codex hooks. Then **nothing is screened**: Codex logs each hook event
+and skips the command. `prismor status` and `prismor doctor` say so. To fix it,
+open `codex` interactively once in the workspace and accept the hook-trust prompt.
+For headless or CI runs, pass `codex exec --dangerously-bypass-hook-trust`.
 
 Prefer the interactive wizard? Drop the env vars:
 
@@ -103,7 +116,7 @@ bash ~/.prismor/scripts/init.sh .
 
 ## Fleet rollout (MDM / config management)
 
-One admin install that screens every user on a Linux or Windows machine, for
+One admin install that screens every user on a Linux, macOS or Windows machine, for
 Intune, SCCM, Ansible, Chef and the like: [System install](system-install.md).
 
 ## Windows
@@ -116,6 +129,15 @@ pip install prismor
 prismor setup
 ```
 
+If PowerShell says `prismor` is not recognized, pip installed it for your user
+only (the usual case without admin rights) and its folder is not on PATH. Add
+it, then open a new terminal:
+
+```powershell
+$scripts = python -c "import sysconfig; print(sysconfig.get_path('scripts', 'nt_user'))"
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$scripts", "User")
+```
+
 CI runs `prismor setup` on `windows-latest`, and the enforcement path is
 verified end to end on Windows Server 2022 with Claude Code: setup exits 0, the
 hook fires in a real session, a floor rule blocks, and the audit trail is
@@ -126,7 +148,7 @@ What is different under the hood:
 - **Hooks run through a shim.** Agent configs store a hook as a *shell string*,
   and the shell on Windows is `cmd.exe`, which has no `VAR=value cmd` syntax.
   `prismor setup` writes `hook-dispatch.py` into `$PRISMOR_HOME` and registers
-  `"<python>" "<shim>" hook-dispatch ...` — the one command shape `sh` and
+  `"<python>" -I "<shim>" hook-dispatch ...` — the one command shape `sh` and
   `cmd.exe` both accept. The shim does the `sys.path` fix-up the old
   `PYTHONPATH` prefix did, so hooks survive a launcher that strips user
   site-packages. If you edit hooks by hand, keep that shape: a broken hook
@@ -137,7 +159,8 @@ What is different under the hood:
   same extra that signs the [audit trail](audit-trail.md). Without it, setup
   reports the verification as skipped rather than failed.
 
-Not yet on Windows:
+Limits on Windows:
 
-- **[Cloak](sweep-and-cloak.md)** — its hooks are bash scripts registered by
-  path, so `cmd.exe` cannot run them. Use it from WSL or Git Bash.
+- **[Cloak](sweep-and-cloak.md)** hooks are bash scripts. They run in Claude Code
+  through Git Bash, its default hook shell. Without Git Bash, use WSL.
+  `--exec-wrap` is not supported.

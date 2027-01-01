@@ -1,7 +1,7 @@
 # Deploy with Jamf Pro (macOS)
 
 The Prismor macOS package installs a [system install](system-install.md):
-one machine-wide setup that screens every user's Claude Code, Codex, Cursor
+one machine-wide setup that screens every user's Claude Code, Codex, Grok Build (Cursor)
 and Gemini CLI. It carries its own Python, so the Mac needs nothing else.
 
 ## Build the package

@@ -329,3 +329,4 @@ def test_semantic_title_names_the_judged_category():
     from prismor.runtime.policy_engine import _semantic_title
     assert _semantic_title("credential_exfiltration", 0.82, True) == "Credential exfiltration in subagent prompt (semantic guard, score 0.82)"
     assert _semantic_title("unknown", 0.5, False) == "Prompt injection detected (semantic guard, score 0.50)"
+    assert _semantic_title("prompt_disclosure", 0.7, False) == "Prompt disclosure detected (semantic guard, score 0.70)"

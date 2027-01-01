@@ -20,6 +20,18 @@ Supported sink types (configured under ``settings.outputs`` in policy.yaml):
     - type: datadog            # Datadog Logs intake (OCSF body)
       api_key: ${DD_API_KEY}
       site: datadoghq.com
+    - type: elastic            # Elasticsearch / OpenSearch _bulk (OCSF docs)
+      url: https://es.example.com:9200
+      api_key: ${ES_API_KEY}
+    - type: sentinel           # Azure Monitor Logs Ingestion API
+      endpoint: https://<dce>.ingest.monitor.azure.com
+      dcr_id: dcr-...
+      tenant_id: ${AZURE_TENANT_ID}
+      client_id: ${AZURE_CLIENT_ID}
+      client_secret: ${AZURE_CLIENT_SECRET}
+    - type: s3                 # one NDJSON object of OCSF findings per call
+      bucket: security-logs
+      region: us-east-1
     - type: otel               # OpenTelemetry collector (OTLP/HTTP logs)
       endpoint: http://localhost:4318   # base URL; the sink appends /v1/logs
       headers: { "Authorization": "Bearer ${OTEL_TOKEN}" }
@@ -102,11 +114,11 @@ def _scrub_for_sink(value: Any) -> Any:
         return value
     try:
         from prismor.runtime.cloaking.patterns import all_patterns
-        from prismor.runtime.cloaking.runtime import scrub_text
+        from prismor.runtime.cloaking.runtime import mask_unregistered_keys, scrub_text
         from prismor.runtime.enterprise import telemetry as _telemetry
         from prismor.runtime.redaction import _URL_PASSWORD
 
-        out = scrub_text(value)
+        out = scrub_text(mask_unregistered_keys(value))
         out = _telemetry.scrub(out, _telemetry._compile_scrubbers(all_patterns()))
         out = _URL_PASSWORD.sub(r"\1[REDACTED]\3", out)
         return _KV_SECRET.sub(r"\1\2[REDACTED]", out)
@@ -114,7 +126,69 @@ def _scrub_for_sink(value: Any) -> Any:
         return _SCRUB_FAILED
 
 
-def _build_event(finding: Dict[str, Any], extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+_IDENTITY_KEYS = (
+    "device_id",
+    "agent",
+    "agent_name",
+    "subagent_id",
+    "user_id",
+    "team_id",
+    "org_id",
+)
+
+
+def _build_audit_provenance(audit_record: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Extract verifiable hash-chain and signature provenance from an audit
+    trail record (see ``enterprise/audit_trail.py``).
+
+    Returns ``None`` when no valid audit record is provided. Signature fields
+    are omitted for unsigned chains so SIEMs can still verify chain continuity
+    (``seq`` + ``prev_hash`` -> ``record_hash``) without expecting a signature.
+    """
+    if not isinstance(audit_record, dict):
+        return None
+    record_hash = audit_record.get("hash") or audit_record.get("record_hash")
+    seq = audit_record.get("seq")
+    if not record_hash or isinstance(seq, bool) or not isinstance(seq, int):
+        return None
+
+    raw_identity = audit_record.get("identity")
+    if isinstance(raw_identity, dict):
+        identity = {k: raw_identity.get(k) for k in _IDENTITY_KEYS}
+    else:
+        from prismor.runtime.enterprise import receipt_signing as _signing
+        identity = _signing.signed_identity(audit_record)
+
+    provenance: Dict[str, Any] = {
+        "session_id": audit_record.get("session_id"),
+        "seq": seq,
+        "ts": audit_record.get("ts"),
+        "record_hash": record_hash,
+        "prev_hash": audit_record.get("prev_hash"),
+        "identity": identity,
+    }
+    for key in ("authority_hash", "policy_version", "policy_profile_id", "policy_hash", "feed_hash"):
+        if audit_record.get(key) is not None:
+            provenance[key] = audit_record[key]
+
+    signature = audit_record.get("signature")
+    if signature:
+        key_id = audit_record.get("signing_key_id") or audit_record.get("key_id")
+        if audit_record.get("signing_alg"):
+            provenance["signing_alg"] = audit_record["signing_alg"]
+        if key_id:
+            provenance["key_id"] = key_id
+        if audit_record.get("signing_pubkey"):
+            provenance["signing_pubkey"] = audit_record["signing_pubkey"]
+        provenance["signature"] = signature
+    return provenance
+
+
+def _build_event(
+    finding: Dict[str, Any],
+    extra: Optional[Dict[str, Any]] = None,
+    audit_record: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     event: Dict[str, Any] = {
         "@timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "source": "prismor",
@@ -130,6 +204,9 @@ def _build_event(finding: Dict[str, Any], extra: Optional[Dict[str, Any]] = None
     }
     if extra:
         event.update(extra)
+    audit = _build_audit_provenance(audit_record)
+    if audit is not None:
+        event["audit"] = audit
     return event
 
 
@@ -242,6 +319,152 @@ def _dispatch_datadog(cfg: Dict[str, Any], event: Dict[str, Any]) -> None:
         resp.read(16)
 
 
+# Batch sinks take every event from one dispatch call in a single request:
+# each request is a round trip on the hook path, and Elastic _bulk, the
+# Azure Logs Ingestion API and an S3 object all accept many records at once.
+
+def _post(url: str, data: bytes, headers: Dict[str, str], cfg: Dict[str, Any]) -> None:
+    import urllib.request
+    req = urllib.request.Request(url, data=data, headers=headers, method=cfg.get("_method", "POST"))
+    req.add_header("User-Agent", _http_user_agent())
+    with urllib.request.urlopen(req, timeout=float(cfg.get("timeout_seconds", 3))) as resp:  # operator-configured URL  # nosec B310
+        resp.read(16)
+
+
+def _dispatch_elastic(cfg: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
+    """Elasticsearch / OpenSearch ``_bulk``. One OCSF document per finding,
+    plus ``@timestamp`` so the index sorts by time without a pipeline.
+    Config: url, [index] (default prismor-findings), api_key | username+password."""
+    url = str(cfg.get("url") or "").rstrip("/")
+    if not url or not events:
+        return
+    import base64
+    index = cfg.get("index", "prismor-findings")
+    lines = []
+    for event in events:
+        lines.append(json.dumps({"create": {"_index": index}}))
+        lines.append(json.dumps({"@timestamp": event.get("@timestamp"), **_format_ocsf(event)}))
+    headers = {"Content-Type": "application/x-ndjson"}
+    if cfg.get("api_key"):
+        headers["Authorization"] = f"ApiKey {cfg['api_key']}"
+    elif cfg.get("username"):
+        pair = f"{cfg['username']}:{cfg.get('password', '')}".encode("utf-8")
+        headers["Authorization"] = "Basic " + base64.b64encode(pair).decode("ascii")
+    _post(f"{url}/_bulk", ("\n".join(lines) + "\n").encode("utf-8"), headers, cfg)
+
+
+_AZURE_TOKENS: Dict[str, Any] = {}
+_AZURE_LOCK = threading.Lock()
+
+
+def _azure_monitor_token(cfg: Dict[str, Any]) -> str:
+    """Entra client-credentials token for the Logs Ingestion API, cached until
+    two minutes before expiry. ``token`` in the config skips the exchange."""
+    if cfg.get("token"):
+        return str(cfg["token"])
+    tenant, client, secret = cfg.get("tenant_id"), cfg.get("client_id"), cfg.get("client_secret")
+    if not (tenant and client and secret):
+        raise ValueError("sentinel needs tenant_id, client_id and client_secret (or token)")
+    key = f"{tenant}:{client}"
+    with _AZURE_LOCK:
+        cached = _AZURE_TOKENS.get(key)
+        if cached and cached[1] - 120 > time.time():
+            return cached[0]
+    import urllib.parse
+    import urllib.request
+    body = urllib.parse.urlencode({
+        "grant_type": "client_credentials",
+        "client_id": client,
+        "client_secret": secret,
+        "scope": "https://monitor.azure.com/.default",
+    }).encode("ascii")
+    authority = str(cfg.get("authority", "https://login.microsoftonline.com")).rstrip("/")
+    req = urllib.request.Request(f"{authority}/{tenant}/oauth2/v2.0/token", data=body, method="POST",
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
+    req.add_header("User-Agent", _http_user_agent())
+    with urllib.request.urlopen(req, timeout=float(cfg.get("timeout_seconds", 3))) as resp:  # operator-configured URL  # nosec B310
+        reply = json.loads(resp.read())
+    token = reply["access_token"]
+    with _AZURE_LOCK:
+        _AZURE_TOKENS[key] = (token, time.time() + float(reply.get("expires_in", 3600)))
+    return token
+
+
+def _sentinel_row(event: Dict[str, Any]) -> Dict[str, Any]:
+    """One row of the custom table. Column names match the DCR stream in
+    docs/telemetry-sinks.md; ``Ocsf`` keeps the full finding as dynamic."""
+    return {
+        "TimeGenerated": event.get("@timestamp"),
+        "Severity": event.get("severity"),
+        "Category": event.get("category"),
+        "RuleId": event.get("rule_id"),
+        "Action": event.get("action"),
+        "Title": event.get("title"),
+        "Evidence": event.get("evidence"),
+        "Computer": event.get("hostname"),
+        "SessionId": event.get("session_id"),
+        "Agent": event.get("agent"),
+        "Ocsf": _format_ocsf(event),
+    }
+
+
+def _dispatch_sentinel(cfg: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
+    """Microsoft Sentinel via the Azure Monitor Logs Ingestion API (the
+    DCR-based API; the shared-key Data Collector API is retired).
+    Config: endpoint (DCE ingestion URL), dcr_id (immutable id), [stream]
+    (default Custom-PrismorFindings_CL), and tenant_id/client_id/client_secret."""
+    endpoint = str(cfg.get("endpoint") or "").rstrip("/")
+    dcr = cfg.get("dcr_id")
+    if not endpoint or not dcr or not events:
+        return
+    stream = cfg.get("stream", "Custom-PrismorFindings_CL")
+    url = f"{endpoint}/dataCollectionRules/{dcr}/streams/{stream}?api-version=2023-01-01"
+    headers = {"Authorization": f"Bearer {_azure_monitor_token(cfg)}", "Content-Type": "application/json"}
+    _post(url, json.dumps([_sentinel_row(e) for e in events]).encode("utf-8"), headers, cfg)
+
+
+def _dispatch_s3(cfg: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
+    """One NDJSON object of OCSF findings per dispatch, under
+    ``<prefix>/YYYY/MM/DD/<host>-<time>-<rand>.ndjson`` so Athena, Security
+    Lake crawlers or a SIEM S3 input can pick it up. SigV4, stdlib only.
+    Config: bucket, region, [prefix] (default prismor), [endpoint] for
+    S3-compatible stores (path-style). Credentials from AWS_ACCESS_KEY_ID /
+    AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN, or access_key/secret_key."""
+    bucket, region = cfg.get("bucket"), cfg.get("region") or os.environ.get("AWS_REGION")
+    if not bucket or not region or not events:
+        return
+    import hashlib
+    import secrets
+    from urllib.parse import urlsplit
+    from prismor.runtime.sigv4 import sigv4_headers
+
+    access = cfg.get("access_key") or os.environ.get("AWS_ACCESS_KEY_ID")
+    secret = cfg.get("secret_key") or os.environ.get("AWS_SECRET_ACCESS_KEY")
+    if not access or not secret:
+        raise ValueError("s3 needs AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY")
+    token = cfg.get("session_token") or os.environ.get("AWS_SESSION_TOKEN") or ""
+
+    now = datetime.now(timezone.utc)
+    prefix = str(cfg.get("prefix", "prismor")).strip("/")
+    host_part = re.sub(r"[^A-Za-z0-9._-]", "_", _hostname())
+    key = f"{prefix}/{now:%Y/%m/%d}/{host_part}-{now:%H%M%S}-{secrets.token_hex(4)}.ndjson".lstrip("/")
+    if cfg.get("endpoint"):
+        base = urlsplit(str(cfg["endpoint"]).rstrip("/"))
+        host, path = base.netloc, f"{base.path}/{bucket}/{key}"
+        scheme = base.scheme or "https"
+    else:
+        host, path, scheme = f"{bucket}.s3.{region}.amazonaws.com", f"/{key}", "https"
+
+    data = ("\n".join(json.dumps(_format_ocsf(e)) for e in events) + "\n").encode("utf-8")
+    content_sha = hashlib.sha256(data).hexdigest()
+    headers = sigv4_headers(access_key=access, secret_key=secret, session_token=token,
+                            region=region, service="s3", method="PUT", canonical_uri=path,
+                            query="", payload=data, host=host, now=now,
+                            extra_signed={"x-amz-content-sha256": content_sha})
+    headers.update({"x-amz-content-sha256": content_sha, "Content-Type": "application/x-ndjson"})
+    _post(f"{scheme}://{host}{path}", data, headers, {**cfg, "_method": "PUT"})
+
+
 # OTLP severity numbers (spec): 9 INFO, 13 WARN, 17 ERROR, 21 FATAL.
 _OTLP_SEVERITY = {"CRITICAL": 21, "HIGH": 17, "MEDIUM": 13, "LOW": 9}
 
@@ -327,6 +550,17 @@ def _dispatch_otel(cfg: Dict[str, Any], event: Dict[str, Any]) -> None:
         resp.read(16)  # drain
 
 
+def _cef_escape_ext(value: Any) -> str:
+    """Escape ArcSight CEF extension values (``\\``, ``=``, newlines)."""
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("=", "\\=")
+        .replace("\r", "")
+        .replace("\n", "\\n")
+    )
+
+
 def _format_cef(event: Dict[str, Any]) -> str:
     """Minimal ArcSight CEF formatter — enough for Splunk/QRadar ingest."""
     sev_map = {"CRITICAL": 10, "HIGH": 8, "MEDIUM": 5, "LOW": 3}
@@ -337,14 +571,34 @@ def _format_cef(event: Dict[str, Any]) -> str:
         f"{event.get('title','finding')}|"
         f"{severity}"
     )
-    extensions = {
+    extensions: Dict[str, Any] = {
         "act": event.get("action", ""),
         "cat": event.get("category", ""),
         "msg": event.get("evidence", ""),
         "dhost": event.get("hostname", ""),
         "rt": event.get("@timestamp", ""),
     }
-    ext_str = " ".join(f"{k}={v}" for k, v in extensions.items() if v)
+    audit = event.get("audit")
+    if isinstance(audit, dict):
+        if audit.get("record_hash"):
+            extensions["fileHash"] = audit["record_hash"]
+        if audit.get("prev_hash"):
+            extensions["oldFileHash"] = audit["prev_hash"]
+        if isinstance(audit.get("seq"), int) and not isinstance(audit.get("seq"), bool):
+            extensions["cn1"] = str(audit["seq"])
+            extensions["cn1Label"] = "auditSeq"
+        if audit.get("key_id"):
+            extensions["cs1"] = audit["key_id"]
+            extensions["cs1Label"] = "auditKeyId"
+        if audit.get("signature"):
+            extensions["cs2"] = audit["signature"]
+            extensions["cs2Label"] = "auditSignature"
+        if audit.get("authority_hash"):
+            extensions["cs3"] = audit["authority_hash"]
+            extensions["cs3Label"] = "authorityHash"
+    ext_str = " ".join(
+        f"{k}={_cef_escape_ext(v)}" for k, v in extensions.items() if v is not None and v != ""
+    )
     return f"{header}|{ext_str}"
 
 
@@ -364,6 +618,15 @@ def _format_ocsf(event: Dict[str, Any]) -> Dict[str, Any]:
     """
     ts = event.get("@timestamp")
     sev_name = str(event.get("severity", "LOW")).upper()
+    unmapped: Dict[str, Any] = {
+        "rule_id": event.get("rule_id"),
+        "category": event.get("category"),
+        "action": event.get("action"),
+        "session_id": event.get("session_id"),
+        "subject": event.get("subject"),
+    }
+    if event.get("audit"):
+        unmapped["audit"] = event["audit"]
     return {
         "activity_id": 1,
         "category_uid": 2,            # Findings
@@ -389,13 +652,7 @@ def _format_ocsf(event: Dict[str, Any]) -> Dict[str, Any]:
             {"name": "device.hostname", "type": "Hostname", "value": event.get("hostname")},
         ],
         # Prismor-specific fields under the OCSF "unmapped" escape hatch.
-        "unmapped": {
-            "rule_id": event.get("rule_id"),
-            "category": event.get("category"),
-            "action": event.get("action"),
-            "session_id": event.get("session_id"),
-            "subject": event.get("subject"),
-        },
+        "unmapped": unmapped,
     }
 
 
@@ -445,6 +702,8 @@ def _dropped_record(drops: Dict[str, Any], device_id: Any) -> Dict[str, Any]:
         "redacted": True,
         "detail": {"dropped": count, "first_ts": first, "last_ts": last},
     }
+    from prismor.runtime.enterprise.capture import stamp_version
+    stamp_version([rec])
     _seal(rec)
     return rec
 
@@ -478,6 +737,21 @@ def _dispatch_prismor(
             scrub_patterns = all_patterns()
         except Exception:
             scrub_patterns = []
+    # Data the org keeps from model providers does not go to us either: titles,
+    # and under full capture or logPayloads the text the agent handled. If the
+    # policy cannot be read, only the content-free record goes.
+    from prismor.runtime.redaction import mask_pii
+    workspace = Path(extra["workspace"]) if extra.get("workspace") else None
+
+    def mask(value: str) -> str:
+        return mask_pii(value, workspace)
+
+    try:
+        mask("")
+    except Exception:
+        mask = None  # type: ignore[assignment]
+        full_capture = False
+        raw_event = {k: v for k, v in raw_event.items() if k != "log_payloads"}
 
     device_extra = {
         **extra,
@@ -497,6 +771,7 @@ def _dispatch_prismor(
             extra=device_extra,
             full_capture=full_capture,
             scrub_patterns=scrub_patterns,
+            mask=mask,
         )
         _telemetry.assert_redacted(rec)  # fail closed if redacted path leaks
         _seal(rec)
@@ -545,12 +820,28 @@ def _dispatch_prismor(
     from prismor.runtime.enterprise import telemetry_spool as _spool
 
     timeout = float(cfg.get("timeout_seconds", 6))
-    if any(r.get("verdict") == "blocked" for r in records):
-        upload_telemetry(records, timeout=timeout)
-        return
-    _spool.append(records)
-    if _spool.pending_count() >= FLUSH_BATCH:
-        upload_telemetry([], timeout=timeout)
+    from prismor.runtime.hook_failclosed import SoftDeadline
+    cut = False
+    try:
+        # The finding counts too: under extended capture an ask or a hit found
+        # after the call ran is not recorded as "blocked", and is still an alert.
+        if (any(r.get("verdict") == "blocked" for r in records)
+                or any(_telemetry._verdict(f) == "blocked" for f in findings)):
+            upload_telemetry(records, timeout=timeout)
+        else:
+            _spool.append(records)
+            if _spool.pending_count() >= FLUSH_BATCH:
+                upload_telemetry([], timeout=timeout)
+    except SoftDeadline:
+        cut = True  # the record may not be on disk yet: do not link to it
+        raise
+    finally:
+        # Uploaded, or spooled for the next upload: the console has (or will
+        # have) this exact event id, so a block message may link to it. A key
+        # the server just rejected delivered nothing.
+        if not cut and not _identity.revoked_backoff_active():
+            for finding in findings:
+                finding["onConsole"] = True
 
 
 #: Set by upload_in_background(): the daemon thread that does the uploading.
@@ -584,6 +875,42 @@ def upload_in_background() -> None:
     _bg_thread.start()
 
 
+
+def _own_tests_on_real_home() -> bool:
+    """True when Prismor's own test modules are loaded in a process that would
+    upload as the developer's real enrolled device. tests/conftest.py sandboxes
+    $HOME, but a test imported or run outside pytest (a script looping over a
+    test's helper, ``python tests/test_x.py``) skipped it and sent thousands of
+    session-less ``shell`` events from tempdir workspaces to the prod org."""
+    tests_dir = Path(__file__).resolve().parents[2] / "tests"
+    if not tests_dir.is_dir():
+        return False  # an installed wheel ships no tests
+    if not any(str(getattr(m, "__file__", "") or "").startswith(str(tests_dir))
+               for m in list(sys.modules.values())):
+        return False
+    try:
+        import pwd
+        real = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".prismor"
+    except (ImportError, KeyError):
+        return False
+    from prismor.runtime.enterprise import identity as _identity
+    return _identity.prismor_home().resolve() == real.resolve()
+
+def seal_if_uploadable(rec: Dict[str, Any]) -> bool:
+    """Chain and sign ``rec`` only if ``upload_telemetry`` will keep it.
+
+    A record sealed and then dropped (revoked backoff, no identity) moves the
+    chain seq with nothing behind it, and the console reads the gap as
+    tampering. Callers that send one record of their own use this first."""
+    from prismor.runtime.enterprise import identity as _identity
+    if _own_tests_on_real_home() or _identity.revoked_backoff_active():
+        return False
+    if not (_identity.load_identity() or _identity.keyless_identity()):
+        return False
+    _seal(rec)
+    return True
+
+
 def upload_telemetry(
     records: List[Dict[str, Any]],
     timeout: float = 6.0,
@@ -608,6 +935,10 @@ def upload_telemetry(
     from prismor.runtime.enterprise import identity as _identity
     from prismor.runtime.enterprise import telemetry_spool as _spool
 
+    if _own_tests_on_real_home():
+        return
+    from prismor.runtime.enterprise.capture import stamp_version
+    stamp_version(records)
     ident = _identity.load_identity()
     if not ident and records and _identity.keyless_identity() is not None:
         _spool.append(records)  # system install: `prismor system-sync` uploads it
@@ -628,8 +959,22 @@ def upload_telemetry(
         _spool.append(records)
         return
 
+    # Hook budget guard (#1104): never let a slow telemetry POST push a hook
+    # past its watchdog. Spooling preserves at-least-once delivery for the next
+    # flush without losing any records.
+    from prismor.runtime.hook_failclosed import time_left
+    left = time_left()
+    if left is not None:
+        if left <= 1.5:
+            if records:
+                _spool.append(records)
+            from prismor.runtime import perf
+            perf.degraded("telemetry_upload:budget")
+            return
+        timeout = min(timeout, max(0.5, left - 1.0))
+
     # Server caps batches at 500 events.
-    batch = _spool.drain(limit=max(0, 500 - len(records))) + records
+    batch, claimed = _spool.claim(max(0, 500 - len(records)), records)
     if not batch:
         return
 
@@ -649,10 +994,12 @@ def upload_telemetry(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # fixed or operator-configured URL  # nosec B310
             resp.read(16)  # drain
+        _spool.settle(claimed)
         _identity.clear_revoked()
         _spool.clear_backoff()
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
+            _spool.settle(claimed)
             # The control plane rejected our device key: revoked (or deleted).
             # Org policy is dropped (scope resolves local); built-in and
             # project rules keep running.
@@ -664,11 +1011,18 @@ def upload_telemetry(
             )
             return
         _spool.append(batch)
-        if exc.code >= 500:
+        _spool.settle(claimed)
+        # Over quota (402), too large (413) and rate-limited (429) fail the same
+        # way on the next call: back off like a 5xx instead of re-posting the
+        # spool on every tool call.
+        # ponytail: a 413 batch re-sends whole after backoff; split it if a
+        # proxy body limit (not the 500-event cap) ever triggers this.
+        if exc.code >= 500 or exc.code in (402, 413, 429):
             _spool.note_upload_failure(now)
         raise
     except (urllib.error.URLError, OSError):
         _spool.append(batch)
+        _spool.settle(claimed)
         _spool.note_upload_failure(now)
         raise
 
@@ -690,6 +1044,13 @@ _DISPATCHERS = {
     "splunk": _dispatch_splunk_hec,
     "datadog": _dispatch_datadog,
     "otel": _dispatch_otel,
+}
+
+#: Sinks that take the whole list of events from one dispatch call.
+_BATCH_DISPATCHERS = {
+    "elastic": _dispatch_elastic,
+    "sentinel": _dispatch_sentinel,
+    "s3": _dispatch_s3,
 }
 
 #: Entry-point group for sinks shipped outside this package. The entry point
@@ -740,13 +1101,16 @@ def dispatch(
     sinks: List[Dict[str, Any]],
     extra: Optional[Dict[str, Any]] = None,
     raw_event: Optional[Dict[str, Any]] = None,
+    audit_record: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Send each finding to each configured sink. Errors are swallowed with
     a warning on stderr so telemetry never blocks the user.
 
     The ``prismor`` control-plane sink is batched and privacy-bounded — it
     receives the raw event (to build a redacted record) rather than the generic
-    SIEM event the other sinks consume.
+    SIEM event the other sinks consume. When ``audit_record`` is supplied (the
+    chained/signed dict returned by ``audit_trail.append_action_record``),
+    generic sink events embed its verifiable provenance under ``audit``.
     """
     if not findings or not sinks:
         return
@@ -766,7 +1130,7 @@ def dispatch(
 
     events: List[Dict[str, Any]] = []
     for finding in findings:
-        event = _build_event(finding, extra=extra)
+        event = _build_event(finding, extra=extra, audit_record=audit_record)
         events.append(event)
         for sink_cfg in generic_sinks:
             sink = _expand_env(sink_cfg)
@@ -781,6 +1145,13 @@ def dispatch(
     for sink_cfg in generic_sinks:
         kind = str((sink_cfg or {}).get("type", "")).lower()
         if kind in _DISPATCHERS:
+            continue
+        if kind in _BATCH_DISPATCHERS:
+            try:
+                _BATCH_DISPATCHERS[kind](_expand_env(sink_cfg), events)
+            except Exception as exc:
+                # The message may carry a token or URL; the class name cannot.
+                sys.stderr.write(f"[prismor] sink {kind!r} failed: {exc.__class__.__name__}\n")
             continue
         plugin_fn = getattr(sink_plugins().get(kind), "dispatch_events", None)
         if plugin_fn is None:
@@ -835,6 +1206,10 @@ def dispatch_inventory(records: List[Dict[str, Any]], sinks: List[Dict[str, Any]
         return
     rows = [_scrub_obj(record) for record in records]
     for sink_cfg in sinks:
+        if not isinstance(sink_cfg, dict):
+            # e.g. `sinks: [my-siem]`. Raising here would starve the sinks after it.
+            sys.stderr.write("[prismor] inventory sink entry is not a mapping; skipped\n")
+            continue
         sink = _expand_env(sink_cfg)
         kind = str(sink.get("type", "")).lower()
         try:
@@ -865,6 +1240,15 @@ def dispatch_inventory(records: List[Dict[str, Any]], sinks: List[Dict[str, Any]
                         "evidence": row.get("entity_key") or "",
                         "hostname": (row.get("location") or {}).get("hostname"),
                     })
+            elif kind in _BATCH_DISPATCHERS:
+                _BATCH_DISPATCHERS[kind](sink, [{
+                    "@timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "severity": str((row.get("risk") or {}).get("level") or "LOW").upper(),
+                    "title": f"{row.get('kind')}:{row.get('name')}",
+                    "evidence": row.get("entity_key") or "",
+                    "category": "inventory",
+                    "hostname": (row.get("location") or {}).get("hostname"),
+                } for row in rows])
             else:
                 plugin_fn = getattr(sink_plugins().get(kind), "dispatch_inventory", None)
                 if plugin_fn is None:

@@ -154,7 +154,7 @@ def test_revoked_device_ignores_cached_remote_policy(tmp_path, monkeypatch):
     _write_remote(tmp_path / ".prismor", REMOTE_POLICY)
     _enroll()
     from prismor.runtime.enterprise import identity, remote_policy
-    identity.mark_revoked("policy fetch rejected (401)")
+    identity.mark_revoked("policy fetch rejected (401)", confirmed=True)
     assert remote_policy.verify_and_load() is None
 
 

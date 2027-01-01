@@ -39,16 +39,24 @@ class HttpResult:
 
 def default_http(method: str, url: str, *, headers: Optional[Dict[str, str]] = None,
                  body: Optional[bytes] = None, timeout: float = 30) -> HttpResult:
-    """Stdlib HTTP. Response bodies are returned to the caller and must not be logged."""
+    """Stdlib HTTP. Response bodies are returned to the caller and must not be logged.
+
+    Redirects are returned, not followed: urllib would send the Authorization
+    header on to whatever host the redirect names.
+    """
     import urllib.error
     import urllib.request
 
     from prismor.runtime.http_ua import user_agent
 
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+
     request = urllib.request.Request(url, data=body, headers=dict(headers or {}), method=method.upper())
     request.add_header("User-Agent", user_agent())
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:  # operator-configured URL  # nosec B310
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout) as resp:
             raw = resp.read()
             hdrs = {k: v for k, v in resp.headers.items()}
             return HttpResult(int(resp.status), hdrs, raw)

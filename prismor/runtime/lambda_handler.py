@@ -28,6 +28,7 @@ from typing import Any, Dict, Tuple
 os.environ.setdefault("PRISMOR_HOME", "/tmp/prismor")  # Lambda's only writable dir, private per instance  # nosec B108
 os.environ.setdefault("HOME", "/tmp")  # Lambda's only writable dir, private per instance  # nosec B108
 os.environ.setdefault("PRISMOR_WORKSPACE_SCOPE", "managed")
+os.environ.setdefault("PRISMOR_SEMANTIC_BUDGET_MS", "4000")  # under the adapters' 5s PRISMOR_EVAL_TIMEOUT, as run_eval_server
 
 from prismor.runtime import remote_eval  # noqa: E402
 from prismor.runtime.eval_server import EvalHandler  # noqa: E402
@@ -79,6 +80,7 @@ def _warm() -> float:
                    "session_id": "warmup", "metadata": {"tool_name": "warmup"}},
             workspace=WORKSPACE, agent="warmup", session_id="warmup",
             record=False, persist=False, register_agent=False, flush_at_exit=False,
+            rate_accounting=False,
         )
     except Exception as exc:  # never fail the cold start
         print(f"[prismor] warmup failed: {exc}")
@@ -104,6 +106,13 @@ def _flush() -> None:
 
 
 def handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]:
+    # Direct invocation by Bedrock AgentCore (gateway interceptor, harness
+    # hook). IAM decides who may invoke; no Function URL request reaches here.
+    from prismor.runtime import agentcore
+    if agentcore.is_agentcore(event):
+        out = agentcore.handle(event, WORKSPACE)
+        _flush()
+        return out
     http = (event.get("requestContext") or {}).get("http") or {}
     method = (http.get("method") or event.get("httpMethod") or "GET").upper()
     path = event.get("rawPath") or event.get("path") or "/"

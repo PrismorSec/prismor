@@ -16,6 +16,9 @@ import sys
 from functools import lru_cache
 from typing import List, Optional, Set
 
+if __package__ in {None, ""}:   # started by path, as sandbox.runner does
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
 from prismor.runtime import __version__
 
 # ANSI helpers (mirrors prismor/runtime/cli.py palette so output is visually consistent)
@@ -90,11 +93,11 @@ def _update_notice() -> None:
     if running_under_agent():
         return
     try:
-        from prismor.runtime.version_check import latest_known_version
+        from prismor.runtime.version_check import latest_known_version, notice_due
         latest = latest_known_version()
+        if not latest or not _is_newer(latest, __version__) or not notice_due(latest):
+            return
     except Exception:
-        return
-    if not latest or not _is_newer(latest, __version__):
         return
     sys.stderr.write(
         f"\033[33mnote:\033[0m prismor {latest} is available (you're on {__version__}). "
@@ -153,16 +156,88 @@ def _force_utf8_streams() -> None:
             pass
 
 
+def _hook_dispatch_fail_closed(rest: List[str]) -> None:
+    """Run hook-dispatch; turn a crash into a deny when the hook enforces.
+
+    Reading stdin and importing the CLI sit inside the guard on purpose: an
+    ImportError there is the likeliest crash (a broken or half-upgraded
+    install), and outside the guard it exited 1, which exit-code hosts treat
+    as "hook errored" and run the tool.
+    """
+    import io
+    data = None
+    try:
+        # Inline (no package import): a broken install must still read the payload.
+        raw = getattr(sys.stdin, "buffer", None)
+        data = raw.read().decode("utf-8-sig", errors="replace") if raw else sys.stdin.read()
+        sys.stdin = io.StringIO(data)
+        from prismor.runtime.hook_failclosed import arm_watchdog
+        disarm = arm_watchdog(rest, data)  # answer inside the time budget, whatever the payload
+        try:
+            from prismor.runtime.cli import main as prismor_main
+            from prismor.runtime.hooks import refresh_dispatch_shim
+            refresh_dispatch_shim(sys.argv[0])  # an upgrade replaces an old fail-open launcher
+            prismor_main(["hook-dispatch", *rest])
+        finally:
+            disarm()
+        return
+    except SystemExit:
+        raise
+    except Exception as exc:
+        crash = exc
+    except BaseException as exc:
+        # hook_failclosed.SoftDeadline, by name: a half-upgraded install may not have it.
+        if type(exc).__name__ != "SoftDeadline":
+            raise
+        crash = exc
+    from prismor.runtime.hook_failclosed import handle_crash
+    handle_crash(rest, crash, data)
+
+
+def _skip_wmi() -> None:
+    """Keep ``platform`` away from WMI on Windows.
+
+    Python 3.12's WMI query, when it times out (a non-admin SSH, service or CI
+    session), leaves a thread writing into freed memory. A hook that then runs
+    for a few seconds, as one waiting on the LLM judge does, dies with an access
+    violation: the agent sees a broken hook instead of the verdict and runs the
+    call. ``platform`` has its own fallback for when WMI is unavailable.
+    """
+    import platform
+
+    def unavailable(*_args):
+        raise OSError("not supported")
+
+    platform._wmi_query = unavailable
+
+
 def main(argv: Optional[List[str]] = None) -> None:
-    _force_utf8_streams()
-    from prismor.runtime.happy_eyeballs import install as _race_ip_families
-    _race_ip_families()
     if argv is None:
         argv = sys.argv[1:]
-
-    _deprecation_notice()
+    try:
+        if os.name == "nt":
+            _skip_wmi()
+        _force_utf8_streams()
+        from prismor.runtime.happy_eyeballs import install as _race_ip_families
+        _race_ip_families()
+        _deprecation_notice()
+    except Exception as exc:
+        if argv[:1] != ["hook-dispatch"]:
+            raise
+        # Same rule as a crash inside the dispatch: an enforcing hook must not
+        # let the call through because start-up work failed.
+        from prismor.runtime.hook_failclosed import handle_crash
+        handle_crash(argv[1:], exc)
     if argv and argv[0] != "hook-dispatch":
         _update_notice()
+
+    # `prismor --workspace X <cmd>`, as the usage line shows it: cli.main reads
+    # the flag before the command, so carry it over instead of treating it as
+    # an unknown command.
+    lead: List[str] = []
+    while argv and (argv[0].startswith("--workspace=") or (argv[0] == "--workspace" and len(argv) > 1)):
+        n = 1 if argv[0].startswith("--workspace=") else 2
+        lead, argv = lead + argv[:n], argv[n:]
 
     if not argv:
         _print_usage()
@@ -194,10 +269,15 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     # Any genuine prismor top-level command (domains, shortcuts, and any future
     # prismor subcommand) forwards straight through: `prismor <cmd> ...`.
+    # hook-dispatch runs on every tool call: skip building the full parser
+    # just to learn it is a command.
+    if cmd == "hook-dispatch":
+        _hook_dispatch_fail_closed(rest)
+        return
     if cmd in _prismor_commands():
         from prismor.runtime.cli import main as prismor_main
         try:
-            prismor_main([cmd, *rest])
+            prismor_main([*lead, cmd, *rest])
         except PermissionError as exc:
             from prismor.runtime.system_install import permission_hint
             hint = permission_hint(exc)
@@ -215,23 +295,26 @@ def main(argv: Optional[List[str]] = None) -> None:
 # so a new prismor.runtime.cli subcommand can never silently vanish from help.
 _HELP_GROUPS = [
     ("Get started",          ["setup", "status", "doctor", "discover", "dashboard", "login", "update", "docs"]),
-    ("Day to day",           ["check", "allow", "approvals", "pause", "pause-hard", "resume", "unlock", "lock", "mode"]),
-    ("Policy & scoping",     ["policy", "tags", "scope", "iam", "egress", "agents", "learn"]),
+    ("Day to day",           ["check", "allow", "approvals", "pause", "resume", "unlock", "lock", "mode"]),
+    ("Policy & scoping",     ["policy", "tags", "scope", "iam", "egress", "agents", "learn", "rate", "spend"]),
     ("Secrets",              ["cloak", "sweep", "canary"]),
-    ("Scanning & audit",     ["audit", "aibom", "scan", "deps", "skills", "extensions", "memory", "semantic-check", "supplychain"]),
+    ("Scanning & audit",     ["audit", "aibom", "scan", "deps", "feed", "skills", "extensions", "memory", "semantic-check", "supplychain"]),
     ("Enforcement surfaces", ["surfaces", "install-hooks", "uninstall-hooks", "mirror", "mcp-gateway", "proxy", "elevenlabs",
-                              "sandbox", "inference-hook", "eval-server"]),
-    ("Sessions & evidence",  ["sessions", "session", "analyze", "analyze-history", "tokens", "trail", "attest", "query"]),
-    ("Org enrollment",       ["enroll", "enroll-status", "workspace", "exempt", "logout"]),
+                              "sandbox", "inference-hook", "eval-server", "acp", "hosted-proxy", "copilot-studio",
+                              "chatgpt-logs"]),
+    ("Sessions & evidence",  ["sessions", "session", "traces", "explain", "rca", "blame", "friction", "analyze",
+                              "analyze-history", "tokens", "trail", "attest", "query", "report-fp"]),
+    ("Org enrollment",       ["enroll", "enroll-status", "workspace", "exempt", "logout", "system-sync", "wsl-sync"]),
 ]
 
 # Internal plumbing and back-compat aliases: routable, never listed.
-_HELP_HIDDEN = {"hook-dispatch", "exec-hook", "inference-hook-server", "info", "serve"}
+_HELP_HIDDEN = {"hook-dispatch", "exec-hook", "inference-hook-server", "info", "serve", "pause-hard"}
 
 # supplychain is dispatched by this umbrella, not a prismor.runtime.cli subcommand, so it
 # is injected manually with its own help + sub-actions.
 _SUPPLY_HELP = ("Supply-chain install gating + project hardening", "supplychain")
-_SUPPLY_ACTIONS = ["npm", "pip", "pnpm", "yarn", "uv", "cargo", "go", "gem", "composer", "harden"]
+_SUPPLY_ACTIONS = ["npm", "pnpm", "yarn", "bun", "pip", "uv", "poetry", "cargo", "go", "gem", "bundle",
+                   "composer", "mvn", "harden"]   # what supplychain.cli.run_supply accepts
 
 
 def _command_table():
@@ -357,7 +440,7 @@ def _print_usage(query: str = "") -> None:
             print(f"  {b('prismor help')}             {d('browse interactively (this list when piped)')}")
         print(f"  {b('prismor --version')}        {d('show version')}")
         print()
-        print(d("  Renamed: info → status, serve → dashboard --no-open (old names still work)"))
+        print(d("  Renamed: info → status, serve → dashboard --no-open, pause-hard → pause --indefinite (old names still work)"))
     print()
 
 

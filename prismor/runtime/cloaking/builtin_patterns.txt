@@ -31,7 +31,7 @@ gsk_[A-Za-z0-9]{52}
 pplx-[A-Za-z0-9]{40,}
 xai-[A-Za-z0-9]{70,}
 r8_[A-Za-z0-9]{37}
-hf_[A-Za-z]{34}
+hf_[A-Za-z0-9]{34}
 tvly-[A-Za-z0-9]{32,}
 nx_[0-9a-f]{48}
 
@@ -62,6 +62,9 @@ fo1_[A-Za-z0-9_-]{40,}
 nfp_[A-Za-z0-9]{30,}
 napi_[a-z0-9]{50,}
 sbp_[a-f0-9]{40}
+# Cloudflare (2026 format): 40 characters and an 8-digit checksum.
+cf(k|ut|at|ast)_[A-Za-z0-9]{40}[a-f0-9]{8}
+prism_(agent|dev)_[a-f0-9]{64}
 pscale_(tkn|pw|oauth)_[A-Za-z0-9_.-]{32,}
 dapi[a-f0-9]{32}
 sntryu_[a-f0-9]{64}
@@ -84,6 +87,39 @@ lin_api_[A-Za-z0-9]{40}
 ntn_[0-9]{11}[A-Za-z0-9]{35}
 PMAK-[a-f0-9]{24}-[a-f0-9]{34}
 ATATT3[A-Za-z0-9_=-]{100,}
+
+# --- Added 2026-12: formats other agent guardrails ship that were missing ---
+# Prefix-anchored only. Left out on purpose: bare `sk-…` (matches hyphenated
+# names), `0x`+64 hex (every tx/commit-style hash), card/SSN digit runs and
+# generic `*_TOKEN=` assignments: they flag ordinary output.
+fw_[A-Za-z0-9]{22}
+pcsk_[A-Za-z0-9_]{36,}
+hvs\.[A-Za-z0-9_-]{24,}
+hvb\.[A-Za-z0-9_-]{100,}
+vc[piark]_[A-Za-z0-9]{24,}
+sb_secret_[A-Za-z0-9_-]{22,}
+NRAK-[A-Z0-9]{27}
+sntrys_eyJ[A-Za-z0-9+/=_-]{50,}
+tok_[a-z0-9]{40,}
+sk-lf-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
+dp\.(st|ct|sa|scim|audit)\.[A-Za-z0-9_-]{40,}
+do[rt]_v1_[a-f0-9]{64}
+1//0[A-Za-z0-9_-]{60,}
+[xt]prv[1-9A-HJ-NP-Za-km-z]{107,108}
+"private_key_id": *"[a-f0-9]{40}"
+
+# --- Private keys, DB URLs, cloud keys ---
+# This finds a key; it covers only its first line. The prompt guards take the
+# whole block out first (prismor_private_keys, patterns.py: private_key_blocks).
+# PEM: header plus the start of the base64 body (the hooks flatten newlines to
+# spaces first). A bare header with no body, as in docs or detector source, does not match.
+-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----.{0,4}[A-Za-z0-9+/=]{40,}
+# DB URLs with a password. The hooks skip placeholder passwords (password, changeme, <pw>, ${PW}).
+(postgres(ql)?|mysql|mariadb|mongodb(\+srv)?|rediss?|amqps?)://[^:/@ '"]+:[^@/ '"]{3,}@[^ '"]+
+pk_live_[0-9a-zA-Z]{24,}
+AccountKey=[A-Za-z0-9+/]{86}==
+SharedAccessKey=[A-Za-z0-9+/]{43}=
+[A-Za-z0-9_~.-]{3}[78]Q~[A-Za-z0-9_~.-]{31,34}
 
 # --- Core (original set) ---
 sk_live_[0-9a-zA-Z]{16,}

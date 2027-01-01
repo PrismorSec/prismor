@@ -14,11 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from prismor.runtime.deps import (
-    read_js_lockfiles_full,
-    read_pnpm_lockfile_full,
-    read_yarn_lockfile_full,
-)
+from prismor.runtime.deps import read_lockfile_deps, read_transitive_js_pins
 from prismor.runtime.policy_engine import _is_completed_npm_install
 
 
@@ -30,39 +26,39 @@ def _ws(**files) -> Path:
     return d
 
 
-def _write(name: str, content: str) -> Path:
-    d = Path(tempfile.mkdtemp())
-    (d / name).write_text(content)
-    return d
+def _pins(name: str, content: str) -> dict:
+    lock = Path(tempfile.mkdtemp()) / name
+    lock.write_text(content)
+    return {d["name"]: d["version"] for d in read_lockfile_deps(lock)}
 
 
 class TestPnpm(unittest.TestCase):
     def test_v9_flat_keys(self):
-        ws = _write("pnpm-lock.yaml",
+        pins = _pins("pnpm-lock.yaml",
                     "lockfileVersion: '9.0'\n"
                     "packages:\n"
                     "  lodash@4.17.21:\n    resolution: {integrity: sha512-x}\n"
                     "  '@babel/code-frame@7.24.7':\n    resolution: {integrity: sha512-y}\n")
-        self.assertEqual(read_pnpm_lockfile_full(ws),
+        self.assertEqual(pins,
                          {"lodash": "4.17.21", "@babel/code-frame": "7.24.7"})
 
     def test_v6_slash_prefixed_keys(self):
-        ws = _write("pnpm-lock.yaml",
+        pins = _pins("pnpm-lock.yaml",
                     "lockfileVersion: '6.0'\n"
                     "packages:\n"
                     "  /lodash@4.17.21:\n    resolution: {integrity: sha512-x}\n"
                     "  /@babel/code-frame@7.24.7:\n    resolution: {integrity: sha512-y}\n")
-        self.assertEqual(read_pnpm_lockfile_full(ws),
+        self.assertEqual(pins,
                          {"lodash": "4.17.21", "@babel/code-frame": "7.24.7"})
 
     def test_peer_suffix_is_stripped_from_the_version(self):
-        ws = _write("pnpm-lock.yaml",
+        pins = _pins("pnpm-lock.yaml",
                     "packages:\n"
                     "  /debug@4.3.4(supports-color@8.1.1):\n    resolution: {integrity: sha512-w}\n")
-        self.assertEqual(read_pnpm_lockfile_full(ws), {"debug": "4.3.4"})
+        self.assertEqual(pins, {"debug": "4.3.4"})
 
     def test_malformed_yaml_yields_nothing_and_does_not_raise(self):
-        self.assertEqual(read_pnpm_lockfile_full(_write("pnpm-lock.yaml", "{{{ not yaml")), {})
+        self.assertEqual(_pins("pnpm-lock.yaml", "{{{ not yaml"), {})
 
 
 class TestYarn(unittest.TestCase):
@@ -77,24 +73,24 @@ class TestYarn(unittest.TestCase):
 
     BERRY = ('__metadata:\n  version: 8\n  cacheKey: 10c0\n\n'
              '"lodash@npm:^4.17.21":\n  version: 4.17.21\n  resolution: "lodash@npm:4.17.21"\n\n'
-             '"@babel/code-frame@npm:^7.24.7":\n  version: 7.24.7\n')
+             '"@babel/code-frame@npm:^7.24.7":\n  version: 7.24.7\n  resolution: "@babel/code-frame@npm:7.24.7"\n')
 
     def test_classic_v1(self):
         self.assertEqual(
-            read_yarn_lockfile_full(_write("yarn.lock", self.V1)),
+            _pins("yarn.lock", self.V1),
             {"lodash": "4.17.21", "@babel/code-frame": "7.24.7", "minimist": "1.2.8"})
 
     def test_berry_yaml(self):
         self.assertEqual(
-            read_yarn_lockfile_full(_write("yarn.lock", self.BERRY)),
+            _pins("yarn.lock", self.BERRY),
             {"lodash": "4.17.21", "@babel/code-frame": "7.24.7"})
 
     def test_multi_spec_header_resolves_one_name(self):
-        pins = read_yarn_lockfile_full(_write("yarn.lock", self.V1))
+        pins = _pins("yarn.lock", self.V1)
         self.assertEqual(pins["lodash"], "4.17.21")
 
     def test_garbage_does_not_raise(self):
-        self.assertEqual(read_yarn_lockfile_full(_write("yarn.lock", "\x00\x01garbage")), {})
+        self.assertEqual(_pins("yarn.lock", "\x00\x01garbage"), {})
 
 
 class TestUnion(unittest.TestCase):
@@ -104,20 +100,28 @@ class TestUnion(unittest.TestCase):
             '{"packages":{"node_modules/express":{"version":"4.18.2"},'
             '"node_modules/express/node_modules/ms":{"version":"2.0.0"}}}')
         (d / "pnpm-lock.yaml").write_text("packages:\n  lodash@4.17.21:\n    resolution: {}\n")
-        pins = read_js_lockfiles_full(d)
+        pins = read_transitive_js_pins(d)
         # npm transitive (nested node_modules) and pnpm both present.
-        self.assertEqual(pins["express"], "4.18.2")
-        self.assertEqual(pins["ms"], "2.0.0")
-        self.assertEqual(pins["lodash"], "4.17.21")
+        self.assertEqual(pins, [("express", "4.18.2"), ("lodash", "4.17.21"), ("ms", "2.0.0")])
+
+    def test_direct_version_is_left_out_but_a_nested_copy_is_not(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "package.json").write_text('{"dependencies":{"a":"1.0.0","lodash":"^4.17.21"}}')
+        (d / "package-lock.json").write_text(
+            '{"packages":{"":{},"node_modules/a":{"version":"1.0.0"},'
+            '"node_modules/hoisted":{"version":"2.0.0"},'
+            '"node_modules/lodash":{"version":"4.17.21"},'
+            '"node_modules/a/node_modules/lodash":{"version":"4.17.4"}}}')
+        self.assertEqual(read_transitive_js_pins(d), [("hoisted", "2.0.0"), ("lodash", "4.17.4")])
 
     def test_vendored_lockfiles_are_skipped(self):
         d = Path(tempfile.mkdtemp())
         (d / "node_modules").mkdir()
         (d / "node_modules" / "yarn.lock").write_text('vendored@^1:\n  version "9.9.9"\n')
-        self.assertNotIn("vendored", read_js_lockfiles_full(d))
+        self.assertEqual(read_transitive_js_pins(d), [])
 
     def test_empty_workspace(self):
-        self.assertEqual(read_js_lockfiles_full(Path(tempfile.mkdtemp())), {})
+        self.assertEqual(read_transitive_js_pins(Path(tempfile.mkdtemp())), [])
 
 
 class TestInstallCommandDetection(unittest.TestCase):

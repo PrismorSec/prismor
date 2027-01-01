@@ -10,11 +10,11 @@ where they can intercept and what they can do there:
 
 | surface | what it governs | refuse | rewrite input | redact output |
 |---|---|:--:|:--:|:--:|
-| **Hooks** | an agent's entire tool surface | yes | Claude/Qwen only | no |
+| **Hooks** | an agent's entire tool surface | yes | on agents that support it | no |
 | **MCP gateway** | every MCP server behind one connector | yes | yes | yes |
 | **Mirror** | the agent's own built-ins, served over MCP | yes | yes | yes |
 | **ACP proxy** | what an ACP editor (Zed, JetBrains) carries out for its agent: terminals, file reads/writes, permission prompts ([details](acp.md)) | yes | yes | yes |
-| **SDK adapters** | in-process framework agents | yes | no | no |
+| **SDK adapters** | in-process framework agents | yes | no | yes |
 | **eval-server** | non-Python callers and external proxies | yes | yes | yes |
 | **LLM proxy** | the agent's model traffic and A2A agent-to-agent calls, including agents with no hooks | yes | yes | yes |
 | **Inference hook** | a hosted transcript-turn channel | yes | no | no |
@@ -82,20 +82,21 @@ is not there.
 | Auggie CLI (Augment Code) | yes | yes | **hooks** | machine |  |
 | Claude Code | yes | yes (verified) | **hooks** | project |  |
 | Codex (OpenAI) | yes | yes (verified) | **hooks** | machine | user-level config only; mirrored calls need a sandbox mode that permits them |
-| Continue CLI | yes | unknown | **hooks** |  |  |
+| Continue CLI | no | unknown | — |  | Prismor can install its hooks, but `cn` 1.5.47 never runs them (checked live, 2026-11): not protected |
 | Crush (Charmbracelet) | yes | yes | **hooks** | project |  |
-| Cursor | yes | yes | **hooks** | project | accepted in config, not runtime-verified |
 | Devin CLI (Cognition AI) | yes | yes | **hooks** | machine | not runtime-verified |
 | Factory Droid | yes | yes | **hooks** | machine | not persistent, so it cannot be enforced from config |
 | Gemini CLI (Google) | yes | yes | **hooks** | machine | from docs, not live-tested |
 | GitHub Copilot CLI | yes | no | **hooks** |  | per-command deny only, no first-class disablement |
 | Google Antigravity | yes | no | **hooks** |  | verified live on agy 2.19.1 |
 | Goose (Agentic AI Foundation) | yes | yes | **hooks** | machine | seven separate extensions to turn off |
-| Grok Build (xAI) | yes | yes | **hooks** | machine | flags exist, not runtime-verified |
+| Grok Build CLI (xAI) | yes | yes | **hooks** | machine | flags exist, not runtime-verified |
+| Grok Build (Cursor) | yes | yes | **hooks** | project | accepted in config, not runtime-verified |
 | Hermes (NousResearch gateway) | yes | unknown | **hooks** |  |  |
 | Kilocode | no | yes | **MCP mirror** | project |  |
 | Kimi Code (Moonshot AI) | yes | yes | **hooks** | machine |  |
 | Kiro CLI (AWS) | yes | yes | **hooks** | project | from docs, not live-tested |
+| Muse Code (Meta) | yes | unknown | **hooks** | machine | verified live on muse 0.2.1 (config load, prompt hook); a tool-call block not yet seen in a real turn |
 | OpenClaw | yes | unknown | **hooks** |  |  |
 | OpenCode | yes | yes (verified) | **hooks** | project | hooks are a plugin Prismor writes to `.opencode/plugins/` |
 | OpenHands | yes | no | **hooks** |  | include_default_tools is SDK-only, not exposed by the CLI |
