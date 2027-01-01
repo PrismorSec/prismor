@@ -881,7 +881,8 @@ def check_against_osv(deps: List[Dict[str, str]]) -> List[Dict[str, Any]]:
     if not keyed:
         return []
     matches: List[Dict[str, Any]] = []
-    for key, vulns in fetch_vulns_batch(list(keyed)).items():
+    # No hook deadline here, so ask for (nearly) every advisory's real severity.
+    for key, vulns in fetch_vulns_batch(list(keyed), detail_cap=2000).items():
         dep = keyed.get(key)
         for v in vulns:
             matches.append({
