@@ -209,12 +209,18 @@ def test_modify_verdict_per_agent(agent, tmp_path):
     proc, out = _dispatch(agent, ws, tmp_path / "home", {"session_id": f"mod-{agent}", **_MODIFY_PAYLOADS[agent]},
                          extra_env={"PRISMOR_REWRITE_AUTO_APPROVE": "1"})
     if agent in ("copilot", "kiro"):
-        assert proc.returncode == 2 and out is None  # cannot rewrite: fail closed to DENY
+        assert proc.returncode == 2  # cannot rewrite: fail closed to DENY
+        if agent == "copilot":  # in the JSON both Copilot hosts read
+            assert out["permissionDecision"] == out["hookSpecificOutput"]["permissionDecision"] == "deny"
+        else:
+            assert out is None
         return
     assert proc.returncode == 0, proc.stderr
     hso = out["hookSpecificOutput"]
     new_input = hso["tool_input"] if agent == "gemini" else hso["updatedInput"]
-    assert "sandbox" in new_input["command"] and "CAPS_MODIFY_MARKER" not in new_input["command"]
+    from prismor.runtime.sandbox import unwrap_command
+    assert " sandbox --workspace " in new_input["command"]
+    assert unwrap_command(new_input["command"]) == "echo CAPS_MODIFY_MARKER"
     if agent in ("codex", "qwen"):
         assert hso["permissionDecision"] == "allow" and hso["permissionDecisionReason"]
     else:

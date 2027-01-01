@@ -45,7 +45,7 @@ def launcher(tmp_path, executable=None):
     return f'"{executable or sys.executable}" "{shim}" hook-dispatch --agent claude --workspace "{tmp_path}" --mode enforce'
 
 
-@pytest.mark.parametrize("agent", ["claude", "crush", "openhands", "qwen", "continue", "goose", "gemini", "antigravity"])
+@pytest.mark.parametrize("agent", ["claude", "crush", "openhands", "qwen", "continue", "goose", "gemini", "antigravity", "muse"])
 def test_registry_agents_and_quoted_paths(tmp_path, agent):
     configure(tmp_path, agent, launcher(tmp_path))
     checks = hooks.hook_health(tmp_path)
@@ -74,8 +74,20 @@ def test_opencode_plugin_is_configured_but_not_runtime_verified(tmp_path, scope)
     assert checks[0]["scope"] == scope
     assert checks[0]["configured"] is True
     assert checks[0]["state"] == "warn"
-    assert "invocation not verified" in checks[0]["detail"]
+    assert "no session recorded" in checks[0]["detail"]
     assert cli._hooks_by_scope(tmp_path)[scope] == {"opencode": "enforce"}
+
+
+def test_opencode_plugin_is_verified_once_a_session_is_recorded(tmp_path):
+    import os, sqlite3
+    path = hooks._config_path("opencode", "project", tmp_path)
+    hooks._write_opencode_plugin(path, launcher(tmp_path))
+    home = Path(os.environ["PRISMOR_HOME"]); home.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(home / "prismor.db") as con:
+        con.execute("CREATE TABLE sessions (session_id TEXT, agent TEXT)")
+        con.execute("INSERT INTO sessions VALUES ('s1', 'opencode')")
+    check = hooks.hook_health(tmp_path)[0]
+    assert check["state"] == "ok" and "sessions recorded" in check["detail"]
 
 
 def test_missing_dispatcher(tmp_path):
@@ -148,7 +160,7 @@ def test_status_surfaces_broken_hook(tmp_path, capsys):
     cli._print_status_overview(tmp_path)
     out = capsys.readouterr().out
     assert "interpreter is missing" in out
-    assert "agent invocation not verified" in out
+    assert "no session recorded yet from claude" in out
 
 
 def test_doctor_json_fails_for_broken_hook(tmp_path, capsys):
@@ -167,9 +179,12 @@ def generated_launcher(tmp_path, root=None):
     return f'"{sys.executable}" "{shim}" hook-dispatch --agent claude --workspace "{tmp_path}" --mode enforce'
 
 
-@pytest.mark.parametrize("agent", ["claude", "codex", "copilot", "qwen"])
+@pytest.mark.parametrize("agent", ["claude", "codex", "copilot", "qwen", "muse"])
 def test_live_dispatcher_self_test_uses_disposable_state(tmp_path, agent):
     configure(tmp_path, agent, generated_launcher(tmp_path))
+    if agent == "codex":  # Codex runs no hooks unless this feature is on
+        hooks._codex_home().mkdir(parents=True, exist_ok=True)
+        (hooks._codex_home() / "config.toml").write_text("[features]\nhooks = true\n")
     state = hooks.prismor_home()
     before = sorted(str(p.relative_to(state)) for p in state.rglob("*"))
     check = hooks.hook_health(tmp_path, self_test=True)[0]
@@ -396,3 +411,26 @@ def test_unsupported_protocol_is_not_probed_as_claude(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unsupported agent was probed"))
     check = hooks.hook_health(tmp_path, self_test=True)[0]
     assert check["state"] == "warn" and "gemini protocol self-test not supported" in check["detail"]
+
+
+def test_muse_global_settings_keep_schema_version(tmp_path, monkeypatch):
+    # Muse refuses to start when ~/.config/muse/settings.json lacks
+    # schema_version 1; install must add it and keep the user's own keys.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    path = hooks._config_path("muse", "global", tmp_path)
+    assert path == tmp_path / "xdg" / "muse" / "settings.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"tui": {"x": True}}))
+    hooks.install_hooks(repo_root=tmp_path, workspace=tmp_path, agent="muse", scope="global", mode="enforce")
+    config = json.loads(path.read_text())
+    assert config["schema_version"] == 1 and config["tui"] == {"x": True}
+    assert config["hooks"]["PreToolUse"][0]["matcher"] == "*"
+
+
+def test_muse_deny_is_nested_with_reason(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli._hook_deny("muse", "blocked by policy")
+    assert exc.value.code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out == {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                          "permissionDecisionReason": "blocked by policy"}}

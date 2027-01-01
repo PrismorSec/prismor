@@ -123,17 +123,54 @@ def enforcing_rule_ids(mode: Dict[str, Any]) -> List[str]:
     return picked
 
 
+@lru_cache(maxsize=1)
+def _rule_categories() -> Dict[str, str]:
+    """Default-policy rule id -> category, for `ask_categories`."""
+    import yaml
+    from prismor.runtime.policy_engine import _DEFAULT_POLICY_PATH
+    data = yaml.safe_load(_DEFAULT_POLICY_PATH.read_text(encoding="utf-8")) or {}
+    return {str(r["id"]): str(r.get("category") or "") for r in data.get("rules") or [] if r.get("id")}
+
+
+def ask_rule_ids(mode: Dict[str, Any]) -> List[str]:
+    """Rule ids this mode turns into a human approval (`action: step_up`).
+
+    From `ask_rules` (ids) and `ask_categories` (every rule in the category).
+    The safety floor and self-protection rules can never be softened to an ask:
+    naming one in `ask_rules` fails the compile, and `ask_categories` skips them,
+    so a category that happens to hold a floor rule cannot reach it.
+    """
+    from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS
+    floor = set(_floor_rule_ids()[0]) | set(_SELF_PROTECTION_RULE_IDS)
+    cats = _rule_categories()
+    out: List[str] = []
+    for rid in mode.get("ask_rules") or []:
+        if rid in floor:
+            raise ModeError(f"mode {mode.get('id')}: ask_rules cannot soften floor rule '{rid}'")
+        if rid not in cats:
+            raise ModeError(f"mode {mode.get('id')}: ask_rules names unknown rule '{rid}'")
+        if rid not in out:
+            out.append(rid)
+    wanted = set(mode.get("ask_categories") or [])
+    for rid, cat in cats.items():
+        if cat in wanted and rid not in floor and rid not in out:
+            out.append(rid)
+    return out
+
+
 def coverage(mode: Dict[str, Any]) -> Tuple[int, int]:
     """(rules that block under this mode, total rules) — computed, not asserted.
 
     Derived from the real ruleset so the number in `mode explain` tracks the
     policy as rules are added, instead of drifting into a marketing figure.
+    Rules a mode turns into an ask do not count as blocking.
     """
     _, total = _floor_rule_ids()
+    asks = set(ask_rule_ids(mode))
     selector = str(mode.get("enforce_rules") or "none")
     if selector == "all":
-        return total, total
-    return len(enforcing_rule_ids(mode)), total
+        return total - len(asks), total
+    return len(set(enforcing_rule_ids(mode)) - asks), total
 
 
 # ── Compilation ─────────────────────────────────────────────────────────────
@@ -186,14 +223,14 @@ def _check_tag_inference_declared(mode: Dict[str, Any]) -> None:
         )
 
 
-def needs_container_runtime(mode: Dict[str, Any]) -> bool:
-    """Whether this mode's shell path depends on a working container runtime.
+def needs_sandbox_engine(mode: Dict[str, Any]) -> bool:
+    """Whether this mode's shell path depends on the OS sandbox engine.
 
     True only when all three hold: the sandbox is on, it is *enforcing*, and the
     mode still lets the agent run a shell. An observing sandbox degrades to a
-    warning when the runtime is missing, and a mode that denies Bash never
+    warning when the engine is missing, and a mode that denies Bash never
     reaches the sandbox gate at all — `regulated-airgap` is the second case, so
-    it runs fine on a host with no Docker.
+    it runs fine on a host with no sandbox engine.
     """
     sandbox = mode.get("sandbox") or {}
     if not sandbox.get("enabled"):
@@ -209,37 +246,36 @@ def sandbox_preflight(mode: Dict[str, Any]) -> Optional[str]:
 
     Containment is one axis of a posture, not the posture itself: a mode whose
     sandbox cannot start still has its rules, its egress allowlist and its tag
-    rules, and all of those work on a host with no Docker. So this reports the
-    problem and :func:`apply_mode` degrades that one axis to ``observe`` — it
-    is not a reason to refuse the whole mode, which would leave the workspace
-    with no policy at all.
+    rules, and all of those work on a host with no sandbox engine. So this
+    reports the problem and :func:`apply_mode` degrades that one axis to
+    ``observe`` — it is not a reason to refuse the whole mode, which would
+    leave the workspace with no policy at all.
     """
-    if not needs_container_runtime(mode):
+    if not needs_sandbox_engine(mode):
         return None
-    from prismor.runtime.sandbox import docker_status
-    status = docker_status()
-    if status.get("cli_found") and status.get("server_reachable"):
+    from prismor.runtime.sandbox import backend_status
+    status = backend_status()
+    if status.get("available"):
         return None
-    return str(status.get("error") or "Docker is not reachable")
+    return str(status.get("error") or "no native sandbox on this host")
 
 
-# One wording for "Docker is missing, so the sandbox is skipped", used by
+# One wording for "no sandbox engine, so the sandbox is skipped", used by
 # `mode apply`, `mode show`, `prismor setup` and the hook path. Callers key off
 # the NOTE: prefix rather than the prose, so the sentence can be reworded
 # without breaking them.
 SANDBOX_SKIPPED_NOTE = (
-    "NOTE: Docker is not available here ({reason}) — the sandbox is skipped. "
-    "Rules, egress and tag rules still enforce; start Docker and re-apply for "
-    "container isolation."
+    "NOTE: no native sandbox here ({reason}) — the sandbox is skipped. "
+    "Rules, egress and tag rules still enforce; OS containment needs macOS."
 )
 
 
 def degrade_sandbox(mode: Dict[str, Any]) -> Dict[str, Any]:
     """A copy of ``mode`` whose sandbox observes instead of enforcing.
 
-    Used when the host has no container runtime. Every other axis is left
-    exactly as the mode declares it, so what the operator loses is container
-    isolation, not the rules, the egress allowlist or the tag rules.
+    Used when the host has no sandbox engine. Every other axis is left
+    exactly as the mode declares it, so what the operator loses is OS
+    containment, not the rules, the egress allowlist or the tag rules.
 
     The copy is flagged so :func:`compile_mode` can stamp the provenance:
     without it the written policy differs from the mode's own compile and
@@ -352,6 +388,8 @@ def compile_mode(mode: Dict[str, Any], observe: bool = False) -> str:
     # enforcement in default_mode and must NOT set it, or the floor turns opt-in.
     if str(mode.get("enforce_rules")) != "all":
         settings["selection"] = "explicit"
+    if mode.get("agent_notices") is not None:
+        settings["agent_notices"] = bool(mode["agent_notices"])
     for key in ("egress", "tool_tags", "sandbox", "data_boundary"):
         value = mode.get(key)
         if not value:
@@ -374,6 +412,16 @@ def compile_mode(mode: Dict[str, Any], observe: bool = False) -> str:
         {"id": rid, "mode": "observe" if observe else "enforce"}
         for rid in enforcing_rule_ids(mode)
     ]
+    # Asks: the rule fires, and a person approves the call instead of it being
+    # refused. Enforced, or an observe-mode step_up would never stop anything.
+    by_id = {r["id"]: r for r in rules}
+    for rid in ask_rule_ids(mode):
+        entry = by_id.get(rid)
+        if entry is None:
+            entry = {"id": rid, "mode": "observe" if observe else "enforce"}
+            rules.append(entry)
+            by_id[rid] = entry
+        entry["action"] = "step_up"
     for rule in _command_rules(mode):
         rules.append({**rule, "mode": "observe"} if observe else rule)
 
@@ -437,15 +485,15 @@ def apply_mode(
     #
     # Deliberately NOT gated on `force`. `force` means "overwrite a policy I did
     # not generate"; conflating it with "skip the runtime check" is what let
-    # `prismor setup` write an enforcing sandbox onto a host with no Docker.
+    # `prismor setup` write an enforcing sandbox onto a host with no sandbox engine.
     if not observe:
         problem = sandbox_preflight(mode)
         if problem is not None:
             mode = degrade_sandbox(mode)
             notes.append(SANDBOX_SKIPPED_NOTE.format(reason=problem))
 
+    previous = active_mode(workspace) if policy_path.exists() else None
     if policy_path.exists():
-        previous = active_mode(workspace)
         if previous is None and not force:
             raise ModeError(
                 f"{policy_path} was not generated by a mode — applying '{mode_id}' would "
@@ -470,6 +518,19 @@ def apply_mode(
     else:
         from prismor.runtime.agents import set_tool_policy
         tools = mode.get("tools") or {}
+        # Lift the tool rules the previous mode wrote, or they outlive the switch
+        # (regulated-airgap -> dev-safe kept denying Bash and WebFetch).
+        if previous and previous != mode_id:
+            try:
+                old_tools = get_mode(previous).get("tools") or {}
+            except Exception:
+                old_tools = {}
+            keep = set(tools.get("deny") or []) | set(tools.get("ask") or [])
+            for action in ("deny", "ask"):
+                for tool in old_tools.get(action) or []:
+                    if tool not in keep:
+                        set_tool_policy(workspace, "global", tool, "allow")
+                        notes.append(f"tool '{tool}' -> allow (lifted from '{previous}')")
         for action in ("deny", "ask"):
             for tool in tools.get(action) or []:
                 set_tool_policy(workspace, "global", tool, action)
@@ -530,7 +591,7 @@ def has_drifted(workspace: Path) -> bool:
     policy_path = workspace / ".prismor" / "policy.yaml"
     try:
         mode = get_mode(mode_id)
-        # A policy compiled where Docker was missing legitimately differs from
+        # A policy compiled with no sandbox engine legitimately differs from
         # the catalogue mode. Compare it against what it actually is, or every
         # such install reports itself hand-edited the moment it is written.
         if is_sandbox_skipped_build(workspace):
@@ -638,10 +699,10 @@ def format_explain(mode: Dict[str, Any]) -> str:
         lines.append(f"                     {extra}")
     sandbox = mode.get("sandbox") or {}
     if sandbox.get("enabled"):
-        root = "read-only root" if sandbox.get("read_only_root") else "writable root"
-        ring = f"{sandbox.get('mode', 'observe')}, network {sandbox.get('network', 'none')}, {root}"
+        from prismor.runtime.sandbox import describe as _describe_sandbox
+        ring = f"{sandbox.get('mode', 'observe')}, {_describe_sandbox(sandbox)}"
     else:
-        ring = "host native (unconfined)"
+        ring = "off (unconfined)"
     lines.append(f"    Sandbox        : {ring}")
     denied = ", ".join(tools.get("deny") or []) or "none"
     asked = ", ".join(tools.get("ask") or []) or "none"

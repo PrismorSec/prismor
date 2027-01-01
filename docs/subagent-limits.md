@@ -32,6 +32,13 @@ the number the new subagent would get.
 
 - **Claude Code:** the sixth `Agent`/`Task` launch is blocked, so the subagent
   never starts. The first five keep working.
+- **Antigravity:** `invoke_subagent` and a `/swarm` coordinator's
+  `swarm add` are launches. A `swarm add` that starts several workers (`n`
+  copies, or one per entry in `tasks`) takes that many numbers and reads the
+  last one, so `n: 50` under a cap of five is blocked whole. Each worker
+  runs as its own conversation and is a subagent of the coordinator:
+  `subagent.type` is its swarm name (`reader`), its age counts from its
+  first call, and the dashboard shows the coordinator under "Started from".
 - **Codex and the SDK adapters:** there is no separate launch call, so a
   subagent gets its number when it first acts. Every call from the sixth
   subagent is blocked; the first five are unaffected.
@@ -41,6 +48,8 @@ the number the new subagent would get.
 Numbers are counted per parent, per session. For an SDK subagent, the session
 is the main agent's: frameworks often give each agent run its own session id,
 and Prismor counts a subagent under the main agent's call that launched it.
+In Claude Code and Codex, a launch made by a subagent counts against the main
+agent too, so there the cap holds for the whole tree.
 
 Launches that run in parallel (Claude Code often starts several subagents
 at once) each reserve their own number, so a cap holds for them too.
@@ -94,8 +103,9 @@ settings:
 Actions are `allow`, `observe`, `warn`, `step_up` (ask the person), and `block`.
 `redact` acts as `step_up`, because what is handed over is not rewritten. The
 classes, and the test values that never count (`user@example.com`, test card
-numbers), are the same as for [outbound calls](data-boundary.md). Without a
-`handoffs` block, nothing is screened.
+numbers), are the same as for [outbound calls](data-boundary.md). `secret` is
+`block` unless you set it; the other classes are not screened until you name
+them. Like the rest of the data boundary, it only stops a launch in enforce.
 
 What counts as a handoff:
 

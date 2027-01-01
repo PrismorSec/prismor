@@ -51,19 +51,6 @@ def replay_session_id(agent: str, session_id: str) -> str:
     return f"{REPLAY_PREFIX}:{agent}:{session_id}"
 
 
-def is_replay_session(session_id: str) -> bool:
-    return str(session_id).startswith(f"{REPLAY_PREFIX}:")
-
-
-def split_replay_session_id(session_id: str) -> Optional[Tuple[str, str]]:
-    """``replay:claude:abc`` -> ``("claude", "abc")``; None if not a replay id."""
-    if not is_replay_session(session_id):
-        return None
-    _, _, rest = str(session_id).partition(":")
-    agent, _, original = rest.partition(":")
-    return (agent, original) if original else None
-
-
 @dataclass
 class SweepOptions:
     workspace: Path
@@ -143,16 +130,12 @@ class SweepResult:
         return sum(len(s.findings) for s in self.sessions)
 
     @property
-    def total_would_block(self) -> int:
-        return sum(len(s.would_block) for s in self.sessions)
-
-    @property
     def silent_sessions(self) -> List[SessionResult]:
         return [s for s in self.sessions if s.silent]
 
 
 def _severity_weight() -> Dict[str, int]:
-    from prismor.runtime.cli import SEVERITY_WEIGHT
+    from prismor.runtime.analysis import SEVERITY_WEIGHT
 
     return SEVERITY_WEIGHT
 
@@ -165,13 +148,13 @@ def build_analysis(
 ) -> Dict[str, Any]:
     """Produce the analysis dict `save_session_snapshot` expects.
 
-    Mirrors `cli.analyze_events`'s output contract exactly. It is rebuilt here
+    Mirrors `analysis.analyze_events`'s output contract exactly. It is rebuilt here
     rather than called because a sweep needs one shared `PolicyEngine` across
     every session (`analyze_events` constructs its own per call, reloading and
     recompiling the policy each time) and needs the per-event `should_block`
     verdict, which that function does not return.
     """
-    from prismor.runtime.cli import severity_breakdown
+    from prismor.runtime.analysis import severity_breakdown
     from prismor.runtime.feed import load_feed, match_advisories
 
     weights = _severity_weight()
@@ -275,8 +258,12 @@ def sweep(options: SweepOptions) -> SweepResult:
     return result
 
 
-def _live_session_ids(workspace: Path) -> set:
-    """Session ids the hooks (or proxy, SDK adapters) recorded live."""
+def _live_session_ids(workspace: Path, *, strict: bool = False) -> set:
+    """Session ids the hooks (or proxy, SDK adapters) recorded live.
+
+    An unreadable store reads as empty unless ``strict``, which raises: a caller
+    that counts what is missing must not mistake a locked database for no captures.
+    """
     import sqlite3
     from prismor.runtime.store import get_db_path
     db = get_db_path(workspace)
@@ -290,6 +277,8 @@ def _live_session_ids(workspace: Path) -> set:
         finally:
             conn.close()
     except sqlite3.Error:
+        if strict:
+            raise
         return set()
 
 

@@ -23,16 +23,16 @@ def _plain(line: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", line)
 
 
-def _confirm_lines(width: int):
+def _confirm_lines(width: int, mode: str = "observe", **kw):
     captured = []
     original = (wizard._render, wizard._read_key, wizard._term_width)
     wizard._render = lambda lines: captured.append(list(lines))
     wizard._read_key = lambda: "q"
     wizard._term_width = lambda: width
     try:
-        wizard._step_confirm(Path.home() / "workspace", "observe",
+        wizard._step_confirm(Path.home() / "workspace", mode,
                              [{"on": True, "recommended": True}], AGENTS,
-                             cloak=True, scope="project")
+                             cloak=True, scope="project", **kw)
     except SystemExit:
         pass
     finally:
@@ -58,6 +58,26 @@ class TestConfirmBox(unittest.TestCase):
         body = " ".join(_confirm_lines(64))
         for agent in AGENTS:
             self.assertIn(agent, body, f"{agent} vanished from the summary")
+
+
+class TestConfirmBoxEnforce(unittest.TestCase):
+    """The governance line ("dev-safe  (26/118 rules . 22% coverage . 9% friction)") and a judge
+    with a model name are wider than the agent list, and used to cross the right border."""
+
+    KW = dict(gov_mode="dev-safe", judge=("claude", "claude-sonnet-5-5"))
+
+    def test_governance_and_judge_stay_inside_the_box(self):
+        for width in (64, 80, 96, 140):
+            lines = _confirm_lines(width, "enforce", **self.KW)
+            box = [l for l in lines if l.lstrip().startswith(("│", "╭", "╰"))]
+            self.assertEqual(len({len(l) for l in box}), 1, f"ragged box at {width}")
+            for line in lines:
+                self.assertLessEqual(len(line), width, f"line wider than {width}: {line!r}")
+
+    def test_nothing_is_lost_when_it_wraps(self):
+        body = " ".join(_confirm_lines(64, "enforce", **self.KW))
+        for part in ("dev-safe", "coverage", "friction)", "claude-sonnet-5-5"):
+            self.assertIn(part, body)
 
 
 class TestWrapValue(unittest.TestCase):

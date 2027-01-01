@@ -23,6 +23,7 @@ state dir as taint and tag ledgers.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -30,7 +31,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
-__all__ = ["audit_skills", "approve_skill", "discover_skill_files", "format_audit"]
+from prismor.runtime.winutil import decode_bytes as decode_text, norm_eol
+
+__all__ = ["audit_skills", "approve_skill", "resolve_skill", "discover_skill_files", "format_audit"]
 
 _SKILL_URL_RE = re.compile(r'https?://[^\s)\'"<>]+/SKILL\.md', re.IGNORECASE)
 _FRONTMATTER_RE = re.compile(r'\A---\s*\n(.*?)\n---\s*\n', re.DOTALL)
@@ -108,6 +111,8 @@ def discover_skill_files(workspace: Path) -> List[Path]:
         workspace / ".agents" / "skills",
         home / ".agents" / "skills",
     ]
+    # Where Claude Code and Codex really read them when their folder is moved.
+    roots += [Path(os.environ[v]) / "skills" for v in ("CLAUDE_CONFIG_DIR", "CODEX_HOME") if os.environ.get(v)]
     # OpenHands: skills and the older microagents folder, project and user.
     roots += [workspace / ".openhands" / "skills", workspace / ".openhands" / "microagents",
               home / ".openhands" / "skills", home / ".openhands" / "skills" / "installed",
@@ -147,13 +152,42 @@ def _scan_cache_path(workspace: Path) -> Path:
     return get_data_dir(workspace) / "skills_scan_cache.json"
 
 
+_MAX_CACHED_SCANS = 4096
+
+
+def _scan_mac(scans: Dict[str, Any]) -> str:
+    # The pause key: the rules already refuse an agent that reads or writes a
+    # file of that name, wherever PRISMOR_HOME is. The prefix keeps a MAC made
+    # here from passing as a pause marker's.
+    from prismor.runtime import pause
+    key = pause._ensure_key(pause.prismor_home() / pause._key_path().name)
+    return hmac.new(key, b"skills-scan-cache\0" + json.dumps(scans, sort_keys=True).encode(), hashlib.sha256).hexdigest()
+
+
+def _load_scan_cache(workspace: Path) -> Dict[str, Any]:
+    """Cached findings, or {} when the file was not written by Prismor: an
+    agent could otherwise record a skill as clean before installing it."""
+    data = _load_json(_scan_cache_path(workspace))
+    scans, mac = data.get("scans"), data.get("mac")
+    try:
+        if isinstance(scans, dict) and isinstance(mac, str) and hmac.compare_digest(mac.encode(), _scan_mac(scans).encode()):
+            return scans
+    except Exception:  # any doubt about the file means scan again
+        pass
+    return {}
+
+
 def _rules_fingerprint(engine: Any) -> str:
-    """Changes whenever a rule that can fire on a skill manifest changes."""
+    """Changes whenever a rule that can fire on a skill manifest, or an exception to one, changes."""
     rules = sorted(
         (r.id, r.severity, r.action, r.enabled, r.mode, list(r.raw_patterns))
         for r in getattr(engine, "rules", []) if "skill_manifest" in r.event_types
     )
-    return hashlib.sha256(json.dumps(rules, default=str).encode()).hexdigest()[:16]
+    # An exception allowed in one project must not read as "clean" in the next.
+    ids = [r[0] for r in rules]
+    allows = sorted((e.id, e.type, e.match, sorted(e.rule_ids), e.raw_patterns)
+                    for e in getattr(engine, "allowlists", []) if any(e.applies_to(i) for i in ids))
+    return hashlib.sha256(json.dumps([rules, allows], default=str).encode()).hexdigest()[:16]
 
 
 def _load_baseline(workspace: Path) -> Dict[str, Any]:
@@ -181,10 +215,36 @@ def _save_json(p: Path, data: Dict[str, Any]) -> None:
     tmp.replace(p)
 
 
-def _sha256(path: Path) -> str:
+def _sha256(path: Path, normalize: bool = True) -> str:
+    """Hash of the file. ``normalize=False`` is the pre-normalisation scheme,
+    still accepted when comparing against an old baseline."""
     h = hashlib.sha256()
     with path.open("rb") as fh:
-        h.update(fh.read(_MAX_BYTES))
+        h.update((norm_eol if normalize else bytes)(fh.read(_MAX_BYTES)))
+    return h.hexdigest()
+
+
+def _tree_sha256(skill_md: Path, normalize: bool = True) -> str:
+    """Hash of every file beside SKILL.md (names + bytes).
+
+    The agent runs the skill's scripts, not just reads its SKILL.md, so a swapped
+    scripts/ file or __pycache__ .pyc must read as "changed" too (#796).
+    """
+    # ponytail: rehashes every companion file each audit (~130ms warm for 400
+    # skills / 3.6k files); cache per-file digests by (size, mtime_ns, ctime_ns)
+    # if SessionStart latency matters.
+    from prismor.runtime.scanner import skill_companion_files
+
+    root = skill_md.parent
+    h = hashlib.sha256()
+    for f in skill_companion_files(skill_md):
+        h.update(os.path.relpath(f, root).encode() + b"\0")
+        try:
+            with f.open("rb") as fh:
+                h.update((norm_eol if normalize else bytes)(fh.read(_MAX_BYTES)))
+        except OSError:
+            pass
+        h.update(b"\0")
     return h.hexdigest()
 
 
@@ -234,12 +294,20 @@ def _is_bundled(path: Path, digest: str) -> bool:
     installed copy that was edited, fails the hash and is audited in full; the
     shipped bytes under any other name are not waved through either.
     """
-    if path.parent.name != "immunity-agent" or path.parent.parent.name != "skills":
+    if path.parent.parent.name != "skills":
         return False
+    if path.parent.name == "immunity-agent":
+        shipped = _shipped_skill()
+    else:  # the security skills the dashboard's Get started page adds
+        from prismor.runtime.security_skills import GUIDE, source
+        shipped = source(path.parent.name) if path.parent.name != GUIDE else None
     try:
-        return digest == _sha256(_shipped_skill())
+        return bool(shipped) and digest == _sha256(shipped)
     except OSError:
         return False
+
+
+_SCAN_RESERVE_S = 2.0  # hook time kept back for saving the cache and answering
 
 
 def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) -> List[Dict[str, Any]]:
@@ -252,11 +320,15 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
     if engine is None:
         from prismor.runtime.policy_engine import PolicyEngine
         engine = PolicyEngine(workspace=workspace)
+    from prismor.runtime.hook_failclosed import time_left
+    from prismor.runtime.memory_guard import _ledger_path, human_edited_since, start_ledger
+    if not _ledger_path().is_file():
+        start_ledger()
     baseline = _load_baseline(workspace)
     # Evaluating every rule over every SKILL.md takes tens of seconds on a
     # machine with a few plugin marketplaces, on the SessionStart path. A
     # skill's findings only change when its bytes or the skill rules do.
-    cache = _load_json(_scan_cache_path(workspace))
+    cache = _load_scan_cache(workspace)
     fresh_cache: Dict[str, Any] = {}
     rules_fp = _rules_fingerprint(engine)
     now = datetime.now(timezone.utc).isoformat()
@@ -265,22 +337,35 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
 
     for idx, path in enumerate(discover_skill_files(workspace)):
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")[:_MAX_BYTES]
+            text = decode_text(path.read_bytes()[:_MAX_BYTES])
         except OSError:
             continue
         digest = _sha256(path)
+        tree = _tree_sha256(path)
+        old_digest, old_tree = _sha256(path, False), _tree_sha256(path, False)
         fm = _frontmatter(text)
         key = str(path)
         prior = baseline.get(key) if isinstance(baseline.get(key), dict) else None
         if prior is None:
             status = "new"
             if record:
-                baseline[key] = {"sha256": digest, "first_seen": now, "approved": False}
+                baseline[key] = {"sha256": digest, "tree_sha256": tree, "first_seen": now, "approved": False}
                 changed_baseline = True
-        elif prior.get("sha256") == digest:
-            status = "approved" if prior.get("approved") else "unchanged"
+        elif prior.get("sha256") in (digest, old_digest) and prior.get("tree_sha256", tree) in (tree, old_tree):
+            # A skill stays NEW until `skills approve`; seeing it twice is not review.
+            status = "approved" if prior.get("approved") else "new"
+            if record and "tree_sha256" not in prior:
+                # Baselines from before the tree hash: adopt the current tree
+                # once rather than flag every reviewed skill as changed.
+                prior["tree_sha256"] = tree
+                changed_baseline = True
         else:
             status = "changed"
+            if record and human_edited_since(path, prior.get("approved_at") or prior.get("first_seen")):
+                # Edited by the user outside an agent session: re-baseline.
+                prior.update(sha256=digest, approved_at=now)
+                status = "approved" if prior.get("approved") else "unchanged"
+                changed_baseline = True
 
         if _is_bundled(path, digest):
             # Prismor's own skill documents shell commands and secret paths on
@@ -288,9 +373,14 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
             # still tracks it: a later edit reads as "changed" and is audited.
             status, findings = "bundled", []
         else:
-            cache_key = f"{digest}:{rules_fp}"
-            findings = cache.get(cache_key)
-            if not isinstance(findings, list):
+            cache_key = f"{digest}:{tree}:{rules_fp}"
+            # The same skill is often installed for several agents: one scan does.
+            findings = fresh_cache.get(cache_key, cache.get(cache_key))
+            left = time_left()
+            # A hook killed mid-scan saved no cache and started over every
+            # session, so near the deadline the rest waits for a later one.
+            # ponytail: one file slower than the reserve would still be cut.
+            if not isinstance(findings, list) and (left is None or left > _SCAN_RESERVE_S):
                 try:
                     findings = engine.evaluate(
                         {"type": "skill_manifest", "content": text, "prompt": text, "path": key,
@@ -304,7 +394,10 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
                      "action": f.get("action")}
                     for f in findings
                 ]
-            fresh_cache[cache_key] = findings
+            if isinstance(findings, list):
+                fresh_cache[cache_key] = findings
+            else:
+                findings = []  # not scanned, so not cached
         rows.append({
             "path": key,
             "name": fm.get("name") or path.parent.name,
@@ -318,12 +411,32 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
 
     if record and changed_baseline:
         _save_baseline(workspace, baseline)
-    if fresh_cache != cache:
+    # One file serves every workspace: keep what other projects and policies
+    # scanned, or switching between two of them rescans both every session.
+    # ponytail: past the cap only this run's entries stay; evict by age if a
+    # machine really rotates through that many.
+    merged = {**cache, **fresh_cache}
+    if len(merged) > _MAX_CACHED_SCANS:
+        merged = fresh_cache
+    if merged != cache:
         try:
-            _save_json(_scan_cache_path(workspace), fresh_cache)
-        except OSError:
+            _save_json(_scan_cache_path(workspace), {"mac": _scan_mac(merged), "scans": merged})
+        except Exception:
             pass
     return rows
+
+
+def resolve_skill(workspace: Path, ref: str) -> Path:
+    """A SKILL.md path, a skill directory, or an installed skill's name."""
+    p = Path(ref).expanduser()
+    if p.is_dir() and (p / "SKILL.md").is_file():
+        p = p / "SKILL.md"
+    if p.is_file():
+        return p
+    for cand in discover_skill_files(workspace):
+        if ref in (cand.parent.name, _frontmatter(decode_text(cand.read_bytes()[:_MAX_BYTES])).get("name")):
+            return cand
+    raise FileNotFoundError(f"no skill found for {ref!r} (not a path, and no installed skill has that name)")
 
 
 def approve_skill(workspace: Path, path: Path) -> Dict[str, Any]:
@@ -332,6 +445,7 @@ def approve_skill(workspace: Path, path: Path) -> Dict[str, Any]:
     key = str(path)
     entry = {
         "sha256": _sha256(path),
+        "tree_sha256": _tree_sha256(path),
         "first_seen": (baseline.get(key) or {}).get("first_seen") or datetime.now(timezone.utc).isoformat(),
         "approved": True,
         "approved_at": datetime.now(timezone.utc).isoformat(),
@@ -371,5 +485,5 @@ def format_audit(rows: List[Dict[str, Any]]) -> str:
         for f in r["findings"]:
             lines.append(f"           - [{f.get('severity')}] {f.get('title')} ({f.get('ruleId')})")
     lines.append("")
-    lines.append("prismor skills approve <path>   # accept a NEW/CHANGED skill after review")
+    lines.append("prismor skills approve <path>   # accept a NEW/CHANGED skill after review (path, folder or skill name)")
     return "\n".join(lines)

@@ -7,14 +7,16 @@ links to the page that covers it in depth. New to Prismor? Start with
 ## Agent
 
 An AI coding assistant that can take actions on your computer, such as Claude
-Code, Codex, Cursor or Copilot. Prismor watches what agents do. Each agent
+Code, Codex, Grok Build (Cursor) or Copilot. Prismor watches what agents do. Each agent
 registers itself the first time it runs in a project Prismor protects. See
 [Dashboard: Agents tab](dashboard.md#agents-tab).
 
 ## Allow / warn / block
 
 The three basic outcomes of a check. **Allow** means the action runs.
-**Warn** means it runs, but a finding is recorded so you can see it. **Block**
+**Warn** means it
+runs, but a finding is recorded so you can see it, and the agent is told about
+serious ones. **Block**
 means it is stopped before it runs, and the agent is told why. A rule only
 blocks in enforce mode. See [Rule actions](prismor-runtime.md#rule-actions).
 
@@ -80,12 +82,13 @@ instead of its own observe or enforce override. See [Dashboard: Agents tab](dash
 
 A separate program that gives an agent extra tools, for example to talk to
 GitHub or a database. MCP stands for Model Context Protocol. Prismor can sit in
-front of MCP servers and check each call. See [MCP gateway](mcp-gateway.md).
+front of MCP servers and check each call. See [MCP gateway](mcp-gateway.md). You
+can also list the servers you allow: see [Allowed MCP servers](mcp-allowlist.md).
 
 ## Mode
 
-A named security setup that sets many options at once. Prismor ships three:
-`dev-safe`, `trusted-workspace` and `regulated-airgap`. "Mode" is also used for
+A named security setup that sets many options at once. Prismor ships four: `dev-safe`, `trusted-workspace`, `regulated-airgap` and
+`guarded`. "Mode" is also used for
 the simpler choice between observe and enforce. See [Modes](modes.md).
 
 ## Observe mode
@@ -100,11 +103,20 @@ Temporarily stops Prismor from blocking, while it keeps checking and
 recording. `prismor pause` lasts 24 hours by default; `prismor resume` ends it
 early. See [Pause and resume](pause-and-login.md).
 
+## PII detection
+
+An optional check for personal data in prompts, tool arguments and tool
+results: names, emails, phone numbers, card numbers, NHS numbers and similar.
+The regex rules catch the formatted ones. Names and places need the Presidio
+extra, which is off until you turn it on. A finding stores a mask, not the
+value. See [PII detection](pii.md).
+
 ## Pinned rule
 
 A rule shown with a lock on the **Policy Control** page. It belongs to
-Prismor's core safety floor or its self-protection rules, so you cannot turn
-it off for a project. See [Making exceptions](cli-reference.md#making-exceptions).
+Prismor's core safety floor or its self-protection rules, so a policy file cannot turn it off. You can switch a floor rule off on that
+page with your unlock password. Self-protection rules always stay on, and an
+org-managed project keeps the whole floor. See [Making exceptions](cli-reference.md#making-exceptions).
 
 ## Plugin
 
