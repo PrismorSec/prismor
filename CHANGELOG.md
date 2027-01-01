@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.97.1] — 2026-12-31
+
 ### Changed
 - **The local dashboard has a new look.** White paper, thin blue lines and larger text, with status shown as a dot and a word. Policy Control, Extensions, Discovery and the Overview are laid out again so they are easier to read. Light and dark modes both stay.
 - **More things in the dashboard have an icon.** AI models, MCP servers, vault keys, network hosts, package registries, file types, extension types and every policy rule. An MCP server gets a brand logo only when its whole name matches and nothing about it is flagged or waiting for review. A host gets one only on the company's own domain.
