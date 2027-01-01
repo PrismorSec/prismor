@@ -270,3 +270,14 @@ def test_swarm_worker_is_a_subagent_of_its_coordinator(tmp_path):
     assert parent_session("antigravity", coordinator) is None
     # numbered in the coordinator's delegations; the blocked reader took no number
     assert [(r["kind"], r["id"], r["number"]) for r in delegations.records(_COORD)] == [("start", _WRITER, 1)]
+
+
+def test_a_subagent_cannot_launch_past_the_cap(tmp_path):
+    _policy(tmp_path, _rule("subagent.number > 2"))
+    assert _spawn(tmp_path).allow and _spawn(tmp_path).allow
+    nested = runtime.evaluate_tool_call(
+        event={"type": "subagent_spawn", "agent_event": "PreToolUse", "subagent_type": "Explore",
+               "description": "d", "prompt": "p",
+               "metadata": {"tool_name": "Agent", "subagent_id": "child-1", "subagent_type": "Explore"}},
+        workspace=tmp_path, agent="claude", mode="enforce", session_id="cc1", persist=False)
+    assert not nested.allow
