@@ -42,7 +42,7 @@ from prismor.ag2 import prismor_middleware
 
 agent = Agent(
     "ops", "You are an ops assistant.",
-    config=OpenAIConfig(model="gpt-4o-mini"),
+    config=OpenAIConfig(model="gpt-6-luna", reasoning_effort="none"),
     tools=[run_shell, lookup_order],
     middleware=[prismor_middleware(name="support-bot", mode="enforce")],
 )
