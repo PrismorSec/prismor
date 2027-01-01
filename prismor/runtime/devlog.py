@@ -208,20 +208,20 @@ def _detail(tool: str, inp: Dict[str, Any]) -> str:
     return " ".join(str(text).split())[:400]
 
 
-def _error_line(text: str) -> str:
+def _error_line(text: str, limit: int = 300) -> str:
     """The line that names the cause: "Exit code 1" or a runner's banner alone says nothing."""
     text = re.sub(r"</?tool_use_error>", "", text or "")
     if "Traceback (most recent call last)" in text:  # the cause is the last line
         tail = [l.strip() for l in text.splitlines() if l.strip()]
-        return tail[-1][:300] if tail else ""
+        return tail[-1][:limit] if tail else ""
     cause = _PYTEST_CAUSE.search(text) or _OUTPUT_FAIL.search(text)
     if cause:
-        return (cause.group(1) if cause.re is _PYTEST_CAUSE else cause.group(0)).strip()[:300]
+        return (cause.group(1) if cause.re is _PYTEST_CAUSE else cause.group(0)).strip()[:limit]
     for line in text.splitlines():
         line = line.strip()
         if line and not re.fullmatch(r"(Error: )?Exit code \d+|=+.*=+", line):
-            return line[:300]
-    return text.strip()[:300]
+            return line[:limit]
+    return text.strip()[:limit]
 
 
 def _transcript_path(conn: sqlite3.Connection, session_id: str) -> str:

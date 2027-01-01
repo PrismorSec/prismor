@@ -85,7 +85,7 @@ class _File:
                     self.refused[call_id] = devlog._redact({
                         "id": call_id, "ts": asked.get("timestamp") or "", "tool": tool, "by": by,
                         "detail": devlog._detail(tool, inp if isinstance(inp, dict) else {}),
-                        "error": devlog._error_line(body)})
+                        "error": devlog._error_line(body, 1500)})  # the way out comes last
 
     def _prompt(self, line: bytes) -> None:
         rec = _row(line)
@@ -97,7 +97,7 @@ class _File:
         if by in ("prismor", "timeout"):
             self.prompts[str(rec.get("uuid"))] = devlog._redact({
                 "id": "", "ts": rec.get("timestamp") or "", "tool": "", "by": by,
-                "detail": "(prompt not sent)", "error": devlog._error_line(said)})
+                "detail": "(prompt not sent)", "error": devlog._error_line(said, 1500)})
 
 
 def _row(line: bytes) -> Dict[str, Any]:
