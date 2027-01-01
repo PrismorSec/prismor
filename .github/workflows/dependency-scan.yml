@@ -2,7 +2,7 @@ name: Dependency Security Audit
 
 on:
   push:
-    branches: [ "**" ]
+    branches: [ "main" ]
   pull_request:
   schedule:
     - cron: "0 4 * * 1"
