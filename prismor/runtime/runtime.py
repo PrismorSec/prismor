@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 from prismor.runtime import perf
 from prismor.runtime.canary import agent_view
 from prismor.runtime import ratelimit
-from prismor.runtime.contract import CONTRACT_VERSION, Decision, _is_pre_action, call_hash, call_text
+from prismor.runtime.contract import CONTRACT_VERSION, Decision, _is_pre_action, call_hash, call_text, verdict_of
 from prismor.runtime.hooks import legacy_should_block, should_block
 from prismor.runtime.policy_engine import JUDGED_AHEAD, PolicyEngine
 from prismor.runtime.principal import (
@@ -629,6 +629,7 @@ def evaluate_tool_call(
     mcp_spec: Optional[Any] = None,
     outcome_hint: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
     pause_state: Optional[Dict[str, Any]] = None,
+    _breaker_recheck: bool = False,
 ) -> Decision:
     """Evaluate one normalized tool-call ``event`` against active policy.
 
@@ -743,6 +744,14 @@ def evaluate_tool_call(
             session_id=session_id, subject=subject,
             identity_token=identity_token or current_token(), explain=explain,
         )
+
+    # Noted before anything is judged, so a call whose record is never written
+    # still shows in `prismor trail verify`.
+    _call_id = None
+    if record and audit:
+        from prismor.runtime.enterprise import audit_trail as _trail
+        if _trail.enabled():
+            _call_id = _trail.begin_call(event, agent=agent, session_id=session_id)
 
     from prismor.runtime import delegations as _delegations
     from prismor.runtime.subagent_context import tree_session
@@ -1346,16 +1355,16 @@ def evaluate_tool_call(
                     _otn = _d.get("tool")
                     if not tag_matches(_otn, _otags):
                         continue
-                    _scope = _d.get("scope") or "org"
+                    _deny_scope = _d.get("scope") or "org"
                     _sid = _d.get("scopeId")
                     _hit = (
-                        _scope in ("org", "device")
-                        or (_scope == "agent" and _sid in (_agent_name, _parent_agent))
-                        or (_scope == "session" and _sid == session_id)
+                        _deny_scope in ("org", "device")
+                        or (_deny_scope == "agent" and _sid in (_agent_name, _parent_agent))
+                        or (_deny_scope == "session" and _sid == session_id)
                     )
                     if _hit:
                         _layer = "local" if _d.get("local") else "org"
-                        _label = _layer if _scope == "org" else f"{_layer} {_scope}"
+                        _label = _layer if _deny_scope == "org" else f"{_layer} {_deny_scope}"
                         if _d.get("action") == "step_up":
                             findings.append(make_agent_tool_step_up_finding(
                                 _agent_name, _otn, session_id,
@@ -1520,12 +1529,19 @@ def evaluate_tool_call(
     # Long-lived surfaces persist their events themselves (persist=False).
     # Stateful rate decisions cannot be reconstructed from that history, so
     # preserve them as runtime findings before a proxy rebuilds its snapshot.
-    _to_persist = findings if persist else (
+    # An instruction file that is still changed is reported to the agent every
+    # session (it stays in ``findings``) but stored and shipped once.
+    from prismor.runtime import memory_guard
+    _scope_key = "org" if getattr(engine, "workspace_managed", False) else "local"
+    _to_record = memory_guard.unrecorded(findings, _scope_key)
+    _to_persist = _to_record if persist else (
         [f for f in findings if "rateLimit" in f or f.get("streamSpend")] if record else [])
+    _stored = False
     if _to_persist:
         if _budget_allows(1.0):
             try:
                 persist_runtime_findings(workspace, session_id, _to_persist, _session_seq)
+                _stored = persist
             except Exception as exc:
                 sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
         else:
@@ -1664,6 +1680,81 @@ def evaluate_tool_call(
             else:
                 perf.degraded("finding_persistence:budget")
 
+    # Session denial circuit breaker (Issue #1021): count enforced denials per
+    # (workspace, tree_session) and escalate subsequent calls to step_up/block
+    # once consecutive or cumulative thresholds are reached. Runs after observe
+    # downgrade so observe findings never count, and before audit/telemetry so
+    # emitted denial-breaker findings flow through all existing pipelines.
+    _breaker_cfg = getattr(engine, "denial_breaker", None)
+    _breaker_call_key: Optional[str] = None
+    _breaker_eligible = (
+        bool(_breaker_cfg and _breaker_cfg.get("enabled"))
+        and bool(_scope)
+        and _pre_action
+        and event.get("agent_event") != "PreCheck"
+        and str(event.get("type") or "") not in _BREAKER_EXCLUDED_TYPES
+        and (rate_accounting or _breaker_recheck)
+    )
+    if _breaker_eligible:
+        _breaker_call_key = ratelimit.denial_call_key(event)
+        if blocking is not None:
+            if (record and rate_accounting
+                    and _is_breaker_countable_denial(blocking, pause_state=pause_state)):
+                _brec = ratelimit.record_denial(
+                    workspace, _scope, str(blocking.get("ruleId") or ""),
+                    _breaker_cfg, call_key=_breaker_call_key,
+                )
+                if _brec.get("error"):
+                    sys.stderr.write(f"[prismor] denial breaker not counting: {_brec['error']}\n")
+            # Keep the triggering call's original blocking finding untouched
+            # (never downgrade a hard block to step_up); enforce denial-breaker
+            # starting on the next call.
+        elif pause_state is None:
+            _breaker_read_only = (not record) or (not rate_accounting) or _breaker_recheck
+            _bstate = ratelimit.check_or_clear_streak(
+                workspace, _scope,
+                call_key=_breaker_call_key,
+                record_held=(not _breaker_read_only and _breaker_cfg.get("action") == "step_up"),
+                read_only=_breaker_read_only,
+            )
+            if _bstate.get("error"):
+                sys.stderr.write(f"[prismor] denial breaker not checked: {_bstate['error']}\n")
+            if _bstate.get("tripped"):
+                _b_action = str(_breaker_cfg.get("action") or "step_up")
+                _b_rules = _bstate.get("last_rules") or []
+                breaker_finding: Dict[str, Any] = {
+                    "id": f"{session_id}:denial-breaker:{_session_seq}",
+                    "eventId": "evt_" + uuid.uuid4().hex,
+                    "ruleId": "denial-breaker",
+                    "severity": "high",
+                    "category": "agent-control",
+                    "mode": "enforce",
+                    "action": _b_action,
+                    "title": (
+                        f"Session paused after repeated denials "
+                        f"({_bstate['consecutive']} consecutive, {_bstate['total']} total)"
+                    ),
+                    "evidence": (
+                        f"recent denied rules: {', '.join(_b_rules)}"
+                        if _b_rules else "repeated policy denials"
+                    ),
+                    "remediation": (
+                        "Stop and ask the human to review why recent calls were blocked. "
+                        "Approving this prompt resets the denial counter."
+                    ),
+                    "policyLayer": getattr(engine, "denial_breaker_source", "default"),
+                    "eventIndex": _session_seq,
+                }
+                if getattr(engine, "denial_breaker_source", "default") in {"remote", "exemption"}:
+                    breaker_finding["authoritative"] = True
+                findings.append(breaker_finding)
+                blocking = breaker_finding
+                if (persist or record) and _budget_allows(1.0):
+                    try:
+                        persist_runtime_findings(workspace, session_id, [breaker_finding], _session_seq)
+                    except Exception as exc:
+                        sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
+
     # The mode this call was governed under, for telemetry and the audit
     # record. The hook's --mode flag is only an install default: enforcement
     # comes from each finding's mode (device_mode, rule, default_mode), so an
@@ -1683,7 +1774,7 @@ def evaluate_tool_call(
     # is complete (see enterprise/audit_trail.py). Written BEFORE telemetry
     # sinks dispatch so generic SIEM events carry the record's hash-chain and
     # signature provenance as the single source of truth. Best-effort by
-    # default (a skipped record is a detectable seq gap); PRISMOR_AUDIT_STRICT=1
+    # default (`trail verify` lists the call as unrecorded); PRISMOR_AUDIT_STRICT=1
     # fails the action closed when the record cannot be written.
     _audit_record: Optional[Dict[str, Any]] = None
     _strict_block: Optional[Dict[str, Any]] = None
@@ -1712,6 +1803,7 @@ def evaluate_tool_call(
                 subject=subject.as_dict(),
                 mode=_event_mode,
                 eval_ms=_eval_ms,
+                call_id=_call_id,
             )
     except Exception as exc:
         if isinstance(exc, TimeoutError):
@@ -1732,7 +1824,7 @@ def evaluate_tool_call(
     def _forward() -> None:
         _dispatch_telemetry(
             engine=engine,
-            findings=findings,
+            findings=[f for f in findings if f is blocking or any(f is g for g in _to_record)],
             event=event,
             workspace=workspace,
             agent=agent,
@@ -1745,6 +1837,8 @@ def evaluate_tool_call(
             capture=_cap,
             audit_record=_audit_record,
         )
+        if _stored:
+            memory_guard.note_recorded(_to_record, _scope_key)
         if _host_rate_report and _host_rate_findings:
             _owner, _owner_scope, _summary_event, _owner_subject = _host_rate_report
             # Selecting a different action workspace cannot silence the
@@ -1853,6 +1947,8 @@ def evaluate_tool_call(
                 resource=resource_now if resource_now is not None else resource,
                 identity_token=identity_token, deny_tools=deny_tools,
                 rate_accounting=False,
+                pause_state=pause_state,
+                _breaker_recheck=True,
             )
     _on_refused = None
     if record:
@@ -1875,7 +1971,21 @@ def evaluate_tool_call(
                 capture={"decision": "blocked", "decided_by": "policy",
                          "decision_basis": status, "decision_rule_id": rule},
             )
-    return Decision(
+    _on_approved: Optional[Callable[[Dict[str, Any]], None]] = None
+    if (record and rate_accounting and _scope
+            and _breaker_cfg and _breaker_cfg.get("enabled")
+            and blocking is not None
+            and str(blocking.get("action") or "").lower() == "step_up"):
+        if blocking.get("ruleId") == "denial-breaker":
+            def _on_approved(_finding: Dict[str, Any]) -> None:
+                ratelimit.reset_denial_breaker(workspace, _scope)
+        elif _breaker_call_key:
+            _db_cfg_snap = dict(_breaker_cfg)
+            _db_key_snap = _breaker_call_key
+
+            def _on_approved(_finding: Dict[str, Any]) -> None:
+                ratelimit.undo_denial(workspace, _scope, _db_key_snap, cfg=_db_cfg_snap)
+    decision = Decision(
         allow=blocking is None,
         findings=findings,
         blocking=blocking,
@@ -1886,8 +1996,63 @@ def evaluate_tool_call(
         recheck=_recheck,
         call_key=_step_up_call_key(blocking, event, resource),
         on_refused=_on_refused,
+        on_approved=_on_approved,
         capture=_cap,
     )
+    if decision.verdict == "block":
+        seen = {decision.rule_id}
+        # ponytail: in observe mode name only what observe can never suppress;
+        # an enrolled device may also block on ordinary rules, which go unlisted.
+        for finding in findings:
+            if mode == "observe" and not (finding.get("category") == "agent-control"
+                                          or finding.get("authoritative")):
+                continue
+            # Canary rules are never named to the agent (agent_view blanks the id).
+            rule_id = agent_view(finding).get("ruleId")
+            if not rule_id or rule_id in seen:
+                continue
+            if pause_state is not None:
+                from prismor.runtime.pause import lifts_block
+                if lifts_block(pause_state, finding):
+                    continue
+            candidate = should_block([finding], event)
+            if candidate is None and mode == "enforce" and getattr(engine, "is_legacy_policy", False):
+                candidate = legacy_should_block([finding], event, engine.block_categories)
+            if verdict_of(candidate) == "block":
+                seen.add(rule_id)
+                decision.additional_blocking_rules.append(rule_id)
+        if decision.additional_block_reason:
+            decision.reason += "\n" + decision.additional_block_reason
+    return decision
+
+
+_BREAKER_EXCLUDED_TYPES = frozenset({
+    "prompt", "memory", "skill_manifest",
+    "rate_limit", "mcp_repeat", "mcp_tools",
+    "spend_budget", "model_policy", "mcp_allowlist",
+})
+
+
+def _is_breaker_countable_denial(
+    blocking: Optional[Dict[str, Any]],
+    *,
+    pause_state: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """True iff ``blocking`` is an enforced denial that increments the session denial breaker."""
+    if blocking is None:
+        return False
+    if str(blocking.get("ruleId") or "") == "denial-breaker":
+        return False
+    if "rateLimit" in blocking or str(blocking.get("category") or "") == "rate_limit":
+        return False
+    if pause_state is not None:
+        try:
+            from prismor.runtime import pause as _pause
+            if _pause.lifts_block(pause_state, blocking):
+                return False
+        except Exception:
+            return False
+    return True
 
 
 def _call_capture(event: Dict[str, Any], findings: List[Dict[str, Any]], blocking: Optional[Dict[str, Any]],

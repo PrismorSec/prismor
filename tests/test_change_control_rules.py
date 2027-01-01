@@ -16,6 +16,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from prismor.runtime.policy_engine import PolicyEngine
 
 HITS = {
+    "cargo-publish": [
+        "cargo publish", "cargo +stable publish -p my-crate --registry staging",
+        "cargo publish --dry-run && cargo publish",
+        "cargo publish # --dry-run",
+        'cargo publish --manifest-path "--dry-run example/Cargo.toml"',
+    ],
     "gem-push": [
         "gem push pkg/example.gem",
         'gem push --host https://gems.example "pkg/my gem.gem"',
@@ -79,6 +85,11 @@ HITS = {
         "cd repo && git push origin main",
         "git -C ../repo push origin main --tags",
     ],
+    "docker-push": [
+        "docker push org/app:v1",
+        "docker --context production image push --all-tags org/app",
+        "docker image push --platform linux/amd64 registry.example:5000/team/app:v1",
+    ],
     "npm-publish": [
         "npm publish", "npm publish ./package.tgz --access public",
         "npm --workspace app publish --tag next",
@@ -86,6 +97,16 @@ HITS = {
         "npm publish --dry-run --no-dry-run",
         "npm publish --dry-run=false",
         "npm publish # --help", "npm publish -- --dry-run",
+    ],
+    "twine-upload": [
+        "twine upload dist/*",
+        "uv run twine upload dist/*", "uvx twine upload dist/*", "poetry run twine upload dist/*",
+        "uv run python -m twine upload dist/*", "python -u -m twine upload dist/*",
+        ".venv/bin/python3 -m twine upload --repository testpypi dist/*.whl",
+        "python -m twine check dist/* && python -m twine upload dist/*",
+        "twine upload --help && twine upload dist/*",
+        "sh -c 'twine check dist/* && twine upload dist/*'",
+        "twine upload dist/* # --help",
     ],
     "terraform-state-change": [
         "terraform apply -auto-approve",
@@ -137,6 +158,13 @@ HITS = {
 }
 
 MISSES = {
+    "cargo-publish": [
+        "cargo publish -p my-crate --dry-run", "cargo publish --dry-run && cargo package",
+        "cargo publish>build.log --dry-run",
+        "cargo help publish", "cargo publish -h", "cargo package",
+        "cargo publish -n", "cargo publish -vn -p my-crate",
+        'echo "cargo publish"', "git commit -m 'release: cargo package && cargo publish'",
+    ],
     "gem-push": [
         "gem build example.gemspec", "gem help push", "gem push pkg/example.gem -h",
         "gem push --host https://gems.example",
@@ -202,6 +230,13 @@ MISSES = {
         "git pull origin main",
         'git commit -m "git push origin main later"',
     ],
+    "docker-push": [
+        "docker pull org/app:v1", "docker tag app org/app:v1",
+        "docker image push org/app:v1 --help",
+        "docker image push --platform linux/amd64",
+        "git commit -m 'release: build && docker image push org/app:v1'",
+        "docker compose push", "docker buildx build --push .",
+    ],
     "npm-publish": [
         "npm publish --dry-run", "npm --dry-run publish",
         "npm publish --tag next '--dry-run=true'",
@@ -211,6 +246,13 @@ MISSES = {
         "npm publish --no-dry-run --dry-run",
         "npm pack # release later; npm publish",
         "npm publish --dry-run && npm pack", 'echo "npm publish"',
+    ],
+    "twine-upload": [
+        "twine check dist/*", "python -m twine check dist/*",
+        "uv run twine check dist/*", "uv add twine", "uvx twine upload --help",
+        "twine --help", "twine upload dist/* --help", "python -m twine upload -h",
+        'echo "twine upload dist/*"', "git commit -m 'release: build && twine upload dist/*'",
+        "printf '%s' 'example:\ntwine upload dist/*\n'",
     ],
     "terraform-state-change": [
         "terraform plan -destroy",
@@ -295,10 +337,13 @@ class ChangeControlRules(unittest.TestCase):
 
 
 @pytest.mark.parametrize("rule,command,safe_command", [
+    ("cargo-publish", "cargo publish --dry-run && cargo publish", "cargo publish --dry-run"),
     ("gem-push", "gem push --help && gem push pkg/example.gem", "gem push --help"),
     ("git-clean-force", "git clean -fdx", "git clean -ndx"),
     ("git-stash-delete", "git stash clear", "git stash list"),
+    ("docker-push", "sh -c 'docker push --help && docker image push org/app:v1'", "docker push --help"),
     ("git-branch-force-delete", "git branch -D topic", "git branch -d topic"),
+    ("twine-upload", "python -m twine upload dist/*", "python -m twine check dist/*"),
 ])
 def test_change_control_approval_is_opt_in(tmp_path, rule, command, safe_command):
     from prismor.runtime.runtime import evaluate_tool_call

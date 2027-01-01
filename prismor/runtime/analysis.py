@@ -192,8 +192,12 @@ def analyze_session_incremental(
         state["findings"] = analysis["findings"]
         # Bytes of the log that hold exactly these events, one per line: the
         # next hook call decodes only what comes after (read_session_events_since).
-        if getattr(events, "clean_count", None) == len(events) == analysis["analyzed"]:
-            state["offset"] = events.clean_end  # type: ignore[attr-defined]
+        # Also when some are still waiting: losing the place made every call of a
+        # busy session decode the whole log, which kept it behind.
+        clean_offset = getattr(events, "clean_offset", None)
+        offset = clean_offset(analysis["analyzed"]) if clean_offset else None
+        if offset:
+            state["offset"] = offset
         else:
             state.pop("offset", None)
     if done < newest:  # only once the sidecar holds what the file said

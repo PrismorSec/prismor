@@ -303,7 +303,7 @@ _HELP_GROUPS = [
                               "sandbox", "inference-hook", "eval-server", "acp", "hosted-proxy", "copilot-studio",
                               "chatgpt-logs"]),
     ("Sessions & evidence",  ["sessions", "session", "traces", "explain", "rca", "blame", "friction", "analyze",
-                              "analyze-history", "tokens", "trail", "attest", "query", "report-fp"]),
+                              "analyze-history", "tokens", "trail", "attest", "query", "storage", "report-fp"]),
     ("Org enrollment",       ["enroll", "enroll-status", "workspace", "exempt", "logout", "system-sync", "wsl-sync"]),
 ]
 

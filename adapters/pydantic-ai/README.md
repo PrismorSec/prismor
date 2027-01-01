@@ -29,7 +29,7 @@ from prismor.pydantic_ai import guard_toolsets
 
 toolset = FunctionToolset([run_shell, read_file])
 agent = Agent(
-    "openai:gpt-4o-mini",
+    "openai-responses:gpt-6-luna",
     toolsets=guard_toolsets([toolset], subject="user:alice", mode="enforce"),
 )
 ```

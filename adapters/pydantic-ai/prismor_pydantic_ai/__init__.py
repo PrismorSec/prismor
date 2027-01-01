@@ -16,7 +16,7 @@ Easy path::
     from pydantic_ai import Agent
     from prismor.pydantic_ai import guard_toolsets
 
-    agent = Agent('openai:gpt-4o-mini', toolsets=guard_toolsets(
+    agent = Agent('openai-responses:gpt-6-luna', toolsets=guard_toolsets(
         [my_toolset], subject="user:alice", mode="enforce",
     ))
 

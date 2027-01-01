@@ -36,7 +36,7 @@ from prismor.browser_use import guard_controller
 controller = Controller()
 guard_controller(controller, mode="enforce")   # every browser action policy-checked
 
-llm = ChatOpenAI(model="gpt-4o-mini")
+llm = ChatOpenAI(model="gpt-6-luna")
 agent = Agent(task="Find the weather in NYC", llm=llm, controller=controller)
 await agent.run()
 ```
