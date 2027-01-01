@@ -9,7 +9,7 @@ type gets, and what "Unclassified" means on the console. Companion to
 
 ## One event shape for every agent
 
-Claude Code calls its shell tool `Bash`. Codex calls it `exec_command`, Cursor
+Claude Code calls its shell tool `Bash`. Codex calls it `exec_command`, Grok Build (Cursor)
 calls it `run_terminal_cmd`, and a LangChain agent might call it `terminal`. Each one
 sends its arguments in a different shape. Prismor maps every call to one
 **event type** and copies the value that matters into one **field**:

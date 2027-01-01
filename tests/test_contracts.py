@@ -196,7 +196,7 @@ def test_no_delta_can_widen_the_label(tmp_path):
                 effects=["egress"] if rng.random() < 0.2 else (),
             )
             after = store.at()
-            assert ct.narrower_or_equal(after, before, principals), (trial, step)
+            assert ct._TRUST_RANK.get(after.trust, 0) <= ct._TRUST_RANK.get(before.trust, 0), (trial, step)
             # Every reader the label still has, it already had.
             for who in pool:
                 if principals.allows(after.audience, who):

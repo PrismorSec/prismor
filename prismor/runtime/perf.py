@@ -15,39 +15,46 @@ STAGES: Dict[str, float] = {}
 # rule id -> [evaluations, matches, cumulative ms, errors]
 RULES: Dict[str, List[float]] = {}
 DEGRADED: List[str] = []
-LAST = ""  # the stage that last finished: the watchdog names it on a timeout
+LAST = ""  # the stage that last finished
+RUNNING = ""  # the stage under way, when known: the watchdog names it on a timeout
+CUTS = 0  # how often the watchdog cut optional work short (hook_failclosed.SoftDeadline)
 _last = time.perf_counter()
 
 
 def reset() -> None:
-    global LAST
-    LAST = ""
+    global LAST, RUNNING
+    LAST = RUNNING = ""
     STAGES.clear()
     RULES.clear()
     DEGRADED.clear()
     lap()
 
 
-def lap(name: str = "") -> None:
+def lap(name: str = "", then: str = "") -> None:
     """Charge the time since the previous lap to ``name`` (no name: restart).
+    ``then`` names the stage that starts here, for a timeout inside it.
 
     Sequential stages of one long function mark their ends with a lap instead of
     re-indenting each block under a ``with stage()``.
     """
-    global _last, LAST
+    global _last, LAST, RUNNING
     now = time.perf_counter()
     if name:
         STAGES[name] = STAGES.get(name, 0.0) + (now - _last) * 1000
         LAST = name
+    RUNNING = then
     _last = now
 
 
 @contextmanager
 def stage(name: str) -> Iterator[None]:
+    global RUNNING
+    outer, RUNNING = RUNNING, name
     t0 = time.perf_counter()
     try:
         yield
     finally:
+        RUNNING = outer
         STAGES[name] = STAGES.get(name, 0.0) + (time.perf_counter() - t0) * 1000
 
 
@@ -57,9 +64,10 @@ def timed_rules(rules: Iterable[Any], findings: List[Any]) -> Iterator[Any]:
     A rule matched when ``findings`` grew during its turn. An exception in the
     body closes this generator at the yield, which counts as that rule's error
     and re-raises: a rule that throws shows up in rule health, it is not hidden.
+    A rule that was only running when time ran out did nothing wrong (``CUTS``).
     """
     for rule in rules:
-        n, t0 = len(findings), time.perf_counter()
+        n, t0, cuts = len(findings), time.perf_counter(), CUTS
         error = True
         try:
             yield rule
@@ -69,7 +77,7 @@ def timed_rules(rules: Iterable[Any], findings: List[Any]) -> Iterator[Any]:
             c[0] += 1
             c[1] += len(findings) > n
             c[2] += (time.perf_counter() - t0) * 1000
-            c[3] += error
+            c[3] += error and cuts == CUTS
 
 
 def degraded(what: str) -> None:
@@ -87,4 +95,22 @@ def snapshot() -> Dict[str, Any]:
         out["rules"] = rules
     if DEGRADED:
         out["degraded"] = list(DEGRADED)
+    return out
+
+
+def timeout_snapshot(budget_ms: int | None = None) -> Dict[str, Any]:
+    """Partial snapshot captured when the hook watchdog expires (#1104)."""
+    out = snapshot()
+    out["stages"]["in_progress"] = round(max((time.perf_counter() - _last) * 1000, 0.0), 2)
+    degraded_list = list(out.get("degraded") or [])
+    if "timeout" not in degraded_list:
+        degraded_list.append("timeout")
+    out["degraded"] = degraded_list
+    out["timed_out"] = True
+    if budget_ms is not None:
+        out["budget_ms"] = int(budget_ms)
+    if LAST:
+        out["last_stage"] = LAST
+    if RUNNING:
+        out["running_stage"] = RUNNING
     return out

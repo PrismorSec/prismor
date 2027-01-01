@@ -1,8 +1,8 @@
 """Per-tool-call volume heartbeat — makes "tool calls inspected" a real number.
 
 Findings-only telemetry tells the org what was *flagged*; it says nothing about
-how much the agent actually did. This module counts every hook-dispatched tool
-call locally and, at most once per ``FLUSH_INTERVAL`` seconds, uploads one
+how much the agent actually did. This module counts every tool call once (see
+``is_call``) locally and, at most once per ``FLUSH_INTERVAL`` seconds, uploads one
 ``agent_activity`` record *per agent instance* carrying the accumulated count.
 The control plane sums the ``count`` column for the "tool calls inspected" KPI.
 
@@ -60,9 +60,9 @@ def device_status_record(workspace: Optional[Path] = None) -> Dict[str, Any]:
     ``workspace`` is the repo this report is sent from. A project-scope hook
     there is reported as ``via: project`` (one repo, not the machine) instead
     of as no hook at all, which is what a project-only setup looked like."""
-    import platform
     import uuid
     from prismor.runtime import __version__, system_install
+    from prismor.runtime import wsl as _wsl
     from prismor.runtime.hooks import SYSTEM_HOOK_PATHS, coverage, hook_installed, prismor_hook_events
     home = Path.home()
     agents: Dict[str, Any] = {}
@@ -90,6 +90,12 @@ def device_status_record(workspace: Optional[Path] = None) -> Dict[str, Any]:
     except Exception:
         pass
     mode = _hook_mode(agents, workspace or home) if scan else None
+    proxy = None
+    try:
+        from prismor.runtime.enterprise import proxy_route
+        proxy = proxy_route.status() if scan else None
+    except Exception:
+        pass
     return {
         "schema": "prismor.runtime.telemetry.v1",
         "event_id": "evt_" + uuid.uuid4().hex,
@@ -101,7 +107,10 @@ def device_status_record(workspace: Optional[Path] = None) -> Dict[str, Any]:
         "detail": {
             "prismor_version": __version__,
             "install": "system" if system_install.is_system_managed() else "user",
-            "platform": platform.system().lower(),
+            # "wsl", not "linux", inside WSL (as Claude Code reports it): such a
+            # session is governed by the distro's /etc, not the Windows host's.
+            "platform": _wsl.platform_name(),
+            **({"wsl_distro": _wsl.distro_name()} if _wsl.distro_name() else {}),
             # The shell hooks run under. bash 3.2 + a UTF-8 locale mangled
             # cloaked commands (#1041); this makes that visible per device.
             "shell": shell_info(),
@@ -111,6 +120,8 @@ def device_status_record(workspace: Optional[Path] = None) -> Dict[str, Any]:
             # observe | enforce | mixed: what the hooks above were installed
             # with, so the console has a mode before the first finding arrives.
             **({"mode": mode} if mode else {}),
+            # Only while the org routes agents through the local proxy.
+            **({"proxy": proxy} if proxy else {}),
         },
     }
 
@@ -149,6 +160,20 @@ def _hook_mode(agents: Dict[str, Any], workspace: Path) -> Optional[str]:
     if not modes:
         return None
     return modes.pop() if len(modes) == 1 else "mixed"
+
+
+def request_status() -> None:
+    """Send a device_status with the next flush instead of at the next hour."""
+    path = _counter_path()
+    try:
+        from prismor.runtime.store import file_lock
+        with file_lock(path):
+            data = _load(path)
+            data["last_status"] = 0
+            path.write_text(json.dumps(data), encoding="utf-8")
+            path.chmod(0o600)
+    except OSError:
+        pass
 
 
 def status_record_once(workspace: Optional[Path] = None, force: bool = False) -> Optional[Dict[str, Any]]:
@@ -224,13 +249,51 @@ def _load(path: Path) -> Dict[str, Any]:
     return {"v": 2, "last_flush": float(data.get("last_flush", time.time())), "counters": counters}
 
 
+# What an event is about when it is not a tool call. The console has a similar
+# list for the rows it receives (NOT_A_CALL in its lib/extended-capture.ts).
+_NOT_CALL_TYPES = frozenset({
+    "prompt", "assistant_response", "assistant_interim", "model_refusal", "memory",
+    "subagent_stop", "cloak", "decision_outcome", "hook_decision", "config",
+    "skill_manifest", "rate_limit", "mcp_repeat", "mcp_tools", "spend_budget",
+    "model_policy", "mcp_allowlist",
+})
+_NOT_CALL_EVENTS = frozenset({
+    "permissionrequest", "subagentstart", "subagentstop", "sessionstart", "sessionend",
+    "stop", "notification", "precompact", "sandboxdenied", "sandboxegress",
+})
+# Text a transcript surface screens again on every turn.
+_NOT_CALL_SOURCES = frozenset({"assistant", "user_message", "previous_tool_output", "tool_result"})
+
+
+def is_call(event: Dict[str, Any]) -> bool:
+    """Whether this event is the one that counts its tool call.
+
+    Agents report a call before it runs and again after it, and prompts and
+    replies come through the same evaluation. Counting every event showed about
+    twice the calls. Every hook set Prismor installs reports before the call, so
+    only an event known to be something else is left out: an agent that names no
+    event keeps its count.
+    ponytail: a Cursor hook file older than its preToolUse entry reports edits
+    only afterwards, and those are missed until the hooks are reinstalled."""
+    meta = event.get("metadata")
+    meta = meta if isinstance(meta, dict) else {}
+    if event.get("type") in _NOT_CALL_TYPES or str(meta.get("source") or "") in _NOT_CALL_SOURCES:
+        return False
+    if meta.get("provider_side") or meta.get("acp_observed"):
+        return True  # ran where Prismor could not see it start; this is its one report
+    name = str(event.get("agent_event") or "").lower().replace("_", "")
+    return not (name.startswith(("post", "after")) or name.endswith(".after") or name in _NOT_CALL_EVENTS)
+
+
 def record_call(
     agent: Optional[str] = None,
     session_id: Optional[str] = None,
     agent_name: Optional[str] = None,
+    calls: int = 1,
 ) -> None:
-    """Count one inspected tool call for one agent instance. Never raises; no-op
-    when not enrolled."""
+    """Count one inspected tool call for one agent instance. ``calls=0`` notes
+    that the session was active without one. Never raises; no-op when not
+    enrolled."""
     if not _identity.is_enrolled():
         return
     path = _counter_path()
@@ -246,9 +309,16 @@ def record_call(
             if key not in counters and len(counters) >= MAX_COUNTER_KEYS:
                 key = _counter_key(agent, "")
             slot = counters.setdefault(key, {"count": 0, "session_id": None})
-            slot["count"] = int(slot.get("count", 0)) + 1
+            slot["count"] = int(slot.get("count", 0)) + calls
             if session_id:
                 slot["session_id"] = session_id
+                # Per-session counts: one instance can run two sessions in the
+                # same minute, and crediting both to the last one put volume on
+                # the wrong session. ponytail: 50 sessions per slot, the rest
+                # land on the last session as before.
+                per = slot.setdefault("sessions", {})
+                if session_id in per or len(per) < 50:
+                    per[session_id] = int(per.get(session_id, 0)) + calls
             data.setdefault("last_flush", time.time())
             data["v"] = 2
             path.write_text(json.dumps(data), encoding="utf-8")
@@ -258,6 +328,20 @@ def record_call(
                 pass
     except OSError:
         pass
+
+
+def _session_counts(slot: Dict[str, Any]) -> list:
+    """[(session_id, count)] for one counter slot. Calls not in the per-session
+    map (older counter files, sessions past the cap, calls with no session)
+    go to the slot's last session, as before. A session that only had prompts is
+    reported with 0, so it still counts as an active session."""
+    total = int(slot.get("count", 0) or 0)
+    per = {k: int(v) for k, v in (slot.get("sessions") or {}).items()}
+    rest = total - sum(per.values())
+    if rest > 0:
+        last = slot.get("session_id")
+        per[last] = per.get(last, 0) + rest
+    return list(per.items())
 
 
 def maybe_flush(now: Optional[float] = None, force: bool = False, timeout: float = 6.0,
@@ -274,6 +358,15 @@ def maybe_flush(now: Optional[float] = None, force: bool = False, timeout: float
     ident = _identity.load_identity()
     if not ident or _identity.revoked_backoff_active():
         return False
+    if not force:
+        from prismor.runtime.hook_failclosed import time_left
+        left = time_left()
+        if left is not None:
+            if left <= 2.5:
+                from prismor.runtime import perf
+                perf.degraded("heartbeat:budget")
+                return False
+            timeout = min(timeout, max(0.5, left - 1.5))
 
     path = _counter_path()
     records: list = []
@@ -292,25 +385,23 @@ def maybe_flush(now: Optional[float] = None, force: bool = False, timeout: float
             send_status = (t - last_status) >= STATUS_INTERVAL
             import uuid
             for key, slot in counters.items():
-                count = int(slot.get("count", 0))
-                if count <= 0:
-                    continue
                 agent, _, agent_name = key.partition("|")
-                rec = {
-                    "schema": "prismor.runtime.telemetry.v1",
-                    "event_id": "evt_" + uuid.uuid4().hex,
-                    "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                    "type": "agent_activity",
-                    "verdict": "observed",
-                    "title": "Agent activity heartbeat",
-                    "agent": agent or None,
-                    "session_id": slot.get("session_id"),
-                    "count": count,
-                    "redacted": True,
-                }
-                if agent_name:
-                    rec["agent_name"] = agent_name
-                records.append(rec)
+                for session_id, count in _session_counts(slot):
+                    rec = {
+                        "schema": "prismor.runtime.telemetry.v1",
+                        "event_id": "evt_" + uuid.uuid4().hex,
+                        "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                        "type": "agent_activity",
+                        "verdict": "observed",
+                        "title": "Agent activity heartbeat",
+                        "agent": agent or None,
+                        "session_id": session_id,
+                        "count": count,
+                        "redacted": True,
+                    }
+                    if agent_name:
+                        rec["agent_name"] = agent_name
+                    records.append(rec)
             # Reset all counters, keep the flush (and status) timestamps.
             path.write_text(
                 json.dumps({"v": 2, "last_flush": t, "counters": {},

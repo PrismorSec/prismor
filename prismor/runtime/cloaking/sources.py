@@ -30,6 +30,9 @@ Supported references:
       AWS Secrets Manager, with the caller's AWS credentials. Needs boto3.
       #field picks a key of a JSON secret.
 
+Short-lived credentials minted per call (aws-sts://, github-app://,
+vault-lease://) are mint.py: for those no value is stored when they are added.
+
 The reference file is guarded like the vault's other config by
 ``prismor-self-edit``: whoever edits it chooses which real secret a
 placeholder unlocks.
@@ -43,7 +46,7 @@ import subprocess  # runs the 1Password CLI.  # nosec B404
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote, urlencode, urlsplit
 
 from prismor.runtime.cloaking.secrets_store import _validate_name, add_secret
@@ -111,17 +114,18 @@ def _fetch_1password(ref: str) -> str:
 
 
 def _post_json(url: str, body: Optional[Dict[str, object]], token: str = "",
-               headers: Optional[Dict[str, str]] = None) -> Dict[str, object]:
-    """POST ``body`` as JSON, or GET when ``body`` is None."""
+               headers: Optional[Dict[str, str]] = None, method: str = "",
+               timeout: Optional[float] = None) -> Dict[str, object]:
+    """POST ``body`` as JSON, or GET when ``body`` is None (``method`` overrides)."""
     from prismor.runtime.http_ua import user_agent
     req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(),
-                                 method="GET" if body is None else "POST",
+                                 method=method or ("GET" if body is None else "POST"),
                                  headers={"Content-Type": "application/json", "Accept": "application/json",
                                           "User-Agent": user_agent(),
                                           **({"Authorization": f"Bearer {token}"} if token else {}),
                                           **(headers or {})})
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:  # nosec B310 - https URL from config
+        with urllib.request.urlopen(req, timeout=timeout or TIMEOUT) as resp:  # nosec B310 - https URL from config
             return json.loads(resp.read().decode() or "{}")
     except urllib.error.HTTPError as exc:
         # Only the status: an error body could echo request fields.
@@ -199,18 +203,14 @@ def _safe_base(url: str, var: str) -> str:
     raise SourceError(f"set {var} to an https:// address (http:// only for localhost)")
 
 
-def _fetch_vault(ref: str) -> str:
-    bao = ref.startswith("openbao://")
-    body, _, field = ref.split("://", 1)[1].partition("#")
-    parts = [p for p in body.strip("/").split("/") if p]
-    if len(parts) < 2:
-        raise SourceError("vault reference must be vault://<mount>/<path>[#field]")
-    mount, path = quote(parts[0], safe=""), "/".join(quote(p, safe="") for p in parts[1:])
+def _vault_conn(bao: bool, addr: str = "") -> Tuple[str, Dict[str, str]]:
+    """(address, auth headers) for Vault or OpenBao. ``addr`` wins over the environment."""
     env = (lambda b, v: os.environ.get(b) or os.environ.get(v, "")) if bao else (lambda b, v: os.environ.get(v, ""))
     addr_var = "BAO_ADDR" if bao else "VAULT_ADDR"
-    if not env("BAO_ADDR", "VAULT_ADDR"):
+    addr = addr or env("BAO_ADDR", "VAULT_ADDR")
+    if not addr:
         raise SourceError(f"set {addr_var} to your {'OpenBao' if bao else 'Vault'} address")
-    base = _safe_base(env("BAO_ADDR", "VAULT_ADDR"), addr_var)
+    base = _safe_base(addr, addr_var)
     token = env("BAO_TOKEN", "VAULT_TOKEN")
     if not token:
         try:  # what `vault login` / `bao login` leave behind
@@ -222,6 +222,17 @@ def _fetch_vault(ref: str) -> str:
     headers = {"X-Vault-Token": token}
     if env("BAO_NAMESPACE", "VAULT_NAMESPACE"):
         headers["X-Vault-Namespace"] = env("BAO_NAMESPACE", "VAULT_NAMESPACE")
+    return base, headers
+
+
+def _fetch_vault(ref: str) -> str:
+    bao = ref.startswith("openbao://")
+    body, _, field = ref.split("://", 1)[1].partition("#")
+    parts = [p for p in body.strip("/").split("/") if p]
+    if len(parts) < 2:
+        raise SourceError("vault reference must be vault://<mount>/<path>[#field]")
+    mount, path = quote(parts[0], safe=""), "/".join(quote(p, safe="") for p in parts[1:])
+    base, headers = _vault_conn(bao)
     first = None
     try:  # KV v2 keeps the value under data.data
         out = _post_json(f"{base}/v1/{mount}/data/{path}", None, headers=headers)

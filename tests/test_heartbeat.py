@@ -70,6 +70,83 @@ def test_calls_accumulate_and_flush_debounces(monkeypatch):
     assert len(sent) == 1
 
 
+_HOOKS = [
+    # agent, reported before the call, reported after it, not a call
+    ("claude", {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+     {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_response": "a"},
+     {"hook_event_name": "UserPromptSubmit", "prompt": "hi"}),
+    ("claude", {"hook_event_name": "PreToolUse", "tool_name": "mcp__db__query", "tool_input": {"q": "1"}},
+     {"hook_event_name": "PostToolUseFailure", "tool_name": "mcp__db__query", "tool_input": {"q": "1"}, "error": "x"},
+     {"hook_event_name": "SubagentStart", "agent_type": "Explore"}),
+    ("codex", {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+     {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+     {"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "ls"}}),
+    ("cursor", {"hook_event_name": "beforeShellExecution", "command": "ls"},
+     {"hook_event_name": "afterShellExecution", "command": "ls", "output": "a"},
+     {"hook_event_name": "sessionStart"}),
+    ("cursor", {"hook_event_name": "preToolUse", "tool_name": "Write", "tool_input": {"file_path": "a", "content": "b"}},
+     {"hook_event_name": "afterFileEdit", "file_path": "a", "edits": []},
+     {"hook_event_name": "beforeSubmitPrompt", "prompt": "hi"}),
+    ("windsurf", {"agent_action_name": "pre_run_command", "tool_info": {"command_line": "ls"}},
+     {"agent_action_name": "post_run_command", "tool_info": {"command_line": "ls"}},
+     {"agent_action_name": "pre_user_prompt", "tool_info": {"user_prompt": "hi"}}),
+    ("gemini", {"hook_event_name": "BeforeTool", "tool_name": "run_shell_command", "tool_input": {"command": "ls"}},
+     {"hook_event_name": "AfterTool", "tool_name": "run_shell_command", "tool_input": {"command": "ls"}},
+     {"hook_event_name": "SessionStart"}),
+    ("opencode", {"hookEvent": "tool.execute.before", "toolName": "bash", "toolInput": {"command": "ls"}},
+     {"hookEvent": "tool.execute.after", "toolName": "bash", "toolInput": {"command": "ls"}},
+     {"hookEvent": "UserPromptSubmit", "toolInput": {"content": "hi"}}),
+]
+
+
+@pytest.mark.parametrize("agent,before,after,other", _HOOKS)
+def test_a_call_counts_once(tmp_path, agent, before, after, other):
+    """Before and after are one call; what surrounds it is none."""
+    from prismor.runtime.enterprise.heartbeat import is_call
+    from prismor.runtime.hooks import normalize_payload
+    ev = [normalize_payload(agent=agent, payload={"session_id": "s", **p}, workspace=tmp_path)["event"]
+          for p in (before, after, other)]
+    assert [is_call(e) for e in ev] == [True, False, False]
+
+
+def test_evaluating_a_turn_counts_its_calls(tmp_path):
+    """The whole path: a prompt and one call seen before and after it."""
+    from prismor.runtime.enterprise import heartbeat
+    from prismor.runtime.runtime import evaluate_tool_call
+    _enroll()
+    call = {"type": "shell", "command": "ls", "metadata": {"tool_name": "Bash"}}
+    for event in ({"type": "prompt", "prompt": "hi", "agent_event": "UserPromptSubmit"},
+                  {**call, "agent_event": "PreToolUse"}, {**call, "agent_event": "PostToolUse"}):
+        evaluate_tool_call(event=event, workspace=tmp_path, agent="claude", mode="observe",
+                           session_id="s1", flush_at_exit=False)
+    (slot,) = json.loads(heartbeat._counter_path().read_text())["counters"].values()
+    assert slot["sessions"] == {"s1": 1}
+
+
+def test_a_call_reported_only_afterwards_counts():
+    from prismor.runtime.enterprise.heartbeat import is_call
+    after = {"type": "shell", "agent_event": "PostToolUse"}
+    assert is_call({**after, "metadata": {"provider_side": True}})
+    assert is_call({**after, "metadata": {"acp_observed": True}})
+    assert not is_call({**after, "metadata": {"acp_observed": True, "source": "tool_result"}})
+    # Text a transcript surface screens again, sent as pre-action so it can block.
+    assert not is_call({"type": "tool_result", "agent_event": "PreToolUse", "metadata": {"source": "tool_result"}})
+    assert is_call({"type": "tool_result", "agent_event": "PreToolUse", "metadata": {"source": "tool_call"}})
+    assert is_call({"type": "shell", "command": "ls"})  # an SDK that names no event
+
+
+def test_a_session_with_only_prompts_is_reported_with_zero(monkeypatch):
+    from prismor.runtime.enterprise import heartbeat
+    _enroll()
+    sent = []
+    monkeypatch.setattr("prismor.runtime.sinks.upload_telemetry", lambda recs, **kw: sent.extend(r for r in recs if r.get("type") == "agent_activity"))
+    heartbeat.record_call(agent="claude", session_id="chat", calls=0)
+    heartbeat.record_call(agent="claude", session_id="work", calls=0)
+    heartbeat.record_call(agent="claude", session_id="work")
+    heartbeat.maybe_flush(force=True)
+    assert {r["session_id"]: r["count"] for r in sent} == {"chat": 0, "work": 1}
+
+
 def test_per_instance_keying(monkeypatch):
     """Two named agents + one unnamed on the same framework → three records."""
     from prismor.runtime.enterprise import heartbeat

@@ -78,3 +78,24 @@ def test_enrolled_developer_machine_uploads_nothing(tmp_path):
             assert hits == [], f"the test run uploaded to the enrolled control plane: {hits}"
     finally:
         server.shutdown()
+
+
+def test_test_code_on_the_real_home_uploads_nothing(tmp_path, monkeypatch):
+    """A test helper run outside pytest's conftest (a script, ``python
+    tests/test_x.py``) sees the developer's real home: it must not upload."""
+    import pwd
+    from types import SimpleNamespace
+    from prismor.runtime import sinks
+    from prismor.runtime.enterprise import identity
+
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path / ".prismor"))
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(tmp_path)))
+    loaded = []
+    monkeypatch.setattr(identity, "load_identity", lambda: loaded.append(1))
+    sinks.upload_telemetry([{"event_id": "probe"}])
+    assert loaded == []  # returned before reading the identity
+
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(tmp_path / "other")))
+    monkeypatch.setattr(identity, "keyless_identity", lambda: None)
+    sinks.upload_telemetry([{"event_id": "probe"}])
+    assert loaded == [1]

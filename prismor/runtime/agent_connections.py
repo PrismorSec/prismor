@@ -373,6 +373,8 @@ def _arg(meta: Dict[str, Any], key: str) -> Any:
 def agent_message(event: Dict[str, Any], policy: ConnectionPolicy) -> Optional[Dict[str, str]]:
     """``{from, to, channel}`` when this event hands work to another agent, else None."""
     meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    if meta.get("swarm_post"):  # one agent's own /swarm workers talking, like a subagent launch
+        return None
     src = str(meta.get("from_agent") or meta.get("agent_name") or event.get("agent") or "")
     tool = str(meta.get("tool_name") or "")
     to, channel = None, "handoff"

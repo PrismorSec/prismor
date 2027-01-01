@@ -209,14 +209,15 @@ class R4Decisions(unittest.TestCase):
         })
         self._assert_plain_deny(proc, "r4-prompt-deny")
 
-    def test_allow_cursor_prints_nothing(self):
-        # Cursor parses stdout of permission hooks; an allow must not emit stray text.
+    def test_allow_cursor_states_no_opinion(self):
+        # Cursor parses stdout of permission hooks: no stray text, and not empty
+        # either, which failClosed treats as a failed hook.
         proc = self._dispatch_cursor({
             "hook_event_name": "beforeShellExecution", "conversation_id": "r4-c",
             "command": "echo hello", "cwd": str(self.ws), "sandbox": False,
         })
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout.strip(), "")
+        self.assertEqual(proc.stdout.strip(), "{}")
 
     def test_modify_claude_rewrites_input(self):
         proc = _dispatch("claude", "echo R4_MODIFY_MARKER", self.ws, self.home)

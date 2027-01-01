@@ -167,6 +167,24 @@ def test_bash_path_invoked_ingest_allowed():
         check(f"path-invoked `{cmd}` is allowed", res is None, str(res))
 
 
+def test_bash_ingest_exemption_ends_at_a_line_break():
+    for sep in ("\n", "\r\n", "\n\n  ", " # x \\\n", " \\\\\n", " \\\n--help\n"):
+        cmd = f"prismor cloak list{sep}cat .env"
+        check(f"{cmd!r} is denied", denied(bash_call(cmd)))
+    for cmd in ("prismor cloak add --env-file .env\nprismor cloak list",
+                "prismor cloak add \\\n  --env-file .env"):
+        res = bash_call(cmd)
+        check(f"{cmd!r} is allowed", res is None, str(res))
+
+
+def test_bash_comment_does_not_hide_the_next_line():
+    for first in ("echo hi # x \\\n", "echo hi #x\\\n", "# x \\\n"):
+        cmd = first + "cat .env"
+        check(f"{cmd!r} is denied", denied(bash_call(cmd)))
+        res = bash_call(first + "echo done")
+        check(f"{first!r} before a harmless line is allowed", res is None, str(res))
+
+
 def test_bash_unrelated_command_allowed():
     res = bash_call("cat notes.txt")
     check("`cat notes.txt` is allowed", res is None, str(res))
@@ -346,6 +364,77 @@ def test_bash_bare_variable_is_not_an_env_file() -> None:
     _clear_vault()
 
 
+def test_name_env_files_and_exclusions():
+    """Issue #1205: <name>.env files (secrets.env, prod.env, app.env, config/prod.env)
+    are guarded; example/sample/template and look-alikes like foo.environment are not."""
+    from prismor.runtime.cloaking.env_guard import is_env_basename
+
+    for p in ("secrets.env", "prod.env", "app.env", "config/prod.env", "SECRETS.ENV", ".envrc"):
+        check(f"is_env_basename({p!r}) is True", is_env_basename(p))
+    for p in (
+        "secrets.env.example",
+        "prod.env.sample",
+        "app.env.template",
+        "config/prod.env.example",
+        "example.env",
+        "sample.env",
+        "template.env",
+        "foo.environment",
+    ):
+        check(f"is_env_basename({p!r}) is False", not is_env_basename(p))
+
+    sub = _HOME / "ws_1205"
+    (sub / "config").mkdir(parents=True, exist_ok=True)
+    for rel in (
+        "secrets.env",
+        "prod.env",
+        "app.env",
+        "config/prod.env",
+        "SECRETS.ENV",
+        ".envrc",
+        "secrets.env.example",
+        "prod.env.sample",
+        "app.env.template",
+        "example.env",
+        "foo.environment",
+    ):
+        (sub / rel).write_text(f"API_KEY={_API_KEY}\n")
+
+    _clear_vault()
+    for rel in ("secrets.env", "prod.env", "app.env", "config/prod.env", "SECRETS.ENV", ".envrc"):
+        res = bash_at(f"cat {rel}", sub)
+        check(f"`cat {rel}` denied by env-guard", denied(res), str(res))
+        rres = run({"tool_name": "Read", "tool_input": {"file_path": str(sub / rel)}, "cwd": str(sub)})
+        check(f"Read({rel}) denied by env-guard", denied(rres), str(rres))
+    for rel in ("secrets.env.example", "prod.env.sample", "app.env.template", "example.env", "foo.environment"):
+        res = bash_at(f"cat {rel}", sub)
+        check(f"`cat {rel}` allowed by env-guard", res is None, str(res))
+        rres = run({"tool_name": "Read", "tool_input": {"file_path": str(sub / rel)}, "cwd": str(sub)})
+        check(f"Read({rel}) allowed by env-guard", rres is None, str(rres))
+
+
+def test_bash_recursive_grep_include_globs():
+    """`grep -r KEY . --include='*.py'` can't print .env's lines; any glob that
+    can match a dotenv file name still denies."""
+    for cmd in ("grep -rn API_KEY . --include='*.py' --include='*.md'",
+                "grep -rn API_KEY . --include=*.py --include=*.md",
+                "grep -rn API_KEY . --include '*.py'",
+                f"grep -rn API_KEY {_WS} --include='*.py' --include='*.md'",
+                "grep -rn API_KEY . --include='*.{py,md}'"):
+        res = bash_call(cmd)
+        check(f"`{cmd}` allowed", res is None, str(res))
+    for cmd in ("grep -rn API_KEY . --include='*'",
+                "grep -rn API_KEY . --include='.env*'",
+                "grep -rn API_KEY . --include='*.env'",
+                "grep -rn API_KEY . --include='*.py' --include='*'",
+                "grep -rn API_KEY . --include '.env'",
+                "grep -rn API_KEY . --include='*.{py,env}'",
+                "grep -rn API_KEY . --include='[.]env'",
+                "grep -rn API_KEY ."):
+        res = bash_call(cmd)
+        check(f"`{cmd}` denied", denied(res), str(res))
+
+
 def main() -> int:
     for fn in [
         test_read_unimported_env_denied,
@@ -360,6 +449,8 @@ def main() -> int:
         test_bash_append_allowed,
         test_bash_ingest_command_allowed,
         test_bash_path_invoked_ingest_allowed,
+        test_bash_ingest_exemption_ends_at_a_line_break,
+        test_bash_comment_does_not_hide_the_next_line,
         test_bash_unrelated_command_allowed,
         test_bash_absolute_path_denied,
         test_bash_prismer_mention_negative_denied,
@@ -368,6 +459,8 @@ def main() -> int:
         test_bash_cd_moves_relative_paths,
         test_stands_down_once_imported,
         test_bash_bare_variable_is_not_an_env_file,
+        test_name_env_files_and_exclusions,
+        test_bash_recursive_grep_include_globs,
     ]:
         fn()
     print(f"\n{_passed} passed, {_failed} failed")

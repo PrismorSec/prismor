@@ -76,7 +76,8 @@ _HIDDEN_HOME = (".aws", ".azure", ".config/gcloud", ".kube", ".docker", ".netrc"
 # config, shell startup files) or change Prismor itself. Read-only even when
 # they sit inside a writable directory.
 # .git/config: core.hooksPath / core.fsmonitor move hook execution out of .git/hooks.
-_PROTECTED_ROOT = (".prismor", ".git/hooks", ".git/config", ".claude", ".codex", ".cursor", ".gemini",
+# .git/commondir: git then reads config and hooks from the dir it names.
+_PROTECTED_ROOT = (".prismor", ".git/hooks", ".git/config", ".git/commondir", ".claude", ".codex", ".cursor", ".gemini",
                    ".vscode", ".github/hooks", ".mcp.json")
 _PROTECTED_HOME = (".prismor", ".ssh", ".gnupg", ".claude", ".codex", ".cursor", ".gemini",
                    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile",
@@ -92,19 +93,24 @@ _DAEMON_SOCKETS = ("/var/run/docker.sock", "~/.docker/run/docker.sock",
 # Simple `prismor <cmd>` calls run unconfined (through this same install):
 # they read and write ~/.prismor, which the sandbox protects. `supplychain`
 # and `cloak run` start other programs, so they are not on this list.
-_EXEMPT_PRISMOR = frozenset({"status", "check", "query", "session", "doctor", "trail", "egress",
-                             "deps", "help", "version", "--version", "-V", "-h", "--help"})
+# A subcommand mapped to a set is exempt only with one of those verbs:
+# `trail export --out <path>` and `egress allow` write wherever they are told,
+# so they run in the sandbox like any other command.
+_EXEMPT_PRISMOR = {"status": None, "check": None, "query": None, "session": None, "doctor": None,
+                   "deps": None, "help": None, "version": None, "--version": None, "-V": None,
+                   "-h": None, "--help": None,
+                   "trail": frozenset({"verify", "show", "checkpoint"}),
+                   "egress": frozenset({"show", "report", "test"})}
 _PURE_CD = re.compile(r"\s*cd(?:\s+[^\s;&|<>`$(){}\\'\"*?]+)?\s*")
 _SHELLS = ("bash", "zsh", "sh", "dash", "ksh")
-_RUNNER_MODULE = "prismor.runtime.immunity_cli"
+# Started by path with -I, never -m: both the runner and the exempt commands start
+# in the project, and -m would import a project file named `prismor` or `json`
+# before anything is confined.
+_RUNNER = [sys.executable, "-I", str(Path(__file__).resolve().with_name("immunity_cli.py"))]
 _DELIM_RE = r"__PRISMOR_SANDBOX_[0-9a-f]{8}__"
 
 
 # ── config ─────────────────────────────────────────────────────────────────
-
-def ring_names() -> List[str]:
-    return sorted(_RING_PRESETS, key=int)
-
 
 def ring_label(ring: Optional[str]) -> Optional[str]:
     return _RING_LABELS.get(str(ring)) if ring is not None else None
@@ -144,7 +150,7 @@ def outer_trusted(config: Dict[str, Any]) -> bool:
 
 
 def supported() -> bool:
-    """macOS (Seatbelt) and Linux (bubblewrap): elsewhere the hook does not rewrite at all."""
+    """macOS (Seatbelt) and Linux (bubblewrap, else Landlock): elsewhere the hook does not rewrite at all."""
     return sys.platform == "darwin" or sys.platform.startswith("linux")
 
 
@@ -160,6 +166,7 @@ class Profile:
     network: str                 # none | proxy | open
     direct_ports: Tuple[int, ...]
     parents: Tuple[str, ...] = ()  # dirs above a protected path: no rename or rmdir
+    workspace: str = ""            # its own .env files stay readable; others are hidden
 
 
 def _real(path: Any) -> str:
@@ -206,7 +213,8 @@ def build_profile(config: Dict[str, Any], root: Path, *, home: Optional[Path] = 
     return Profile(writable=_uniq(writable), protected=_uniq(protected), hidden=_uniq(hidden),
                    sockets=_uniq(sockets), network=cfg["network"],
                    direct_ports=tuple(cfg["direct_ports"]),
-                   parents=_uniq(_real(d) for d in _parents(root_s, rels)))
+                   parents=_uniq(_real(d) for d in _parents(root_s, rels)),
+                   workspace=root_s)
 
 
 def _protected_rels(root_s: str) -> List[str]:
@@ -232,6 +240,11 @@ def seatbelt_profile(p: Profile) -> str:
         out.append("(deny file-write-unlink" + "".join(f" (literal {_sb(x)})" for x in p.parents) + ")")
     if p.hidden:
         out.append("(deny file-read* file-write*" + "".join(f" (subpath {_sb(h)})" for h in p.hidden) + ")")
+    if p.workspace:
+        # Another project's `.env`: its secrets are not this task's. The
+        # workspace's own stay readable (the app under development needs them).
+        out.append('(deny file-read* (require-all (regex #"/\\.env(\\.[^/]*)?$")'
+                   f" (require-not (subpath {_sb(p.workspace)}))))")
     if p.network != "open":
         out.append("(deny network*)")
     if p.network == "proxy":
@@ -243,6 +256,39 @@ def seatbelt_profile(p: Profile) -> str:
         out.append("(deny network-outbound"
                    + "".join(f" (remote unix-socket (path-literal {_sb(s)}))" for s in p.sockets) + ")")
     return "\n".join(out) + "\n"
+
+
+_DOTENV = re.compile(r"\.env(?:\.(?!example$|sample$|template$|dist$)[^/]+)?$")
+_DOTENV_SKIP = frozenset({"node_modules", "Library", "snap", "go", "venv", "vendor"})
+
+
+def dotenv_outside(root: str, home: Optional[Path] = None, depth: int = 3,
+                   cap: int = 256) -> List[str]:
+    """`.env` files under $HOME (to ``depth`` levels) that are not in ``root``.
+
+    Linux engines cannot match a name pattern, so the files are listed up front.
+    ponytail: depth 3 and ``cap`` files keep this cheap per command; a deeper
+    `.env` stays readable there (Seatbelt's regex has no such limit).
+    """
+    out: List[str] = []
+    root_s = root.rstrip("/") + "/"
+
+    def walk(d: str, level: int) -> None:
+        try:
+            ents = list(os.scandir(d))
+        except OSError:
+            return
+        for e in ents:
+            if len(out) >= cap or (e.path + "/").startswith(root_s):
+                continue
+            if e.is_file(follow_symlinks=False) and _DOTENV.match(e.name):
+                out.append(e.path)
+            elif (level < depth and e.is_dir(follow_symlinks=False)
+                  and not e.name.startswith(".") and e.name not in _DOTENV_SKIP):
+                walk(e.path, level + 1)
+
+    walk(_real(home or Path.home()), 1)
+    return out
 
 
 # ── engine ─────────────────────────────────────────────────────────────────
@@ -259,7 +305,7 @@ def backend_status() -> Dict[str, Any]:
     if sys.platform != "darwin":
         from prismor.runtime import sandbox_native
         st = sandbox_native.status()
-        return {"available": bool(st.get("ready")), "engine": "bubblewrap",
+        return {"available": bool(st.get("ready")), "engine": st.get("engine") or "bubblewrap",
                 "path": st.get("path"), "error": st.get("error")}
     if not os.path.exists(_SANDBOX_EXEC):
         return {"available": False, "engine": "seatbelt", "error": "sandbox-exec not found"}
@@ -348,7 +394,14 @@ def is_exempt(command: str) -> bool:
         return False
     if any(w and all(c in "();<>|&" for c in w) for w in words):
         return False
-    return bool(words) and words[0] == "prismor" and (len(words) == 1 or words[1] in _EXEMPT_PRISMOR)
+    if not words or words[0] != "prismor":
+        return False
+    if len(words) == 1:
+        return True
+    if words[1] not in _EXEMPT_PRISMOR:
+        return False
+    verbs = _EXEMPT_PRISMOR[words[1]]
+    return verbs is None or len(words) == 2 or words[2] in verbs
 
 
 # ── run ────────────────────────────────────────────────────────────────────
@@ -397,7 +450,7 @@ def _windows_bash() -> Optional[str]:
 
 def _exec_unconfined(command: str) -> int:
     if is_exempt(command):
-        argv: Optional[List[str]] = [sys.executable, "-m", _RUNNER_MODULE] + shlex.split(command)[1:]
+        argv: Optional[List[str]] = _RUNNER + shlex.split(command)[1:]
     elif sys.platform == "win32":
         bash = _windows_bash()
         argv = [bash, "-c", command] if bash else None
@@ -473,7 +526,7 @@ def run(command: str, *, root: Path, config: Dict[str, Any], engine: Any = None,
     proxy = None
     if profile.network == "proxy":
         from prismor.runtime.sandbox_proxy import EgressProxy
-        proxy = EgressProxy.for_engine(engine, log=_note)
+        proxy = EgressProxy.for_engine(engine, log=_note, mode=effective_config(config)["mode"])
         env.update(proxy.env())
     try:
         child = subprocess.Popen(argv, env=env, pass_fds=(fd,))
@@ -521,9 +574,11 @@ def _run_bwrap(command: str, root: Path, config: Dict[str, Any], engine: Any = N
               "allow_write": [_at(p) for p in cfg["writable"]],
               # daemon sockets: a bind of /dev/null over one stops connect()
               "deny_read": ([_real(Path.home() / p) for p in _HIDDEN_HOME] + [_secrets_dir()]
-                            + [_real(s) for s in _DAEMON_SOCKETS] + [_at(p) for p in cfg["hide"]])}
+                            + [_real(s) for s in _DAEMON_SOCKETS] + [_at(p) for p in cfg["hide"]]
+                            + dotenv_outside(root_s))}
     return sandbox_native.run(command, workspace=root, cfg=native,
-                              egress=egress_decider(engine, _note) if engine is not None else None)
+                              egress=(egress_decider(engine, _note, cfg["mode"])
+                                      if engine is not None else None))
 
 
 # ── denials ────────────────────────────────────────────────────────────────
@@ -537,19 +592,67 @@ _NET_DENIAL = re.compile(r"\[prismor\] sandbox:? blocked (?:connection to )?\S+?
 _FS_DENIAL = re.compile(
     r": Operation not permitted\s*$|EPERM: operation not permitted|"
     r"operation not permitted: \S|\[Errno 1\] Operation not permitted|Read-only file system\s*$")
+# bubblewrap hides a file behind /dev/null and a directory behind an empty one,
+# so a hidden path fails with everyday errors. They count only when the line
+# names a hidden path that does exist out here, where this hook runs.
+_HIDDEN_DENIAL = re.compile(r"permission denied|no such file or directory|connection refused", re.I)
+_PATH_SPLIT = re.compile(r"[\s'\"`:,;()<>\[\]]+")
+# A failed name lookup, as curl, git, wget, Python, Go, Node and ssh print it.
+_DNS_DENIAL = re.compile(
+    r"could not resolve (?:host|proxy)|unable to resolve host address|temporary failure in name resolution|"
+    r"name or service not known|nodename nor servname provided|getaddrinfo (?:EAI_AGAIN|ENOTFOUND) \S|"
+    r"network is unreachable", re.I)
 
 
-def denials(output: str) -> List[Tuple[str, str]]:
+def _hidden_paths(config: Dict[str, Any], root: Path) -> Tuple[str, ...]:
+    profile = build_profile(config, root)
+    hidden = profile.hidden + profile.sockets
+    if sys.platform != "darwin":
+        from prismor.runtime.sandbox_native import SECRET_PATHS
+        hidden += tuple(_real(p) for p in SECRET_PATHS)
+    return _uniq(hidden)
+
+
+def _names_hidden(line: str, hidden: Tuple[str, ...], cwd: str) -> bool:
+    for word in _PATH_SPLIT.split(line):
+        if not word:
+            continue
+        path = _real(os.path.join(cwd, os.path.expanduser(word)))
+        if any(path == h or path.startswith(h + os.sep) for h in hidden) and os.path.lexists(path):
+            return True
+    return False
+
+
+def _no_dns(network: str) -> bool:
+    """Whether a name lookup cannot work in this network mode: always in ``none``,
+    and on Linux in ``proxy`` too (its own network namespace)."""
+    return network == "none" or (network == "proxy" and sys.platform != "darwin")
+
+
+def denials(output: str, *, hidden: Tuple[str, ...] = (), cwd: str = "",
+            no_dns: bool = False) -> List[Tuple[str, str]]:
     """``(kind, line)`` for each distinct line of ``output`` that shows a refusal."""
     found: Dict[str, str] = {}
+    lookups = 50   # each one stats paths: a huge `find` error log must not slow the hook
     for line in output.splitlines():
-        kind = "network" if _NET_DENIAL.search(line) else "file" if _FS_DENIAL.search(line) else ""
+        if len(found) == 5:
+            break
+        if _NET_DENIAL.search(line) or (no_dns and _DNS_DENIAL.search(line)):
+            kind = "network"
+        elif _FS_DENIAL.search(line):
+            kind = "file"
+        elif hidden and lookups and _HIDDEN_DENIAL.search(line):
+            lookups -= 1
+            kind = "file" if _names_hidden(line[:1000], hidden, cwd) else ""
+        else:
+            kind = ""
         if kind:
             found.setdefault(line.strip()[:200], kind)
-    return [(kind, line) for line, kind in found.items()][:5]
+    return [(kind, line) for line, kind in found.items()]
 
 
-def denial_finding(event: Dict[str, Any], config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def denial_finding(event: Dict[str, Any], config: Dict[str, Any],
+                   workspace: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """A finding for a finished shell call the sandbox refused something to, else None."""
     cfg = effective_config(config)
     if (event.get("type") != "shell" or str(event.get("agent_event") or "").startswith("Pre")
@@ -557,7 +660,10 @@ def denial_finding(event: Dict[str, Any], config: Dict[str, Any]) -> Optional[Di
             or is_exempt(str(event.get("command") or ""))):
         return None
     texts = [str(event.get(k) or "") for k in ("response", "stdout", "stderr")]
-    hits = denials("\n".join(dict.fromkeys(texts)))
+    cwd = str((event.get("metadata") or {}).get("cwd") or workspace or "")
+    root = project_root({"cwd": cwd}, Path(cwd or "/"))
+    hits = denials("\n".join(dict.fromkeys(texts)), hidden=_hidden_paths(cfg, root), cwd=cwd,
+                   no_dns=_no_dns(cfg["network"]))
     if not hits:
         return None
     return {
@@ -575,9 +681,11 @@ def explain_denial(finding: Dict[str, Any]) -> str:
     why = []
     if "file" in title:
         why.append("Commands may write only the project, temp dirs and package caches (plus "
-                   "settings.sandbox.writable); git hooks, agent config and credential stores are locked.")
+                   "settings.sandbox.writable); git hooks, agent config and credential stores are locked, "
+                   "and a hidden credential file can look missing or unreadable.")
     if "network" in title:
-        why.append("Network goes through a proxy that allows only what settings.egress allows.")
+        why.append("Network, if this ring has any, goes through a proxy that allows only what "
+                   "settings.egress allows. Direct connections fail, and so can name lookups.")
     return ("Prismor sandbox: the refused access in the output above is most likely the OS sandbox, "
             "not a bug in the command or the machine. " + " ".join(why) + " Do not retry unchanged or work around it. "
             "If the access is needed, tell the user what was refused; only they can change the policy "
@@ -600,7 +708,7 @@ def project_root(payload: Dict[str, Any], fallback: Path) -> Path:
 
 def runner(root: Path) -> str:
     """The shell words that start ``prismor sandbox run`` for ``root``."""
-    return (f"{shlex.quote(sys.executable)} -m {_RUNNER_MODULE} sandbox "
+    return (f"{' '.join(map(shlex.quote, _RUNNER))} sandbox "
             f"--workspace {shlex.quote(str(root))} run")
 
 
@@ -618,7 +726,7 @@ def unwrap_command(command: str) -> str:
     Only this interpreter's runner is recognised: a look-alike that starts a
     different program comes back unchanged and is judged as written.
     """
-    head = f"{shlex.quote(sys.executable)} -m {_RUNNER_MODULE} sandbox --workspace "
+    head = f"{' '.join(map(shlex.quote, _RUNNER))} sandbox --workspace "
     if not command or not command.startswith(head):
         return command
     m = re.match(r"(?:'[^']*'|[^\s'])+ run 3<<'(" + _DELIM_RE + r")'\n(.*)\n\1\s*\Z",
@@ -757,14 +865,32 @@ def set_enabled(workspace: Path, enabled: bool) -> Path:
     return _policy_path(workspace)
 
 
+def claude_pin(workspace: Path) -> Optional[Tuple[str, Path]]:
+    """``(other workspace, settings file)`` when Claude Code sessions opened in
+    ``workspace`` use another folder's policy: PRISMOR_WORKSPACE in its settings.
+    """
+    for path in reversed(_settings_files(str(workspace))):   # the order Claude applies them
+        try:
+            pin = (json.loads(path.read_text(encoding="utf-8")).get("env") or {}).get("PRISMOR_WORKSPACE")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if pin:
+            return None if _real(pin) == _real(workspace) else (str(pin), path)
+    return None
+
+
 def status_report(config: Dict[str, Any], *, egress_enabled: bool = False) -> Dict[str, Any]:
     cfg = effective_config(config)
     engine = backend_status()
     nested = _inside_sandbox()
-    on = engine["available"] and not nested
+    # The hook confines commands only in enforce mode: never claim more.
+    if nested:
+        state = "not applied"
+    elif not enforcing(cfg):
+        state = "observe" if cfg["enabled"] else "off"
+    else:
+        state = "enforced" if engine["available"] else "unavailable"
     net = cfg["network"]
-    net_state = "open" if net == "open" else ("enforced" if on else "unavailable")
-    off = "not applied" if nested else "unavailable"
     return {
         "enabled": cfg["enabled"],
         "mode": cfg["mode"],
@@ -779,9 +905,9 @@ def status_report(config: Dict[str, Any], *, egress_enabled: bool = False) -> Di
         "nested": nested,
         "outer": "trust" if cfg.get("outer") == "trust" else "refuse",
         "controls": {
-            "files": "enforced" if on else off,
-            "credentials": "enforced" if on else off,
-            "network": off if nested else net_state,
+            "files": state,
+            "credentials": state,
+            "network": "open" if net == "open" and state == "enforced" else state,
         },
         "egress_allowlist": bool(egress_enabled),
         "legacy_keys": cfg["legacy_keys"],

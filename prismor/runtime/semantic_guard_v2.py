@@ -16,6 +16,7 @@ clearly blocked content. The LLM subagent handles the uncertain zone
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -23,7 +24,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from pathlib import Path
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -281,6 +284,8 @@ def _judge_note(provider: str, why: str) -> None:
     """A judge that fell back to the heuristic score used to do so silently;
     say why (once per distinct error) and keep it for `prismor doctor`."""
     from prismor.runtime.semantic_guard import note_judge_error
+    if _PAUSED in why or (why.startswith("timed out") and float(judge_breaker().get("until") or 0) > time.time()):
+        return              # breaker open: keep the error that opened it
     note_judge_error(provider, why)
 
 
@@ -305,15 +310,7 @@ def _parse_verdict(stdout: str, t0: int) -> Optional[SemanticRisk]:
     # replaced a heuristic block with an allow.
     if not isinstance(data, dict) or "risk_score" not in data:
         return None
-    return SemanticRisk(
-        risk_score=float(data["risk_score"]),
-        category=str(data.get("category", "unknown")),
-        reason=str(data.get("reason", "")),
-        recommended_action=str(data.get("recommended_action", "allow")),
-        signals=[],
-        mode="local_llm",
-        latency_ms=(time.perf_counter_ns() - t0) / 1e6,
-    )
+    return _verdict_from_data(data, t0)
 
 
 # The ceiling for one CLI verdict where nothing tighter applies (`prismor
@@ -324,14 +321,78 @@ def _parse_verdict(stdout: str, t0: int) -> Optional[SemanticRisk]:
 CLI_TIMEOUT = 20.0
 
 
+# A CLI judge that keeps timing out stalls every escalated tool call for the full
+# hook budget and gets the call killed by the agent's own hook timeout. After
+# BREAKER_FAILS timeouts in a row the CLI is skipped for BREAKER_COOLDOWN seconds
+# and the heuristics decide. State is a file: each hook is its own process.
+BREAKER_FAILS = 2
+BREAKER_COOLDOWN = 600.0
+_PAUSED = "judge paused"
+
+
+def _breaker_path() -> Path:
+    home = Path(os.environ.get("PRISMOR_HOME") or Path.home() / ".prismor").expanduser()
+    return home / "cache" / "judge-breaker.json"
+
+
+def judge_breaker() -> Dict[str, Any]:
+    """``{"fails": n, "until": epoch}``; ``until`` is in the future while the CLI judge is paused."""
+    try:
+        return json.loads(_breaker_path().read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _breaker_record(ok: bool) -> None:
+    state = judge_breaker()
+    if ok and not state:
+        return
+    fails = 0 if ok else int(state.get("fails") or 0) + 1
+    until = time.time() + BREAKER_COOLDOWN if fails >= BREAKER_FAILS else 0
+    try:
+        path = _breaker_path()
+        if ok:
+            path.unlink(missing_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"fails": fails, "until": until}), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _cli_timeout(cli: str, timeout: Optional[float]) -> float:
     """The CLI's timeout under the judge deadline; TimeoutExpired (nothing spawned) when none is left."""
+    if float(judge_breaker().get("until") or 0) > time.time():
+        raise subprocess.TimeoutExpired(_PAUSED, 0)
     try:
         return _bounded(CLI_TIMEOUT if timeout is None else timeout)
     except TimeoutError:
         raise subprocess.TimeoutExpired(cli, 0)
 
 
+# Set by a caller that judges on many threads at once (PolicyEngine.judge_ahead):
+# a CLI judge is a whole process per text, so those run one at a time. Only the
+# process waits; a cached or clear-cut text does not.
+ONE_CLI: ContextVar[bool] = ContextVar("prismor_one_cli_judge", default=False)
+_CLI_SLOT = threading.Lock()
+
+
+def _one_cli(run):
+    @functools.wraps(run)
+    def wrapped(prompt: str, cli: str, model: str, timeout: Optional[float] = None):
+        if not ONE_CLI.get():
+            return run(prompt, cli, model, timeout)
+        left = judge_time_left()
+        if not _CLI_SLOT.acquire(timeout=-1 if left is None else left):
+            raise subprocess.TimeoutExpired(cli, left or 0)
+        try:
+            return run(prompt, cli, model, timeout)
+        finally:
+            _CLI_SLOT.release()
+    return wrapped
+
+
+@_one_cli
 def _claude_stdout(prompt: str, cli: str, model: str, timeout: Optional[float] = None) -> Tuple[str, Optional[int]]:
     """Run the Claude Code CLI once, isolated from the workspace, and return what it printed.
 
@@ -362,11 +423,14 @@ def _claude_stdout(prompt: str, cli: str, model: str, timeout: Optional[float] =
         stdout, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_group(proc)
+        _breaker_record(False)
         raise
+    _breaker_record(True)
     # getattr: a caller may hand in a stand-in process object.
     return stdout or "", getattr(proc, "returncode", None)
 
 
+@_one_cli
 def _codex_stdout(prompt: str, cli: str, model: str, timeout: Optional[float] = None) -> Tuple[str, Optional[int]]:
     """Run the Codex CLI once on the host's ChatGPT login and return its final message.
 
@@ -393,7 +457,9 @@ def _codex_stdout(prompt: str, cli: str, model: str, timeout: Optional[float] = 
             proc.communicate(_judge_context() + "\n\n" + prompt, timeout=timeout)
         except subprocess.TimeoutExpired:
             _kill_group(proc)
+            _breaker_record(False)
             raise
+        _breaker_record(True)
         with open(out.name, encoding="utf-8") as fh:
             return fh.read(), proc.returncode
     finally:
@@ -645,9 +711,11 @@ def _llm_analyze(
 # Only CLI verdicts are stored: the API path is ~0.4s and in-process callables
 # (register_llm) are the caller's business.
 _CACHE_MAX = 2000
+_CACHE_LOCK = threading.Lock()
 
 
 _WINDOW = 3000   # one judge call's worth of text, matching the prompt's own cap
+_OVERLAP = 200   # so a sentence on a boundary is whole in one of the two windows
 
 
 def _windows(text: str, limit: int) -> List[str]:
@@ -662,7 +730,7 @@ def _windows(text: str, limit: int) -> List[str]:
     """
     if len(text) <= _WINDOW:
         return [text]
-    return [text[i:i + _WINDOW] for i in range(0, len(text), _WINDOW)][:limit]
+    return [text[i:i + _WINDOW] for i in range(0, len(text) - _OVERLAP, _WINDOW - _OVERLAP)][:limit]
 
 
 def _batch_prompt(windows: List[str], heuristic_score: float, signals: List[str]) -> str:
@@ -698,8 +766,9 @@ def _json_values(raw: str):
 
 
 def _verdict_from_data(data: dict, t0: int) -> SemanticRisk:
+    from prismor.runtime.semantic_guard import verdict_score
     return SemanticRisk(
-        risk_score=float(data.get("risk_score", 0.0)),
+        risk_score=verdict_score(data),
         category=str(data.get("category", "unknown")),
         reason=str(data.get("reason", "")),
         recommended_action=str(data.get("recommended_action", "allow")),
@@ -710,42 +779,51 @@ def _verdict_from_data(data: dict, t0: int) -> SemanticRisk:
 def _parse_verdicts(raw: str, count: int, t0: int) -> List[SemanticRisk]:
     """Every verdict object in a batched reply, in order.
 
-    Fewer than asked for is reported by the caller and discarded: a missing
-    object cannot be assigned to a later window without shifting the rest.
+    Any other number than asked for is reported by the caller and discarded: a
+    missing or extra object would shift the verdicts after it. An array of
+    exactly the right length wins over whatever surrounds it.
     """
     out: List[SemanticRisk] = []
     for data in _json_values(raw or ""):
-        items = data if isinstance(data, list) else [data]
-        for item in items:
-            if not isinstance(item, dict) or "risk_score" not in item:
-                continue
-            out.append(_verdict_from_data(item, t0))
-            if len(out) >= count:
-                return out
+        found: List[SemanticRisk] = []
+        for item in data if isinstance(data, list) else [data]:
+            if isinstance(item, dict) and "risk_score" in item:
+                try:
+                    found.append(_verdict_from_data(item, t0))
+                except (TypeError, ValueError):
+                    continue
+        if isinstance(data, list) and len(found) == len(data) == count:
+            return found
+        out += found
     return out
 
 
-def _batch_analyze(windows: List[str], heuristic_score: float, signals: List[str],
-                   cli: str, model: str, provider: str) -> List[SemanticRisk]:
+def _batch_analyze_ex(windows: List[str], heuristic_score: float, signals: List[str],
+                      cli: str, model: str, provider: str) -> Tuple[List[SemanticRisk], bool]:
     """Judge every window of a long text in ONE CLI call.
 
-    A CLI judge pays for the process, not the tokens: measured on one host, six texts cost
-    33.4s each one at a time and 7.3s each in a single call (Codex: 7.1s against 2.3s). A text
-    long enough to need windows would otherwise pay that start-up once per window. Returns []
-    on any failure, and the caller falls back to judging window by window.
+    Returns ``(verdicts, timed_out)``. A CLI judge pays for the process, not the
+    tokens: measured on one host, six texts cost 33.4s each one at a time and
+    7.3s each in a single call (Codex: 7.1s against 2.3s). On an incomplete
+    reply, ``timed_out`` is False and the caller may fall back to judging window
+    by window; on a timeout, ``timed_out`` is True so the caller skips further
+    CLI spawns instead of stacking another 20s timeout per window.
     """
     t0 = time.perf_counter_ns()
     prompt = _batch_prompt(windows, heuristic_score, signals)
     try:
         raw, rc = (_codex_stdout(prompt, cli, model) if provider == "codex"
                    else _claude_stdout(prompt, cli, model))
+    except subprocess.TimeoutExpired as exc:
+        _judge_note(provider, f"batch failed: {exc!r}")
+        return [], True
     except Exception as exc:
         _judge_note(provider, f"batch failed: {exc!r}")
-        return []
+        return [], False
     verdicts = _parse_verdicts(raw, len(windows), t0)
-    if len(verdicts) < len(windows):
+    if len(verdicts) != len(windows):
         _judge_note(provider, f"batch returned {len(verdicts)} of {len(windows)} verdicts (rc={rc})")
-    return verdicts
+    return verdicts, False
 
 
 def _cache_path() -> Optional[str]:
@@ -772,20 +850,24 @@ def _cache_store(cache: Dict[str, Dict], key: str, risk: SemanticRisk) -> None:
     path = _cache_path()
     if not path:
         return
-    cache[key] = {"risk_score": risk.risk_score, "category": risk.category,
-                  "reason": risk.reason, "recommended_action": risk.recommended_action,
-                  "mode": risk.mode}
-    if len(cache) > _CACHE_MAX:  # ponytail: drop oldest half; an LRU if this ever matters
-        for k in list(cache)[: len(cache) // 2]:
-            cache.pop(k, None)
-    try:
-        tmp = f"{path}.{os.getpid()}.tmp"
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(cache, fh)
-        os.replace(tmp, path)
-    except Exception:
-        pass
+    entry = cache[key] = {"risk_score": risk.risk_score, "category": risk.category,
+                          "reason": risk.reason, "recommended_action": risk.recommended_action,
+                          "mode": risk.mode}
+    # The proxy judges on several threads: add to what is on disk now, not to
+    # what this thread read before its judge call.
+    with _CACHE_LOCK:
+        cache = {**_cache_load(), key: entry}
+        if len(cache) > _CACHE_MAX:  # ponytail: drop oldest half; an LRU if this ever matters
+            for k in list(cache)[: len(cache) // 2]:
+                cache.pop(k, None)
+        try:
+            tmp = f"{path}.{os.getpid()}.tmp"
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(cache, fh)
+            os.replace(tmp, path)
+        except Exception:
+            pass
 
 
 @dataclass
@@ -844,7 +926,7 @@ class SemanticGuardV2:
             if is_enrolled():
                 provider = "prismor"
         self._low, self._high = low_threshold, high_threshold
-        # Every window of a text travels in one call now (see _batch_analyze), so a
+        # Every window of a text travels in one call now (see _batch_analyze_ex), so a
         # CLI judge no longer pays per window and gets the same budget as the rest.
         # The cap it used to have quietly hid anything past 6000 characters.
         self._max_windows = 8
@@ -920,10 +1002,10 @@ class SemanticGuardV2:
         # A CLI judge pays per process, so the windows the cache cannot answer
         # travel together. Nothing missing means no process at all.
         batched: Dict[int, SemanticRisk] = {}
+        batch_timed_out = False
         # Out of time (a spent hook deadline, or backlog replayed under
         # judge_deadline(0)): cached verdicts still answer, nothing is called.
-        no_time = judge_time_left() == 0
-        if no_time:
+        if judge_time_left() == 0:
             pass
         elif self._provider == "typesafe":
             # One request for every uncached window, one question pair each.
@@ -936,13 +1018,18 @@ class SemanticGuardV2:
         elif self._provider in ("claude", "codex"):
             missing = [i for i, k in enumerate(keys) if k not in cache]
             if len(missing) > 1:
-                answered = _batch_analyze([wins[i] for i in missing], effective_score, h.signals,
-                                          cli=self._cli, model=self._model, provider=self._provider)
+                answered, batch_timed_out = _batch_analyze_ex(
+                    [wins[i] for i in missing], effective_score, h.signals,
+                    cli=self._cli, model=self._model, provider=self._provider,
+                )
                 # A short reply is not a prefix: a dropped object shifts every
                 # later verdict onto an earlier window, and that verdict is
                 # then cached under the wrong payload.
                 if len(answered) == len(missing):
                     batched = {missing[j]: v for j, v in enumerate(answered)}
+        # A judge may clear the text only if it read all of it.
+        read_all = wins[-1] == text[-len(wins[-1]):] and (
+            len(text) <= _WINDOW + (len(wins) - 1) * (_WINDOW - _OVERLAP))
         for index, window in enumerate(wins):
             key = keys[index]
             hit = cache.get(key)
@@ -951,15 +1038,19 @@ class SemanticGuardV2:
                                        str(hit["recommended_action"]), signals=[], mode=str(hit["mode"]))
             elif index in batched:
                 verdict = batched[index]
-            elif no_time:
+            elif judge_time_left() == 0:
                 verdict = _heuristic_analyze(window)
                 verdict.reason = "[LLM skipped] no time left for the judge; " + verdict.reason
+            elif batch_timed_out:
+                verdict = _heuristic_analyze(window)
+                verdict.reason = "[LLM fallback] batch timed out; " + verdict.reason
             else:
                 verdict = _llm_analyze(
                     window, effective_score, h.signals,
                     cli=self._cli, model=self._model, allow_cli=self._allow_cli,
                     provider=self._provider,
                 )
+            read_all = read_all and verdict.mode in ("local_llm", "api")
             # CLI verdicts cost a process spawn, hosted ones a metered call, so
             # anything a judge just answered is kept -- batched replies included.
             if not hit and (verdict.mode == "local_llm"
@@ -976,7 +1067,7 @@ class SemanticGuardV2:
         # half-saw, and it can clear a benign sentence that tripped an
         # authority-claim signal. A judge that failed (timeout, no login,
         # unparseable reply) leaves the heuristic verdict untouched.
-        judged = llm.mode in ("local_llm", "api")
+        judged = llm.mode in ("local_llm", "api") and (read_all or llm.risk_score >= h.risk_score)
         if judged:
             cleared = llm.risk_score < h.risk_score
             final = SemanticRisk(

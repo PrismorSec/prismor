@@ -20,7 +20,6 @@ from prismor.runtime.inventory.schema import (
 )
 
 SURFACE = "endpoint.extensions"
-REQUIRES = {"os": ["windows", "darwin", "linux"], "auth": None, "extras": []}
 
 # (relative directory, editor id, path verified against a vendor doc)
 _EDITORS = (

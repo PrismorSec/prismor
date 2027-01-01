@@ -16,18 +16,19 @@ map:
   # ── Prompt injection ────────────────────────────────────────────────
   prompt-injection:
     - owasp-llm-top10:LLM01
-    - owasp-agentic-t10:ASI06
+    - owasp-agentic-t10:ASI01
     - nist-ai-rmf:MEASURE-2.6
     - iso-42001:6.1
   prompt-injection-hidden:
     - owasp-llm-top10:LLM01
-    - owasp-agentic-t10:ASI06
+    - owasp-agentic-t10:ASI01
   memory-embedded-directive:
     - owasp-llm-top10:LLM01
+    - owasp-agentic-t10:ASI01
     - owasp-agentic-t10:ASI06
   model-manipulation:
     - owasp-llm-top10:LLM05
-    - owasp-agentic-t10:ASI06
+    - owasp-agentic-t10:ASI01
     - iso-42001:6.1
 
   # ── Sensitive information disclosure ────────────────────────────────

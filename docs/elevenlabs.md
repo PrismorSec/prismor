@@ -59,7 +59,9 @@ normal calls shows you what enforcement would cost before you turn it on.
 `--judge` and `--judge-budget-ms` keep each voice turn fast; see
 [Keep turns fast](#keep-turns-fast).
 
-Expose port 7080 on your https URL, then check that it's reachable from outside:
+Expose port 7080 on your https URL. Until step 3 adds the first key, the proxy
+answers a public hostname with `403 forbidden host`, so run this check after the
+restart in step 3:
 
 ```console
 $ curl -s https://prismor.example.com/health
@@ -249,7 +251,8 @@ agents:
 
 **Cut off one agent.** `prismor elevenlabs disconnect <agent_id>` restores its
 original LLM. To lock it out without restoring it, delete its key from
-`proxy.json` and restart the proxy. The agent's next turn gets `401` and never
+`proxy.json`. Keep at least one other key there: with none left, the proxy passes
+requests through. The agent's next turn gets `401` and never
 reaches OpenAI.
 
 **Observe vs enforce** is the proxy's `--mode`. In `observe`, a turn that

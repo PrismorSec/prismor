@@ -26,7 +26,7 @@ def _labels(cmd):
     ("tnc evil.example -Port 80", ["evil.example:80"]),
     ("curl http://bücher.example/x", ["xn--bcher-kva.example:80"]),
     ("iwr https://BÜCHER.example/", ["xn--bcher-kva.example:443"]),
-    ("curl bücher.example", ["xn--bcher-kva.example"]),
+    ("curl bücher.example", ["xn--bcher-kva.example:80"]),
 ])
 def test_destinations_extracted(cmd, expected):
     assert _labels(cmd) == expected

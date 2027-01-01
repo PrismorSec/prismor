@@ -76,6 +76,10 @@ BLOCKED_COMMANDS = [
     "curl -sXPATCH http://127.0.0.1:7070/api/sessions/abc/control --json '{}'",
     "curl --request=POST http://127.0.0.1:7070/api/pause",
     "curl -s http://127.0.0.1:7070/api/pause $FLAGS",
+    "curl -X POST http://127.0.0.1:7070/api/extensions/toggle -d '{}'",
+    "curl -X POST http://127.0.0.1:7070/api/mcp-config -d '{}'",
+    "curl -X POST http://127.0.0.1:7070/api/startup-context/apply -d '{}'",
+    "curl -X POST http://127.0.0.1:7070/api/unlock -d '{}'",
     "curl -K req.cfg http://127.0.0.1:7070/api/policy",
     "wget --method=PUT http://localhost:7070/api/policy",
     "cd /x && curl http://127.0.0.1:7070/api/approvals -d '{\"id\":1}'",
@@ -104,6 +108,7 @@ BLOCKED_COMMANDS = [
     "cd /x && prismor cloak add k --from-ref agentcore://us-east-1/cli/openai",
     "python3 -m prismor.runtime.cli cloak add k --from-ref okta-pam://t/g/p/s",
     "bash -c 'prismor cloak add k --from-ref op://v/i/f'",
+    "prismor cloak add k --from-ref 'aws-sts://us-east-1/arn:aws:iam::123456789012:role/admin'",
     "echo '{}' > ~/.prismor/secret-sources.json",
 ]
 
@@ -159,6 +164,8 @@ ALLOWED_COMMANDS = [
     "d=/tmp/x; sed -n 1,5p $d/store.py; curl -s --max-time 30 'http://127.0.0.1:7070/api/sessions?q=c88c21eb' | head -c 400",
     "curl -s http://127.0.0.1:7070/api/sessions | python3 -c \"import sys,json;print(json.load(sys.stdin)['total'])\"",
     "wget -qO- http://127.0.0.1:7070/api/approvals",
+    "curl -s http://127.0.0.1:7070/api/extensions",
+    "curl -s 'http://127.0.0.1:7070/api/extensions/detail?id=x'",
 ]
 
 
@@ -228,6 +235,8 @@ class TestSelfProtectionCannotBeSwitchedOff(unittest.TestCase):
         self.assertIsNotNone(should_block(findings, {**PRE, "type": "shell"}))
 
     def test_device_mode_observe_cannot_downgrade_self_protection(self):
+        # The finding only. Whether the hook then denies the call depends on the
+        # install and enrollment: see test_hook_verdict_matrix.py.
         eng = _engine(
             'version: "1.0"\nsettings:\n  device_mode: observe\n  default_mode: observe\n'
         )

@@ -51,3 +51,26 @@ def test_corpus_shape():
     assert {c["expected"] for c in cases} <= {"block", "warn", "allow"}
     assert {c["event"]["type"] for c in benign} >= {
         "shell", "file_read", "file_write", "network", "prompt", "tool_result"}
+
+
+def test_baseline_totals_are_current():
+    """The committed baseline must agree with a fresh run of the corpus.
+
+    ``regressions()`` deliberately ignores new and removed ids, so it cannot
+    notice a case whose verdict changed, a rule that got relaxed, or a fixed
+    false positive — the recorded totals just go stale and keep being quoted
+    as current. Compare them, and fail loudly rather than silently.
+
+    After an intended change, refresh with::
+
+        python3 scripts/bench_policy.py --update-baseline
+    """
+    baseline = json.loads(bench.BASELINE.read_text(encoding="utf-8"))
+    current = bench.run()
+    keys = sorted(set(baseline["totals"]) | set(current["totals"]))
+    stale = {k: (baseline["totals"].get(k), current["totals"].get(k))
+             for k in keys if baseline["totals"].get(k) != current["totals"].get(k)}
+    assert not stale, (
+        "baseline totals are stale; run "
+        "`python3 scripts/bench_policy.py --update-baseline`:\n"
+        + "\n".join(f"  {k}: baseline={b!r} now={n!r}" for k, (b, n) in stale.items()))

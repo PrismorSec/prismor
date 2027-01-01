@@ -87,6 +87,9 @@ def _why_not_migratable(path: Path) -> Optional[str]:
     """
     if path.suffix.lower() == ".toml":
         return "a TOML config the gateway migration cannot rewrite; move it by hand"
+    from prismor.runtime.scanner import is_t3_settings
+    if is_t3_settings(path):
+        return "T3 Code's own settings, which can keep a server's keys elsewhere; change it in T3 Code"
     if not path.exists():
         return "the file no longer exists"
     try:

@@ -194,8 +194,8 @@ def test_same_action_same_verdict_across_surfaces(case_id, tool, tool_input,
 
 def _engine_is_sane(ws) -> bool:
     """Does a no-op command evaluate as allowed? False ⇒ leaked global state."""
-    control = contract.new_event(
-        etype="shell", value="true", agent="claude", session_id="conf-control")
+    control = {"session_id": "conf-control", "agent": "claude", "agent_event": "PreToolUse",
+               "type": "shell", contract.TYPE_FIELD["shell"]: "true", "metadata": {}}
     try:
         return _decide(control, ws, session="conf-control").allow
     except Exception:
@@ -315,10 +315,9 @@ def test_surface_registry_is_wellformed():
     for s in contract.SURFACES:
         assert s.kind in ("hook", "gateway", "adapter", "service")
         assert s.module and s.normalizer
-    # Only surfaces that carry the response can repair it; a pre-action hook
-    # structurally cannot, and claiming otherwise in the registry would put a
-    # capability in the docs that does not exist.
-    assert contract.surface("hook").can_redact is False
+    # Claude Code, OpenCode and Hermes let a hook replace a tool's result.
+    # test_claude_code_mode_gaps checks that the hook does it.
+    assert contract.surface("hook").can_redact is True
     assert contract.surface("mirror").can_redact is True
     # An in-process adapter holds the tool's return value, so it can repair one
     # (PrismorSec/prismor#309). The registry only gets to say so while the

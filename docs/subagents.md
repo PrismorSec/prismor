@@ -8,7 +8,8 @@ about it: a subagent's blocks go to the subagent, and a background subagent's
 work never shows in the main chat. From the release after 1.61.0 (#628),
 Prismor tells the person what happened inside each subagent.
 
-Codex (0.16x, `spawn_agent`) works the same way at the hook level: a
+Codex (`spawn_agent`, or `collaborationspawn_agent` from 0.163, whose charter is
+encrypted and so cannot be screened) works the same way at the hook level: a
 subagent's calls arrive under the parent's session with the subagent's own
 thread id in `agent_id`, and Codex sends `SubagentStop` with the subagent's
 last message. Prismor attributes those calls to the subagent and enforces the
@@ -19,16 +20,14 @@ same rules on them.
 - **Every rule that applies to the main agent applies inside a subagent.**
   Blocks are returned to the subagent with the usual reason, and the subagent
   reports them back to the main agent.
-- **A subagent can't ask for approval.** A rule whose action is `step_up`
-  (approval needed) would raise an approval dialog in the main chat for a call
-  the person never saw, and the whole session waits. Inside a subagent, a
-  step-up is refused instead, with this reason:
-
-  > Prismor: this needs the user's OK, and a subagent cannot ask for it. Stop
-  > and report back to the main agent, which should ask the user or run it in
-  > the main conversation.
-
-  The main agent can then ask in the open, and the person decides.
+- **A subagent can't show an approval prompt.** A rule whose action is `step_up`
+  (approval needed) would raise a dialog in the main chat for a call the person
+  never saw, and the whole session waits. Inside a subagent, a step-up is
+  refused instead. The refusal tells the subagent to report back, and carries a
+  `prismor approvals approve <id>` command. You can run it to allow that exact
+  call once, then have the agent retry, or run the call in the main
+  conversation. Set `PRISMOR_SUBAGENT_APPROVAL_WAIT=30` to hold the call open
+  for that many seconds (at most 45) while you decide.
 - **Driving the logged-in browser is a step-up.** The rule
   `browser-session-control` catches `connectOverCDP` / `connect_over_cdp`,
   `puppeteer.connect`, `chrome-remote-interface`, loopback `:92xx` debugging
@@ -50,7 +49,7 @@ anything set for the subagent itself, and it can only be narrower:
   stops its subagents too. A subagent's own `observe` override does not
   relax a parent that follows the global mode.
 - **A subagent can be held tighter.** Write a rule with
-  [`when: subagent.*`](attribute-conditions.md#keep-subagents-off-the-network),
+  [`when: subagent.*`](attribute-conditions.md#recipes),
   for example `subagent.type == 'researcher' and tool.name == 'fetch_url'`.
 - **A subagent can be limited in number, time and data.** Cap how many an
   agent launches, let a delegation expire, and screen what it is handed: see
@@ -110,6 +109,15 @@ their call count, blocked and warned counts, the files they changed, and the
 start of their own final report. "Show N calls" opens a subagent's calls. Work
 a subagent does after a later prompt stays with the turn that launched it.
 
+Above the list, a map draws who started whom, left to right and at any depth.
+Each line shows how many messages went each way. Click a line to read both
+sides of it, or an agent to read its messages; "Show only its calls" there
+narrows the list below to that agent. Other sessions this one exchanged
+messages with hang off the main agent on a dashed line.
+Hide the map from its header; the dashboard remembers that. Claude Code's own
+short helper runs are counted, not drawn. Codex encrypts the messages between
+its agents, so only its subagents' reports show, all under the main agent.
+
 The task name comes from the launch row for Claude Code (the `Agent` tool's
 description) and from the subagent's spawn path for Codex (`/root/fix_build`
 shows as "fix build"), read from its transcript at `SubagentStop`. The report
@@ -139,7 +147,7 @@ that predate `SubagentStop` ignore the entry; their other hooks keep running
 
 ## Limits
 
-- Coverage outside Claude Code and Codex comes from the SDK adapters above,
+- Coverage outside Claude Code, Codex and Antigravity comes from the SDK adapters above,
   and their values are caller-asserted, the same as `args`.
 - There is no limit on subagents' combined spend. [Limiting
   subagents](subagent-limits.md) covers launch caps, expiry and what a

@@ -654,7 +654,8 @@ def tags_lint(workspace: Path, file: Optional[str]) -> None:
             if not any(c.matches_tool(t) for t in known):
                 print(_c(f"warning: contract '{c.selector}' matches no tool seen on this "
                          "machine (recorded sessions, gateway listings)", _YELLOW))
-    for rule in compile_tool_tag_rules(tt):
+    compiled = compile_tool_tag_rules(tt)
+    for rule in compiled:
         if (rule.action == "block" and rule.ordered
                 and rule.all_tags == {UNTRUSTED, CRITICAL}):
             print(_c(f"warning: {rule.source} (effective action: block)\n"
@@ -662,6 +663,19 @@ def tags_lint(workspace: Path, file: Optional[str]) -> None:
                      "  repeatedly block later calls. Consider "
                      "'critical_action with untrusted_influence -> block'\n"
                      "  and keeping this sequence at '-> warn'.", _YELLOW))
+    inferred_tags = {UNTRUSTED, CRITICAL}
+    if tt.get("inference_enabled", True) and any(
+        rule.action == "block" and rule.ordered and (rule.all_tags & inferred_tags)
+        for rule in compiled
+    ):
+        source = "true (default)" if "inference_enabled" not in tt else "true"
+        print(_c(f"warning: tool_tags.inference_enabled is {source} alongside "
+                 "a blocking sequence rule\n"
+                 "  Tag inference auto-tags uncategorized calls/findings as\n"
+                 "  untrusted_content or critical_action, which can cause broad\n"
+                 "  blocks on routine calls. Set 'inference_enabled: false' and\n"
+                 "  tag tools explicitly in tool_tags.tags, or keep sequence\n"
+                 "  rules at '-> warn'.", _YELLOW))
 
 
 # ── subcommand: test (log replay) ────────────────────────────────────────────

@@ -145,6 +145,18 @@ def _sandbox_process_env() -> None:
             del os.environ[key]
     for key in _ENV_EXTRA:
         os.environ[key] = _SESSION_HOME
+    # Installing hooks asks a real OpenCode whether it loads the plugin: seconds
+    # and half a gigabyte per call. Tests that need one put a fake on PATH.
+    os.environ["PATH"] = os.pathsep.join(
+        d for d in os.environ.get("PATH", "").split(os.pathsep)
+        if not d.replace(os.sep, "/").rstrip("/").endswith("/.opencode/bin"))
+    # The warm hook server is on by default; a launcher run by a test would
+    # leave one behind per temp home. tests/test_hookd.py turns it back on.
+    os.environ["PRISMOR_HOOKD"] = "0"
+    # These outrank $HOME for agent config dirs (Muse, Codex). CI runners set
+    # XDG_CONFIG_HOME to the real ~/.config, so a sandboxed HOME was not enough.
+    for key in ("XDG_CONFIG_HOME", "CODEX_HOME"):
+        os.environ.pop(key, None)
     # An MDM-enrolled machine keeps its identity here, outside any $HOME.
     from prismor.runtime import system_install
     system_install.SYSTEM_DIR = Path(_SESSION_HOME) / "system"
@@ -158,7 +170,7 @@ def _sandbox_process_env() -> None:
 _REAL_AGENT_CONFIGS = (
     ".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json",
     ".codex/config.toml", ".cursor/hooks.json", ".gemini/settings.json",
-    ".qwen/settings.json", ".copilot/hooks.json",
+    ".qwen/settings.json", ".copilot/hooks.json", ".config/muse/settings.json",
 )
 _REAL_CONFIG_SNAPSHOT: Dict[Path, Optional[bytes]] = {}
 _REAL_HOMES_VAR = "_PYTEST_REAL_HOMES"
@@ -562,3 +574,11 @@ def _no_module_state_leaks() -> Any:
                 pytrace=False,
             )
 
+
+
+@pytest.fixture(autouse=True)
+def _no_real_unlock_anchor(tmp_path_factory, monkeypatch) -> Any:
+    """Keep tests off the machine's real root-owned unlock anchor: a dev who ran
+    `prismor unlock --harden` would otherwise fail every password check here."""
+    from prismor.runtime import unlock
+    monkeypatch.setattr(unlock, "_ANCHOR_DIR", tmp_path_factory.mktemp("no-anchor") / "absent")

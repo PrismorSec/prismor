@@ -33,6 +33,14 @@
       "type": "object",
       "description": "Policy-level settings that control enforcement behaviour",
       "properties": {
+        "telemetry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "extended_capture": {"type": "boolean", "default": true}
+          },
+          "description": "What telemetry records about a decision. extended_capture adds the ask and its answer, pre/post execution, matched text, the model's messages between tool calls, and the Prismor version and hook."
+        },
         "mcp_tool_repeat_limits": {
           "type": "object",
           "propertyNames": {"type": "string", "pattern": "\\S"},
@@ -43,6 +51,11 @@
           },
           "description": "Optional exact server -> tool -> identical calls allowed per session in a rolling 60 seconds. Enforcement follows mcp-repeat-limit-exceeded and mcp-repeat-limit-unavailable."
         },
+        "mcp_session_tool_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional most distinct MCP tools (server and tool pairs) one gateway session may call. Enforcement follows mcp-session-tool-limit-exceeded."
+        },
         "models": {
           "type": "object",
           "additionalProperties": false,
@@ -51,6 +64,30 @@
             "deny": {"type": "array", "items": {"type": "string", "minLength": 1}}
           },
           "description": "Allowed models. Globs match the model id as sent and its normalized name. Deny wins; with no allow list, every model that is not denied is allowed. Enforcement follows the model-not-allowed rule's mode."
+        },
+        "mcp_servers": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["allow"],
+          "properties": {
+            "allow": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1,
+                "properties": {
+                  "url": {"type": "string", "minLength": 1, "description": "Server URL. A final /* allows every path below it."},
+                  "npm": {"type": "string", "minLength": 1, "description": "npm package run with npx, optionally @version."},
+                  "pypi": {"type": "string", "minLength": 1, "description": "PyPI package run with uvx, optionally @version."},
+                  "command": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "The exact program and arguments."},
+                  "connector": {"type": "string", "minLength": 1, "description": "Name of a server with no config on this machine (hosted connectors, servers built into the agent's app)."}
+                }
+              }
+            }
+          },
+          "description": "Allowed MCP servers, matched on their URL, package or command. Absent = any server; an empty list = none. Enforcement follows the mcp-server-not-allowed rule's mode."
         },
         "spend_budgets": {
           "type": "array",
@@ -61,11 +98,11 @@
             "properties": {
               "scope": {"enum": ["session", "agent", "user", "device"]},
               "usd": {"type": "number", "minimum": 0},
-              "period": {"enum": ["daily", "weekly", "monthly"], "default": "monthly"},
+              "period": {"enum": ["hourly", "daily", "weekly", "monthly"], "default": "monthly"},
               "match": {"type": "string", "minLength": 1, "description": "One agent or user (scope agent or user only); absent = each one."}
             }
           },
-          "description": "Per-seat USD caps. Periods reset on UTC calendar boundaries; a session budget covers the whole session. Enforcement follows the spend-budget-exceeded rule's mode."
+          "description": "Per-seat USD caps. Hourly budgets cover the last 60 minutes. Daily, weekly and monthly budgets reset on UTC calendar boundaries. A session budget covers the whole session. Enforcement follows the spend-budget-exceeded rule's mode."
         },
         "rate_limit": {
           "type": "object",
@@ -793,7 +830,7 @@
           "properties": {
             "handoffs": {
               "type": "object",
-              "description": "What an agent may hand to a subagent: an action per data class (email, phone, ssn, card, iban, secret) for a Claude Code launch prompt or an adapter-marked handoff. Inert unless set. per_subagent overrides by subagent type.",
+              "description": "What an agent may hand to a subagent: an action per data class (email, phone, ssn, card, iban, secret) for a Claude Code launch prompt or an adapter-marked handoff. secret defaults to block; the other classes are not screened unless set. per_subagent overrides by subagent type.",
               "properties": {
                 "per_subagent": {
                   "type": "object",
@@ -827,7 +864,7 @@
             },
             "enabled": {
               "type": "boolean",
-              "description": "Opt in. Defaults to false."
+              "description": "On in the shipped policy. Left out, the block changes only the keys it names; set, the block replaces the whole stanza."
             },
             "mode": {
               "type": "string",
@@ -1104,8 +1141,11 @@
               "ui_action",
               "rate_limit",
               "mcp_repeat",
+              "mcp_tools",
               "spend_budget",
+              "stream_spend_budget",
               "model_policy",
+              "mcp_allowlist",
               "mcp"
             ]
           },

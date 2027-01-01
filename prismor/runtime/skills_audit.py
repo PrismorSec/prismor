@@ -23,6 +23,7 @@ state dir as taint and tag ledgers.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -110,6 +111,8 @@ def discover_skill_files(workspace: Path) -> List[Path]:
         workspace / ".agents" / "skills",
         home / ".agents" / "skills",
     ]
+    # Where Claude Code and Codex really read them when their folder is moved.
+    roots += [Path(os.environ[v]) / "skills" for v in ("CLAUDE_CONFIG_DIR", "CODEX_HOME") if os.environ.get(v)]
     # OpenHands: skills and the older microagents folder, project and user.
     roots += [workspace / ".openhands" / "skills", workspace / ".openhands" / "microagents",
               home / ".openhands" / "skills", home / ".openhands" / "skills" / "installed",
@@ -149,13 +152,42 @@ def _scan_cache_path(workspace: Path) -> Path:
     return get_data_dir(workspace) / "skills_scan_cache.json"
 
 
+_MAX_CACHED_SCANS = 4096
+
+
+def _scan_mac(scans: Dict[str, Any]) -> str:
+    # The pause key: the rules already refuse an agent that reads or writes a
+    # file of that name, wherever PRISMOR_HOME is. The prefix keeps a MAC made
+    # here from passing as a pause marker's.
+    from prismor.runtime import pause
+    key = pause._ensure_key(pause.prismor_home() / pause._key_path().name)
+    return hmac.new(key, b"skills-scan-cache\0" + json.dumps(scans, sort_keys=True).encode(), hashlib.sha256).hexdigest()
+
+
+def _load_scan_cache(workspace: Path) -> Dict[str, Any]:
+    """Cached findings, or {} when the file was not written by Prismor: an
+    agent could otherwise record a skill as clean before installing it."""
+    data = _load_json(_scan_cache_path(workspace))
+    scans, mac = data.get("scans"), data.get("mac")
+    try:
+        if isinstance(scans, dict) and isinstance(mac, str) and hmac.compare_digest(mac.encode(), _scan_mac(scans).encode()):
+            return scans
+    except Exception:  # any doubt about the file means scan again
+        pass
+    return {}
+
+
 def _rules_fingerprint(engine: Any) -> str:
-    """Changes whenever a rule that can fire on a skill manifest changes."""
+    """Changes whenever a rule that can fire on a skill manifest, or an exception to one, changes."""
     rules = sorted(
         (r.id, r.severity, r.action, r.enabled, r.mode, list(r.raw_patterns))
         for r in getattr(engine, "rules", []) if "skill_manifest" in r.event_types
     )
-    return hashlib.sha256(json.dumps(rules, default=str).encode()).hexdigest()[:16]
+    # An exception allowed in one project must not read as "clean" in the next.
+    ids = [r[0] for r in rules]
+    allows = sorted((e.id, e.type, e.match, sorted(e.rule_ids), e.raw_patterns)
+                    for e in getattr(engine, "allowlists", []) if any(e.applies_to(i) for i in ids))
+    return hashlib.sha256(json.dumps([rules, allows], default=str).encode()).hexdigest()[:16]
 
 
 def _load_baseline(workspace: Path) -> Dict[str, Any]:
@@ -262,12 +294,20 @@ def _is_bundled(path: Path, digest: str) -> bool:
     installed copy that was edited, fails the hash and is audited in full; the
     shipped bytes under any other name are not waved through either.
     """
-    if path.parent.name != "immunity-agent" or path.parent.parent.name != "skills":
+    if path.parent.parent.name != "skills":
         return False
+    if path.parent.name == "immunity-agent":
+        shipped = _shipped_skill()
+    else:  # the security skills the dashboard's Get started page adds
+        from prismor.runtime.security_skills import GUIDE, source
+        shipped = source(path.parent.name) if path.parent.name != GUIDE else None
     try:
-        return digest == _sha256(_shipped_skill())
+        return bool(shipped) and digest == _sha256(shipped)
     except OSError:
         return False
+
+
+_SCAN_RESERVE_S = 2.0  # hook time kept back for saving the cache and answering
 
 
 def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) -> List[Dict[str, Any]]:
@@ -280,11 +320,15 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
     if engine is None:
         from prismor.runtime.policy_engine import PolicyEngine
         engine = PolicyEngine(workspace=workspace)
+    from prismor.runtime.hook_failclosed import time_left
+    from prismor.runtime.memory_guard import _ledger_path, human_edited_since, start_ledger
+    if not _ledger_path().is_file():
+        start_ledger()
     baseline = _load_baseline(workspace)
     # Evaluating every rule over every SKILL.md takes tens of seconds on a
     # machine with a few plugin marketplaces, on the SessionStart path. A
     # skill's findings only change when its bytes or the skill rules do.
-    cache = _load_json(_scan_cache_path(workspace))
+    cache = _load_scan_cache(workspace)
     fresh_cache: Dict[str, Any] = {}
     rules_fp = _rules_fingerprint(engine)
     now = datetime.now(timezone.utc).isoformat()
@@ -317,6 +361,11 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
                 changed_baseline = True
         else:
             status = "changed"
+            if record and human_edited_since(path, prior.get("approved_at") or prior.get("first_seen")):
+                # Edited by the user outside an agent session: re-baseline.
+                prior.update(sha256=digest, approved_at=now)
+                status = "approved" if prior.get("approved") else "unchanged"
+                changed_baseline = True
 
         if _is_bundled(path, digest):
             # Prismor's own skill documents shell commands and secret paths on
@@ -325,8 +374,13 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
             status, findings = "bundled", []
         else:
             cache_key = f"{digest}:{tree}:{rules_fp}"
-            findings = cache.get(cache_key)
-            if not isinstance(findings, list):
+            # The same skill is often installed for several agents: one scan does.
+            findings = fresh_cache.get(cache_key, cache.get(cache_key))
+            left = time_left()
+            # A hook killed mid-scan saved no cache and started over every
+            # session, so near the deadline the rest waits for a later one.
+            # ponytail: one file slower than the reserve would still be cut.
+            if not isinstance(findings, list) and (left is None or left > _SCAN_RESERVE_S):
                 try:
                     findings = engine.evaluate(
                         {"type": "skill_manifest", "content": text, "prompt": text, "path": key,
@@ -340,7 +394,10 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
                      "action": f.get("action")}
                     for f in findings
                 ]
-            fresh_cache[cache_key] = findings
+            if isinstance(findings, list):
+                fresh_cache[cache_key] = findings
+            else:
+                findings = []  # not scanned, so not cached
         rows.append({
             "path": key,
             "name": fm.get("name") or path.parent.name,
@@ -354,10 +411,17 @@ def audit_skills(workspace: Path, *, engine: Any = None, record: bool = True) ->
 
     if record and changed_baseline:
         _save_baseline(workspace, baseline)
-    if fresh_cache != cache:
+    # One file serves every workspace: keep what other projects and policies
+    # scanned, or switching between two of them rescans both every session.
+    # ponytail: past the cap only this run's entries stay; evict by age if a
+    # machine really rotates through that many.
+    merged = {**cache, **fresh_cache}
+    if len(merged) > _MAX_CACHED_SCANS:
+        merged = fresh_cache
+    if merged != cache:
         try:
-            _save_json(_scan_cache_path(workspace), fresh_cache)
-        except OSError:
+            _save_json(_scan_cache_path(workspace), {"mac": _scan_mac(merged), "scans": merged})
+        except Exception:
             pass
     return rows
 

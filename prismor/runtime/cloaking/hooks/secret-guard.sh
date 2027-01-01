@@ -47,7 +47,7 @@ session_id="$(printf '%s' "$input" | jq -r '.session_id // empty')"
 # and MCP tools we scan the entire input object so we cover content,
 # new_string, edits[], and arbitrary MCP arg names without per-tool knowledge.
 case "$tool_name" in
-  Bash)
+  Bash|Monitor)
     scan_text="$(printf '%s' "$input" | jq -r '.tool_input.command // empty')"
     kind="bash"
     ;;
@@ -71,13 +71,19 @@ esac
 # sent. Checked against the vault itself, so values with no known shape (a DB
 # password) count too.
 if [[ "$kind" != "bash" ]]; then
+  _json_esc_re='["\\[:cntrl:]]'
   for f in "$SECRETS_DIR"/*; do
     [[ -f "$f" ]] || continue
     v="$(<"$f")"
     prismor_scrubbable "$v" || continue
-    if [[ "$scan_text" == *"$v"* ]]; then
+    # scan_text is JSON: a quote, backslash or control character in the value
+    # appears there escaped, so look for the escaped form too (CK-14).
+    ev="$v"
+    [[ "$v" =~ $_json_esc_re ]] && { ev="$(jq -nr --arg v "$v" '$v | tojson')"; ev="${ev:1:${#ev}-2}"; }
+    if [[ "$scan_text" == *"$v"* || "$scan_text" == *"$ev"* ]]; then
       name="$(basename "$f")"
-      prismor_cloak_event tool_input redacted "$session_id" "$name" vaulted "$tool_name"
+      prismor_cloak_event tool_input blocked "$session_id" "$name" vaulted "$tool_name" \
+        "raw value of @@SECRET"":${name}@@ in the ${tool_name} call"
       reason="Prismor cloaking: this ${tool_name} call holds the real value of a vaulted secret. It was NOT written or sent. Use @@SECRET"":${name}@@ (or an environment-variable reference) instead of the raw value."
       jq -n --arg r "$reason" \
         '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$r}}'
@@ -116,6 +122,8 @@ while IFS= read -r real_value; do
   fi
 
   if ! hash="$(prismor_sha8 "$real_value")"; then
+    prismor_cloak_event tool_input blocked "$session_id" "" "$(prismor_pattern_for "$real_value")" "$tool_name" \
+      "raw secret in the ${tool_name} call, not vaulted: no sha256 tool"
     jq -n '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:"Prismor cloaking: a raw secret was detected but no sha256 tool (sha256sum, shasum, openssl, python) is available to name its vault entry, so it was NOT vaulted. The call was blocked. Install one of them and retry."}}'
     exit 0
   fi
@@ -125,7 +133,8 @@ while IFS= read -r real_value; do
     printf '%s' "$real_value" > "$secret_file"
     chmod 600 "$secret_file" 2>/dev/null || true
   fi
-  prismor_cloak_event tool_input redacted "$session_id" "$placeholder_name" "$(prismor_pattern_for "$real_value")" "$tool_name"
+  prismor_cloak_event tool_input blocked "$session_id" "$placeholder_name" "$(prismor_pattern_for "$real_value")" "$tool_name" \
+    "raw secret in the ${tool_name} call, vaulted as @@SECRET"":${placeholder_name}@@"
   reported+="  • @@SECRET:${placeholder_name}@@"$'\n'
   new_count=$((new_count + 1))
 done <<< "$matches"

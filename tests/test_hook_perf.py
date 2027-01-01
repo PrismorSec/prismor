@@ -1,6 +1,8 @@
 """Per-stage / per-rule hook observability, judge budget, latency regression (#494)."""
+import io
 import json
 import os
+import signal
 import sqlite3
 import statistics
 import subprocess
@@ -90,6 +92,28 @@ class RuleHealth(unittest.TestCase):
         self.assertEqual(self.perf.RULES["boom"][3], 1)
         self.assertIn("boom", self.perf.snapshot()["rules"])
 
+    @unittest.skipUnless(hasattr(signal, "SIGALRM"), "needs SIGALRM")
+    def test_rule_running_when_time_ran_out_is_not_an_error(self):
+        from prismor.runtime import hook_failclosed
+
+        def work():
+            for _ in self.perf.timed_rules([mock.Mock(id="innocent")], []):
+                time.sleep(5)
+
+        with mock.patch.dict(os.environ, {"PRISMOR_HOOK_BUDGET_MS": "3000", "PRISMOR_HOOK_T0": ""}):
+            disarm = hook_failclosed.arm_watchdog(["--agent", "claude"], "{}")
+            try:
+                self.assertFalse(hook_failclosed.run_until(2.8, work))
+            finally:
+                disarm()
+        self.assertEqual(self.perf.RULES["innocent"][0], 1)
+        self.assertEqual(self.perf.RULES["innocent"][3], 0)
+        # A real fault after a cut still counts.
+        with self.assertRaises(ValueError):
+            for _ in self.perf.timed_rules([mock.Mock(id="boom")], []):
+                raise ValueError("bad regex")
+        self.assertEqual(self.perf.RULES["boom"][3], 1)
+
     def test_slow_judge_degrades_to_heuristic_within_budget(self):
         from prismor.runtime.policy_engine import _analyze_within
 
@@ -114,6 +138,37 @@ class RuleHealth(unittest.TestCase):
         self.assertTrue(risk.reason.startswith("[LLM error]"))
         self.assertEqual(self.perf.DEGRADED, ["semantic_judge:error"])
         self.assertEqual(self.perf.RULES["semantic-guard"][3], 1)
+
+
+class TimeoutMessage(unittest.TestCase):
+    def _deny(self, crash, load):
+        from prismor.runtime import hook_failclosed
+        err = io.StringIO()
+        payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash"})
+        loadavg = mock.Mock(side_effect=load) if isinstance(load, type) else mock.Mock(return_value=(load, 0, 0))
+        with mock.patch.object(os, "getloadavg", loadavg, create=True), \
+                mock.patch.object(os, "cpu_count", return_value=14), \
+                mock.patch.object(hook_failclosed, "_DENIED", False), \
+                mock.patch.object(sys, "stderr", err), self.assertRaises(SystemExit) as ctx:
+            hook_failclosed.handle_crash(["--agent", "claude", "--mode", "enforce"], crash, payload)
+        self.assertEqual(ctx.exception.code, 2)  # denied, whatever the reason given
+        return err.getvalue()
+
+    def test_overloaded_machine_is_named_instead_of_the_command(self):
+        said = self._deny(TimeoutError("hook exceeded its 8000 ms time budget"), 80)
+        self.assertIn("overloaded (load 80 on 14 cores)", said)
+        self.assertIn("Ask the user to close", said)
+        self.assertNotIn("Shorten the command", said)
+        self.assertTrue(said.startswith("Prismor hook failed (TimeoutError"))  # devlog reads this
+
+    def test_idle_machine_or_no_load_average_keeps_the_command_advice(self):
+        for load in (5, OSError, AttributeError):
+            said = self._deny(TimeoutError("x"), load)
+            self.assertIn("Shorten the command", said)
+            self.assertNotIn("overloaded", said)
+
+    def test_a_crash_does_not_blame_the_load(self):
+        self.assertIn("Reinstall or upgrade", self._deny(ValueError("x"), 80))
 
 
 class LatencyRegression(_Env):

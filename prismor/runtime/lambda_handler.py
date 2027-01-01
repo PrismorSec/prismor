@@ -106,6 +106,13 @@ def _flush() -> None:
 
 
 def handler(event: Dict[str, Any], context: Any = None) -> Dict[str, Any]:
+    # Direct invocation by Bedrock AgentCore (gateway interceptor, harness
+    # hook). IAM decides who may invoke; no Function URL request reaches here.
+    from prismor.runtime import agentcore
+    if agentcore.is_agentcore(event):
+        out = agentcore.handle(event, WORKSPACE)
+        _flush()
+        return out
     http = (event.get("requestContext") or {}).get("http") or {}
     method = (http.get("method") or event.get("httpMethod") or "GET").upper()
     path = event.get("rawPath") or event.get("path") or "/"

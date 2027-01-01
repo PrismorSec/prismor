@@ -299,6 +299,32 @@ jobs:
 #             out/*.intunewin
 #             out/*.sha256
 
+  # Prismor's hosted proxy runs the newest release: tell its deploy workflow to
+  # ship this one. Skipped until the HOSTED_PROXY_REPO (owner/name) and
+  # HOSTED_PROXY_DISPATCH_TOKEN (Actions: read and write on that repo only)
+  # secrets are set; the deploy repo's scheduled check is the fallback.
+  hosted-proxy:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      HAS_TARGET: ${{ secrets.HOSTED_PROXY_REPO != '' && secrets.HOSTED_PROXY_DISPATCH_TOKEN != '' }}
+    steps:
+      - name: Not configured
+        if: env.HAS_TARGET != 'true'
+        run: echo "::warning::hosted proxy not dispatched, secrets are not set"
+      - name: Dispatch the deploy
+        if: env.HAS_TARGET == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOSTED_PROXY_DISPATCH_TOKEN }}
+          TARGET: ${{ secrets.HOSTED_PROXY_REPO }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "pre-release $version: not deployed"; exit 0; }
+          # The dispatch endpoint itself: all an Actions-only token is sure to cover.
+          gh api -X POST "repos/$TARGET/actions/workflows/hosted-proxy.yml/dispatches" \
+            -f ref=main -f "inputs[version]=$version"
+
   # Homebrew tap (packaging/homebrew). Points the formula at this version's
   # PyPI sdist and pushes it to PrismorSec/homebrew-tap. Skipped until the
   # HOMEBREW_TAP_TOKEN secret (contents:write on the tap repo) is set.

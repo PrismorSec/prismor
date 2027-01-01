@@ -84,11 +84,6 @@ TOOL_TAG_DEFAULTS = [
 # where users had hand-tagged it `browser_ui` to get their work done).
 _LOCAL_SURFACE = re.compile(r"__(?:[a-z_]*_)?(?:tabs?|windows?|sessions?|drafts?|panes?|screenshots?)(?:_|$)")
 
-# Default incompatible set when the policy declares none (the red/blue rule).
-# Kept for the legacy `incompatible:` surface; DEFAULT_RULES is what a policy
-# that declares nothing actually gets.
-DEFAULT_INCOMPATIBLE = [[UNTRUSTED, CRITICAL]]
-
 # What an org gets by turning tool_tags on and configuring nothing.
 #
 # The blocking rule requires INFLUENCE, not merely the sequence. Sequence alone
@@ -224,20 +219,6 @@ def is_network_fetch(command: str) -> bool:
 def _tool_name(event: Dict[str, Any]) -> str:
     meta = event.get("metadata") or {}
     return str(meta.get("tool_name") or event.get("tool_name") or "")
-
-
-def normalize_incompatible(raw: Any) -> List[Set[str]]:
-    """Coerce the policy's ``incompatible`` list into a list of tag sets.
-    Falls back to the default red/blue pair when unset/empty."""
-    out: List[Set[str]] = []
-    if isinstance(raw, (list, tuple)):
-        for item in raw:
-            tags = {str(t) for t in _as_list(item)}
-            if len(tags) >= 2:  # a single-tag "set" can never be a combination
-                out.append(tags)
-    if not out:
-        out = [set(s) for s in DEFAULT_INCOMPATIBLE]
-    return out
 
 
 # Tags derived from the egress verdict rather than from the tool's identity.
@@ -559,7 +540,7 @@ def _separate_lines(command: str) -> str:
     if "\n" not in command:
         return command
     inside = bytearray(len(command))
-    for start, end, _payload, _closed in quoted_spans(command):
+    for start, end, _payload, _closed in quoted_spans(command, guess=True):
         for k in range(start, min(end + 1, len(command))):
             inside[k] = 1
     return "".join(
@@ -744,6 +725,48 @@ def trusted_grams(
     return out
 
 
+def inherit_session(src_ws: Path, source: str, dst_ws: Path, target: str) -> None:
+    """Start session ``target`` with everything ``source`` is restricted by.
+
+    For a forked session: it opens with the source's conversation in context.
+    Everything joins before the fork's first event.
+    ponytail: tags all join at index 0, as in :meth:`TagLedger.join`, so an
+    ordered rule whose earlier steps are ALL in the source does not fire.
+    """
+    from prismor.runtime.contracts import SessionLabel
+    from prismor.runtime.policy_engine import _TaintStore
+    from prismor.runtime.store import locked_json_update
+
+    old, new = _TaintStore(src_ws, source), _TaintStore(dst_ws, target)
+    if old.injection_detected:
+        new.mark_injection(0)
+    for domain in old.seen_domains:
+        new.add_domain(domain)
+    for src in old.sources:
+        new._update(source={**src, "index": 0})
+    new.add_installed(old.installed)
+
+    tags = TagLedger(src_ws, source)
+    if tags.seen:
+        ledger = TagLedger(dst_ws, target)
+        ledger.join(tags)
+        ledger._save()
+
+    state, label = SessionLabel(src_ws, source)._state(), SessionLabel(dst_ws, target)
+    for n, entry in enumerate([state.get("base"), *(state.get("entries") or [])]):
+        if isinstance(entry, dict):
+            label._commit({**entry, "index": -1, "key": f"fork:{n}:{entry.get('key')}"})
+
+    try:
+        grams = json.loads(GramStore(src_ws, source)._path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(grams, dict) and isinstance(grams.get("grams"), dict):
+        with locked_json_update(GramStore(dst_ws, target)._path) as held:
+            held.update({"origins": grams.get("origins") or [], "grams": {
+                h: [rec[0] if isinstance(rec, list) else rec, 0] for h, rec in grams["grams"].items()}})
+
+
 def _rule_pref(match: Dict[str, Any]) -> tuple:
     """Ordering key for competing rule matches: block beats warn, then the
     larger tag set wins (clearest finding message)."""
@@ -801,6 +824,22 @@ class TagLedger:
                 idx = info.get("index")
                 if isinstance(idx, int):
                     self.hist[tag] = [idx]
+
+    def join(self, other: "TagLedger") -> None:
+        """Count ``other``'s tags as seen before anything in this session.
+
+        In memory only: ``_commit`` writes just the current call's own tags.
+        ponytail: the two surfaces number events separately, so every tag joins
+        at index 0. An ordered rule whose earlier steps are ALL in the other
+        ledger cannot show their order and does not fire here; the hook, which
+        has the order, still judges the call.
+        """
+        for tag, info in other.seen.items():
+            if not isinstance(info, dict):
+                continue
+            self.seen.setdefault(tag, {**info, "index": 0})
+            if 0 not in self.hist.setdefault(tag, []):
+                self.hist[tag].insert(0, 0)
 
     def _save(self) -> None:
         try:

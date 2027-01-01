@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from prismor.runtime import sandbox
 
@@ -31,6 +32,36 @@ class TestDetect(unittest.TestCase):
         out = ("macOS says Operation not permitted when it refuses.\n"
                "cat: nope: No such file or directory\nPermission denied (publickey)\n")
         self.assertEqual(sandbox.denials(out), [])
+        self.assertEqual(sandbox.denials(out, hidden=("/nowhere",), cwd="/", no_dns=True), [])
+
+    def test_everyday_errors_count_only_for_a_hidden_path_that_exists(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            (Path(d) / "aws").mkdir()
+            (Path(d) / "aws" / "credentials").write_text("k")
+            (Path(d) / ".env").write_text("k")
+            (Path(d) / "open.txt").write_text("k")
+            hidden = (f"{d}/aws", f"{d}/.env")
+            for line, hit in ((f"cat: {d}/aws/credentials: No such file or directory", True),
+                              (f"PermissionError: [Errno 13] Permission denied: '{d}/aws/credentials'", True),
+                              ("cat: .env: Permission denied", True),
+                              (f"cat: {d}/aws/typo: No such file or directory", False),
+                              (f"cat: {d}/open.txt: Permission denied", False)):
+                got = sandbox.denials(line, hidden=hidden, cwd=d)
+                self.assertEqual(got, [("file", line)] if hit else [], line)
+
+    def test_failed_name_lookups_count_only_where_dns_cannot_work(self):
+        for line in ("curl: (6) Could not resolve host: example.com",
+                     "socket.gaierror: [Errno -3] Temporary failure in name resolution",
+                     "Error: getaddrinfo EAI_AGAIN registry.npmjs.org",
+                     "ssh: Could not resolve hostname github.com: nodename nor servname provided, or not known"):
+            self.assertEqual(sandbox.denials(line, no_dns=True), [("network", line)])
+            self.assertEqual(sandbox.denials(line), [])
+        self.assertTrue(sandbox._no_dns("none"))
+        self.assertFalse(sandbox._no_dns("open"))
+        for platform, want in (("linux", True), ("darwin", False)):
+            with mock.patch.object(sandbox.sys, "platform", platform):
+                self.assertIs(sandbox._no_dns("proxy"), want)
 
 
 @unittest.skipUnless(sandbox.supported(), "needs macOS or Linux")
@@ -83,6 +114,12 @@ class TestHook(unittest.TestCase):
     def test_refusal_on_stderr_with_empty_stdout_is_explained(self):
         out = self._hook("PostToolUse", "touch ~/.ssh/k || true",
                          tool_response={"stdout": "", "stderr": DENIED, "interrupted": False})
+        self.assertIn("OS sandbox", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+
+    def test_hidden_file_that_looks_unreadable_is_explained(self):
+        # Linux: bubblewrap puts /dev/null over it. Named relative to the cwd.
+        (self.tmp / ".netrc").write_text("k")
+        out = self._hook("PostToolUseFailure", "cat .netrc", error="Exit code 1\ncat: .netrc: Permission denied")
         self.assertIn("OS sandbox", json.loads(out)["hookSpecificOutput"]["additionalContext"])
 
     def test_nothing_when_the_sandbox_is_off(self):

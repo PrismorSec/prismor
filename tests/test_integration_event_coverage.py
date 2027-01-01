@@ -70,6 +70,7 @@ SAMPLES = {
          "mcp_server_name": "github", "tool_input": "{}", "url": "https://mcp.example.com/mcp"},
         {"hook_event_name": "afterMCPExecution", "tool_name": "create_issue",
          "mcp_server_name": "github", "tool_input": "{}", "result_json": "{}"},
+        {"hook_event_name": "preToolUse", "tool_name": "Task", "tool_input": {"prompt": "review"}},
     ],
     "windsurf": [
         {"agent_action_name": "pre_user_prompt", "tool_info": {"prompt": "hi"}},
@@ -108,6 +109,7 @@ SAMPLES = {
         _plugin("edit", filePath="a.py", newString="y"),
         _plugin("webfetch", url="https://example.com"),
         _plugin("grep", pattern="x"),
+        _plugin("skill", "PostToolUse", name="pdf"),
     ],
     "copilot": [
         {"hook_event_name": "UserPromptSubmit", "prompt": "hi"},
@@ -116,6 +118,7 @@ SAMPLES = {
         _claude_shape("PreToolUse", "Write", path="a.py", file_text="x"),
         {"toolName": "view", "toolArgs": {"path": "a.py"}},
         {"toolName": "web_fetch", "toolArgs": {"url": "https://example.com"}},
+        _claude_shape("PreToolUse", "Task", prompt="review"),
         _claude_shape("PreToolUse", MCP, title="x"),
     ],
     "grok": [
@@ -165,6 +168,15 @@ SAMPLES = {
         _claude_shape("PreToolUse", "run_shell_command", command="ls"),
         _claude_shape("PreToolUse", "read_file", file_path="a.py"),
         _claude_shape("PreToolUse", "write_file", file_path="a.py", content="x"),
+        _claude_shape("PreToolUse", "web_fetch", url="https://example.com"),
+        _claude_shape("PreToolUse", MCP, title="x"),
+    ],
+    "muse": [
+        {"hook_event_name": "UserPromptSubmit", "prompt": "hi"},
+        _claude_shape("PreToolUse", "bash", command="ls"),
+        _claude_shape("PreToolUse", "read_file", path="a.py"),
+        _claude_shape("PreToolUse", "edit_file", path="a.py", new_string="y"),
+        _claude_shape("PreToolUse", "subagent_spawn", prompt="review"),
         _claude_shape("PreToolUse", "web_fetch", url="https://example.com"),
         _claude_shape("PreToolUse", MCP, title="x"),
     ],

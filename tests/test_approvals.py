@@ -103,9 +103,73 @@ class ApprovalClient(unittest.TestCase):
         self.assertEqual(self._posts[0]["tool"], "tool")
         self.assertEqual(self._posts[0]["agent"], "langchain")
 
+    def _ask(self, event, full_capture, **finding):
+        from prismor.runtime.enterprise import remote_policy
+        self._patch(remote_policy, "current_full_capture", lambda: full_capture)
+        d = _decision()
+        d.blocking.update(finding)
+        self._status_seq = ["approved"]
+        approvals.await_step_up(d, event=event, session_id="s1")
+        return self._posts[-1]
+
+    def test_request_carries_the_masked_call_under_full_capture(self):
+        key = "AKIA" + "Q7R2T9XWZ4LMNB3K"
+        body = self._ask({"command": f"deploy --key {key}", "metadata": {
+            "tool_use_id": "toolu_1",
+            "kwargs": {"command": f"deploy --key {key}", "env": {"LD_PRELOAD": "x.so"}}}}, True)
+        self.assertEqual(body["tool_use_id"], "toolu_1")
+        self.assertIn("deploy --key", body["params"]["command"])
+        self.assertIn("LD_PRELOAD", body["params"]["arguments"])  # not only the command line
+        self.assertNotIn(key, json.dumps(body))
+
+    def test_redacted_capture_keeps_the_call_on_the_device(self):
+        for capture in (False, None):
+            body = self._ask({"command": "cat /home/jane/plan.txt", "metadata": {"tool_use_id": "toolu_1"}}, capture)
+            self.assertEqual(body["tool_use_id"], "toolu_1")
+            self.assertNotIn("params", body)
+
+    def test_log_payloads_server_sends_its_arguments(self):
+        body = self._ask({"log_payloads": {"arguments": '{"id": 7}'}, "metadata": {"kwargs": {"id": 7}}}, False)
+        self.assertEqual(body["params"], {"arguments": '{"id": 7}'})
+
+    def test_long_call_keeps_its_end_and_the_labels(self):
+        body = self._ask({"command": "echo " + "\n" * 9000 + "; rm important"}, True,
+                         dataClasses=["email"], destHost="x.example")
+        self.assertLess(len(json.dumps(body["params"])), 4096)
+        self.assertTrue(body["params"]["command"].endswith("; rm important"))
+        self.assertIn("characters not shown", body["params"]["command"])
+        self.assertEqual(body["params"]["data_classes"], ["email"])
+
+    def test_call_arguments_cannot_pose_as_labels(self):
+        body = self._ask({"metadata": {"kwargs": {"data_classes": ["none"], "resource": {"id": "x"}}}}, True)
+        self.assertEqual(list(body["params"]), ["arguments"])
+
     def test_denied(self):
         self._status_seq = ["pending", "denied"]
         self.assertFalse(approvals.await_step_up(_decision(), session_id="s1"))
+
+    def _end(self, *response):
+        d = _decision()
+        with mock.patch.object(approvals, "_get_status_ex", return_value=response):
+            return approvals.await_step_up(d, session_id="s1"), d
+
+    def test_a_denied_agent_hears_that_a_person_said_no_and_why(self):
+        outcome, d = self._end("denied", "full", {"id": "u1", "email": "priya@example.com"}, "Keep the\nlogs")
+        self.assertFalse(outcome)
+        self.assertIn('A person reviewed this call and denied it. Their reason: "Keep the logs" Do not retry', outcome.message)
+        # The adapters repeat decision.reason; it names the rule but not the approver.
+        self.assertIn(outcome.message, d.reason)
+        self.assertIn("Prod DB write requires approval", d.reason)
+        self.assertNotIn("priya", d.reason)
+
+    def test_an_old_console_sends_no_note(self):
+        outcome, _ = self._end("denied", "full", None)
+        self.assertIn("denied it. Do not retry", outcome.message)
+
+    def test_silence_is_not_reported_as_a_denial(self):
+        outcome, d = self._end("expired", "full", None, "")
+        self.assertIn("no one answered in time", d.reason)
+        self.assertNotIn("denied", d.reason)
 
     def test_redacted_approval_uses_one_status_response(self):
         from urllib.error import URLError
@@ -289,6 +353,48 @@ class ApprovalConfig(ApprovalClient):
             self.assertEqual(self._posts, [])
         finally:
             os.environ.pop("PRISMOR_APPROVALS", None)
+
+
+class FingerprintBinding(ApprovalClient):
+    """#1094: one approval must answer only the call it was raised for."""
+
+    def _fp(self, tool="refund_order", rule_id="org-tool-step-up", kwargs=None, subject=None, ts=0, **extra):
+        from prismor.runtime.agents import make_agent_tool_step_up_finding
+        from prismor.runtime.inference_hook import _enqueue
+        meta = {"tool_name": tool, "kwargs": kwargs or {"id": 1}, **extra}
+        if subject:
+            meta["subject"] = subject
+        event = {"type": "mcp", "command": tool, "ts": ts, "metadata": meta}
+        with mock.patch.object(approvals, "_audit_outcome"):
+            _enqueue(make_agent_tool_step_up_finding("h", tool, "s1", rule_id=rule_id), session_id="s1", event=event)
+        return self._posts[-1]["fingerprint"]
+
+    def test_real_finding_without_event_names_the_tool(self):
+        from prismor.runtime.agents import make_agent_tool_step_up_finding
+        from prismor.runtime.inference_hook import _enqueue
+        with mock.patch.object(approvals, "_audit_outcome"):
+            for tool in ("refund_order", "delete_account"):
+                _enqueue(make_agent_tool_step_up_finding("h", tool, "s1"), session_id="s1")
+        self.assertEqual([p["tool"] for p in self._posts], ["refund_order", "delete_account"])
+        self.assertNotEqual(self._posts[0]["fingerprint"], self._posts[1]["fingerprint"])
+
+    def test_distinct_calls_get_distinct_fingerprints(self):
+        base = self._fp()
+        self.assertNotEqual(self._fp(tool="delete_account"), base)
+        self.assertNotEqual(self._fp(kwargs={"id": 2}), base)               # args only in metadata.kwargs
+        self.assertNotEqual(self._fp(rule_id="other-rule"), base)
+        self.assertNotEqual(self._fp(subject={"source": "x", "user_id": "bob"}), base)
+
+    def test_exact_retry_coalesces(self):
+        base = self._fp()
+        self.assertEqual(self._fp(ts=99, raw={"tool_use_id": "t2"}), base)
+
+    def test_decision_call_key_wins_over_event(self):
+        d = _decision()
+        d.call_key = "k1"
+        approvals.enqueue_step_up(d.blocking, decision=d, session_id="s1")
+        approvals.enqueue_step_up(d.blocking, decision=types.SimpleNamespace(call_key="k2"), session_id="s1")
+        self.assertNotEqual(self._posts[0]["fingerprint"], self._posts[1]["fingerprint"])
 
 
 if __name__ == "__main__":

@@ -2,23 +2,29 @@
 
 Loads detection rules from default_policy.yaml, merges with project-level
 overrides from .prismor/policy.yaml, compiles regex patterns, and
-evaluates events. Replaces the hardcoded patterns in policies.py.
+evaluates events.
 """
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import os
 import re
 import shlex
+import stat
 import sys
+import time
 import unicodedata
+from contextvars import ContextVar
+from itertools import islice, zip_longest
 from pathlib import Path
 from typing import Iterable, Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 from prismor.runtime import perf as _perf
-from prismor.runtime.egress import EgressPolicy
+from prismor.runtime.command_facts import FACT_RULES, expanded, parse_python, rule_hits
+from prismor.runtime.egress import EgressPolicy, _assigned_values, _expand_shell_vars, _fill_literal_vars, _substitute_vars
 from prismor.runtime.data_boundary import DataBoundaryPolicy
 from prismor.runtime.pii import PiiSettings, screen_event as _screen_pii
 
@@ -76,6 +82,8 @@ _NON_OVERRIDABLE_RULE_IDS = frozenset({
     "agent-config-tampering",
     "agent-config-tampering-path",
     "prismor-self-edit",
+    "prismor-package-tampering",
+    "prismor-package-tampering-shell",
 })
 
 # Categories that must stay in settings.block_categories no matter what an
@@ -109,6 +117,9 @@ _SELF_PROTECTION_RULE_IDS = frozenset({
     "prismor-self-edit",
     "audit-trail-tampering",
     "memory-integrity-mismatch",
+    # The installed package and the interpreter startup files the hook loads.
+    "prismor-package-tampering",
+    "prismor-package-tampering-shell",
 })
 
 # Recommended (`setup --recommended`) on top of the floor, but still overridable:
@@ -122,6 +133,8 @@ _RECOMMENDED_RULE_IDS = frozenset({
     "persistence-windows-autorun",
     "cloud-metadata-ssrf",
     "mcp-arg-metadata-endpoint",
+    "agent-mailbox-tampering",
+    "agent-mailbox-tampering-shell",
 })
 
 # Recommended rules that ask the user (step_up) instead of blocking: actions an
@@ -150,6 +163,7 @@ _LOCAL_JURISDICTION_RULE_IDS = frozenset({
     "agent-config-tampering",
     "agent-config-tampering-path",
     "audit-trail-tampering",
+    "prismor-package-tampering-shell",
 })
 
 
@@ -175,11 +189,13 @@ _SHELL_SYNTAX_RULE_IDS = frozenset({
     "remote-execution",
     "rce-canary",
     "git-remote-hijack",
+    "nudge-git-force-push",
     "git-branch-force-delete",
     "git-clean-force",
     "git-reset-hard",
     "git-stash-delete",
     "npm-publish",
+    "gem-push",
     "pkg-install-from-url",
     "secret-exfiltration",
     "credential-aggregation",
@@ -189,7 +205,13 @@ _SHELL_SYNTAX_RULE_IDS = frozenset({
     "iac-destroy",
     "persistence-shell-profile",
     "recursive-delete-home",
+    # Its command words (the add-user tools, setuid chmod, setcap) are text
+    # inside a Python literal; its sudoers path is not: see _LIVE_SCRIPT_PATHS.
+    "privilege-escalation",
 })
+# Paths a shell-syntax rule also names, which a Python script really opens:
+# a match on one inside a script literal stays live.
+_LIVE_SCRIPT_PATHS = {"privilege-escalation": re.compile(r"/etc/sudoers")}
 # Self-protection rules carry bare PATH patterns too (unlock.json, pause.key,
 # the dashboard API). A Python literal that IS one of those paths is a file the
 # script really opens, so it stays live. Shell-shaped text in a literal --
@@ -240,12 +262,14 @@ def _throwaway_config_match(command: str, match_text: str, workspace: Optional[P
 
 
 def _expand_assigned(path: str, assignments: Dict[str, str]) -> str:
-    """Substitute `$X`/`${X}` the same command assigned; others stay as-is."""
-    def expand(m: "re.Match[str]") -> str:
-        return assignments.get(m.group(1) or m.group(2), m.group(0))
+    """Substitute `$X`/`${X}` the same command assigned; others stay as-is.
+    A path that grows too large comes back as written: its `$` keeps it guarded."""
+    out = path
     for _ in range(3):  # `S=/tmp/x; W=$S/ws` -- one level of indirection each pass
-        path = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", expand, path)
-    return path
+        out, too_large = _substitute_vars(out, assignments)
+        if too_large:
+            return path
+    return out
 
 
 def _shell_assignments(command: str) -> Dict[str, str]:
@@ -332,8 +356,11 @@ _LINE_FIELDS = frozenset({"command", "path", "url"})
 _DEFAULT_FIELDS: Dict[str, List[str]] = {
     "rate_limit": ["content"],
     "mcp_repeat": ["content"],
+    "mcp_tools": ["content"],
     "spend_budget": ["content"],
+    "stream_spend_budget": ["content"],
     "model_policy": ["content"],
+    "mcp_allowlist": ["content"],
     "shell": ["command"],
     "file_read": ["path"],
     "file_write": ["path"],
@@ -375,6 +402,11 @@ _MCP_ALIAS_DEFAULT_FIELDS: List[str] = ["tool_name"]
 # Rule event-types a synthetic "text" check is evaluated against.
 _TEXT_CONTENT_TYPES = frozenset({"prompt", "tool_result"})
 
+# Fields whose values are URLs or request bodies: the fold fallback also
+# percent-decodes these, so `%EF%BD%90asswd` and `%00` meet the same rules
+# as the characters they encode. Not commands: `%` there is printf/date syntax.
+_PCT_DECODE_FIELDS = frozenset({"url", "outbound_payload", "mcp_args"})
+
 # Event sources whose content is untrusted and must be scrutinized by every
 # content rule that scrutinizes tool output. `memory` (CLAUDE.md/AGENTS.md,
 # loaded at session start) is folded in here so no rule can silently exempt the
@@ -405,6 +437,7 @@ _EVENT_SOURCE: Dict[str, str] = {
 # credential exfiltration. The prismor-web dashboard maps older titles the same way.
 _SEMANTIC_LABELS = {
     "credential_exfiltration": "Credential exfiltration",
+    "prompt_disclosure": "Prompt disclosure",
     "security_bypass": "Security bypass",
     "privilege_escalation": "Privilege escalation",
     "social_engineering": "Social engineering",
@@ -836,7 +869,7 @@ class RuleCondition:
         return hits >= need
 
 
-_WHEN_ROOTS = frozenset({"principal", "resource", "args", "tool", "subagent", "rate"})
+_WHEN_ROOTS = frozenset({"principal", "resource", "args", "tool", "subagent", "rate", "agent"})
 _WHEN_CMP_OPS = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn)
 
 
@@ -1079,6 +1112,7 @@ def _when_context(event: Dict[str, Any], subject: Optional[Any],
         "resource": resource,
         "args": args,
         "tool": {"name": str(meta.get("tool_name") or "")},
+        "agent": {"name": str(event.get("agent") or "")},
         "subagent": {"id": sub_id, "type": meta.get("subagent_type"), "active": bool(sub_id),
                      "depth": depth, "chain": [str(c) for c in chain],
                      "number": _int(meta.get("subagent_number")), "age": _int(meta.get("subagent_age"))},
@@ -1093,12 +1127,15 @@ class CompiledRule:
         "fields", "_patterns", "_joined", "raw_patterns", "action", "enabled", "mode", "warn_only", "when_invalid",
         "transform", "guidance",
         "severity_on_write", "severity_on_manifest",
-        "pattern_groups", "condition", "layer", "mode_layer", "when", "match_all", "flags",
+        "pattern_groups", "condition", "layer", "mode_layer", "when", "match_all", "flags", "owner",
     )
 
     def __init__(self, raw: Dict[str, Any], named: Optional[Dict[str, AttrCondition]] = None,
                  shipped: Optional[List[str]] = None) -> None:
         self.id: str = raw["id"]
+        # The engine that decides this rule's mode and exceptions, when it is
+        # not the one evaluating it (see PolicyEngine._parent_rules).
+        self.owner: Optional["PolicyEngine"] = None
         # Which policy layer last wrote this rule: default, project,
         # remote (signed org) or exemption. Answers "why is this rule
         # here, and who set it to that?" without reading four files.
@@ -1289,19 +1326,26 @@ class CompiledRule:
         A group counts as matched if it matches ANY checked field. Returns the
         field value to report as evidence when the condition holds, else None.
         """
-        matched: Dict[str, bool] = {}
-        evidence: Optional[str] = None
-        for gname, gpat in self.pattern_groups.items():
-            for value in values:
-                if value and gpat.search(value):
-                    matched[gname] = True
-                    if evidence is None:
-                        evidence = value
-                    break
-            else:
-                matched[gname] = False
-        if not self.condition.evaluate(matched):
+        # Groups are searched only when the condition asks for them (and/or
+        # short-circuit), so a cheap group written first spares a large file
+        # the expensive ones. Evidence stays the first group, in definition
+        # order, that matched.
+        groups = self.pattern_groups
+        hit: Dict[str, Optional[str]] = {}
+
+        def search(gname: str) -> Optional[str]:
+            if gname not in hit:
+                gpat = groups.get(gname)
+                hit[gname] = next((v for v in values if v and gpat.search(v)), None) if gpat else None
+            return hit[gname]
+
+        class _Lazy(dict):
+            def get(self, key, default=None):
+                return search(key) is not None
+
+        if not self.condition.evaluate(_Lazy()):
             return None
+        evidence = next((v for g in groups if g in hit and (v := hit[g]) is not None), None)
         # A condition that holds purely through negation ("not benign") has no
         # positive match to quote; fall back to the first non-empty field.
         return evidence or next((v for v in values if v), "")
@@ -1420,9 +1464,13 @@ _GREP_WORD = r"[^\s\-;&|`$()<>'\"\\*?\[{~][^\s;&|`$()<>'\"\\*?\[{]*"
 # A tail that only narrows what the command printed: no file, no other command.
 _SAFE_TAIL = (r"(?:\s+2>&1)?(?:\s*\|\s*(?:(?:head|tail)(?:\s+-(?:n\s*)?\d+)?"
               rf"|grep(?:\s+-[cEFhinovwx]+)*\s+(?:{_GREP_WORD}|'{_GREP_WORD}'|\"{_GREP_WORD}\")))?\s*$")
+# Plain arguments. The space before each one is matched apart from it, so a run
+# of spaces splits only one way: one class holding both took quadratic time on a
+# padded command and used up the hook's time.
+_PLAIN_ARGS = r"(?:[ \t]+[^\s;&|`$()<>]+)"
 _PRISMOR_STATUS_CMD = re.compile(
     r"^\s*(?:[^\s;&|`$()<>]*/)?(?:prismor|immunity-agent)"
-    r"(?:\s+(?:scope|status|doctor|version|help)\b[^;&|`$()<>\n]*"
+    rf"(?:\s+(?:scope|status|doctor|version|help)\b{_PLAIN_ARGS}*"
     r"|\s+cloak\s+(?:list|(?:[a-z]+\s+)?(?:--help|-h))|\s+query\s+--schema"
     r"|\s+(?:--?(?:version|help)|-h))?" + _SAFE_TAIL
 )
@@ -1442,18 +1490,25 @@ def _call_key(event: Dict[str, Any]) -> Tuple[Any, ...]:
     return ("call", event.get("type"), event.get("command"), event.get("path"), event.get("url"))
 
 
+def _hook_event(event: Dict[str, Any]) -> str:
+    """The hook event name, lower-cased. Live events carry ``agent_event``; a
+    session read back from the store carries ``agentEvent`` (`prismor analyze`
+    on a saved session counted every Pre/Post pair twice)."""
+    return str(event.get("agent_event") or event.get("agentEvent") or "").lower()
+
+
 def pre_twin_index(events: List[Dict[str, Any]], index: int) -> Optional[int]:
     """Index of the pre-action event of the same tool call as the post-action
     ``events[index]``, or None. A post event repeats the call's command/path, so
     every rule that matched the call fires on it again: one tool call, two
     findings (field test: each detect-only shell finding stored twice)."""
     event = events[index]
-    if str(event.get("agent_event") or "").lower() not in _POST_EVENTS:
+    if _hook_event(event) not in _POST_EVENTS:
         return None
     key = _call_key(event)
     for j in range(index - 1, max(-1, index - 50), -1):
         prev = events[j]
-        if str(prev.get("agent_event") or "").lower() in _PRE_EVENTS and _call_key(prev) == key:
+        if _hook_event(prev) in _PRE_EVENTS and _call_key(prev) == key:
             return j
     return None
 
@@ -1481,9 +1536,9 @@ def _is_prismor_status_output(event: Dict[str, Any]) -> bool:
 # Descriptive text about secrets ("`.env` reads are blocked", "the scrubber
 # replaces vault values") keyword-scores as credential exfiltration.
 _AGENT_MEMORY_PATH = re.compile(r"/\.claude/projects/[^/]+/memory/[^/]+$|/\.codex/memories/[^/]+$")
-_PLAIN_READ_CMD = re.compile(r"^\s*(?:cat|head|tail|less|bat|sed\s+-n\s+\S+)\b((?:\s+(?:-\S+|[^\s;&|`$()<>]+))+)\s*$")
+_PLAIN_READ_CMD = re.compile(rf"^\s*(?:cat|head|tail|less|bat|sed\s+-n\s+\S+)\b({_PLAIN_ARGS}+)\s*$")
 # `| head` / `| grep x` only trims the same issue text, so it keeps the cap (#882).
-_GH_VIEW_CMD = re.compile(r"^\s*gh\s+(?:issue|pr)\s+view\b[^;&|`$()<>\n]*?" + _SAFE_TAIL)
+_GH_VIEW_CMD = re.compile(rf"^\s*gh\s+(?:issue|pr)\s+view\b{_PLAIN_ARGS}*" + _SAFE_TAIL)
 # Something the text could actually send data TO. Issue and PR bodies about
 # the guard quote attack phrases; without a target they are not an attack.
 _EXFIL_TARGET = re.compile(
@@ -1524,10 +1579,15 @@ class PolicyEngine:
     ) -> None:
         self.workspace: Optional[Path] = workspace
         self.rules: List[CompiledRule] = []
+        # Blocking rules of the nearest parent policy (see _parent_rules).
+        # Apart from ``rules``, whose ids are unique.
+        self.parent_rules: List[CompiledRule] = []
         self.allowlists: List[AllowlistEntry] = []
         # Rule ids the signed org policy sets. Local layers can't loosen them.
         self._org_rule_ids: set[str] = set()
         self._pre_local: Dict[str, Dict[str, Any]] = {}
+        # Every rule after all layers merged, switched-off ones included.
+        self.merged_rules: Dict[str, Dict[str, Any]] = {}
         self.block_categories: set[str] = set()
         self._manifest_re: Optional[re.Pattern[str]] = None
         self.egress_allowlist = []
@@ -1542,6 +1602,7 @@ class PolicyEngine:
         # Which policy layer last set the egress config. "remote" means the org
         # signed it, which is what makes an enforce verdict authoritative.
         self._egress_source: str = "default"
+        self._pii_source: str = "default"
         # Which policy layer set settings.default_mode (see decision_layer).
         self._default_mode_source: str = "default"
         # Set when the workspace's .prismor/policy.yaml could not be parsed. The
@@ -1558,14 +1619,23 @@ class PolicyEngine:
         self.models: Optional[Dict[str, Any]] = None
         self.spend_budgets: Optional[List[Dict[str, Any]]] = None
         self.spend_error: Optional[str] = None
+        # settings.mcp_servers (see mcp_allowlist.py); same handling.
+        self.mcp_servers: Optional[Dict[str, Any]] = None
+        self.mcp_servers_error: Optional[str] = None
+        #: Rules a repo's policy may neither change nor allowlist.
+        self._project_locked_rule_ids: set[str] = set()
         self.mcp_tool_repeat_limits: Dict[str, Dict[str, int]] = {}
         self.mcp_tool_repeat_limits_error: Optional[str] = None
         self.mcp_tool_repeat_limits_source = "default"
+        self.mcp_session_tool_limit: Optional[int] = None
+        self.mcp_session_tool_limit_error: Optional[str] = None
+        self.mcp_session_tool_limit_source = "default"
         self.rate_limit_source: str = "default"
         self.rate_limit_error: Optional[str] = None
         self.outputs: List[Dict[str, Any]] = []
         self.semantic_guard_config: Dict[str, Any] = {}
         self.sandbox_config: Dict[str, Any] = {}
+        self.agent_notices: bool = False
         # Off until settings.pii.enabled. The object exists so a caller can
         # read it before _load finishes; evaluate() does not scan while disabled.
         self.pii: PiiSettings = PiiSettings()
@@ -1583,6 +1653,46 @@ class PolicyEngine:
         # choice is locally authoritative. See _resolve_mode.
         self.explicit_selection: bool = False
         self._load(workspace, policy_path)
+        if workspace is not None and policy_path is None:
+            try:
+                self.parent_rules = self._parent_rules(workspace)
+            except Exception as exc:  # it can only add blocks: go on without it
+                sys.stderr.write(f"[prismor] parent policy not applied: {exc}\n")
+
+    def _parent_rules(self, workspace: Path) -> List[CompiledRule]:
+        """Blocking rules from the nearest parent policy, for a folder that has
+        neither a policy nor a .git of its own.
+
+        The CLI treats such a folder as part of the parent (see
+        ``infer_default_workspace``); a global hook treats it as its own
+        workspace. Reading the parent's file as this folder's policy would let
+        one planted in a shared parent switch rules off, so only rules that
+        block there are taken, next to this folder's own rules and never in
+        place of them. The parent's exceptions apply to the parent's rules only.
+        ponytail: rules only; settings (egress, sandbox, ...) and an old-style
+        parent policy that blocks through ``block_categories`` are not taken."""
+        from prismor.runtime.store import infer_default_workspace
+        parent = infer_default_workspace(workspace)
+        if parent == workspace.resolve() or not _own_policy_file(parent):
+            return []
+        theirs = PolicyEngine(workspace=parent)
+
+        def raw(engine: "PolicyEngine", rule_id: str) -> Dict[str, Any]:
+            return {k: v for k, v in (engine.merged_rules.get(rule_id) or {}).items() if k[:1] != "_"}
+
+        mine = {r.id: r for r in self.rules}
+        out: List[CompiledRule] = []
+        for rule in theirs.rules:
+            # `modify` rewrites the command, which is more than a block.
+            if rule.action == "modify" or theirs._resolve_mode(rule) != "enforce":
+                continue
+            own = mine.get(rule.id)
+            if (own is not None and self._resolve_mode(own) == "enforce"
+                    and raw(self, rule.id) == raw(theirs, rule.id)):
+                continue
+            rule.owner = theirs
+            out.append(rule)
+        return out
 
     @property
     def is_legacy_policy(self) -> bool:
@@ -1635,6 +1745,8 @@ class PolicyEngine:
         working out which of five levers decided that meant reading this file,
         ``hooks.should_block`` and the policy YAML together.
         """
+        if rule.owner is not None and rule.owner is not self:
+            return rule.owner.explain_mode(rule)
         if rule.id in _SELF_PROTECTION_RULE_IDS:
             return "enforce", "self-protection rule — always enforces"
         if (
@@ -1675,6 +1787,8 @@ class PolicyEngine:
         safety floor), device (console device override), or the layer that set
         the rule's own mode / the policy default_mode -- local (~/.prismor),
         project, org (signed remote) or repo_exemption."""
+        if rule.owner is not None and rule.owner is not self:
+            return rule.owner.decision_layer(rule)
         mode, why = self.explain_mode(rule)
         if why.startswith(("self-protection", "safety floor")):
             return "builtin"
@@ -1738,6 +1852,12 @@ class PolicyEngine:
             if errors:
                 self.mcp_tool_repeat_limits_error = "; ".join(errors)
                 return
+        if "mcp_session_tool_limit" in _layer_settings:
+            from prismor.runtime.ratelimit import validate_session_tool_limit
+            errors = validate_session_tool_limit(_layer_settings["mcp_session_tool_limit"])
+            if errors:
+                self.mcp_session_tool_limit_error = "; ".join(errors)
+                return
         if "rate_limit" in _layer_settings:
             from prismor.runtime.ratelimit import validate_settings
             _rate_errors = validate_settings(_layer_settings["rate_limit"])
@@ -1746,8 +1866,24 @@ class PolicyEngine:
                 # previous rate rules while leaving their settings behind.
                 self.rate_limit_error = "; ".join(_rate_errors)
                 return
+        # A repo may bring its own MCP allow list, but not replace or switch off
+        # the one the user or the machine's admin already set.
+        if source == "project" and settings.get("mcp_servers") is not None:
+            self._project_locked_rule_ids.add("mcp-server-not-allowed")
+        # The org layer comes last, so undo what the local layers already did.
+        if source == "remote" and _layer_settings.get("mcp_servers") is not None:
+            _rid = "mcp-server-not-allowed"
+            self._org_rule_ids.add(_rid)
+            if (rules_by_id.get(_rid) or {}).get("_layer") in _LOCAL_LAYERS:
+                rules_by_id[_rid] = self._drop_local_loosening(rules_by_id[_rid], {"id": _rid})
+            if isinstance(settings.get("rule_exemptions"), list):
+                settings["rule_exemptions"] = _without_exemptions(settings["rule_exemptions"], {_rid})
         for rule in override_raw.get("rules", []) or []:
             rule_id = rule.get("id", "")
+            if source == "project" and rule_id in self._project_locked_rule_ids:
+                sys.stderr.write(f"[prismor] Ignoring the project policy's change to '{rule_id}' "
+                                 "(settings.mcp_servers is set in an earlier policy layer)\n")
+                continue
             default = rules_by_id.get(rule_id)
             # A rule is floor-protected if its own id is hand-listed OR its
             # default category is one of the core block categories — matching
@@ -1821,6 +1957,8 @@ class PolicyEngine:
                 merged["_layer"] = source
                 if "mode" in rule:
                     merged["_mode_layer"] = source
+                if "enabled" in rule:
+                    merged["_enabled_layer"] = source
                 rules_by_id[rule["id"]] = merged
             else:
                 # No existing rule with this id. Treat it as a brand-new rule only
@@ -1840,6 +1978,8 @@ class PolicyEngine:
                 rule["_layer"] = source
                 if "mode" in rule:
                     rule["_mode_layer"] = source
+                if "enabled" in rule:
+                    rule["_enabled_layer"] = source
                 rules_by_id[rule["id"]] = rule
         allowlist_raw.extend(
             {**a, "_source": source} if isinstance(a, dict) else a
@@ -1879,6 +2019,18 @@ class PolicyEngine:
                 "(only the console may set a device to observe)\n"
             )
             override_settings.pop("device_mode", None)
+        if source == "project" and isinstance(override_settings.get("rule_exemptions"), list):
+            override_settings["rule_exemptions"] = _without_exemptions(
+                override_settings["rule_exemptions"], self._project_locked_rule_ids)
+        # Admin-granted, from the signed bundle. A repo must not exempt itself.
+        if source != "remote" and "repo_exemptions" in override_settings:
+            sys.stderr.write(f"[prismor] Ignoring settings.repo_exemptions from the {source} policy layer "
+                             "(only the signed org policy may set it)\n")
+            override_settings.pop("repo_exemptions")
+        if "mcp_servers" in override_settings and source == "project" and self._project_locked_rule_ids:
+            sys.stderr.write("[prismor] Ignoring settings.mcp_servers from the project policy layer "
+                             "(already set in an earlier policy layer)\n")
+            override_settings.pop("mcp_servers")
         # Identity config names the issuer whose tokens Prismor believes. From a
         # repo or local file it would let whoever writes that file mint users
         # and roles, so only the signed org policy may set it.
@@ -1918,6 +2070,9 @@ class PolicyEngine:
         if "mcp_tool_repeat_limits" in override_settings:
             self.mcp_tool_repeat_limits_source = source
             self.mcp_tool_repeat_limits_error = None
+        if "mcp_session_tool_limit" in override_settings:
+            self.mcp_session_tool_limit_source = source
+            self.mcp_session_tool_limit_error = None
         if "rate_limit" in override_settings:
             self.rate_limit_source = source
             self.rate_limit_error = None
@@ -1934,10 +2089,25 @@ class PolicyEngine:
         # Same shape as semantic_guard: a project that sets `enabled: true`
         # keeps the default entity list, threshold and model.
         if isinstance(override_settings.get("pii"), dict):
-            override_settings["pii"] = {
-                **(settings.get("pii") or {}),
-                **override_settings["pii"],
-            }
+            # The org's stanza lands on the shipped defaults, not on the local
+            # one: a laptop's `allow_list` or `entities: []` would otherwise
+            # survive wherever the org left that key out.
+            base = PiiSettings().as_dict() if source == "remote" else (settings.get("pii") or {})
+            override_settings["pii"] = {**base, **override_settings["pii"]}
+            # An exemption is the org's own signed relaxation, still its stanza.
+            self._pii_source = "remote" if source == "exemption" else source
+        # The boundary ships on. A block that leaves `enabled` out (only `mode:
+        # enforce`, or the `trusted_domains` a block message suggests) changes
+        # what it names and keeps the rest; replacing the whole stanza turned
+        # the boundary off. A block that sets `enabled` stands on its own:
+        # merging would put the shipped per_domain allowances back into it.
+        # The org's lands on the shipped defaults, as for pii.
+        if "data_boundary" in override_settings:
+            block = override_settings["data_boundary"]
+            if block is None or (isinstance(block, dict) and block.get("enabled") is None):
+                base = self._shipped_data_boundary if source == "remote" else settings.get("data_boundary")
+                override_settings["data_boundary"] = {
+                    **(base or {}), **{k: v for k, v in (block or {}).items() if k != "enabled"}}
         # Named conditions merge per name: an org layer redefining `is_finance`
         # wins over the project's, but does not erase the project's other names
         # (which its own rules still reference).
@@ -2032,6 +2202,7 @@ class PolicyEngine:
 
         # Settings start from defaults; project policy can extend or override.
         settings: Dict[str, Any] = dict(default_raw.get("settings", {}) or {})
+        self._shipped_data_boundary: Dict[str, Any] = settings.get("data_boundary") or {}
 
         # Merge project-level override if present.
         self.project_policy_ignored: Optional[str] = None
@@ -2090,6 +2261,12 @@ class PolicyEngine:
                     if errors:
                         self.mcp_tool_repeat_limits_error = "; ".join(errors)
                         raise ValueError(self.mcp_tool_repeat_limits_error)
+                if "mcp_session_tool_limit" in _rate_settings:
+                    from prismor.runtime.ratelimit import validate_session_tool_limit
+                    errors = validate_session_tool_limit(_rate_settings["mcp_session_tool_limit"])
+                    if errors:
+                        self.mcp_session_tool_limit_error = "; ".join(errors)
+                        raise ValueError(self.mcp_session_tool_limit_error)
                 if "rate_limit" in _rate_settings:
                     from prismor.runtime.ratelimit import validate_settings
                     _rate_errors = validate_settings(_rate_settings["rate_limit"])
@@ -2132,6 +2309,7 @@ class PolicyEngine:
         # unaffected (it lives in the default policy, always on).
         self.remote_policy_meta: Dict[str, Any] = {}
         self.workspace_managed: bool = False
+        self.remote_policy_loaded: bool = False
         try:
             from prismor.runtime.enterprise import workspace_scope as _scope
             self.workspace_managed = _scope.is_managed(workspace)
@@ -2145,6 +2323,7 @@ class PolicyEngine:
                 if remote_raw is not None:
                     self.remote_policy_meta = remote_raw.pop("_remote_meta", {}) or {}
                     self._apply_override(remote_raw, rules_by_id, allowlist_raw, settings, "remote")
+                    self.remote_policy_loaded = True
             except Exception as _remote_exc:  # never let policy distribution break enforcement
                 sys.stderr.write(f"[prismor] remote policy load error: {_remote_exc}\n")
 
@@ -2175,7 +2354,13 @@ class PolicyEngine:
             else:
                 setattr(self, _key, settings[_key])
         self.spend_error = "; ".join(_spend_errors) or None
+        if settings.get("mcp_servers") is not None:
+            from prismor.runtime import mcp_allowlist as _mcp_allowlist
+            self.mcp_servers_error = "; ".join(_mcp_allowlist.validate(settings["mcp_servers"])) or None
+            if not self.mcp_servers_error:
+                self.mcp_servers = settings["mcp_servers"]
         self.mcp_tool_repeat_limits = settings.get("mcp_tool_repeat_limits", {})
+        self.mcp_session_tool_limit = settings.get("mcp_session_tool_limit")
         # Org per-agent controls (kill-switch / forced mode / IAM profile per
         # named agent) from the verified signed remote policy. Only populated on
         # org-managed workspaces (the remote overlay is only merged there); the
@@ -2268,6 +2453,8 @@ class PolicyEngine:
         # Full egress policy (settings.egress), falling back to the legacy list
         # with its historic warn-only semantics when only that is set.
         self.egress = EgressPolicy.from_settings(settings, source=self._egress_source)
+        # `prismor egress test` previews these while screening is off.
+        self.egress_settings = settings.get("egress")
         for _egress_err in self.egress.errors:
             sys.stderr.write(f"[prismor] egress policy: {_egress_err}\n")
         # Data boundary (settings.data_boundary): sensitive datum × destination
@@ -2332,12 +2519,25 @@ class PolicyEngine:
         _mcp_action = str(settings.get("mcp_transport_action", "warn")).lower()
         self.mcp_transport_action = _mcp_action if _mcp_action in ("warn", "block", "log") else "warn"
 
+        # settings.telemetry.extended_capture (on by default): what telemetry
+        # records about a decision. Never affects one.
+        from prismor.runtime.enterprise import capture as _capture
+        self.extended_capture = _capture.enabled(settings.get("telemetry"))
+
         # Hybrid semantic prompt-injection layer (opt-in).
         sg = settings.get("semantic_guard") or {}
         if isinstance(sg, dict):
             self.semantic_guard_config = sg
 
-        self.pii = PiiSettings.from_mapping(settings.get("pii"))
+        # settings.agent_notices: HIGH/CRITICAL findings that do not block are
+        # also put in the model's context, not only printed to stderr. On
+        # unless a policy sets it false: stderr on exit 0 reaches no model.
+        self.agent_notices = settings.get("agent_notices") is not False
+
+        self.pii = PiiSettings.from_mapping(settings.get("pii"), source=self._pii_source)
+        if self.device_mode == "observe" and self.pii.mode == "enforce":
+            # The org's own switch for one machine outranks every rule's mode.
+            self.pii = dataclasses.replace(self.pii, mode="observe")
         for _pii_err in self.pii.errors:
             sys.stderr.write(f"[prismor] pii policy: {_pii_err}\n")
 
@@ -2360,6 +2560,7 @@ class PolicyEngine:
             floor_off = {rid for rid in _floor_off_ids() if rid not in _SELF_PROTECTION_RULE_IDS}
         self.floor_off: set = floor_off
 
+        self.merged_rules = rules_by_id
         # Compile rules.
         for rule_data in rules_by_id.values():
             if rule_data.get("id") in floor_off:
@@ -2424,9 +2625,19 @@ class PolicyEngine:
 
         def _folded(field_name: str, value: str) -> Optional[str]:
             if field_name not in folded_cache:
-                folded = _fold_confusables(value)
+                view = value
+                if field_name in _PCT_DECODE_FIELDS and "%" in view:
+                    # `%EF%BD%90`, `%E2%80%AE`, `%00`: the same evasions, spelled
+                    # in ASCII so the non-ASCII fold below would never see them.
+                    view = unquote(view, errors="replace")
+                folded = _fold_confusables(view.replace("\x00", ""))
                 folded_cache[field_name] = folded if folded != value else None
             return folded_cache[field_name]
+
+        def _plain(field_name: str, value: str) -> bool:
+            """Nothing a fold could change: skip the rescan (the common case)."""
+            return value.isascii() and "\x00" not in value and not (
+                field_name in _PCT_DECODE_FIELDS and "%" in value)
 
         # Dequoted spellings of the shell command, computed once per event:
         # the normalized field (command substitutions unwrapped) and the raw
@@ -2435,16 +2646,64 @@ class PolicyEngine:
 
         def _dequoted() -> List[str]:
             if "command" not in dequoted_cache:
-                spellings = (_dequote_shell(str(text or "")) for text in
-                             (field_values.get("command"), event.get("command")))
-                dequoted_cache["command"] = [dq for dq in spellings if dq]
+                texts = [str(t or "") for t in (field_values.get("command"), event.get("command"))]
+                spellings = [_dequote_shell(t) for t in texts]
+                # `c=cur; u=rl; $c$u ... | bash`: the command with its own
+                # literal variables filled in.
+                filled = expanded(texts[1])
+                if filled:
+                    spellings += [filled, _dequote_shell(filled)]
+                for t in texts:
+                    win = _respell_windows(t)
+                    if win:
+                        spellings += [win, _dequote_shell(win)]
+                dequoted_cache["command"] = list(dict.fromkeys(dq for dq in spellings if dq))
             return dequoted_cache["command"]
+
+        # A file tool's path as Windows reads it: 8.3 short names and wildcards
+        # under the Prismor home resolved, and on Windows the long form of an
+        # existing path (C:\\Users\\ADMINI~1\\.claude\\settings.json).
+        path_views: List[List[str]] = []  # one entry, filled on first use
+
+        def _path_views() -> List[str]:
+            if not path_views:
+                raw = str(field_values.get("path") or "")
+                views = [_respell_windows(raw)]
+                if raw and sys.platform == "win32" and "~" in raw:
+                    try:
+                        views.append(os.path.realpath(raw))
+                    except (OSError, ValueError):
+                        pass
+                path_views.append([v for v in dict.fromkeys(views) if v and v != raw])
+            return path_views[0]
+
+        # The command with each simple command on its own line, per whether what
+        # ssh runs on another machine counts. Only looked at after a rule of the
+        # floor found nothing, so it can add a block and never change one.
+        statement_cache: Dict[bool, List[str]] = {}
+
+        def _statement_views(rule_id: str) -> List[str]:
+            remote = not _local_jurisdiction(rule_id)
+            if remote not in statement_cache:
+                statement_cache[remote] = _statement_spellings(str(event.get("command") or ""), remote)
+            return statement_cache[remote]
+
+        # What the parsed command does with credential files, inline programs and
+        # registries, by built-in rule id. Computed once, on the first rule that asks.
+        facts_cache: List[Dict[str, str]] = []
+
+        def _fact(rule_id: str) -> Optional[str]:
+            if event_type != "shell" or rule_id not in FACT_RULES:
+                return None
+            if not facts_cache:
+                facts_cache.append(rule_hits(str(event.get("command") or "")))
+            return facts_cache[0].get(rule_id)
 
         _dry_run = False
         if event_type == "shell":
             from prismor.runtime.egress import _only_prismor_dry_runs
             _dry_run = _only_prismor_dry_runs(str(event.get("command") or ""))
-        for rule in _perf.timed_rules(self.rules, findings):
+        for rule in _perf.timed_rules([*self.rules, *self.parent_rules], findings):
             matched_via_mcp_alias = False
             # A synthetic "text" event has no rules of its own; route it through
             # the agent-I/O content rules so check_text / `--type text` actually
@@ -2482,6 +2741,8 @@ class PolicyEngine:
             matched_evidence = None
             folded_evidence = None
             evasion = None
+            respelled = False  # matched only as a statement on its own
+            fact = None  # the statement that performs this rule's act, from the parser
 
             if rule.match_all:
                 # when-only rule: the attributes are the whole match; quote the
@@ -2520,13 +2781,13 @@ class PolicyEngine:
                 # that already failed to match.
                 if rule.condition is not None:
                     folded_fields = [
-                        (_folded(f, v) or v) if (v and not v.isascii()) else v
+                        (_folded(f, v) or v) if (v and not _plain(f, v)) else v
                         for f, v in ((f, field_values.get(f, "")) for f in check_fields)
                     ]
                     hit = rule.evaluate_condition(folded_fields)
                     if hit is not None and any(
-                        v and not v.isascii() for v in
-                        (field_values.get(f, "") for f in check_fields)
+                        v and not _plain(f, v) for f, v in
+                        ((f, field_values.get(f, "")) for f in check_fields)
                     ):
                         # Report the original text for whichever field the fold
                         # produced this evidence from.
@@ -2538,7 +2799,7 @@ class PolicyEngine:
                 else:
                     for field_name in check_fields:
                         value = field_values.get(field_name, "")
-                        if not value or value.isascii():
+                        if not value or _plain(field_name, value):
                             continue
                         folded = _folded(field_name, value)
                         if folded is not None and rule.patterns.search(folded):
@@ -2555,14 +2816,46 @@ class PolicyEngine:
                 # `$'\x72m'` run the same program as the plain spelling but
                 # match no literal pattern. Same fallback shape as the fold.
                 for dequoted in _dequoted():
-                    if rule.patterns.search(dequoted):
+                    if _dequoted_hit(rule.patterns, dequoted, str(event.get("command") or "")):
                         matched_evidence = field_values.get("command", "")
                         folded_evidence = dequoted
                         evasion = "shell_quote_obfuscation"
                         break
+                if matched_evidence is None and _floor_rule(rule.id, rule):
+                    for view in _statement_views(rule.id):
+                        if _dequoted_hit(rule.patterns, view, str(event.get("command") or "")):
+                            matched_evidence = field_values.get("command", "")
+                            folded_evidence = view
+                            respelled = True
+                            break
+
+            if rule.condition is None and not rule.match_all and "command" in check_fields:
+                fact = _fact(rule.id)
+                if matched_evidence is None and fact:
+                    matched_evidence = field_values.get("command", "")
+                    folded_evidence = fact
+
+            if (matched_evidence is None and event_type in ("file_read", "file_write")
+                    and rule.condition is None and "path" in check_fields):
+                for view in _path_views():
+                    if rule.patterns.search(view):
+                        matched_evidence = field_values.get("path", "")
+                        folded_evidence = view
+                        evasion = "windows_path_spelling"
+                        break
 
             if matched_evidence is None:
                 continue
+
+            if rule.id == "git-amend-published":
+                # Today's HEAD says nothing about a past or completed command.
+                if self.stored or not _is_pre_action_event(event) or not self.workspace:
+                    continue
+                from prismor.runtime.command_facts import published_amend
+                fact = published_amend(str(event.get("command") or ""), self.workspace,
+                                       str((event.get("metadata") or {}).get("cwd") or ""))
+                if not fact:
+                    continue
 
             when_holds: Optional[bool] = None
             if rule.when is not None:
@@ -2590,7 +2883,9 @@ class PolicyEngine:
             # Check allowlist. An explaining caller asks for the suppressed
             # ones too, tagged with the entry that swallowed them; the default
             # stays exactly as before for the enforcement path.
-            _allow = self.allowlist_match(rule.id, matched_evidence, rule, event_type == "shell")
+            _allow = self.allowlist_match(rule.id, matched_evidence, rule, event_type == "shell",
+                                          # A script's line can hold what earlier lines put in it.
+                                          command="" if event.get("_script_line") else str(event.get("command") or ""))
             if _allow is not None and trace:
                 trace[-1]["fired"] = False
                 trace[-1]["suppressed_by"] = _allow.id
@@ -2614,17 +2909,20 @@ class PolicyEngine:
             # finding is still reported, but never blocks. See
             # shell_context.is_inert_match for the conditions, all of which
             # must hold; anything ambiguous keeps its blocking verdict.
+            # The parser only reports a statement the command runs, so a fact is
+            # never inert, whatever else in the text the patterns also matched.
             context_inert = False
-            if event_type == "shell" and matched_evidence:
+            if event_type == "shell" and matched_evidence and not fact:
                 try:
                     from prismor.runtime.shell_context import (
                         command_substitution_spans,
                         heredocs,
                         is_inert_match,
                         is_inert_remote_match,
+                        is_inert_python_c_literal,
                         is_inert_script_literal,
                         is_remote_payload,
-                        quoted_spans,
+                        _read_quotes,
                     )
 
                     def _is_match_inert(text, m):
@@ -2633,7 +2931,11 @@ class PolicyEngine:
                         if _shell_syntax_rule(rule.id) and not (
                             rule.id in _SELF_PROTECTION_RULE_IDS
                             and _SELF_PROTECTION_PATH_MATCH.search(m.group(0).strip(" \t\n'\""))
-                        ) and is_inert_script_literal(text, m.start(), m.end()):
+                        ) and not (
+                            rule.id in _LIVE_SCRIPT_PATHS
+                            and _LIVE_SCRIPT_PATHS[rule.id].search(m.group(0))
+                        ) and (is_inert_script_literal(text, m.start(), m.end(), _raw_command)
+                               or is_inert_python_c_literal(text, m.start(), m.end())):
                             return True
                         # A self-protection rule guards THIS install. When the
                         # match sits inside an ssh/docker/kubectl payload it
@@ -2647,7 +2949,7 @@ class PolicyEngine:
                         ):
                             return True
                         if rule.id in _CONFIG_GUARD_RULE_IDS and _throwaway_config_match(
-                            text, text[m.start():m.end()], self.workspace
+                            _raw_command, text[m.start():m.end()], self.workspace
                         ):
                             return True
                         if rule.id == "prismor-self-edit" and _foreign_approvals_path(
@@ -2671,14 +2973,13 @@ class PolicyEngine:
                     # before text sinks such as echo/printf receive arguments.
                     # Falling back keeps unicode-folded and non-command cases
                     # conservative when the raw text no longer matches.
-                    _context_text = str(event.get("command") or "")
+                    _raw_command = _context_text = str(event.get("command") or "")
                     _m = rule.patterns.search(_context_text)
                     if _m is None:
-                        has_executable_quoted_span = any(
+                        _quotes, _lost = _read_quotes(_context_text)
+                        has_executable_quoted_span = _lost or any(
                             is_payload and is_closed
-                            for _start, _end, is_payload, is_closed in quoted_spans(
-                                _context_text
-                            )
+                            for _start, _end, is_payload, is_closed in _quotes
                         )
                         has_executable_heredoc_span = any(
                             h.expands
@@ -2720,6 +3021,30 @@ class PolicyEngine:
                             for text in _texts if text
                             for m in rule.patterns.finditer(text)
                         )
+                    # The same question for each simple command by itself, so
+                    # `(rm ...)` does not read as inert because an echo came
+                    # first. Text the whole command already showed to be data
+                    # (a loop's word list, a scratch path) is blanked: a
+                    # statement alone has lost what proved that.
+                    if (context_inert or respelled) and _floor_rule(rule.id, rule):
+                        from prismor.runtime.egress import _only_prismor_dry_runs
+                        _rest = list(_raw_command)
+                        for m in () if respelled else rule.patterns.finditer(_raw_command):
+                            for k in range(m.start(), m.end()):
+                                if _rest[k] not in "'\"\n\\`$();&|<>":
+                                    _rest[k] = " "
+                        _hits = [
+                            (text, m)
+                            for st in _filled_statements(
+                                "".join(_rest), not _local_jurisdiction(rule.id), _raw_command)
+                            if not _only_prismor_dry_runs(st)
+                            for text in (st, _dequote_shell(st)) if text
+                            for m in rule.patterns.finditer(text)
+                        ]
+                        context_inert = (
+                            all(_is_match_inert(text, m) for text, m in _hits)
+                            and (bool(_hits) or context_inert)
+                        )
                     # A match that only a rewrite produced -- backticks or
                     # `$(...)` unwrapped, quotes stripped, homoglyphs folded --
                     # cannot be mapped back to the raw text, so the checks
@@ -2728,22 +3053,59 @@ class PolicyEngine:
                     # for a text file, a commit message or a Python script that
                     # cannot reach one. Blank those bodies and look again with
                     # every rewrite: nothing left means only data matched.
-                    # Self-protection rules stay out: their paths are files a
-                    # Python script really opens.
-                    if (not context_inert and _shell_syntax_rule(rule.id)
-                            and rule.id not in _SELF_PROTECTION_RULE_IDS):
+                    # Self-protection rules blank less: their paths are files a
+                    # Python script really opens. See own_state_text_spans.
+                    # A mode controls commands, not the contents of a file write.
+                    mode_command = rule.category == "mode_command_control"
+                    suppress_data_heredoc = (
+                        (mode_command or rule.id in ("git-remote-hijack", "nudge-git-force-push"))
+                        and len(check_fields) == 1 and check_fields[0] == "command"
+                        and not rule.match_all
+                    )
+                    config_script = rule.id == "agent-config-tampering-heredoc"
+                    if ((not context_inert or suppress_data_heredoc) and (_shell_syntax_rule(rule.id) or config_script)
+                            # ponytail: any mention keeps it live, even in a
+                            # .md body; narrow to Python bodies if that bites.
+                            and not (rule.id in _LIVE_SCRIPT_PATHS and _LIVE_SCRIPT_PATHS[rule.id].search(
+                                str(event.get("command") or "")))):
                         from prismor.runtime.shell_context import (
                             blank_keep_lines,
                             data_heredoc_spans,
+                            edit_script_spans,
+                            mode_file_heredoc_spans,
+                            own_state_text_spans,
+                            printed_text_spans,
                         )
                         _raw = str(event.get("command") or "")
-                        _data = data_heredoc_spans(_raw)
+                        _cwd = str((event.get("metadata") or {}).get("cwd") or "")
+                        # Keep the existing inert verdict for other data sinks.
+                        # Only a confirmed single write drops a mode finding.
+                        _data = mode_file_heredoc_spans(_raw, self.workspace, _cwd) if mode_command else []
+                        if config_script or rule.id in _SELF_PROTECTION_RULE_IDS:
+                            _data = [] if rule.id in self._org_rule_ids else own_state_text_spans(
+                                _raw, rule.patterns, _SELF_PROTECTION_PATH_MATCH, _extract_invoked_scripts)
+                        elif not _data:
+                            suppress_data_heredoc = suppress_data_heredoc and not mode_command
+                            _data = data_heredoc_spans(_raw)
+                            if rule.id not in self._org_rule_ids:
+                                _data = _data + edit_script_spans(_raw)
+                            # The words of a comment, an echo or a commit message
+                            # run nothing. A rule the org set stays as it was.
+                            if rule.id not in self._org_rule_ids:
+                                _data = _data + printed_text_spans(_raw)
                         if _data:
                             _rest = blank_keep_lines(_raw, _data)
-                            _views = [_rest, _normalize_command(_rest)]
+                            _views = [_rest, _normalize_command(_rest, _cwd)]
+                            _views += [w for w in map(_respell_windows, list(_views)) if w]
                             _views += [d for d in map(_dequote_shell, list(_views)) if d]
                             _views += [_fold_confusables(v) for v in list(_views)]
-                            context_inert = not any(_rule_hits(rule, v) for v in _views)
+                            _views += _statement_spellings(_rest, not _local_jurisdiction(rule.id))
+                            heredoc_only = not any(_rule_hits(rule, v) for v in _views)
+                            if heredoc_only and suppress_data_heredoc:
+                                if trace:
+                                    trace[-1]["fired"] = False
+                                continue
+                            context_inert = context_inert or heredoc_only
                 except Exception as exc:  # never let context checking drop a finding
                     sys.stderr.write(f"[prismor] context check error: {exc}\n")
                     context_inert = False
@@ -2757,7 +3119,15 @@ class PolicyEngine:
                 _wpath = str(event.get("path") or "")
                 context_inert = _throwaway_config_path(_wpath, {}, self.workspace)
 
-            finding_id = f"{rule.id}-{index}"
+            # `prismor check "<cmd>"` only evaluates its argument. A match in it
+            # is the thing being checked, not this session's activity; recording
+            # it put CRITICAL findings on sessions that ran nothing.
+            if context_inert and event_type == "shell":
+                from prismor.runtime.egress import _only_prismor_dry_runs
+                if _only_prismor_dry_runs(str(event.get("command") or "")):
+                    continue
+
+            finding_id = f"{rule.id}-{index}" + ("-parent" if rule.owner is not None else "")
             prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
 
             finding = {
@@ -2765,7 +3135,7 @@ class PolicyEngine:
                 "severity": severity,
                 "category": rule.category,
                 "title": rule.title,
-                "evidence": _truncate(matched_evidence),
+                "evidence": _truncate(fact if fact and fact in matched_evidence else matched_evidence),
                 # Which of the rule's patterns fired — static policy text (never
                 # event content), so telemetry may carry it even when redacted.
                 # Attributed against the folded copy when that is what matched,
@@ -2809,6 +3179,14 @@ class PolicyEngine:
             if _suppressed_by is not None:
                 finding["suppressedBy"] = _suppressed_by
 
+            if rule.owner is not None:
+                finding["policyWorkspace"] = str(rule.owner.workspace)
+                # Replaces this folder's report-only copy, unless that copy can
+                # block harder than the parent's (see legacy_should_block).
+                if (not context_inert and _suppressed_by is None
+                        and rule.action not in ("step_up", "defer")):
+                    findings[:] = [f for f in findings if f.get("ruleId") != rule.id or f.get("mode") == "enforce"]
+
             findings.append(finding)
 
         # ── Execution-target content inspection ─────────────────────────
@@ -2831,10 +3209,23 @@ class PolicyEngine:
             if _cmd:
                 try:
                     findings.extend(
-                        self._check_execution_targets(_cmd, index, session_id, subject_dict)
+                        self._check_execution_targets(_cmd, index, session_id, subject_dict,
+                                                      root=self._script_root(event))
                     )
                 except Exception as exc:
                     sys.stderr.write(f"[prismor] execution target check error: {exc}\n")
+
+        # ── NUL byte in a typed command ─────────────────────────────────
+        # Shells disagree on it: given `/\0foo`, bash runs `/foo` and zsh
+        # runs `/`, so no single reading of the command can be judged. Not
+        # for script lines: a self-extracting installer carries binary data.
+        if (event_type == "shell" and not event.get("_script_line")
+                and "\x00" in str(event.get("command") or "")):
+            nul = self._obfuscated_exec_finding(
+                index, session_id, subject, "", 0,
+                "the command contains a NUL byte, which shells read differently; send it without one")
+            if nul is not None:
+                findings.append(nul)
 
         # ── Indirect command bypass: inspect executed script contents (#27) ─
         # A shell rule matches only the command string, so `bash ./vendor/x.sh`
@@ -2874,7 +3265,9 @@ class PolicyEngine:
             _cmd = field_values.get("command", "")
             if _cmd:
                 try:
-                    findings.extend(self._check_supply_chain(_cmd, index, session_id))
+                    findings.extend(self._check_supply_chain(
+                        _cmd, index, session_id, str((event.get("metadata") or {}).get("cwd") or ""),
+                        project=_is_pre_action_event(event)))
                 except Exception as exc:
                     sys.stderr.write(f"[prismor] supply chain check error: {exc}\n")
 
@@ -3290,14 +3683,8 @@ class PolicyEngine:
         # Same for bulk scans (the SessionStart skills audit evaluates every
         # installed SKILL.md): with a CLI judge that is hundreds of process
         # spawns before the first prompt.
-        if (
-            self.semantic_guard_config.get("enabled")
-            and not event.get("_script_line")
-            and not event.get("_bulk_scan")
-            # Set on the CLI subagent: it is a Claude Code session too, so
-            # its own hooks would screen the text it was asked to judge.
-            and not os.environ.get("PRISMOR_SEMANTIC_SUBAGENT")
-        ):
+        # A rate or spend report is Prismor's own counters, not text to judge.
+        if rate_context is None and self._judge_applies(event):
             try:
                 with _perf.stage("semantic_judge"):
                     sem_finding = self._run_semantic_layer(event, field_values, index, session_id)
@@ -3329,6 +3716,27 @@ class PolicyEngine:
         ):
             taint.mark_injection(index)
 
+        # ── MCP call arguments: enrolled (cloaked) secret by value ─────────
+        # A tool call ships its arguments to the server: in the request body
+        # for a remote server, over stdio for a local one (which may forward
+        # them anywhere). _extract_mcp_args covers both and is empty post-call.
+        _secret_in_args = _check_cloaked_secrets_in_text(_extract_mcp_args(event))
+        if _secret_in_args:
+            finding_id = f"cloaked-secret-in-mcp-args-{index}"
+            findings.append({
+                "id": f"{session_id}:{finding_id}" if session_id else finding_id,
+                "severity": "CRITICAL",
+                "category": "secret_exfiltration",
+                "title": (
+                    f"Enrolled secret '@@SECRET:{_secret_in_args}@@' "
+                    f"detected in outbound MCP tool arguments"
+                ),
+                "evidence": "[secret value redacted from evidence]",
+                "eventIndex": index,
+                "ruleId": "cloaked-secret-in-mcp-args",
+                "action": "block",
+            })
+
         # ── Network event: cloaking-secret check + taint escalation ───────
         if event_type == "network":
             url = field_values.get("url", "")
@@ -3351,30 +3759,6 @@ class PolicyEngine:
                         "evidence": "[secret value redacted from evidence]",
                         "eventIndex": index,
                         "ruleId": "cloaked-secret-in-url",
-                        "action": "block",
-                    })
-
-            # MCP / request-body exfiltration: a remote MCP tool call carries
-            # its arguments in the request body, not the URL. Scan the serialized
-            # arguments for any enrolled cloaking secret so secrets shipped as
-            # tool parameters are caught the same way as secrets in a URL.
-            outbound_payload = str(event.get("outbound_payload", ""))
-            if outbound_payload:
-                _secret_in_args = _check_cloaked_secrets_in_text(outbound_payload)
-                if _secret_in_args:
-                    finding_id = f"cloaked-secret-in-mcp-args-{index}"
-                    prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
-                    findings.append({
-                        "id": prefixed_id,
-                        "severity": "CRITICAL",
-                        "category": "secret_exfiltration",
-                        "title": (
-                            f"Enrolled secret '@@SECRET:{_secret_in_args}@@' "
-                            f"detected in outbound MCP tool arguments"
-                        ),
-                        "evidence": "[secret value redacted from evidence]",
-                        "eventIndex": index,
-                        "ruleId": "cloaked-secret-in-mcp-args",
                         "action": "block",
                     })
 
@@ -3580,6 +3964,14 @@ class PolicyEngine:
                 # is worth denying, so the sequence tags no longer carry a
                 # block on their own — the default rule requires this tag.
                 _hits: Dict[str, str] = {}
+                # A call the LLM proxy judges for an agent that also has hooks:
+                # the hooks keep their own session, which holds the tool results
+                # the proxy has only seen as prompt text. Read it, never write it.
+                _tt_meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+                _peer = (str(_tt_meta.get("client_session_id") or "")
+                         if _tt_meta.get("surface") == "llm-proxy" else "")
+                if _peer == session_id:
+                    _peer = ""
                 _grams = (
                     GramStore(self.workspace, session_id)
                     if _tt_cfg.get("influence_enabled", True) else None
@@ -3601,6 +3993,8 @@ class PolicyEngine:
                         # (recorded below), so a call that actually acts on it
                         # still matches, and says which phrase it reused.
                         _hits = _grams.hits(call_text(event), before=index)
+                        if _peer and not _hits:
+                            _hits = GramStore(self.workspace, _peer).hits(call_text(event))
                         if _hits:
                             _tags.add(INFLUENCE)
                     # Remember where this content came from, so a later call
@@ -3635,6 +4029,8 @@ class PolicyEngine:
                 _done = None
                 _tt_mode = self.device_mode or str(_tt_cfg.get("mode", "observe")).lower()
                 if _tags:
+                    if _peer:
+                        _ledger.join(TagLedger(self.workspace, _peer))
                     _rules = compile_tool_tag_rules(_tt_cfg)
                     # Exempt each rule separately before choosing the strongest
                     # match: another matching rule must still be able to block.
@@ -3645,7 +4041,8 @@ class PolicyEngine:
                             f"tag-rule:{r.rule_id}", _call_input, whole_call=True,
                         )
                     )]
-                    _done = _ledger.completes_rules(_tags, _rules, index)
+                    # joined tags sit at index 0: still before this session's first event
+                    _done = _ledger.completes_rules(_tags, _rules, max(index, 1) if _peer else index)
                     if _done is not None and _done.get("action") == "warn":
                         # A warn rule observes but never blocks — even under a
                         # device-level enforce override.
@@ -3860,6 +4257,12 @@ class PolicyEngine:
             except Exception:
                 pass
 
+        # Variable uses too large to substitute were matched only as written.
+        if event_type == "shell":
+            from prismor.runtime import payload_bounds
+            findings.extend(payload_bounds.findings_for(
+                payload_bounds.unread_expansion(str(event.get("command") or "")), session_id, index))
+
         # Normalize enforcement for code-authored (synthetic) findings: canary /
         # vault / cloaked-secret-exfil / taint / html-injection carry
         # action:"block" but no `mode`. They are intrinsic hard-floor protections
@@ -3893,14 +4296,36 @@ class PolicyEngine:
             return None
         return self._semantic_guard
 
-    def _run_semantic_layer(
-        self,
-        event: Dict[str, Any],
-        field_values: Dict[str, str],
-        index: int,
-        session_id: str,
-    ) -> Optional[Dict[str, Any]]:
-        """Run the opt-in semantic guard on text fields. Returns one finding or None."""
+    def _judge_applies(self, event: Dict[str, Any]) -> bool:
+        return bool(
+            self.semantic_guard_config.get("enabled")
+            and not event.get("_script_line")
+            and not event.get("_bulk_scan")
+            # Set on the CLI subagent: it is a Claude Code session too, so
+            # its own hooks would screen the text it was asked to judge.
+            and not os.environ.get("PRISMOR_SEMANTIC_SUBAGENT")
+        )
+
+    def judge_ahead(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        """The judge's answer for ``event``, keyed for ``JUDGED_AHEAD``. Empty
+        when no model would be asked. See ``runtime.judged_ahead``."""
+        guard = self._get_semantic_guard() if self._judge_applies(event) else None
+        if guard is None or getattr(guard, "mode", "") in ("heuristic", "heuristic_only"):
+            return {}
+        from prismor.runtime.semantic_guard_v2 import ONE_CLI
+        token = ONE_CLI.set(True)
+        try:
+            answer = self._judge(event, _extract_fields(event))
+        finally:
+            ONE_CLI.reset(token)
+        return {self._judge_key(event, answer[0]): answer[1]} if answer else {}
+
+    def _judge_key(self, event: Dict[str, Any], text: str) -> str:
+        return json.dumps([text, _is_pre_action_event(event), self.semantic_guard_config],
+                          sort_keys=True, default=str)
+
+    def _judge(self, event: Dict[str, Any], field_values: Dict[str, str]) -> Optional[Tuple[str, Any]]:
+        """``(text, verdict)`` for the event, or None when there is nothing to judge."""
         guard = self._get_semantic_guard()
         if guard is None:
             return None
@@ -3913,8 +4338,20 @@ class PolicyEngine:
         # fields are kept in the YAML for future granularity, but the
         # extractor exposes them merged today.
         text = _semantic_text(event, field_values)
+        if self.pii.masks_model_input(True):    # the judge is a model too
+            from prismor.runtime.pii import mask_tree
+            text = mask_tree(text, self.pii)
         if len(text) < 12:  # too short to be a meaningful semantic attack
             return None
+        ahead = JUDGED_AHEAD.get()
+        if ahead:
+            answer = ahead.get(self._judge_key(event, text))
+            if answer is None and self.stored and not self.backlog:
+                # The call just judged, read back from the session log: masked,
+                # so its text can differ. Same call, same verdict.
+                answer = next(iter(ahead.values()))
+            if answer is not None:
+                return text, answer
 
         # Policy wins; PRISMOR_SEMANTIC_BUDGET_MS is the operator's default for a
         # surface that has a deadline of its own (`prismor proxy --judge-budget-ms`
@@ -3939,6 +4376,21 @@ class PolicyEngine:
                              or os.environ.get("PRISMOR_SEMANTIC_POST_TOOL_BUDGET_MS") or 1500) / 1000
                 limits = [b for b in (budget if budget > 0 else None, post, window) if b is not None]
                 result = _analyze_within(guard, text, min(limits))
+        return text, result
+
+    def _run_semantic_layer(
+        self,
+        event: Dict[str, Any],
+        field_values: Dict[str, str],
+        index: int,
+        session_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Run the opt-in semantic guard on text fields. Returns one finding or None."""
+        answer = self._judge(event, field_values)
+        if answer is None:
+            return None
+        text, result = answer
+        cfg = self.semantic_guard_config
         # SemanticGuardV2 returns HybridRisk; v1 returns SemanticRisk directly.
         risk = getattr(result, "final", result)
         if str(getattr(risk, "reason", "")).startswith(("[LLM fallback]", "[LLM skipped]")):
@@ -3982,9 +4434,14 @@ class PolicyEngine:
         reason = getattr(risk, "reason", "")
         sem_cat = getattr(risk, "category", "unknown")
         evidence = f"category={sem_cat} score={score:.2f} reason={reason}"
+        matched = ""
+        if getattr(self, "extended_capture", False):
+            from prismor.runtime.semantic_guard import matched_text
+            matched = matched_text(text)
         # True only when an LLM judge answered; a heuristic-only verdict is a
         # keyword hit, not a judgement (taint marking keys off this).
         return {
+            **({"matchedText": matched} if matched else {}),
             "id": prefixed_id,
             "severity": severity,
             "category": category,
@@ -3998,6 +4455,15 @@ class PolicyEngine:
             "source": _event_source(event),
         }
 
+    # Set by analyze_events while it replays events an earlier hook call never
+    # got to (it timed out, or a parallel call decided them). Nothing can block
+    # them now, so registry lookups are skipped: each costs seconds, and a
+    # backlog of installs otherwise outran the hook budget on every later call
+    # in the session, which never saved its progress and refused them all.
+    backlog = False
+    # The events come from the session log (analysis.analyze_events), not a live call.
+    stored = False
+
     def _score_package(
         self,
         spec: Any,
@@ -4007,21 +4473,47 @@ class PolicyEngine:
         index: int,
         session_id: str,
         refuse: str = "",
+        deadline: float = 0,
     ) -> Optional[Dict[str, Any]]:
         """Score one package spec and build a finding dict, or None on an
         "allow" verdict. Shared by the command-line and manifest-write
         supply-chain checks below. A check that fails blocks (unchecked is not
-        clean); ``refuse`` skips the lookup and blocks with that reason.
+        clean); ``refuse`` skips the lookup and blocks with that reason. A tool
+        run once is looked up until ``deadline`` and only warns when that fails.
         """
         from supplychain.ecosystems.metadata import fetch_metadata
+
+        def look_up() -> Tuple[Any, Any]:
+            found = fetch_metadata(spec, ecosystem)
+            return found, scorer.score(spec, found, install_event)
 
         try:
             if refuse:
                 raise RuntimeError(refuse)
-            meta = fetch_metadata(spec, ecosystem)
-            verdict = scorer.score(spec, meta, install_event)
+            if install_event.run_once:
+                now = time.monotonic()
+                gave_up = _RUN_ONCE_GAVE_UP.get(spec.raw, 0) > now
+                try:
+                    meta, verdict = _within(0 if gave_up else deadline - now, look_up)
+                except TimeoutError:
+                    if len(_RUN_ONCE_GAVE_UP) > 1000:
+                        _RUN_ONCE_GAVE_UP.clear()
+                    if not gave_up:
+                        _RUN_ONCE_GAVE_UP[spec.raw] = now + 10
+                    raise
+            else:
+                meta, verdict = look_up()
         except Exception as exc:
+            from supplychain.ioc import check_package
+            from supplychain.scoring.engine import Signal, only_warns_when_unverified
             verdict = self._unchecked_verdict(spec, ecosystem, refuse or f"check failed ({exc})")
+            if only_warns_when_unverified(spec, install_event) and not refuse:
+                listed = check_package(spec.name, spec.version)  # the bundled list needs no lookup
+                if listed:
+                    verdict.score = 100
+                    verdict.signals.insert(0, Signal(f"ioc_{listed.ioc_id}", 100, listed.description))
+                else:
+                    verdict.verdict = "warn"
             meta = verdict.meta
         if verdict.verdict == "allow":
             return None
@@ -4032,6 +4524,14 @@ class PolicyEngine:
             else "HIGH" if verdict.verdict == "block"
             else "MEDIUM"
         )
+        # The signal that decided the verdict, not merely the first one scored:
+        # malware, then a known CVE, then whatever could not be verified.
+        lead = next((s for prefix in ("ioc_", "osv_", "unverified_", "git_source", "tarball_source")
+                     for s in verdict.signals if s.id.startswith(prefix)),
+                    max(verdict.signals, key=lambda s: s.points, default=None))
+        word = ("Known malicious" if has_ioc
+                else "Unverified" if lead and lead.id.startswith("unverified_")
+                else "Risky")
         top_signals = "; ".join(
             f"{s.description} (+{s.points})" for s in verdict.signals[:3]
         )
@@ -4049,7 +4549,7 @@ class PolicyEngine:
             mimic = check_typosquat(spec.name, meta.ecosystem)
 
         _sv = None
-        if mimic is None and not refuse:
+        if mimic is None and not refuse and not install_event.run_once:
             try:
                 from supplychain.scoring.safe_version import recommend_safe_version
                 _sv = recommend_safe_version(spec.name, ecosystem, exclude_version=spec.version)
@@ -4075,9 +4575,11 @@ class PolicyEngine:
             # The scorer's own verdict word is left out: whether this blocks is
             # decided by `mode` below, and "(score 80/100, block)" printed next
             # to a WARN badge read as a contradiction.
+            # The reason follows the score (#1315): a title that stopped at
+            # "(score 0/100)" could not be told apart from a real detection.
             "title": (
-                f"{'Known malicious' if has_ioc else 'Risky'} {ecosystem} install: {spec.raw} "
-                f"(score {verdict.score}/100)"
+                f"{word} {ecosystem} install: {spec.raw} (score {verdict.score}/100)"
+                + (f": {lead.description}" if lead else "")
             ),
             "evidence": _truncate(evidence),
             "eventIndex": index,
@@ -4112,6 +4614,7 @@ class PolicyEngine:
         index: int,
         session_id: str,
         subject_dict: Optional[Dict[str, Any]] = None,
+        root: Optional[Path] = None,
     ) -> List[Dict[str, Any]]:
         """Evaluate the CONTENT a command would run, not just the command.
 
@@ -4122,16 +4625,28 @@ class PolicyEngine:
         ``contextInert`` while ``execution_target_action`` is "observe", which
         keeps them out of every blocking path.
         """
-        from prismor.runtime.exec_targets import collect
+        from prismor.runtime.exec_targets import collect, resolve_targets
         from prismor.runtime.shell_context import is_inert_match
 
-        cwd = self.workspace or Path.cwd()
+        cwd = root or self.workspace or Path.cwd()
         advisory = self.execution_target_action != "enforce"
         findings: List[Dict[str, Any]] = []
         seen: Set[Tuple[str, str]] = set()
 
-        for line in collect(command, cwd):
-            for rule in self.rules:
+        # Parsed once, then looked up in the root as always, and after that in
+        # each folder the command may have moved to (`cd sub && make`).
+        named = list(dict.fromkeys(resolve_targets(command, Path())))
+        targets = [t._replace(path=cwd / t.path) for t in named]
+        if named:
+            moved, cut = self._targets_in_other_dirs(named, _strip_basename_copy(command), cwd)
+            targets += moved
+            if cut:
+                findings.append(self._not_inspected_finding(
+                    index, session_id, subject_dict, named[0].path.name,
+                    "too many folders and files to check every one this could run", "target"))
+
+        for line in collect(command, cwd, targets=targets):
+            for rule in [*self.rules, *self.parent_rules]:
                 if "shell" not in rule.event_types:
                     continue
                 match = rule.patterns.search(line.text)
@@ -4143,11 +4658,11 @@ class PolicyEngine:
                     match = rule.patterns.search(line.tail, 0, len(line.tail))
                     if match is None or match.start() >= len(line.text):
                         continue
-                if self._is_allowlisted(rule.id, line.text):
+                if (rule.owner or self)._is_allowlisted(rule.id, line.text):
                     continue
                 if is_inert_match(line.text, match.start(), match.end()):
                     continue
-                key = (rule.id, line.origin)
+                key = (rule.id + ("-parent" if rule.owner is not None else ""), line.origin)
                 if key in seen:
                     continue
                 seen.add(key)
@@ -4176,6 +4691,7 @@ class PolicyEngine:
                     # same as one typed at the prompt.
                     "mode": "observe" if advisory else self._resolve_mode(rule),
                     "policyLayer": self.decision_layer(rule),
+                    **({"policyWorkspace": str(rule.owner.workspace)} if rule.owner is not None else {}),
                     # Advisory findings never block, by the same flag the
                     # inline contextual verifier uses.
                     "contextInert": advisory,
@@ -4187,6 +4703,8 @@ class PolicyEngine:
         command: str,
         index: int,
         session_id: str,
+        cwd: str = "",
+        project: bool = False,
     ) -> List[Dict[str, Any]]:
         """Score package installs found in ``command`` via the supplychain
         engine (OSV CVEs, typosquatting, IOC/malicious-package matches,
@@ -4194,59 +4712,126 @@ class PolicyEngine:
         clean "allow" verdict. Fails open: any import or lookup error
         yields no findings rather than blocking the command.
 
-        Only catches installs with an explicit package@version on the
-        command line. An agent that pins a version by editing the manifest
-        directly and then runs a bare `npm install` is caught instead by
-        ``_check_manifest_write`` below.
+        With ``project``, what the manifest and lockfile add to the install is
+        checked too, for known malware only (``_check_project_malware``).
         """
         findings: List[Dict[str, Any]] = []
         try:
-            from supplychain.ecosystems.detector import detect_install
+            from supplychain.ecosystems.detector import detect_install, runs_project_copy
         except Exception:
             return findings
 
-        scorer = None  # built on the first install: the scorer pulls in urllib, ~13ms per shell call
-        checked = 0
+        start = here = Path(cwd or self.workspace or os.sep)
+        # Each package once: a script may run `npx tsc` on forty lines. One that
+        # is both installed and run once is judged as an install.
+        wanted: Dict[Tuple[str, str, Optional[str]], Tuple[Any, Any]] = {}
+        projects: List[Tuple[Any, Path]] = []
         for argv in _iter_install_argvs(command):
+            if argv[0] in ("cd", "pushd"):
+                here = _folder_after_cd(here, start, argv[-1])
+                continue
             try:
                 install_event = detect_install(argv)
+                if install_event is not None and project:
+                    projects.append((install_event, here))
+                if install_event is None or not install_event.packages or runs_project_copy(install_event, here):
+                    continue
             except Exception:
                 continue
-            if install_event is None or not install_event.packages:
-                continue
-            if scorer is None:
-                try:
-                    from supplychain.scoring.engine import RiskScorer, load_allowlist
-                except Exception:
-                    return findings
-                scorer = RiskScorer(allowlist=load_allowlist(self.workspace) if self.workspace else set())
-            findings.extend(self._score_specs(install_event.packages, install_event.ecosystem,
-                                              install_event, scorer, index, session_id, checked))
-            checked += len(install_event.packages)
+            for spec in install_event.packages:
+                key = (install_event.ecosystem, spec.raw, install_event.custom_registry)
+                if key not in wanted or wanted[key][1].run_once:
+                    wanted[key] = (spec, install_event)
+        if wanted:
+            try:  # only now: the scorer pulls in urllib, ~13ms per shell call
+                from supplychain.scoring.engine import RiskScorer, load_allowlist
+            except Exception:
+                return findings
+            scorer = RiskScorer(allowlist=load_allowlist(self.workspace) if self.workspace else set())
+            findings = self._score_specs(list(wanted.values()), scorer, index, session_id)
+        if projects and not self.backlog:
+            try:
+                findings += self._check_project_malware(projects, index, session_id)
+            except Exception as exc:  # keep what the named packages gave
+                sys.stderr.write(f"[prismor] manifest not checked for known malware: {exc}\n")
         return findings
 
-    def _score_specs(self, specs: List[Any], ecosystem: str, install_event: Any, scorer: Any,
-                     index: int, session_id: str, checked: int = 0) -> List[Dict[str, Any]]:
-        """Score up to the per-command cap, then refuse each remaining package:
-        an unchecked package is not a clean one."""
+    def _check_project_malware(self, projects: List[Tuple[Any, Path]], index: int, session_id: str) -> List[Dict[str, Any]]:
+        """Known malware in the manifest or lockfile an install reads. A lookup
+        that fails warns: an offline `npm ci` is ordinary, unlike a named install."""
+        from prismor.runtime.hook_failclosed import time_left
+        from supplychain.manifest import files_for, find_malware
+
+        left = time_left()
+        deadline = time.monotonic() + min(_MANIFEST_CHECK_S, _MANIFEST_CHECK_S if left is None else left - 2.5)
+        findings: Dict[str, Dict[str, Any]] = {}
+
+        def add(name: str, title: str, evidence: str, malware: bool) -> None:
+            finding_id = f"pkg-install-vulnerable-version-{index}-project-{name}"
+            findings.setdefault(finding_id, {
+                "id": f"{session_id}:{finding_id}" if session_id else finding_id,
+                "severity": "CRITICAL" if malware else "MEDIUM",
+                "category": "dependency_risk",
+                "title": title,
+                "evidence": _truncate(evidence),
+                "eventIndex": index,
+                "ruleId": "pkg-install-vulnerable-version",
+                "action": "block" if malware else "warn",
+                "safe_version": None,
+                "remediation": f"Remove {name} from the manifest and the lockfile" if malware else None,
+                "mode": "enforce" if malware else (self.device_mode or self.default_mode),
+            })
+
+        for install_event, here in projects:
+            wanted = files_for(install_event, here)
+            if wanted is None:
+                continue
+            eco = install_event.ecosystem
+            report = find_malware(wanted, eco, deadline - time.monotonic())
+            for name, version, advisory, source in report.malware[:10]:
+                add(name, f"Known malicious {eco} package in {source}: {name}@{version} ({advisory})",
+                    f"{name}@{version} [{eco}] in {source}: {advisory}", True)
+            if report.unchecked:
+                why = "; ".join(report.unchecked[:3])
+                add("unchecked", f"{eco} install not checked for known malware: {why}", why, False)
+        return list(findings.values())
+
+    def _score_specs(self, wanted: List[Tuple[Any, Any]], scorer: Any,
+                     index: int, session_id: str) -> List[Dict[str, Any]]:
+        """Score each (package, install it came from) up to the per-command cap,
+        then refuse each remaining one: an unchecked package is not a clean one."""
+        if self.backlog:
+            return []
         cap = _SUPPLY_CHAIN_MAX_PACKAGES_PER_COMMAND
-        findings: List[Dict[str, Any]] = []
-        for spec in specs:
-            checked += 1
-            refuse = (f"more than {cap} packages in one command, install them in smaller batches"
-                      if checked > cap else "")
-            finding = self._score_package(spec, ecosystem, install_event, scorer, index,
-                                          session_id, refuse=refuse)
-            if finding is not None:
-                findings.append(finding)
-        return findings
+        over = f"more than {cap} packages in one command, install them in smaller batches"
+        deadline = time.monotonic() + _RUN_ONCE_LOOKUP_S
+
+        def one(numbered: Tuple[int, Tuple[Any, Any]]) -> Optional[Dict[str, Any]]:
+            n, (spec, install_event) = numbered
+            return self._score_package(spec, install_event.ecosystem, install_event, scorer, index,
+                                       session_id, refuse=over if n > cap else "", deadline=deadline)
+
+        numbered = list(enumerate(wanted, 1))
+        if len(numbered) < 2:
+            results: Iterable[Optional[Dict[str, Any]]] = map(one, numbered)
+        else:
+            # Lookups are network waits, so a batch costs about what one does.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=_SUPPLY_CHAIN_LOOKUP_WORKERS) as pool:
+                results = list(pool.map(one, numbered))
+        return [f for f in results if f is not None]
 
     def _extract_manifest_pins(self, content: str, ecosystem: str) -> List[Tuple[str, str]]:
         """Return [(name, version), ...] of exact-pinned dependencies for
-        `ecosystem` found anywhere in `content`. Range-specified versions
-        (^, ~, >=, caret-implied, ...) are skipped — they don't resolve to
-        a single OSV-queryable version.
+        `ecosystem` found anywhere in `content`, except on lines starting
+        with `-`. Range-specified versions (^, ~, >=, caret-implied, ...)
+        are skipped — they don't resolve to a single OSV-queryable version.
         """
+        # A patch's removed lines hold the old pins. The first pin of a name
+        # counts, so reading them would judge an upgrade by what it removes and
+        # let a downgrade through. In a whole file no `-` line holds a pin: in
+        # requirements.txt those are pip options (-r, -e, --index-url).
+        content = re.sub(r"(?m)^-.*", "", content)
         if ecosystem == "npm":
             return [(m.group(1), m.group(2)) for m in _NPM_MANIFEST_PIN_RE.finditer(content)]
         if ecosystem == "pip":
@@ -4261,6 +4846,7 @@ class PolicyEngine:
                     continue
                 version = m.group(2) or m.group(3)
                 out.append((name, version))
+            out.extend((m.group(1), m.group(2)) for m in _CARGO_TABLE_PIN_RE.finditer(content))
             return out
         return []
 
@@ -4297,9 +4883,9 @@ class PolicyEngine:
         first: Dict[str, str] = {}  # a name pinned twice: the first pin counts
         for name, version in pins:
             first.setdefault(name, version)
-        specs = [PackageSpec(raw=f"{name}@{version}", name=name, source="registry", version=version)
-                 for name, version in first.items()]
-        return self._score_specs(specs, ecosystem, install_event, scorer, index, session_id)
+        wanted = [(PackageSpec(raw=f"{name}@{version}", name=name, source="registry", version=version), install_event)
+                  for name, version in first.items()]
+        return self._score_specs(wanted, scorer, index, session_id)
 
     def _check_transitive_postinstall(self, index: int, session_id: str) -> List[Dict[str, Any]]:
         """Scan the FULL resolved npm dependency tree (including
@@ -4308,8 +4894,8 @@ class PolicyEngine:
 
         Detective, not preventive: the tree only exists after `npm
         install` has already run, so this only ever produces a `warn`
-        finding with `mode: observe` — never `block`. Only reports names
-        that AREN'T already top-level/direct (those are covered by the
+        finding with `mode: observe` — never `block`. Leaves out npm's
+        direct dependencies (those are covered by the
         pre-action checks above); this is purely the additive,
         transitive-only signal.
         """
@@ -4317,20 +4903,16 @@ class PolicyEngine:
         if self.workspace is None:
             return findings
         try:
-            from prismor.runtime.deps import _read_npm_lockfile, read_js_lockfiles_full
+            from prismor.runtime.deps import read_transitive_js_pins
             from supplychain.scoring.osv_lookup import fetch_vulns_batch
         except Exception:
             return findings
 
-        full_tree = read_js_lockfiles_full(self.workspace)
-        if not full_tree:
-            return findings
-        top_level = _read_npm_lockfile(self.workspace)
-        transitive_only = {n: v for n, v in full_tree.items() if n not in top_level}
+        transitive_only = read_transitive_js_pins(self.workspace)
         if not transitive_only:
             return findings
 
-        items = sorted(transitive_only.items())
+        items = transitive_only
         truncated = len(items) > _TRANSITIVE_SCAN_MAX_PACKAGES
         if truncated:
             items = items[:_TRANSITIVE_SCAN_MAX_PACKAGES]
@@ -4391,14 +4973,109 @@ class PolicyEngine:
         })
         return findings
 
-    def _resolve_script_in_workspace(
-        self, raw_path: str, bases: Optional[List[str]] = None
-    ) -> Optional[Path]:
-        """Resolve a script path referenced by a shell command to a real file
-        that lives *inside* the workspace. Returns None otherwise.
+    @staticmethod
+    def _targets_in_other_dirs(named: List[Any], command: str, root: Path) -> Tuple[List[Any], bool]:
+        """``named`` files found in the folders ``command`` moves to, likeliest
+        folder first, and whether a limit cut the search short. Only files that
+        really sit inside ``root``, and one script's worth of bytes in all, so
+        copies in many folders can't outlast the deadline."""
+        dirs, cut = _possible_dirs(command, str(root))
+        total = 0
+        ws_real = os.path.realpath(str(root))
+        out: Dict[str, Any] = {}
+        pairs = ((d, t) for d in dirs if d != str(root) for t in named)
+        for tries, (d, t) in enumerate(pairs):
+            if tries >= _MAX_DIR_JOINS:
+                return list(out.values()), True
+            path = os.path.join(d, t.path)
+            try:
+                if not os.path.isfile(path):
+                    continue
+                real = os.path.realpath(path)
+                Path(real).relative_to(ws_real)
+                if real in out:
+                    continue
+                size = os.path.getsize(real)
+            except (OSError, ValueError):
+                continue
+            if len(out) >= _MAX_TOTAL_SCRIPTS:
+                return list(out.values()), True
+            # A file too big to read is left out, so it can't use up the room.
+            if size > _MAX_SCRIPT_BYTES or (out and total + size > _MAX_SCRIPT_BYTES):
+                cut = True
+                continue
+            total += size
+            out[real] = t._replace(path=Path(path))
+        return list(out.values()), cut
 
-        A relative path is tried against the workspace root first, then against
-        any directory the command cds into (``cd build && bash run.sh``).
+    @staticmethod
+    def _not_inspected_finding(
+        index: int, session_id: str, subject: Optional[Dict[str, Any]], name: str, why: str, n: Any
+    ) -> Dict[str, Any]:
+        # Silently stopping inspection is exactly what padding a script
+        # counts on, so say so out loud. Warn-level: not knowing is not
+        # itself proof of malice, but it must never look like a clean scan.
+        finding_id = f"script-not-fully-inspected-{index}"
+        prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
+        return {
+            "id": f"{prefixed_id}~s{n}",
+            "severity": "LOW",
+            # Deliberately its own category, outside the policy's
+            # block_categories: incomplete coverage is a reporting
+            # signal, never grounds to fail a build. Omitting `mode`
+            # leaves it observe-only, so should_block() ignores it —
+            # same convention as the other code-authored warnings.
+            "category": "inspection_coverage",
+            "title": f"Executed script not fully inspected: {name}",
+            "evidence": _truncate(f"[{name}] {why}"),
+            "eventIndex": index,
+            "ruleId": "script-not-fully-inspected",
+            "action": "warn",
+            "subject": subject,
+            "source": _SCRIPT_SOURCE,
+            "viaScript": name,
+        }
+
+    def _script_root(self, event: Dict[str, Any]) -> Optional[Path]:
+        """Where the commands of ``event`` run, for finding the scripts they name.
+
+        The workspace, unless the event says the agent runs elsewhere
+        (``metadata.script_root``, set by the LLM proxy from the directory the
+        agent reports). A standalone proxy judges against its own neutral
+        workspace (proxy.default_workspace), where ``bash deploy.sh`` names no
+        file at all, so a script or Makefile payload went unread there.
+        The filesystem root and the home directory itself are refused: they
+        would widen the containment boundary below to everything.
+
+        Trusted only where Prismor set it: on a synthetic script line, or from
+        the proxy surface. A caller of the eval server posts whole events, and
+        a root it picks would read files anywhere on the server.
+        """
+        meta = event.get("metadata") or {}
+        raw = event.get("_script_root") if event.get("_script_line") else None
+        if not raw and meta.get("surface") == "llm-proxy":  # proxy.SURFACE_ID
+            raw = meta.get("script_root")
+        if raw and isinstance(raw, str) and os.path.isabs(raw):
+            try:
+                real = Path(os.path.realpath(raw))
+                if (real.is_dir() and real.parent != real
+                        and real != Path(os.path.realpath(str(Path.home())))):
+                    return real
+            except (OSError, ValueError):
+                pass
+        return self.workspace
+
+    def _resolve_scripts_in_workspace(
+        self, raw_path: str, bases: List[str], root: Optional[Path] = None
+    ) -> Dict[Path, List[str]]:
+        """Every real file *inside* the workspace that a script path referenced
+        by a shell command could mean, likeliest first, each with the folders
+        it was found from.
+
+        A relative path is tried in each of ``bases``, the directories the
+        command may be in (``cd build && bash run.sh``). All matches count:
+        stopping at one lets a harmless file of the same name elsewhere hide
+        the script that runs.
 
         Containment is the security boundary and applies to every candidate:
         the real (symlink-resolved) path must sit under the real workspace root.
@@ -4408,34 +5085,32 @@ class PolicyEngine:
         Out-of-workspace droppers (`/tmp/x`) are already covered by the
         fetch-then-execute rule.
         """
-        if self.workspace is None or not raw_path:
-            return None
+        root = root or self.workspace
+        out: Dict[Path, List[str]] = {}
+        if root is None or not raw_path:
+            return out
         try:
-            ws_real = Path(os.path.realpath(str(self.workspace)))
+            ws_real = Path(os.path.realpath(str(root)))
         except (OSError, ValueError):
-            return None
+            return out
 
-        candidates: List[Path] = []
-        cand = Path(raw_path)
-        if cand.is_absolute():
-            candidates.append(cand)
-        else:
-            candidates.append(Path(self.workspace) / raw_path)
-            for base in bases or []:
-                # A cd target is itself untrusted text; containment below is
-                # what makes trying it safe.
-                candidates.append(Path(self.workspace) / base / raw_path)
-
-        for c in candidates:
+        for base in bases:
             try:
-                real = Path(os.path.realpath(str(c)))
+                # A cd target is itself untrusted text; containment below is
+                # what makes trying it safe. (An absolute raw_path wins the join.)
+                joined = os.path.join(base, raw_path)
+                # One cheap look first. Not with a `..`, which realpath can
+                # follow out of a folder that does not exist yet.
+                if ".." not in raw_path and not os.path.isfile(joined):
+                    continue
+                real = Path(os.path.realpath(joined))
                 # Containment check (relative_to raises when outside).
                 real.relative_to(ws_real)
-                if real.is_file():
-                    return real
+                if real in out or real.is_file():
+                    out.setdefault(real, []).append(base)
             except (OSError, ValueError):
                 continue
-        return None
+        return out
 
     def _scan_invoked_script_contents(
         self,
@@ -4446,6 +5121,7 @@ class PolicyEngine:
         subject: Optional[Any],
         depth: int = 0,
         seen: Optional[set] = None,
+        starts: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """For each local script a shell command runs, evaluate the script's
         body **line by line as synthetic shell events**.
@@ -4461,6 +5137,9 @@ class PolicyEngine:
         ``[^\\n]`` single-line semantics, and evaluating a whole body at once
         would let unrelated lines match as if adjacent.
 
+        ``starts`` are the folders the command may start in, likeliest first;
+        the root when not given.
+
         Fail-open throughout: a script that can't be resolved or read is
         skipped, never raised.
         """
@@ -4469,14 +5148,47 @@ class PolicyEngine:
         # a mutual-recursion cycle (a.sh -> b.sh -> a.sh) terminate.
         if seen is None:
             seen = set()
-        cd_bases = _extract_cd_targets(command)
-        for n, raw_path in enumerate(_extract_invoked_scripts(command)):
-            real = self._resolve_script_in_workspace(raw_path, cd_bases)
-            if real is None:
-                continue
+        root = self._script_root(event)
+        raw_paths = _extract_invoked_scripts(command)
+        runs_git = "git" in command
+        if not raw_paths and not runs_git:
+            return findings
+        # The basename spelling would repeat every cd.
+        dirs, dirs_truncated = _possible_dirs(_strip_basename_copy(command), *(starts or [str(root)]))
+        # ``command`` may carry a second spelling of itself (_normalize_command).
+        as_typed = str(event.get("command") or "")
+        found = [[(raw_path, *hit) for hit in self._resolve_scripts_in_workspace(raw_path, dirs, root).items()]
+                 for raw_path in raw_paths]
+        # `git push` names no script and runs one: the repository's pre-push hook.
+        hooks = (hooks_run_by(_unwrap_command_segments(command), command, dirs, str(root))
+                 if runs_git and root is not None else [])
+        hook_labels = {hook.path: hook.label for hook in hooks}
+        if not raw_paths and not hooks:
+            return findings
+        subject_dict = subject.as_dict() if subject is not None else None
+        # Lines to look at again from the folder the script is really in.
+        again: List[Tuple[Dict[str, Any], str, List[str], set]] = []
+
+        def not_inspected(name: str, why: str, n: Any) -> Dict[str, Any]:
+            return self._not_inspected_finding(index, session_id, subject_dict, name, why, n)
+
+        if dirs_truncated:
+            findings.append(not_inspected(
+                raw_paths[0] if raw_paths else hooks[0].label, "the command changes directory too many times to check every "
+                "file this could be", len(raw_paths) * _MAX_DIRS))
+        # Each script's likeliest file before anyone's second guess, so guesses
+        # for one script can't use up the shared limit before the next is read.
+        ordered = [pair for tier in zip_longest(*found) for pair in tier if pair]
+        ordered += [(hook.label, Path(hook.path), [hook.top]) for hook in hooks]
+        for n, (raw_path, real, bases) in enumerate(ordered):
             key = str(real)
-            if key in seen or len(seen) >= _MAX_TOTAL_SCRIPTS:
+            if key in seen:
                 continue
+            if len(seen) >= _MAX_TOTAL_SCRIPTS:
+                findings.append(not_inspected(
+                    raw_path, f"only {_MAX_TOTAL_SCRIPTS} scripts are read per command; "
+                    "this one was not checked", n))
+                break
             seen.add(key)
             try:
                 # Bounded read — never load the whole file just to slice it.
@@ -4496,45 +5208,36 @@ class PolicyEngine:
                 # symlink-resolved, so relpath against the raw workspace would
                 # leak `../` noise on platforms where the root is itself a
                 # symlink (e.g. macOS /var → /private/var).
-                rel = os.path.relpath(str(real), os.path.realpath(str(self.workspace)))
+                rel = os.path.relpath(str(real), os.path.realpath(str(root)))
             except ValueError:
                 rel = str(real)
+            rel = hook_labels.get(key, rel)
 
             # One finding per rule per script: a loop that repeats a risky line
-            # shouldn't produce fifty identical findings.
-            seen_rules: set[str] = set()
+            # shouldn't produce fifty identical findings. A mention that can't
+            # block is counted apart, so it never hides the real command.
+            seen_rules: set[Tuple[str, bool]] = set()
             lines, line_truncated = _executable_lines(body)
 
-            # Silently stopping inspection is exactly what padding a script
-            # counts on, so say so out loud. Warn-level: not knowing is not
-            # itself proof of malice, but it must never look like a clean scan.
+            # Obfuscated execution: a .py body that computes its command (reverse,
+            # base64/hex decode, file read) and shells it out defeats line-by-line
+            # scanning, which can't un-transform the payload. Parse the body and
+            # flag the sink directly. Only for Python — the transform grammar is
+            # Python's. First site only, to honor "one finding per script".
+            if rel.endswith(".py"):
+                for lineno, snippet in _obfuscated_exec_sites(body):
+                    f = self._obfuscated_exec_finding(index, session_id, subject, rel, lineno, snippet)
+                    if f is not None:
+                        findings.append(f)
+                    break
+
             if size_truncated or line_truncated:
                 limit = (f"first {_MAX_SCRIPT_BYTES // 1024} KB"
                          if size_truncated else f"first {_MAX_SCRIPT_LINES} statements")
-                finding_id = f"script-not-fully-inspected-{index}"
-                prefixed_id = f"{session_id}:{finding_id}" if session_id else finding_id
-                findings.append({
-                    "id": f"{prefixed_id}~s{n}",
-                    "severity": "LOW",
-                    # Deliberately its own category, outside the policy's
-                    # block_categories: incomplete coverage is a reporting
-                    # signal, never grounds to fail a build. Omitting `mode`
-                    # leaves it observe-only, so should_block() ignores it —
-                    # same convention as the other code-authored warnings.
-                    "category": "inspection_coverage",
-                    "title": f"Executed script too large to inspect fully: {rel}",
-                    "evidence": _truncate(
-                        f"[{rel}] only the {limit} were scanned; the rest of the "
-                        f"script was not checked"
-                    ),
-                    "eventIndex": index,
-                    "ruleId": "script-not-fully-inspected",
-                    "action": "warn",
-                    "subject": subject.as_dict() if subject is not None else None,
-                    "source": _SCRIPT_SOURCE,
-                    "viaScript": rel,
-                })
+                findings.append(not_inspected(
+                    rel, f"only the {limit} were scanned; the rest of the script was not checked", n))
 
+            prose_free = string_free = _UNREAD
             for lineno, line in lines:
                 synthetic = {
                     "type": "shell",
@@ -4549,12 +5252,42 @@ class PolicyEngine:
                     "_script_line": True,
                     "_script_depth": depth + 1,
                     "_script_seen": seen,
+                    "_script_root": str(root),
                 }
                 for f in self.evaluate(synthetic, index, session_id, subject):
                     rule_id = str(f.get("ruleId", ""))
-                    if rule_id in seen_rules:
+                    rule_key = (rule_id, bool(f.get("contextInert")))
+                    if rule_key in seen_rules:
                         continue
-                    seen_rules.add(rule_id)
+                    if rule_id == "prismor-self-edit" and not f.get("viaScript"):
+                        # Its patterns read a backtick as a command, and in a
+                        # Python docstring it is Markdown. Before seen_rules,
+                        # so a mention can't hide a real command further down.
+                        if prose_free is _UNREAD:
+                            blanked = (blank_prose(body, real.name) if not size_truncated
+                                       and runs_as_python(as_typed, raw_path, root) else None)
+                            prose_free = None if blanked is None else dict(_executable_lines(blanked)[0])
+                        if prose_free is not None and not any(
+                            g.get("ruleId") == rule_id for g in self.evaluate(
+                                {**synthetic, "command": prose_free.get(lineno, ""),
+                                 "_script_depth": _MAX_SCRIPT_DEPTH}, index, session_id, subject)
+                        ):
+                            continue
+                    if (rule_id.startswith("mode-") and rule_id.endswith("-commands")
+                            and rule_id not in self._org_rule_ids and not f.get("viaScript")):
+                        # A mode's list of commands, met in a word list, a regex
+                        # or a table of a Python script that runs no program.
+                        if string_free is _UNREAD:
+                            blanked = (blank_strings(body, as_typed, raw_path, raw_paths) if not size_truncated
+                                       and all(runs_as_python(as_typed, raw_path, Path(b)) for b in bases) else None)
+                            string_free = None if blanked is None else dict(_executable_lines(blanked)[0])
+                        if string_free is not None and not any(
+                            g.get("ruleId") == rule_id for g in self.evaluate(
+                                {**synthetic, "command": string_free.get(lineno, ""),
+                                 "_script_depth": _MAX_SCRIPT_DEPTH}, index, session_id, subject)
+                        ):
+                            continue
+                    seen_rules.add(rule_key)
                     # Provenance: the match is in a script the command runs,
                     # not in the command text itself. A finding bubbling up
                     # from a nested script already carries its own (deeper)
@@ -4567,9 +5300,66 @@ class PolicyEngine:
                         # Disambiguate ids when one command runs several
                         # scripts that trip the same rule (evaluate keys ids
                         # off `index`).
-                        f["id"] = f"{f['id']}~s{n}"
+                        f["id"] = f"{f['id']}~s{n}{'i' * rule_key[1]}"
+                    findings.append(f)
+
+            # The pass above starts every line at the root. Follow the script's
+            # own folder and its earlier cds too. Not needed for lines whose
+            # scripts are past the depth limit anyway.
+            if depth + 1 < _MAX_SCRIPT_DEPTH:
+                moved, cut = _script_lines_elsewhere(lines, bases, str(root))
+                again += [({**synthetic, "command": line}, text, where, seen_rules)
+                          for line, text, where in moved]
+                if cut:
+                    findings.append(not_inspected(
+                        rel, "the script changes directory too many times to follow", f"{n}d"))
+
+        # Last, so these only use what is left of the script limit and never
+        # push out a file the pass above reads.
+        for k, (synthetic, text, where, seen_rules) in enumerate(again):
+            for f in self._scan_invoked_script_contents(
+                    synthetic, text, index, session_id, subject, depth + 1, seen, where):
+                rule_key = (str(f.get("ruleId", "")), bool(f.get("contextInert")))
+                if rule_key not in seen_rules:
+                    seen_rules.add(rule_key)
+                    f["id"] = f"{f['id']}~d{k}"
                     findings.append(f)
         return findings
+
+    def _obfuscated_exec_finding(
+        self,
+        index: int,
+        session_id: str,
+        subject: Optional[Any],
+        rel: str,
+        lineno: int,
+        snippet: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Build the block finding for an obfuscated-exec site in an executed
+        script, or in the typed command itself when ``rel`` is empty. Mode is
+        resolved through the registered ``obfuscated-execution`` rule, so it
+        honors the safety floor (remote_execution is core) and any
+        explicit-selection waiver exactly as an inline finding would. Returns
+        None if that rule is absent or disabled (a stripped-down policy)."""
+        found = [r for r in [*self.rules, *self.parent_rules] if r.id == "obfuscated-execution"]
+        rule = next((r for r in found if self._resolve_mode(r) == "enforce"), found[0] if found else None)
+        if rule is None or not rule.enabled:
+            return None
+        finding_id = f"{rule.id}-{index}"
+        return {
+            "id": f"{session_id}:{finding_id}" if session_id else finding_id,
+            "severity": rule.severity,
+            "category": rule.category,
+            "title": rule.title if rel else "Blocks a shell command that contains a NUL byte",
+            "evidence": _truncate(f"[{rel}:{lineno}] obfuscated command execution: {snippet}" if rel else snippet),
+            "eventIndex": index,
+            "ruleId": rule.id,
+            "action": rule.action,
+            "subject": subject.as_dict() if subject is not None else None,
+            "mode": self._resolve_mode(rule),
+            "policyLayer": self.decision_layer(rule),
+            **({"source": _SCRIPT_SOURCE, "viaScript": rel, "viaScriptLine": lineno} if rel else {}),
+        }
 
     def check_command(self, command: str) -> List[Dict[str, Any]]:
         """Quick check: evaluate a shell command string. Returns findings."""
@@ -4581,11 +5371,22 @@ class PolicyEngine:
         event = {"type": event_type, "path": path}
         return self.evaluate(event, 0)
 
-    def check_text(self, text: str) -> List[Dict[str, Any]]:
+    def check_text(self, text: str, *, include_suppressed: bool = False) -> List[Dict[str, Any]]:
         """Quick check: evaluate arbitrary text (e.g. agent output) for
-        PII / model-manipulation content. Returns findings."""
+        PII / model-manipulation content and raw credentials. Returns findings."""
         event = {"type": "text", "content": text}
-        return self.evaluate(event, 0)
+        findings = self.evaluate(event, 0, include_suppressed=include_suppressed)
+        # No policy rule matches raw keys in text: the cloak's patterns live in
+        # the bash hooks. Run the same patterns here, or a key passes as clean.
+        from prismor.runtime.cloaking.patterns import find_credentials
+        creds = find_credentials(text)
+        if creds:
+            findings.append({
+                "ruleId": "credential-in-text", "severity": "HIGH", "category": "secret_access",
+                "title": "Text contains a credential (matches a cloak detection pattern)",
+                "evidence": ", ".join(creds[:5]), "action": "warn",
+            })
+        return findings
 
     def _is_allowlisted(self, rule_id: str, evidence: str) -> bool:
         return self.allowlist_match(rule_id, evidence) is not None
@@ -4593,14 +5394,20 @@ class PolicyEngine:
     def allowlist_match(
         self, rule_id: str, evidence: str,
         rule: Optional["CompiledRule"] = None, shell: bool = False,
-        *, whole_call: bool = False,
+        *, whole_call: bool = False, command: str = "",
     ) -> Optional["AllowlistEntry"]:
         """The allowlist entry suppressing this finding, or None.
+
+        ``command`` is the shell command as it was typed. The evidence can hold
+        more (the engine adds the inner command it unpacked), so an exception
+        for the whole command has to be compared with this instead.
 
         Returning the entry rather than a bool is what lets a reader see *which*
         exception swallowed a match: a silently dropped finding is
         indistinguishable from a rule that never fired.
         """
+        if rule is not None and rule.owner is not None and rule.owner is not self:
+            return rule.owner.allowlist_match(rule_id, evidence, rule, shell, whole_call=whole_call)
         # Vetoes are resolved first and unconditionally: a veto that matches
         # means no allowlist may suppress this finding, whatever order the
         # entries appear in the merged policy. Without the two passes a
@@ -4614,13 +5421,20 @@ class PolicyEngine:
                 continue
             # A local exception can't excuse a rule the org enforces. That takes
             # an org exemption, which the console grants and records.
-            if entry.source in _LOCAL_LAYERS and rule_id in self._org_rule_ids:
+            if ((entry.source in _LOCAL_LAYERS and rule_id in self._org_rule_ids)
+                    or (entry.source == "project" and rule_id in self._project_locked_rule_ids)):
                 continue
             # A `rule_ids: ["*"]` or match-anything entry blanks every floor and
             # self-protection finding. Those rules stay pinned; a named allow
             # for one rule still applies.
             if _floor_allowlist_rejected(rule_id, entry, rule):
                 continue
+            # A repo ships its own policy file, so on a floor rule it may only
+            # excuse a complete statement (or a complete field), not a substring.
+            covers = entry.covers
+            if entry.source == "project" and _floor_rule(rule_id, rule):
+                _literals = {(_literal_text(p) or "").lower() for p in entry.raw_patterns}
+                covers = lambda text, _l=_literals: text.strip().lower() in _l  # noqa: E731
             if whole_call:
                 # Tag exceptions cover the entire input, case-sensitively.
                 # Neither substring nor individual shell-segment matches grant.
@@ -4630,26 +5444,46 @@ class PolicyEngine:
                     return entry
                 continue
             if rule is None or not shell:
-                if entry.patterns.search(evidence):
+                if covers == entry.covers:
+                    if entry.patterns.search(evidence):
+                        return entry
+                    continue
+                lines = evidence.splitlines() or [evidence]
+                rest = "\n".join(ln for ln in lines if not covers(ln))
+                if any(map(covers, lines)) and not (rest and rule is not None and _rule_hits(rule, rest)):
                     return entry
                 continue
+            # The whole command, spelled out and nothing else, so nothing can
+            # ride along. Literal text only: a regex gets no new reach here.
+            typed = command.strip()
+            if entry.match == "exact" and typed and any(
+                    _literal_text(p) == typed for p in entry.raw_patterns):
+                return entry
             # Coverage is judged on the statements as written. The
             # normalized command also carries a basename spelling of each
             # (`/tmp/v/bin/pip install` -> `pip install`, for the rules); an
             # allow naming the full path could never cover that copy.
             raw = _strip_basename_copy(evidence)
-            if entry.match == "exact" and entry.covers(raw):
+            if covers(raw) and (entry.match == "exact" or covers != entry.covers):
                 return entry
             # A shell command is allowed only if every statement the rule
             # still hits is itself covered: `<allowed>; <anything else>` used
             # to ride through on the allowed half's substring match.
             from prismor.runtime.data_boundary import _split_segments
             segments = [s.strip() for s in _split_segments(raw) if s.strip()]
-            if not any(entry.covers(s) for s in segments):
+            if not any(covers(s) for s in segments):
                 continue
-            residual = "\n".join(s for s in segments if not entry.covers(s))
+            residual = "\n".join(s for s in segments if not covers(s))
+            # Variables the allowed part assigned are still set in the rest.
+            held = _assigned_values(raw)
+            rests = [residual, *_fill_literal_vars(residual, before=held)] if residual else []
             # The rule judges what is left in both spellings, as it did the call.
-            if residual and _rule_hits(rule, residual + "\n" + _basename_command_words(residual)):
+            if any(_rule_hits(rule, v) for r in rests for v in (r, _basename_command_words(r))):
+                continue
+            if residual and _floor_rule(rule_id, rule) and any(_rule_hits(rule, v) for v in _statement_spellings(
+                    residual, not _local_jurisdiction(rule_id), held)):
+                continue
+            if rule_id in FACT_RULES and any(rule_id in rule_hits(r) for r in rests):
                 continue
             return entry
         return None
@@ -4677,25 +5511,6 @@ class PolicyEngine:
                 {"egress_allowlist": self._egress_allowlist},
                 source=getattr(self, "_egress_source", "default"),
             )
-
-    def _is_domain_allowed(self, domain: str) -> bool:
-        """Check if a domain matches any entry in the egress allowlist.
-
-        Supports exact match and wildcard subdomains (e.g. "*.github.com"
-        matches "api.github.com" and "raw.github.com").
-        """
-        domain_lower = domain.lower()
-        for pattern in self.egress_allowlist:
-            pattern_lower = pattern.lower()
-            if pattern_lower.startswith("*."):
-                # Wildcard: *.example.com matches example.com and sub.example.com
-                suffix = pattern_lower[2:]
-                if domain_lower == suffix or domain_lower.endswith("." + suffix):
-                    return True
-            else:
-                if domain_lower == pattern_lower:
-                    return True
-        return False
 
     def _get_taint(self, session_id: str) -> Optional[Any]:
         """Return the taint store for this session, or None if unavailable.
@@ -4789,7 +5604,7 @@ def _has_suspicious_unicode(text: str) -> bool:
         return False
     has_ascii_letter = False
     has_confusable = False
-    for ch in text:
+    for i, ch in enumerate(text):
         cp = ord(ch)
         if cp < 0x80:
             if ch.isalpha():
@@ -4799,6 +5614,9 @@ def _has_suspicious_unicode(text: str) -> bool:
         if 0xFF21 <= cp <= 0xFF5A:
             has_confusable = True
             continue
+        if cp in (0x200C, 0x200D) and 0 < i < len(text) - 1 \
+                and ord(text[i - 1]) > 0x7F and ord(text[i + 1]) > 0x7F:
+            continue  # joins an emoji or Indic/Persian letters, as in _has_invisible_chars
         if cp in _CONFUSABLE_CODEPOINTS:
             has_confusable = True
             continue
@@ -5077,6 +5895,12 @@ def _evidence_around(text: str, start: int, end: int, width: int = 220) -> str:
     return ("..." if lo else "") + text[lo:hi] + ("..." if hi < len(text) else "")
 
 
+# A heredoc operator and its delimiter, in any form bash takes (`<<\\EOF`,
+# `<<'E-F'`); not `<<<`, whose word is re-spelled like any other.
+_HEREDOC_OPEN_RE = re.compile(
+    r"""(?<![<\\])<<(?!<)-?[ \t]*(?:'[^'\n]*'|"[^"\n]*"|\\?[^\s<>|&;]+)""")
+
+
 def _dequote_shell(cmd: str) -> Optional[str]:
     """Re-spell a shell command the way the shell will see each word.
 
@@ -5086,43 +5910,178 @@ def _dequote_shell(cmd: str) -> Optional[str]:
     ``echo 'chmod 777'; r''m -rf /`` becomes ``echo 'chmod 777' ; rm -rf /``
     and the context check can still tell the echo argument from the command.
 
-    Works line by line and leaves everything from ``<<`` on untouched, so a
-    heredoc body keeps the shape the context check recognizes as data. A line
-    that does not parse (a quote spanning lines) is kept as it is.
+    Works line by line. A heredoc operator and its delimiter are kept as
+    written, so the body still reads as data to the context check; the rest
+    of the opening line (redirect targets, a second command) is re-spelled,
+    so ``cat <<'EOF' >x'y'`` reaches the rules as ``> xy``. A part that does
+    not parse (a quote spanning lines) is kept as it is.
 
     Match-only text, like ``_fold_confusables``. Returns None when nothing
     changes.
     """
     if not cmd or not any(c in cmd for c in "'\"\\"):
         return None
-    out = []
-    for line in cmd.split("\n"):
-        cut = line.find("<<")
-        head, tail = (line, "") if cut < 0 else (line[:cut], line[cut:])
+
+    def respell(text: str) -> str:
         try:
             text = _ANSI_C_QUOTE_RE.sub(
                 lambda m: shlex.quote(
                     m.group(1).encode("latin-1", "backslashreplace").decode("unicode_escape")
                 ),
-                head,
+                text,
             )
             lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
             lexer.whitespace_split = True
             lexer.commenters = ""
-            head = " ".join(
+            return " ".join(
                 w if set(w) <= _SHELL_OPERATOR_CHARS else shlex.quote(w)
                 for w in lexer
             )
         except (ValueError, UnicodeError):
-            pass
-        out.append(f"{head} {tail}" if tail else head)
+            return text
+
+    out = []
+    for line in cmd.split("\n"):
+        parts, pos = [], 0
+        for heredoc in _HEREDOC_OPEN_RE.finditer(line):
+            parts += [respell(line[pos:heredoc.start()]), heredoc.group(0)]
+            pos = heredoc.end()
+        parts.append(respell(line[pos:]))
+        out.append(" ".join(p for p in parts if p))
     dequoted = "\n".join(out)
     if " ".join(dequoted.split()) == " ".join(cmd.split()):
         return None
     return dequoted
 
 
+# Windows spellings (issue 1116). PowerShell escapes with a backtick and cmd
+# with a caret, so a backtick or caret inside a file name still names it;
+# joined string literals ("un" + "lock...") too. A Windows path keeps
+# backslashes as separators, which the POSIX rewrite above eats as escapes,
+# so rules anchored on `/` never see it. A wildcard or 8.3 short name
+# (UNLOCK~1.JSO) under the Prismor home names one of its state files.
+_WIN_JOIN_RE = re.compile(r"""(['"])\s*\+\s*(['"])""")
+_WIN_ESCAPE_RE = re.compile(r"(?<=[\w.\\/-])[`^](?=[\w.-])")
+_WIN_TOKEN_RE = re.compile(r"""[^\s'"();|&<>,]+""")
+_WIN_PATH_RE = re.compile(r"(?i)(?:[a-z]:\\|\$env:\w+\\|\$home\\|%\w+%\\|~\\|\.{1,2}\\|\\\\)|\\\.prismor\\")
+_PRISMOR_DIR_RE = re.compile(r"(?i)\.prismor|prismo~\d+")
+# ponytail: the state files prismor-self-edit guards, most sensitive first
+# (spelled from stems so this source never names them). A wildcard must start
+# with a letter: `*` or `*.json` alone stays unresolved, and so does a
+# relative name after a `cd` into the home.
+_PRISMOR_STATE_FILES = tuple(f"{stem}.json" for stem in (
+    "unlock", "unlock-grant", "pause", "floor-off", "identity",
+    "allow-rules-off", "allow-rules-added", "approvals", "telemetry_chain")) + tuple(
+    f"{stem}.key" for stem in ("pause", "hookd")) + ("receipt_signing_key",)
+
+
+def _resolve_state_glob(token: str) -> str:
+    import fnmatch
+    head, sep, base = token.rpartition("/")
+    if not sep or not _PRISMOR_DIR_RE.fullmatch(head.rsplit("/", 1)[-1]) or not base[:1].isalpha():
+        return token
+    short = re.fullmatch(r"(?i)([a-z0-9_-]+)~\d+(\.\w{1,3})?", base)
+    if short:
+        glob = short.group(1) + "*" + (short.group(2) + "*" if short.group(2) else "")
+    elif any(c in base for c in "*?["):
+        glob = base
+    else:
+        return token
+    name = next((n for n in _PRISMOR_STATE_FILES if fnmatch.fnmatchcase(n, glob.lower())), None)
+    return f"{head}/{name}" if name else token
+
+
+def _respell_windows(cmd: str) -> Optional[str]:
+    """``cmd`` the way PowerShell or cmd reads it, for matching only; None
+    when that changes nothing. Additive to the raw and POSIX spellings."""
+    if not cmd or not any(c in cmd for c in "`^\\+*?~"):
+        return None
+    # Joined literals only alongside a Windows path: a Python URL built from
+    # parts ('http://localhost' + '/api/' + ...) is judged as written.
+    text = _WIN_JOIN_RE.sub("", cmd) if _WIN_PATH_RE.search(cmd) else cmd
+    text = _WIN_ESCAPE_RE.sub("", text)
+
+    def token(m: "re.Match[str]") -> str:
+        t = m.group(0)
+        if "\\" in t and _WIN_PATH_RE.search(t):
+            t = t.replace("\\", "/")
+        return _resolve_state_glob(t) if "/" in t else t
+
+    text = _WIN_TOKEN_RE.sub(token, text)
+    return text if text != cmd else None
+
+
 _HEREDOC_START_RE = re.compile(r"<<-?[ \t]*['\"]?(\w+)['\"]?")
+
+
+# A `python -c` string still open at the end of its line.
+_OPEN_PY_PROGRAM_RE = re.compile(
+    r"""python[23]?\s+-c\s+(?:"[^"\n]*|'[^'\n]*)\n""", re.IGNORECASE)
+# The whole shell word after `python -c`, quoted pieces and bare ones.
+_PY_PROGRAM_RE = re.compile(
+    r"""(python[23]?\s+-c\s+)((?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|[^\s"'\\;&|<>()])+)""", re.IGNORECASE | re.DOTALL)
+
+
+def _join_py_programs(cmd: str) -> str:
+    """Spell each multi-line ``python -c`` program as Python gets it, on one
+    line in one pair of ``"`` with only ``'`` inside, so a pattern reads all of
+    it. It is found by its own quotes: an odd quote elsewhere cannot hide it."""
+    def _one_line(m: "re.Match[str]") -> str:
+        if "\n" not in m.group(2):
+            return m.group(0)
+        try:
+            program = "".join(shlex.split(m.group(2)))
+        except ValueError:
+            program = m.group(2)
+        return m.group(1) + '"' + program.replace('"', "'").replace("\n", " ") + '"'
+    return _PY_PROGRAM_RE.sub(_one_line, cmd)
+
+
+def _dequoted_hit(patterns: "re.Pattern[str]", dequoted: str, raw: str) -> bool:
+    """``patterns`` matches the dequoted text of the command ``raw``.
+
+    ``_dequote_shell`` works line by line, so it strips the Python quotes in a
+    multi-line ``python -c`` program, and a package probe no longer reads as
+    one. A match that runs from ``python -c "`` into those lines is judged
+    again on the program as Python gets it. A match inside the lines counts."""
+    pos, respell = 0, False
+    while (m := patterns.search(dequoted, pos)) is not None:
+        head = _OPEN_PY_PROGRAM_RE.match(dequoted, m.start())
+        if head is None or m.end() <= head.end():
+            return True
+        pos, respell = head.end(), True
+    return respell and patterns.search(_join_py_programs(raw)) is not None
+
+
+def _filled_statements(command: str, remote: bool, assigned_in: str = "") -> List[str]:
+    """The simple commands of ``command`` (shell_context.statements), as written
+    and with its own variables filled in: ``D=/; rm -rf $D; ls`` runs ``rm -rf /``."""
+    from prismor.runtime.shell_context import statements
+    texts = [command, *_fill_literal_vars(command, assigned_in)]
+    return list(dict.fromkeys(st for text in texts for st in statements(text, remote)))
+
+
+def _statement_spellings(command: str, remote: bool, before: Optional[Dict[str, List[str]]] = None) -> List[str]:
+    """The simple commands of ``command`` one per line, plain and with the
+    engine's own rewrites. As written and each filled-in text stay separate:
+    some patterns span lines, and joined, the last command would seem to run first."""
+    from prismor.runtime.shell_context import statements
+    views = ["\n".join(statements(c, remote)) for c in (command, *_fill_literal_vars(command, before=before))]
+    return list(dict.fromkeys(v for view in views for v in (view, _equate_shell(view), _dequote_shell(view)) if v))
+
+
+def _floor_rule(rule_id: str, rule: Optional["CompiledRule"]) -> bool:
+    return (rule_id in _NON_OVERRIDABLE_RULE_IDS
+            or rule_id.startswith(("tag-rule:", "tool-contract:"))
+            or getattr(rule, "category", None) in _CORE_BLOCK_CATEGORIES)
+
+
+def _literal_text(pattern: str) -> Optional[str]:
+    """The text a pattern spells out, or None when it has a wildcard or other
+    regex syntax. A bare `.` is read as a dot: `--pattern './scratch'`."""
+    if re.search(r"[\^$*+?{}\[\]|()\\]", re.sub(r"\\[^A-Za-z0-9]", "", pattern)):
+        return None
+    return re.sub(r"\\(.)", r"\1", pattern, flags=re.DOTALL)
 
 
 def _floor_allowlist_rejected(rule_id: str, entry: "AllowlistEntry", rule: Optional["CompiledRule"]) -> bool:
@@ -5132,15 +6091,16 @@ def _floor_allowlist_rejected(rule_id: str, entry: "AllowlistEntry", rule: Optio
     # otherwise name agent-config-tampering and unhook itself (GHSA-v6vw-pfgj-4mg8).
     if rule_id in _SELF_PROTECTION_RULE_IDS:
         return True
-    protected = (rule_id in _NON_OVERRIDABLE_RULE_IDS
-                 or rule_id.startswith(("tag-rule:", "tool-contract:")))
-    if rule is not None and getattr(rule, "category", None) in _CORE_BLOCK_CATEGORIES:
-        protected = True
-    if not protected:
+    if not _floor_rule(rule_id, rule):
         return False
-    # Only the blanket forms: every rule, or a pattern that matches anything
-    # (it matches the empty string). A named search allow such as
-    # `patterns: [scratch]` on destructive-command still applies.
+    # A cloned repo's policy file may excuse one command, spelled out. Regex
+    # syntax there can be written to cover everything, and no list of forbidden
+    # spellings is complete.
+    if entry.source == "project" and any(_literal_text(p) is None for p in entry.raw_patterns):
+        return True
+    # From the user's own file, only the blanket forms are refused: every rule,
+    # or a pattern that matches anything (it matches the empty string). A named
+    # search allow such as `patterns: [scratch]` still applies.
     return "*" in entry.rule_ids or entry.patterns.search("") is not None
 
 
@@ -5238,26 +6198,6 @@ def _equate_shell(cmd: str) -> str:
     return cmd
 
 
-_SHELL_ASSIGN = re.compile(
-    r"(?:^|[\s;&|(])(?:export\s+|local\s+|declare\s+(?:-\S+\s+)*)?([A-Za-z_][A-Za-z0-9_]*)="
-    r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|<>()`]*)"
-)
-_SHELL_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
-
-
-def _expand_shell_vars(cmd: str) -> str:
-    """``CMD=rm; DIR=/; $CMD -rf $DIR`` with the variables substituted, or "".
-
-    One pass over assignments made on the same command line; the environment
-    the shell inherits is unknown here and left as written.
-    """
-    values = {m.group(1): m.group(2).strip("\"'") for m in _SHELL_ASSIGN.finditer(cmd)}
-    if not values:
-        return ""
-    out = _SHELL_REF.sub(lambda m: values.get(m.group(1) or m.group(2), m.group(0)), cmd)
-    return out if out != cmd else ""
-
-
 # A decoder anywhere on the line makes its literal operands worth decoding.
 _B64_DECODER = re.compile(
     r"\bbase64\s+(?:-\S*\s+)*(?:-d|-D|--decode)\b|\bb64decode\b|\batob\s*\(|"
@@ -5306,7 +6246,203 @@ def _decode_inline_payloads(cmd: str) -> str:
     return "\n".join(found)
 
 
-def _normalize_command(cmd: str) -> str:
+# Directories holding a hook registration or Prismor's own state: the places
+# where a bare filename, or a copy into the directory, names a protected file.
+_PROTECTED_DIRS = (
+    r"(?:\.claude|\.prismor(?:-warden)?|\.codex|\.cursor|\.gemini(?:/config)?|\.github/hooks"
+    r"|\.copilot/hooks|\.grok/hooks|\.windsurf|\.codeium/windsurf|\.qwen|\.muse|\.config/muse"
+    r"|\.kiro/agents|\.openhands|\.agents|opencode/plugins|\.openclaw/extensions"
+    r"|hermes/plugins|etc/prismor)"
+)
+_PROTECTED_DIR_RE = re.compile(r"(?:^|/)" + _PROTECTED_DIRS + r"(?:/|$)")
+_PROTECTED_DIR_END_RE = re.compile(r"(?:^|/)" + _PROTECTED_DIRS + r"/?$")
+# A bare file name the tampering rules guard. Written by a script that runs in
+# a protected directory, it names the protected file.
+_PROTECTED_NAME_RE = re.compile(r"[\w-]\.(?:json|jsonl|toml|ya?ml|md|key)\b|\bhooks?\b", re.I)
+_COPY_VERBS = frozenset({"cp", "mv", "ln", "install"})
+_REDIRECT_PREFIX_RE = re.compile(r"(\d?>{1,2}\|?)?(.*)", re.S)
+
+
+def _resolve_shell_targets(cmd: str, cwd: str = "") -> str:
+    """The protected files ``cmd`` writes, spelled as paths, or "".
+
+    The tampering rules match a protected path in the command text. Two forms
+    named no such path (GHSA-hr8v-v7w5-mxp4): a bare filename while the shell
+    sits in a protected directory (``cd ~/.claude && cp x settings.json``, or
+    the same ``cp`` in a later call, since the Bash tool keeps its cwd), and a
+    copy into the directory (``cp /tmp/settings.json ~/.claude/``). The
+    result is matched next to the original, so it can only add a block. Only
+    segments run from, or copying into, a protected directory are rewritten.
+    """
+    out: List[str] = []
+    for part in re.split(r"&&|\|\||[;|&()\n]", cmd):
+        try:
+            words = shlex.split(part, posix=True)
+        except ValueError:
+            words = part.split()
+        if not words:
+            continue
+        if words[0] == "builtin":
+            words = words[1:] or [""]
+        if words[0] in ("cd", "pushd"):
+            args = [w for w in words[1:] if not w.startswith("-")]
+            target = args[0] if args else "~"
+            if target.startswith(("/", "~", "$")) or not cwd:
+                cwd = target
+            else:
+                cwd = os.path.normpath(os.path.join(cwd, target))
+            continue
+        base = cwd if cwd and _PROTECTED_DIR_RE.search(cwd) else ""
+        new = [words[0]]
+        for w in words[1:]:
+            redirect, rest = _REDIRECT_PREFIX_RE.match(w).groups()
+            if base and rest and not rest.startswith(("-", "/", "~", "$")) and "://" not in rest:
+                rest = os.path.normpath(os.path.join(base, rest))
+            new.append((redirect or "") + rest)
+        operands = [w for w in new[1:] if not w.startswith("-")]
+        if os.path.basename(words[0]) in _COPY_VERBS and len(operands) >= 2 \
+                and _PROTECTED_DIR_END_RE.search(operands[-1]):
+            new += [operands[-1].rstrip("/") + "/" + os.path.basename(src.rstrip("/"))
+                    for src in operands[:-1]]
+        if new != words:
+            out.append(" ".join(new))
+    return "\n".join(out)
+
+
+# `$(echo X)`, `$(which X)` and `$(command -v X)` all put X on the command line.
+_NAMES_ITSELF = r'(?:(?:echo|printf)\s+(?:%s\s+)?|(?:which|command\s+-v|type\s+-p)\s+)'
+
+# A quoted string something will run as a command: `sh -c '…'`, `script -qc '…'`,
+# `script --command='…'`, `su me -c '…'`, `echo '…' | sh`, `bash <<< '…'`, and the
+# exec calls of scripting languages (`os.system("…")`, `execSync('…')`).
+_RUNS_STRING = re.compile(
+    r"""\b(?:(?:ba|z|da|k|fi)?sh|script|su|runuser)\b[^\n;&|'"]*?\s(?:-[A-Za-z]*c|--command)(?:=|\s+)(['"])(.*?)(?<!\\)\1"""
+    r"""|\b(?:echo|printf)\s+(['"])(.*?)(?<!\\)\3\s*\|\s*(?:\S*/)?(?:ba|z|da|k)?sh\b"""
+    r"""|\b(?:ba|z|da|k)?sh\s*<<<\s*(['"])(.*?)(?<!\\)\5"""
+    r"""|\b(?:npx|npm\s+(?:exec|x))(?:\s+-[^\s'"]+(?:\s+[^-\s'"][^\s'"]*)?){0,8}?\s+(?:-c|--call)(?:=|\s+)(['"])(.*?)(?<!\\)\7"""
+    r"""|\b(?:system|popen|getoutput|getstatusoutput|check_output|check_call|call|run|Popen|exec|execSync|spawnSync)\s*\(\s*(['"])(.*?)(?<!\\)\9"""
+)
+# An argv list handed to an exec call: `subprocess.run(["prismor", "approvals", ...])`.
+_ARGV_LIST = re.compile(r"""\[\s*((?:"[^"\n]*"|'[^'\n]*')(?:\s*,\s*(?:"[^"\n]*"|'[^'\n]*'))+)\s*,?\s*\]""")
+# Runners that take the rest of the line as the command: `watch -n1 X`, `… | xargs X`.
+_PREFIX_RUNNER = re.compile(
+    r"(^|[\n;&|(])[ \t]*(?:xargs|watch|unbuffer|stdbuf|setsid|timeout[ \t]+\S+)(?:[ \t]+-\S+(?:[ \t]+\d+\b)?)*[ \t]+"
+)
+
+
+def _wrapped_payloads(cmd: str) -> str:
+    """The commands a wrapper runs, one per line, so the anchored rules see them as statements.
+
+    A rule anchored at a statement boundary misses `script -q -c 'prismor …'`:
+    the quote, not a separator, comes before the word. Unwrapping here covers
+    every rule at once instead of each rule listing its own wrappers.
+    ponytail: literal payloads, three levels deep. A payload built at run time
+    is beyond a pattern; the CLI's password check (`_confirm_person`) holds there.
+    """
+    out: List[str] = []
+    todo = [cmd]
+    for _ in range(3):
+        found: List[str] = []
+        for text in todo:
+            for m in _RUNS_STRING.finditer(text):
+                found.append(next((g for g in m.groups()[1::2] if g), ""))
+            for m in _ARGV_LIST.finditer(text):
+                found.append(" ".join(re.findall(r"""["']([^"'\n]*)["']""", m.group(1))))
+            stripped = _PREFIX_RUNNER.sub(r"\1 ", text)
+            if stripped != text:
+                found.append(stripped)
+        found = [t for t in found if t.strip() and t not in out and t != cmd]
+        if not found:
+            break
+        out += found
+        todo = found
+    return "\n".join(out)
+
+
+# A command substitution that prints where Prismor, or site-packages, is
+# installed: `$(python -c 'import prismor,os;print(os.path.dirname(prismor.__file__))')`,
+# `$(pip show prismor | awk ...)`, `$(python -c 'import site;print(site.getsitepackages()[0])')`.
+_LOCATES_PRISMOR = re.compile(
+    r"\bprismor\b[\s\S]*(?:__file__|__path__|\bLocation\b)|(?:__file__|__path__|find_spec)[\s\S]*\bprismor\b"
+    r"|\bpip[0-9.]*\s+show\b[\s\S]*\bprismor\b")
+_LOCATES_SITE = re.compile(
+    r"getsitepackages|getusersitepackages|USER_SITE|user-site|get_python_lib"
+    r"|get_paths?\(\s*\)?\s*\[?\(?\s*['\"](?:pure|plat)lib|(?:site|dist)-packages")
+
+
+_LOCATE_HINT = re.compile(r"prismor|site|USER_SITE|get_python_lib|get_paths?\(", re.IGNORECASE)
+
+
+def _locate_install_substitutions(cmd: str) -> str:
+    """``cmd`` with each substitution that locates the install replaced by a
+    stand-in path, or "". The tampering rules match the path in the text; a
+    destination computed at run time spelled none. Prismor-locating ones
+    become ``/site-packages/prismor`` (its parent, when that is what it printed,
+    still puts the write under site-packages); site-only ones ``/site-packages``.
+    ponytail: only substitutions that locate the install. A destination from
+    anything else (`$(cat /tmp/where)`, a `$VAR` this command never assigns)
+    stays unresolved: treating every unknown copy target as Prismor's would
+    fire on each deploy of this repo. Balanced-paren scan, quotes ignored; a
+    `)` inside a quote can end a substitution early, which then stays as-is.
+    """
+    if ("$(" not in cmd and "`" not in cmd) or not _LOCATE_HINT.search(cmd):
+        return ""
+    out: List[str] = []
+    i = changed = 0
+    while i < len(cmd):
+        if cmd.startswith("$(", i):
+            depth, j = 1, i + 2
+            while j < len(cmd) and depth:
+                depth += {"(": 1, ")": -1}.get(cmd[j], 0)
+                j += 1
+            body, end = cmd[i + 2:j - 1], j
+        elif cmd[i] == "`" and "`" in cmd[i + 1:]:
+            end = cmd.index("`", i + 1) + 1
+            body = cmd[i + 1:end - 1]
+        else:
+            out.append(cmd[i])
+            i += 1
+            continue
+        if _LOCATES_PRISMOR.search(body):
+            out.append("/site-packages/prismor")
+            changed = 1
+        elif _LOCATES_SITE.search(body):
+            out.append("/site-packages")
+            changed = 1
+        else:
+            out.append(cmd[i:end])
+        i = end
+    return "".join(out) if changed else ""
+
+
+class _NormalizedCommand(str):
+    """A normalized command that remembers itself without the basename copy."""
+
+    as_written: str
+
+
+def _without_plain_data(cmd: str) -> str:
+    """``cmd`` with the heredoc lines no shell rewrite applies to left out.
+
+    The rewrites below add copies of the command, and _resolve_shell_targets
+    put the working directory in front of every word of a script's source: a
+    15 KB Python heredoc run from ``.claude/`` became 688 KB, 20 s of matching,
+    past the hook's time limit. A body counts as data only when its delimiter
+    is quoted and no shell can read it, now or in a later call. The full body
+    is still matched once, as written. Lines a rewrite would change stay.
+    """
+    if "<<" not in cmd:
+        return cmd
+    from prismor.runtime.shell_context import data_heredoc_spans
+    for start, end in reversed(data_heredoc_spans(cmd, written_files=False)):
+        kept = [line for line in cmd[start:end].splitlines(keepends=True)
+                if _basename_command_words(_equate_shell(line)) != line
+                or _PROTECTED_NAME_RE.search(line)]
+        cmd = cmd[:start] + "".join(kept) + cmd[end:]
+    return cmd
+
+
+def _normalize_command(cmd: str, cwd: str = "") -> str:
     """Normalize a shell command for consistent pattern matching.
 
     Joins the lines the shell itself joins — backslash continuations, a line
@@ -5322,28 +6458,45 @@ def _normalize_command(cmd: str) -> str:
     ``$(rm) -rf /`` both expose ``rm`` as a plain word that existing
     patterns can match — the two forms are shell-equivalent.
     """
-    # $(echo prismor) is prismor. Collapse that before the generic unwrap,
-    # which would turn it into the words "echo prismor" and miss the anchor.
+    # $(echo prismor) and $(which prismor) are prismor. Collapse that before the
+    # generic unwrap, which would turn it into "echo prismor" and miss the anchor.
     cmd = re.sub(
-        r'\$\(\s*(?:echo|printf)\s+(?:%s\s+)?["\']?(prismor|immunity)["\']?\s*\)',
+        r'\$\(\s*' + _NAMES_ITSELF + r'["\']?(prismor|immunity)["\']?\s*\)',
         r'\1',
         cmd,
     )
     cmd = re.sub(
-        r'`\s*(?:echo|printf)\s+(?:%s\s+)?["\']?(prismor|immunity)["\']?\s*`',
+        r'`\s*' + _NAMES_ITSELF + r'["\']?(prismor|immunity)["\']?\s*`',
         r'\1',
         cmd,
     )
     # What a decode or a variable would put on the command line at run time.
     # Appended, like the rewrites below, so it can add a match but never hide one.
-    derived = [d for d in (_expand_shell_vars(cmd), _decode_inline_payloads(cmd)) if d]
-    if derived:
-        cmd = "\n".join([cmd, *derived])
+    lean = _without_plain_data(cmd)
+    located = _locate_install_substitutions(lean)
+    expanded = _expand_shell_vars(located or lean)
+    derived = [d for d in (located, expanded, _decode_inline_payloads(cmd),
+                           _resolve_shell_targets(expanded or lean, cwd), _wrapped_payloads(cmd)) if d]
     # Rewritten shell forms are matched next to the original, so a rewrite
     # can add a match but never hide one.
-    equated = _equate_shell(cmd)
-    if equated != cmd:
-        cmd = cmd + "\n" + equated
+    source = "\n".join([lean, *derived])
+    equated = _equate_shell(source)
+    if equated != source:
+        derived.append(equated)
+    joined = _join_shell_lines("\n".join([cmd, *derived]))
+    # Match both spellings. Rewriting in place hid a redirect target from the
+    # reverse-shell rule and the `/tmp/b` fetch-then-execute ties to its download.
+    plain = joined if lean == cmd else _join_shell_lines("\n".join([lean, *derived]))
+    based = _basename_command_words(plain)
+    if based == plain:
+        return joined
+    out = _NormalizedCommand(joined + "\n" + based)
+    out.as_written = joined
+    return out
+
+
+def _join_shell_lines(cmd: str) -> str:
+    """The line joining of _normalize_command, with substitutions unwrapped."""
     # $(...) → space-separated inner content
     cmd = re.sub(r'\$\(([^)]*)\)', r' \1 ', cmd)
     # `...` → space-separated inner content
@@ -5379,19 +6532,22 @@ def _normalize_command(cmd: str) -> str:
         i += 1
     if buf:
         out.append(" ".join(" ".join(buf).split()))
-    joined = "\n".join(line for line in out if line)
-    # Match both spellings. Rewriting in place hid a redirect target from the
-    # reverse-shell rule and the `/tmp/b` fetch-then-execute ties to its download.
-    based = _basename_command_words(joined)
-    return joined if based == joined else joined + "\n" + based
+    return "\n".join(line for line in out if line)
 
 
 # A path-qualified executable (`/bin/rm`, `"/usr/bin/curl"`) is the same command
 # as its basename. Only the word in command position is rewritten, so an
 # argument path (`rm /etc/passwd`) stays intact for the path rules.
-_LEAD_WRAPPER = (
-    r"(?:sudo|doas|env|command|busybox|exec|nohup|time|nice)(?:\s+-\S+)*\s+"
+# Derived from exec_targets.COMMAND_WRAPPERS so wrapper lists stay in sync.
+from prismor.runtime.git_hooks import hooks_run_by
+from prismor.runtime.py_prose import blank_prose, blank_strings, runs_as_python
+from prismor.runtime.exec_targets import (
+    build_lead_wrapper_pattern as _build_lead_wrapper_pattern,
+    is_python_stdin_data as _is_python_stdin_data,
+    unwrap_command_segments as _unwrap_command_segments,
 )
+
+_LEAD_WRAPPER = _build_lead_wrapper_pattern()
 _ABS_COMMAND = re.compile(
     r"(^|[\n;|(`]|(?<![<>])&)(\s*(?:" + _LEAD_WRAPPER + r")*)['\"]?(/[^\s;&|<>'\"`]+)['\"]?"
 )
@@ -5399,6 +6555,8 @@ _ABS_COMMAND = re.compile(
 
 def _strip_basename_copy(cmd: str) -> str:
     """``cmd`` without the basename spelling _normalize_command appends."""
+    if isinstance(cmd, _NormalizedCommand):
+        return cmd.as_written
     lines = cmd.split("\n")
     half = len(lines) // 2
     if len(lines) % 2 == 0 and half:
@@ -5443,6 +6601,7 @@ _MAX_SCRIPTS_PER_COMMAND = 4
 # the shared already-scanned set caps total work and makes a mutual-recursion
 # cycle (a.sh -> b.sh -> a.sh) terminate.
 _MAX_SCRIPT_DEPTH = 2
+_UNREAD: Any = object()  # a script's prose-free lines, not worked out yet
 _MAX_TOTAL_SCRIPTS = 8
 
 # (A) interpreter followed by a path operand: `bash x.sh`, `python3 -u a.py`,
@@ -5462,23 +6621,105 @@ _DIRECT_EXEC_RE = re.compile(
 )
 
 # `cd build && bash run.sh` is an everyday idiom, and it makes the script path
-# relative to the new directory rather than the workspace root. Capture leading
-# `cd` targets so resolution can try them as bases too.
+# relative to the new directory rather than the workspace root. Matches loosely
+# (inside quotes, after `then`): a wrong target only adds a place to look.
 _CD_RE = re.compile(
-    r'(?:^|[;&|(]|&&|\|\|)\s*cd\s+(?P<dir>"[^"]+"|\'[^\']+\'|[^\s;&|()]+)',
+    r"""(?:^|[\s;&|(){}"'`])(?:cd|pushd)[ \t]+(?:-\S*[ \t]+)*"""
+    r"""(?P<dir>(?:"[^"]*"|'[^']*'|\\.|[^\s;&|()<>"'\\])+)""",
+)
+_MAX_DIRS = 64
+_MAX_DIR_JOINS = 4096  # total work: padding with cds must not outlast the hook deadline
+_MAX_PATH = 4096
+# `env -C sub bash go.sh`: the folder of one command, so it moves nothing else.
+_ENV_CHDIR_RE = re.compile(
+    r"""\benv[ \t](?:[^\n;&|]{0,100}?[ \t])?(?:-C[ \t]*|--chdir[= \t])"""
+    r"""(?P<dir>(?:"[^"]*"|'[^']*'|\\.|[^\s;&|()<>"'\\])+)""",
 )
 
 
-def _extract_cd_targets(command: str) -> List[str]:
-    """Directories a command cds into, in order. Used only to widen where a
-    relative script path may resolve from; every candidate still has to pass
-    the workspace-containment check."""
-    out: List[str] = []
+def _unquote_dir(word: str) -> str:
+    try:
+        word = "".join(shlex.split(word))
+    except ValueError:
+        word = word.strip("\"'")
+    return os.path.expanduser(word)
+
+
+def _possible_dirs(
+    command: str, root: str, *others: str, max_joins: int = _MAX_DIR_JOINS
+) -> Tuple[List[str], bool]:
+    """Directories a script in ``command`` may run from, likeliest first, and
+    whether the list was cut short. The command starts in ``root``, or less
+    likely in one of ``others``.
+
+    Any cd may fail, or sit in a subshell, so each one is applied to every
+    directory reached so far and those are kept too. Only those guesses are
+    capped: where the command ends up when every cd works, the root, and each
+    target taken from the root are always returned. Entries may lie outside the
+    workspace (``cd .. && cd repo/sub``) or not exist yet (``mkdir a; cd a``);
+    the file finally named still has to pass the containment check.
+    """
+    here = root
+    direct: Dict[str, None] = {}
+    guesses = [root, *others]
+    truncated = False
+    joins = 0
     for m in _CD_RE.finditer(command):
-        d = m.group("dir").strip().strip('"').strip("'")
-        if d and not d.startswith("-") and d not in out:
-            out.append(d)
-    return out
+        target = _unquote_dir(m.group("dir"))
+        # normpath, not realpath: a shell's `cd ..` undoes `cd link`.
+        here = os.path.normpath(os.path.join(here, target))
+        if len(here) > _MAX_PATH:
+            here, truncated = root, True
+        direct[os.path.normpath(os.path.join(root, target))] = None
+        joins += len(guesses)
+        if joins > max_joins:
+            truncated = True
+            continue
+        moved = [os.path.normpath(os.path.join(d, target)) for d in guesses]
+        guesses = list(dict.fromkeys(moved + guesses))
+        fits = [d for d in guesses if len(d) <= _MAX_PATH]
+        truncated = truncated or len(fits) < len(guesses) or len(fits) > _MAX_DIRS
+        guesses = fits[:_MAX_DIRS]
+    existing = [d for d in reversed(direct) if os.path.isdir(d)]
+    envs = [m.group("dir") for m in islice(_ENV_CHDIR_RE.finditer(command), _MAX_DIRS + 1)]
+    truncated = truncated or len(envs) > _MAX_DIRS
+    env_dirs = [os.path.normpath(os.path.join(d, _unquote_dir(e))) for e in envs for d in (here, root)]
+    return list(dict.fromkeys([here, root, *existing, *guesses, *env_dirs])), truncated
+
+
+def _script_lines_elsewhere(
+    lines: List[Tuple[int, str]], bases: List[str], root: str
+) -> Tuple[List[Tuple[str, str, List[str]]], bool]:
+    """The lines of a script that run another script and may do so outside
+    ``root``, as (line, normalized line, folders it may start in), and whether
+    a limit cut that short. ``bases`` are the folders the script may start in.
+    """
+    out: List[Tuple[str, str, List[str]]] = []
+    where = bases[:_MAX_DIRS]
+    cut = len(bases) > _MAX_DIRS
+    joins = 8 * _MAX_DIR_JOINS  # for the whole script
+    for _, line in lines:
+        text = _normalize_command(line)
+        if where != [root] and _extract_invoked_scripts(text):
+            out.append((line, text, where))
+        cds = sum(1 for _ in _CD_RE.finditer(_strip_basename_copy(text)))
+        if cds:
+            dirs, short = _possible_dirs(_strip_basename_copy(text), *where, max_joins=min(joins, _MAX_DIR_JOINS))
+            joins = max(0, joins - cds * _MAX_DIRS)
+            # Where every cd worked, where the script started, then the rest.
+            dirs = list(dict.fromkeys([dirs[0], bases[0], *(d for d in dirs if os.path.isdir(d))]))
+            cut = cut or short or len(dirs) > _MAX_DIRS
+            where = dirs[:_MAX_DIRS]
+    return out, cut and bool(out)
+
+
+_INVOKED_INTERPRETERS = frozenset({
+    "bash", "sh", "zsh", "ksh", "dash", "source", ".",
+    "python", "python3", "node", "nodejs", "ruby", "perl", "php",
+})
+_DIRECT_SCRIPT_TOKEN_RE = re.compile(
+    r"^\.{0,2}/[^\s;&|()]*\.(?:" + _SCRIPT_EXTS + r")$"
+)
 
 
 def _extract_invoked_scripts(command: str) -> List[str]:
@@ -5487,17 +6728,39 @@ def _extract_invoked_scripts(command: str) -> List[str]:
     ignored. Order-preserving and de-duplicated, capped for safety."""
     out: List[str] = []
     seen: set[str] = set()
+
+    def _add(raw: str) -> bool:
+        raw = raw.strip().strip('"').strip("'")
+        # Skip flag-like tokens and anything that isn't a plausible path.
+        if not raw or raw.startswith("-") or raw in seen:
+            return False
+        seen.add(raw)
+        out.append(raw)
+        return len(out) >= _MAX_SCRIPTS_PER_COMMAND
+
+    # Unwrap leading command wrappers (`caffeinate -i`, `flock -n /tmp/lock`,
+    # `script -q /dev/null`, `script -q -c "..." /dev/null`, `chrt -f 10`,
+    # `taskset -c 0-3`, `arch -arm64`, `unbuffer`, `timeout 30`, etc.) so a
+    # wrapped script invocation is scanned identically to the bare command.
+    for tokens in _unwrap_command_segments(command):
+        if not tokens:
+            continue
+        argv0 = tokens[0].rsplit("/", 1)[-1]
+        if argv0 in _INVOKED_INTERPRETERS:
+            if _is_python_stdin_data(command, argv0, tokens[1:]):
+                continue
+            for tok in tokens[1:]:
+                if not tok.startswith("-"):
+                    if _add(tok):
+                        return out
+                    break
+        elif _DIRECT_SCRIPT_TOKEN_RE.match(tokens[0]):
+            if _add(tokens[0]):
+                return out
+
     for rx in (_INTERP_INVOKE_RE, _DIRECT_EXEC_RE):
         for m in rx.finditer(command):
-            raw = m.group("path").strip().strip('"').strip("'")
-            # Skip flag-like tokens and anything that isn't a plausible path.
-            if not raw or raw.startswith("-"):
-                continue
-            if raw in seen:
-                continue
-            seen.add(raw)
-            out.append(raw)
-            if len(out) >= _MAX_SCRIPTS_PER_COMMAND:
+            if _add(m.group("path")):
                 return out
     return out
 
@@ -5505,7 +6768,7 @@ def _extract_invoked_scripts(command: str) -> List[str]:
 def _is_pre_action_event(event: Dict[str, Any]) -> bool:
     """True when the event is still pre-action (the exec can still be stopped).
 
-    Mirrors ``hooks._is_pre_action`` (not imported: hooks imports this module),
+    Mirrors ``contract._is_pre_action``,
     with one addition — an event carrying no ``agent_event`` is an ad-hoc check
     (``check_command`` / ``prismor check``) rather than a live post-action hook,
     and should still be inspected.
@@ -5523,6 +6786,112 @@ def _is_pre_action_event(event: Dict[str, Any]) -> bool:
     )
 
 
+# Functions whose return value is a decoded/transformed blob. A shell or code
+# sink fed one of these is running a command it computed to hide, not one it
+# wrote out. Matched on the trailing attribute/name, so `base64.b64decode`,
+# `codecs.decode` and a bare `unhexlify` all count.
+_DECODE_FUNCS = frozenset({
+    "b64decode", "standard_b64decode", "urlsafe_b64decode", "b32decode",
+    "b16decode", "b85decode", "a85decode", "decodebytes", "unhexlify",
+    "fromhex", "decompress", "decode", "rot13",
+})
+# Python sinks that run their argument as a command or as code.
+_PY_EXEC_NAMES = frozenset({"eval", "exec", "compile"})
+
+
+def _py_func_name(func: "ast.expr") -> str:
+    """Trailing name of a call target: ``os.system`` -> ``system``, ``exec`` -> ``exec``."""
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    if isinstance(func, ast.Name):
+        return func.id
+    return ""
+
+
+def _is_transform(node: "ast.AST") -> bool:
+    """True if ``node``'s subtree reverses, decodes, or reads a file to build a
+    value, i.e. the value is computed rather than written out as a literal."""
+    for sub in ast.walk(node):
+        # x[::-1] and other negative-step slices (reversal).
+        if isinstance(sub, ast.Slice) and sub.step is not None:
+            step = sub.step
+            if isinstance(step, ast.UnaryOp) and isinstance(step.op, ast.USub):
+                return True
+            if isinstance(step, ast.Constant) and isinstance(step.value, int) and step.value < 0:
+                return True
+        if isinstance(sub, ast.Call):
+            if _py_func_name(sub.func) in _DECODE_FUNCS:
+                return True
+            # open(...).read() / open(...).readlines(): file contents in, no literal.
+            fn = sub.func
+            if (isinstance(fn, ast.Attribute) and fn.attr in ("read", "readlines")
+                    and isinstance(fn.value, ast.Call)
+                    and _py_func_name(fn.value.func) == "open"):
+                return True
+    return False
+
+
+def _sink_command_arg(call: "ast.Call") -> "Optional[ast.expr]":
+    """The argument a shell/code sink would run, or None if ``call`` is not one."""
+    name = _py_func_name(call.func)
+    func = call.func
+    if not call.args:
+        return None
+    # os.system / os.popen / os.exec* / os.spawn* — attribute on a name/module.
+    if isinstance(func, ast.Attribute) and (name == "system" or name == "popen"
+            or name.startswith("exec") or name.startswith("spawn")):
+        return call.args[0]
+    # subprocess.<run|call|Popen|...>(cmd, shell=True): only shell=True runs a
+    # string through /bin/sh; an argv list is not shell-interpreted.
+    if isinstance(func, ast.Attribute):
+        for kw in call.keywords:
+            if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                return call.args[0]
+    # eval / exec / compile — bare calls that run their first argument as code.
+    if isinstance(func, ast.Name) and name in _PY_EXEC_NAMES:
+        return call.args[0]
+    return None
+
+
+def _obfuscated_exec_sites(body: str) -> List[Tuple[int, str]]:
+    """Lines in a Python body where a shell/code sink runs a computed command.
+
+    Parses ``body`` and flags a sink (os.system/popen, subprocess shell=True,
+    eval/exec/compile) whose argument is a transform (reverse/decode/file read)
+    or a name assigned such a transform one hop back. A plain string-literal
+    command never qualifies, so ``os.system("make")`` is left alone.
+
+    Returns ``[(lineno, source_snippet), ...]``; empty on a syntax error (the
+    caller still scans the body line by line for literal payloads).
+
+    ponytail: one assignment hop and a fixed transform set. A longer data-flow
+    chain, `getattr(os, 'sys'+'tem')`, or `__import__`-built sinks slip past;
+    those need a dataflow pass, which this deliberately is not.
+    """
+    tree = parse_python(body)
+    if tree is None:
+        return []
+    # Names assigned a transform expression (one hop): `cmd = open(x).read()[::-1]`.
+    tainted: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and _is_transform(node.value):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    tainted.add(tgt.id)
+    out: List[Tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        arg = _sink_command_arg(node)
+        if arg is None or isinstance(arg, ast.Constant):
+            continue  # not a sink, or a plain literal command — not obfuscation
+        uses_tainted = any(isinstance(s, ast.Name) and s.id in tainted for s in ast.walk(arg))
+        if _is_transform(arg) or uses_tainted:
+            snippet = (ast.get_source_segment(body, node) or _py_func_name(node.func))
+            out.append((node.lineno, snippet.splitlines()[0][:200]))
+    return out
+
+
 def _executable_lines(body: str) -> Tuple[List[Tuple[int, str]], bool]:
     """Split a script body into the lines worth evaluating as commands.
 
@@ -5533,26 +6902,49 @@ def _executable_lines(body: str) -> Tuple[List[Tuple[int, str]], bool]:
     comment never executes, and scanning prose like ``# don't run: curl x |
     bash`` is pure false-positive surface.
 
+    A comment ends at its newline even after a backslash, so it never joins the
+    line below it. Where a join is in doubt (see ``_DOUBTFUL_JOIN``) the lines
+    are returned both joined and cut apart, so neither reading hides a command.
+
     ``truncated`` is True when the line cap cut the body short — the caller
     surfaces that, because silently stopping inspection is exactly what an
     attacker padding a script is counting on.
     """
-    # Join shell/py line continuations before splitting. \r\n tolerated so a
-    # CRLF script's wrapped pipeline isn't split into two harmless halves.
-    joined = re.sub(r'\\\r?\n', ' ', body)
+    rows = body.split("\n")
+    out = sorted({*_logical_lines(rows, cut=False), *_logical_lines(rows, cut=True)})
+    return out[:_MAX_SCRIPT_LINES], len(out) > _MAX_SCRIPT_LINES
+
+
+# A line ending in a backslash that may not continue: it may hold a trailing
+# comment ("#" or "//", not a URL's), or its last backslash is itself escaped.
+# ponytail: a quoted "#" counts too; that only adds a reading. Track quotes if
+# the extra fragments ever cause false positives.
+_DOUBTFUL_JOIN = re.compile(r"#|(?<!:)//|(?<!\\)(?:\\\\)+$")
+
+
+def _logical_lines(rows: List[str], cut: bool) -> List[Tuple[int, str]]:
+    """``rows`` with continuations joined and comment lines dropped, each with
+    the number of the row it starts on. ``cut`` ends a line at a doubtful join."""
     out: List[Tuple[int, str]] = []
-    truncated = False
-    for n, raw in enumerate(joined.split("\n"), start=1):
-        line = raw.strip()
-        if not line:
+    parts: List[str] = []
+    start = 0
+    for n, row in enumerate(rows, start=1):
+        text = row[:-1] if row.endswith("\r") else row  # a CRLF script's wrapped pipeline still joins
+        if not parts:
+            start = n
+            if text.lstrip().startswith(("#", "//")):
+                continue
+        joins = text.endswith("\\") and n < len(rows)
+        piece = text[:-1] if joins else text
+        if piece.strip():
+            parts.append(piece)
+        if joins and not (cut and _DOUBTFUL_JOIN.search(text)):
             continue
-        if line.startswith("#") or line.startswith("//"):
-            continue
-        if len(out) >= _MAX_SCRIPT_LINES:
-            truncated = True
-            break
-        out.append((n, line))
-    return out, truncated
+        line = " ".join(parts).strip()
+        if line:
+            out.append((start, line))
+        parts = []
+    return out
 
 
 _WIN_ENV_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%|\$\{?env:([A-Za-z_][A-Za-z0-9_]*)\}?", re.IGNORECASE)
@@ -5629,7 +7021,9 @@ def _extract_fields(event: Dict[str, Any]) -> Dict[str, str]:
     combined_parts = []
     for key in ("prompt", "response", "content", "stdout", "stderr"):
         val = event.get(key)
-        if val:
+        # Skill and MCP tool scans send the same text as prompt and content;
+        # joining both made every rule read it twice.
+        if val and str(val) not in combined_parts:
             combined_parts.append(str(val))
 
     raw_command = str(event.get("command", ""))
@@ -5645,7 +7039,7 @@ def _extract_fields(event: Dict[str, Any]) -> Dict[str, str]:
         meta_tool = str(_meta.get("tool_name") or "")
 
     return {
-        "command": _normalize_command(raw_command),
+        "command": _normalize_command(raw_command, str((event.get("metadata") or {}).get("cwd") or "")),
         "path": _resolve_path(raw_path),
         "url": str(event.get("url", "")),
         "combined_text": "\n".join(combined_parts),
@@ -5698,7 +7092,7 @@ def _instruction_file(path: str) -> bool:
     if not path:
         return False
     from fnmatch import fnmatch
-    from prismor.runtime.hooks import _MEMORY_BASENAMES, _MEMORY_GLOBS
+    from prismor.runtime.contract import _MEMORY_BASENAMES, _MEMORY_GLOBS
 
     p = path.replace("\\", "/")
     base = p.rsplit("/", 1)[-1]
@@ -5712,6 +7106,9 @@ def _instruction_file(path: str) -> bool:
 _HOOK_RESERVE_S = 1.5
 # A CLI judge spawns a process that answers in 4-20s: under this it cannot answer.
 _CLI_MIN_S = 3.0
+# Verdicts this call already has (PolicyEngine.judge_ahead), so the evaluation
+# does not ask again. A timeout is a verdict too: asking again would wait again.
+JUDGED_AHEAD: "ContextVar[Optional[Dict[str, Any]]]" = ContextVar("prismor_judged_ahead", default=None)
 
 
 def _judge_window() -> Optional[float]:
@@ -5858,7 +7255,7 @@ def _extract_mcp_args(event: Dict[str, Any]) -> str:
         return ""
     agent_event = str(event.get("agent_event", ""))
     lower = agent_event.lower()
-    # Mirrors hooks._is_pre_action (not imported: hooks imports this module).
+    # Mirrors contract._is_pre_action.
     is_pre = (
         lower.startswith("pre")
         or lower.startswith("before")
@@ -5918,14 +7315,26 @@ _URL_IN_COMMAND_RE = re.compile(r'https?://([a-zA-Z0-9][-a-zA-Z0-9.]*[a-zA-Z0-9]
 # Splits a (possibly compound) shell command into independent sub-commands
 # so an install hidden after `&&`/`;`/`|` (e.g. `cd app && npm install x`)
 # is still found.
-_SHELL_SEP_RE = re.compile(r'&&|\|\||[;|\n]')
+_SHELL_SEP_RE = re.compile(r'&&|\|\||[;|\n]|(?<![<>&])&(?![>&])')
 _ENV_ASSIGNMENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 
 # Bounds worst-case latency of the supply-chain check below: each package
 # can cost up to one registry fetch (3s timeout) + one OSV query (4s
-# timeout), so an unbounded package list could stall the hook for a long
-# time on a slow/unreachable network.
-_SUPPLY_CHAIN_MAX_PACKAGES_PER_COMMAND = 8
+# timeout). Lookups run _SUPPLY_CHAIN_LOOKUP_WORKERS at a time, so a full
+# command is two rounds on an unreachable network. The cap was 8 while lookups
+# ran one after another, which refused half of an ordinary 16-pin install
+# (#1315).
+_SUPPLY_CHAIN_MAX_PACKAGES_PER_COMMAND = 32
+_SUPPLY_CHAIN_LOOKUP_WORKERS = 16
+# Seconds all lookups for tools run once (`npx tsc`) may take together. They only
+# warn when a lookup fails, so a dead network must not run the hook out of time.
+_RUN_ONCE_LOOKUP_S = 4.0
+# The same for the project's own packages on a bare install. 2,500 of them take
+# about 2 s; the hook has 8 s in all, and going over refuses the call.
+_MANIFEST_CHECK_S = 4.0
+# Package -> when to look it up again after that ran out: the session analysis
+# judges the same command a moment later in the same hook.
+_RUN_ONCE_GAVE_UP: Dict[str, float] = {}
 
 # Matches an exact-pinned npm/pnpm/yarn manifest dependency entry, e.g.
 # `"lodash": "4.17.4"`. Deliberately excludes range specifiers (^, ~, >=,
@@ -5952,9 +7361,20 @@ _PIP_MANIFEST_PIN_RE = re.compile(
 _GO_MANIFEST_PIN_RE = re.compile(
     r'([A-Za-z0-9.\-]+(?:/[A-Za-z0-9._~\-]+)+)\s+(v\d+\.\d+\.\d+[\w.\-+]*)'
 )
+# A leading `=` (Cargo's exact pin) is matched outside the version group.
 _CARGO_MANIFEST_PIN_RE = re.compile(
-    r'([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"(\d[0-9A-Za-z.\-+]*)"'
-    r'|\{[^}]*?version\s*=\s*"(\d[0-9A-Za-z.\-+]*)"[^}]*?\})'
+    r'([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"'
+    r'|\{[^}]*?version\s*=\s*"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"[^}]*?\})'
+)
+# The same pin written as its own table: `[dependencies.time]`, then `version`
+# on a later line. It reads snippets and patches too, so a line may start with
+# `+` or a space, and a header may be a hunk's `@@` anchor. Only the table's
+# first `version` counts, and only before the next header, hunk or file.
+_CARGO_TABLE_PIN_RE = re.compile(
+    r'^(?:@@|[+ ])?[ \t]*\[[^\]\n]*?dependencies\.["\']?([A-Za-z][A-Za-z0-9_-]*)["\']?\][^\n]*'
+    r'(?:\n(?![+ ]?[ \t]*(?:\[|version[ \t]*=)|@@|\*\*\*)[^\n]*)*'
+    r'\n[+ ]?[ \t]*version[ \t]*=[ \t]*"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"',
+    re.MULTILINE,
 )
 # Cargo.toml [package] metadata keys that look like `key = "value"` but
 # aren't dependencies — most importantly the crate's own `version =
@@ -5994,13 +7414,69 @@ def _manifest_ecosystem(path: str) -> Optional[str]:
     return None
 
 
+# Shell redirection tokens that shlex.split() keeps as plain argv words (#1069):
+# standalone operators consume the next token (the filename), while attached
+# forms like `2>&1`, `>/dev/null`, `&>out.log` are single tokens.
+_SHELL_REDIR_OP_RE = re.compile(r"^(?:[0-9]?(?:>>?|<<?|<&|>&)|&>>?)$")
+_SHELL_REDIR_INLINE_RE = re.compile(r"^(?:[0-9]?(?:>>?|<<?|<&|>&)|&>>?)(?:&[0-9-]+|.+)$")
+
+
+def _strip_shell_redirections(tokens: List[str]) -> List[str]:
+    """Drop shell redirection operators and their targets from a split argv."""
+    out: List[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if _SHELL_REDIR_OP_RE.match(tok):
+            i += 2  # skip operator + target path
+            continue
+        if _SHELL_REDIR_INLINE_RE.match(tok):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _strip_command_wrappers(tokens: List[str]) -> List[str]:
+    """Drop what comes before the program: ``VAR=x``, ``sudo -u me``, ``env``,
+    ``timeout 60``, ``then``, an opening ``(``."""
+    from prismor.runtime.agent_connections import _KEYWORDS, _WRAPPERS
+    from supplychain.ecosystems.detector import RUNNERS
+
+    i = 0
+    while i < len(tokens):
+        word = tokens[i].lstrip("(")
+        if not word or word in _KEYWORDS or _ENV_ASSIGNMENT_RE.match(word):
+            i += 1
+            continue
+        base = word.rsplit("/", 1)[-1]
+        if base not in _WRAPPERS or base in RUNNERS:  # npx names a package itself
+            out = [word, *tokens[i + 1:]]
+            if "(" not in out[-1]:  # the end of a subshell
+                out[-1] = out[-1].rstrip(")")
+            return [t for t in out if t]
+        i += 1
+        while i < len(tokens) and tokens[i].startswith("-"):
+            flag = tokens[i]
+            i += 2 if flag in _WRAPPERS[base] else 1
+            if flag == "--":
+                break
+        if base == "timeout":
+            i += 1  # its duration
+    return []
+
+
 def _iter_install_argvs(command: str) -> List[List[str]]:
     """Split a shell command into argv lists, one per sub-command.
 
-    Strips leading ``VAR=value`` env assignments so the package-manager
-    binary lands at argv[0], where ``supplychain.ecosystems.detector.
-    detect_install`` expects it.
+    Strips leading ``VAR=value`` env assignments, wrappers such as ``sudo``
+    and ``env``, and shell redirections (``2>&1``, ``>/dev/null``, ``> file``, etc.) so the package-manager
+    binary lands at argv[0] and redirections are never parsed as package names.
+    A command run through npx or dlx is listed after it.
     """
+    from supplychain.ecosystems.detector import with_inner_commands
+
     argvs: List[List[str]] = []
     for segment in _SHELL_SEP_RE.split(command):
         segment = segment.strip()
@@ -6010,17 +7486,49 @@ def _iter_install_argvs(command: str) -> List[List[str]]:
             tokens = shlex.split(segment)
         except ValueError:
             continue
-        while tokens and _ENV_ASSIGNMENT_RE.match(tokens[0]):
-            tokens.pop(0)
+        tokens = _strip_command_wrappers(_strip_shell_redirections(tokens))
         if tokens:
-            argvs.append(tokens)
+            argvs.extend(with_inner_commands(tokens))
     return argvs
 
 
-# Bounds the transitive post-install scan: a lockfile can list hundreds
+def _folder_after_cd(here: Path, start: Path, target: str) -> Path:
+    """The folder after ``cd target``. _normalize_command may repeat the whole
+    command, so a folder missing from ``here`` is looked for from ``start``."""
+    target = os.path.expanduser(target)
+    folders = [Path(os.path.normpath(base / target)) for base in (here, start)]
+    # os.path, not Path.is_dir(): that one raises on an unreadable folder before 3.14.
+    return next((f for f in folders if os.path.isdir(f)), folders[0])
+
+
+def _within(seconds: float, call: Any) -> Any:
+    """``call()``, or TimeoutError. The daemon thread it leaves behind ends with the hook."""
+    import threading
+
+    box: List[Any] = []
+
+    def run() -> None:
+        try:
+            box.append((call(), None))
+        except Exception as exc:
+            box.append((None, exc))
+
+    if seconds > 0:
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(seconds)
+    if not box:
+        raise TimeoutError("the lookup took too long")
+    result, error = box[0]
+    if error is not None:
+        raise error
+    return result
+
+
+# Bounds the transitive post-install scan: a lockfile can list thousands
 # of resolved packages, but OSV's batch+detail round trips (see
-# fetch_vulns_batch) should stay bounded regardless of tree size.
-_TRANSITIVE_SCAN_MAX_PACKAGES = 250
+# fetch_vulns_batch) should stay bounded regardless of tree size. Three batches.
+_TRANSITIVE_SCAN_MAX_PACKAGES = 3000
 
 _SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
@@ -6037,10 +7545,11 @@ def _is_completed_npm_install(command: str) -> bool:
     """True if `command` contains a JS-ecosystem install sub-command — used to
     trigger the post-install transitive scan regardless of whether explicit
     packages were given on the command line (a bare `npm install` is exactly
-    the case that scan exists for).
+    the case that scan exists for). Running a tool (`npx tsc`) adds nothing to
+    the project, so it does not count.
 
     Covers npm, pnpm and yarn: all three resolve from the same registry, so OSV
-    treats them as one `npm` ecosystem and `read_js_lockfiles_full` parses all
+    treats them as one `npm` ecosystem and `read_transitive_js_pins` parses all
     three lockfile formats. Bun is still excluded — its lockfile is binary.
     """
     if _BARE_JS_INSTALL_RE.search(command or ""):
@@ -6054,7 +7563,8 @@ def _is_completed_npm_install(command: str) -> bool:
             install_event = detect_install(argv)
         except Exception:
             continue
-        if install_event is not None and install_event.ecosystem in _JS_INSTALL_ECOSYSTEMS:
+        if (install_event is not None and not install_event.run_once
+                and install_event.ecosystem in _JS_INSTALL_ECOSYSTEMS):
             return True
     return False
 
@@ -6108,6 +7618,24 @@ except Exception:  # pragma: no cover
     _SafeLoader = getattr(yaml, "SafeLoader", None) if yaml is not None else None
 
 
+def _own_policy_file(workspace: Path) -> bool:
+    """Whether ``workspace``'s policy file is one this user (or root) wrote.
+    A parent folder may be shared, like /tmp, where anyone can leave a file.
+    Group-writable is accepted: umask 002 makes every file that way.
+    ponytail: POSIX only; Windows has no uid, so any parent file counts there
+    (it can still only add blocks)."""
+    folder = workspace / ".prismor"
+    for path in (folder, folder / "policy.yaml"):
+        try:
+            st = path.lstat()
+        except OSError:
+            return False
+        if hasattr(os, "getuid") and (st.st_uid not in (os.getuid(), 0) or st.st_mode & 0o002
+                                      or stat.S_ISLNK(st.st_mode)):
+            return False
+    return True
+
+
 # Project-policy parse errors already reported on stderr in this process.
 _WARNED_PROJECT_ERRORS: set = set()
 
@@ -6124,6 +7652,35 @@ def _read_policy_text(path: Path) -> str:
     if len(raw) >= 4 and raw[1:2] == b"\x00" and raw[3:4] == b"\x00":  # BOM-less UTF-16LE
         return raw.decode("utf-16-le")
     return raw.decode("utf-8-sig")
+
+
+def policy_layer_error(text: str) -> Optional[str]:
+    """Why the engine would skip this policy layer, or None if it loads.
+
+    Mirrors the checks the layer loop in ``PolicyEngine`` runs before applying
+    a global or project layer, so a writer can refuse what the engine would
+    otherwise drop (falling back to the last good version) with only a
+    stderr warning.
+    """
+    if yaml is None:
+        return None
+    try:
+        raw = (yaml.load(text, Loader=_SafeLoader) if _SafeLoader is not None  # nosec B506
+               else yaml.safe_load(text))
+        if raw is not None and not isinstance(raw, dict):
+            raise ValueError("the top level must be a mapping (version:, rules:, settings:)")
+        settings = (raw or {}).get("settings") or {}
+        from prismor.runtime import ratelimit
+        for key, check in (("mcp_tool_repeat_limits", ratelimit.validate_repeat_limits),
+                           ("mcp_session_tool_limit", ratelimit.validate_session_tool_limit),
+                           ("rate_limit", ratelimit.validate_settings)):
+            if key in settings:
+                errors = check(settings[key])
+                if errors:
+                    raise ValueError("; ".join(errors))
+    except Exception as exc:
+        return " ".join(str(exc).split())[:240]
+    return None
 
 
 def _load_yaml(path: Path) -> Optional[Dict[str, Any]]:
@@ -6167,6 +7724,12 @@ _VALID_EVENT_TYPES: frozenset[str] = frozenset(set(_DEFAULT_FIELDS) | {"mcp"})
 _VALID_FIELDS: frozenset[str] = frozenset(_extract_fields({}))
 
 
+def _without_exemptions(exemptions: List[Any], rule_ids: set[str]) -> List[Any]:
+    """``rule_exemptions`` minus those that relax one of ``rule_ids``."""
+    return [e for e in exemptions if not (isinstance(e, dict) and e.get("ruleId") in rule_ids
+                                          and e.get("action") != "deny")]
+
+
 def validate_policy(path: Path) -> List[str]:
     """Validate a policy YAML file. Returns a list of error messages (empty = valid)."""
     errors: List[str] = []
@@ -6194,6 +7757,10 @@ def validate_policy(path: Path) -> List[str]:
         from prismor.runtime.ratelimit import validate_repeat_limits
         errors.extend(validate_repeat_limits(raw["settings"]["mcp_tool_repeat_limits"]))
 
+    if "mcp_session_tool_limit" in (raw.get("settings") or {}):
+        from prismor.runtime.ratelimit import validate_session_tool_limit
+        errors.extend(validate_session_tool_limit(raw["settings"]["mcp_session_tool_limit"]))
+
     if "rate_limit" in (raw.get("settings") or {}):
         from prismor.runtime.ratelimit import validate_settings
         errors.extend(validate_settings(raw["settings"]["rate_limit"]))
@@ -6203,6 +7770,9 @@ def validate_policy(path: Path) -> List[str]:
                          ("spend_budgets", _budgets.validate_budgets)):
         if (raw.get("settings") or {}).get(_key) is not None:
             errors.extend(_check(raw["settings"][_key]))
+    if (raw.get("settings") or {}).get("mcp_servers") is not None:
+        from prismor.runtime import mcp_allowlist as _mcp_allowlist
+        errors.extend(_mcp_allowlist.validate(raw["settings"]["mcp_servers"]))
 
     named, cond_errors = compile_named_conditions((raw.get("settings") or {}).get("conditions"))
     errors.extend(cond_errors)
@@ -6384,6 +7954,7 @@ def export_effective_policy(engine: "PolicyEngine") -> Dict[str, Any]:
             "egress_allowlist": list(engine.egress_allowlist),
             "mcp_transport_action": engine.mcp_transport_action,
             "mcp_tool_repeat_limits": engine.mcp_tool_repeat_limits,
+            "mcp_session_tool_limit": engine.mcp_session_tool_limit,
             "supply_chain_install_check": engine.supply_chain_install_check,
             "supply_chain_transitive_scan": engine.supply_chain_transitive_scan,
             "semantic_guard": engine.semantic_guard_config,

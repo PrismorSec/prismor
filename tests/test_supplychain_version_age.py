@@ -68,6 +68,26 @@ def test_new_package_not_double_counted():
     assert "extreme_new_package" in _ids(v)
 
 
+def test_fresh_release_of_new_package_blocks():
+    v = _score(_meta(age_days=8, version_age_days=0))
+    assert "fresh_release_new_package" in _ids(v)
+    assert v.verdict == "block"
+
+
+def test_fresh_release_rule_boundaries():
+    # A day-old release, or a package 30 days old, is outside the rule.
+    for kw in ({"age_days": 8, "version_age_days": 1}, {"age_days": 30, "version_age_days": 0}):
+        assert "fresh_release_new_package" not in _ids(_score(_meta(**kw)))
+
+
+def test_fresh_release_of_new_package_can_be_allowlisted():
+    spec = PackageSpec(raw="pkg", name="pkg", source="registry")
+    event = InstallEvent(ecosystem="npm", argv=[], packages=[spec], custom_registry=None)
+    with patch("supplychain.scoring.engine.fetch_vulns", return_value=[]):
+        v = RiskScorer(allowlist={"pkg"}).score(spec, _meta(age_days=8, version_age_days=0), event)
+    assert v.verdict == "warn"
+
+
 def test_not_found_blocks_and_says_so_unless_custom_registry():
     # No version OSV can check, so it blocks like any unverifiable install.
     nf = _meta(version=None, age_days=None, maintainer_count=None, not_found=True)
@@ -122,6 +142,23 @@ def test_pypi_fetch_uses_requested_version():
         pinned = md._fetch_pypi("pkg", "pip", "1.0")
     assert latest.version_age_days == 0 and latest.age_days >= 899
     assert pinned.version == "1.0" and pinned.version_age_days >= 899
+
+
+def test_pypi_fetch_detects_wheel_dropped():
+    def release(days_ago, *types):
+        return [{"upload_time_iso_8601": _iso(days_ago), "packagetype": t} for t in types]
+
+    doc = {"info": {"version": "2.0", "author": "x"},
+           "releases": {"1.0": release(900, "bdist_wheel", "sdist"), "1.5": [],
+                        "2.0": release(0.2, "sdist")}}
+    kept = {**doc, "releases": {"1.0": release(900, "sdist"), "2.0": release(0.2, "sdist")}}
+    with patch.object(md, "_http_get", return_value=doc):
+        dropped = md._fetch_pypi("pkg", "uv")
+        assert not md._fetch_pypi("pkg", "uv", "1.0").install_script_added
+    assert dropped.install_script_added
+    assert _score(dropped).verdict == "block"
+    with patch.object(md, "_http_get", return_value=kept):
+        assert not md._fetch_pypi("pkg", "pip").install_script_added
 
 
 def test_http_404_is_distinguished_from_unreachable():

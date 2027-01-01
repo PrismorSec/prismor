@@ -34,7 +34,8 @@ dependencies = [
     # Ed25519 checks on the signed org policy and advisory feed. The openssl CLI
     # fallback can't do them on macOS (LibreSSL) or Windows (no openssl).
     "cryptography>=41",
-    "tomli>=1.1.0; python_version < '3.11'",
+    # TOML 1.1 (`prismor deps` on Cargo.toml); tomllib has it from 3.15.
+    "tomli>=2.4.0; python_version < '3.15'",
 ]
 
 [project.optional-dependencies]
@@ -161,17 +162,19 @@ packages = [
 "templates/policy-tests-owasp.yaml" = "prismor/runtime/data/templates/policy-tests-owasp.yaml"
 "templates/CLAUDE.md.template" = "prismor/runtime/data/templates/CLAUDE.md.template"
 "prismor/runtime/cloaking/hermes-plugin/plugin.yaml" = "prismor/runtime/data/cloaking/hermes-plugin/plugin.yaml"
-"prismor/runtime/cloaking/hermes-plugin/__init__.py" = "prismor/runtime/data/cloaking/hermes-plugin/__init__.py"
-# Bundle the immunity-agent Claude skill (SKILL.md + its docs/, minus the heavy
-# unreferenced demo.gif) so `prismor setup` can install it into a workspace's
-# .claude/skills/ directory. Files are listed explicitly — a `docs/` directory
-# mapping would drag in demo.gif (force-include ignores wheel `exclude`).
+# Bundle the immunity-agent Claude skill (SKILL.md + its docs/) so `prismor setup`
+# can install it into a workspace's .claude/skills/ directory. Files are listed
+# explicitly — a `docs/` directory mapping would drag in the doc images
+# (force-include ignores wheel `exclude`).
 "SKILL.md" = "prismor/runtime/data/SKILL.md"
 "docs/acp.md" = "prismor/runtime/data/docs/acp.md"
+"docs/agent-coverage.md" = "prismor/runtime/data/docs/agent-coverage.md"
+"docs/agentcore.md" = "prismor/runtime/data/docs/agentcore.md"
 "docs/agentic-architecture-review.md" = "prismor/runtime/data/docs/agentic-architecture-review.md"
 "docs/architecture.md" = "prismor/runtime/data/docs/architecture.md"
 "docs/attestation-bundle.md" = "prismor/runtime/data/docs/attestation-bundle.md"
 "docs/attribute-conditions.md" = "prismor/runtime/data/docs/attribute-conditions.md"
+"docs/audit-and-compliance.md" = "prismor/runtime/data/docs/audit-and-compliance.md"
 "docs/audit-trail.md" = "prismor/runtime/data/docs/audit-trail.md"
 "docs/authority-changes.md" = "prismor/runtime/data/docs/authority-changes.md"
 "docs/authzen.md" = "prismor/runtime/data/docs/authzen.md"
@@ -189,12 +192,15 @@ packages = [
 "docs/deploy-intune.md" = "prismor/runtime/data/docs/deploy-intune.md"
 "docs/deploy-jamf.md" = "prismor/runtime/data/docs/deploy-jamf.md"
 "docs/deploy-workspace-one.md" = "prismor/runtime/data/docs/deploy-workspace-one.md"
+"docs/deploy-wsl.md" = "prismor/runtime/data/docs/deploy-wsl.md"
 "docs/dev-insights.md" = "prismor/runtime/data/docs/dev-insights.md"
+"docs/disabling-prismor.md" = "prismor/runtime/data/docs/disabling-prismor.md"
 "docs/docker.md" = "prismor/runtime/data/docs/docker.md"
 "docs/elevenlabs.md" = "prismor/runtime/data/docs/elevenlabs.md"
 "docs/enterprise-tool-access.md" = "prismor/runtime/data/docs/enterprise-tool-access.md"
 "docs/event-types.md" = "prismor/runtime/data/docs/event-types.md"
 "docs/extensions.md" = "prismor/runtime/data/docs/extensions.md"
+"docs/extended-capture.md" = "prismor/runtime/data/docs/extended-capture.md"
 "docs/faq.md" = "prismor/runtime/data/docs/faq.md"
 "docs/frameworks-ag2.md" = "prismor/runtime/data/docs/frameworks-ag2.md"
 "docs/frameworks-agent-framework.md" = "prismor/runtime/data/docs/frameworks-agent-framework.md"
@@ -221,12 +227,14 @@ packages = [
 "docs/hosted-evaluation.md" = "prismor/runtime/data/docs/hosted-evaluation.md"
 "docs/hosted-proxy.md" = "prismor/runtime/data/docs/hosted-proxy.md"
 "docs/iam.md" = "prismor/runtime/data/docs/iam.md"
+"docs/identity-and-subagents.md" = "prismor/runtime/data/docs/identity-and-subagents.md"
 "docs/identity-verification.md" = "prismor/runtime/data/docs/identity-verification.md"
 "docs/inference-hook.md" = "prismor/runtime/data/docs/inference-hook.md"
 "docs/installation.md" = "prismor/runtime/data/docs/installation.md"
 "docs/learning.md" = "prismor/runtime/data/docs/learning.md"
 "docs/live-telemetry.md" = "prismor/runtime/data/docs/live-telemetry.md"
 "docs/llm-proxy.md" = "prismor/runtime/data/docs/llm-proxy.md"
+"docs/mcp-allowlist.md" = "prismor/runtime/data/docs/mcp-allowlist.md"
 "docs/mcp-gateway.md" = "prismor/runtime/data/docs/mcp-gateway.md"
 "docs/mcp-hub.md" = "prismor/runtime/data/docs/mcp-hub.md"
 "docs/memory-integrity.md" = "prismor/runtime/data/docs/memory-integrity.md"
@@ -237,30 +245,37 @@ packages = [
 "docs/openclaw.md" = "prismor/runtime/data/docs/openclaw.md"
 "docs/pause-and-login.md" = "prismor/runtime/data/docs/pause-and-login.md"
 "docs/pii.md" = "prismor/runtime/data/docs/pii.md"
+"docs/policy-engine.md" = "prismor/runtime/data/docs/policy-engine.md"
 "docs/policy-layers-and-exemptions.md" = "prismor/runtime/data/docs/policy-layers-and-exemptions.md"
 "docs/policy-packs.md" = "prismor/runtime/data/docs/policy-packs.md"
 "docs/prismor-runtime.md" = "prismor/runtime/data/docs/prismor-runtime.md"
 "docs/prompt-guardrails.md" = "prismor/runtime/data/docs/prompt-guardrails.md"
+"docs/prompt-injection-and-memory-poisoning.md" = "prismor/runtime/data/docs/prompt-injection-and-memory-poisoning.md"
 "docs/query-your-data.md" = "prismor/runtime/data/docs/query-your-data.md"
 "docs/residual-risk.md" = "prismor/runtime/data/docs/residual-risk.md"
+"docs/sandbox-and-network.md" = "prismor/runtime/data/docs/sandbox-and-network.md"
 "docs/sandbox.md" = "prismor/runtime/data/docs/sandbox.md"
 "docs/scoped-agent.md" = "prismor/runtime/data/docs/scoped-agent.md"
 "docs/sdk-integration.md" = "prismor/runtime/data/docs/sdk-integration.md"
 "docs/secret-leak-guards.md" = "prismor/runtime/data/docs/secret-leak-guards.md"
+"docs/secrets-and-sensitive-data.md" = "prismor/runtime/data/docs/secrets-and-sensitive-data.md"
 "docs/semantic-guard.md" = "prismor/runtime/data/docs/semantic-guard.md"
 "docs/shadow-discovery.md" = "prismor/runtime/data/docs/shadow-discovery.md"
 "docs/skill-scanner.md" = "prismor/runtime/data/docs/skill-scanner.md"
 "docs/subagent-limits.md" = "prismor/runtime/data/docs/subagent-limits.md"
 "docs/subagents.md" = "prismor/runtime/data/docs/subagents.md"
+"docs/supply-chain-and-extensions.md" = "prismor/runtime/data/docs/supply-chain-and-extensions.md"
 "docs/supply-chain.md" = "prismor/runtime/data/docs/supply-chain.md"
 "docs/sweep-and-cloak.md" = "prismor/runtime/data/docs/sweep-and-cloak.md"
 "docs/system-install.md" = "prismor/runtime/data/docs/system-install.md"
 "docs/telemetry-receipts.md" = "prismor/runtime/data/docs/telemetry-receipts.md"
 "docs/telemetry-sinks.md" = "prismor/runtime/data/docs/telemetry-sinks.md"
 "docs/tool-access-precedence.md" = "prismor/runtime/data/docs/tool-access-precedence.md"
+"docs/tool-and-mcp-access.md" = "prismor/runtime/data/docs/tool-and-mcp-access.md"
 "docs/tool-contracts.md" = "prismor/runtime/data/docs/tool-contracts.md"
 "docs/tool-tags.md" = "prismor/runtime/data/docs/tool-tags.md"
 "docs/transcript-ingest.md" = "prismor/runtime/data/docs/transcript-ingest.md"
+"docs/visibility-and-operations.md" = "prismor/runtime/data/docs/visibility-and-operations.md"
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -277,7 +292,7 @@ include = [
     "templates/",
     # Bundled Claude skill — needed in the sdist so the wheel's force-include
     # (build_wheel runs from the unpacked sdist) can find them. Only the .md
-    # files; the heavy unreferenced docs/demo.gif stays out.
+    # files; doc images stay out.
     "SKILL.md",
     "docs/*.md",
     "PYPI.md",

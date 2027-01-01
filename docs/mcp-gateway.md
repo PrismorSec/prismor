@@ -1,7 +1,7 @@
 # MCP Gateway
 
 `prismor mcp-gateway` is a single MCP connector that fronts **all** of your MCP
-servers. Your agent (Claude Code, Cursor, Claude Desktop — any MCP client) is
+servers. Your agent (Claude Code, Grok Build (Cursor), Claude Desktop or any other MCP client) is
 configured with one MCP server: Prismor. The gateway aggregates your real
 servers behind it and becomes the enforcement point for every tool call:
 
@@ -60,6 +60,27 @@ do not change inputs or sessions to evade the limit. If accounting is unavailabl
 ask the operator to restore the store or fix the configuration. This catches
 exact repetition, not loops that continually change their inputs or sessions.
 
+## Distinct-tool limit
+
+To cap how many different tools one gateway session may call, set
+`mcp_session_tool_limit`. Each server/tool pair counts once however often it is
+called, and a call to a tool outside the first N is refused:
+
+```yaml
+version: "1.0"
+settings:
+  mcp_session_tool_limit: 5
+rules:
+  - id: mcp-session-tool-limit-exceeded
+    mode: enforce
+  - id: mcp-session-tool-limit-unavailable
+    mode: enforce
+```
+
+It is off unless configured and is listed by `prismor policy show`. The set lives
+in the gateway process, so a new gateway session starts empty. To restrict which
+tools a server may expose at all, use the entry's `tools.allow` list.
+
 ## Quick start
 
 1. Move your existing `mcpServers` block into the gateway config
@@ -96,7 +117,7 @@ prismor mcp-gateway uninstall     # restores the original .mcp.json
 ```
 
 `--all` migrates every config `prismor discover` can find — Claude Desktop,
-Cursor, Windsurf, VS Code, Cline — not just the workspace's own `.mcp.json`.
+Grok Build (Cursor), Windsurf, VS Code, Cline — not just the workspace's own `.mcp.json`.
 It handles any JSON config declaring servers under `mcpServers` or `servers`
 (VS Code's spelling), preserves everything outside that block verbatim, and
 writes a `.bak` alongside each file before changing it.
@@ -145,6 +166,18 @@ blocked by the policy that hid it and logged like any other blocked call, so an
 agent probing for denied tools shows up in the console. Observe mode hides
 nothing (except tools a server entry's tool selection leaves out, below).
 The gateway also passes each call's arguments to `when:` rules as `args.*`.
+
+### Cloaked secrets in headers
+
+A `headers` value of an HTTP server can name a [cloaked secret](sweep-and-cloak.md)
+by its placeholder, so no token sits in the config. The gateway fills it in for
+each request, after the secret's agent list and host binding have passed, and
+masks it in the reply. With a [minted reference](sweep-and-cloak.md#minted-per-command)
+every request, `initialize` and `tools/list` included, gets a credential of its
+own. That is up to two more provider calls per request, which count against its
+rate limits, and a server that ties a session to the token that opened it may
+refuse the next request. A placeholder that is not registered fails the request. `env` values of
+stdio servers are not filled in.
 
 ### Exposing only some of a server's tools
 
@@ -371,8 +404,9 @@ registration; `false` turns sign-in off. On a machine without a browser, pass
 `--no-browser` to print the URL, and `--callback-port` to fix the loopback port
 so you can forward it over SSH.
 
-Sign-in is for the local gateway. Hosted endpoints run without a person at a
-browser and still use the token stored with the server in the registry.
+These commands are for the local gateway. For hosted endpoints, sign in from the
+server's card in the console's MCP Hub: an endpoint uses the team account, and a
+personal key uses that person's own sign-in when they have one.
 
 ## Modes and flags
 
@@ -417,7 +451,7 @@ server died).
 > [Governance surfaces](governance-surfaces.md). Short version — hooks
 > wherever the agent has them, the mirror where it does not.
 
-Hooks see a tool call before it runs, but they cannot hand the model a
+Hooks see a tool call before it runs, but most cannot hand the model a
 *redacted* file, and hostless agents have no hooks at all. With `--mirror` the
 gateway also serves Prismor-executed look-alikes of the agent's own
 `Bash` / `Read` / `Write` / `Edit` / `Glob` / `Grep` / `WebFetch` — same names, same
@@ -564,6 +598,13 @@ defaults (`mcp__*__send_email`), org tool denies, tool-tag rules pushed from
 the control plane, and the console's tool inventory. One gateway process is
 one Prismor session; the trifecta ledger spans your whole agent session.
 
+## Allowing only known servers
+
+Set [`settings.mcp_servers`](mcp-allowlist.md) to allow
+servers by URL, package or exact command. The gateway checks each server before
+it starts the process or connects, so a server that is not on the list never
+runs. The `prismor_gateway_status` tool gives the reason.
+
 ## Tool definitions are checked before the model reads them
 
 A tool's description and input schema are instructions the model follows, and
@@ -606,6 +647,10 @@ accepts only that version: if the server changed the tool again after you read
 it, nothing is approved and you are asked to review the current one (a server
 cannot show you a harmless version and swap in another before you approve).
 
+`approve` prints the same review for every tool it is about to accept, then asks
+for your Prismor password (set one with `prismor unlock --set-password`). Ctrl+C
+accepts nothing. A tool the server adds or changes while you type stays held.
+
 An approved definition is not re-scanned while it stays the same. Approving is
 a human's decision: an agent running `prismor mcp-gateway approve` or writing
 to the pin files is blocked by `prismor-self-edit`. Set `"pin": false` on a
@@ -634,7 +679,7 @@ only to the tool it is declared on, and ranks below the org's own contracts.
 
 Beyond blocking a whole server, an admin can turn off **individual tools** —
 for everyone, or for one person — from the console **MCP Hub** (per-server
-*Tools* panel):
+*Tools* panel). Both need a Team or Enterprise plan:
 
 - **For everyone:** an org-scoped tool deny on `mcp__<server>__<tool>`. It
   rides the signed org policy, so it applies to every gateway — local and
@@ -662,7 +707,8 @@ Authorization: Bearer <key>
 
 The console shows the key once, as a ready-to-run Claude Code command
 (`claude mcp add --transport http prismor <endpoint>/mcp --header "Authorization: Bearer <key>"`)
-or as the `.mcp.json` block any MCP client reads. The key *is* the credential:
+or as the config block for Cursor, VS Code, Windsurf, Codex, Gemini CLI or any
+other MCP client. The key *is* the credential:
 anyone with it can call the endpoint's tools, so store it like a secret. It goes
 in a header so it stays out of access logs, shell history and screenshots of
 the URL. Older URLs with the key in the path (`<endpoint>/mcp/<key>`) keep

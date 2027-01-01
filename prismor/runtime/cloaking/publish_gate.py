@@ -288,9 +288,29 @@ def check(command: str, cwd: str, vault: Set[str]) -> Optional[str]:
         return None
     base = Path(cwd)
     packed: List[str] = []   # inputs of archives built earlier in this command
+    # `cd rig && docker build .` builds rig, not the session cwd: checking the
+    # cwd blocked on files the build never ships. Not followed when a subshell
+    # could restore the old directory; then the cwd is checked as before.
+    follow_cd = "(" not in tokens
+    prev = base
     for seg in _segments(tokens):
         k, name = _cmd_name(seg["words"])
         a = seg["words"][k + 1:]
+        if name == "cd" and follow_cd:
+            if a == ["-"]:
+                base, prev = prev, base
+                continue
+            dest = Path(os.path.expanduser(a[0])) if len(a) == 1 else None
+            if dest is not None and not dest.is_absolute():
+                dest = base / dest
+            # Fail closed: a flag, a variable, extra words or a directory that
+            # isn't there (`cd nope; docker build .` stays put) keep checking
+            # the directory we last knew.
+            if dest is None or a[0].startswith("-") or "$" in a[0] or not dest.is_dir():
+                follow_cd = False
+                continue
+            prev, base = base, dest
+            continue
         if name in ("tar", "zip", "7z", "gzip"):
             packed += [x for x in _positional(a, {"-C", "-f", "--file", "-x"}) if not x.endswith((".tgz", ".tar", ".gz", ".zip", ".7z"))]
             for i, x in enumerate(a):   # tar -C dir . packs dir

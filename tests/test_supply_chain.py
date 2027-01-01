@@ -626,6 +626,29 @@ class TestFetchVulnsBatch:
             assert result[("pkg-b", "npm", "1.0.0")][0]["id"] == "GHSA-two"
             assert result[("pkg-b", "npm", "1.0.0")][0]["severity"] == "medium"
 
+    def test_failed_detail_request_still_reports_the_package(self):
+        from supplychain.scoring import osv_lookup as osv
+
+        batch_response = {"results": [{"vulns": [{"id": "GHSA-one"}]}]}
+        with patch.object(osv, "_post_json", return_value=batch_response), \
+             patch.object(osv, "_get_json", return_value=None):
+            result = osv.fetch_vulns_batch([("pkg-failed", "npm", "1.0.0")])
+
+        assert [v["id"] for v in result[("pkg-failed", "npm", "1.0.0")]] == ["GHSA-one"]
+
+    def test_deps_scan_shows_the_severity_of_every_advisory(self):
+        from prismor.runtime.deps import check_against_osv
+        from supplychain.scoring import osv_lookup as osv
+
+        deps = [{"name": f"pkg-{i}", "ecosystem": "npm", "version": "1.0.7"} for i in range(80)]
+        batch_response = {"results": [{"vulns": [{"id": f"GHSA-{i}"}]} for i in range(80)]}
+        detail = {"summary": "x", "database_specific": {"severity": "CRITICAL"}}
+        with patch.object(osv, "_post_json", return_value=batch_response), \
+             patch.object(osv, "_get_json", return_value=detail):
+            matches = check_against_osv(deps)
+
+        assert [m["severity"] for m in matches] == ["critical"] * 80
+
     def test_uses_cache_to_avoid_requerying(self):
         from supplychain.scoring import osv_lookup as osv
 
@@ -645,6 +668,51 @@ class TestFetchVulnsBatch:
     (["pip", "install", "--constraint", "c.txt", "--target", "out", "flask"], ["flask"]),
     # npm keeps its own meaning: `-f` is --force, so the package is still scored.
     (["npm", "install", "-f", "lodash"], ["lodash"]),
+    # `--features preserve_order` was refused as a crate called preserve_order.
+    (["cargo", "add", "serde_json", "--features", "preserve_order"], ["serde_json"]),
+    (["cargo", "add", "--features", "derive", "serde"], ["serde"]),
+    (["cargo", "add", "-F", "derive", "serde", "-p", "app", "--rename", "s"], ["serde"]),
+    (["cargo", "add", "-m", "app/Cargo.toml", "--target", "cfg(unix)", "libc"], ["libc"]),
+    (["cargo", "install", "--root", "out", "--bin", "rg", "--profile", "dev", "-j", "4", "ripgrep"], ["ripgrep"]),
+    # cargo's `-v` is --verbose, and `--bin` may come without a name.
+    (["cargo", "install", "-v", "ripgrep"], ["ripgrep"]),
+    (["cargo", "install", "--bin", "--locked", "ripgrep"], ["ripgrep"]),
+    (["npm", "install", "--omit", "dev", "lodash"], ["lodash"]),
+    (["npm", "install", "-w", "web", "--cache", ".npm", "--loglevel", "warn", "lodash"], ["lodash"]),
+    (["npm", "install", "lodash", "--save-prefix", "~", "--cpu", "x64", "--os", "linux"], ["lodash"]),
+    (["npm", "install", "-g", "--prefix", "out", "lodash"], ["lodash"]),
+    (["npm", "install", "--no-audit", "-DE", "--include", "optional", "lodash"], ["lodash"]),
+    (["npm", "install", "--libc", "musl", "--location", "project", "--lockfile-version", "3", "lodash"], ["lodash"]),
+    # Not a value the flag accepts, and an older npm or bun reads it as a package.
+    (["npm", "install", "--cpu", "lodash"], ["lodash"]),
+    (["npm", "install", "--omit", "lodash", "--omit", "dev"], ["lodash"]),
+    (["bun", "add", "--filter", "lodash"], ["lodash"]),
+    (["pnpm", "add", "--filter", "web", "lodash"], ["lodash"]),
+    (["pnpm", "add", "-Dw", "-F", "web", "--dir", "app", "lodash"], ["lodash"]),
+    (["pnpm", "add", "--save-catalog-name", "ui", "--minimum-release-age", "1440", "lodash"], ["lodash"]),
+    (["yarn", "add", "--cwd", "app", "lodash"], ["lodash"]),
+    (["yarn", "add", "-D", "--network-timeout", "100000", "--cache-folder", ".yarn", "lodash"], ["lodash"]),
+    (["bun", "add", "--cwd", "app", "--omit", "dev", "-F", "web", "lodash"], ["lodash"]),
+    (["go", "install", "-tags", "netgo", "ex.com/x"], ["ex.com/x"]),
+    (["go", "install", "--tags", "netgo", "-mod", "mod", "-p", "4", "ex.com/x"], ["ex.com/x"]),
+    (["go", "install", "-trimpath", "-ldflags", "-s -w", "-gcflags", "all=-N -l", "ex.com/x"], ["ex.com/x"]),
+    # A package that shares its name with a flag's value is still checked.
+    (["npm", "install", "--omit", "dev", "dev"], ["dev"]),
+    (["npm", "install", "dev", "--omit", "dev"], ["dev"]),
+    (["pnpm", "add", "--filter", "web", "web", "lodash"], ["web", "lodash"]),
+    (["yarn", "add", "app", "--cwd", "app"], ["app"]),
+    (["go", "get", "-tags", "netgo", "netgo"], ["netgo"]),
+    # The same flag takes a value in one manager and none in another.
+    (["npm", "install", "-s", "lodash"], ["lodash"]),
+    (["pnpm", "add", "-s", "lodash"], ["lodash"]),
+    (["yarn", "add", "-s", "lodash"], ["lodash"]),
+    (["bun", "add", "-p", "lodash"], ["lodash"]),
+    (["bun", "add", "--catalog", "lodash"], ["lodash"]),
+    (["pnpm", "add", "--workspace", "lodash"], ["lodash"]),
+    (["pnpm", "add", "-w", "lodash"], ["lodash"]),
+    (["yarn", "add", "-C", "lodash"], ["lodash"]),
+    (["npm", "install", "--target", "lodash"], ["lodash"]),
+    (["go", "get", "-u", "ex.com/x"], ["ex.com/x"]),
 ])
 def test_value_flags_are_not_scored_as_packages(argv, expected):
     from supplychain.ecosystems.detector import detect_install

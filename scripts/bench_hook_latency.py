@@ -11,7 +11,7 @@ way it does live. Configurations are interleaved call by call so machine load
 hits them equally.
 
 Configurations: this checkout in-process; with ``--hookd`` also this checkout
-through the opt-in warm server (PRISMOR_HOOKD=1, prismor/runtime/hookd.py);
+through the warm server (on by default; PRISMOR_HOOKD=0 for the cold path, prismor/runtime/hookd.py);
 with ``--base`` another checkout (say ``git worktree add --detach /tmp/base
 origin/main``) in-process. Prints p50/p95 wall ms per payload and
 configuration, the interpreter floor, and the p50 of each recorded stage
@@ -61,8 +61,7 @@ class Config:
         env.update(PRISMOR_HOME=str(self.home), PRISMOR_SECRETS_DIR=str(self.home / "secrets"),
                    PRISMOR_WORKSPACE=str(self.ws), HOME=str(self.home))
         env.pop("PYTHONPATH", None)
-        if hookd:
-            env["PRISMOR_HOOKD"] = "1"
+        env["PRISMOR_HOOKD"] = "1" if hookd else "0"
         self.env = env
         shim = self.home / "hook-dispatch.py"
         subprocess.run([py, "-c", "import sys; sys.path.insert(0, sys.argv[1]); from prismor.runtime import hooks;"

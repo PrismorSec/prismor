@@ -9,6 +9,7 @@ two primitives to **every evaluated action, locally**:
 
     ~/.prismor/audit/trail.jsonl   append-only log, one JSON record per line
     ~/.prismor/audit/chain.json    chain head {seq, last_hash}, fcntl-locked
+    ~/.prismor/audit/started.jsonl one line per call, written before it is judged
 
 Each record is hash-chained and signed:
 
@@ -35,8 +36,10 @@ anchoring outside the machine, which is what makes truncation provable.
 The ``audit-trail-tampering`` policy rule blocks casual interference.
 
 Failure posture: appending must never break the tool path. Errors degrade to
-a skipped record — visible later as a seq gap on an otherwise-valid chain
-(crash and deletion are distinguishable by whether neighbors verify).
+a skipped record. A record gets its seq when it is written, so a skipped one
+leaves no seq gap: ``begin_call`` notes each call before it is judged, the
+record carries the same ``call_id``, and ``verify_trail`` lists the calls that
+were started and never recorded.
 ``PRISMOR_AUDIT_STRICT=1`` inverts this: the caller fails the action closed
 when a record cannot be written. ``PRISMOR_AUDIT_TRAIL=0`` disables the
 trail entirely. Without the ``cryptography`` extra records are chained but
@@ -44,9 +47,13 @@ unsigned (install ``prismor[signing]``).
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import sys
+import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +63,8 @@ from prismor.runtime.enterprise import identity as _identity
 from prismor.runtime.enterprise import receipt_signing as _signing
 
 GENESIS = "0" * 64
+_HOOK_LOCK_RESERVE_S = 1.0
+_LOCK_POLL_INTERVAL_S = 0.005
 
 # Fields attached by signing, never part of the chained hash.
 _SIGNATURE_FIELDS = frozenset(
@@ -69,6 +78,8 @@ CHECKPOINT_SCHEMA = "prismor.audit.checkpoint.v1"
 # ponytail: per-process map, so an approval recorded by another process has no
 # authority_hash; carry it on the Decision if that path ever matters.
 _LAST_AUTHORITY: Dict[str, str] = {}
+# Who the session's last decision was for, so its approval names them too.
+_LAST_WHO: Dict[str, tuple] = {}
 
 
 def enabled() -> bool:
@@ -95,13 +106,132 @@ def state_path() -> Path:
     return audit_dir() / "chain.json"
 
 
+def started_path() -> Path:
+    return audit_dir() / "started.jsonl"
+
+
+# How long a started call may go unrecorded before ``verify_trail`` lists it.
+# A slow judge can hold one for a minute.
+_IN_FLIGHT_S = 120
+
+# The call this process began last, for the watchdog's timeout record: it is
+# written from another thread, after the evaluation was cut short.
+# ponytail: per process, which is per call in a hook; no server has a watchdog.
+_OPEN_CALL: Optional[str] = None
+
+
+def begin_call(event: Dict[str, Any], *, agent: str = "", session_id: str = "") -> Optional[str]:
+    """Note a call before it is judged; pass the id to ``append_action_record``.
+
+    One short append and no lock, so a busy chain cannot delay or lose it.
+    Never raises. ``None`` when the note could not be written, so a record never
+    names a start that is not there.
+    """
+    global _OPEN_CALL
+    _OPEN_CALL = None
+    try:
+        call_id = uuid.uuid4().hex
+        meta = event.get("metadata") or {}
+        line = _canonical(_plain({
+            "call_id": call_id, "t": round(time.time(), 3), "agent": agent, "session_id": session_id,
+            "tool_name": str(meta.get("tool_name") or event.get("type") or "")[:200],
+        })) + b"\n"
+        path = started_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        first = not path.exists()
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+        if first:
+            from prismor.runtime.winutil import restrict_to_current_user
+            restrict_to_current_user(path)
+    except Exception as exc:
+        sys.stderr.write(f"[prismor] audit start note error: {exc}\n")
+        return None
+    _OPEN_CALL = call_id
+    return call_id
+
+
+def open_call() -> Optional[str]:
+    return _OPEN_CALL
+
+
+def _read_started() -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    try:
+        with open(started_path(), "rb") as f:
+            for raw in f:
+                try:
+                    note = json.loads(raw)
+                    out[str(note["call_id"])] = note
+                except (ValueError, KeyError, TypeError):
+                    continue  # a line cut by a full disk
+    except OSError:
+        pass
+    return out
+
+
 @contextmanager
 def _locked(path: Path) -> Iterator[Any]:
-    # Delegates to the one guarded implementation. A bare `import fcntl`
-    # here raised ImportError on every tool call on Windows.
-    from prismor.runtime.store import file_lock
-    with file_lock(path):
+    # Delegates to the one guarded implementation when no hook watchdog is
+    # armed. When inside a hook budget, poll non-blocking so a contended audit
+    # lock aborts before the watchdog instead of costing the whole call.
+    from prismor.runtime.hook_failclosed import time_left
+    from prismor.runtime.store import fcntl, file_lock, msvcrt
+
+    if time_left() is None:
+        with file_lock(path):
+            yield
+        return
+    if fcntl is None and msvcrt is None:
         yield
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_suffix(path.suffix + ".lock")
+    with open(lock, "a+", encoding="utf-8") as handle:
+        locked = False
+        try:
+            while True:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    else:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError as exc:
+                    contention = (
+                        fcntl is None
+                        or exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+                    )
+                    if not contention:
+                        break  # filesystem refuses locking; proceed unserialized
+                    rem = time_left()
+                    if rem is not None and rem <= _HOOK_LOCK_RESERVE_S:
+                        raise TimeoutError(
+                            "audit trail lock wait exceeded remaining hook budget"
+                        ) from exc
+                    sleep_s = (
+                        _LOCK_POLL_INTERVAL_S
+                        if rem is None
+                        else min(_LOCK_POLL_INTERVAL_S, max(0.0, (rem - _HOOK_LOCK_RESERVE_S) * 0.5))
+                    )
+                    time.sleep(sleep_s)
+            yield
+        finally:
+            if locked:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    else:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
 
 
 def _read_state(path: Path) -> Dict[str, Any]:
@@ -115,9 +245,18 @@ def _read_state(path: Path) -> Dict[str, Any]:
 
 
 def _canonical(payload: Dict[str, Any]) -> bytes:
+    # A lone surrogate (an unpaired escape in a tool's JSON) has no UTF-8 form.
+    # It is written as its JSON escape, which reads back as the same string;
+    # raising here let the action run with no record and no gap.
     return json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    ).encode("utf-8", "backslashreplace")
+
+
+def _plain(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """``payload`` as it will read back from disk, so the hash taken now is the
+    hash recomputed later, and nothing a tool passes can fail to serialize."""
+    return json.loads(json.dumps(payload, default=str, skipkeys=True))
 
 
 def compute_hash(record: Dict[str, Any]) -> str:
@@ -141,28 +280,34 @@ def _append(record: Dict[str, Any]) -> Dict[str, Any]:
     # extension detail) — scrub once here, before the record is hashed and
     # signed, since a chained line can never be redacted afterwards.
     record.update(_scrub(record))
+    plain = _plain(record)
+    record.clear()
+    record.update(plain)
     state_file = state_path()
     with _locked(state_file):
         state = _read_state(state_file)
         record["seq"] = int(state["seq"]) + 1
         record["prev_hash"] = str(state.get("last_hash") or GENESIS)
         record["hash"] = compute_hash(record)
+        # Everything slow or fallible (signing, serializing) happens before the
+        # head moves, and the hook watchdog may not exit between moving the
+        # head and writing the line: either cut left a seq gap with no crash.
+        _signing.sign_record(record)  # no-op without `cryptography`
+        line = _canonical(record).decode("utf-8")
         tmp = state_file.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(
             json.dumps({"seq": record["seq"], "last_hash": record["hash"]}),
             encoding="utf-8",
         )
+        from prismor.runtime.hook_failclosed import hold_expiry
         from prismor.runtime.winutil import replace_retry
-        replace_retry(tmp, state_file)
-        _signing.sign_record(record)  # no-op without `cryptography`
-        line = json.dumps(
-            record, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        )
         first = not trail_path().exists()
-        with open(trail_path(), "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        with hold_expiry():
+            replace_retry(tmp, state_file)
+            with open(trail_path(), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+                f.flush()
+                os.fsync(f.fileno())
         if first:  # Windows: drop inherited ACLs once, when the files appear
             from prismor.runtime.winutil import restrict_to_current_user
             restrict_to_current_user(trail_path())
@@ -188,7 +333,7 @@ def _prismor_version() -> Optional[str]:
 
 def _phase(agent_event: str) -> str:
     try:
-        from prismor.runtime.hooks import _is_pre_action
+        from prismor.runtime.contract import _is_pre_action
         return "pre" if _is_pre_action(agent_event) else "post"
     except Exception:
         return "pre" if "pre" in agent_event.lower() else "post"
@@ -219,11 +364,34 @@ def _scrub(obj: Any) -> Any:
         return obj
 
 
+def _mask_personal(text: str) -> str:
+    """Card numbers, SSNs, IBANs, phone numbers and email addresses, masked. A
+    chained record can never be redacted later, and evidence packs leave the
+    machine. If the classifier fails, the text is dropped rather than kept."""
+    try:
+        from prismor.runtime import data_boundary as _db
+        for m in reversed(_db.classify(text)):
+            if m.kind != "secret" and not (m.kind == "email" and m.synthetic):
+                text = text[:m.start] + _db.mask(m.value) + text[m.end:]
+        # classify() wants a "phone" or "ssn" label nearby; the pii-exposure
+        # rule does not, and what it matched is the evidence kept here.
+        for pattern in (_db._SSN_RE, _db._PHONE_LOCAL_RE):
+            text = pattern.sub(lambda m: _db.mask(m.group(0)), text)
+        return text
+    except Exception:
+        return "[text withheld: could not be checked for personal data]"
+
+
+def _summary(text: str) -> str:
+    # Masked before the cut, so a value on the cap is not left half readable.
+    return _mask_personal(text[:_SUMMARY_CAP * 2])[:_SUMMARY_CAP]
+
+
 def _input_summary(view: Dict[str, Any]) -> Optional[str]:
     for field in ("command", "path", "url", "prompt", "content"):
         value = view.get(field)
         if isinstance(value, str) and value.strip():
-            return value[:_SUMMARY_CAP]
+            return _summary(value)
     return None
 
 
@@ -236,7 +404,7 @@ def _stated_intent(event: Dict[str, Any]) -> Optional[str]:
         if isinstance(tool_input, dict):
             desc = tool_input.get("description")
             if isinstance(desc, str) and desc.strip():
-                return _scrub(desc)[:_SUMMARY_CAP]
+                return _summary(_scrub(desc))
     return None
 
 
@@ -266,7 +434,7 @@ def _reason(findings: List[Dict[str, Any]], blocking: Optional[Dict[str, Any]]) 
     if blocking is not None:
         parts = [f"[{blocking.get('severity', 'high')}] {blocking.get('title', 'blocked')}"]
         if blocking.get("evidence"):
-            parts.append(str(blocking["evidence"]))
+            parts.append(_mask_personal(str(_scrub(blocking["evidence"]))))
         if blocking.get("remediation"):
             parts.append(f"Recommended fix: {blocking['remediation']}")
         return "\n".join(parts)
@@ -289,8 +457,15 @@ def append_action_record(
     mode: str = "",
     eval_ms: Optional[int] = None,
     authority_hash: Optional[str] = None,
+    detail: Optional[Dict[str, Any]] = None,
+    call_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Append one signed record for an evaluated tool call (any verdict).
+
+    ``call_id`` is what ``begin_call`` returned for it.
+
+    ``detail`` adds the caller's own fields (a channel's ``reference_id``, say).
+    It cannot replace a field below.
 
     Raises on I/O/lock failure so the caller can honor ``strict()``; callers
     on the tool path wrap this in try/except for the default best-effort
@@ -299,6 +474,7 @@ def append_action_record(
     meta = event.get("metadata") or {}
     view = _scrubbed_view(event)
     record: Dict[str, Any] = {
+        **(detail or {}),
         "record_type": "action",
         "ts": datetime.now(timezone.utc).isoformat(),
         # Identity — field names match receipt_signing.signed_identity().
@@ -319,7 +495,7 @@ def append_action_record(
         # (kind/id/attr) — what `when: resource.*` rules were judged against.
         "resource": _scrub(meta.get("resource")) if isinstance(meta, dict) else None,
         "input_summary": _input_summary(view),
-        "evidence_hash": hashlib.sha256(_canonical(view)).hexdigest(),
+        "evidence_hash": hashlib.sha256(_canonical(_plain(view))).hexdigest(),
         "agent_stated_intent": _stated_intent(event),
         # What told the agent to do this, when an extension did (extensions.py).
         "extension_id": ((meta.get("extension") or {}).get("id") if isinstance(meta, dict) else None),
@@ -337,8 +513,14 @@ def append_action_record(
         # The scope the agent held when it acted (enterprise/authority.py).
         "authority_hash": authority_hash,
     }
+    if call_id:
+        record["call_id"] = call_id
     if authority_hash and session_id:
         _LAST_AUTHORITY[session_id] = authority_hash
+    if session_id:
+        if len(_LAST_WHO) >= 10_000:  # a server sees new sessions for months
+            _LAST_WHO.clear()
+        _LAST_WHO[session_id] = (record["subject"], record["subagent_id"])
     return _append(record)
 
 
@@ -357,17 +539,23 @@ def append_approval_record(
     agent_name: str = "",
     resource: Optional[Dict[str, Any]] = None,
     rules: Optional[list] = None,
+    subject: Any = None,
 ) -> Dict[str, Any]:
     """Append one signed record for a human-approval outcome
-    (``approved | denied | expired | timeout | request_failed``)."""
+    (``approved | denied | expired | timeout | request_failed``).
+
+    ``subject`` is whose call was held; without it, the session's last one."""
+    last_subject, subagent_id = _LAST_WHO.get(session_id, ({}, None)) if session_id else ({}, None)
+    if hasattr(subject, "as_dict"):
+        subject = subject.as_dict()
     record: Dict[str, Any] = {
         "record_type": "approval",
         "ts": datetime.now(timezone.utc).isoformat(),
         "device_id": _device_id(),
         "agent": agent,
         "agent_name": agent_name or agent,
-        "subagent_id": None,
-        "subject": {},
+        "subagent_id": subagent_id,
+        "subject": subject or last_subject,
         "prismor_version": _prismor_version(),
         "session_id": session_id,
         "tool_name": tool or None,
@@ -381,7 +569,7 @@ def append_approval_record(
         "fingerprint": fingerprint or None,
         "rules": rules if rules is not None else ([rule_id] if rule_id else []),
         "severity": severity,
-        "reason": reason or f"human approval {status}",
+        "reason": _mask_personal(_scrub(reason)) if reason else f"human approval {status}",
         **_policy_ref(),
         # Same scope as the action it resolves: the session's last decision.
         "authority_hash": _LAST_AUTHORITY.get(session_id) if session_id else None,
@@ -421,6 +609,79 @@ def append_extension_record(
     return _append(record)
 
 
+_POLICY_LIST_CAP = 10
+
+
+def _cap_policy_value(value: Any) -> Any:
+    """Keep ``before`` / ``after`` small, as the other record types do: strings
+    are cut at ``_SUMMARY_CAP`` and a long list keeps its first items plus a
+    count, so an allow entry that collected dozens of patterns does not end up
+    in the chained line in full."""
+    if isinstance(value, str):
+        return value[:_SUMMARY_CAP]
+    if isinstance(value, dict):
+        return {k: _cap_policy_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        items = [_cap_policy_value(v) for v in value[:_POLICY_LIST_CAP]]
+        if len(value) > _POLICY_LIST_CAP:
+            items.append(f"... +{len(value) - _POLICY_LIST_CAP} more")
+        return items
+    return value
+
+
+def _os_user() -> Optional[str]:
+    try:
+        import getpass
+        return getpass.getuser()
+    except Exception:
+        return None
+
+
+def append_policy_record(
+    *,
+    event: str,
+    source: str = "cli",
+    rule_id: Optional[str] = None,
+    workspace: Optional[Path] = None,
+    before: Any = None,
+    after: Any = None,
+    reason: str = "",
+) -> Dict[str, Any]:
+    """Append one signed record for a local policy change: who changed what,
+    when, and from where.
+
+    ``event`` names the change (``allowlist_added | allowlist_removed |
+    rule_mode_changed | rule_enabled_changed | decision_added |
+    decision_removed``); ``source`` says which surface made it (``cli`` or
+    ``dashboard``); ``before``/``after`` are the old and new value (``None`` when
+    there was none). ``changed_by`` is the OS user, ``subject`` the resolved
+    Prismor principal. Neither proves the actor was a human: an agent edit is
+    blocked by the self-protection rules before it reaches here.
+    """
+    try:
+        from prismor.runtime.principal import resolve_subject
+        subject = resolve_subject().as_dict()
+    except Exception:
+        subject = {}
+    record: Dict[str, Any] = {
+        "record_type": "policy",
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "device_id": _device_id(),
+        "prismor_version": _prismor_version(),
+        "event": event,
+        "source": source,
+        "changed_by": _os_user(),
+        "subject": subject,
+        "workspace": str(workspace) if workspace else None,
+        "rules": [rule_id] if rule_id else [],
+        # Scrub before the cap: a secret cut at the cap no longer matches.
+        "before": _cap_policy_value(_scrub(before)),
+        "after": _cap_policy_value(_scrub(after)),
+        "reason": reason or (event.replace("_", " ") + (f": {rule_id}" if rule_id else "")),
+    }
+    return _append(record)
+
+
 # ── Verification ─────────────────────────────────────────────────────────────
 
 def verify_trail(
@@ -434,8 +695,13 @@ def verify_trail(
     key; records signed by any *other* key are counted in ``foreign_keys`` —
     a rewritten-and-re-signed history shows up there, not as a sig failure.
     Returns a report dict; ``status`` is ``ok`` | ``gaps`` | ``tampered`` |
-    ``empty``. Gaps mean skipped/missing records (crash and deletion look the
-    same locally — an anchored checkpoint disambiguates).
+    ``empty`` | ``unsigned``. ``unsigned`` means the chain is consistent but
+    some records carry no signature although this device can sign: anyone can
+    produce such a chain, so it proves order, not origin. It also covers
+    records written before the signing extra was installed. Gaps mean missing records (crash and deletion look the
+    same locally — an anchored checkpoint disambiguates). ``unrecorded`` lists
+    calls that were started and have no record, and ``starts_missing`` counts
+    records whose start note is gone; either one makes the status ``gaps``.
     """
     trail = path or trail_path()
     pinned = pubkey_b64 or (_signing.public_key_b64() if _signing.available() else None)
@@ -448,10 +714,15 @@ def verify_trail(
         "unsigned": 0,
         "sig_failures": [],
         "foreign_keys": {},
+        # key id -> [first seq, last seq, first ts, last ts], so a reader can
+        # tell a burst of old test records from a rewrite of recent history.
+        "foreign_spans": {},
         "gaps": [],
+        "unrecorded": [],
+        "starts_missing": 0,
         "errors": [],
         "head": None,
-        "state": _read_state(state_path()),
+        "state": None,
         "pinned_key_id": pinned_key_id,
         # Signed records whose signature could not be checked because the
         # Ed25519 backend (`cryptography`) is not installed. Not checking is
@@ -461,7 +732,35 @@ def verify_trail(
     }
     can_verify = bool(getattr(_signing, "_HAVE_CRYPTO", False))
 
-    if not trail.exists():
+    # Snapshot the head and the trail's length under the writer's lock, then
+    # verify only those bytes. Hooks keep appending while a long verify runs;
+    # reading the state first and the trail to its live end reported every
+    # busy machine as "state was reset" (state_mismatch).
+    def _snapshot() -> Optional[int]:
+        report["state"] = _read_state(state_path())
+        try:
+            return trail.stat().st_size
+        except OSError:
+            return None
+
+    if state_path().parent.is_dir():  # verify never creates ~/.prismor/audit
+        with _locked(state_path()):
+            size = _snapshot()
+    else:
+        size = _snapshot()
+
+    # Read after the snapshot: every record in it has its note by now. Another
+    # file (``path``) is a copy whose notes are not here.
+    started = _read_started() if trail == trail_path() else None
+    now = time.time()
+    recorded: set = set()
+
+    def _unrecorded() -> List[Dict[str, Any]]:
+        return [n for i, n in (started or {}).items() if i not in recorded
+                and not (isinstance(n.get("t"), (int, float)) and now - n["t"] < _IN_FLIGHT_S)]
+
+    if size is None:
+        report["unrecorded"] = _unrecorded()
         if report["state"]["seq"] >= 0:
             report["errors"].append({
                 "line": None, "seq": None, "kind": "trail_missing",
@@ -470,8 +769,8 @@ def verify_trail(
             report["status"] = "tampered"
             report["ok"] = False
             return report
-        report["status"] = "empty"
-        report["ok"] = True
+        report["status"] = "gaps" if report["unrecorded"] else "empty"
+        report["ok"] = report["status"] == "empty"
         return report
 
     # The chain starts at seq 0 / GENESIS, so a deleted head is a gap too.
@@ -479,10 +778,24 @@ def verify_trail(
     expected_prev: Optional[str] = GENESIS
     last: Optional[Dict[str, Any]] = None
 
-    # utf-8-sig: a BOM (PowerShell redirects, editors) is not tampering.
-    with open(trail, "r", encoding="utf-8-sig") as f:
-        for line_no, line in enumerate(f, start=1):
-            line = line.strip()
+    with open(trail, "rb") as f:
+        line_no = 0
+        while f.tell() < size:
+            raw = f.readline()
+            if not raw:
+                break
+            line_no += 1
+            # utf-8-sig on the first line: a BOM (PowerShell redirects,
+            # editors) is not tampering.
+            try:
+                line = raw.decode("utf-8-sig" if line_no == 1 else "utf-8").strip()
+            except UnicodeDecodeError as exc:
+                report["records"] += 1
+                report["errors"].append(
+                    {"line": line_no, "seq": None, "kind": "parse_error", "detail": str(exc)}
+                )
+                expected_seq, expected_prev = None, None
+                continue
             if not line:
                 continue
             report["records"] += 1
@@ -534,12 +847,18 @@ def verify_trail(
                 key_id = record.get("signing_key_id")
                 if pinned and key_id != pinned_key_id:
                     report["foreign_keys"][key_id] = report["foreign_keys"].get(key_id, 0) + 1
+                    span = report["foreign_spans"].setdefault(key_id, [seq, seq, record.get("ts"), record.get("ts")])
+                    span[1], span[3] = seq, record.get("ts")
                 elif _signing.verify_record(record, pinned):
                     report["signed"] += 1
                 else:
                     report["sig_failures"].append(seq)
             else:
                 report["unsigned"] += 1
+
+            if record.get("call_id") and started is not None:
+                recorded.add(record["call_id"])
+                report["starts_missing"] += record["call_id"] not in started
 
             expected_seq = seq + 1
             expected_prev = record.get("hash")
@@ -556,8 +875,12 @@ def verify_trail(
                 "detail": "chain state file is behind the trail — state was reset or replaced",
             })
 
+    report["unrecorded"] = _unrecorded()
+    missing = report["gaps"] or report["unrecorded"] or report["starts_missing"]
     tampered = bool(report["errors"] or report["sig_failures"] or report["foreign_keys"])
-    report["status"] = "tampered" if tampered else ("gaps" if report["gaps"] else "ok")
+    unproven = can_verify and report["unsigned"] > 0
+    report["status"] = ("tampered" if tampered else "gaps" if missing
+                        else "unsigned" if unproven else "ok")
     report["ok"] = report["status"] in ("ok", "empty")
     return report
 

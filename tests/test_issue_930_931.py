@@ -20,8 +20,7 @@ def _hermes(path):
     return mod._is_scrubbable_secret
 
 
-CHECKS = [is_scrubbable_secret, _hermes(ROOT / "hermes_plugin_entry.py"),
-          _hermes(ROOT / "hermes-plugin" / "__init__.py")]
+CHECKS = [is_scrubbable_secret, _hermes(ROOT / "hermes_plugin_entry.py")]
 
 
 @pytest.mark.parametrize("check", CHECKS)
