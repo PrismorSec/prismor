@@ -6435,8 +6435,8 @@ def _without_plain_data(cmd: str) -> str:
     """
     if "<<" not in cmd:
         return cmd
-    from prismor.runtime.shell_context import data_heredoc_spans
-    for start, end in reversed(data_heredoc_spans(cmd, written_files=False)):
+    from prismor.runtime.shell_context import data_heredoc_spans, source_file_spans
+    for start, end in sorted({*data_heredoc_spans(cmd, written_files=False), *source_file_spans(cmd)}, reverse=True):
         kept = [line for line in cmd[start:end].splitlines(keepends=True)
                 if _basename_command_words(_equate_shell(line)) != line
                 or _PROTECTED_NAME_RE.search(line)]

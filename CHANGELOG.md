@@ -5,6 +5,9 @@
 - **`prismor elevenlabs disconnect` falls back to `gpt-6-luna`.** It applies only when Prismor has no record of the agent's original model. It was `gpt-4o-mini`.
 - **Framework examples use `gpt-6-luna`.** Agno, AG2, LlamaIndex and smolagents need reasoning turned off for tool calls, and their examples now show how.
 
+### Fixed
+- **Saving a page or a JavaScript file with `cat > film.js <<'EOF'` is no longer refused as too large.** Prismor read the text as shell: it filled in `${x}`, put the working folder in front of each word and copied the whole file for each change, so 15 KB could become 460 KB. Such a file is now matched once, as written, when nothing in the same command can run it as shell. A file that a shell in the command could read is still expanded, and one that grows too large is still refused. The message now names the limit that was reached and what to do.
+
 ## [1.97.1] — 2026-12-31
 
 ### Changed
