@@ -16,6 +16,9 @@ import sys
 from functools import lru_cache
 from typing import List, Optional, Set
 
+if __package__ in {None, ""}:   # started by path, as sandbox.runner does
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
 from prismor.runtime import __version__
 
 # ANSI helpers (mirrors prismor/runtime/cli.py palette so output is visually consistent)
@@ -182,6 +185,11 @@ def _hook_dispatch_fail_closed(rest: List[str]) -> None:
         raise
     except Exception as exc:
         crash = exc
+    except BaseException as exc:
+        # hook_failclosed.SoftDeadline, by name: a half-upgraded install may not have it.
+        if type(exc).__name__ != "SoftDeadline":
+            raise
+        crash = exc
     from prismor.runtime.hook_failclosed import handle_crash
     handle_crash(rest, crash, data)
 
@@ -290,7 +298,7 @@ _HELP_GROUPS = [
     ("Day to day",           ["check", "allow", "approvals", "pause", "resume", "unlock", "lock", "mode"]),
     ("Policy & scoping",     ["policy", "tags", "scope", "iam", "egress", "agents", "learn", "rate", "spend"]),
     ("Secrets",              ["cloak", "sweep", "canary"]),
-    ("Scanning & audit",     ["audit", "aibom", "scan", "deps", "skills", "extensions", "memory", "semantic-check", "supplychain"]),
+    ("Scanning & audit",     ["audit", "aibom", "scan", "deps", "feed", "skills", "extensions", "memory", "semantic-check", "supplychain"]),
     ("Enforcement surfaces", ["surfaces", "install-hooks", "uninstall-hooks", "mirror", "mcp-gateway", "proxy", "elevenlabs",
                               "sandbox", "inference-hook", "eval-server", "acp", "hosted-proxy", "copilot-studio",
                               "chatgpt-logs"]),

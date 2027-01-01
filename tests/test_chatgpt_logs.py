@@ -89,7 +89,7 @@ def test_sync_screens_every_message_and_keeps_its_cursor(tmp_path):
         return body
 
     counts = cgl.sync(cgl.Client("k", "ws-1", fetch=fetch), "ws-1", tmp_path, since="T0")
-    assert counts == {"files": 1, "messages": 2, "findings": 0}
+    assert counts == {"files": 1, "messages": 2, "findings": 0, "skipped": 0}
     assert cgl.load_state("ws-1") == {"last_end_time": "T1", "last_file_id": "f1"}
 
 

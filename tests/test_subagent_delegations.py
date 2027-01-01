@@ -139,6 +139,25 @@ def test_handoffs_inert_unless_configured(tmp_path):
     assert not any(f["ruleId"].endswith("-to-subagent") for f in d.findings)
 
 
+def test_a_secret_handoff_is_blocked_by_default(tmp_path):
+    _policy(tmp_path, settings={"data_boundary": {"enabled": True, "mode": "enforce"}})
+    assert _spawn(tmp_path, f"use the key {_KEY}").blocking["ruleId"] == "secret-to-subagent"
+    _policy(tmp_path, settings={"data_boundary": {"enabled": True, "mode": "enforce", "handoffs": {"email": "warn"}}})
+    assert not _spawn(tmp_path, f"use the key {_KEY}").allow
+    _policy(tmp_path, settings={"data_boundary": {"enabled": True, "mode": "enforce", "handoffs": {"secret": "allow"}}})
+    assert _spawn(tmp_path, f"use the key {_KEY}").allow
+
+
+def test_an_a2a_message_is_left_to_the_proxys_mask(tmp_path):
+    """The proxy masks a key on its way to another agent (docs/llm-proxy.md), so the default must not refuse it."""
+    _policy(tmp_path, settings={"data_boundary": {"enabled": True, "mode": "enforce"}})
+    d = runtime.evaluate_tool_call(
+        event={"type": "prompt", "agent_event": "PreA2AMessage", "prompt": f"use {_KEY}",
+               "metadata": {"tool_name": "llm_request", "provider": "a2a", "handoff_to": "planner"}},
+        workspace=tmp_path, agent="proxy", mode="enforce", session_id="a2a", persist=False)
+    assert not any(f["ruleId"] == "secret-to-subagent" for f in d.findings)
+
+
 def test_handoff_block_explains_the_handoff_setting(tmp_path):
     from prismor.runtime.unblock import data_boundary_steps
     steps = "\n".join(data_boundary_steps({"handoffTo": "researcher", "dataClasses": ["email"]}, tmp_path))
@@ -251,3 +270,14 @@ def test_swarm_worker_is_a_subagent_of_its_coordinator(tmp_path):
     assert parent_session("antigravity", coordinator) is None
     # numbered in the coordinator's delegations; the blocked reader took no number
     assert [(r["kind"], r["id"], r["number"]) for r in delegations.records(_COORD)] == [("start", _WRITER, 1)]
+
+
+def test_a_subagent_cannot_launch_past_the_cap(tmp_path):
+    _policy(tmp_path, _rule("subagent.number > 2"))
+    assert _spawn(tmp_path).allow and _spawn(tmp_path).allow
+    nested = runtime.evaluate_tool_call(
+        event={"type": "subagent_spawn", "agent_event": "PreToolUse", "subagent_type": "Explore",
+               "description": "d", "prompt": "p",
+               "metadata": {"tool_name": "Agent", "subagent_id": "child-1", "subagent_type": "Explore"}},
+        workspace=tmp_path, agent="claude", mode="enforce", session_id="cc1", persist=False)
+    assert not nested.allow

@@ -98,11 +98,11 @@
             "properties": {
               "scope": {"enum": ["session", "agent", "user", "device"]},
               "usd": {"type": "number", "minimum": 0},
-              "period": {"enum": ["daily", "weekly", "monthly"], "default": "monthly"},
+              "period": {"enum": ["hourly", "daily", "weekly", "monthly"], "default": "monthly"},
               "match": {"type": "string", "minLength": 1, "description": "One agent or user (scope agent or user only); absent = each one."}
             }
           },
-          "description": "Per-seat USD caps. Periods reset on UTC calendar boundaries; a session budget covers the whole session. Enforcement follows the spend-budget-exceeded rule's mode."
+          "description": "Per-seat USD caps. Hourly budgets cover the last 60 minutes. Daily, weekly and monthly budgets reset on UTC calendar boundaries. A session budget covers the whole session. Enforcement follows the spend-budget-exceeded rule's mode."
         },
         "rate_limit": {
           "type": "object",
@@ -830,7 +830,7 @@
           "properties": {
             "handoffs": {
               "type": "object",
-              "description": "What an agent may hand to a subagent: an action per data class (email, phone, ssn, card, iban, secret) for a Claude Code launch prompt or an adapter-marked handoff. Inert unless set. per_subagent overrides by subagent type.",
+              "description": "What an agent may hand to a subagent: an action per data class (email, phone, ssn, card, iban, secret) for a Claude Code launch prompt or an adapter-marked handoff. secret defaults to block; the other classes are not screened unless set. per_subagent overrides by subagent type.",
               "properties": {
                 "per_subagent": {
                   "type": "object",
@@ -864,7 +864,7 @@
             },
             "enabled": {
               "type": "boolean",
-              "description": "Opt in. Defaults to false."
+              "description": "On in the shipped policy. Left out, the block changes only the keys it names; set, the block replaces the whole stanza."
             },
             "mode": {
               "type": "string",
@@ -1143,6 +1143,7 @@
               "mcp_repeat",
               "mcp_tools",
               "spend_budget",
+              "stream_spend_budget",
               "model_policy",
               "mcp_allowlist",
               "mcp"

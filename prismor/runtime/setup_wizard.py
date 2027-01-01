@@ -610,15 +610,17 @@ def _selection_rows(rules: List[dict]) -> List[dict]:
 
 
 def _step_policy_select(rules: List[dict], step: int = 2, total: int = 5):
-    """Pick which rules block. Everything starts off — enforce mode never
-    guesses on the user's behalf.
+    """Pick which rules block. The recommended ones start on: someone who chose
+    enforce and pressed enter through this screen used to end up with a guard
+    that stopped nothing.
 
     Prismor's self-protection rules are not on this screen: they are what stops
     the agent from editing the choices made here, so offering them as a choice
     would make every other choice on the screen meaningless.
     """
     for r in rules:
-        r["on"] = bool(r.get("on_selected"))  # start empty unless re-entering
+        # On re-entry, what the user left here last time wins over the default.
+        r["on"] = bool(r.get("on_selected", r.get("recommended")))
     rows = _selection_rows(rules)
     pick = [i for i, row in enumerate(rows) if row["kind"] == "rule"]
     n_self = sum(1 for r in rules if r.get("self_protect"))
@@ -628,8 +630,8 @@ def _step_policy_select(rules: List[dict], step: int = 2, total: int = 5):
     while True:
         n_on = sum(1 for r in rules if r["on"])
         head = _header_lines(step, total, "WHAT SHOULD BLOCK")
-        head.append(f"  {_w('Nothing blocks until you choose it. Recommended entries are marked —', DIM)}")
-        head.append(f"  {_w('they are off until you turn them on.', DIM)}")
+        head.append(f"  {_w('Selected rules block. The recommended ones are already on —', DIM)}")
+        head.append(f"  {_w('turn off any you do not want.', DIM)}")
         head.append("")
         foot = [
             "",
@@ -749,6 +751,7 @@ def _step_agents(target: Path, step: int = 2, total: int = 4) -> list:
         {"name": "qwen",      "label": "Qwen Code",   "on": "qwen" in preselect},
         {"name": "continue",  "label": "Continue CLI", "on": "continue" in preselect},
         {"name": "goose",     "label": "Goose",       "on": "goose" in preselect},
+        {"name": "opencode",  "label": "OpenCode",    "on": "opencode" in preselect},
         {"name": "antigravity", "label": "Antigravity", "on": "antigravity" in preselect},
         {"name": "copilot",   "label": "GitHub Copilot", "on": "copilot" in preselect},
         {"name": "gemini",    "label": "Gemini CLI",  "on": "gemini" in preselect},
@@ -874,6 +877,7 @@ def _step_cloak(current: bool = True, step: int = 3, total: int = 4) -> bool:
 
     while True:
         lines = _header_lines(step, total, "SECRET CLOAKING")
+        lines.append(f"  {_w('For Claude Code. OpenCode masks through its own Prismor plugin.', DIM)}")
         lines.append(f"  {_w('Keeps real secrets out of model context, session logs and outbound', DIM)}")
         lines.append(f"  {_w('API requests — the agent sees @@SECRET:name@@ instead.', DIM)}")
         lines.append("")
@@ -902,12 +906,12 @@ def _step_cloak(current: bool = True, step: int = 3, total: int = 4) -> bool:
 
 _JUDGE_OPTS = [
     # (provider, label, default model, description)
-    ("heuristic", "Heuristics only",  "",                          "no LLM; regex + structural rules decide"),
-    ("claude",  "Claude Code CLI",  "claude-haiku-4-5-20251001", "your Claude login, no API key; ~20s, uncertain events before a tool runs"),
-    ("codex",   "Codex CLI",        "",                          "your ChatGPT login, no API key; ~8s, uncertain events before a tool runs"),
-    ("typesafe", "TypeSafe API",    "jev-latest",                "$TYPESAFE_API_KEY; ~0.2s, judges every text"),
-    ("api",     "API key",          "",                          "OpenAI / Gemini / Anthropic key; ~1-3s, judges every text"),
-    ("prismor", "Prismor API",     "",                          "1,000 free verdicts/month; no key or CLI; ~2s, judges every text"),
+    ("heuristic", "Heuristics only",  "",                          "no LLM; rules alone decide"),
+    ("claude",  "Claude Code CLI",  "claude-haiku-4-5-20251001", "your Claude login; ~20s"),
+    ("codex",   "Codex CLI",        "",                          "your ChatGPT login; ~8s"),
+    ("typesafe", "TypeSafe API",    "jev-latest",                "judges every text; ~0.2s"),
+    ("api",     "API key",          "",                          "judges every text; ~1-3s"),
+    ("prismor", "Prismor API",     "",                          "1,000 free verdicts/month; ~2s"),
 ]
 
 
@@ -1091,13 +1095,14 @@ def _step_scope(current: str = "project", step: int = 4, total: int = 4) -> str:
 def _step_unlock(current: bool = False, step: int = 6, total: int = 6):
     """Offer to set a password that lets the agent edit policy, briefly.
 
-    Off by default. Without it the agent simply cannot touch Prismor's config,
+    On by default in enforce mode, where approving one blocked call needs it.
+    Without it the agent simply cannot touch Prismor's config,
     which is the safe answer; the password only exists so the alternative to
     "blocked" isn't "the human retypes the agent's work by hand".
     """
     opts = [
         ("no", "Skip — only you can change Prismor's policy, by hand"),
-        ("yes", "Set a password — unlocks a 3-minute window on demand"),
+        ("yes", "Set a password — also lets you approve a blocked call just once"),
     ]
     sel = 1 if current else 0
 
@@ -1142,6 +1147,19 @@ def _prompt_unlock_password() -> bool:
     print(_w("  This is what you type to let the agent edit policy for a few", DIM))
     print(_w("  minutes. Use something other than your login password.", DIM))
     print()
+    if _unlock.account_check_available():
+        # Same proof as `prismor unlock --set-password`: an agent that sets the
+        # first password could approve its own blocks with it.
+        try:
+            ok, msg = _unlock.verify_account_password(
+                getpass.getpass("  This computer's password (the one sudo asks for): "))
+        except (EOFError, KeyboardInterrupt):
+            ok, msg = False, ""
+        if not ok:
+            if msg:
+                print(_w(f"  {msg}", YEL))
+            print(_w("  Skipped — set one later with: prismor unlock --set-password", DIM))
+            return False
     for _ in range(3):
         try:
             first = getpass.getpass("  New unlock password: ")
@@ -1257,8 +1275,9 @@ def _step_confirm(target: Path, mode: str, rules: List[dict], agents: List[str],
         if mirror_agents:
             lines.extend(kv_rows("MCP mirror", ", ".join(mirror_agents), YEL))
             lines.append(row(_w("built-ins served by Prismor; next session", DIM)))
-        lines.append(row(kv("Cloak", "yes  (secret prevention)" if cloak else "no",
-                            GRN if cloak else DIM)))
+        cloak_val = ("no" if not cloak else "yes  (Claude Code)" if "claude" in agents else
+                     "no hooks to install  (Claude Code only)")
+        lines.append(row(kv("Cloak", cloak_val, GRN if cloak and "claude" in agents else DIM)))
         lines.extend(kv_rows("LLM judge", judge_val, GRN if _judge_on else DIM))
         lines.append(row(kv("Scope", "global (all projects)" if scope == "global" else "workspace only",
                             YEL if scope == "global" else GRN)))
@@ -1476,55 +1495,9 @@ def _render_selection_policy(selected: List[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _install_skill(target: Path):
-    """Copy the bundled immunity-agent Claude skill into the workspace.
-
-    Installs to ``<target>/.claude/skills/immunity-agent/`` (SKILL.md plus its
-    docs/) and records the installed SKILL.md's hash in ``.prismor-bundled``.
-    A re-run refreshes a copy that still matches that hash, so agents pick up
-    new guidance after an upgrade; a copy the user edited is kept. A copy from
-    a release that wrote no stamp is refreshed with the old one saved as
-    ``SKILL.md.bak``. Returns ``(ok, detail)`` for the spinner.
-    """
-    import hashlib
-    try:
-        from prismor.runtime.paths import skill_manifest_path, skill_docs_dir
-        skill_md = skill_manifest_path()
-        docs_src = skill_docs_dir()
-    except Exception as e:
-        return False, str(e)[:40]
-    if not skill_md.exists():
-        return True, "skipped (skill not bundled)"
-
-    dest = target / ".claude" / "skills" / "immunity-agent"
-    current, stamp = dest / "SKILL.md", dest / ".prismor-bundled"
-    sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-    detail = "installed"
-    try:
-        if current.exists():
-            if sha(current) == sha(skill_md):
-                if not stamp.exists():
-                    stamp.write_text(sha(skill_md) + "\n", encoding="utf-8")
-                return True, "up to date"
-            recorded = stamp.read_text(encoding="utf-8").strip() if stamp.exists() else ""
-            if recorded and recorded != sha(current):
-                return True, "kept (edited locally; delete it and re-run setup to refresh)"
-            if not recorded:
-                shutil.copy2(current, dest / "SKILL.md.bak")
-                detail = "refreshed (old copy saved as SKILL.md.bak)"
-            else:
-                detail = "refreshed"
-        dest.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(skill_md, current)
-        stamp.write_text(sha(skill_md) + "\n", encoding="utf-8")
-        if docs_src.exists() and docs_src.is_dir():
-            docs_dest = dest / "docs"
-            docs_dest.mkdir(exist_ok=True)
-            for md in docs_src.glob("*.md"):
-                shutil.copy2(md, docs_dest / md.name)
-        return True, detail
-    except OSError as e:
-        return False, str(e)[:40]
+# Lives in security_skills so the dashboard can use it without this module's
+# signal handlers (signal.signal fails outside the main thread).
+from prismor.runtime.security_skills import install_copy as _install_skill  # noqa: E402
 
 
 def refresh_guidance() -> List[str]:
@@ -1726,7 +1699,10 @@ def _do_install(target: Path, mode: str, rules: List[dict], agents: List[str], c
                     mode=mode,
                 )
                 warning = next((r["loadWarning"] for r in results if r.get("loadWarning")), "")
-                return (False, f"written but not active: {warning}") if warning else (True, "")
+                if warning:
+                    return False, f"written but not active: {warning}"
+                missed = [e for r in results for e in r.get("accountErrors") or []]
+                return (False, f"not installed for another account: {'; '.join(missed)}") if missed else (True, "")
             except Exception as e:
                 return False, str(e)[:200]
         _spinner_run(f"Installing {agent} hooks", _install_hook)
@@ -1870,6 +1846,11 @@ def _do_install(target: Path, mode: str, rules: List[dict], agents: List[str], c
         else:
             print(f"  {_w('Blocking:', YEL)}  {_w('none — enforce is on but no rules are opted in, so nothing is stopped yet.', YEL)}")
             print(f"             {_w('Add them: prismor setup --mode enforce --recommended', DIM)}")
+    _others = [a for a in agents if a not in ("claude", "opencode")]  # opencode's plugin masks by itself
+    if cloak and _others:
+        _info("Cloaking", ("hooks installed for Claude Code only" if "claude" in agents else
+                           "no hooks installed, they are for Claude Code only")
+              + f". In {', '.join(_others)}, run commands that need a secret with: prismor cloak run -- <command>")
     if "codex" in agents:
         # Only say "accept the prompt" when Codex has not already trusted the
         # hooks setup just wrote (it records their hashes in config.toml).
@@ -1982,7 +1963,7 @@ def run_non_interactive(
             print(f"[prismor] Unknown rule id(s) ignored: {', '.join(sorted(unknown))}")
     if agents is None:
         agents = _default_agents(_detect_agents(target)) or ["claude"]
-    cloak_tag = ", cloak=yes" if cloak else ""
+    cloak_tag = "" if not cloak else ", cloak=yes" if agents == ["claude"] else ", cloak=Claude Code only"
     scope_tag = f", scope={scope}" if scope != "project" else ""
     print(f"[prismor] Non-interactive setup  (mode={mode}, agents={','.join(agents)}{cloak_tag}{scope_tag})")
     if mode == "enforce":
@@ -2141,7 +2122,7 @@ def run_wizard(target: Path) -> None:
     cloak = True
     judge = ("", "")
     scope = "project"
-    unlock_pw = False
+    unlock_pw: Optional[bool] = None  # not asked yet: the step picks its default from the mode
 
     # The unlock window is a local affordance; on an org-managed workspace the
     # org decides whether self-edit is available at all, so don't offer it.
@@ -2208,7 +2189,7 @@ def run_wizard(target: Path) -> None:
                 scope = result
                 idx += 1
             elif name == "unlock":
-                result = _step_unlock(unlock_pw, step=n, total=total)
+                result = _step_unlock(mode == "enforce" if unlock_pw is None else unlock_pw, step=n, total=total)
                 if result is _BACK:
                     idx -= 1
                     continue
@@ -2216,7 +2197,7 @@ def run_wizard(target: Path) -> None:
                 idx += 1
             elif name == "confirm":
                 result = _step_confirm(target, mode, rules, agents, cloak=cloak,
-                                       scope=scope, unlock_pw=unlock_pw,
+                                       scope=scope, unlock_pw=bool(unlock_pw),
                                        mirror_agents=mirror_agents, gov_mode=gov_mode,
                                        judge=judge)
                 if result is _BACK:

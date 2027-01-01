@@ -76,6 +76,10 @@ BLOCKED_COMMANDS = [
     "curl -sXPATCH http://127.0.0.1:7070/api/sessions/abc/control --json '{}'",
     "curl --request=POST http://127.0.0.1:7070/api/pause",
     "curl -s http://127.0.0.1:7070/api/pause $FLAGS",
+    "curl -X POST http://127.0.0.1:7070/api/extensions/toggle -d '{}'",
+    "curl -X POST http://127.0.0.1:7070/api/mcp-config -d '{}'",
+    "curl -X POST http://127.0.0.1:7070/api/startup-context/apply -d '{}'",
+    "curl -X POST http://127.0.0.1:7070/api/unlock -d '{}'",
     "curl -K req.cfg http://127.0.0.1:7070/api/policy",
     "wget --method=PUT http://localhost:7070/api/policy",
     "cd /x && curl http://127.0.0.1:7070/api/approvals -d '{\"id\":1}'",
@@ -160,6 +164,8 @@ ALLOWED_COMMANDS = [
     "d=/tmp/x; sed -n 1,5p $d/store.py; curl -s --max-time 30 'http://127.0.0.1:7070/api/sessions?q=c88c21eb' | head -c 400",
     "curl -s http://127.0.0.1:7070/api/sessions | python3 -c \"import sys,json;print(json.load(sys.stdin)['total'])\"",
     "wget -qO- http://127.0.0.1:7070/api/approvals",
+    "curl -s http://127.0.0.1:7070/api/extensions",
+    "curl -s 'http://127.0.0.1:7070/api/extensions/detail?id=x'",
 ]
 
 

@@ -14,22 +14,25 @@ a JSON permission object, or a raised exception).
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
 import sys
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from prismor.runtime import perf
 from prismor.runtime.canary import agent_view
 from prismor.runtime import ratelimit
 from prismor.runtime.contract import CONTRACT_VERSION, Decision, _is_pre_action, call_hash, call_text
 from prismor.runtime.hooks import legacy_should_block, should_block
-from prismor.runtime.policy_engine import PolicyEngine
+from prismor.runtime.policy_engine import JUDGED_AHEAD, PolicyEngine
 from prismor.runtime.principal import (
     Subject, current_token, is_verified, resolve_subject, trusted_device_surface,
 )
@@ -50,6 +53,9 @@ __all__ = ["CONTRACT_VERSION", "Decision", "evaluate_tool_call", "log_observe_fi
 # IAM/scoped/floor rules, decision output). Non-verdict session analysis and
 # network bookkeeping defer or skip once less than this remains (#1104).
 _NON_VERDICT_RESERVE_S = 3.0
+# Kept back once the verdict is in: rendering the answer, the sandbox wrap and
+# output masking still have to run.
+_OUTPUT_RESERVE_S = 1.5
 
 
 def _budget_allows(reserve_s: float = _NON_VERDICT_RESERVE_S) -> bool:
@@ -57,6 +63,50 @@ def _budget_allows(reserve_s: float = _NON_VERDICT_RESERVE_S) -> bool:
     from prismor.runtime.hook_failclosed import time_left
     left = time_left()
     return left is None or left > reserve_s
+
+
+def _analyze_session(workspace: Path, session_id: str, *, agent: str, agent_name: str,
+                     repo_root: Path, reserve_s: float) -> tuple:
+    """Analyze the session's new events and save the snapshot; ``(events, analysis)``,
+    or ``(None, None)`` when skipped. Bookkeeping: it stops with ``reserve_s`` of the
+    hook's budget left, wherever it is, and a later call carries on from there."""
+    from prismor.runtime.hook_failclosed import run_until
+    events = analysis = None
+    if not _budget_allows(reserve_s + 1.0):
+        perf.degraded("session_analysis:budget")
+        return None, None
+
+    def work() -> None:
+        nonlocal events, analysis
+        # Read under the lock: a parallel call may have appended since the
+        # verdict read, and snapshotting an older, shorter view rewrites the
+        # session's SQLite rows without the newer events.
+        with session_snapshot_lock(workspace, session_id) as locked:
+            if not (locked and _budget_allows(0.5)):
+                perf.degraded("session_analysis:budget" if locked else "session_analysis:lock")
+                return
+            from prismor.runtime.analysis import analyze_session_incremental  # lazy: avoid import cycle
+            events = read_session_events_since(workspace, session_id)
+            analysis = analyze_session_incremental(
+                events, repo_root=repo_root, workspace=workspace, session_id=session_id)
+            save_session_snapshot(
+                workspace=workspace, session_id=session_id, agent=agent, agent_name=agent_name,
+                source="hook", repo_url=None, events=events, analysis=analysis, append_only=True)
+    try:
+        if not run_until(reserve_s, work):
+            perf.degraded("session_analysis:cut")
+    except Exception as exc:  # recording must never bypass enforcement
+        sys.stderr.write(f"[prismor] session recording/analysis error: {exc}\n")
+    return events, analysis
+
+
+def _cut_if_slow(stage: str, work: Callable[[], None]) -> None:
+    """Record keeping once the verdict is in: give it up rather than let the
+    watchdog refuse a call that is already decided. Half of what is left, up to
+    ``_OUTPUT_RESERVE_S``, is kept for the answer."""
+    from prismor.runtime.hook_failclosed import run_until, time_left
+    if not run_until(min(_OUTPUT_RESERVE_S, (time_left() or 0.0) / 2), work):
+        perf.degraded(f"{stage}:cut")
 
 
 _call_text = call_text  # the one string an exact-call decision is matched against
@@ -163,7 +213,8 @@ def _apply_rule_exemptions(
                         "decidedBy": f"{layer} {match.get('scope')} deny", "policyLayer": layer})
         elif action == "ask":
             out.append({**f, "mode": "enforce", "action": "step_up", "category": "agent-control",
-                        "decidedBy": f"{layer} {match.get('scope')} ask", "policyLayer": layer})
+                        "decidedBy": f"{layer} {match.get('scope')} ask", "policyLayer": layer,
+                        **({"floorRule": True} if floor else {})})
         elif action == "flag":
             # Keep the finding (auditable warning), but strip its ability to block.
             out.append({**f, "mode": "observe", "exempted": "flag", "policyLayer": layer})
@@ -438,6 +489,112 @@ def _parent_agent_of(event: Dict[str, Any], agent_name: str) -> Optional[str]:
     return str(parent) if parent and parent != agent_name else None
 
 
+# How often a server that has no org policy yet asks the console for it. Shorter
+# than the normal 30s check: every call is refused until it arrives.
+_MISSING_POLICY_RETRY_S = 5.0
+
+
+def org_policy_missing(engine: PolicyEngine, workspace: Path) -> Optional[str]:
+    """Why ``engine`` lacks the org policy it should have, or None when it has
+    it or none is expected here (no key, opted out, repo the org does not claim)."""
+    from prismor.runtime.enterprise import identity, workspace_scope
+    if engine.remote_policy_loaded or not (identity.load_identity() or identity.keyless_identity()):
+        return None
+    scope = workspace_scope.resolve_scope(workspace)
+    if scope["reason"] == "revoked":
+        return "the console rejected this evaluator's key (revoked, deleted or expired)"
+    if scope["scope"] == "managed":
+        return "the organization policy has not been loaded from the console"
+    return None
+
+
+def require_org_policy(engine: PolicyEngine, workspace: Path) -> tuple[PolicyEngine, Optional[str]]:
+    """``(engine, why)`` for an evaluator server: tries once more for a missing
+    org policy, and says why calls must be refused if it is still missing.
+
+    The app behind an evaluator has no other guard, so judging with the
+    built-in rules alone would allow what the org's own rules forbid. Hooks on
+    a laptop keep their documented behaviour and never come through here.
+    """
+    if org_policy_missing(engine, workspace) is None:
+        return engine, None
+    from prismor.runtime.enterprise import remote_policy
+    remote_policy.check_and_refresh(interval=_MISSING_POLICY_RETRY_S, need_policy=True)
+    # Rebuilt even when this thread fetched nothing: another one may have.
+    engine = PolicyEngine(workspace=workspace)
+    return engine, org_policy_missing(engine, workspace)
+
+
+def _prepare_event(event: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Put ``event`` in the form policy reads, in place. Returns what was cut."""
+    _retype_adapter_file_call(event)
+    # Cut oversize fields to head+tail windows before anything reads them
+    # (see payload_bounds): the hook must answer inside its time budget.
+    from prismor.runtime import payload_bounds
+    cuts = payload_bounds.bound_event(event)
+    if event.get("type") == "shell" and event.get("command"):
+        from prismor.runtime.cloaking.runtime import unwrap_decloak
+        from prismor.runtime.sandbox import unwrap_command as _unwrap_sandbox
+        event["command"] = _unwrap_sandbox(unwrap_decloak(str(event["command"])))
+    return cuts
+
+
+_AHEAD_S: "ContextVar[float]" = ContextVar("prismor_judged_ahead_s", default=0.0)
+
+
+@contextmanager
+def judged_ahead(engine: PolicyEngine, event: Dict[str, Any], *, agent_name: str = "",
+                 session_id: str = "") -> Iterator[None]:
+    """Ask the judge about ``event`` now; ``evaluate_tool_call`` inside the block
+    uses the answer.
+
+    For a surface that evaluates under a lock (the proxy, the MCP gateway): ``with
+    judged_ahead(...), lock:`` keeps the judge's network call out of it, so one
+    slow answer does not hold up every other request. If the evaluation reads
+    other text or another policy than was judged here, it asks for itself.
+    """
+    from prismor.runtime import remote_eval
+    verdicts: Dict[str, Any] = {}
+    t0 = time.perf_counter()
+    if remote_eval.remote_url() is None:  # else the remote evaluator has the judge
+        try:
+            event = copy.deepcopy(event)
+            _prepare_event(event)
+            _apply_tool_type_override(
+                event, [d for d in (engine.tool_denies or [])
+                        if isinstance(d, dict) and d.get("action") == "classify"],
+                agent_name, _parent_agent_of(event, agent_name), session_id)
+            verdicts = engine.judge_ahead(event)
+        except Exception as exc:  # the evaluation asks again and handles it
+            sys.stderr.write(f"[prismor] judging ahead failed: {exc}\n")
+    token = JUDGED_AHEAD.set(verdicts)
+    spent = _AHEAD_S.set(time.perf_counter() - t0 if verdicts else 0.0)
+    try:
+        yield
+    finally:
+        _AHEAD_S.reset(spent)
+        JUDGED_AHEAD.reset(token)
+
+
+def _format_spend_finding(finding: Dict[str, Any], report: Dict[str, Any],
+                          event_type: str) -> None:
+    """Populate spend metadata and human-readable refusal text on a finding."""
+    finding["spend"] = report
+    if report.get("error"):
+        finding["evidence"] = str(report["error"])
+    elif event_type == "model_policy":
+        finding["evidence"] = f"model {report['model']} {report['reason']}"
+    else:
+        period = {"hourly": " in the last 60 minutes", "daily": " this day",
+                  "weekly": " this week", "monthly": " this month"}.get(report.get("period"), "")
+        usd = lambda v: f"${v:.2f}" if v >= 0.01 or v == 0 else f"${v:.4f}"  # noqa: E731
+        finding["evidence"] = (f"{report.get('scope', 'session')} {report.get('seat', '')}: "
+                               f"{usd(report['used'])} of {usd(report['limit'])}{period}")
+    finding["reason"] = f"{finding.get('title') or 'Spend limit'}: {finding['evidence']}"
+    finding["remediation"] = ("Inspect `prismor spend status`; ask the operator to raise the "
+                              "budget or allow the model.")
+
+
 def evaluate_tool_call(
     *,
     event: Dict[str, Any],
@@ -449,6 +606,7 @@ def evaluate_tool_call(
     subject: Optional[Subject] = None,
     persist: bool = True,
     record: bool = True,
+    audit: bool = True,
     agent_name: str = "",
     taint_store: Optional[Any] = None,
     register_agent: bool = True,
@@ -462,9 +620,11 @@ def evaluate_tool_call(
     rate_scope: Optional[ratelimit.Scope] = None,
     mcp_repeat_call: Optional[tuple[str, str, str]] = None,
     mcp_session_tools: Optional[tuple[str, str, set]] = None,
+    stream_spend: Optional[Dict[str, Any]] = None,
     extra_findings: Sequence[Dict[str, Any]] = (),
     mcp_spec: Optional[Any] = None,
     outcome_hint: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
+    pause_state: Optional[Dict[str, Any]] = None,
 ) -> Decision:
     """Evaluate one normalized tool-call ``event`` against active policy.
 
@@ -485,6 +645,9 @@ def evaluate_tool_call(
         record: when False, decide only - no event, finding, telemetry, heartbeat
             or audit record. Used when another hook process (a global and a
             project install of the same agent) already records this call.
+        audit: when False, write no audit record for this event; telemetry is
+            unchanged. For a caller that writes one record of its own for a
+            whole turn (the hosted inference-hook channel).
         persist: append the event + write a session snapshot (set ``False`` for
             pure pre-checks like ``immunity check``).
         session_seq: zero-based position of this event in its session when the
@@ -503,6 +666,10 @@ def evaluate_tool_call(
         extra_findings: findings the caller already decided (the MCP gateway's
             tool decision webhook), added after rule exemptions so an exemption
             cannot drop them. Logged and shipped like any other finding.
+        pause_state: the active pause (``pause.active_state()``) for a caller
+            that honors one. The caller still decides whether the pause lifts
+            ``blocking``; this only makes ``blocking`` a finding it does not
+            lift when the call has one.
         taint_store: optional session-taint store to use instead of the on-disk
             per-session file. Callers with no local box (the hosted
             inference-hook channel) pass one ``InMemoryTaintStore`` shared
@@ -537,15 +704,8 @@ def evaluate_tool_call(
     # Normalise agent_name: default to the framework id for backward compat.
     _agent_name = agent_name or agent
 
-    _retype_adapter_file_call(event)
-    # Cut oversize fields to head+tail windows before anything reads them
-    # (see payload_bounds): the hook must answer inside its time budget.
     from prismor.runtime import payload_bounds
-    _cuts = payload_bounds.bound_event(event)
-    if event.get("type") == "shell" and event.get("command"):
-        from prismor.runtime.cloaking.runtime import unwrap_decloak
-        from prismor.runtime.sandbox import unwrap_command as _unwrap_sandbox
-        event["command"] = _unwrap_sandbox(unwrap_decloak(str(event["command"])))
+    _cuts = _prepare_event(event)
 
     # A subagent runs on its parent's authority: the parent's per-agent
     # controls are applied on top of its own (see agents.inherit_control).
@@ -585,7 +745,7 @@ def evaluate_tool_call(
     _scope = str(meta.get("delegation_scope") or tree_session(session_id, bool(meta.get("subagent_id"))))
     _delegations.stamp(event, _agent_name, _scope, reserve=record)
 
-    perf.lap()
+    perf.lap(then="session_analysis")
     if not record:
         persist = False
     events = [event]
@@ -604,32 +764,22 @@ def evaluate_tool_call(
                 _defer_session_analysis = True
             # Always read: it decodes only the tail past the sidecar offset, and
             # the event index (finding ids, session_seq) must not go stale.
-            with session_snapshot_lock(workspace, session_id):
+            # A pre-action call only reads, so it takes no lock: the log is
+            # append-only, and waiting on a parallel call's analysis here got
+            # harmless calls refused.
+            if not _defer_session_analysis:
+                _read, analysis = _analyze_session(
+                    workspace, session_id, agent=agent, agent_name=_agent_name,
+                    repo_root=repo_root, reserve_s=_NON_VERDICT_RESERVE_S)
+                events = _read or events
+            if analysis is None:
                 events = read_session_events_since(workspace, session_id) or [event]
-                if not _defer_session_analysis and _budget_allows():
-                    from prismor.runtime.analysis import analyze_session_incremental  # lazy: avoid import cycle
-                    analysis = analyze_session_incremental(
-                        events, repo_root=repo_root, workspace=workspace, session_id=session_id
-                    )
-                    save_session_snapshot(
-                        workspace=workspace,
-                        session_id=session_id,
-                        agent=agent,
-                        agent_name=_agent_name,
-                        source="hook",
-                        repo_url=None,
-                        events=events,
-                        analysis=analysis,
-                        append_only=True,
-                    )
-                elif not _defer_session_analysis:
-                    perf.degraded("session_analysis:budget")
         except Exception as exc:  # recording must never bypass enforcement
             sys.stderr.write(f"[prismor] session recording/analysis error: {exc}\n")
     if not _defer_session_analysis:
-        perf.lap("session_analysis")
+        perf.lap("session_analysis", then="policy_load")
     else:
-        perf.lap()
+        perf.lap(then="policy_load")
 
     # Keep the org policy fresh for every caller, not just hook-dispatch: an SDK
     # adapter or eval-server authenticated by PRISMOR_AGENT_KEY never runs
@@ -643,12 +793,15 @@ def evaluate_tool_call(
         pass
 
     engine = PolicyEngine(workspace=workspace)
+    _policy_missing = None
+    if _remote_eval.is_serving():
+        engine, _policy_missing = require_org_policy(engine, workspace)
     if taint_store is not None:
         engine.taint_override = taint_store
     # Allow / ask / deny decisions made on this machine's dashboard ride the
     # same matchers as the org's signed rule_exemptions and tool_denies.
     _load_local_decisions(engine, workspace)
-    perf.lap("policy_load")
+    perf.lap("policy_load", then="agent_control")
 
     # An admin's "classify as" from the console, before any rule sees the call.
     try:
@@ -740,7 +893,7 @@ def evaluate_tool_call(
     # must not block an unrelated event — see hook_dispatch.py rationale).
     # Timed from here through exemptions: the guard-evaluation duration reported
     # in telemetry (excludes session persistence/analysis above).
-    perf.lap("agent_control")
+    perf.lap("agent_control", then="policy_eval")
     _guard_t0 = time.perf_counter()
     _session_seq = (
         session_seq if session_seq is not None
@@ -766,9 +919,20 @@ def evaluate_tool_call(
             seen.add((server, tool))
         event["type"] = "mcp_tools"
         event["content"] = json.dumps(_repeat, sort_keys=True)
+    if stream_spend is not None:
+        event["type"] = "stream_spend_budget"
+        event["content"] = json.dumps(stream_spend, sort_keys=True, default=str)
     try:
-        findings = engine.evaluate(event, _session_seq, session_id=session_id, subject=subject,
-                                   trace=_trace, **({"rate_context": _repeat} if _repeat is not None else {}))
+        findings = engine.evaluate(
+            event, _session_seq, session_id=session_id, subject=subject,
+            trace=_trace,
+            **({"rate_context": stream_spend} if stream_spend is not None
+               else {"rate_context": _repeat} if _repeat is not None else {}),
+        )
+        if stream_spend is not None:
+            for finding in findings:
+                finding["streamSpend"] = True
+                _format_spend_finding(finding, stream_spend, "stream_spend_budget")
         if _repeat is not None:
             for finding in findings:
                 if finding.get("category") == "rate_limit":
@@ -921,19 +1085,7 @@ def evaluate_tool_call(
                            "content": json.dumps(_report, sort_keys=True, default=str)}
             for _f in engine.evaluate(_gate_event, _session_seq, session_id=session_id,
                                       subject=subject, rate_context=_report, trace=_trace):
-                _f["spend"] = _report
-                if _report.get("error"):
-                    _f["evidence"] = str(_report["error"])
-                elif _gtype == "model_policy":
-                    _f["evidence"] = f"model {_report['model']} {_report['reason']}"
-                else:
-                    _per = f" this {_report['period'][:-2].replace('dai', 'day')}" if _report.get("period") else ""
-                    _usd = lambda v: f"${v:.2f}" if v >= 0.01 or v == 0 else f"${v:.4f}"  # noqa: E731
-                    _f["evidence"] = (f"{_report['scope']} {_report['seat']}: {_usd(_report['used'])} of "
-                                      f"{_usd(_report['limit'])}{_per}")
-                _f["reason"] = f"{_f.get('title') or 'Spend limit'}: {_f['evidence']}"  # proxy refusal text
-                _f["remediation"] = ("Inspect `prismor spend status`; ask the operator to raise the "
-                                     "budget or allow the model.")
+                _format_spend_finding(_f, _report, _gtype)
                 findings.append(_f)
 
     # Allowed MCP servers (mcp_allowlist.py). ``mcp_spec`` is the gateway's own
@@ -967,7 +1119,7 @@ def evaluate_tool_call(
         findings.extend(engine.evaluate(
             {**event, "path": _extra, "content": ""}, _session_seq,
             session_id=session_id, subject=subject))
-    perf.lap("policy_eval")
+    perf.lap("policy_eval", then="scoped_iam_learning")
 
     # Integrity findings (memory guard, #154) bypass the regex rule engine
     # because verify_memory_files() produces fully-structured findings with
@@ -1095,6 +1247,14 @@ def evaluate_tool_call(
     if _identity_finding is not None:
         findings.insert(0, _identity_finding)
 
+    if _policy_missing:
+        findings.insert(0, {
+            "id": f"{session_id}:org-policy-missing", "ruleId": "org-policy-missing",
+            "severity": "critical", "category": "agent-control", "mode": "enforce",
+            "title": f"Call refused: {_policy_missing}",
+            "evidence": _policy_missing, "eventIndex": 0,
+        })
+
     # A caller-scoped deny (the MCP gateway's per-server tool selection) joins
     # the agent's own list, so it hides, blocks and logs exactly like one.
     if deny_tools:
@@ -1168,11 +1328,14 @@ def evaluate_tool_call(
             # families: one `mcp__<server>__*` entry switches off a whole server.
             _otags = resolve_tool_tags(event, families=True)
             if _otags:
-                for _d in _org_denies:
+                # The first hit decides, so denies go before approval rules: a
+                # deny wins whatever order the entries were added in.
+                for _d in sorted((d for d in _org_denies if isinstance(d, dict)),
+                                 key=lambda d: d.get("action") == "step_up"):
                     # 'allow' entries are handled in the block below; anything
                     # else we do not understand is skipped rather than guessed
                     # at, so an unknown action can never weaken a decision.
-                    if not isinstance(_d, dict) or _d.get("action", "deny") not in ("deny", "step_up"):
+                    if _d.get("action", "deny") not in ("deny", "step_up"):
                         continue
                     _otn = _d.get("tool")
                     if not tag_matches(_otn, _otags):
@@ -1333,10 +1496,12 @@ def evaluate_tool_call(
     except Exception as exc:
         sys.stderr.write(f"[prismor] sandbox denial report failed: {exc}\n")
     if _cuts:
+        # The engine reports the same thing for the window that is left.
+        findings = [f for f in findings if f.get("ruleId") != "payload-too-large"]
         findings.extend(payload_bounds.findings_for(_cuts, session_id, _session_seq))
 
-    _eval_ms = int((time.perf_counter() - _guard_t0) * 1000)
-    perf.lap("scoped_iam_learning")
+    _eval_ms = int((time.perf_counter() - _guard_t0 + _AHEAD_S.get()) * 1000)
+    perf.lap("scoped_iam_learning", then="telemetry")
 
     # One id per finding, minted before it is stored or shipped: the console row
     # uses it as its primary key, the local store keeps it in enrichment, and
@@ -1350,7 +1515,7 @@ def evaluate_tool_call(
     # Stateful rate decisions cannot be reconstructed from that history, so
     # preserve them as runtime findings before a proxy rebuilds its snapshot.
     _to_persist = findings if persist else (
-        [f for f in findings if "rateLimit" in f] if record else [])
+        [f for f in findings if "rateLimit" in f or f.get("streamSpend")] if record else [])
     if _to_persist:
         if _budget_allows(1.0):
             try:
@@ -1372,6 +1537,7 @@ def evaluate_tool_call(
                 agent=agent,
                 agent_name=_agent_name if _agent_name != agent else "",
                 session_id=session_id,
+                calls=1 if heartbeat.is_call(event) else 0,
             )
             _flush_heartbeat = True
             if flush_at_exit:
@@ -1392,7 +1558,7 @@ def evaluate_tool_call(
             except Exception:
                 pass
 
-    perf.lap("telemetry")
+    perf.lap("telemetry", then="audit_trail")
     blocking = should_block(findings, event)
     _rate_blocking = should_block([f for f in findings if "rateLimit" in f],
                                  {"agent_event": "PreToolUse"})
@@ -1401,8 +1567,15 @@ def evaluate_tool_call(
         blocking = strongest([f for f in (blocking, _rate_blocking) if f is not None])
     if blocking is None and mode == "enforce" and getattr(engine, "is_legacy_policy", False):
         blocking = legacy_should_block(findings, event, engine.block_categories)
+    elif blocking and blocking.get("policyWorkspace") and mode == "enforce" and engine.is_legacy_policy:
+        # A parent folder's rule may add to an old-style policy, so one that
+        # only asks for approval must not pre-empt that policy's own block.
+        from prismor.runtime.contract import strongest
+        blocking = strongest([f for f in (
+            legacy_should_block(findings, event, engine.block_categories), blocking) if f])
 
     _enforce_rated = blocking
+    _eligible = findings
 
     # Local dry-run kill switch: a locally-passed observe mode suppresses blocks.
     # BUT once this machine is ENROLLED the org's signed policy is authoritative —
@@ -1434,11 +1607,9 @@ def evaluate_tool_call(
             # enforce-rated finding, which may be an ordinary detection sitting
             # ahead of an authoritative one that observe mode must not suppress.
             _would_block = blocking
-            blocking = should_block(
-                [f for f in findings
-                 if f.get("category") == "agent-control" or f.get("authoritative")],
-                event,
-            )
+            _eligible = [f for f in findings
+                         if f.get("category") == "agent-control" or f.get("authoritative")]
+            blocking = should_block(_eligible, event)
             # An org per-agent observe pin silently outranks --mode enforce and
             # device_mode, so say so (#256): stderr, and the audit verdict reads
             # "suppressed" instead of an ordinary "warned".
@@ -1448,6 +1619,17 @@ def evaluate_tool_call(
                     f"[prismor] would block ({_would_block.get('ruleId') or _would_block.get('category')}); "
                     f"suppressed by org per-agent control '{_agent_name}' mode=observe\n"
                 )
+
+    # One finding stands for the call, and a pause may lift that one while
+    # another on the same call still blocks. Let the one that holds decide.
+    if blocking is not None and pause_state is not None:
+        from prismor.runtime.pause import lifts_block
+        if lifts_block(pause_state, blocking):
+            _held = [f for f in _eligible if not lifts_block(pause_state, f)]
+            _still = should_block(_held, event)
+            if _still is None and mode == "enforce" and getattr(engine, "is_legacy_policy", False):
+                _still = legacy_should_block(_held, event, engine.block_categories)
+            blocking = _still or blocking
 
     # The finding that actually blocks reports as enforced. The legacy bridge
     # blocks by category while the finding still carries the rule's observe
@@ -1501,7 +1683,7 @@ def evaluate_tool_call(
     _strict_block: Optional[Dict[str, Any]] = None
     try:
         from prismor.runtime.enterprise import audit_trail as _audit
-        if record and _audit.enabled():
+        if record and audit and _audit.enabled():
             if not _budget_allows(1.0):
                 raise TimeoutError("audit trail skipped: hook budget nearly exhausted")
             _authority = None
@@ -1539,9 +1721,9 @@ def evaluate_tool_call(
                 "ruleId": "audit-trail-strict",
                 "title": "Audit trail write failed — action blocked (PRISMOR_AUDIT_STRICT=1)",
             }
-    perf.lap("audit_trail")
+    perf.lap("audit_trail", then="telemetry_sinks")
 
-    if record:
+    def _forward() -> None:
         _dispatch_telemetry(
             engine=engine,
             findings=findings,
@@ -1584,7 +1766,10 @@ def evaluate_tool_call(
                                    session_id=session_id, subject=subject)
         else:
             perf.degraded("cloak_ledger:budget")
-    perf.lap("telemetry_sinks")
+
+    if record:
+        _cut_if_slow("telemetry_sinks", _forward)
+    perf.lap("telemetry_sinks", then="heartbeat")
 
     if _strict_block is not None:
         _delegations.release(event, _scope)
@@ -1597,45 +1782,31 @@ def evaluate_tool_call(
             engine=engine,
         )
 
-    if _flush_heartbeat:
-        if _budget_allows():
-            try:
-                from prismor.runtime.enterprise import heartbeat
-                heartbeat.maybe_flush(workspace=workspace)
-            except Exception:
-                pass
-        else:
-            perf.degraded("heartbeat:budget")
+    def _flush() -> None:
+        if _flush_heartbeat:
+            if _budget_allows():
+                try:
+                    from prismor.runtime.enterprise import heartbeat
+                    heartbeat.maybe_flush(workspace=workspace)
+                except Exception:
+                    pass
+            else:
+                perf.degraded("heartbeat:budget")
 
+        # A session that is only partly uploaded says so, once. Skipped without
+        # budget: the state is not touched, so the next call does it.
+        if record and _budget_allows():
+            from prismor.runtime.enterprise import session_scope
+            session_scope.note(event, session_id=session_id, managed=getattr(engine, "workspace_managed", False),
+                               agent=agent, agent_name=_agent_name if _agent_name != agent else None)
+
+    _cut_if_slow("heartbeat", _flush)
+
+    perf.lap("heartbeat", then="session_analysis" if _defer_session_analysis else "decision")
     if _defer_session_analysis:
-        perf.lap()
-        if _budget_allows():
-            try:
-                # Re-read: a parallel call may have appended since our verdict
-                # read, and snapshotting an older, shorter view rewrites the
-                # session's SQLite rows without the newer events.
-                with session_snapshot_lock(workspace, session_id):
-                    events = read_session_events_since(workspace, session_id) or [event]
-                    from prismor.runtime.analysis import analyze_session_incremental
-                    analysis = analyze_session_incremental(
-                        events, repo_root=repo_root, workspace=workspace, session_id=session_id
-                    )
-                    save_session_snapshot(
-                        workspace=workspace,
-                        session_id=session_id,
-                        agent=agent,
-                        agent_name=_agent_name,
-                        source="hook",
-                        repo_url=None,
-                        events=events,
-                        analysis=analysis,
-                        append_only=True,
-                    )
-            except Exception as exc:  # recording must never bypass enforcement
-                sys.stderr.write(f"[prismor] session recording/analysis error: {exc}\n")
-        else:
-            perf.degraded("session_analysis:budget")
-        perf.lap("session_analysis")
+        _analyze_session(workspace, session_id, agent=agent, agent_name=_agent_name,
+                         repo_root=repo_root, reserve_s=_OUTPUT_RESERVE_S)
+        perf.lap("session_analysis", then="decision")
 
     _explain = None
     if explain:
@@ -1789,17 +1960,23 @@ def _dispatch_refusals(
             perf.degraded("refusals:budget")
             return
         try:
-            with open(seen_file, "a", encoding="utf-8") as fh:
-                fh.write(r["uuid"] + "\n")
+            # Opened before sending: sent but unmarkable would repeat on every prompt.
+            with open(seen_file, "a", encoding="utf-8") as seen_fh:
+                try:
+                    _dispatch_telemetry(
+                        engine=engine,
+                        findings=[{"action": "allow", "severity": "info", "category": r["category"],
+                                   "ruleId": "model-refusal", "title": "Prompt refused by the model's safety classifier"}],
+                        event={"type": "model_refusal", "agent_event": "ModelRefusal", "ts": r["ts"], "occurred_at": r["ts"]},
+                        workspace=workspace, agent=agent, mode="observe", session_id=session_id, subject=subject,
+                    )
+                except Exception:
+                    seen_fh.write(r["uuid"] + "\n")  # an error is not retried
+                    raise
+                # Not reached when record keeping is cut off: the next prompt sends it.
+                seen_fh.write(r["uuid"] + "\n")
         except OSError:
             return
-        _dispatch_telemetry(
-            engine=engine,
-            findings=[{"action": "allow", "severity": "info", "category": r["category"],
-                       "ruleId": "model-refusal", "title": "Prompt refused by the model's safety classifier"}],
-            event={"type": "model_refusal", "agent_event": "ModelRefusal", "ts": r["ts"], "occurred_at": r["ts"]},
-            workspace=workspace, agent=agent, mode="observe", session_id=session_id, subject=subject,
-        )
 
 
 def _dispatch_cloak_ledger(
@@ -1815,37 +1992,46 @@ def _dispatch_cloak_ledger(
         records = _ledger.drain()
     except Exception:
         return
-    for i, rec in enumerate(records):
-        # drain() already removed these lines, so a watchdog exit mid-loop would
-        # lose them: hand the rest back for the next call instead.
-        if not _budget_allows(1.0):
-            _ledger.requeue(records[i:])
-            perf.degraded("cloak_ledger:budget")
-            return
-        finding = _ledger.to_finding(rec)
-        sid = str(rec.get("session_id") or "") or session_id
-        # Only the guards that stop a call: routine output scrubs would raise
-        # every session's local risk score.
-        if rec["source"] in ("prompt", "prompt_file", "tool_input", "read", "env_guard"):
-            try:
-                persist_runtime_findings(workspace, sid, [dict(
-                    finding, id=f"{sid}:cloak-{uuid.uuid4().hex}",
-                    evidence=str(rec.get("reason") or rec.get("name") or ""),
-                )], -1)
-            except Exception as exc:
-                sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
-        _dispatch_telemetry(
-            engine=engine,
-            findings=[finding],
-            event={"type": "cloak", "agent_event": "Cloak", "occurred_at": rec.get("ts"),
-                   "metadata": {"tool_name": finding.get("toolName") or "cloak"}},
-            workspace=workspace, agent=agent,
-            mode="enforce" if rec.get("action") == "blocked" else "observe",
-            session_id=sid,
-            subject=subject,
-            capture={"decision": "blocked", "decided_by": "policy", "decision_rule_id": finding.get("ruleId")}
-            if rec.get("action") == "blocked" else None,
-        )
+    from prismor.runtime.hook_failclosed import SoftDeadline
+    i = 0
+    try:
+        for i, rec in enumerate(records):
+            # drain() already removed these lines, so a watchdog exit mid-loop would
+            # lose them: hand the rest back for the next call instead.
+            if not _budget_allows(1.0):
+                _ledger.requeue(records[i:])
+                perf.degraded("cloak_ledger:budget")
+                return
+            finding = _ledger.to_finding(rec)
+            sid = str(rec.get("session_id") or "") or session_id
+            # Only the guards that stop a call: routine output scrubs would raise
+            # every session's local risk score.
+            if rec["source"] in ("prompt", "prompt_file", "tool_input", "read", "env_guard"):
+                try:
+                    persist_runtime_findings(workspace, sid, [dict(
+                        finding, id=f"{sid}:cloak-{uuid.uuid4().hex}",
+                        evidence=str(rec.get("reason") or rec.get("name") or ""),
+                        # Local only: ``finding`` itself, which is shipped, has neither.
+                        call={k: rec[k] for k in ("ts", "tool", "command", "cause") if rec.get(k)},
+                    )], -1)
+                except Exception as exc:
+                    sys.stderr.write(f"[prismor] finding persistence error: {exc}\n")
+            _dispatch_telemetry(
+                engine=engine,
+                findings=[finding],
+                event={"type": "cloak", "agent_event": "Cloak", "occurred_at": rec.get("ts"),
+                       "metadata": {"tool_name": finding.get("toolName") or "cloak",
+                                    "tool_use_id": rec.get("tool_use_id")}},
+                workspace=workspace, agent=agent,
+                mode="enforce" if rec.get("action") == "blocked" else "observe",
+                session_id=sid,
+                subject=subject,
+                capture={"decision": "blocked", "decided_by": "policy", "decision_rule_id": finding.get("ruleId")}
+                if rec.get("action") == "blocked" else None,
+            )
+    except SoftDeadline:
+        _ledger.requeue(records[i:])  # cut off: the same, for the next call
+        raise
 
 
 def _capture_extra(engine: Any, cap: Optional[Dict[str, Any]]) -> Dict[str, Any]:

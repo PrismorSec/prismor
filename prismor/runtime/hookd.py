@@ -33,6 +33,10 @@ IDLE_EXIT = 1800.0
 _V = 1
 _MAX_FRAME = 64 << 20
 
+#: True once this call was handed to the server. If it then runs in-process, it
+#: is the same call a second time, not a second install (_claim_hook_call).
+SENT = False
+
 
 def _sha256(data: bytes) -> bytes:
     try:
@@ -159,6 +163,7 @@ def run_client():
 
 
 def _call(data: bytes, enc: str, errs: str):
+    global SENT
     import _socket
     from _operator import _compare_digest
     key_path, sock_path, marker = _paths()
@@ -190,13 +195,20 @@ def _call(data: bytes, enc: str, errs: str):
         payload = marshal.dumps((_V, nonce, sys.argv[1:], env, os.getcwd(), umask, data,
                                  enc, errs, sys.argv[0]))
         conn.settimeout(_reply_timeout())
+        SENT = True
         conn.sendall(_frame(_mac(key, payload), payload))
-        mac, reply = _read_frame(conn)
+        while True:
+            mac, reply = _read_frame(conn)
+            if not _compare_digest(mac, _mac(key, nonce + reply)):
+                return None
+            answer = marshal.loads(reply)  # nosec B302 - only after its HMAC verified
+            if answer[0] != "waiting":
+                break
+            # A person is being asked (hook_failclosed.person_wait): that long on top.
+            conn.settimeout(float(answer[1]) + _reply_timeout())
     finally:
         conn.close()
-    if not _compare_digest(mac, _mac(key, nonce + reply)):
-        return None
-    code, out, err = marshal.loads(reply)  # nosec B302 - only after its HMAC verified
+    code, out, err = answer
     if type(code) is not int or type(out) is not bytes or type(err) is not bytes:
         return None
     for fd, chunk in ((1, out), (2, err)):
@@ -439,16 +451,23 @@ def _child(conn, key: bytes) -> None:
         if v != _V or argv[:1] != ["hook-dispatch"]:
             os._exit(0)
         conn.settimeout(None)
-        code, out, err = _run(argv0, argv, env, cwd, umask, data, enc, errs)
-        reply = marshal.dumps((code, out, err))
-        conn.sendall(_frame(_mac(key, nonce + reply), reply))
+
+        def send(result: tuple) -> None:
+            reply = marshal.dumps(result)
+            conn.sendall(_frame(_mac(key, nonce + reply), reply))
+
+        def hung_up() -> bool:
+            import select
+            import socket  # the client sends nothing after its request
+            return bool(select.select([conn], [], [], 0)[0]) and conn.recv(1, socket.MSG_PEEK) == b""
+        send(_run(argv0, argv, env, cwd, umask, data, enc, errs, send, hung_up))
     except BaseException:  # noqa: BLE001 - no reply: the client runs the call itself
         pass
     finally:
         os._exit(0)
 
 
-def _run(argv0, argv, env, cwd, umask, data, enc, errs) -> tuple:
+def _run(argv0, argv, env, cwd, umask, data, enc, errs, send=None, hung_up=None) -> tuple:
     """Become the hook process the client would have been, run it, and
     return (exit code, stdout bytes, stderr bytes)."""
     import atexit
@@ -472,8 +491,18 @@ def _run(argv0, argv, env, cwd, umask, data, enc, errs) -> tuple:
     sys.stderr = sys.__stderr__ = io.TextIOWrapper(io.open(2, "wb", closefd=False), encoding=enc,
                                                    errors="backslashreplace", newline="\n", line_buffering=True)
     sys.argv = [argv0, *argv]
-    from prismor.runtime import cli, perf
+    from prismor.runtime import cli, hook_failclosed, perf
     perf.reset()
+
+    def output(code: int) -> tuple:
+        # pread: the streams stay where they are, the watchdog may be mid-write.
+        return (code, *(os.pread(fh.fileno(), os.fstat(fh.fileno()).st_size, 0) for fh in files[1:]))
+    if send is not None:
+        # The watchdog ends this process without returning here: its answer is
+        # the call's answer, sent before the timeout is recorded (#1328).
+        hook_failclosed.ANSWER = lambda code: send(output(code))
+        hook_failclosed.WAITING = lambda seconds: send(("waiting", seconds))
+        hook_failclosed.CALLER_GONE = hung_up
     try:
         cli._HOOK_T0 = float(env.get("PRISMOR_HOOK_T0") or 0) or cli._HOOK_T0
     except ValueError:
@@ -506,9 +535,7 @@ def _run(argv0, argv, env, cwd, umask, data, enc, errs) -> tuple:
             stream.flush()
         except Exception:  # nosec B110 - as at shutdown: a failed flush is dropped
             pass
-    files[1].seek(0)
-    files[2].seek(0)
-    return code, files[1].read(), files[2].read()
+    return output(code)
 
 
 if __name__ == "__main__":

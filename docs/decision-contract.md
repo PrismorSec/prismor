@@ -130,8 +130,7 @@ adjudicates ALLOW) cannot leave a stale verdict behind.
 
 **Fail closed.** A surface that cannot honor its verdict refuses. If a policy
 says `modify` and the host offers no way to rewrite tool input, the call is
-blocked — never quietly allowed. The one deliberate exception is documented in
-`cli.py`: a `data_boundary` verdict degrades to a warning on hosts that can
+blocked — never quietly allowed. The one deliberate exception is documented in `hook_dispatch.py`: a `data_boundary` verdict degrades to a warning on hosts that can
 neither rewrite nor ask, because turning "redact my email before sending" into
 a hard block on Codex is the false positive that policy was tuned to avoid.
 
@@ -151,11 +150,13 @@ surface sits, not preferences:
 | `hook` — coding-agent hooks | yes | yes¹ | no² |
 | `mcp-gateway` — MCP servers | yes | yes | yes |
 | `mirror` — mirrored built-ins | yes | yes | yes |
-| `sdk-adapter` — framework SDKs | yes | no | no |
+| `acp` — ACP editors | yes | yes | yes |
+| `sdk-adapter` — framework SDKs | yes | no | yes³ |
 | `eval-server` — HTTP PDP | yes | yes | yes |
+| `llm-proxy` — model traffic and A2A | yes | yes | yes |
 | `inference-hook` — hosted channel | yes | no | no |
 
-¹ Claude/Qwen/Muse PreToolUse only. ² A pre-action hook sees the request, never the
+¹ Claude Code, Grok, Gemini CLI and OpenCode. Codex, Qwen Code and Muse Code need `PRISMOR_REWRITE_AUTO_APPROVE=1`. ² A pre-action hook sees the request, never the
 response; Claude's PostToolUse stream is scrubbed by a separate shell path.
 
 That "redact output" column is the whole argument for the mirror: a hook can
@@ -219,7 +220,8 @@ It caps the semantic judge at 4s per call by default (`PRISMOR_SEMANTIC_BUDGET_M
 or `budget_ms` in policy), under the adapters' 5s `PRISMOR_EVAL_TIMEOUT`.
 
 Bind beyond localhost only with `--api-key` (or `PRISMOR_EVAL_KEY`): anyone who
-can reach the port can otherwise evaluate against your policy.
+can reach the port can otherwise evaluate against your policy. An enrolled server refuses every call with rule
+`org-policy-missing` while its org policy is missing or its key is revoked.
 
 ## Adding a surface
 

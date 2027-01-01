@@ -20,10 +20,14 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
+import subprocess  # fixed argv only  # nosec B404
+import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from prismor.runtime import store
 from prismor.runtime.contract import _is_pre_action
@@ -71,6 +75,8 @@ def _claude_usage(entry: Any) -> Optional[Dict[str, Any]]:
         "cache_read_tokens": usage.get("cache_read_input_tokens") or 0,
         "cache_creation_tokens": usage.get("cache_creation_input_tokens") or 0,
         "cache_1h_tokens": creation.get("ephemeral_1h_input_tokens") or 0,
+        # Fast mode bills 2x (pricing.FAST_MULTIPLIER); "standard" is the default.
+        "tier": "fast" if usage.get("speed") == "fast" else None,
     }
 
 
@@ -201,16 +207,19 @@ def _record(workspace: Path, session_id: str, agent: str, row: Dict[str, Any],
 
 
 def _record_many(workspace: Path, session_id: str, agent: str, rows: List[Dict[str, Any]],
-                 agent_name: str = "") -> List[bool]:
+                 agent_name: str = "", *, raise_on_error: bool = False) -> List[bool]:
     """Store turns in one write; for each new or grown one, when the device is
     enrolled, also spool an ``llm_usage`` telemetry record (same shape the LLM
     gateway lane emits) so the control plane can show tokens and spend per
     session. It rides the heartbeat's next flush, never a request of its own."""
     reasoning = [int(r.get("reasoning_tokens") or 0) for r in rows]
-    # not a store column; `agent` attributes the turn for per-agent budgets
-    rows = [{**{k: v for k, v in r.items() if k != "reasoning_tokens"},
-             "agent": r.get("agent") or agent_name or agent} for r in rows]
-    changed = store.record_token_usages(workspace, session_id, rows)
+    # `agent` attributes the turn for per-agent budgets
+    rows = [{**r, "agent": r.get("agent") or agent_name or agent} for r in rows]
+    changed = (
+        store.record_token_usages(workspace, session_id, rows, raise_on_error=True)
+        if raise_on_error
+        else store.record_token_usages(workspace, session_id, rows)
+    )
     last_new = max((i for i, new in enumerate(changed) if new), default=-1)
     for i, (row, r_tokens, new) in enumerate(zip(rows, reasoning, changed)):
         if new:
@@ -244,15 +253,21 @@ def _wire_context(session_id: str) -> Optional[Dict[str, Any]]:
             return None
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.touch()
-        home = str(Path.home())
-        name = lambda n: "~" + n[len(home):] if n.startswith(home + "/") else n
+        # Redacted telemetry: an item name is an identifier (tool, skill, MCP
+        # server), never a path or text. Memory files go as their file name and
+        # system-prompt sections by number, not their first line.
+        def name(key: str, n: str, i: int) -> str:
+            if key == "system_prompt":
+                return f"Section {i + 1}"
+            return n.replace("\\", "/").rsplit("/", 1)[-1] if key == "memory" else n
         return {**{k: ctx.get(k) for k in ("used", "limit", "limit_source", "compact_at", "first", "turns",
                                            "estimated", "model", "models", "compactions")},
                 # Subagents by id, type and size: their task description is model-written content, so it stays local.
                 "subagents": [{k: sa.get(k) for k in ("id", "type", "model", "used", "peak", "limit", "turns")}
                               for sa in (ctx.get("subagents") or [])[:20]],
                 "parts": [{"key": p["key"], "label": p["label"], "tokens": p["tokens"], "count": p.get("count", 0),
-                           "items": [{"name": name(i["name"])[:120], "tokens": i["tokens"]} for i in (p.get("items") or [])[:10]]}
+                           "items": [{"name": name(p["key"], i["name"], n)[:120], "tokens": i["tokens"]}
+                                     for n, i in enumerate((p.get("items") or [])[:10])]}
                           for p in ctx["parts"]]}
     except Exception:
         return None
@@ -266,7 +281,7 @@ def _spool_usage(session_id: str, agent: str, row: Dict[str, Any], reasoning: in
             return
         cache_5m = row["cache_creation_tokens"] - row["cache_1h_tokens"]
         tokens = {"input": row["input_tokens"], "output": row["output_tokens"], "cache_read": row["cache_read_tokens"],
-                  "cache_5m": cache_5m, "cache_1h": row["cache_1h_tokens"]}
+                  "cache_5m": cache_5m, "cache_1h": row["cache_1h_tokens"], "tier": row.get("tier")}
         provider = _provider(row["model"])
         record = {
             "schema": "prismor.runtime.telemetry.v1",
@@ -280,6 +295,9 @@ def _spool_usage(session_id: str, agent: str, row: Dict[str, Any], reasoning: in
             # turn surfaced in the console as a second, unnamed agent (#543).
             "agent_name": agent_name or None,
             "session_id": session_id,
+            # The end user of an app that serves many. With full capture off a
+            # clean call sends no other record, so this is what names them.
+            **({"subject": {"user_id": row["subject"], "source": "explicit"}} if row.get("subject") else {}),
             "provider": provider,
             "model": row["model"],
             "tool_name": f"llm__{provider}__{row['model'] or 'unknown'}",
@@ -294,6 +312,11 @@ def _spool_usage(session_id: str, agent: str, row: Dict[str, Any], reasoning: in
             **({"context": ctx} if with_context and (ctx := _wire_context(session_id)) else {}),
         }
         from prismor.runtime.enterprise.capture import stamp_version
+        from prismor.runtime.enterprise.telemetry import assert_redacted
+        try:
+            assert_redacted(record)
+        except AssertionError:
+            record.pop("context", None)  # ship the meter, never a leak
         stamp_version([record])
         _spool.append([record])
     except Exception:
@@ -355,10 +378,15 @@ def backfill_session(workspace: Path, session_id: str, transcript_path: Optional
             if scanned.get(str(f)) == stamp:
                 continue  # unchanged since it was last read, by this process or an earlier one
             rows = _iter_codex_usage(f, session_id) if codex else _iter_claude_usage(f)
-            _record_many(workspace, session_id, agent or ("codex" if codex else "claude"), list(rows))
-            scanned[str(f)] = stamp
-            _scan_state["dirty"] = True
-    except OSError:
+            _record_many(
+                workspace,
+                session_id,
+                agent or ("codex" if codex else "claude"),
+                list(rows),
+                raise_on_error=True,
+            )
+            scanned[str(f)] = _scan_state["new"][str(f)] = stamp
+    except (OSError, sqlite3.Error):
         return False
     return True
 
@@ -367,30 +395,37 @@ def backfill_session(workspace: Path, session_id: str, transcript_path: Optional
 # $PRISMOR_HOME/transcript-stamps.json so a report re-reads only transcripts
 # that changed. Without it every `prismor tokens --by` re-read every
 # transcript in its range: 28 s for 3,349 sessions.
-_scan_state: Dict[str, Any] = {"home": None, "stamps": {}, "dirty": False}
+_scan_state: Dict[str, Any] = {"home": None, "stamps": {}, "new": {}}
+
+
+def _read_stamps(home: Path) -> Dict[str, list]:
+    try:
+        stamps = json.loads((home / "transcript-stamps.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return stamps if isinstance(stamps, dict) else {}
 
 
 def _scan_stamps() -> Dict[str, list]:
     home = store.prismor_home()
     if _scan_state["home"] != home:
-        try:
-            stamps = json.loads((home / "transcript-stamps.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            stamps = {}
-        _scan_state.update(home=home, stamps=stamps if isinstance(stamps, dict) else {}, dirty=False)
+        _scan_state.update(home=home, stamps=_read_stamps(home), new={})
     return _scan_state["stamps"]
 
 
 def save_scan_stamps() -> None:
     """Persist what backfill_session read. Called once at the end of a report."""
-    if not _scan_state["dirty"]:
+    if not _scan_state["new"]:
         return
     try:
+        # Over what is on disk now: the dashboard's background scan is another
+        # process, and writing this one's older copy would undo its work.
+        _scan_state["stamps"] = {**_read_stamps(_scan_state["home"]), **_scan_state["new"]}
         path = _scan_state["home"] / "transcript-stamps.json"
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(_scan_state["stamps"]), encoding="utf-8")
         os.replace(tmp, path)
-        _scan_state["dirty"] = False
+        _scan_state["new"] = {}
     except (OSError, TypeError):
         pass
 
@@ -414,14 +449,84 @@ def _price_requests(model: str, requests: List[Dict[str, Any]]) -> tuple:
     return usd, sources.pop() if len(sources) == 1 else "mixed"
 
 
-def token_stats(workspace: Optional[Path] = None, hours: int = 24) -> Dict[str, Any]:
-    """``store.get_token_stats`` after backfilling every session active in the
-    window. Hooks record only the turn before each tool call, so without this
-    the totals run 10-20% behind the transcripts and miss subagents entirely."""
+def _backfill_window(hours: int, workspace: Optional[Path] = None) -> None:
+    """Read the usage of every session active in the last ``hours`` into the store."""
     for sid, ws in store.get_active_sessions(hours):
         backfill_session(Path(ws) if ws else (workspace or Path.cwd()), sid)
     _import_other_agents()
     save_scan_stamps()
+
+
+# Under the page's 30 s poll, so each poll reads new turns; long enough that the
+# page asking again for the result does not start another scan.
+_REFRESH_EVERY_S = 25.0
+_refresh_lock = threading.Lock()
+_refresh: Dict[str, Any] = {"job": None, "home": None, "hours": 0, "at": 0.0, "sessions": {}}
+
+
+def refresh_in_background(hours: int = 0, sessions: Iterable[Tuple[str, str]] = ()) -> bool:
+    """Backfill for the dashboard without making a request wait: every session
+    active in the last ``hours``, plus ``sessions`` as (workspace, id). True
+    while a scan runs, so the page knows to ask again.
+
+    ``sessions`` need no scan of their own when ``hours`` covers them, so the
+    page's token and session requests share one.
+
+    A process, not a thread: parsing is all Python, and a thread would take
+    the interpreter from the requests being answered."""
+    with _refresh_lock:
+        if _refresh["job"] is not None and _refresh["job"].poll() is None:
+            return True  # anything it does not cover starts when the page asks again
+        home, now = store.prismor_home(), time.monotonic()
+        if _refresh["home"] != home:
+            _refresh.update(home=home, hours=0, sessions={})
+        recent = {sid: t for sid, t in _refresh["sessions"].items() if now - t < _REFRESH_EVERY_S}
+        if hours and hours <= _refresh["hours"] and now - _refresh["at"] < _REFRESH_EVERY_S:
+            return False
+        todo = [[ws, sid] for ws, sid in sessions if sid not in recent]
+        if not hours and not todo:
+            return False
+        try:
+            _refresh["job"] = _spawn_backfill(hours, todo)
+        except OSError:
+            return False  # the stored totals still stand; the next poll tries again
+        if hours:
+            _refresh.update(hours=hours, at=now)
+        _refresh["sessions"] = {**recent, **{sid: now for _, sid in todo}}
+        return True
+
+
+def _spawn_backfill(hours: int, sessions: List[List[str]]) -> "subprocess.Popen[bytes]":
+    code = (f"import sys; sys.path[:] = {sys.path!r}; "
+            "from prismor.runtime.token_usage import _backfill_main; _backfill_main(sys.argv[1])")
+    return subprocess.Popen(  # fixed argv, no shell  # nosec B603
+        [sys.executable, "-I", "-c", code, json.dumps([hours, sessions])],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True, close_fds=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _backfill_main(arg: str) -> None:
+    hours, sessions = json.loads(arg)
+    if hasattr(os, "nice"):
+        os.nice(10)
+    # The rows on screen first.
+    for ws, sid in sessions:
+        backfill_session(Path(ws) if ws else Path.cwd(), sid)
+    if sessions:
+        save_scan_stamps()
+    if hours:
+        _backfill_window(hours)
+    else:
+        _import_other_agents()
+
+
+def token_stats(workspace: Optional[Path] = None, hours: int = 24, backfill: bool = True) -> Dict[str, Any]:
+    """``store.get_token_stats`` after backfilling every session active in the
+    window. Hooks record only the turn before each tool call, so without this
+    the totals run 10-20% behind the transcripts and miss subagents entirely.
+    ``backfill=False`` answers from the store as it is."""
+    if backfill:
+        _backfill_window(hours, workspace)
     stats = store.get_token_stats(workspace, hours=hours)
     by_model, total, unpriced = [], 0.0, []
     for model, requests in store.get_window_token_requests(hours, workspace).items():
@@ -480,7 +585,7 @@ def _group_key(by: str, row: Dict[str, Any]) -> Optional[str]:
 
 
 def token_breakdown(by: str = "day", since: Optional[str] = None, until: Optional[str] = None,
-                    workspace: Optional[Path] = None) -> Dict[str, Any]:
+                    workspace: Optional[Path] = None, backfill: bool = True) -> Dict[str, Any]:
     """Usage and estimated cost grouped by ``by`` (one of ``GROUPS``).
 
     ``since`` / ``until`` are local dates (YYYY-MM-DD), both inclusive;
@@ -497,11 +602,8 @@ def token_breakdown(by: str = "day", since: Optional[str] = None, until: Optiona
     tz = datetime.now().astimezone().tzinfo
     lo = datetime.combine(start, datetime.min.time(), tz).astimezone(timezone.utc)
     hi = datetime.combine(end + timedelta(days=1), datetime.min.time(), tz).astimezone(timezone.utc)
-    hours = max(1, int((datetime.now(timezone.utc) - lo).total_seconds() // 3600) + 1)
-    for sid, ws in store.get_active_sessions(hours):
-        backfill_session(Path(ws) if ws else (workspace or Path.cwd()), sid)
-    _import_other_agents()
-    save_scan_stamps()
+    if backfill:
+        _backfill_window(max(1, int((datetime.now(timezone.utc) - lo).total_seconds() // 3600) + 1), workspace)
 
     groups: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for row in store.get_token_rows(lo.strftime("%Y-%m-%dT%H:%M:%S"), hi.strftime("%Y-%m-%dT%H:%M:%S"), workspace):
@@ -899,7 +1001,7 @@ def _output_size(event: Dict[str, Any]) -> int:
 def record_llm_usage(*, workspace: Path, session_id: str, agent: str,
                      model: str, usage: Dict[str, Any], message_id: str,
                      ts: str = "", agent_name: str = "", subject: str = "",
-                     latency_ms: Optional[int] = None) -> Optional[float]:
+                     latency_ms: Optional[int] = None, service_tier: str = "") -> Optional[float]:
     """Record a provider ``usage`` block seen on the proxy lane.
 
     Normalizes the providers' differing field names so the LLM lane populates
@@ -956,6 +1058,10 @@ def record_llm_usage(*, workspace: Path, session_id: str, agent: str,
             "cache_creation_tokens": pick("cache_creation_input_tokens"),
             "cache_1h_tokens": sub("cache_creation", "ephemeral_1h_input_tokens"),
             "reasoning_tokens": reasoning,
+            # Anthropic usage.speed == "fast" bills 2x; OpenAI's response
+            # service_tier ("priority"/"flex") has its own rates.
+            "tier": "fast" if usage.get("speed") == "fast" else (
+                service_tier if service_tier in ("priority", "flex") else None),
             # OpenRouter puts the charge on every response (credits are USD).
             "reported_cost_usd": float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
             "subject": subject or None,
@@ -968,7 +1074,7 @@ def record_llm_usage(*, workspace: Path, session_id: str, agent: str,
         return cost_usd({"input": row["input_tokens"], "output": row["output_tokens"],
                          "cache_read": row["cache_read_tokens"],
                          "cache_5m": row["cache_creation_tokens"] - row["cache_1h_tokens"],
-                         "cache_1h": row["cache_1h_tokens"]}, model, fetch=False)
+                         "cache_1h": row["cache_1h_tokens"], "tier": row["tier"]}, model, fetch=False)
     except Exception:
         return None
 
@@ -998,12 +1104,13 @@ def record_from_event(*, workspace: Path, session_id: str, agent: str, event: Di
         return
     size = _output_size(event)
     if size > 0:
+        label = str(event.get("path") or event.get("command") or event.get("url") or "")
         store.record_tool_output_size(
             workspace=workspace,
             session_id=session_id,
             ts=ts,
             agent=agent,
             tool_name=tool_name,
-            label=str(event.get("path") or event.get("command") or event.get("url") or "")[:_LABEL_MAX],
+            label=store._recloak_event({"label": label})["label"][:_LABEL_MAX],
             size_chars=size,
         )

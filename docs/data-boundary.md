@@ -55,6 +55,19 @@ It ships enabled, in observe mode: findings appear in `prismor sessions`, the
 dashboard and the console, and nothing blocks until you set `mode: enforce`.
 [Governance modes](modes.md) set it for you.
 
+A block without `enabled` changes only the keys it names, so this is enough to
+enforce, and adding `trusted_domains` alone keeps everything else:
+
+```yaml
+settings:
+  data_boundary:
+    mode: enforce
+```
+
+A block that sets `enabled` replaces the whole stanza: class actions you leave
+out go back to their defaults, and the `per_domain` allowances below are dropped
+unless you list them. The defaults:
+
 ```yaml
 settings:
   data_boundary:
@@ -69,6 +82,7 @@ settings:
       iban:   {trusted: warn, external: step_up, untrusted: block, unknown: warn}
       secret: {trusted: warn, external: block, untrusted: block, unknown: warn}
       file:   {external: warn, untrusted: step_up, unknown: observe}
+    handoffs: {secret: block} # what an agent may hand a subagent
     per_domain:              # per-class carve-outs for known vendors
       "*.sendgrid.com": {email: allow}
       "*.twilio.com":   {email: allow, phone: allow}
@@ -81,14 +95,16 @@ settings:
 
 **Actions:** `allow` (silent), `observe` (finding, never blocks), `warn`
 (finding, never blocks), `step_up` (inline approval), `redact` (rewrite the
-call with the value masked; for a CLI flag value it falls back to `step_up`,
-since dropping a required flag breaks the command), `block`. Only `step_up`,
+call with the value masked; for a CLI flag value it falls back to `step_up`, since dropping a required flag breaks the command, and so do web tool calls and handoffs, whose arguments are not rewritten), `block`. Only `step_up`,
 `redact` and `block` act, and only when the data boundary (or the device) is in
 enforce mode.
 
 ## Handing data to a subagent
 
 `handoffs` screens what an agent hands a subagent: a Claude Code launch prompt,
+a message from one agent to another (Claude Code `SendMessage`, Antigravity
+`send_message`, Codex `send_input`; Codex V2 encrypts its messages, so there is
+nothing to read),
 an agent used as a tool, an ADK `AgentTool`, an Antigravity `/swarm` worker's
 brief or a post to the swarm board (a post that `@name`s one member goes to
 that member; any other post goes to `all`). Each data class gets an action,
@@ -104,7 +120,8 @@ data_boundary:
       billing: {email: allow}
 ```
 
-Nothing is screened without a `handoffs` block. See
+A secret is blocked unless you set `secret` to something else; the other classes
+are not screened until you name them. See
 [Limiting subagents](subagent-limits.md#screen-what-an-agent-hands-a-subagent).
 
 ## Findings
@@ -119,7 +136,10 @@ Nothing is screened without a `handoffs` block. See
 | `file-upload-to-external` | A local file upload (`-d @file`, `-F field=@file`) carrying no other sensitive value, when the `file` action isn't `allow` |
 | `secret-to-subagent` / `pii-to-subagent` | A credential, or email, phone, SSN, card or IBAN, handed to a subagent, when `handoffs` sets an action for it |
 
-Evidence is always masked (`53*******47`): the value itself is never stored.
+Evidence in these findings is always masked (`53*******47`), and so is personal
+data in the [signed audit trail](audit-trail.md). The local session store
+(`~/.prismor/prismor.db` and the session files) keeps the call as the agent made
+it, with secrets masked but personal data as typed.
 
 ## Making an exception
 

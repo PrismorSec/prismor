@@ -93,7 +93,12 @@ def test_api_is_write_only(tmp_path, monkeypatch):
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.PrismorRequestHandler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
+    from prismor.runtime import unlock
+    unlock.set_password("correct horse battery staple")
+
     def call(method, path, body=None):
+        if body is not None:  # vault writes take the Prismor password
+            body = {**body, "password": "correct horse battery staple"}
         conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
         conn.request(method, path, body=json.dumps(body) if body is not None else None,
                      headers={"Content-Type": "application/json"})

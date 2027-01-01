@@ -289,3 +289,24 @@ class IntentContext(unittest.TestCase):
         self.assertEqual(c.call_count, 1)
         with mock.patch("prismor.runtime.semantic_guard._complete", side_effect=RuntimeError("down")):
             self.assertIsNone(tool_intent.approves("t2", "r", "Y", "d", "m"))
+
+
+def test_the_gate_never_speaks_for_another_block():
+    """Approving the gate lifts the call, so it must not be the finding shown
+    when something else blocks it too (an org egress deny is added after it)."""
+    from prismor.runtime.hooks import should_block
+
+    gate = {"ruleId": "injection-gating", "mode": "enforce", "action": "block"}
+    egress = {"ruleId": "egress-denied", "mode": "enforce", "action": "block", "authoritative": True}
+    ask = {"ruleId": "some-step-up", "mode": "enforce", "action": "step_up"}
+    event = {"type": "shell", "agent_event": "PreToolUse"}
+    assert should_block([gate, egress], event) is egress
+    assert should_block([gate], event) is gate
+    assert should_block([ask, gate], event) is gate  # a block still outranks an ask
+
+
+def test_a_device_set_to_observe_is_not_gated():
+    eng = _engine("hybrid_api", GATE)
+    eng.device_mode = "observe"
+    _result(eng)
+    assert [f["mode"] for f in _call(eng)] == ["observe"]

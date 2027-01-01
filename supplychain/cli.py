@@ -273,26 +273,46 @@ def run_supply(argv: Optional[List[str]] = None) -> None:
         _cmd_harden(argv[1:])
         return
 
-    from supplychain.ecosystems.detector import detect_install, is_known_manager
+    from supplychain.ecosystems.detector import (
+        detect_install, is_known_manager, runs_project_copy, with_inner_commands)
     if not is_known_manager(argv):
         sys.stderr.write(
             f"prismor supplychain: unknown package manager `{argv[0]}` — "
             "expected npm, pnpm, yarn, bun, pip, uv, poetry, cargo, go, gem, bundle, composer or mvn "
             "(or `harden`).\n")
         sys.exit(2)
-    event = detect_install(argv)
+    # Nothing to check in other commands or a tool the project already has: hand
+    # off transparently. An install also fetches what the manifest and lockfile list.
+    detected = [e for e in map(detect_install, with_inner_commands(argv)) if e]
+    events = [e for e in detected if e.packages and not runs_project_copy(e, Path.cwd())]
+    for event in events:
+        _check(event)
+    for event in detected:
+        _check_project(event)
+    _exec(argv, scored=bool(events))
 
-    # Not a recognised install command — hand off transparently
-    if event is None:
-        _exec(argv)
-        return  # unreachable; satisfies type checkers
 
-    # Bare manifest install (e.g. `npm install` with no packages) — pass through
-    if not event.packages:
-        _exec(argv)
+def _check_project(event) -> None:
+    """Exits when the project this installs lists known malware."""
+    from supplychain.manifest import files_for, find_malware
+
+    wanted = files_for(event, Path.cwd())
+    if wanted is None:
         return
+    report = find_malware(wanted, event.ecosystem, seconds=20)
+    for why in report.unchecked:
+        print(f"  {_c('Warning:', _YELLOW)} not checked for known malware: {why}")
+    if report.malware:
+        for name, version, advisory, source in report.malware:
+            print(f"  {_c('BLOCK', _RED)}  {name}@{version} in {source} is known malware ({advisory})")
+        print(f"\n  {_c('Blocked:', _RED)} remove it from the manifest and the lockfile, then install again.\n")
+        sys.stdout.flush()
+        sys.exit(1)
+    sys.stdout.flush()
 
-    # ── Evaluate ──────────────────────────────────────────────────────────────
+
+def _check(event) -> None:
+    """Score and report the packages of one install. Exits when one is blocked."""
     from supplychain.ecosystems.metadata import fetch_metadata
     from supplychain.scoring.engine import RiskScorer, load_allowlist
 
@@ -344,8 +364,6 @@ def run_supply(argv: Optional[List[str]] = None) -> None:
 
     if warned:
         print(f"  {_c('Warning:', _YELLOW)} flagged packages above — proceeding.\n")
-
-    _exec(argv, scored=True)
 
 
 def _cmd_harden(args: List[str]) -> None:

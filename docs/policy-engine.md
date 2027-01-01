@@ -8,7 +8,7 @@ The policy engine itself: how rules match a tool call, session logs, the securit
 
 ## [Governance modes](modes.md)
 
-`prismor setup` asks you to pick one posture (`dev-safe`, `trusted-workspace` or `regulated-airgap`) instead of configuring each policy axis by hand. Each mode compiles into `.prismor/policy.yaml` and states the risk it leaves uncovered.
+`prismor setup` asks you to pick one posture (`dev-safe`, `trusted-workspace`, `regulated-airgap` or `guarded`) instead of configuring each policy axis by hand. Each mode compiles into `.prismor/policy.yaml` and states the risk it leaves uncovered.
 
 ## [Prompt Guardrails](prompt-guardrails.md)
 

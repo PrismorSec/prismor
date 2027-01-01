@@ -1,5 +1,7 @@
 # Sweep and Cloak
 
+[![Assay: masks registered secrets, whole secrets only](https://img.shields.io/endpoint?url=https://assay.chalkbadger.com/badges/ASSAY-2026-0003.json)](https://assay.chalkbadger.com/assays/ASSAY-2026-0003/)
+
 Sweep and Cloak are complementary. Cloak prevents secrets from entering model
 context in the first place. Sweep cleans up anything that already leaked into AI
 tool caches.
@@ -42,6 +44,8 @@ You mostly do nothing. The flow is automatic:
   denied, the value is vaulted, and the model is told to use the placeholder.
 - **The model uses a placeholder** → Claude/Hermes hooks substitute and scrub
   automatically; in Codex, run the command through `prismor cloak run -- ...`.
+- **You use a placeholder after `!` in Claude Code** → no hook runs on those
+  commands, so type `! prismor cloak run -- <command>`.
 
 Register a secret deliberately (value read from stdin, never argv):
 
@@ -159,7 +163,7 @@ brings it back unless an admin removes access in the console.
 
 ### Bind a secret to its hosts
 
-The scrubber removes the value from output, also in base64, hex, URL-encoded
+The scrubber removes the value from output, also in base64, base32, hex, URL, HTML, `\u`
 and reversed form, including when line wraps or spaces split it (`base64`,
 `xxd -p`, `od -tx1`). A custom encoding (XOR, the value split into parts) still
 gets past it. To stop a deliberate leak, bind the secret to the hosts it is
@@ -197,7 +201,7 @@ Limits:
 
 ### Custom detection patterns
 
-Built-in patterns cover Stripe, GitHub, AWS, Google, Slack, GitLab, and JWTs.
+Built-in patterns cover Stripe, GitHub, AWS, Google, Slack, GitLab, JWTs, the main AI providers, package registries, private keys, database URLs with a password, and more.
 Add your org's token formats:
 
 ```bash
@@ -232,7 +236,7 @@ the tool-call guard.
 | Secret in a pasted prompt | ✅ auto-vaulted, prompt re-sanitized |
 | Raw secret in a command / file write / MCP arg | ✅ denied + vaulted |
 | Model using a placeholder | ✅ resolved locally, output scrubbed |
-| Model re-encoding a resolved value (base64, hex, reversed) | ✅ scrubbed in those forms |
+| Model re-encoding a resolved value (base64, base32, hex, HTML, `\u`, reversed) | ✅ scrubbed in those forms |
 | Model sending a value off with a custom encoding or to another host | ✅ **only for a secret bound to its hosts** |
 | Agent directly reading a vault file | ✅ **only with the enforce-mode monitor** |
 | Secret with no recognizable shape (hand-typed, freshly generated) | ⚠️ may not match a pattern |
@@ -283,11 +287,33 @@ prismor sweep --clean             # delete files containing secrets (vault backu
 prismor sweep --restore --all     # restore all secrets from vault
 prismor sweep --restore --file <path>  # restore one file
 prismor sweep --show-vault        # inspect vault contents (requires passphrase)
-prismor sweep --purge             # redact with no vault backup (no recovery)
+prismor sweep --redact --purge             # redact with no vault backup (no recovery)
 ```
 
 Run `prismor sweep` dry first; if something looks like a false positive, check
 the cloak pattern list before reaching for `--purge`.
+
+Sweep sorts what it finds:
+
+- **Known vendor keys**, such as `sk-ant-…`, `ghp_…`, `AKIA…`, signed tokens
+  (JWTs) and private keys. `--redact` and `--clean` act on these.
+- **Possible secrets**, such as a random value after the word "key". An AWS
+  secret access key and a password are in this group. Sweep lists them and
+  changes them only with `--include-weak`. Look at the list first.
+- **Names, ids, hashes and dates** are ignored. Sweep prints how many.
+
+What sweep leaves alone:
+
+- **Live config files**, such as `settings.json`, `settings.local.json`,
+  `.credentials.json`, `config.toml` and `mcp.json`. The tools need the keys in
+  them. Sweep lists them; `--redact` and `--clean` do not touch them.
+- **SQLite databases** (`.db`, `.sqlite`, `.vscdb`). Sweep reports common vendor
+  keys in them but does not edit them. Rotate those keys.
+
+Each mask is as long as the key it covers and is written over it in place, so
+lines an agent adds to a transcript during a redact are kept. Sweep exits 1 if a
+file could not be changed, a path does not exist or the passphrase is wrong. If
+gitleaks fails, it says so and uses its basic patterns.
 
 ### Forgot the vault passphrase?
 

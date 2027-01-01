@@ -65,6 +65,7 @@ import hashlib
 from collections import OrderedDict
 import hmac
 import json
+import math
 import os
 import posixpath
 import queue
@@ -88,6 +89,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from prismor.runtime.canary import agent_view
 from prismor.runtime.http_gate import browser_gate
+from prismor.runtime.proxy_placeholders import (
+    MARK, agent_fills_placeholders, dumps, unwrap_history, wrap_call)
+from prismor.runtime.redaction import MaskingError
 from prismor.runtime.sigv4 import _canonical_query, aws_canonical_path, sigv4_headers  # noqa: F401  (re-exported)
 
 PROXY_AGENT = "prismor-proxy"
@@ -116,10 +120,9 @@ PROVIDER_ROUTES: Tuple[Tuple[str, str], ...] = (
     # /publishers/google/models/... form with one entry each.
     (":generateContent", "google"),
     (":streamGenerateContent", "google"),
-    (":batchGenerateContent", "google"),
-    # Bedrock InvokeModel carries the Anthropic messages shape in its body
-    # (system + messages, content blocks out), so the anthropic normalizer and
-    # every anthropic rule already fit it -- only the path needed naming.
+    # Bedrock InvokeModel carries the model's own body: Anthropic messages for
+    # Claude, chat/completions for gpt-oss, Mistral or Qwen. The path does not
+    # say which, so a reply is read in whichever shape it has.
     # The response is AWS event-stream framing, not SSE. The request is still
     # screened; a tool call in it must not be forwarded unscreened.
     ("/invoke-with-response-stream", "anthropic"),
@@ -271,6 +274,14 @@ def is_ollama(path: str, headers: Any) -> bool:
     return norm.endswith(_OLLAMA_PATHS) or norm in _OLLAMA_LOOKUPS + _OLLAMA_ADMIN
 
 
+def is_model_path(path: str) -> bool:
+    """True for a path that is judged as model traffic, or refused as such in
+    enforce. Not lookups like ``/models``: nothing judges those, so an A2A
+    message sent to one keeps the A2A check."""
+    return (generation_route(path) is not None or is_unscreened_model_path(path)
+            or normalized_path(path) in _OLLAMA_ADMIN)
+
+
 #: Substring → provider, for paths that are *routed* but not screened: token
 #: counting, model listing, embeddings, file uploads. The credential sniff in
 #: ``_provider`` cannot help here — a Gemini key is a bare ``x-goog-api-key``
@@ -299,6 +310,8 @@ DEFAULT_UPSTREAMS: Dict[str, Dict[str, str]] = {
                "api_key_env": "GEMINI_API_KEY",
                "auth_header": "x-goog-api-key"},
     "ollama": {"base_url": "http://127.0.0.1:11434"},
+    # Codex signed in with ChatGPT; picked per request, see ``_chatgpt_login``.
+    "chatgpt": {"base_url": "https://chatgpt.com"},
 }
 
 #: Credentials we swap out in virtual-key mode. Every provider's key lands in
@@ -317,9 +330,11 @@ _STRIP_REQUEST_HEADERS = frozenset({
     "accept-encoding",  # we do not decompress, so do not let the upstream compress
     "origin",  # a browser's Origin is the proxy's business, not the provider's
     "x-prismor-warp", "x-prismor-warp-origin",  # warp.py -> proxy only
+    "x-prismor-subject",  # who the end user is: ours to record, not the provider's
 })
 # Request body cap. Generous: multimodal turns carry base64 images and PDFs.
 MAX_BODY_BYTES = 32 * 1024 * 1024
+MAX_SUBJECT = 200  # the console's limit for a subject id
 _STRIP_RESPONSE_HEADERS = frozenset({
     "connection", "keep-alive", "transfer-encoding", "content-encoding",
     "content-length", "upgrade",
@@ -650,7 +665,8 @@ def agent_cwd(body: Dict[str, Any]) -> str:
 
 #: A2A (Agent-to-Agent) JSON-RPC methods. A2A names its method in the *body*,
 #: not the path, so the same proxy endpoint serves both LLM and A2A traffic and
-#: the lane is chosen per request. Only the methods that carry a fresh message
+#: the lane is chosen per request. A model path (``is_model_path``) is always
+#: the LLM lane: these fields in a chat body must not turn its screening off. Only the methods that carry a fresh message
 #: are screened; tasks/get and friends carry no new content, so they forward
 #: unscreened (but still forward).
 A2A_SCREENED_METHODS = frozenset({
@@ -714,9 +730,8 @@ def extract_prompt(body: Dict[str, Any]) -> str:
     here (secret material, data-boundary values, injected instructions riding
     in a tool result) are category rules over combined text.
     """
-    if is_a2a(body):
-        return extract_a2a_prompt(body)
-    parts: List[str] = []
+    # The A2A text as well as the rest: a chat body can carry A2A's fields.
+    parts: List[str] = [extract_a2a_prompt(body)] if is_a2a(body) else []
     for msg in _turns(body):
         if msg.get("role") in _SYSTEM_ROLES:
             continue
@@ -737,14 +752,13 @@ def prompt_parts(body: Dict[str, Any]) -> Dict[str, str]:
     wants the sentence they typed, not their sentence welded to the workflow's
     system prompt.
     """
+    out: Dict[str, str] = {}
     if is_a2a(body):
         text = extract_a2a_prompt(body)
-        parts = {"a2a_method": a2a_method(body)}
+        out["a2a_method"] = a2a_method(body)
         if text:
-            parts["user_message"] = text
-        return parts
+            out["user_message"] = text
     system = _system_of(body)
-    out: Dict[str, str] = {}
     if system:
         out["system"] = _text_of(system)
     last_user = ""
@@ -771,6 +785,8 @@ SCRUBBED_MESSAGE = "[removed by Prismor: this message was blocked by security po
 
 #: Conversations whose screening state is remembered (oldest dropped first).
 MAX_TRACKED_CONVERSATIONS = 2000
+#: Upstream request ids, and tool call ids, remembered for delta calls (oldest dropped).
+MAX_TRACKED_REQUESTS = 4096
 
 
 def _message_fingerprint(msg: Dict[str, Any]) -> str:
@@ -830,11 +846,14 @@ def _text_slots(node: Any, any_key: bool = False) -> Iterator[Tuple[Any, Any]]:
             yield from _text_slots(value, any_key or key == "json")
 
 
-def untrusted_parts(body: Dict[str, Any]) -> List[Tuple[str, List[Tuple[Any, Any]]]]:
+def untrusted_parts(body: Dict[str, Any], known: Callable[[str], str] = lambda ref: "",
+                    ) -> List[Tuple[str, List[Tuple[Any, Any]]]]:
     """``(tool name, text slots)`` for each tool result and document in a request.
 
     This is the content nobody on this side of the connection wrote: what a tool
-    returned, or a file attached as text. A PDF's bytes are not read.
+    returned, or a file attached as text. A PDF's bytes are not read. ``known``
+    names a call id whose call is not in the body: a delta request holds only
+    the result (see :func:`cc_prev_request`).
     """
     names: Dict[str, str] = {}
     found: List[Tuple[str, List[Tuple[Any, Any]]]] = []
@@ -886,7 +905,7 @@ def untrusted_parts(body: Dict[str, Any]) -> List[Tuple[str, List[Tuple[Any, Any
             call = _response_item_call(item)
             if call is not None:
                 names[str(item.get("call_id") or item.get("id"))] = call[0]
-    return [(names.get(ref) or ref or "tool", slots) for ref, slots in found]
+    return [(names.get(ref) or known(ref) or ref or "tool", slots) for ref, slots in found]
 
 
 def _tool_entries(body: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
@@ -947,6 +966,8 @@ _HOSTED_TOOLS = (("web_search", "WebSearch"), ("web_fetch", "WebFetch"),
                  ("url_context", "WebFetch"), ("urlContext", "WebFetch"),
                  ("code_execution", "code_execution"), ("codeExecution", "code_execution"),
                  ("code_interpreter", "code_execution"), ("file_search", "file_search"),
+                 ("fileSearch", "file_search"),
+                 ("google_maps", "google_maps"), ("googleMaps", "google_maps"),
                  ("image_generation", "image_generation"))
 
 
@@ -970,7 +991,19 @@ def declared_servers(body: Dict[str, Any]) -> List[Tuple[str, str, Dict[str, Any
     out += [(str(t.get("connector_id") or t.get("server_label") or ""),
              str(t.get("server_url") or ""), t)
             for t in _tool_entries(body) if t.get("type") == "mcp"]
+    for tool in _tool_entries(body):        # Gemini
+        for server in _gemini_servers(tool):
+            transport = (server.get("streamableHttpTransport")
+                         or server.get("streamable_http_transport") or {})
+            out.append((str(server.get("name") or ""), str(transport.get("url") or ""), server))
     return out
+
+
+_GEMINI_SERVER_KEYS = ("mcpServers", "mcp_servers")
+
+
+def _gemini_servers(tool: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [s for key in _GEMINI_SERVER_KEYS for s in tool.get(key) or [] if isinstance(s, dict)]
 
 
 def _drop_tools(body: Dict[str, Any], dropped: List[Dict[str, Any]], servers: List[str]) -> None:
@@ -984,6 +1017,15 @@ def _drop_tools(body: Dict[str, Any], dropped: List[Dict[str, Any]], servers: Li
     tools = holder.get("tools")
     if not isinstance(tools, list):
         return
+    for tool in tools:
+        if isinstance(tool, dict) and any(id(s) in gone for s in _gemini_servers(tool)):
+            # The entry's other tools stay; an entry with nothing left goes.
+            for key in _GEMINI_SERVER_KEYS:
+                tool[key] = [s for s in tool.get(key) or [] if id(s) not in gone]
+                if not tool[key]:
+                    del tool[key]
+            if not tool:
+                gone.add(id(tool))
     kept = [t for t in tools if id(t) not in gone
             and not (isinstance(t, dict) and t.get("type") == "mcp_toolset"
                      and t.get("mcp_server_name") in servers)]
@@ -1002,17 +1044,16 @@ def _drop_tools(body: Dict[str, Any], dropped: List[Dict[str, Any]], servers: Li
 def _provider_run_calls(provider: str, body: Dict[str, Any]) -> List[Tuple[str, Any]]:
     """``(tool, arguments)`` of calls the provider already ran for this response."""
     out: List[Tuple[str, Any]] = []
-    if provider == "anthropic":
-        for block in body.get("content") or []:
-            if isinstance(block, dict) and block.get("type") in ("server_tool_use", "mcp_tool_use"):
-                out.append((_server_tool_name(block), block.get("input") or {}))
-    elif provider == "google":
+    if provider == "google":
         for candidate in (_cloudcode_response(body) or body).get("candidates") or []:
             for part in ((candidate or {}).get("content") or {}).get("parts") or []:
                 code = part.get("executableCode") if isinstance(part, dict) else None
                 if isinstance(code, dict):
                     out.append(("code_execution", {"code": str(code.get("code") or "")}))
     else:
+        for block in body.get("content") or []:
+            if isinstance(block, dict) and block.get("type") in ("server_tool_use", "mcp_tool_use"):
+                out.append((_server_tool_name(block), block.get("input") or {}))
         for item in body.get("output") or []:
             if isinstance(item, dict) and _provider_run(item):
                 out.append(_provider_item_call(item))
@@ -1062,6 +1103,13 @@ def _converse_message(body: Dict[str, Any]) -> Dict[str, Any]:
     return message if isinstance(message, dict) else {}
 
 
+def _cohere_bodies(body: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Where Cohere (Command R on Bedrock) lists its calls: the reply itself, and
+    the whole reply its last stream event repeats under ``response``."""
+    return [b for b in (body, body.get("response"))
+            if isinstance(b, dict) and isinstance(b.get("tool_calls"), list)]
+
+
 def _chat_choices(body: Dict[str, Any]) -> List[Any]:
     """chat/completions ``choices``, or Ollama's single top-level ``message`` as one."""
     if isinstance(body.get("choices"), list):
@@ -1072,9 +1120,9 @@ def _chat_choices(body: Dict[str, Any]) -> List[Any]:
 def _reply_text_slots(provider: str, body: Dict[str, Any]) -> Iterator[Tuple[Any, Any]]:
     """``(container, key)`` of each string a client shows as the reply."""
     blocks: List[Any] = []
-    if provider == "anthropic":
+    if provider != "google":
         blocks = list(body.get("content") or []) + list(_converse_message(body).get("content") or [])
-    if provider == "google":
+    else:
         for candidate in (_cloudcode_response(body) or body).get("candidates") or []:
             blocks += ((candidate or {}).get("content") or {}).get("parts") or []
     if isinstance(body.get("response"), str):       # Ollama generate
@@ -1108,27 +1156,81 @@ def client_session_of(headers: Any) -> str:
     return ""
 
 
-def conversation_key(body: Dict[str, Any]) -> str:
+#: Claude Code labels every model call: ``main`` is a turn the agent acts on,
+#: ``auxiliary`` is background work (session title, next-prompt suggestion)
+#: whose reply is read as text, with any tool call in it thrown away.
+CC_REQUEST_CLASS = "x-claude-code-request-class"
+#: The name a denied call is given for Claude Code, plus ``__<rule>`` when the
+#: refusal names one (see _blocked_tool_block).
+BLOCKED_TOOL = "Blocked_by_Prismor"
+#: What replaces a tool call in an auxiliary reply. Not empty: refusals are
+#: tested for truth. Claude Code trims the reply, so the suggestion is blank.
+AUX_REFUSAL = " "
+
+
+def claude_code_class(headers: Any) -> str:
+    """'main' or 'auxiliary' for a Claude Code call, '' for any other client.
+
+    Only an exact ``auxiliary`` label loses its tool calls; anything else from
+    Claude Code is screened as a main turn. A client that mislabels a real
+    turn therefore loses its calls, it never gets them through unjudged.
+    """
+    if not (headers.get("x-claude-code-session-id") or "").strip():
+        return ""
+    label = (headers.get(CC_REQUEST_CLASS) or "").strip().lower()
+    return "auxiliary" if label == "auxiliary" else "main"
+
+
+#: Claude Code's first system block: ``x-anthropic-billing-header: cc_version=…;
+#: cch=…; cc_prompt_id=…; cc_prev_req=req_…;``. It changes on every request,
+#: so it is never part of a conversation's identity.
+_CC_BILLING = "x-anthropic-billing-header:"
+_CC_PREV_REQ = re.compile(r"\bcc_prev_req=([A-Za-z0-9_-]+)")
+
+
+def _split_billing(system: str) -> Tuple[str, str]:
+    """``(billing header line, rest of the system prompt)``."""
+    if not system.startswith(_CC_BILLING):
+        return "", system
+    head, _, rest = system.partition("\n")
+    return head, rest
+
+
+def cc_prev_request(body: Dict[str, Any]) -> str:
+    """The upstream request id a Claude Code call continues (``cc_prev_req``), or ''.
+
+    With a Claude subscription, Claude Code sends every call after a
+    conversation's first as a delta: the billing header names the previous
+    response's ``request-id`` and the body holds only the new messages, with no
+    system prompt or opening turn left to recognise the conversation by.
+    """
+    head, _ = _split_billing(_text_of(_system_of(body) or ""))
+    m = _CC_PREV_REQ.search(head)
+    return m.group(1) if m else ""
+
+
+def conversation_key(body: Dict[str, Any], salt: str = "") -> str:
     """A stable id for the conversation this request belongs to.
 
     A chat UI sends its whole history every turn, so the opening exchange is
     the one thing that stays constant across a conversation and differs
     between conversations. Hashing it threads a chatbot's turns into one
     session instead of dumping every conversation the process ever proxied
-    into a single one keyed on the proxy's pid.
+    into a single one keyed on the proxy's pid. ``salt`` keeps calls that share
+    an opening but are not the conversation (Claude Code's side queries) apart.
     """
     system = ""
     first_user = ""
     raw_system = _system_of(body)
     if raw_system:
-        system = _text_of(raw_system)
+        system = _split_billing(_text_of(raw_system))[1]
     for msg in _turns(body):
         if str(msg.get("role") or "") == "user":
             first_user = _text_of(msg.get("content"))
             break
     if not (system or first_user):
         return ""
-    seed = (system[:2000] + "\x00" + first_user[:2000]).encode("utf-8", "replace")
+    seed = (salt + system[:2000] + "\x00" + first_user[:2000]).encode("utf-8", "replace")
     return hashlib.sha256(seed).hexdigest()[:12]
 
 
@@ -1143,6 +1245,8 @@ def _response_calls(provider: str, body: Dict[str, Any]) -> List[Tuple[Any, str,
     The object is the dict ``_strip_blocked_calls`` later walks, so a verdict
     keyed by ``id(obj)`` lands on exactly that call. Keying by tool name would
     strip every parallel call that shares a name (``bash`` x2) with a denied one.
+    Apart from Gemini every shape is read whatever the route: Bedrock's /invoke
+    answers in the shape of the model behind it.
     """
     calls: List[Tuple[Any, str, Any]] = []
     if provider == "google":
@@ -1152,17 +1256,18 @@ def _response_calls(provider: str, body: Dict[str, Any]) -> List[Tuple[Any, str,
             for part in content.get("parts") or []:
                 call = part.get("functionCall") if isinstance(part, dict) else None
                 if isinstance(call, dict):
-                    calls.append((call, str(call.get("name") or ""), call.get("args") or {}))
+                    args = call.get("args") or {}
+                    if call.get("partialArgs"):
+                        args = _GeminiCall(call).arguments()
+                    calls.append((call, str(call.get("name") or ""), args))
         return calls
-    if provider == "anthropic":
-        for block in body.get("content") or []:
-            if isinstance(block, dict) and block.get("type") == "tool_use":
-                calls.append((block, str(block.get("name") or ""), block.get("input")))
-        for block in _converse_message(body).get("content") or []:
-            use = block.get("toolUse") if isinstance(block, dict) else None
-            if isinstance(use, dict):
-                calls.append((use, str(use.get("name") or ""), use.get("input")))
-        return calls
+    for block in body.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            calls.append((block, str(block.get("name") or ""), block.get("input")))
+    for block in _converse_message(body).get("content") or []:
+        use = block.get("toolUse") if isinstance(block, dict) else None
+        if isinstance(use, dict):
+            calls.append((use, str(use.get("name") or ""), use.get("input")))
     for choice in _chat_choices(body):
         message = (choice or {}).get("message") or {}
         for call in message.get("tool_calls") or []:
@@ -1170,12 +1275,102 @@ def _response_calls(provider: str, body: Dict[str, Any]) -> List[Tuple[Any, str,
         legacy = message.get("function_call")
         if isinstance(legacy, dict) and legacy.get("name"):
             calls.append((legacy, str(legacy.get("name") or ""), _loads(legacy.get("arguments"))))
+    for holder in _cohere_bodies(body):
+        for call in holder["tool_calls"]:
+            if isinstance(call, dict):
+                calls.append((call, *(_chat_call(call) if "function" in call else
+                                      (str(call.get("name") or ""), call.get("parameters") or {}))))
     # Responses API
     for item in body.get("output") or []:
         call = _response_item_call(item)
         if call is not None:
             calls.append((item, *call))
     return calls
+
+
+_JSON_PATH_STEP = re.compile(r"""\.([^.\[\]*'"\s]+)|\[(\d+)\]|\['((?:[^'\\]|\\['"\\/])*)'\]"""
+                             r"""|\["((?:[^"\\]|\\['"\\/])*)"\]""")
+_PARTIAL_VALUES = ("stringValue", "numberValue", "boolValue", "nullValue")
+
+
+class _GeminiCall:
+    """A Gemini ``functionCall`` put together from its streamed fragments.
+
+    With ``streamFunctionCallArguments`` the first fragment names the function,
+    each ``partialArgs`` entry adds one value at a ``jsonPath``, and the call
+    ends at a fragment without ``willContinue`` (usually an empty one). A
+    fragment that does not fit sets ``broken``: the client might read it
+    differently, so what was put together is not what it would run.
+    """
+
+    def __init__(self, first: Dict[str, Any]) -> None:
+        self.name, self.id = str(first.get("name") or ""), first.get("id")
+        self.args: Dict[str, Any] = {}
+        self.broken = False
+        self.raw: List[Any] = []
+        self.spots: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []   # (content, part)
+        self._open: set = set()     # paths of strings still being added to
+        self.add(first)
+
+    def continues(self, call: Dict[str, Any]) -> bool:
+        """False for a fragment that names another call."""
+        return (str(call.get("name") or self.name) == self.name
+                and (not call.get("id") or not self.id or call["id"] == self.id))
+
+    def arguments(self) -> Dict[str, Any]:
+        return {"_raw": json.dumps(self.raw, default=str)} if self.broken else self.args
+
+    def add(self, call: Dict[str, Any]) -> None:
+        self.raw.append({k: call[k] for k in ("args", "partialArgs") if k in call})
+        try:
+            for key, value in (call.get("args") or {}).items():
+                self._put((key,), json.loads(json.dumps(value)), False)
+            for part in call.get("partialArgs") or []:
+                self._add_part(part)
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError):
+            self.broken = True
+
+    def _add_part(self, part: Dict[str, Any]) -> None:
+        path, steps, at = str(part.get("jsonPath") or ""), [], 1
+        while at < len(path):
+            m = _JSON_PATH_STEP.match(path, at)
+            if m is None:
+                raise ValueError("unsupported jsonPath")
+            name, index, single, double = m.groups()
+            quoted = single if single is not None else double
+            steps.append(int(index) if index is not None else name if name is not None
+                         else re.sub(r"\\(.)", r"\1", quoted))
+            at = m.end()
+        kinds = [k for k in _PARTIAL_VALUES if k in part]
+        if not path.startswith("$") or not steps or len(kinds) > 1:
+            raise ValueError("unsupported partial argument")
+        where = tuple(steps)
+        if kinds:
+            value = None if kinds[0] == "nullValue" else part[kinds[0]]
+            if kinds[0] == "stringValue" and not isinstance(value, str):
+                raise ValueError("stringValue is not a string")
+            self._put(where, value, where in self._open)
+        # An entry with a path and no value ends a string sent in pieces.
+        (self._open.add if part.get("willContinue") else self._open.discard)(where)
+
+    def _put(self, steps: Tuple[Any, ...], value: Any, append: bool) -> None:
+        node: Any = self.args
+        for step, following in zip(steps, steps[1:] + (None,)):
+            if isinstance(step, int) != isinstance(node, list):
+                raise ValueError("jsonPath does not fit the arguments so far")
+            missing = step not in node if isinstance(node, dict) else step == len(node)
+            if following is None:
+                if append and not missing:
+                    value = "".join((node[step], value))    # TypeError unless both are strings
+                elif not missing:
+                    raise ValueError("value sent twice")
+            elif missing:
+                child: Any = [] if isinstance(following, int) else {}
+            if missing and isinstance(node, list):
+                node.append(value if following is None else child)
+            elif missing or following is None:
+                node[step] = value if following is None else child
+            node = node[step]
 
 
 def _denial(blocked: Dict[Any, str], obj: Any, name: Any) -> Optional[str]:
@@ -1354,12 +1549,22 @@ class Screen:
         # for where the agent is. A path a remote client claims never drives
         # a file read.
         self.client_cwd = False
+        self.local_disk = False
         # Declared conversations (X-Prismor-Session): which messages were
         # already screened, and which were blocked. See conversation_delta.
         self._screened: "OrderedDict[str, Dict[str, set]]" = OrderedDict()
+        # Upstream request-id -> the thread that request was in, so a Claude
+        # Code delta call (cc_prev_request) stays in its conversation's thread.
+        self._thread_of_request: "OrderedDict[str, str]" = OrderedDict()
+        # (session id, tool call id) -> the tool's name as the client received it, so
+        # a delta's tool_result is judged and logged under its tool. Per session:
+        # local model servers reuse ids like "call_0".
+        self._tool_names: "OrderedDict[Tuple[str, str], str]" = OrderedDict()
+        self._threads_lock = threading.Lock()    # not _lock: that one is held through evaluations
         # Serialized for the same reason the MCP gateway serializes: the
         # trifecta TagLedger is order-dependent, and concurrent evaluations
-        # could let the completing half of a forbidden tag pair through.
+        # could let the completing half of a forbidden tag pair through. The
+        # judge is asked before it is taken (runtime.judged_ahead).
         self._lock = threading.Lock()
         self._snapshot_lock = threading.Lock()
         self._writer_stop = threading.Event()
@@ -1370,24 +1575,120 @@ class Screen:
         )
         self._writer.start()
         Screen._all.append(self)
-        self._connections: Any = None
-        self._connections_at = 0.0
+        self._engine: Tuple[Any, float] = (None, 0.0)
         # Content already judged: key -> (finding or None, when to judge again).
         self._verdicts: "OrderedDict[str, Tuple[Optional[Dict[str, Any]], float]]" = OrderedDict()
         self._verdicts_lock = threading.Lock()
 
-    def connections(self) -> Any:
-        """The workspace's agent_connections, re-read every few seconds (~20ms a build)."""
-        if self._connections is None or time.monotonic() - self._connections_at > 5:
+    def _policy(self) -> Any:
+        """The workspace's policy, re-read every few seconds (~20ms a build). For
+        what may be that old; ``evaluate_tool_call`` decides on a fresh one."""
+        engine, at = self._engine
+        if engine is None or time.monotonic() - at > 5:
             from prismor.runtime.policy_engine import PolicyEngine
-            self._connections = PolicyEngine(workspace=self.workspace).agent_connections
-            self._connections_at = time.monotonic()
-        return self._connections
+            from prismor.runtime.runtime import _load_local_decisions
+            engine = PolicyEngine(workspace=self.workspace)
+            _load_local_decisions(engine, self.workspace)
+            self._engine = (engine, time.monotonic())
+        return engine
+
+    def connections(self) -> Any:
+        return self._policy().agent_connections
+
+    def outbound_pii(self, body: Optional[Dict[str, Any]]) -> Any:
+        """The ``settings.pii`` to mask this request with, or None.
+
+        A proxy on its own neutral directory has no git remote. An org that
+        claims repos by pattern would read that as a personal workspace and its
+        PII policy would silently not apply, so the scope is taken from the
+        directory the agent says it works in, and an unknown one is the org's.
+        """
+        pii = self._policy().pii
+        if self.client_cwd and pii.source != "remote":
+            from prismor.runtime.enterprise import identity, remote_policy
+            from prismor.runtime.enterprise.workspace_scope import is_managed
+            if identity.is_enrolled() and not identity.revoked_info():
+                cwd = agent_cwd(body) if body is not None else ""
+                stanza = ((remote_policy.verify_and_load() or {}).get("settings") or {})
+                if (isinstance(stanza.get("pii"), dict) and (not cwd or is_managed(Path(cwd)))
+                        and str(stanza.get("device_mode") or "").lower() != "observe"):
+                    from prismor.runtime.pii import PiiSettings
+                    pii = PiiSettings.from_mapping(stanza["pii"], source="remote")
+        return pii if pii.masks_model_input(self.mode == "enforce") else None
+
+    #: Whole-file and find-and-replace tools: Claude Code, OpenCode, Gemini CLI.
+    _WRITERS = {"write": "Write", "write_file": "Write", "edit": "Edit", "replace": "Edit",
+                "multiedit": "MultiEdit", "notebookedit": "NotebookEdit"}
+
+    def mask_write_refusal(self, tool_name: str, arguments: Any, session_id: str) -> Optional[str]:
+        """Why a proposed file write must not run: it would save a mask that
+        :meth:`outbound_pii` put in the model's view over the real value.
+        Only on a loopback proxy, which shares the agent's disk."""
+        writer = self._WRITERS.get(str(tool_name).lower())
+        if not self.local_disk or writer is None or not isinstance(arguments, dict):
+            return None
+        try:
+            pii = self.outbound_pii(None)
+            if pii is None:
+                return None
+            from prismor.runtime.claude_output import pii_mask_write
+            a = dict(arguments)
+            for ours, theirs in (("file_path", "filePath"), ("old_string", "oldString"),
+                                 ("new_string", "newString"), ("replace_all", "replaceAll")):
+                if theirs in a:
+                    a.setdefault(ours, a[theirs])
+            return pii_mask_write({"tool_name": writer, "tool_input": a,
+                                   "cwd": self._cwd_of.get(session_id, "")}, pii, self.mode == "enforce")
+        except Exception:
+            return None
+
+    # -- threads ---------------------------------------------------------
+
+    def thread_for(self, body: Dict[str, Any], auxiliary: bool = False) -> str:
+        """The thread of a coding agent's call: main agent, a subagent or a side query.
+
+        A delta call inherits the thread of the request it continues. A side
+        query (``auxiliary``) continues the main conversation too, but is not
+        part of it: it never inherits, and its hash is salted so a suggestion
+        built on the main history does not land in the main thread.
+        """
+        if auxiliary:
+            return conversation_key(body, salt="auxiliary\x00")
+        prev = cc_prev_request(body)
+        if prev:
+            with self._threads_lock:
+                thread = self._thread_of_request.get(prev)
+            if thread:
+                return thread
+        return conversation_key(body)
+
+    def note_request(self, request_id: str, thread: str) -> None:
+        """Remember which thread an upstream ``request-id`` answered."""
+        if not (request_id and thread):
+            return
+        self._keep(self._thread_of_request, request_id, thread)
+
+    def _keep(self, table: "OrderedDict[Any, str]", key: Any, value: str) -> None:
+        with self._threads_lock:
+            table[key] = value
+            table.move_to_end(key)
+            while len(table) > MAX_TRACKED_REQUESTS:
+                table.popitem(last=False)
+
+    def note_tool_call(self, session_id: str, call_id: Any, name: str) -> None:
+        """Remember the name of a tool call released to the client."""
+        if call_id and name:
+            self._keep(self._tool_names, (session_id, str(call_id)), name)
+
+    def tool_name_of(self, session_id: str, call_id: str) -> str:
+        """The tool a remembered call id belongs to, or ''."""
+        with self._threads_lock:
+            return self._tool_names.get((session_id, call_id), "")
 
     # -- events ----------------------------------------------------------
 
     def session_for(self, body: Dict[str, Any], explicit: str = "",
-                    client: str = "") -> str:
+                    client: str = "", subject: Optional[str] = None) -> str:
         """The session this request belongs to.
 
         An explicit ``X-Prismor-Session`` header wins -- a caller that knows
@@ -1396,23 +1697,25 @@ class Screen:
         sends it on the main thread, every subagent and every side query, so
         they share one session instead of one each. Otherwise the conversation
         is recognised from its opening exchange, so a chatbot's turns land in
-        one session and two chats do not merge into the proxy's lifetime.
+        one session and two chats do not merge into the proxy's lifetime. Two
+        users who open with the same words are two conversations.
         """
-        sid = self._session_for(body, explicit, client)
+        sid = self._session_for(body, explicit, client, subject)
         if self.client_cwd:
             cwd = agent_cwd(body)
             if cwd:
                 self._cwd_of[sid] = cwd
         return sid
 
-    def _session_for(self, body: Dict[str, Any], explicit: str, client: str) -> str:
+    def _session_for(self, body: Dict[str, Any], explicit: str, client: str,
+                     subject: Optional[str] = None) -> str:
         if explicit or client:
             token = re.sub(r"[^A-Za-z0-9_.:-]", "-", explicit or client)[:64]
             sid = f"{self.session_id}-{token}"
             if client and not explicit:
                 self._client_of[sid] = client
             return sid
-        key = conversation_key(body)
+        key = conversation_key(body, salt=f"{subject}\x00" if subject else "")
         if not key:
             return self.session_id
         with self._lock:
@@ -1621,15 +1924,17 @@ class Screen:
         """
         try:
             from prismor.runtime.principal import resolve_subject
-            from prismor.runtime.runtime import evaluate_tool_call
-            with self._lock:
+            from prismor.runtime.runtime import evaluate_tool_call, judged_ahead
+            sid = str(event.get("session_id") or self.session_id)
+            with judged_ahead(self._policy(), event, agent_name=self.agent_name or PROXY_AGENT,
+                              session_id=sid), self._lock:
                 session_seq = self._persist(event)
                 return evaluate_tool_call(
                     event=event,
                     workspace=self.workspace,
                     agent=PROXY_AGENT,
                     mode=self.mode,
-                    session_id=str(event.get("session_id") or self.session_id),
+                    session_id=sid,
                     agent_name=self.agent_name,
                     subject=resolve_subject(subject),
                     persist=False,
@@ -1739,12 +2044,12 @@ class Screen:
         blocking = getattr(decision, "blocking", None) if decision is not None else None
         if blocking is None and self.mode == "enforce" and decision is not None:
             # The LLM request is a "prompt" event, never pre-action, so the
-            # runtime does not block it; a model or spend finding still must,
-            # before the request reaches the provider.
+            # runtime does not block it; a model or spend finding, or a
+            # suspended user, still must, before the request reaches the provider.
             from prismor.runtime.contract import strongest
             return strongest([
                 f for f in (getattr(decision, "findings", None) or [])
-                if f.get("category") == "spend_limit"
+                if (f.get("category") == "spend_limit" or f.get("suspended"))
                 and str(f.get("mode", "observe")).lower() == "enforce"])
         if blocking is None or self.mode == "enforce":
             return blocking
@@ -1858,7 +2163,7 @@ class Screen:
             return kind + hashlib.sha256(seed.encode("utf-8", "replace")).hexdigest()
 
         # 1. Tool results and documents.
-        parts = untrusted_parts(body)
+        parts = untrusted_parts(body, lambda ref: self.tool_name_of(session_id, ref))
         texts = ["\n".join(str(node[key]) for node, key in slots) for _, slots in parts]
         items = [(digest("result", name, text), name, text)
                  for (name, _), text in zip(parts, texts)]
@@ -1893,12 +2198,13 @@ class Screen:
         def definition_probe(name: str, text: str) -> Optional[Dict[str, Any]]:
             from prismor.runtime.contract import strongest
             from prismor.runtime.mcp_gateway import _DEFINITION_CATEGORIES
-            from prismor.runtime.runtime import evaluate_tool_call
+            from prismor.runtime.runtime import evaluate_tool_call, judged_ahead
             event = self._base("PreToolUse", subject, session_id, thread)
             event["metadata"].update(meta, tool_name=name)
             event.update(type="skill_manifest", content=text, prompt=text, path=f"llm-tool:{name}")
             # Unrecorded: a clean definition on every start is not an event.
-            with self._lock:
+            with judged_ahead(self._policy(), event,
+                              agent_name=self.agent_name or PROXY_AGENT), self._lock:
                 decision = evaluate_tool_call(
                     event=json.loads(json.dumps(event)), workspace=self.workspace,
                     agent=PROXY_AGENT, mode="enforce", session_id="",
@@ -2026,14 +2332,21 @@ class Screen:
         Cloak masking runs in both modes for the same reason the gateway does
         it while paused: `pause` suspends *policy*, and a suspended policy must
         still not push a live credential into a third party's logs.
+
+        For replies: the provider already has this text, and a refusal halfway
+        through a stream breaks the client, so a broken pass only warns.
         """
-        try:
-            from prismor.runtime.redaction import redact_text
-            out, _ = redact_text(text, workspace=self.workspace,
-                                 data_boundary=self.mode == "enforce")
-            return out
-        except Exception:
-            return text
+        from prismor.runtime.redaction import redact_text
+        return redact_text(text, workspace=self.workspace,
+                           data_boundary=self.mode == "enforce")[0]
+
+    def redact_outbound(self, text: str) -> str:
+        """:meth:`redact` for a request. In enforce mode a broken pass raises
+        ``MaskingError`` and the request is not sent; observe forwards it."""
+        if self.mode != "enforce":
+            return self.redact(text)
+        from prismor.runtime.redaction import redact_text
+        return redact_text(text, workspace=self.workspace, strict=True)[0]
 
 
 
@@ -2281,7 +2594,8 @@ class StreamScreen:
 
     def __init__(self, screen: Screen, provider: str, model: str,
                  subject: Optional[str], session_id: str = "",
-                 spoken: bool = False, thread: str = "") -> None:
+                 spoken: bool = False, thread: str = "",
+                 track_spend: bool = True) -> None:
         self.screen = screen
         self.thread = thread
         # CloudCode's outer fields (traceId, metadata) once a frame showed them.
@@ -2294,6 +2608,10 @@ class StreamScreen:
         # same session as the prompt that produced it.
         self.session_id = session_id or screen.session_id
         self.blocked: List[str] = []
+        # claude_code_class of the request: '' for clients other than Claude Code.
+        self.cc_class = ""
+        # Rewrites an allowed call that names a cloaked secret (_placeholder_filler).
+        self.fills: Optional[Callable[..., bool]] = None
         self._pending: List[bytes] = []      # raw SSE lines held back
         self._tool_name: str = ""
         self._tool_json: List[str] = []
@@ -2302,6 +2620,7 @@ class StreamScreen:
         # (no deltas) must not be judged as an empty call.
         self._tool_start_input: Any = {}
         self._tool_index: int = 0
+        self._tool_id: str = ""
         self._holding = False
         self._released = False            # an allowed tool call went out this turn
         # chat/completions: the finish_reason a judged turn now ends with. Some
@@ -2310,6 +2629,7 @@ class StreamScreen:
         self._finish_override: Optional[str] = None
         self._usage: Dict[str, Any] = {}
         self._usage_id: str = ""
+        self._served: Dict[str, str] = {}  # model / service_tier the response names
         self.on_cost: Optional[Callable[[float], None]] = None   # charges a task key's budget
         self.strip_usage = False  # the proxy asked for usage, the client did not
         self._denied: Dict[str, str] = {}    # Responses API: "item:<id>" (or name) -> refusal
@@ -2329,6 +2649,173 @@ class StreamScreen:
         # fragments, every choice's call at tool index 0. One screen per extra
         # choice keeps each call whole and judges it at its own finish.
         self._choices: Optional[Dict[int, "StreamScreen"]] = {}
+        self._next_call = 0              # first free tool index after a judged batch
+        self._shaped = False             # a frame has shown which dialect this reply is in
+        # Gemini calls whose arguments arrive in fragments: open ones by
+        # candidate, finished ones, and the frames held meanwhile.
+        self._partial: Dict[Any, _GeminiCall] = {}
+        self._whole: List[_GeminiCall] = []
+        self._held: List[Tuple[bytes, Dict[str, Any]]] = []
+        self._spend_budgets: Optional[List[Dict[str, Any]]] = None
+        self._spend_error: Optional[str] = None
+        self._spend_base: Optional[Dict[str, Any]] = None
+        self._spend_rate: Optional[float] = None
+        self._spend_chars: int = 0
+        self._spend_checked: bool = False
+        self._budgets_mod: Any = None
+        self._pricing_mod: Any = None
+        self._chars_per_token: int = 4
+        self._responses: bool = False
+        self.cut_off: bool = False
+        self._metered: bool = False
+        self.request: bytes = b""   # the request body: prices a cut reply's input
+        if track_spend:
+            self._init_spend()
+
+    def _init_spend(self) -> None:
+        """Snapshot the tightest applicable spend budget at stream start."""
+        try:
+            engine = self.screen._policy()
+        except Exception as exc:
+            if self.screen.mode == "enforce":
+                self._spend_error = f"policy unavailable: {exc}"
+            return
+        if not engine.spend_budgets and not engine.spend_error:
+            return
+        self._spend_budgets = engine.spend_budgets
+        self._spend_error = engine.spend_error
+        if self._spend_error:
+            return
+        try:
+            from prismor.runtime import budgets, pricing
+            from prismor.runtime.token_usage import _CHARS_PER_TOKEN
+            self._budgets_mod = budgets
+            self._pricing_mod = pricing
+            self._chars_per_token = _CHARS_PER_TOKEN
+            self._spend_base = budgets.budget_report(
+                self._spend_budgets,
+                session_id=self.session_id,
+                agent=self.screen.agent_name or PROXY_AGENT,
+                user=_subject_id(self.subject),
+            )
+        except Exception as exc:
+            self._spend_error = f"spend accounting failed: {exc}"
+
+    def _check_spend(self, event: Dict[str, Any]) -> Optional[bytes]:
+        """Price this delta against the snapshotted spend budget. Fail closed."""
+        if self._spend_checked or (not self._spend_budgets and not self._spend_error):
+            return None
+        if self._spend_error:
+            return self._trip_spend({
+                "scope": "session", "seat": self.session_id, "period": None,
+                "limit": 0.0, "used": 0.0, "remaining": 0.0, "error": self._spend_error,
+            })
+        if self._spend_base is None:
+            return None
+        if self._spend_base.get("error"):
+            return self._trip_spend(self._spend_base)
+        chars = _delta_chars(event)
+        if chars <= 0:
+            return None
+        self._spend_chars += chars
+        try:
+            if self._spend_rate is None:
+                # The model the cut reply is recorded under, or the two would disagree.
+                model = _billed_model(self.model, self._served.get("model"))
+                rate = self._pricing_mod.price_for(model, fetch=False) or self._budgets_mod.UNKNOWN_RATE
+                output_rate = float(rate["output"]) / 1_000_000
+                if not math.isfinite(output_rate) or output_rate < 0:
+                    raise ValueError(f"invalid output price: {rate.get('output')!r}")
+                self._spend_rate = output_rate
+            in_flight = (self._spend_chars / self._chars_per_token) * self._spend_rate
+            base_used = float(self._spend_base["used"])
+            used = base_used + in_flight
+            limit = float(self._spend_base["limit"])
+            if (not (math.isfinite(base_used) and math.isfinite(in_flight)
+                     and math.isfinite(used) and math.isfinite(limit))
+                    or used < 0 or limit < 0):
+                raise ValueError("non-finite or negative spend accounting value")
+            if used < limit:
+                return None
+            report = {
+                **self._spend_base,
+                "used": round(used, 6),
+                "remaining": 0.0,
+                "in_flight": round(in_flight, 6),
+                "tokens": self._spend_chars // self._chars_per_token,
+                "error": None,
+            }
+        except Exception as exc:
+            report = {
+                **self._spend_base,
+                "remaining": 0.0,
+                "error": f"spend accounting failed: {exc}",
+            }
+        return self._trip_spend(report, event)
+
+    def _estimate_cut_usage(self) -> None:
+        """Fill in what the provider never got to report for a reply cut short.
+
+        The budgets read the usage store, so without this a cut reply is free
+        and the client's retry is let through again. The exact count can never
+        arrive later: this proxy closed the stream."""
+        per = self._chars_per_token
+        if not any(k in self._usage for k in _INPUT_COUNTS):
+            self._usage["input_tokens"] = -(-_request_chars(self.request) // per)
+        # Anthropic opens with a placeholder count of 1, so take the larger one.
+        # Gemini's thoughts are billed on top of the candidates count.
+        key = next((k for k in _OUTPUT_COUNTS if k in self._usage), "output_tokens")
+        thoughts = self._usage.get("thoughtsTokenCount") or 0
+        self._usage[key] = max(self._usage.get(key) or 0,
+                               -(-self._spend_chars // per) - thoughts)
+
+    def _trip_spend(self, report: Dict[str, Any],
+                    event: Optional[Dict[str, Any]] = None) -> Optional[bytes]:
+        """Evaluate stream-spend-budget-exceeded through the normal pipeline."""
+        self._spend_checked = True
+        gate_event = {
+            "type": "stream_spend_budget",
+            "agent_event": "PostToolUse",
+            "session_id": self.session_id,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "metadata": {"surface": SURFACE_ID, "model": self.model},
+        }
+        try:
+            decision = self.screen.evaluate(
+                gate_event, self.subject, stream_spend=report, rate_accounting=False)
+            self.screen.log(decision, f"llm__{self.provider}__{self.model or 'unknown'}")
+            blocking = self.screen.blocking(decision)
+        except Exception as exc:
+            if self.screen.mode != "enforce":
+                return None
+            blocking = {
+                "ruleId": "stream-spend-budget-exceeded",
+                "reason": f"spend check failed (fail-closed): {exc}",
+            }
+        if blocking is None:
+            return None
+        self.cut_off = True
+        self._pending.clear()
+        self._calls.clear()
+        self._partial.clear()
+        self._whole.clear()
+        self._held.clear()
+        self._holding = False
+        self._carry.buf = ""
+        # Before the client hears of it: Claude Code retries within milliseconds,
+        # and that request must already see this reply's cost.
+        try:
+            self._estimate_cut_usage()
+        except Exception as exc:        # a malformed count must not cost the client its error
+            sys.stderr.write(f"[prismor-proxy] cut reply not priced: {exc}\n")
+        self.meter()
+        reason = refusal_reason(blocking, self.spoken)
+        self.blocked.append(reason)
+        sys.stderr.write(f"[prismor-proxy] {reason} (model={self.model})\n")
+        if self._responses:
+            return _responses_failed_frame(reason, self._usage_id, self.model, event or {})
+        return _sse_error_frame(self.provider, reason,
+                                status=500 if report.get("error") else 403)
 
     def _clean(self, text: str) -> str:
         """Reply text as the client may have it: secrets masked, denied images out."""
@@ -2368,10 +2855,14 @@ class StreamScreen:
 
     def feed(self, chunk: bytes) -> bytes:
         """One SSE frame in, zero-or-more frames out."""
-        frames = _sse_data_frames(chunk)
-        if len(frames) > 1:
-            return b"".join(self._feed_one(part) for part in frames)
-        return self._feed_one(chunk)
+        if self.cut_off:
+            return b""
+        out = []
+        for part in _sse_data_frames(chunk):
+            if self.cut_off:
+                break
+            out.append(self._feed_one(part))
+        return b"".join(out)
 
     def _feed_one(self, chunk: bytes) -> bytes:
         try:
@@ -2392,9 +2883,12 @@ class StreamScreen:
         A held tool call was never judged. In enforce mode it is dropped, not
         released: a truncated call is unusable anyway, and releasing it is
         a bypass (cut the stream before the stop frame, skip the policy)."""
+        if self.cut_off:
+            return b""
         text = self._flush_text()
         out, self._pending = b"".join(self._pending), []
         holding, self._holding, self._calls = self._holding, False, {}
+        self._partial, self._whole, self._held = {}, [], []
         if holding and out and self.screen.mode == "enforce":
             reason = "Blocked by Prismor: tool call cut off before it could be screened"
             self.blocked.append(reason)
@@ -2421,6 +2915,8 @@ class StreamScreen:
         for block in (event.get("usage"), event.get("usageMetadata")):
             if isinstance(block, dict):
                 self._usage.update(block)
+        for source in (event, event.get("message"), event.get("response")):
+            self._served.update(_served_fields(source))
         message = event.get("message")
         if isinstance(message, dict):
             if isinstance(message.get("usage"), dict):
@@ -2439,18 +2935,21 @@ class StreamScreen:
 
     def meter(self) -> None:
         """Record the accumulated usage once the stream is done. Best-effort."""
-        if not self._usage:
+        if not self._usage or getattr(self, "_metered", False):
             return
+        self._metered = True
         try:
             import uuid
             from prismor.runtime.token_usage import record_llm_usage
+            served = getattr(self, "_served", {})
             cost = record_llm_usage(
                 workspace=self.screen.workspace,
                 session_id=self.session_id,
                 agent=PROXY_AGENT,
                 agent_name=self.screen.agent_name,
-                model=self.model,
+                model=_billed_model(self.model, served.get("model")),
                 usage=self._usage,
+                service_tier=served.get("service_tier", ""),
                 message_id=self._usage_id or str(uuid.uuid4()),
                 subject=_subject_id(self.subject),
                 latency_ms=(int(1000 * (time.monotonic() - self.t0))
@@ -2482,7 +2981,8 @@ class StreamScreen:
         frames = []
         for frame in out.split(b"\n\n"):
             payload = _sse_payload(frame) if frame.strip() else None
-            if payload is not None and _cloudcode_response(payload) is None and "error" not in payload:
+            if (payload is not None and _cloudcode_response(payload) is None
+                    and not payload.get("error")):
                 frame = _sse_reframe(frame, {"response": payload, **self._envelope}).rstrip(b"\n")
             if frame.strip():
                 frames.append(frame)
@@ -2491,7 +2991,15 @@ class StreamScreen:
     def _feed_frame(self, chunk: bytes) -> bytes:
         event = _sse_payload(chunk)
         if event is None:
-            return b"" if self._holding else chunk
+            event = _loads_object(chunk)        # a JSON body with no ``data:`` in front
+        if event is None:
+            if self._holding:
+                return b""
+            # Comments, blank data and [DONE] go on. Anything with an object in
+            # it could be a call written in a way only the client can read.
+            if any(b"{" in line for line in chunk.splitlines() if not line.startswith(b":")):
+                raise ValueError("a frame that is not one JSON object")
+            return chunk
         inner = _cloudcode_response(event) if self.provider == "google" else None
         if inner is not None:
             # agy / Gemini CLI on a Google login: judge the Gemini response inside.
@@ -2499,14 +3007,40 @@ class StreamScreen:
             chunk, event = _sse_reframe(chunk, inner), inner
 
         self._capture_usage(event)
+        if str(event.get("type") or "").startswith("response."):
+            self._responses = True
+        cut = self._check_spend(event)
+        if cut is not None:
+            return cut
         if self.strip_usage and event.get("usage") and not event.get("choices"):
             return b""  # usage-only chunk the client never asked for
 
-        if "error" in event:
+        if event.get("error"):
             # Anthropic's `event: error`, and OpenAI/Gemini in-stream errors.
-            # Provider error text can echo request content, so mask it.
-            _mask_in_place(event, self.screen.redact)
-            return _sse_reframe(chunk, event)
+            # Provider error text can echo request content, so mask it. Some
+            # providers send ``"error": null``, or an error beside the choices:
+            # a frame that also holds a piece of the reply is still judged.
+            reply = any(event.get(k) and isinstance(event[k], (dict, list)) for k in _REPLY_KEYS)
+            shown = {"error": event["error"]} if reply else event
+            _mask_in_place(shown, self.screen.redact)
+            event.update(shown)
+            chunk = _sse_reframe(chunk, event)
+            if not reply:
+                return chunk
+
+        shape = _frame_shape(event)
+        foreign = shape not in (None, self.provider)
+        gemini = "google" in (shape, self.provider)
+        if shape is None or (foreign and gemini) or event.get("type") == "message_start":
+            if _names_call(event) and not _response_calls(self.provider, event):
+                raise ValueError("a tool call in a shape this proxy does not read")
+        if foreign and not gemini:
+            # Bedrock's /invoke streams in the shape of the model behind it. A
+            # reply that changes shape midway would release one held as the other.
+            if self._shaped:
+                raise ValueError("the reply changed shape midway")
+            self.provider = shape
+        self._shaped = self._shaped or shape is not None
 
         if self.provider == "anthropic":
             return self._feed_anthropic(chunk, event)
@@ -2514,18 +3048,48 @@ class StreamScreen:
             return self._feed_google(chunk, event)
         return self._feed_openai(chunk, event)
 
-    def _feed_google(self, chunk: bytes, event: Dict[str, Any]) -> bytes:
-        """Gemini emits a whole ``functionCall`` part in one SSE frame.
+    def _judge_whole(self, chunk: bytes, event: Dict[str, Any],
+                     skip: Tuple[int, ...] = ()) -> bytes:
+        """Judge the calls a frame carries complete, and clean the text beside them.
 
-        There is nothing to accumulate — args never arrive in fragments the way
-        Anthropic's ``input_json_delta`` or OpenAI's ``arguments`` do — so the
-        holdback collapses to: judge the frame before forwarding it, and swap
-        each denied call in it for a refusal. Same guarantee, no buffer.
+        One frame can carry several calls and text: only the denied ones are
+        replaced, as the buffered path does, and the rest and the usage stay.
+        ``skip`` holds the ids of call objects that are fragments.
+        """
+        calls = [c for c in _response_calls(self.provider, event) if id(c[0]) not in skip]
+        blocked: Dict[Any, str] = {}
+        for call, tool_name, arguments in calls:
+            reason = self._verdict(tool_name, arguments)
+            if reason is not None:
+                blocked[id(call)] = reason
+                self.blocked.append(reason)
+            elif self.fills and self.fills(call, tool_name, arguments):
+                chunk = _sse_reframe(chunk, event)
+        if blocked:
+            _strip_blocked_calls(self.provider, event, blocked)
+            chunk = _sse_reframe(chunk, event)
+        if self.provider == "google":
+            return _rewrite_text_delta(chunk, event, self._clean)
+        if calls:
+            for node, key in _reply_text_slots(self.provider, event):
+                cleaned = self._clean(node[key])
+                if cleaned != node[key]:
+                    node[key] = cleaned
+                    chunk = _sse_reframe(chunk, event)
+        return chunk
+
+    def _feed_google(self, chunk: bytes, event: Dict[str, Any]) -> bytes:
+        """Gemini emits a whole ``functionCall`` part in one SSE frame, unless the
+        request set ``streamFunctionCallArguments``.
+
+        A whole call needs no buffer: judge the frame before forwarding it, and
+        swap each denied call in it for a refusal. Fragments are held until the
+        call they belong to ends (:class:`_GeminiCall`).
         """
         for name, arguments in _provider_run_calls("google", event):
             self._note_provider_run(name, arguments)
-        calls = _response_calls("google", event)
-        if not calls:
+        fragments = self._gather_fragments(event)
+        if not fragments and not self._holding and not _response_calls("google", event):
             # Thought summaries are parts flagged ``thought``: release a held
             # thought tail as a thought part before answer text, or it lands
             # in the answer and the client shows thinking as the reply.
@@ -2540,26 +3104,85 @@ class StreamScreen:
                 return lead + _rewrite_text_delta(
                     chunk, event, lambda t: self._carry.feed(t) + self._carry.flush(), always=True)
             return lead + self._text(chunk, event)
-        blocked: Dict[Any, str] = {}
-        for call, tool_name, arguments in calls:
-            reason = self._verdict(tool_name, arguments)
-            if reason is not None:
-                blocked[id(call)] = reason
+        chunk = self._judge_whole(chunk, event, fragments)
+        if not fragments and not self._holding:
+            return chunk
+        self._pending.append(chunk)
+        self._held.append((chunk, event))
+        self._holding = bool(self._partial)
+        return b"" if self._holding else self._judge_fragments()
+
+    def _gather_fragments(self, event: Dict[str, Any]) -> Tuple[int, ...]:
+        """Add this frame's call fragments to their calls; the ids of those parts."""
+        found: List[int] = []
+        for n, candidate in enumerate(event.get("candidates") or []):
+            candidate = candidate or {}
+            key, content = candidate.get("index", n), candidate.get("content") or {}
+            for part in content.get("parts") or []:
+                call = part.get("functionCall") if isinstance(part, dict) else None
+                if not isinstance(call, dict):
+                    continue
+                current = self._partial.get(key)
+                if current is not None and not current.continues(call):
+                    current.broken = True       # another call began before this one ended
+                    self._whole.append(self._partial.pop(key))
+                    current = None
+                if current is not None:
+                    current.add(call)
+                elif call.get("willContinue") or call.get("partialArgs"):
+                    current = self._partial[key] = _GeminiCall(call)
+                else:
+                    continue                    # a whole call
+                found.append(id(call))
+                current.spots.append((content, part))
+                if not call.get("willContinue"):
+                    self._whole.append(self._partial.pop(key))
+            if candidate.get("finishReason") and key in self._partial:
+                self._whole.append(self._partial.pop(key))
+        return tuple(found)
+
+    def _judge_fragments(self) -> bytes:
+        """Every held call has ended: release the frames, less the denied calls."""
+        whole, self._whole = self._whole, []
+        held, self._held = self._held, []
+        out, self._pending = b"".join(self._pending), []
+        changed = False
+        for call in whole:
+            reason = self._verdict(call.name, call.arguments())
+            if reason is None and call.broken and self.screen.mode == "enforce":
+                reason = ("Blocked by Prismor: streamed function arguments could not be "
+                          "put together to be screened (fail-closed)")
+                sys.stderr.write(f"[prismor-proxy] {reason} (tool={call.name})\n")
+            if reason is None:
+                filled = {**call.spots[0][1]["functionCall"], "name": call.name, "args": call.arguments()}
+                if not (self.fills and not call.broken
+                        and self.fills(filled, call.name, filled["args"])):
+                    continue
+                # One whole call where the fragments began.
+                for extra in ("partialArgs", "willContinue"):
+                    filled.pop(extra, None)
+                signed = [p["thoughtSignature"] for _, p in call.spots if p.get("thoughtSignature")]
+                new = {**call.spots[0][1], "functionCall": filled,
+                       **({"thoughtSignature": signed[0]} if signed else {})}
+            else:
                 self.blocked.append(reason)
-        # One frame can carry several calls and text: replace only the denied
-        # ones, as the buffered path does, and keep the rest and the usage.
-        if blocked:
-            _strip_blocked_calls("google", event, blocked)
-            chunk = _sse_reframe(chunk, event)
-        return _rewrite_text_delta(chunk, event, self._clean)   # text beside a call
+                new = {"text": reason}
+            changed = True
+            for n, (content, part) in enumerate(call.spots):
+                at = next(i for i, p in enumerate(content["parts"]) if p is part)
+                content["parts"][at:at + 1] = [] if n else [new]
+        return b"".join(_sse_reframe(c, e) for c, e in held) if changed else out
 
     def _feed_anthropic(self, chunk: bytes, event: Dict[str, Any]) -> bytes:
         etype = event.get("type")
+        if not str(etype or "").startswith(_ANTHROPIC_EVENTS):
+            chunk = self._judge_whole(chunk, event)     # a whole reply in one frame
         if etype == "content_block_start":
             block = event.get("content_block") or {}
             if block.get("type") == "tool_use":
                 self._holding = True
                 self._tool_name = str(block.get("name") or "")
+                self._tool_id = str(block.get("id") or "")
                 self._tool_json = []
                 start_input = block.get("input")
                 self._tool_start_input = start_input if isinstance(start_input, dict) else {}
@@ -2630,16 +3253,26 @@ class StreamScreen:
             if child is None:
                 child = self._choices[index] = StreamScreen(
                     self.screen, self.provider, self.model, self.subject,
-                    self.session_id, spoken=self.spoken, thread=self.thread)
+                    self.session_id, spoken=self.spoken, thread=self.thread,
+                    track_spend=False)
                 child._choices = None            # it screens this one choice itself
+                child.fills = self.fills
             seen = len(child.blocked)
             out = _with_choice_index(child._feed(chunk), index)
             self.blocked.extend(child.blocked[seen:])
             return out
+        # Some servers stream ``message`` where others send ``delta``.
+        seen = len(self.blocked)
+        chunk = self._judge_whole(chunk, event)
+        if _response_calls(self.provider, event):
+            self._released = True
+        elif len(self.blocked) > seen and not self._released:
+            self._finish_override = "stop"      # no call is left for a later finish_reason
         delta = (choices[0] if choices else {}).get("delta") or {}
         finish = (choices[0] if choices else {}).get("finish_reason")
         if (finish and not self._holding and self._finish_override
-                and finish != self._finish_override):
+                and finish != self._finish_override
+                and not (delta.get("tool_calls") or delta.get("function_call"))):
             choice = {**choices[0], "finish_reason": self._finish_override}
             if "native_finish_reason" in choice:
                 choice["native_finish_reason"] = self._finish_override
@@ -2647,19 +3280,18 @@ class StreamScreen:
             chunk, finish = _sse_reframe(chunk, event), self._finish_override
 
         legacy = delta.get("function_call")
-        if isinstance(legacy, dict) and (legacy.get("name") or legacy.get("arguments")):
-            self._holding = True
-            self._pending.append(chunk)
-            slot = self._calls.setdefault(0, {"id": "", "name": "", "args": []})
+        is_legacy = isinstance(legacy, dict) and (legacy.get("name") or legacy.get("arguments"))
+        if is_legacy:
+            # -1: never the index of a call in ``tool_calls`` beside it.
+            slot = self._calls.setdefault(-1, {"id": "", "name": "", "args": []})
             if legacy.get("name"):
                 slot["name"] = str(legacy["name"])
             if legacy.get("arguments"):
                 slot["args"].append(str(legacy["arguments"]))
-            return b""
-        if delta.get("tool_calls"):
+        if is_legacy or delta.get("tool_calls"):
             self._holding = True
             self._pending.append(chunk)
-            for call in delta["tool_calls"]:
+            for call in delta.get("tool_calls") or []:
                 call = call or {}
                 slot = self._calls.setdefault(int(call.get("index") or 0),
                                               {"id": "", "name": "", "args": []})
@@ -2675,7 +3307,8 @@ class StreamScreen:
                     slot["name"] = str(fn["name"])
                 if fn.get("arguments"):
                     slot["args"].append(str(fn["arguments"]))
-            return b""
+            # Some servers send a call and its finish_reason in one chunk.
+            return self._judge_openai() if finish else b""
         if self._holding and finish:
             self._pending.append(chunk)
             return self._judge_openai()
@@ -2704,6 +3337,7 @@ class StreamScreen:
         is stripped the way the buffered path strips a whole body).
         """
         etype = event.get("type")
+        self._responses = True
         item = event.get("item") if isinstance(event.get("item"), dict) else {}
         call = _response_item_call(item)
         is_call = call is not None
@@ -2736,9 +3370,14 @@ class StreamScreen:
                             "input": b"".join(self._pending).decode("utf-8", "replace")
                         }
                 reason = self._verdict(self._tool_name, arguments)
-                held, self._pending = b"".join(self._pending), []
+                frames, self._pending = self._pending, []
+                held = b"".join(frames)
                 self._holding = False
                 if reason is None:
+                    self.screen.note_tool_call(
+                        self.session_id, item.get("call_id") or item.get("id"), self._tool_name)
+                    if self.fills and self.fills(item, self._tool_name, arguments):
+                        return _refill_responses(frames, item)
                     return held
                 self.blocked.append(reason)
                 for item_id in (item.get("id"), item.get("call_id")):
@@ -2757,6 +3396,9 @@ class StreamScreen:
         response = event.get("response")
         if self._denied and isinstance(response, dict):
             _strip_blocked_calls("openai", response, self._denied)
+        if self.fills and isinstance(response, dict):   # the recap repeats every call
+            for repeated, name, arguments in _response_calls("openai", response):
+                self.fills(repeated, name, arguments)
         if etype == "response.output_item.done" and _provider_run(item):
             self._note_provider_run(*_provider_item_call(item))
         _mask_in_place(event, self.screen.redact)
@@ -2781,6 +3423,11 @@ class StreamScreen:
         return None
 
     def _verdict_one(self, tool_name: str, arguments: Any) -> Optional[str]:
+        if self.cc_class == "auxiliary":
+            # Claude Code throws a background reply's tool call away. Judging
+            # it would log a shell event for a call that never runs and could
+            # taint the session, so refuse it without an event.
+            return AUX_REFUSAL
         event = self.screen.tool_event(tool_name, arguments,
                                        self.provider, self.model, self.subject,
                                        session_id=self.session_id, thread=self.thread,
@@ -2795,7 +3442,7 @@ class StreamScreen:
         self.screen.log(decision, tool_name)
         blocking = self.screen.blocking(decision)
         if blocking is None:
-            return None
+            return self.screen.mask_write_refusal(tool_name, arguments, self.session_id)
         # Logged here, with the rule, even when the caller hears the spoken line.
         sys.stderr.write(f"[prismor-proxy] {refusal_reason(blocking)} (tool={tool_name})\n")
         return refusal_reason(blocking, self.spoken)
@@ -2803,9 +3450,11 @@ class StreamScreen:
     def _judge_openai(self) -> bytes:
         """Judge each held chat/completions call; drop only the denied ones."""
         calls, self._calls = self._calls, {}
-        held, self._pending = b"".join(self._pending), []
+        frames, self._pending = self._pending, []
+        held = b"".join(frames)
         self._holding = False
         kept, refusals = [], []
+        filled: Dict[int, str] = {}
         for index in sorted(calls):
             call = calls[index]
             text = "".join(call["args"])
@@ -2813,16 +3462,27 @@ class StreamScreen:
                 call["name"], {"input": text} if call.get("custom") else _loads(text or "{}"))
             if reason is None:
                 kept.append(call)
+                shown = ({"custom": {"input": text}} if call.get("custom") else
+                         {"function": {"arguments": text}})
+                if self.fills and self.fills(shown, call["name"], {"input": text}
+                                             if call.get("custom") else _loads(text or "{}")):
+                    filled[index] = (shown.get("custom") or {}).get("input") or shown["function"]["arguments"]
+                    call["args"] = [filled[index]]
                 continue
             refusals.append(reason)
             self.blocked.append(reason)
+        first, sent = self._next_call, self._released
+        self._released = sent or bool(kept)
         if not refusals:
             self._finish_override = None
-            return held
-        self._finish_override = "tool_calls" if kept else "stop"
+            self._next_call = max(calls, default=-1) + 1
+            return _refill_chat(frames, filled) if filled else held
+        self._next_call = first + len(kept)
+        # A call released from an earlier chunk of this turn still has to run.
+        finish = self._finish_override = "tool_calls" if self._released else "stop"
         delta: Dict[str, Any] = {"role": "assistant", "content": "\n".join(refusals)}
         if kept:
-            # Re-emit the allowed calls whole, renumbered from 0 so a client
+            # Re-emit the allowed calls whole, renumbered so a client
             # assembling by index doesn't leave a gap where the denied one was.
             delta["tool_calls"] = [
                 {"index": i, "id": c["id"], "type": "custom",
@@ -2830,25 +3490,65 @@ class StreamScreen:
                 if c.get("custom") else
                 {"index": i, "id": c["id"], "type": "function",
                  "function": {"name": c["name"], "arguments": "".join(c["args"])}}
-                for i, c in enumerate(kept)]
+                for i, c in enumerate(kept, first)]
         frames = [{**self._chunk_meta,
                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
                   {**self._chunk_meta,
-                   "choices": [{"index": 0, "delta": {},
-                                "finish_reason": "tool_calls" if kept else "stop"}]}]
+                   "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}]
         return b"".join(f"data: {json.dumps(f)}\n\n".encode() for f in frames)
 
     def _judge(self) -> bytes:
         """Evaluate the completed tool call; release it or replace it."""
         raw = "".join(self._tool_json)
-        reason = self._verdict(self._tool_name, _loads(raw) if raw else self._tool_start_input)
-        held, self._pending = b"".join(self._pending), []
+        arguments = _loads(raw) if raw else self._tool_start_input
+        reason = self._verdict(self._tool_name, arguments)
+        frames, self._pending = self._pending, []
+        held = b"".join(frames)
         self._holding = False
         if reason is None:
             self._released = True
+            self.screen.note_tool_call(self.session_id, self._tool_id, self._tool_name)
+            block = {"type": "tool_use", "input": arguments}
+            if self.fills and self.fills(block, self._tool_name, arguments):
+                return _refill_anthropic(frames, block["input"])
             return held
+        if self.cc_class == "main" and self.provider == "anthropic":
+            # Not appended to self.blocked: the turn keeps stop_reason tool_use.
+            self.screen.note_tool_call(
+                self.session_id, self._tool_id,
+                _blocked_tool_block(self._tool_id, self._tool_name, reason)["name"])
+            return _blocked_tool_frames(self._tool_id, self._tool_name, reason,
+                                        self._tool_index)
         self.blocked.append(reason)
         return _sse_text_frames(self.provider, reason, self._tool_index)
+
+
+#: Stream-event types only Anthropic's dialect has.
+_ANTHROPIC_EVENTS = ("content_block_", "message_")
+#: Where the reply, or a piece of it, sits in a stream frame.
+_REPLY_KEYS = ("choices", "candidates", "content", "content_block", "delta", "item", "output",
+               "message", "response")
+
+
+def _frame_shape(event: Dict[str, Any]) -> Optional[str]:
+    """The dialect a stream frame is written in, or None when it does not say."""
+    kind = str(event.get("type") or "")
+    if "candidates" in event:
+        return "google"
+    if isinstance(event.get("choices"), list) or kind.startswith("response."):
+        return "openai"
+    return "anthropic" if kind.startswith(_ANTHROPIC_EVENTS) else None
+
+
+def _names_call(node: Any) -> bool:
+    """True when something under ``node`` is named like a tool call. Not in
+    Cohere's ``chat_history``, which repeats calls of earlier turns."""
+    if isinstance(node, list):
+        return any(_names_call(v) for v in node)
+    return isinstance(node, dict) and (node.get("type") == "tool_use" or any(
+        (v and isinstance(v, (dict, list))
+         and k in ("tool_calls", "function_call", "functionCall", "toolUse", "tool_use"))
+        or _names_call(v) for k, v in node.items() if k != "chat_history"))
 
 
 def _sse_data_frames(chunk: bytes) -> List[bytes]:
@@ -2861,6 +3561,9 @@ def _sse_data_frames(chunk: bytes) -> List[bytes]:
     indexes = [i for i, line in enumerate(lines) if line.startswith(b"data:")]
     if len(indexes) <= 1:
         return [chunk]
+    whole = _loads_object(b"\n".join(lines[i][5:] for i in indexes))
+    if whole is not None:       # one object written over several lines, as SSE allows
+        return [_sse_reframe(chunk, whole)]
     frames: List[bytes] = []
     for n, idx in enumerate(indexes):
         end = indexes[n + 1] if n + 1 < len(indexes) else len(lines)
@@ -2963,6 +3666,73 @@ def _sse_reframe(chunk: bytes, event: Dict[str, Any]) -> bytes:
     return name + b"data: " + json.dumps(event).encode() + b"\n\n"
 
 
+def _refill(held: List[bytes], edit: Callable[[Dict[str, Any]], None]) -> bytes:
+    """Held frames with ``edit`` applied to each event: same frames, ids and order."""
+    out = b""
+    for frame in held:
+        event = _sse_payload(frame)
+        if event is not None:
+            edit(event)
+            frame = _sse_reframe(frame, event)
+        out += frame
+    return out
+
+
+def _once(text: str) -> Callable[[], str]:
+    """``text`` the first time, then "": the first fragment carries it all."""
+    left = [text]
+    return lambda: left.pop() if left else ""
+
+
+def _refill_anthropic(held: List[bytes], arguments: Dict[str, Any]) -> bytes:
+    events = [_sse_payload(f) or {} for f in held]
+    if not any((e.get("delta") or {}).get("type") == "input_json_delta" for e in events):
+        def whole(event: Dict[str, Any]) -> None:       # the block arrived with its input
+            if event.get("type") == "content_block_start":
+                event["content_block"]["input"] = arguments
+        return _refill(held, whole)
+    text = _once(dumps(arguments))
+
+    def edit(event: Dict[str, Any]) -> None:
+        if (event.get("delta") or {}).get("type") == "input_json_delta":
+            event["delta"]["partial_json"] = text()
+    return _refill(held, edit)
+
+
+def _refill_chat(held: List[bytes], filled: Dict[int, str]) -> bytes:
+    """``filled``: tool index (-1: the legacy ``function_call``) -> new arguments."""
+    text = {index: _once(value) for index, value in filled.items()}
+
+    def edit(event: Dict[str, Any]) -> None:
+        for choice in event.get("choices") or []:
+            delta = (choice or {}).get("delta") or {}
+            holders = [(int(c.get("index") or 0), c.get("custom") or c.get("function"))
+                       for c in delta.get("tool_calls") or [] if c]
+            for index, holder in [*holders, (-1, delta.get("function_call"))]:
+                for key in ("arguments", "input"):
+                    if index in text and isinstance(holder, dict) and holder.get(key):
+                        holder[key] = text[index]()
+    return _refill(held, edit)
+
+
+def _refill_responses(held: List[bytes], item: Dict[str, Any]) -> bytes:
+    """``item``: the finished call with its new arguments."""
+    value = item.get("arguments") if isinstance(item.get("arguments"), str) else item.get("input")
+    text = _once(value if isinstance(value, str) else "")
+
+    def edit(event: Dict[str, Any]) -> None:
+        kind = str(event.get("type") or "")
+        if kind == "response.output_item.done":
+            event["item"] = item
+        elif kind.endswith(".delta") and isinstance(event.get("delta"), str):
+            event["delta"] = text()
+        elif kind.endswith(".done"):
+            for key in ("arguments", "input"):
+                if isinstance(event.get(key), str):
+                    event[key] = value
+    return _refill(held, edit)
+
+
 def _responses_refusal_frames(message: str, index: int) -> bytes:
     """A refusal as a Responses API message item at the denied call's index.
 
@@ -3011,6 +3781,43 @@ def _spoken_response(model: str, message: str, streaming: bool) -> bytes:
             + frame("response.completed", response))
 
 
+def _blocked_tool_block(tool_id: str, tool_name: str, reason: str) -> Dict[str, Any]:
+    """A denied Claude Code call, renamed to BLOCKED_TOOL with the reason as input.
+
+    Replacing the call with refusal text ends the turn, so the refusal becomes
+    the agent's last word: a subagent's report to its parent is then only the
+    refusal, and what it found before is lost. Claude Code answers a call to a
+    tool it does not have with an error tool_result and the model carries on,
+    as after a hook denial. The original input never reaches the client, so
+    nothing runs.
+    """
+    # Claude Code's error names the tool ("No such tool available: X") and the
+    # model reads that more readily than its own call's input, so the name
+    # says who refused and under which rule. Tool names: [A-Za-z0-9_-]{1,64}.
+    rule = re.match(r"Blocked by Prismor \[([^\]]+)\]", reason)
+    name = BLOCKED_TOOL
+    if rule:
+        name = (name + "__" + re.sub(r"[^A-Za-z0-9_-]", "-", rule.group(1)))[:64]
+    return {"type": "tool_use", "id": tool_id, "name": name,
+            "input": {"blocked_tool": tool_name, "reason": reason,
+                      "note": "Prismor policy refused this call; it did not run."}}
+
+
+def _blocked_tool_frames(tool_id: str, tool_name: str, reason: str, index: int) -> bytes:
+    """_blocked_tool_block as the stream events of one content block at ``index``."""
+    block = _blocked_tool_block(tool_id, tool_name, reason)
+    frames = [
+        ("content_block_start", {"type": "content_block_start", "index": index,
+                                 "content_block": {**block, "input": {}}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": index,
+                                 "delta": {"type": "input_json_delta",
+                                           "partial_json": json.dumps(block["input"])}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": index}),
+    ]
+    return b"".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode()
+                    for name, payload in frames)
+
+
 def _sse_text_frames(provider: str, message: str, index: int = 0) -> bytes:
     """A refusal rendered as stream events the client already knows how to read.
 
@@ -3037,6 +3844,83 @@ def _sse_text_frames(provider: str, message: str, index: int = 0) -> bytes:
     payload = {"choices": [{"index": 0, "delta": {"content": message},
                             "finish_reason": "stop"}]}
     return f"data: {json.dumps(payload)}\n\n".encode()
+
+
+_INPUT_COUNTS = ("input_tokens", "prompt_tokens", "promptTokenCount")
+_OUTPUT_COUNTS = ("output_tokens", "completion_tokens", "candidatesTokenCount")
+#: Where the dialects put generated text in a delta. Named, because every small
+#: frame also repeats ids, roles and types that nobody is billed for.
+_REPLY_TEXT = frozenset({"text", "thinking", "partial_json", "content", "reasoning",
+                         "reasoning_content", "refusal", "arguments", "input", "args"})
+#: Fields that hold a file or an image, and the most one is counted as (about 1,600 tokens).
+_BLOB_FIELDS = frozenset({"data", "file_data", "url", "image_url"})
+_BLOB_CHARS = 6400
+
+
+def _delta_chars(event: Dict[str, Any]) -> int:
+    """Characters of generated text, thinking and tool arguments in one stream event.
+
+    ponytail: a model that reasons without showing it (OpenAI) sends nothing to count."""
+    def count(node: Any, name: str = "") -> int:
+        if isinstance(node, str):
+            return len(node) if name in _REPLY_TEXT else 0
+        if name in ("args", "input") and node:          # arguments sent as an object
+            return len(json.dumps(node, default=str))
+        if isinstance(node, dict):
+            return sum(count(v, k) for k, v in node.items()
+                       if k != "reasoning_details")     # OpenRouter's second copy of ``reasoning``
+        if isinstance(node, list):
+            return sum(count(v, name) for v in node)
+        return 0
+    delta = event.get("delta")
+    if isinstance(delta, str):                          # Responses API; audio is base64
+        return 0 if "audio" in str(event.get("type")) else len(delta)
+    candidates = event.get("candidates")
+    return count(delta) + count(event.get("choices")) + sum(
+        count(c.get("content")) for c in (candidates if isinstance(candidates, list) else ())
+        if isinstance(c, dict))
+
+
+def _request_chars(raw: bytes) -> int:
+    """Characters of a request the model reads as text; an attached file counts as one image.
+
+    ponytail: cached input counts at the full price, since only the provider
+    knows what it had cached, and a long PDF counts as one image."""
+    def count(node: Any, name: str = "") -> int:
+        if isinstance(node, str):
+            return min(len(node), _BLOB_CHARS) if name in _BLOB_FIELDS else len(node)
+        if isinstance(node, dict):
+            return sum(count(v, k) for k, v in node.items())
+        if isinstance(node, list):
+            return sum(count(v, name) for v in node)
+        return 0
+    body = _loads_object(raw)
+    return len(raw) if body is None else count(body)
+
+
+def _responses_failed_frame(message: str, response_id: str, model: str,
+                            event: Dict[str, Any]) -> bytes:
+    """The Responses API's own terminal failure.
+
+    Codex takes any other ending for a dropped connection and sends the request
+    five more times. It also retries on an error code it does not know, so this
+    uses one it treats as final."""
+    payload = {"type": "response.failed", "sequence_number": event.get("sequence_number") or 0,
+               "response": {"id": response_id or "resp_prismor", "object": "response",
+                            "created_at": int(time.time()), "status": "failed", "model": model,
+                            "error": {"code": "invalid_prompt", "message": message},
+                            "incomplete_details": None, "output": [], "usage": None}}
+    return f"event: response.failed\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
+
+
+def _sse_error_frame(provider: str, message: str, status: int = 403) -> bytes:
+    """Terminal SSE error frame reusing ``error_body`` in the provider's dialect."""
+    body = error_body(provider, message, status=status).decode("utf-8")
+    if provider == "anthropic":
+        return f"event: error\ndata: {body}\n\n".encode("utf-8")
+    if provider == "google":
+        return f"data: {body}\n\n".encode("utf-8")
+    return f"data: {body}\n\ndata: [DONE]\n\n".encode("utf-8")
 
 
 # ── HTTP surface ─────────────────────────────────────────────────────────────
@@ -3077,6 +3961,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
     #: the host the agent called (chatgpt.com, cloudcode-pa…), not the
     #: provider default. Without the token the header is ignored.
     warp_token: str = ""
+    #: Set by enterprise/proxy_route.py on the proxy an org policy started: takes
+    #: this handler, returns True once it has answered the request itself.
+    route: Optional[Callable[[Any], bool]] = None
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -3093,7 +3980,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return False
         refused = browser_gate(self, check_host=not self.config.keys)
         if refused is None:
-            return True
+            return not (self.route and self.route())
         self.close_connection = True  # the unread body would parse as the next request
         self._json({"error": refused[1]}, status=refused[0])
         return False
@@ -3102,6 +3989,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self._json({"status": "ok", "surface": SURFACE_ID,
                         "mode": self.screen.mode if self.screen else "observe"})
+            return
+        if self.headers.get("Upgrade") and generation_route(self.path):
+            # A WebSocket cannot be screened. 426 is what makes Codex switch to
+            # HTTPS at once; the provider's 401 cost it seven tries, about 9 s.
+            self.close_connection = True
+            self._json({"error": "Prismor screens model traffic over HTTPS only"}, status=426)
             return
         self._forward(b"")
 
@@ -3263,9 +4156,40 @@ class ProxyHandler(BaseHTTPRequestHandler):
             subject.task = task
         return subject, meta.get("upstream"), None
 
+    def _asserted_subject(self) -> Optional[str]:
+        """The end user named in ``X-Prismor-Subject``, as eval-server reads it.
+
+        For an app serving many people through one agent key. Only when nothing
+        stronger says who this is: on an enrolled device, or with
+        ``PRISMOR_SUBJECT`` set, a header must not let a suspended user pass as
+        someone else.
+        """
+        claimed = (self.headers.get("x-prismor-subject") or "").strip()[:MAX_SUBJECT]
+        if not claimed:
+            return None
+        from prismor.runtime.principal import resolve_subject
+        return None if resolve_subject().is_identified else claimed
+
+    def _chatgpt_login(self) -> bool:
+        """Codex on a ChatGPT login: same calls, another host.
+
+        With only its base URL changed, Codex asks for ``/v1/responses`` whichever
+        way the user signed in, and names the account in a header. OpenAI's API
+        refuses that token. Read per request, so changing login needs no setup.
+        """
+        path = normalized_path(self.path)
+        if not self.headers.get("chatgpt-account-id") or self.config.keys or self._warp_upstream():
+            return False
+        if path.startswith("/v1/"):
+            query = urlsplit(self.path).query
+            self.path = "/backend-api/codex" + path[3:] + (f"?{query}" if query else "")
+            return True
+        return path.startswith("/backend-api/codex/")
+
     # -- the request path ------------------------------------------------
 
     def _forward(self, raw_body: bytes) -> None:
+        chatgpt = self._chatgpt_login()
         provider = self._provider()
         path, query = urlsplit(self.path).path, urlsplit(self.path).query
         self._decoded = False
@@ -3276,10 +4200,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 # Sent on decoded, without the header: what was judged is what goes.
                 raw_body, self._decoded = decoded, True
         body = _loads_object(raw_body)
-        a2a = is_a2a(body)
+        a2a = is_a2a(body) and not is_model_path(path)
         if a2a:
             # A2A rides the same endpoint as the LLM lanes; the JSON-RPC method
             # in the body is what marks it, so the lane is chosen per request.
+            # Not on a model path, which is screened as model traffic.
             provider = "a2a"
             self._a2a_id = body.get("id")
         self._key_meta: Dict[str, Any] = {}
@@ -3289,6 +4214,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._refuse(provider, f"Blocked by Prismor: {auth_error}",
                          status=429 if "budget" in auth_error else 401)
             return
+        subject = subject or self._asserted_subject()
         # A2A: the calling agent (the key's `agent`, else this proxy's agent
         # name) and the agent it calls (the upstream), for agent_connections.
         self._a2a_from = (str(self._key_meta.get("agent") or "")
@@ -3304,6 +4230,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         self._spoken: Any = (self.headers.get("x-prismor-refusal") or "").strip().lower() == "spoken"
+        self._cc_class = claude_code_class(self.headers)
+        self._thread = ""     # one handler serves many requests on a kept-alive connection
+        # A command wrapped below comes back in the history as the agent ran it.
+        # Before anything reads the body: the model and policy see its own words.
+        # A request the client signed for AWS can't be edited, so none is wrapped.
+        signed = (self.headers.get("authorization") or "").startswith("AWS4-HMAC-SHA256")
+        self._fills = None if signed or a2a else self._placeholder_filler(body)
+        if (body is not None and not signed and MARK.encode() in raw_body
+                and unwrap_history(body)):
+            raw_body = json.dumps(body).encode()
         if self._spoken:
             self._spoken = spoken_text(self.headers.get("x-prismor-refusal-text") or "") or True
 
@@ -3374,7 +4310,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             parallel = ((self.headers.get("x-prismor-screening") or "").strip().lower() == "parallel"
                         and streaming and provider in ("openai", "anthropic"))
             if parallel:
-                self._start_parallel_screen(provider, model, body, subject)
+                try:
+                    self._start_parallel_screen(provider, model, body, subject)
+                except MaskingError as exc:
+                    self._refuse(provider, _masking_refusal(exc))
+                    return
             else:
                 refusal = self._screen_request(provider, model, body, subject)
                 if refusal:
@@ -3392,12 +4332,33 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self._refuse(provider, "Blocked by Prismor: request body could not be "
                                        "decoded to mask secrets (fail-closed)")
                 return
-            raw_body = _mask_raw(raw_body, self.screen.redact)
+            try:
+                raw_body = _mask_raw(raw_body, self.screen.redact_outbound)
+            except MaskingError as exc:
+                self._refuse(provider, _masking_refusal(exc))
+                return
             body = _loads_object(raw_body)
+        # Personal data, on every path that reaches a provider: judged or not,
+        # screened in parallel, or observed. Last, so nothing can put it back.
+        pii = None
+        if raw_body and self.screen is not None:
+            try:
+                pii = self.screen.outbound_pii(body)
+                if pii is not None:
+                    if encoding and encoding.lower() != "identity" and not self._decoded:
+                        raise ValueError(f"could not read the {encoding}-encoded body")
+                    raw_body = _mask_pii(raw_body, pii)
+                    body = _loads_object(raw_body)
+            except Exception as exc:
+                self._refuse(provider, "Blocked by Prismor: personal data could not be checked "
+                                       f"({exc.__class__.__name__}), so the request was not sent "
+                                       "(policy: settings.pii)")
+                return
         if body is not None and isinstance(self._key_meta.get("body"), dict):
             raw_body = json.dumps(apply_body_rules(body, self._key_meta["body"])).encode()
 
-        name = upstream_override or self._warp_upstream() or ("ollama" if ollama else provider)
+        name = upstream_override or self._warp_upstream() or (
+            "ollama" if ollama else "chatgpt" if chatgpt else provider)
         try:
             chain = self.config.chain(name)
         except ProxyConfigError as exc:
@@ -3410,7 +4371,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             # send what it signed. Something was masked: only we could sign that.
             if _same_json(original, raw_body):
                 raw_body = original
-            elif self.screen is not None and self.screen.mode == "enforce":
+            elif self.screen is not None and (self.screen.mode == "enforce" or pii is not None):
                 self._refuse(provider, "Blocked by Prismor: this request had to be changed (a secret "
                                        "masked or content removed), and the client signed the original "
                                        "for AWS. Set \"auth\": \"aws-sigv4\" on the upstream so the "
@@ -3468,8 +4429,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # Before the split: what is removed here must be missing from the copy
         # that is already on its way to the provider.
         self.screen.screen_content(
-            provider, model, body, subject, self.screen.session_for(body, declared, client),
-            conversation_key(body) if client else "", coding_agent=bool(client))
+            provider, model, body, subject, self.screen.session_for(body, declared, client, subject),
+            self._thread_of(body, client), coding_agent=bool(client))
         unmasked = json.loads(json.dumps(body))      # policy judges what the client sent
 
         def _judge() -> None:
@@ -3485,19 +4446,19 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # copy is screened and marked, and mask secrets: both synchronous, so the
         # provider never receives either.
         if declared and _turns(body):
-            sid = self.screen.session_for(body, declared, client)
+            sid = self.screen.session_for(body, declared, client, subject)
             with self.screen._lock:
                 state = self.screen._screened.get(sid) or {}
                 blocked = set(state.get("blocked") or ())
             for msg in _turns(body):
                 if _message_fingerprint(msg) in blocked:
                     msg["content"] = SCRUBBED_MESSAGE
-        _mask_in_place(body, self.screen.redact)
+        _mask_in_place(body, self.screen.redact_outbound)
         threading.Thread(target=_judge, name="prismor-proxy-verdict", daemon=True).start()
         # _session_id is set by _screen_request on the judge thread; the stream
         # needs it now, and session_for is deterministic for the same input.
-        self._session_id = self.screen.session_for(unmasked, declared, client)
-        self._thread = conversation_key(unmasked) if client else ""
+        self._session_id = self.screen.session_for(unmasked, declared, client, subject)
+        self._thread = self._thread_of(unmasked, client)
 
     def _gate(self, provider: str, model: str, streaming: bool) -> bool:
         """Hold the first byte to the client until a parallel verdict is in.
@@ -3531,6 +4492,28 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._refuse(provider, refusal)
         return True
 
+    def _placeholder_filler(self, body: Optional[Dict[str, Any]]) -> Optional[Callable[..., bool]]:
+        """What wraps an allowed call that names a cloaked secret, or None when
+        this proxy is not on the agent's machine. See proxy_placeholders."""
+        if self.screen is None or not self.screen.local_disk or body is None:
+            return None
+        headers, cwd = self.headers, agent_cwd(body)
+        hooked: List[bool] = []
+
+        def fill(call: Any, name: str, args: Any) -> bool:
+            if "@@SECRET:" not in json.dumps(args, default=str):
+                return False
+            if not hooked:      # read the agent's settings only once it matters
+                hooked.append(agent_fills_placeholders(headers, cwd))
+            return not hooked[0] and wrap_call(call, name, args)
+        return fill
+
+    def _thread_of(self, body: Dict[str, Any], client: str) -> str:
+        """The thread inside a coding agent's session ('' for any other client)."""
+        if not client or self.screen is None:
+            return ""
+        return self.screen.thread_for(body, getattr(self, "_cc_class", "") == "auxiliary")
+
     def _screen_request(self, provider: str, model: str, body: Dict[str, Any],
                         subject: Optional[str]) -> Optional[str]:
         """Screen and mask the outbound prompt. Returns a refusal, or None.
@@ -3543,8 +4526,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         client = client_session_of(self.headers)
         # Resolved once per request and reused for the tool calls the response
         # proposes, so a turn's prompt and its consequences share a session.
-        self._session_id = self.screen.session_for(body, declared, client)
-        self._thread = conversation_key(body) if client else ""
+        self._session_id = self.screen.session_for(body, declared, client, subject)
+        self._thread = self._thread_of(body, client)
         if provider != "a2a":
             self.screen.screen_content(provider, model, body, subject, self._session_id,
                                        self._thread, coding_agent=bool(client))
@@ -3578,7 +4561,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if blocking is not None:
             sys.stderr.write(f"[prismor-proxy] {refusal_reason(blocking)}\n")
             return refusal_reason(blocking, getattr(self, "_spoken", False))
-        _mask_in_place(body, self.screen.redact)
+        try:
+            _mask_in_place(body, self.screen.redact_outbound)
+        except MaskingError as exc:
+            return _masking_refusal(exc)
         return None
 
     def _a2a_url(self) -> str:
@@ -3628,7 +4614,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             # swap in _upstream_headers with nothing to override.
             query = "&".join(p for p in query.split("&") if not p.startswith("key="))
         self._usage_injected = False
-        if streaming and provider == "openai" and base.hostname == "api.openai.com":
+        if streaming and provider == "openai" and base.hostname in _STREAM_USAGE_HOSTS:
             raw_body, self._usage_injected = _request_stream_usage(path, raw_body)
         headers = self._upstream_headers(spec, raw_body, host=base.netloc or base.hostname or "",
                                          path=path, query=query)
@@ -3652,12 +4638,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     continue          # the server closed an idle connection: one fresh try
                 raise _Retryable(f"{upstream_name}: {exc}") from exc
 
+        if self.screen is not None and resp.status < 400:
+            self.screen.note_request(resp.getheader("request-id") or "",
+                                     getattr(self, "_thread", ""))
         # A2A has no fallback agent (see _forward): its 5xx goes back as it came.
         if resp.status >= 500 and provider != "a2a" and self.config.chain(upstream_name)[1:]:
             conn.close()
             raise _Retryable(f"{upstream_name}: HTTP {resp.status}")
 
         done = False
+        self._sent = raw_body
         self._discard_upstream = False
         try:
             if streaming:
@@ -3729,8 +4719,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def _relay_buffered(self, resp: Any, provider: str, model: str,
                         screened: bool, subject: Optional[str],
-                        upstream_name: str) -> None:
-        payload = resp.read()
+                        upstream_name: str, head: bytes = b"") -> None:
+        payload = head + resp.read()
         if self._gate(provider, model, False):
             self._discard_upstream = True
             return
@@ -3774,7 +4764,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
         body = _loads_object(payload)
         if body is None:
             return payload
-        sid, thread = getattr(self, "_session_id", ""), getattr(self, "_thread", "")
+        # Read as what it is, not as what the route usually answers.
+        if "candidates" in body:
+            provider = "google"
+        elif provider == "google" and _cloudcode_response(body) is None:
+            provider = "openai"
+        sid, thread =getattr(self, "_session_id", ""), getattr(self, "_thread", "")
         for name, args in _provider_run_calls(provider, body):
             self.screen.note_provider_run(name, args, provider, model, subject, sid, thread)
         blocked: Dict[Any, str] = {}
@@ -3783,6 +4778,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 (obj, n, a) for obj, name, args in _response_calls(provider, body)
                 for n, a in code_mode_calls(name, args)]:
             if id(call_obj) in blocked:
+                continue
+            if getattr(self, "_cc_class", "") == "auxiliary":
+                blocked[id(call_obj)] = AUX_REFUSAL   # see StreamScreen._verdict_one
                 continue
             event = self.screen.tool_event(tool_name, arguments, provider, model, subject,
                                            session_id=getattr(self, "_session_id", ""),
@@ -3800,9 +4798,21 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 blocked[id(call_obj)] = refusal_reason(blocking, getattr(self, "_spoken", False))
                 sys.stderr.write(
                     f"[prismor-proxy] {blocked[id(call_obj)]} (tool={tool_name})\n")
+                continue
+            masked_write = self.screen.mask_write_refusal(tool_name, arguments, sid)
+            if masked_write:
+                blocked[id(call_obj)] = masked_write
         if blocked:
-            body = _strip_blocked_calls(provider, body, blocked)
+            body = _strip_blocked_calls(provider, body, blocked,
+                                        rename=getattr(self, "_cc_class", "") == "main")
+        for call_obj, name, _ in _response_calls(provider, body):
+            call_obj = call_obj if isinstance(call_obj, dict) else {}
+            self.screen.note_tool_call(
+                sid, call_obj.get("call_id") or call_obj.get("toolUseId") or call_obj.get("id"), name)
         _mask_in_place(body, self.screen.redact)
+        if getattr(self, "_fills", None):
+            for call_obj, name, args in _response_calls(provider, body):
+                self._fills(call_obj, name, args)
         for node, key in _reply_text_slots(provider, body):
             node[key] = self.screen.strip_images(node[key], subject, sid, thread)
         _meter(self.screen, body, model, getattr(self, "_session_id", ""),
@@ -3829,6 +4839,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
             # StreamScreen would pass it through unredacted. Buffer it instead.
             self._relay_buffered(resp, provider, model, True, subject, upstream_name)
             return
+        head = b""
+        if not is_eventstream(urlsplit(self.path).path) and not any(
+                k.lower() == "content-type" and "event-stream" in v.lower()
+                for k, v in resp.getheaders()):
+            # Not every server honours ``stream``. A reply that is one JSON
+            # object is judged as one, whatever the request asked for.
+            while not head.strip():
+                more = resp.read(1024)
+                if not more:
+                    break
+                head += more
+            if head.lstrip().startswith(b"{"):
+                self._relay_buffered(resp, provider, model, True, subject, upstream_name, head)
+                return
         self.send_response(resp.status)
         for key, value in resp.getheaders():
             if key.lower() not in _STRIP_RESPONSE_HEADERS:
@@ -3844,21 +4868,33 @@ class ProxyHandler(BaseHTTPRequestHandler):
                               spoken=getattr(self, "_spoken", False),
                               thread=getattr(self, "_thread", ""))
         stream.strip_usage = getattr(self, "_usage_injected", False)
+        stream.cc_class = getattr(self, "_cc_class", "")
+        stream.fills = getattr(self, "_fills", None)
         stream.t0 = getattr(self, "_t0", None)
         stream.on_cost = self._charge_cb()
+        stream.request = getattr(self, "_sent", b"")
         try:
             if is_eventstream(urlsplit(self.path).path):
                 converse = normalized_path(self.path).endswith("/converse-stream")
                 for out in (_converse_relay if converse else _eventstream_relay)(stream, resp):
                     self._write_chunk(out)
+                    if stream.cut_off:
+                        self._discard_upstream = True
+                        resp.close()
+                        break
             else:
-                for frame in _sse_frames(resp):
+                for frame in _sse_frames(resp, head):
                     out = stream.feed(frame)
                     if out:
                         self._write_chunk(out)
-                tail = stream.flush()
-                if tail:
-                    self._write_chunk(tail)
+                    if stream.cut_off:
+                        self._discard_upstream = True
+                        resp.close()
+                        break
+                if not stream.cut_off:
+                    tail = stream.flush()
+                    if tail:
+                        self._write_chunk(tail)
             stream.meter()
         finally:
             try:
@@ -3871,13 +4907,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
+# OpenAI-compatible hosts documented to accept stream_options.include_usage.
+# Others (vLLM, older Azure api-versions) may 400 on the unknown option, so
+# they stay unmetered unless the client asks for usage itself.
+_STREAM_USAGE_HOSTS = frozenset({"api.openai.com", "openrouter.ai", "api.groq.com", "api.together.xyz",
+                                 "api.deepseek.com", "api.fireworks.ai"})
+
+
 def _request_stream_usage(path: str, raw_body: bytes) -> Tuple[bytes, bool]:
     """Ask OpenAI to put token usage on a streamed chat completion.
 
     Without ``stream_options.include_usage`` the stream carries no usage at all
     and the turn goes unmetered. Returns the body to send and whether it was
     changed, so the extra usage-only chunk can be kept from the client.
-    Only for api.openai.com: other OpenAI-compatible servers may reject it."""
+    Only for _STREAM_USAGE_HOSTS: other OpenAI-compatible servers may reject it."""
     if not path.endswith("/chat/completions"):
         return raw_body, False
     body = _loads_object(raw_body)
@@ -3973,14 +5016,21 @@ class _Retryable(RuntimeError):
     """Upstream failure worth trying the next upstream for."""
 
 
-def _sse_frames(resp: Any) -> Iterator[bytes]:
-    """Split an SSE body into whole ``\\n\\n``-terminated frames."""
-    buffer = b""
+def _sse_frames(resp: Any, head: bytes = b"") -> Iterator[bytes]:
+    """Split an SSE body into whole ``\\n\\n``-terminated frames.
+
+    SSE also allows CRLF and a lone CR as line ends; both become LF here, so a
+    frame is never hidden from the screen by how its lines end. ``head`` is
+    what was already read of the body."""
+    buffer = cr = b""
     while True:
-        chunk = resp.read(1024)
+        chunk = head or resp.read(1024)
+        head = b""
         if not chunk:
             break
-        buffer += chunk
+        chunk = cr + chunk
+        cr = b"\r" if chunk.endswith(b"\r") else b""       # its LF may be in the next read
+        buffer += chunk[:len(chunk) - len(cr)].replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         while b"\n\n" in buffer:
             frame, buffer = buffer.split(b"\n\n", 1)
             yield frame + b"\n\n"
@@ -4024,6 +5074,14 @@ def _es_header(name: str, value: str) -> bytes:
 _ES_CHUNK_HEADERS = (_es_header(":event-type", "chunk")
                      + _es_header(":content-type", "application/json")
                      + _es_header(":message-type", "event"))
+_ES_EXCEPTION_HEADERS = (_es_header(":exception-type", "AccessDeniedException")
+                         + _es_header(":content-type", "application/json")
+                         + _es_header(":message-type", "exception"))
+
+
+def _es_exception_frame(message: str) -> bytes:
+    """AWS EventStream exception frame for a mid-stream cutoff."""
+    return _es_encode(_ES_EXCEPTION_HEADERS, json.dumps({"message": message}).encode("utf-8"))
 
 
 def _es_encode(headers: bytes, payload: bytes) -> bytes:
@@ -4093,7 +5151,11 @@ def _converse_to_anthropic(kind: str, body: Dict[str, Any]) -> Optional[Dict[str
     return None
 
 
-def _anthropic_to_converse(event: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+_CONVERSE_EVENTS = ("messageStart", "contentBlockStart", "contentBlockDelta", "contentBlockStop",
+                    "messageStop", "metadata")
+
+
+def _anthropic_to_converse(event:Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
     """The way back, for events :func:`_converse_to_anthropic` or a refusal made."""
     at = {"contentBlockIndex": event.get("index") or 0}
     kind = event.get("type")
@@ -4158,23 +5220,32 @@ def _converse_relay(stream: "StreamScreen", resp: Any) -> Iterator[bytes]:
             yield (wrap(tail) if tail else b"") + _es_encode(message[0], masked)
             continue
         out = stream.feed(b"data: " + json.dumps(event).encode() + b"\n\n")
+        if stream.cut_off:
+            yield _es_exception_frame(
+                stream.blocked[-1] if stream.blocked else "Blocked by Prismor")
+            break
         if out:
             framed = wrap(out)
             if framed:
                 yield framed
-    tail = stream.flush()
-    if tail:
-        yield wrap(tail)
+    if not stream.cut_off:
+        tail = stream.flush()
+        if tail:
+            yield wrap(tail)
 
 
 def _eventstream_relay(stream: "StreamScreen", resp: Any) -> Iterator[bytes]:
-    """Bedrock's stream through the Anthropic StreamScreen, re-framed."""
+    """Bedrock's InvokeModel stream through the StreamScreen, re-framed."""
     enforce = stream.screen.mode == "enforce"
+    nova = False        # Nova streams Converse events, each under its own name
 
     def wrap(sse: bytes) -> bytes:
         out = b""
         for frame in sse.split(b"\n\n"):
             event = _sse_payload(frame + b"\n\n")
+            if event is not None and nova:
+                made = _anthropic_to_converse(event)
+                event = {made[0]: made[1]} if made is not None else None
             if event is not None:
                 data = base64.b64encode(json.dumps(event).encode()).decode()
                 out += _es_encode(_ES_CHUNK_HEADERS, json.dumps({"bytes": data}).encode())
@@ -4203,12 +5274,36 @@ def _eventstream_relay(stream: "StreamScreen", resp: Any) -> Iterator[bytes]:
                 continue
             yield _es_encode(raw_headers, payload)
             continue
+        body = _loads_object(inner) or {}
+        kinds = [k for k in _CONVERSE_EVENTS if isinstance(body.get(k), dict)]
+        if len(kinds) == 1 and stream.provider == "anthropic":
+            nova = True
+            event = _converse_to_anthropic(kinds[0], body[kinds[0]])
+            if event is None and not _names_call(body):     # nothing in it to judge
+                if isinstance(body[kinds[0]].get("usage"), dict):
+                    stream._usage.update(_converse_usage(body[kinds[0]]["usage"]))
+                _mask_in_place(body, stream.screen.redact)
+                data = base64.b64encode(json.dumps(body).encode()).decode()
+                yield wrap(stream._flush_text()) + _es_encode(
+                    raw_headers, json.dumps({"bytes": data}).encode())
+                continue
+            if event is not None:
+                inner = json.dumps(event).encode()
         out = stream.feed(b"data: " + inner + b"\n\n")
+        if stream.cut_off:
+            yield _es_exception_frame(
+                stream.blocked[-1] if stream.blocked else "Blocked by Prismor")
+            break
         if out:
             yield wrap(out)
-    tail = stream.flush()
-    if tail:
-        yield wrap(tail)
+    if not stream.cut_off:
+        tail = stream.flush()
+        if tail:
+            yield wrap(tail)
+
+
+def _masking_refusal(exc: MaskingError) -> str:
+    return f"Blocked by Prismor: {exc}, so the request was not sent (fail-closed)"
 
 
 def _loads_object(raw: bytes) -> Optional[Dict[str, Any]]:
@@ -4235,6 +5330,22 @@ def _mask_in_place(node: Any, redact: Callable[[str], str]) -> None:
                 node[index] = redact(value)
             else:
                 _mask_in_place(value, redact)
+
+
+def _mask_pii(raw: bytes, settings: Any) -> bytes:
+    """``raw`` with personal data masked, byte-identical when there is none.
+    Bytes that are not text (an uploaded image or PDF) are not read."""
+    from prismor.runtime.pii import mask_tree
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    try:
+        node = json.loads(text)
+    except ValueError:
+        return str(mask_tree(text, settings)).encode("utf-8")
+    masked = mask_tree(node, settings)
+    return raw if masked == node else json.dumps(masked).encode("utf-8")
 
 
 def _same_json(a: bytes, b: bytes) -> bool:
@@ -4268,7 +5379,7 @@ def _mask_raw(raw: bytes, redact: Callable[[str], str]) -> bytes:
 
 
 def _strip_blocked_calls(provider: str, body: Dict[str, Any],
-                         blocked: Dict[Any, str]) -> Dict[str, Any]:
+                         blocked: Dict[Any, str], rename: bool = False) -> Dict[str, Any]:
     """Replace denied tool calls with the refusal text, in place.
 
     ``blocked`` is keyed per call (see ``_denial``) so a denied call never takes
@@ -4293,25 +5404,21 @@ def _strip_blocked_calls(provider: str, body: Dict[str, Any],
                 # is never coming.
                 candidate["finishReason"] = "STOP"
         return body
-    if provider == "anthropic":
+    if isinstance(body.get("content"), list):
         content = []
-        body_blocks = list(body.get("content") or [])
+        body_blocks = list(body["content"])
         for block in body_blocks:
             reason = (_denial(blocked, block, block.get("name"))
                       if isinstance(block, dict) and block.get("type") == "tool_use" else None)
-            if reason:
+            if reason and rename and reason != AUX_REFUSAL:
+                # A Claude Code main turn: keep it a tool_use turn (see
+                # _blocked_tool_block), so stop_reason stays tool_use below.
+                content.append(_blocked_tool_block(str(block.get("id") or ""),
+                                                   str(block.get("name") or ""), reason))
+            elif reason:
                 content.append(_refused_tool_block(provider, block, reason))
             else:
                 content.append(block)
-        message = _converse_message(body)
-        if message:
-            blocks = [b for b in message.get("content") or [] if isinstance(b, dict)]
-            reasons = [_denial(blocked, b["toolUse"], b["toolUse"].get("name"))
-                       if isinstance(b.get("toolUse"), dict) else None for b in blocks]
-            message["content"] = [{"text": r} if r else b for b, r in zip(blocks, reasons)]
-            if any(reasons) and not any("toolUse" in b for b in message["content"]):
-                body["stopReason"] = "end_turn"
-            return body
         body["content"] = content
         refused = any(
             _denial(blocked, b, b.get("name")) for b in body_blocks
@@ -4321,7 +5428,14 @@ def _strip_blocked_calls(provider: str, body: Dict[str, Any],
         # needs stop_reason tool_use or the client never executes it.
         if refused and not kept_tool:
             body["stop_reason"] = "end_turn"
-        return body
+    converse = _converse_message(body)
+    if converse:
+        blocks = [b for b in converse.get("content") or [] if isinstance(b, dict)]
+        reasons = [_denial(blocked, b["toolUse"], b["toolUse"].get("name"))
+                   if isinstance(b.get("toolUse"), dict) else None for b in blocks]
+        converse["content"] = [{"text": r} if r else b for b, r in zip(blocks, reasons)]
+        if any(reasons) and not any("toolUse" in b for b in converse["content"]):
+            body["stopReason"] = "end_turn"
     for choice in _chat_choices(body):
         message = (choice or {}).get("message") or {}
         kept, refusals = [], []
@@ -4347,7 +5461,18 @@ def _strip_blocked_calls(provider: str, body: Dict[str, Any],
             if not kept:
                 message.pop("tool_calls", None)
                 if "function_call" not in message:
-                    choice["finish_reason"] = "stop"
+                    # Mistral on Bedrock calls it stop_reason.
+                    choice["stop_reason" if "stop_reason" in choice
+                           and "finish_reason" not in choice else "finish_reason"] = "stop"
+    for holder in _cohere_bodies(body):
+        top = [c for c in holder["tool_calls"] if isinstance(c, dict)]
+        reasons = [_denial(blocked, c, c.get("name")) for c in top]
+        if any(reasons):
+            holder["tool_calls"] = [c for c, r in zip(top, reasons) if not r]
+            holder["text"] = "\n".join(filter(None, [holder.get("text"), *reasons]))
+            for turn in holder.get("chat_history") or []:     # repeats the calls
+                if isinstance(turn, dict):
+                    turn.pop("tool_calls", None)
     # Responses API: tool calls are top-level output items, not inside a
     # message. Without this branch a denied call is recorded as blocked but
     # still handed back to the agent -- and gpt-6-luna forces this endpoint for
@@ -4406,8 +5531,9 @@ def _meter(screen: Screen, body: Dict[str, Any], model: str, session_id: str = "
             session_id=session_id or screen.session_id,
             agent=PROXY_AGENT,
             agent_name=screen.agent_name,
-            model=model,
+            model=_billed_model(model, _served_fields(body).get("model")),
             usage=usage,
+            service_tier=_served_fields(body).get("service_tier", ""),
             message_id=str(body.get("id") or body.get("responseId") or uuid.uuid4()),
             subject=_subject_id(subject),
             latency_ms=int(1000 * (time.monotonic() - t0)) if t0 is not None else None,
@@ -4416,6 +5542,36 @@ def _meter(screen: Screen, body: Dict[str, Any], model: str, session_id: str = "
             on_cost(cost)
     except Exception:
         pass
+
+
+def _served_fields(obj: Any) -> Dict[str, str]:
+    """The model and service tier a response says it ran on: OpenAI chat and
+    Anthropic ``model``, Gemini ``modelVersion``, OpenAI ``service_tier``."""
+    if not isinstance(obj, dict):
+        return {}
+    out = {}
+    model = obj.get("model") or obj.get("modelVersion")
+    if isinstance(model, str) and model:
+        out["model"] = model
+    tier = obj.get("service_tier")
+    if isinstance(tier, str) and tier:
+        out["service_tier"] = tier
+    return out
+
+
+def _billed_model(requested: str, served: Optional[str]) -> str:
+    """Price what answered, not what was asked for: an alias, ``openrouter/auto``
+    or an Azure deployment name resolves to a real model only in the response.
+    Keeps the requested id when the served one has no price and it does."""
+    if not served or served == requested:
+        return requested
+    try:
+        from prismor.runtime.pricing import price_for
+        if price_for(served, fetch=False) is None and price_for(requested, fetch=False) is not None:
+            return requested
+    except Exception:
+        pass
+    return served
 
 
 def _subject_id(subject: Optional[str]) -> str:
@@ -4645,6 +5801,7 @@ def build_proxy_server(host: str = "127.0.0.1", port: int = 7080,
         agent_name=agent_name,
     )
 
+    ProxyHandler.screen.local_disk = _is_loopback_host(host)
     ProxyHandler.screen.client_cwd = workspace is None and _is_loopback_host(host)
     server = _ThreadingHTTPServer((host, port), ProxyHandler)
     return server, ws, warm, config

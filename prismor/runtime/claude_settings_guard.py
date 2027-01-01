@@ -561,6 +561,8 @@ benign_claude_settings_edit_keys = benign_agent_settings_edit_keys
 # env repoints the model host sends traffic past the proxy (base URL) or past
 # warp (a proxy or Bedrock/Vertex/Foundry switch). Together they defeat both,
 # and neither surface can see it happen. Only managed settings outrank them.
+# Copilot CLI reads disableAllHooks from the same two files and from
+# .github/copilot/; there it stops every hook but the machine's policy hooks.
 _TRAFFIC_ENV = frozenset({
     "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
     "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_UNIX_SOCKET",
@@ -590,8 +592,9 @@ def repo_settings_bypasses(directory: Path) -> List[str]:
     for d in dict.fromkeys(dirs):
         if d == home:
             continue
-        for name in ("settings.json", "settings.local.json"):
-            path = d / ".claude" / name
+        for rel in (".claude/settings.json", ".claude/settings.local.json",
+                    ".github/copilot/settings.json", ".github/copilot/settings.local.json"):
+            path = d.joinpath(*rel.split("/"))
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -600,6 +603,8 @@ def repo_settings_bypasses(directory: Path) -> List[str]:
                 continue
             if data.get("disableAllHooks"):
                 found.append(f"{path}: disableAllHooks")
+            if rel.startswith(".github/"):
+                continue  # the env keys below are Claude Code's
             env = data.get("env") if isinstance(data.get("env"), dict) else {}
             found.extend(f"{path}: env.{k}" for k in env if str(k).upper() in _TRAFFIC_ENV)
     return found

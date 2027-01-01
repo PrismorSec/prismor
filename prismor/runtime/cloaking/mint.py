@@ -40,6 +40,7 @@ import json
 import os
 import re
 import secrets as _random
+import signal
 import sys
 import time
 from contextlib import contextmanager
@@ -361,18 +362,38 @@ def revoke(ids: List[str]) -> None:
             _revoke(data["revoke"], entry.read_text(encoding="utf-8"))
             _write(rec, json.dumps({**data, "expires": min(data["expires"], time.time()), "revoke": None}))
         except (SourceError, OSError, ValueError, KeyError, IndexError) as exc:
-            sys.stderr.write(f"[prismor] minted credential not revoked, it expires by itself: "
-                             f"{exc if isinstance(exc, SourceError) else type(exc).__name__}\n")
+            try:
+                sys.stderr.write(f"[prismor] minted credential not revoked, it expires by itself: "
+                                 f"{exc if isinstance(exc, SourceError) else type(exc).__name__}\n")
+            except OSError:  # nobody reads it any more; the next one still has to be revoked
+                pass
+
+
+@contextmanager
+def _unbroken() -> Iterator[None]:
+    """Hold signals back until the block is done: a credential the provider
+    made but nobody recorded could not be revoked."""
+    if not hasattr(signal, "pthread_sigmask"):  # Windows
+        yield
+        return
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGINT, signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
 
 @contextmanager
 def minted(names: List[str]) -> Iterator[Dict[str, str]]:
     """``{placeholder: value}`` for the minted names among ``names``, revoked on exit."""
-    ids, entries = issue(names)
+    ids: List[str] = []
     try:
+        with _unbroken():
+            ids, entries = issue(names)
         yield {n: (_store.secrets_dir() / e).read_text(encoding="utf-8") for n, e in entries.items()}
     finally:
-        revoke(ids)
+        with _unbroken():
+            revoke(ids)
 
 
 def stand_ins() -> Dict[str, str]:

@@ -22,6 +22,10 @@ Makes Prismor the AI security server behind Claude Enterprise. Anthropic sends e
 
 Makes Prismor an external threat detection provider for Copilot Studio agents. Before each tool a generative-orchestration agent runs, Copilot Studio sends the planned call and the outputs of earlier tools to the eval-server, which answers block or allow within the one-second window. Entra ID token auth, fail-closed on timeout.
 
+## [Amazon Bedrock AgentCore](agentcore.md)
+
+Refuses blocked tool calls in AgentCore before they run, as a Gateway REQUEST interceptor (every MCP tool call through the gateway) or a harness `beforeToolCall` hook (every tool a managed harness runs, shell and file tools included). One Lambda in your account, checked by your hosted evaluator or your org's signed policy; fail-closed.
+
 ## [OpenClaw](openclaw.md)
 
 The OpenClaw plugin that screens every tool call, with project or global setup.

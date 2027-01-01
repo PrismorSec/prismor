@@ -295,15 +295,32 @@ if __name__ == "__main__":
 
 
 def test_system_password_with_batch_syntax_is_refused(monkeypatch):
-    """`security -i` returns the LAST command's status, so a password that
-    appends a command (`x"\\nlist-keychains`) must never reach it."""
+    """The password goes to sudo as one stdin line: a newline would end it
+    early and feed the rest as a second try, and NUL would cut it. Such
+    passwords never reach sudo; a backslash or quote is just a character."""
     import subprocess as _sp
     from prismor.runtime import unlock as _u
     calls = []
     monkeypatch.setattr(_u.sys, "platform", "darwin")
     monkeypatch.setattr(_u.subprocess, "run",
-                        lambda *a, **k: calls.append(a) or _sp.CompletedProcess(a, 0))
-    for pw in ('x"\nlist-keychains', "a\rb", "a\\b", "a\x00b"):
+                        lambda *a, **k: calls.append((a, k)) or _sp.CompletedProcess(a, 0))
+    for pw in ('x"\nlist-keychains', "a\rb", "a\x00b", ""):
         assert _u._verify_system_password(pw) is False
     assert calls == []
-    assert _u._verify_system_password("plain pass") is True
+    assert _u._verify_system_password('plain "pass" \\ ok') is True
+    sudo = [c for c in calls if c[0][0][:2] == ["sudo", "-S"]]
+    assert len(sudo) == 1 and 'plain "pass" \\ ok' not in " ".join(sudo[0][0][0])  # never in argv
+    assert sudo[0][1]["input"] == 'plain "pass" \\ ok\n'.encode()
+    assert [c[0][0] for c in calls if c[0][0] == ["sudo", "-k"]] == [["sudo", "-k"]] * 2  # no ticket left behind
+
+
+def test_macos_system_password_is_not_checked_with_security(monkeypatch):
+    """`security -i unlock-keychain` exits 0 for any password, so it proved nothing."""
+    import subprocess as _sp
+    from prismor.runtime import unlock as _u
+    seen = []
+    monkeypatch.setattr(_u.sys, "platform", "darwin")
+    monkeypatch.setattr(_u.subprocess, "run",
+                        lambda a, **k: seen.append(a[0]) or _sp.CompletedProcess(a, 1 if a[:2] == ["sudo", "-S"] else 0))
+    assert _u._verify_system_password("wrong") is False
+    assert "security" not in seen

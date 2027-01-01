@@ -39,7 +39,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _CRED_SCHEMA = "prismor.unlock.v1"
 _GRANT_SCHEMA = "prismor.unlock-grant.v1"
@@ -52,10 +52,12 @@ MAX_WINDOW_SECONDS = 3600
 # A window lets the agent edit policy and hook config. It never lets the agent
 # touch the window's own credential, the pause key, the device identity, or the
 # signed trail and its key, whichever rule caught the call (GHSA-v6vw-pfgj-4mg8).
+# hookd.key signs the warm hook server's verdicts: whoever read it during a
+# window could still forge an allow after the window closed.
 _NEVER_LIFTED_RULE_IDS = frozenset({"audit-trail-tampering"})
 _NEVER_LIFTED_TARGETS = re.compile(
     r"unlock(-grant)?\.json|pause\.(key|json)|identity\.json|receipt_signing_key"
-    r"|telemetry_chain\.json|\.prismor/audit\b",
+    r"|telemetry_chain\.json|\.prismor/audit\b|hookd(-[0-9a-f]+)?\.(key|sock)",
     re.IGNORECASE,  # the rule matches case-blind, and so does a macOS path
 )
 
@@ -217,6 +219,63 @@ def clear_password() -> bool:
     return False
 
 
+# ── create or reset with the computer's own password ────────────────────────
+#
+# Creating the first password and replacing a forgotten one both need the
+# operating system account password (on Linux the one sudo asks for). The
+# dashboard is reachable by any local script, so without this an agent could
+# set a password it chose on a fresh install, or after deleting this file,
+# and approve its own blocks with it.
+
+def account_check_available() -> bool:
+    return sys.platform == "darwin" or sys.platform.startswith("linux")
+
+
+def account_attempts_path() -> Path:
+    return prismor_home() / "unlock-account-attempts.json"
+
+
+def account_lockout_remaining() -> int:
+    rec = _read(account_attempts_path()) or {}
+    try:
+        return max(0, int(float(rec.get("locked_until") or 0) - _now()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def verify_account_password(password: str) -> Tuple[bool, str]:
+    """(ok, message) for the OS account password, with its own lockout so this
+    can't be used to guess the login password. ponytail: the counter lives in
+    a file the user owns, so deleting it resets the backoff; the OS check
+    itself (sudo on Linux) still logs and slows each failure."""
+    if not account_check_available():
+        return False, "This computer's password can't be checked here. Run: prismor unlock --reset-password"
+    wait = account_lockout_remaining()
+    if wait:
+        return False, f"Too many failed attempts — try again in {wait}s."
+    ok = bool(password) and _verify_system_password(password)
+    n = 0 if ok else int((_read(account_attempts_path()) or {}).get("failed_attempts") or 0) + 1
+    until = (_now() + min(60 * (2 ** (n - _FREE_ATTEMPTS - 1)), _MAX_LOCKOUT_SECONDS)
+             if n > _FREE_ATTEMPTS else None)
+    _write_private(account_attempts_path(), {"failed_attempts": n, "locked_until": until})
+    return (True, "") if ok else (False, "That is not this computer's password.")
+
+
+def reset_password(new: str, account_password: str) -> Dict[str, Any]:
+    """Create the unlock password, or replace a forgotten one, proven by the
+    OS account password instead of the old Prismor one. Raises
+    PermissionError (or ValueError for a short password) and changes nothing
+    when that fails. When the key is anchored (``--harden``) the new password
+    works only after ``prismor unlock --harden``, which takes sudo or UAC."""
+    if len(new) < 8:
+        raise ValueError("Use at least 8 characters.")
+    ok, msg = verify_account_password(account_password)
+    if not ok:
+        raise PermissionError(msg)
+    clear_password()
+    return set_password(new)
+
+
 def lockout_remaining() -> int:
     """Seconds until guessing is allowed again (0 when not locked out)."""
     rec = _read(credential_path())
@@ -250,34 +309,33 @@ def _record_attempt(success: bool) -> None:
 def _verify_system_password(password: str) -> bool:
     """Check a password against the OS account, without ever putting it in argv.
 
-    macOS asks the login keychain (`security -i`), Linux asks sudo. Both read
-    the password on stdin. Where neither is available the answer is no — an
+    macOS and Linux both ask sudo (`sudo -S -v`), which reads the password on
+    stdin; so this is "the password sudo asks for", and works only for an
+    account that may sudo. macOS used `security -i unlock-keychain`, but that
+    exits 0 for any password, empty included, so it proved nothing. The sudo
+    ticket is dropped before and after, so a check never leaves one for an
+    agent to ride. Where sudo isn't available the answer is no: an
     unverifiable "yes" here would be the whole feature undone.
     """
+    if not password or any(c in password for c in "\n\r\x00"):  # one stdin line, whole
+        return False
+    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+        return False
     try:
-        if sys.platform == "darwin":
-            # `security -i` parses stdin as a batch and returns the status of
-            # its LAST command, so a newline or quote in the password could
-            # append a command that succeeds. Keep the batch one command long.
-            if any(c in password for c in '"\\\n\r\x00'):
-                return False
-            proc = subprocess.run(
-                ["security", "-i", "unlock-keychain"],
-                input=f'unlock-keychain -p "{password}"\n'.encode(),
-                capture_output=True, timeout=15,
-            )
-            return proc.returncode == 0
-        if sys.platform.startswith("linux"):
-            subprocess.run(["sudo", "-k"], capture_output=True, timeout=10)
-            proc = subprocess.run(
-                ["sudo", "-S", "-v"],
-                input=(password + "\n").encode(),
-                capture_output=True, timeout=15,
-            )
-            return proc.returncode == 0
+        subprocess.run(["sudo", "-k"], capture_output=True, timeout=10)
+        proc = subprocess.run(
+            ["sudo", "-S", "-p", "", "-v"],
+            input=(password + "\n").encode(),
+            capture_output=True, timeout=15,
+        )
+        return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
-    return False
+    finally:
+        try:
+            subprocess.run(["sudo", "-k"], capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 def verify(password: str, *, against_anchor: bool = True) -> Tuple[bool, str]:
@@ -336,6 +394,60 @@ if sys.platform == "win32":
 else:
     _ANCHOR_DIR = Path("/etc/prismor-unlock")
 _TRUSTED_UID = 0
+
+
+def no_password_notice() -> Optional[str]:
+    """What is missing while no Prismor password is set, or None.
+
+    A system install has nothing to set: pause and unlock are the admin's."""
+    from prismor.runtime import system_install
+    try:
+        if is_configured() or system_install.is_system_managed():
+            return None
+    except OSError:
+        return None  # an unreadable home is reported by its own line
+    return ("not set. Approvals are refused until you set one, and `prismor pause` only checks for "
+            "a terminal, which a determined agent can fake. Run: prismor unlock --set-password")
+
+
+def confirm_person(command: str, purpose: str, show: Optional[Callable[[], Tuple[List[str], Any]]] = None) -> str:
+    """A person, not an agent, must run ``command``. Returns how they confirmed.
+
+    prismor-self-edit blocks an agent running it through its hooks; this is
+    the wall behind that, and the only one a wrapper can't step around. A pty
+    wrapper (`script -c`, `unbuffer`, `expect`) gives the agent a terminal,
+    and a script can clear its environment, but neither tells it the Prismor
+    password. Without a password nothing here can tell a person from an agent,
+    so it refuses, as the dashboard does (server._person_refused).
+
+    ``show`` returns (what to print, what must still be the same once the
+    password is typed). It is printed right above the password prompt and read
+    again after it: if the thing changed while the person was typing, they
+    approved something else, so nothing happens.
+    """
+    import getpass
+
+    if not sys.stdin.isatty():
+        raise SystemExit(f"This needs a person at the keyboard. Run it yourself in a terminal:\n  {command}")
+    if not is_configured():
+        raise SystemExit("No Prismor password is set, so this can't tell you from an agent.\n"
+                         "Set one in your own terminal:  prismor unlock --set-password\n"
+                         f"then run:  {command}")
+    lines, before = show() if show else ([], None)
+    if lines:
+        # stderr, like the prompt: `> file` must not hide what is being approved.
+        print("\n".join([f"You are about to {purpose}:", "", *lines, "", "Press Ctrl+C to stop. Nothing changes."]),
+              file=sys.stderr, flush=True)
+    try:
+        password = getpass.getpass(f"Prismor password (to {purpose}): ")
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit("\nStopped. Nothing changed.")
+    ok, msg = verify(password)
+    if not ok:
+        raise SystemExit(msg)
+    if show and show()[1] != before:
+        raise SystemExit("This changed while you were typing, so Prismor did nothing. Run the command again to review it.")
+    return "password"
 
 
 def _sign_seed(password: str, rec: Dict[str, Any]) -> Optional[bytes]:

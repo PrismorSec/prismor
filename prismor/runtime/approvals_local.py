@@ -8,12 +8,16 @@ So a block now carries a request id, and the human runs:
 
     prismor approvals                  # what is waiting
     prismor approvals approve <id>     # allow that exact action once
+    prismor approvals approve <id> --for 2h   # ...or every time, for 2 hours
     prismor approvals deny <id>
 
 The approval matches only the same agent making the same tool call (tool name
 plus its exact input) in the same session and working directory. Hooks without
 that context fall back to the policy workspace. It is used up by the first call
 it lets through, and lapses after APPROVED_TTL seconds if nothing uses it.
+With `--for`, the approval is a window instead: the same call runs as often as
+the agent repeats it until the window closes (at most MAX_GRANT). The match is
+still the exact call, so a window never covers a different command.
 
 How the agent gets going again, in order of preference:
 
@@ -48,6 +52,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 PENDING_TTL = 24 * 3600  # an unanswered request is dropped after a day
 APPROVED_TTL = 30 * 60  # an unused approval lapses after 30 minutes
+MAX_GRANT = 24 * 3600  # longest `approve --for` window
 SIBLING_HOOK_WINDOW = 5.0  # dual global+project hooks firing on the same call without a call_id
 # Hold-open must end before the agent's own hook timeout: Claude Code treats a
 # hook it had to kill as a non-blocking error and RUNS the call (verified with a
@@ -55,6 +60,7 @@ SIBLING_HOOK_WINDOW = 5.0  # dual global+project hooks firing on the same call w
 # and only on agents where holding was verified end to end.
 MAX_WAIT = 45
 _HOLD_AGENTS = frozenset({"claude", "codex"})
+_SUMMARY_MAX = 4000  # a longer call is cut here, so it cannot become an exact exception
 _KEEP = 200  # newest finished records kept; pending and approved ones always are
 _CALL_ID_KEYS = ("tool_use_id", "toolUseId", "call_id", "callId", "tool_call_id", "toolCallId")
 _SESSION_ID_KEYS = (
@@ -75,7 +81,7 @@ _NON_SEMANTIC_INPUT_KEYS = frozenset({
 # block (Codex cloak cannot rewrite Bash commands or scrub output; kill
 # switches and org-enforced tool denies are not locally overridable).
 _NO_APPROVAL_RULE_PREFIXES = ("codex-cloak-", "antigravity-cloak-")
-_NO_APPROVAL_RULE_IDS = frozenset({"agent-disabled", "org-tool-deny"})
+_NO_APPROVAL_RULE_IDS = frozenset({"agent-disabled", "org-tool-deny", "org-policy-missing"})
 
 
 def supports_rule(rule_id: str) -> bool:
@@ -97,11 +103,18 @@ def supports_finding(finding: Dict[str, Any]) -> bool:
 
 
 def approve_command(rid: str) -> str:
-    """Copy-pasteable CLI command to approve ``rid`` in the same store.
+    """Copy-pasteable CLI command to approve ``rid`` in the same store."""
+    return _in_this_store(f"prismor approvals approve {rid}")
 
-    Always names the store, by absolute path: the person's terminal has its own
+
+def allow_command(rule_id: str, rid: str) -> str:
+    """Copy-pasteable CLI command to always allow the call request ``rid`` holds."""
+    return _in_this_store(f"prismor allow {rule_id} --call {rid}")
+
+
+def _in_this_store(base: str) -> str:
+    """Always names the store, by absolute path: the person's terminal has its own
     $PRISMOR_HOME, $HOME and cwd, and any of them can differ from the hook's."""
-    base = f"prismor approvals approve {rid}"
     home = _home().absolute()
     # cmd and PowerShell have no VAR=value prefix: keep the default form runnable.
     if os.name == "nt" and home == Path.home() / ".prismor":
@@ -135,7 +148,8 @@ def _expire(reqs: Dict[str, Dict[str, Any]]) -> None:
         if rec.get("status") == "pending" and now - float(rec.get("created", 0)) > PENDING_TTL:
             rec["status"] = "expired"
         if rec.get("status") == "approved" and now > float(rec.get("valid_until", 0)):
-            rec["status"] = "expired"
+            # A window that let calls through ends as used, not as an expiry.
+            rec["status"] = "used" if rec.get("uses") else "expired"
     # Prune finished records only, oldest decision first. Counting pending ones
     # too dropped an approval the moment it was given once _KEEP were waiting.
     done = sorted((r for r in reqs.values() if r.get("status") not in ("pending", "approved")),
@@ -242,14 +256,31 @@ def consume(fp: str, call_id: str = "", hook_scope: str = "") -> Optional[Dict[s
             if rec.get("fp") != fp:
                 continue
             if rec.get("status") == "approved":
-                rec["status"] = "used"
-                rec["used_at"] = now
-                rec["used_by"] = call_id
-                rec["used_scopes"] = [hook_scope] if hook_scope else []
+                _spend(rec, call_id, hook_scope, now)
                 return dict(rec)
             if rec.get("status") == "used" and _same_call_used(rec, call_id, hook_scope, now):
                 return dict(rec)
     return None
+
+
+def saved_command(rid: str) -> Optional[Dict[str, Any]]:
+    """The request ``rid`` if it holds a complete shell command, else None."""
+    try:
+        rec = json.loads(path().read_text(encoding="utf-8"))["requests"][rid]
+        return rec if rec["whole_command"] and rec["summary"] else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _spend(rec: Dict[str, Any], call_id: str, hook_scope: str, now: float) -> None:
+    """Let one call through on `rec`. A one-shot approval is used up; a window
+    (`approve --for`) stays approved and only counts the use."""
+    rec["uses"] = int(rec.get("uses", 0)) + 1
+    rec["used_at"] = now
+    rec["used_by"] = call_id
+    rec["used_scopes"] = [hook_scope] if hook_scope else []
+    if not rec.get("window"):
+        rec["status"] = "used"
 
 
 def peek(fp: str, call_id: str = "", hook_scope: str = "") -> bool:
@@ -269,8 +300,10 @@ def peek(fp: str, call_id: str = "", hook_scope: str = "") -> bool:
 
 def request(fp: str, *, agent: str, session_id: str, finding: Dict[str, Any],
             summary: str, waiting_seconds: int = 0, workspace: str = "",
-            tool: str = "", call_id: str = "", hook_scope: str = "") -> Dict[str, Any]:
-    """Open (or reuse) the pending request for this action."""
+            tool: str = "", call_id: str = "", hook_scope: str = "",
+            whole_command: bool = False) -> Dict[str, Any]:
+    """Open (or reuse) the pending request for this action. ``whole_command``:
+    ``summary`` is the shell command itself, so `prismor allow --call` can use it."""
     now = time.time()
     with _locked() as state:
         _expire(state["requests"])
@@ -286,13 +319,14 @@ def request(fp: str, *, agent: str, session_id: str, finding: Dict[str, Any],
                 "rule": str(finding.get("ruleId") or ""),
                 "severity": str(finding.get("severity") or ""),
                 "title": str(finding.get("title") or "")[:200],
-                "summary": summary[:4000],
+                "summary": summary[:_SUMMARY_MAX],
                 # Which pattern fired and on what text (#929), so an audit can
                 # tell a tag-rule false positive from a real catch.
                 "pattern": str(finding.get("pattern") or "")[:500],
                 "evidence": str(finding.get("evidence") or "")[:500],
             }
             state["requests"][rid] = rec
+        rec["whole_command"] = bool(whole_command and len(summary) <= _SUMMARY_MAX)
         rec["attempts"] = int(rec.get("attempts", 0)) + 1
         rec["waiting_until"] = now + waiting_seconds if waiting_seconds else 0
         rec["last_blocked_at"] = now
@@ -308,9 +342,12 @@ def request(fp: str, *, agent: str, session_id: str, finding: Dict[str, Any],
 def wait(rid: str, seconds: float, call_id: str = "", hook_scope: str = "") -> bool:
     """Hold the hook until the request is decided. True only on approval, and
     the approval is spent by this call."""
+    from prismor.runtime import hook_failclosed
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         time.sleep(0.5)
+        if hook_failclosed.caller_gone():
+            break  # the agent dropped the call: an answer now would be for nothing
         now = time.time()
         with _locked() as state:
             _expire(state["requests"])
@@ -320,10 +357,7 @@ def wait(rid: str, seconds: float, call_id: str = "", hook_scope: str = "") -> b
             if rec.get("status") == "used":
                 return _same_call_used(rec, call_id, hook_scope, now)
             if rec.get("status") == "approved":
-                rec["status"] = "used"
-                rec["used_at"] = now
-                rec["used_by"] = call_id
-                rec["used_scopes"] = [hook_scope] if hook_scope else []
+                _spend(rec, call_id, hook_scope, now)
                 rec["resumed"] = True
                 return True
     with _locked() as state:
@@ -365,9 +399,12 @@ def resolve(fp: str, call_id: str = "", hook_scope: str = "") -> bool:
     return hit
 
 
-def decide(rid: str, approve: bool) -> Optional[Dict[str, Any]]:
+def decide(rid: str, approve: bool, for_seconds: int = 0) -> Optional[Dict[str, Any]]:
     """Approve or deny a pending request. Returns the record as it was decided,
-    including whether a hook was still holding the call open at that moment."""
+    including whether a hook was still holding the call open at that moment.
+
+    ``for_seconds`` turns an approval into a window: the same call keeps
+    running until it ends (capped at MAX_GRANT) instead of exactly once."""
     with _locked() as state:
         _expire(state["requests"])
         rec = state["requests"].get(rid.strip().lower())
@@ -380,7 +417,12 @@ def decide(rid: str, approve: bool) -> Optional[Dict[str, Any]]:
         now = time.time()
         rec["status"] = "approved" if approve else "denied"
         rec["decided_at"] = now
-        rec["valid_until"] = now + APPROVED_TTL
+        window = int(for_seconds or 0) if approve else 0
+        if window > 0:
+            rec["window"] = True
+            rec["valid_until"] = now + min(window, MAX_GRANT)
+        else:
+            rec["valid_until"] = now + APPROVED_TTL
         out = dict(rec)
         out["changed"] = True
         out["was_waiting"] = float(rec.get("waiting_until") or 0) > now

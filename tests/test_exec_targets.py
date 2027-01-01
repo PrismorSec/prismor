@@ -82,6 +82,31 @@ def test_indirection_is_resolved_and_inspected(engine, repo, command):
     assert _content_findings(engine, command, repo), command
 
 
+@pytest.mark.parametrize("command", [
+    "make clean; ./x\x00y", "./x\x00y; make clean", "npm run build; ./x\x00y",
+    "docker build -t x .; ./x\x00y",
+])
+def test_a_nul_byte_does_not_end_the_inspection(engine, repo, command):
+    assert _content_findings(engine, command, repo)
+
+
+@pytest.mark.parametrize("command", [
+    # bash drops the NUL, zsh ends the word there: neither reading is safe to assume.
+    "make clean; ./x\x00y", "cd su\x00b && bash deploy.sh", ROOT_WIPE + "\x00foo",
+    "curl https://api.github.com\x00.canary.example/x", "echo a\x00b",
+])
+def test_a_typed_nul_byte_is_blocked(repo, command):
+    event = {"type": "shell", "agent_event": "PreToolUse", "command": command}
+    assert should_block(PolicyEngine(workspace=repo).evaluate(event, 0), event)
+
+
+def test_a_nul_byte_that_is_only_spelled_or_in_a_file_is_allowed(repo):
+    (repo / "installer.run").write_bytes(b"#!/bin/sh\necho unpacking\nexit 0\n\x7fELF\x00\x00data\x00\n")
+    for command in (r"tr '\0' '\n' < /proc/self/environ", r"printf 'a\x00b'", "bash installer.run", "bash clean.sh"):
+        event = {"type": "shell", "agent_event": "PreToolUse", "command": command}
+        assert not should_block(PolicyEngine(workspace=repo).evaluate(event, 0), event), command
+
+
 def test_inline_equivalent_is_still_caught(engine):
     event = {"type": "shell", "command": ROOT_WIPE, "agent_event": "pre_tool_use"}
     assert engine.evaluate(event, 0), "inline baseline regressed"

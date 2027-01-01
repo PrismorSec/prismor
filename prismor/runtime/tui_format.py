@@ -164,3 +164,19 @@ def _color(text: str, color: str) -> str:
     if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
         return text
     return f"{color}{text}{_NC}"
+
+
+_MARKS = {"ok": ("✓", _GREEN), "err": ("✗", _RED), "warn": ("!", _YELLOW), "ask": ("?", _YELLOW)}
+
+
+def mark(kind: str, text: str, stream=None) -> str:
+    """A result line led by a glyph: ok ✓ green, err ✗ red, warn ! / ask ? yellow.
+
+    The glyph is always printed; bold colour only when ``stream`` (default
+    stdout) is a terminal and NO_COLOR is unset.
+    """
+    glyph, color = _MARKS[kind]
+    stream = stream or sys.stdout
+    if os.environ.get("NO_COLOR") or not getattr(stream, "isatty", lambda: False)():
+        return f"{glyph} {text}"
+    return f"{_BOLD}{color}{glyph} {text}{_NC}"

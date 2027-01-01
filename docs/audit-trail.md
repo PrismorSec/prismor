@@ -39,14 +39,14 @@ Without it, records are still hash-chained but unsigned.
 | `device_id`, `agent`, `agent_name`, `subject` | who: device, framework, agent instance, human principal |
 | `agent_version`, `prismor_version` | versions in play |
 | `session_id`, `workspace`, `phase` | where: session, repo, pre/post tool-use |
-| `event_type`, `tool_name`, `input_summary`, `evidence_hash` | what: the (secret-scrubbed) inputs and sources invoked |
+| `event_type`, `tool_name`, `input_summary`, `evidence_hash` | what: the inputs and sources invoked, with secrets, card numbers, SSNs, IBANs, phone numbers and email addresses masked |
 | `agent_stated_intent` | the agent's own description of the action (e.g. the Bash `description` param) |
 | `verdict`, `rules`, `reason`, `mode`, `eval_ms` | why: the policy decision in human-readable terms |
 | `authority_hash` | what the agent was permitted at that moment (see below) |
 | `seq`, `prev_hash`, `hash`, `signature`, `signing_key_id` | the chain + signature |
 
 Extension lifecycle events get their own records too (`record_type: "extension"`):
-`extension_installed`, `extension_changed`, `extension_invoked`, `remote_ref_drift`,
+`extension_installed`, `extension_changed`, `extension_invoked`, `extension_enabled`, `extension_disabled`, `remote_ref_drift`,
 `remote_ref_flagged` and `hook_executed`. An install is the one part of an agent's
 supply chain no tool call passes through. See [Extension Ledger](extensions.md).
 

@@ -16,6 +16,7 @@ clearly blocked content. The LLM subagent handles the uncertain zone
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from contextlib import contextmanager
@@ -368,6 +370,29 @@ def _cli_timeout(cli: str, timeout: Optional[float]) -> float:
         raise subprocess.TimeoutExpired(cli, 0)
 
 
+# Set by a caller that judges on many threads at once (PolicyEngine.judge_ahead):
+# a CLI judge is a whole process per text, so those run one at a time. Only the
+# process waits; a cached or clear-cut text does not.
+ONE_CLI: ContextVar[bool] = ContextVar("prismor_one_cli_judge", default=False)
+_CLI_SLOT = threading.Lock()
+
+
+def _one_cli(run):
+    @functools.wraps(run)
+    def wrapped(prompt: str, cli: str, model: str, timeout: Optional[float] = None):
+        if not ONE_CLI.get():
+            return run(prompt, cli, model, timeout)
+        left = judge_time_left()
+        if not _CLI_SLOT.acquire(timeout=-1 if left is None else left):
+            raise subprocess.TimeoutExpired(cli, left or 0)
+        try:
+            return run(prompt, cli, model, timeout)
+        finally:
+            _CLI_SLOT.release()
+    return wrapped
+
+
+@_one_cli
 def _claude_stdout(prompt: str, cli: str, model: str, timeout: Optional[float] = None) -> Tuple[str, Optional[int]]:
     """Run the Claude Code CLI once, isolated from the workspace, and return what it printed.
 
@@ -405,6 +430,7 @@ def _claude_stdout(prompt: str, cli: str, model: str, timeout: Optional[float] =
     return stdout or "", getattr(proc, "returncode", None)
 
 
+@_one_cli
 def _codex_stdout(prompt: str, cli: str, model: str, timeout: Optional[float] = None) -> Tuple[str, Optional[int]]:
     """Run the Codex CLI once on the host's ChatGPT login and return its final message.
 
@@ -685,6 +711,7 @@ def _llm_analyze(
 # Only CLI verdicts are stored: the API path is ~0.4s and in-process callables
 # (register_llm) are the caller's business.
 _CACHE_MAX = 2000
+_CACHE_LOCK = threading.Lock()
 
 
 _WINDOW = 3000   # one judge call's worth of text, matching the prompt's own cap
@@ -823,20 +850,24 @@ def _cache_store(cache: Dict[str, Dict], key: str, risk: SemanticRisk) -> None:
     path = _cache_path()
     if not path:
         return
-    cache[key] = {"risk_score": risk.risk_score, "category": risk.category,
-                  "reason": risk.reason, "recommended_action": risk.recommended_action,
-                  "mode": risk.mode}
-    if len(cache) > _CACHE_MAX:  # ponytail: drop oldest half; an LRU if this ever matters
-        for k in list(cache)[: len(cache) // 2]:
-            cache.pop(k, None)
-    try:
-        tmp = f"{path}.{os.getpid()}.tmp"
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(cache, fh)
-        os.replace(tmp, path)
-    except Exception:
-        pass
+    entry = cache[key] = {"risk_score": risk.risk_score, "category": risk.category,
+                          "reason": risk.reason, "recommended_action": risk.recommended_action,
+                          "mode": risk.mode}
+    # The proxy judges on several threads: add to what is on disk now, not to
+    # what this thread read before its judge call.
+    with _CACHE_LOCK:
+        cache = {**_cache_load(), key: entry}
+        if len(cache) > _CACHE_MAX:  # ponytail: drop oldest half; an LRU if this ever matters
+            for k in list(cache)[: len(cache) // 2]:
+                cache.pop(k, None)
+        try:
+            tmp = f"{path}.{os.getpid()}.tmp"
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(cache, fh)
+            os.replace(tmp, path)
+        except Exception:
+            pass
 
 
 @dataclass

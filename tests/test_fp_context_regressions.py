@@ -292,3 +292,78 @@ def test_rewrite_only_match_in_data_heredoc_is_inert(rule, cmd):
 @pytest.mark.parametrize("rule,cmd", ATTACK_REWRITE)
 def test_rewrite_only_match_that_a_shell_reads_still_blocks(rule, cmd):
     assert _live(cmd, rule), cmd
+
+
+# A note is often used right after it is written: posted as a PR body, counted,
+# printed, committed. Half of the text files written by heredoc in a sample of
+# real calls were named again, and one mention made the whole note live.
+NOTE = f"cat > docs/notes.md <<'EOF'\nThe demo runs `{RM} ~` and it fails.\nEOF\n"
+CHECK = "python3 scripts/check.py\n"  # keeps the call off the all-readers path
+
+
+@pytest.mark.parametrize("after", [
+    "gh pr create --title 'Add notes' --body-file docs/notes.md",
+    "gh issue comment 12 --body-file docs/notes.md 2>&1",
+    "wc -l docs/notes.md",
+    "cat docs/notes.md 2>/dev/null",
+    "grep -n demo docs/notes.md && ls -l docs/notes.md",
+    "git add docs/notes.md && git commit -q -m 'Add notes'",
+    "rm docs/notes.md",
+    "N=${COUNT}; head -5 docs/notes.md; make test | tail -3",
+    # Globs that only list it, cannot reach it, or are not globs.
+    "ls docs/*",
+    "rsync -a build/* out/",
+    "psql -c 'select * from t'",
+])
+@pytest.mark.parametrize("rule", ["destructive-command", "recursive-delete-home"])
+def test_note_read_after_it_is_written_is_not_flagged(rule, after):
+    assert not _live(NOTE + CHECK + after, rule), after
+    assert not _live(NOTE + after + "\n" + CHECK, rule), after
+
+
+@pytest.mark.parametrize("after", [
+    "bash docs/notes.md",
+    ". docs/notes.md",
+    "chmod +x docs/notes.md; ./docs/notes.md",
+    "cat docs/notes.md | sh",
+    "cat docs/notes.md |& sh",
+    "cat docs/notes.md | tee run.sh; sh run.sh",
+    "cat docs/notes.md \\\n | sh",
+    "cat docs/notes.md > run.sh; sh run.sh",
+    "cat docs/notes.md >/dev/null.sh; sh /dev/null.sh",
+    "cp docs/notes.md run.sh; sh run.sh",
+    "{\ncat docs/notes.md\n} | sh",
+    "(\ncat docs/notes.md\n) | sh",
+    "if true; then\ncat docs/notes.md\nfi | sh",
+    "for i in 1; do\ncat docs/notes.md\ndone | sh",
+    "sh <(\ncat docs/notes.md\n)",
+    "sh -c \"$(\ncat docs/notes.md\n)\"",
+    "eval \"$(cat docs/notes.md)\"",
+    "exec > run.sh\ncat docs/notes.md\nsh run.sh",
+    "wc -l docs/notes.md; sh $_",
+    "wc -l docs/notes.md; sh \"$_\"",
+    "wc -l docs/notes.md; sh ${_}",
+    "f=docs/notes.md; sh $f",
+    "alias cat=sh\ncat docs/notes.md",
+    "cat() { sh \"$1\"; }\ncat docs/notes.md",
+    "PATH=bin:$PATH\ncat docs/notes.md",
+    "export PATH=bin\ncat docs/notes.md",
+    "hash -p /bin/sh cat\ncat docs/notes.md",
+    "wc -l docs/notes.md & sh docs/notes.md",
+    "wc -l docs/notes.md; env sh docs/notes.md",
+    "awk -f docs/notes.md",
+    "make -f docs/notes.md",
+    "echo docs/notes.md | xargs sh",
+    "find . -name notes.md -exec sh {} +",
+    # A glob names the file too, whether or not the name is also spelled out.
+    "sh docs/no*",
+    "sh docs/*",
+    "sh docs/note?.md",
+    "cd docs && sh ./*",
+    "bash -c 'sh docs/no*'",
+    "wc -l docs/notes.md; sh docs/NO*",
+    "f=docs/n*; sh $f",
+])
+def test_note_that_is_then_run_is_still_flagged(after):
+    for cmd in (NOTE + after, NOTE + CHECK + after):
+        assert _live(cmd, "recursive-delete-home") or _live(cmd, "destructive-command"), cmd

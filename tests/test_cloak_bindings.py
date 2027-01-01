@@ -140,6 +140,8 @@ def test_allowed(cmd):
     (f"curl https://api.example.com -H \"B `echo {PH}`\"", "backtick"),
     (f"cat <<E\n{PH}\nE", "heredoc"),
     (f"curl https://api.example.com -H 'B {PH}'\necho hi", "multi-line"),
+    # a comment ends at its newline, backslash or not
+    (f"curl https://api.example.com # x \\\necho {PH}", "multi-line"),
 ])
 def test_refused(cmd, why):
     reason = bindings.check_command(cmd, BOUND)

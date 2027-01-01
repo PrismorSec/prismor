@@ -35,17 +35,23 @@ thing with a timeline.
 Use `prismor allow` with the rule's id. Start with the narrowest option.
 
 ```bash
-prismor allow secret-exfiltration --pattern 'curl -F f=@.env'   # just this one case
-prismor allow secret-exfiltration --observe                     # keep the rule, stop it blocking
-prismor allow secret-exfiltration --off --yes                   # turn the rule off in this project
+prismor allow network-exfil-tool --pattern 'curl -d @report.json https://api.example.com/ingest'   # just this command
+prismor allow network-exfil-tool --call 3fa91c                  # the exact command in that block message
+prismor allow network-exfil-tool --observe                      # keep the rule, stop it blocking
+prismor allow network-exfil-tool --off --yes                    # turn the rule off in this project
 ```
+
+`--pattern` matches the whole command, not a part of it. A safety-floor rule
+such as `secret-exfiltration` only accepts `--pattern`, and needs `--yes`.
+`--off` is always refused for it, and `--observe` is refused unless you chose the
+blocking rules yourself in setup.
 
 With no `--pattern`, `allow` uses the text of the most recent block for that
 rule. Add `--expires 30m` to make an exception that runs out on its own.
 
 ```bash
 prismor allow --list                              # exceptions you have added
-prismor allow --undo allow-secret-exfiltration    # remove one
+prismor allow --undo allow-network-exfil-tool    # remove one
 ```
 
 Some things cannot be allowed this way:
@@ -71,21 +77,21 @@ More: [Making exceptions](cli-reference.md#making-exceptions) and
 Pause it. Pausing stops blocking but keeps checking and recording, so your
 history has no gaps. The floor (destructive commands, secret exfiltration,
 reverse shells, Prismor self-protection) keeps blocking. `prismor pause --hard`
-lifts the floor too, except self-protection; it needs your unlock password.
+lifts the floor too and lets agents edit Prismor itself; it needs your unlock
+password.
 
 ```bash
 prismor pause                                     # stop blocking for 24 hours (floor rules stay on)
 prismor pause --for 2h --reason "release hotfix"  # pick the length
-prismor pause --hard                              # also lift floor rules (needs unlock password; self-protection stays on)
+prismor pause --hard                              # also lift floor rules and allow self-edit (needs unlock password)
 prismor pause --indefinite                        # stop blocking until you resume (floor rules stay on)
 prismor resume                                    # start blocking again
 ```
 
 `pause` turns itself off after 24 hours (or the `--for` time), even if you
-forget. `prismor status` shows `Paused: yes` while a pause is on. If you need
-to set or reset the unlock password for `pause --hard`, run
-`prismor unlock --set-password` (or `prismor unlock --forget` then
-`prismor unlock --set-password`).
+forget. `prismor status` shows `Paused: yes` while a pause is on. To set the unlock password for `pause --hard`, run `prismor unlock
+--set-password`. If you forgot it, run `prismor unlock --reset-password`, which
+asks for this computer's password.
 
 To stop Prismor watching one agent completely, remove that agent's hooks:
 
@@ -126,8 +132,10 @@ hooks that was missed. To recover, run
 package is already gone, delete the entries that mention `hook-dispatch.py`
 from its agent config (`.claude/settings.json` for Claude Code).
 
-Removing only the package does not block anything: the leftover hooks report
-that the call was not screened and let it run.
+Removing only the package leaves the hooks behind. In observe mode they report
+that the call was not screened and let it run. An `enforce` install for Claude
+Code sets `"onFailure": "block"`, so Claude refuses every tool call until you
+remove the hooks.
 
 To also remove org enrollment, local state, and the CLI package:
 
@@ -157,26 +165,38 @@ A few things do make network requests:
 
 - **Update check.** Prismor asks PyPI for the latest version at most once a
   day. Set `PRISMOR_NO_UPDATE_CHECK=1` to stop it.
-- **Dashboard assets.** Your browser loads a chart library from a CDN and
-  fonts from Google Fonts. Your data is not sent with them.
+- **Site icons in the dashboard.** Your browser loads the favicon of each site an
+  agent read, from that site. Session data is not sent, but those sites see the
+  request. All other icons ship with Prismor.
 - **Cost prices.** To estimate token cost, Prismor downloads a public price
   list at most every 12 hours. Set `PRISMOR_PRICING_OFFLINE=1` to never fetch.
+- **Advisory feed, only when you ask.** The feed that shipped with your
+  version is used. `prismor feed update` downloads a newer signed one, checks
+  its signature, and keeps it in `~/.prismor/cache/feed/`. Nothing downloads
+  by itself and nothing about you is sent. `prismor feed` shows the date and
+  source.
 - **The AI judge, if you set one up.** If you choose a model to double-check
   uncertain cases (your Claude or Codex login, an API key, or the Prismor
   hosted judge), the text being judged is sent to that model. Choose
   "heuristics only" in `prismor setup` to keep it local. See
   [Semantic Guard](semantic-guard.md).
-- **Dependency checks.** `prismor deps` looks up package versions on OSV.dev.
-  `prismor deps --offline` skips that.
+- **Dependency checks.** The install check and `prismor deps` look up package
+  versions in Prismor's cache of OSV (`assets.prismor.dev`), and ask OSV.dev
+  directly if it does not answer. Prismor counts each package's name, version
+  and result there. See [Supply chain](supply-chain.md). `prismor deps
+  --offline` skips the lookup.
 - **Sinks you configure.** If you add a telemetry sink (a SIEM, a log
   collector), findings are sent there. See [Telemetry sinks](telemetry-sinks.md).
 
 If you connect to an organization (`prismor enroll` or `prismor login`),
-**org-managed** projects send redacted telemetry to the control plane: rule
-ids, severity, verdicts, agent names and short hashes. By default it never
-sends commands, command output, file paths, URLs, file contents, prompts or
-responses. Personal projects send nothing. An admin can turn on fuller capture
-for an organization; if they do, `prismor enroll-status` shows `capture: FULL`.
+**org-managed** projects send telemetry to the control plane: rule ids, severity,
+verdicts, agent names and short hashes. New organizations start with full capture
+on, which also sends commands, command output, file paths, URLs, file contents,
+prompts and responses, with secrets stripped. An admin can turn it off, and then
+none of that is sent, except for an MCP server set to `logPayloads: true`.
+`prismor enroll-status` shows `capture: FULL` while it is on. Personal projects
+send nothing. If one session works in both kinds of project, the control plane
+is told that part of it stayed on your machine, and nothing about that part.
 Details: [Connecting to the platform](connecting-to-the-platform.md#3-redacted-telemetry-what-leaves-the-box)
 and [Telemetry receipts](telemetry-receipts.md).
 
@@ -248,7 +268,7 @@ To clean up secrets that already leaked into AI tool files on disk:
 prismor sweep --redact
 ```
 
-Cloak does not work on native Windows yet; use WSL or Git Bash. More:
+On Windows, the cloak hooks need Git Bash (Claude Code's default hook shell) or WSL. More:
 [Sweep and Cloak](sweep-and-cloak.md).
 
 ## The dashboard is slow or shows "–"
@@ -296,8 +316,9 @@ prismor install-hooks --agent cursor
 
 Things that can leave an agent unwatched:
 
-- **Codex hooks not trusted yet.** Open `codex` once in the project and accept
-  the hook-trust prompt. `prismor status` and `prismor doctor` warn about this.
+- **Codex hooks not trusted.** The install records trust for you. If
+  `prismor status` or `prismor doctor` still says the hooks are untrusted, open
+  `codex` once in the project and accept the hook-trust prompt.
 - **Activity from before you installed.** Hooks only see new sessions.
 - **An agent with no hook support.** The [MCP mirror](mcp-gateway.md) or the
   [LLM proxy](llm-proxy.md) can cover some of these. See

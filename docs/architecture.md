@@ -38,8 +38,8 @@ flowchart TD
 %% ── sources ────────────────────────────────────────────────
 subgraph SRC["Agents Prismor protects"]
     direction LR
-    AC["<b>Coding agents</b><br/>Claude Code · Codex · Cursor · Windsurf · Copilot<br/>OpenClaw · Hermes · Grok · Kiro · Crush<br/>OpenHands · Qwen · Continue · Goose · Antigravity · Muse"]
-    AF["<b>Production frameworks</b><br/>OpenAI Agents · LangChain / LangGraph · CrewAI · browser-use<br/>Pydantic AI · AutoGen Core · Agno · Semantic Kernel · Google ADK<br/>BeeAI · Claude Agent SDK · Vercel AI SDK · Mastra"]
+    AC["<b>Coding agents</b><br/>Claude Code · Codex · Cursor · Windsurf · Copilot<br/>OpenClaw · Hermes · Grok · Kiro · Crush<br/>OpenHands · Qwen · Continue · Goose · Antigravity · Muse · Gemini CLI · OpenCode"]
+    AF["<b>Production frameworks</b><br/>OpenAI Agents · LangChain / LangGraph · CrewAI · browser-use<br/>Pydantic AI · AutoGen Core · Agno · Semantic Kernel · Google ADK<br/>BeeAI · Claude Agent SDK · Agent Framework · LlamaIndex<br/>smolagents · AG2 · Vercel AI SDK · Mastra"]
 end
 
 %% ── stage 1 ────────────────────────────────────────────────
@@ -115,10 +115,12 @@ it arrives.
 
 | surface | what it governs | refuse | rewrite input | redact output |
 |---|---|:--:|:--:|:--:|
-| Coding-agent hooks | an agent's entire tool surface | yes | Claude/Qwen/Muse | no |
+| Coding-agent hooks | an agent's entire tool surface | yes | on agents that support it | no |
 | MCP gateway | every MCP server behind one connector | yes | yes | yes |
 | Mirrored built-ins | the agent's own Bash/Read/Write, over MCP | yes | yes | yes |
-| Framework SDK adapters | in-process agents (13 frameworks) | yes | no | no |
+| Framework SDK adapters | in-process agents (17 frameworks) | yes | no | yes |
+| ACP proxy | what an ACP editor carries out for its agent | yes | yes | yes |
+| LLM proxy | model traffic and A2A agent-to-agent calls | yes | yes | yes |
 | `prismor eval-server` | non-Python callers, external proxies | yes | yes | yes |
 | Inference-hook channel | hosted transcript-turn webhook | yes | no | no |
 
@@ -139,7 +141,7 @@ which surface to use per agent.
 ```mermaid
 flowchart TD
     subgraph Surfaces["Enforcement points"]
-        Hook["Coding-agent hooks<br/>Claude · Codex · Grok Build (Cursor) · 17 more"]
+        Hook["Coding-agent hooks<br/>Claude · Codex · Grok Build (Cursor) · 15 more"]
         GW["MCP gateway<br/>+ mirrored built-ins"]
         SDK["Framework SDK adapters<br/>LangChain · CrewAI · ..."]
         Svc["eval-server<br/>+ inference-hook channel"]

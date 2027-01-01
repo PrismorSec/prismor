@@ -65,6 +65,13 @@ def feed_sig_path() -> Path:
     return _resolve("advisories", "immunity-feed.json.sig")
 
 
+def feed_cache_path() -> Path:
+    """The downloaded feed (``prismor feed update``); its ``.sig`` sits beside
+    it. State, not bundled data, so it lives under the Prismor home."""
+    home = os.environ.get("PRISMOR_HOME") or str(Path.home() / ".prismor")
+    return Path(home).expanduser() / "cache" / "feed" / "immunity-feed.json"
+
+
 def public_key_path() -> Path:
     """The trust root for the feed and the org policy. On a system install it
     comes only from the installed package: users control ``$PRISMOR_HOME``, and

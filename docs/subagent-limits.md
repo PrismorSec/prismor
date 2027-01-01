@@ -48,6 +48,8 @@ the number the new subagent would get.
 Numbers are counted per parent, per session. For an SDK subagent, the session
 is the main agent's: frameworks often give each agent run its own session id,
 and Prismor counts a subagent under the main agent's call that launched it.
+In Claude Code and Codex, a launch made by a subagent counts against the main
+agent too, so there the cap holds for the whole tree.
 
 Launches that run in parallel (Claude Code often starts several subagents
 at once) each reserve their own number, so a cap holds for them too.
@@ -101,8 +103,9 @@ settings:
 Actions are `allow`, `observe`, `warn`, `step_up` (ask the person), and `block`.
 `redact` acts as `step_up`, because what is handed over is not rewritten. The
 classes, and the test values that never count (`user@example.com`, test card
-numbers), are the same as for [outbound calls](data-boundary.md). Without a
-`handoffs` block, nothing is screened.
+numbers), are the same as for [outbound calls](data-boundary.md). `secret` is
+`block` unless you set it; the other classes are not screened until you name
+them. Like the rest of the data boundary, it only stops a launch in enforce.
 
 What counts as a handoff:
 

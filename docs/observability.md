@@ -7,7 +7,7 @@ The dashboard server exposes a Prometheus text exposition at `/metrics`.
 ## Where the numbers come from
 
 Every metric is read back out of the session store on each scrape, not counted
-in memory. The hook dispatcher (`prismor/runtime/cli.py`) is a separate
+in memory. The hook dispatcher (`prismor/runtime/hook_dispatch.py`) is a separate
 short-lived process per tool call — a counter incremented there would die with
 the hook and never reach the long-lived `prismor dashboard --no-open` process that answers the
 scrape. The store is the only state the two share.

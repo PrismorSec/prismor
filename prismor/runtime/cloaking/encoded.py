@@ -8,6 +8,10 @@ registered value is also matched as:
     when it sits inside a longer encoded string (``Bearer <value>`` encoded),
   - lower- and upper-case hex,
   - URL (percent) encoding,
+  - base32 at all five byte offsets, upper and lower case,
+  - HTML character references, named (``&amp;``) and numeric (``&#65;``),
+  - ``\\uXXXX`` escapes, for every character or only the ones JSON writers
+    escape,
   - reversed.
 
 Encoders wrap and space their output (``base64`` at 76 columns, ``xxd -p`` at
@@ -24,11 +28,14 @@ variant cache, without importing the prismor package.
 
     python3 encoded.py <secrets_dir>             # (re)write <secrets_dir>/.meta/encoded
     python3 encoded.py --wrapped <secrets_dir>   # stdin -> stdout, wrapped forms scrubbed
+    python3 encoded.py --probe <secrets_dir>     # exit 10 when stdin holds no encoded or split form
     python3 encoded.py --lines <secrets_dir>     # stdin -> stdout per line, every form
 """
 from __future__ import annotations
 
 import base64
+import html
+import json
 import os
 import re
 import sys
@@ -42,15 +49,44 @@ from urllib.parse import quote
 _MIN_VARIANT = 10
 
 
-def _b64_cores(raw: bytes) -> List[str]:
-    """The base64 chars that depend only on ``raw``, at each byte offset."""
+def _cores(raw: bytes, encode, bits: int, group: int) -> List[str]:
+    """The chars that depend only on ``raw``, at each byte offset, for an encoding
+    of ``bits`` bits per char that works on ``group`` bytes at a time."""
     out = []
-    for k in range(3):
-        enc = base64.b64encode(b"\0" * k + raw).decode("ascii").rstrip("=")
-        start = -(-4 * k // 3)                 # ceil(4k/3): first char fully inside raw
-        end = (8 * (k + len(raw))) // 6         # chars wholly made of raw's bits
+    for k in range(group):
+        enc = encode(b"\0" * k + raw).decode("ascii").rstrip("=")
+        start = -(-8 * k // bits)               # first char fully inside raw
+        end = (8 * (k + len(raw))) // bits      # chars wholly made of raw's bits
         out.append(enc[start:end])
     return out
+
+
+def _u_escape(value: str, fmt: str, only: str = "") -> str:
+    """``value`` with ``\\uXXXX`` for each UTF-16 unit, or just for the chars in ``only``."""
+    out = []
+    for c in value:
+        if only and c not in only:
+            out.append(c)
+            continue
+        units = c.encode("utf-16-be")
+        out.extend("\\u" + format(units[i] << 8 | units[i + 1], fmt) for i in range(0, len(units), 2))
+    return "".join(out)
+
+
+def _markup_forms(value: str) -> List[str]:
+    """HTML references and JSON / JavaScript escapes of ``value``."""
+    named = html.escape(value)                  # & < > " and &#x27;
+    js = json.dumps(value)[1:-1]                # " \ and non-ASCII
+    forms = [named, html.escape(value, quote=False), named.replace("&#x27;", "&#39;"),
+             "".join(f"&#{ord(c)};" for c in value), js]
+    for fmt in ("04x", "04X"):
+        forms += [
+            "".join(f"&#x{ord(c):{fmt[-1]}};" for c in value),
+            _u_escape(value, fmt),
+            _u_escape(js, fmt, "<>&"),          # Go
+            _u_escape(value, fmt, "<>&'\"+`"),  # .NET, PowerShell
+        ]
+    return forms
 
 
 @lru_cache(maxsize=512)
@@ -58,11 +94,14 @@ def variants(value: str) -> Tuple[str, ...]:
     """Encoded forms of ``value`` worth scrubbing, longest first, value excluded."""
     raw = value.encode("utf-8")
     found = set()
-    for core in _b64_cores(raw):
+    for core in _cores(raw, base64.b64encode, 6, 3):
         found.add(core)
         found.add(core.replace("+", "-").replace("/", "_"))
+    for core in _cores(raw, base64.b32encode, 5, 5):
+        found.update({core, core.lower()})
     hx = raw.hex()
     found.update({hx, hx.upper(), quote(value, safe=""), value[::-1]})
+    found.update(_markup_forms(value))
     found.discard(value)
     keep = (v for v in found if len(v) >= _MIN_VARIANT and "\n" not in v and "\t" not in v)
     return tuple(sorted(keep, key=len, reverse=True))
@@ -101,8 +140,9 @@ def scrub_wrapped(text: str, pairs) -> str:
     if not _WS.search(text):
         return text
     flat = _WS.sub("", text)
-    for form, name in sorted(pairs, key=lambda p: len(p[0]), reverse=True):
-        if len(form) < _MIN_WRAPPED or form not in flat:
+    hits = [p for p in pairs if len(p[0]) >= _MIN_WRAPPED and p[0] in flat]
+    for form, name in sorted(hits, key=lambda p: len(p[0]), reverse=True):
+        if form not in flat:    # went with a longer form
             continue
         pattern = _GAP.join(re.escape(c) for c in form)
         text = re.sub(pattern, lambda _m, n=name: f"@@SECRET:{n}@@", text)
@@ -125,6 +165,37 @@ def _vault_pairs(secrets_dir: str):
                 yield v, e.name
 
 
+def probe(secrets_dir: str, text: str) -> bool:
+    """False when ``text`` holds no encoded form and no value or form split by
+    whitespace. Raises when the cache does not match the vault."""
+    sdir = Path(secrets_dir)
+    names = sorted(e.name for e in os.scandir(sdir) if e.is_file())
+    header, *lines = (sdir / ".meta" / "encoded").read_text(encoding="utf-8").split("\n")
+    if header != _header(names):
+        raise ValueError("stale cache")
+    forms = [line.split("\t", 1)[1] for line in lines if line]
+    values = []
+    for name in names:
+        try:
+            values.append((sdir / name).read_text(encoding="utf-8").strip())
+        except (OSError, UnicodeDecodeError):
+            continue
+    flat = _WS.sub("", text)
+    for haystack, needles in ((text, forms), (flat, forms + [v for v in values if _scrubbable(v)])):
+        # One pass over the text for the first 8 characters of any needle, then
+        # a search per needle only if one was there. Every needle is that long.
+        heads = {n[:8] for n in needles}
+        if (not heads.isdisjoint(haystack[i:i + 8] for i in range(len(haystack) - 7))
+                and any(n in haystack for n in needles)):
+            return True
+    return False
+
+
+def _header(names: List[str]) -> str:
+    # Bump the number when variants() gains a form: an old cache lacks it.
+    return "#names2 " + " ".join(names)
+
+
 def write_cache(secrets_dir: str) -> Path:
     """Write ``name<TAB>variant`` lines for every secret file, mode 0600.
 
@@ -135,10 +206,10 @@ def write_cache(secrets_dir: str) -> Path:
     """
     sdir = Path(secrets_dir)
     names = sorted(e.name for e in os.scandir(sdir) if e.is_file())
-    lines = ["#names " + " ".join(names)]
+    lines = [_header(names)]
     for name in names:
         try:
-            value = (sdir / name).read_text(encoding="utf-8")
+            value = (sdir / name).read_text(encoding="utf-8").strip()
         except (OSError, UnicodeDecodeError):   # one bad file must not drop the cache for all (CK-7)
             continue
         if _scrubbable(value):
@@ -177,6 +248,8 @@ def scrub_lines(secrets_dir: str, src, dst) -> None:
 if __name__ == "__main__":
     if sys.argv[1] == "--lines":
         scrub_lines(sys.argv[2], sys.stdin.buffer, sys.stdout.buffer)
+    elif sys.argv[1] == "--probe":
+        sys.exit(0 if probe(sys.argv[2], sys.stdin.buffer.read().decode("utf-8", "surrogateescape")) else 10)
     elif sys.argv[1] == "--wrapped":
         data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
         out = scrub_wrapped(data, list(_vault_pairs(sys.argv[2])))

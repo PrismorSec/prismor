@@ -23,6 +23,23 @@ tool_name="$(printf '%s' "$input" | jq -r '.tool_name // empty')"
 
 response="$(printf '%s' "$input" | jq -c '.tool_response // empty')"
 [[ -n "$response" ]] || exit 0
+original="$response"
+
+# A private key first: one pattern below sees only its header and first line.
+# Without a python that can import Prismor the response goes on as it is.
+if [[ "$response" == *"PRIVATE"*"KEY"* ]]; then
+  _root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+  for _py in "${PRISMOR_PYTHON:-}" python3 python; do
+    [[ -n "$_py" ]] || continue
+    # -I and one added path: see _guard_run in env-guard.sh.
+    if _masked="$(printf '%s' "$response" | "$_py" -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1))
+from prismor.runtime.cloaking.runtime import mask_response_main; mask_response_main()' "$_root" 2>/dev/null)" \
+        && [[ -n "$_masked" ]]; then
+      response="$_masked"
+      break
+    fi
+  done
+fi
 
 # A key the vault has never seen (the MCP server read it from its own store)
 # would reach the model raw: vault every pattern match first, under the same
@@ -37,7 +54,8 @@ if [[ "${#PATTERNS[@]}" -gt 0 ]]; then
   # LC_ALL=C: the patterns are ASCII and the bytes they match are the same in
   # any locale, but GNU grep in a UTF-8 locale decodes every byte of a
   # multi-MB response first: 4.4 s vs 0.12 s for the combined check on Linux.
-  if printf '%s' "$response" | LC_ALL=C grep -qE "${_gargs[@]}" 2>/dev/null; then
+  scan="$(prismor_drop_chance "$response")"
+  if printf '%s' "$scan" | LC_ALL=C grep -qE "${_gargs[@]}" 2>/dev/null; then
     mkdir -p "$SECRETS_DIR" && chmod 700 "$SECRETS_DIR" 2>/dev/null
     while IFS= read -r v; do
       [[ -n "$v" ]] || continue
@@ -46,7 +64,7 @@ if [[ "${#PATTERNS[@]}" -gt 0 ]]; then
       h="$(prismor_sha8 "$v")" || continue   # no sha256 tool: leave it unvaulted rather than name it auto_
       f="$SECRETS_DIR/auto_$h"
       [[ -f "$f" ]] || { printf '%s' "$v" > "$f"; chmod 600 "$f" 2>/dev/null; }
-    done < <(prismor_find_matches "$response")
+    done < <(prismor_find_matches "$scan")
   fi
 fi
 
@@ -90,14 +108,14 @@ scrubbed="$(printf '%s' "$response" | jq -c --slurpfile S <(_pairs) '
   walk(if type == "string" then scrub else . end)')" || exit 0
 
 # Only mutate if something actually changed — avoids noisy empty mutations.
-if [[ -n "$scrubbed" && "$scrubbed" != "$response" ]]; then
+if [[ -n "$scrubbed" && "$scrubbed" != "$original" ]]; then
   # shellcheck source=_ledger.sh
   source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_ledger.sh"
   session_id="$(printf '%s' "$input" | jq -r '.session_id // empty')"
   # One event per secret whose placeholder now appears in the scrubbed output
   # but not in the original (names only; the value never leaves perl).
   while IFS= read -r ph; do
-    [[ -n "$ph" && "$response" != *"$ph"* ]] || continue
+    [[ -n "$ph" && "$original" != *"$ph"* ]] || continue
     name="${ph#@@SECRET:}"
     prismor_cloak_event mcp_output redacted "$session_id" "${name%@@}" "" "$tool_name"
   done < <(printf '%s' "$scrubbed" | grep -oE '@@SECRET:[a-zA-Z0-9_-]+@@' | sort -u)
