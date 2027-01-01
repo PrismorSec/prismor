@@ -260,3 +260,15 @@ def test_judge_error_is_recorded_once_and_cleared(tmp_path, monkeypatch, capsys)
     assert "404" in sg.last_judge_error()["error"]
     sg.clear_judge_error()
     assert sg.last_judge_error() is None
+
+
+@pytest.mark.parametrize("model, effort", [("gpt-6-luna", "none"), ("openai/gpt-6-luna", "none"), ("gpt-4o-mini", None)])
+def test_only_luna_is_asked_not_to_reason(monkeypatch, model, effort):
+    from prismor.runtime import semantic_guard as sg
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "not-a-real-key")
+    sent = {}
+    monkeypatch.setattr(sg, "_post_json", lambda url, body, headers: sent.update(body) or {"choices": [{"message": {}}]})
+    sg._complete_direct("s", "u", model)
+    assert sent.get("reasoning_effort") == effort

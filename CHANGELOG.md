@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Changed
+- **The `api` judge defaults to `gpt-6-luna` when only an OpenAI key is set.** OpenAI shuts `gpt-4o-mini` down on January 14, 2027. The direct call asks for no reasoning, to keep the hook fast. If you set `gpt-4o-mini` yourself (`PRISMOR_SEMANTIC_MODEL`, `settings.semantic_guard.model` or `--judge-model`), change it before then.
+
 ## [1.97.1] — 2026-12-31
 
 ### Changed
