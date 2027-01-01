@@ -1700,8 +1700,8 @@ rules:
       - '(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*(?:(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\b(?:rm|mv|cp|tee|truncate|ln|del|erase|rd|rmdir|ri|move|mi|copy|xcopy|ren|rename|ni|sc|ac|clc|Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Rename-Item|New-Item|Clear-Content|Set-Item)\b[^\n;&|<>]*?[\s"''=]["'']?[^\s;&|<>"'']*(?:(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py)|\bsed\b[^\n;&|<>]*?\s-i\S*[^\n;&|<>]*?(?:(?:\.codex/(?:hooks\.json|config\.toml)|\.grok/config\.toml)|\.cursor/hooks\.json|\.gemini/(?:settings\.json|config/hooks\.json)|\.github/hooks/prismor\.json|\.(?:copilot|grok)/hooks/[^\s;&|<>"'']+|windsurf/hooks\.json|\.qwen/settings\.json|\.muse/hooks\.json|\.config/muse/settings\.json|\.kiro/agents/kiro_default\.json|\.openhands/hooks\.json|\.agents/(?:hooks\.json|plugins/prismor/)|opencode/plugins/|\.openclaw/extensions/|hermes/plugins/|hook-dispatch\.py))'
       # Antigravity's model address is one export in the shell profile
       # (`prismor proxy connect`): rewriting it sends the next session elsewhere.
-      - '\b(?:sed|perl|ruby|tee|mv|cp|rm|truncate)\b[^\n;&|]*\bCLOUD_CODE_URL\b[^\n;&|]*\.(?:zshrc|bash_profile|bash_login|profile|bashrc)\b'
-      - '\bCLOUD_CODE_URL\b[^\n]*(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*|\b(?:mv|cp|tee)\b[^\n;&|]*)\.(?:zshrc|bash_profile|bash_login|profile|bashrc)\b'
+      - '\b(?:sed|perl|ruby|tee|mv|cp|rm|truncate)\b[^\n;&|]*\bCLOUD_CODE_URL\b[^\n;&|]*\.(?:zshrc|zlogin|bash_profile|bash_login|profile|bashrc)\b'
+      - '\bCLOUD_CODE_URL\b[^\n]*(?:>{1,2}\|?[ \t]*["'']?[^\s;&|<>"'']*|\b(?:mv|cp|tee)\b[^\n;&|]*)\.(?:zshrc|zlogin|bash_profile|bash_login|profile|bashrc)\b'
       # Codex's own switch for the same thing, run as a command.
       - '(?:^|[;&|`]|\$\()[ \t]*(?:sudo[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\S*/)?codex(?:[ \t]+-[^\s;&|]+(?:[ \t]+(?!features\b)[^-\s;&|][^\s;&|]*)?)*[ \t]+features[ \t]+disable[ \t]+(?:codex_)?hooks\b'
       # Interpreter writes (python -c, perl -i, node -e ...) need no shell
@@ -1724,8 +1724,12 @@ rules:
     category: security_bypass
     title: Blocks writes to agent hook configurations
     event_types: [file_write]
-    fields: [path]
+    # model_address: set when the write adds, changes or removes the
+    # CLOUD_CODE_URL line of a shell profile, where `prismor proxy connect`
+    # puts Antigravity's model address. Any other edit of a profile is fine.
+    fields: [path, model_address]
     patterns:
+      - '^CLOUD_CODE_URL$'
       - '(^|/)\.claude/settings(\.local)?\.json$'
       - '(^|/)\.prismor(-warden)?/policy\.yaml$'
       # The other hosts' hook registrations and the hook launcher itself.
@@ -1900,6 +1904,10 @@ rules:
       # module path (dotted or `import unlock`) together with a sink call.
       - '\bprismor\.runtime(\.unlock\b|[ \t]+import[ \t]+unlock\b)[^\n]*\b(open_window|set_password|close_window|clear_password|_grant_key|_mac)\b'
       - '\b(__import__|import_module)\([ \t]*[''"]prismor\.runtime\.unlock'
+      # The same for taking an agent off the model proxy, or out of its enforce
+      # mode: `prismor proxy disconnect` by import.
+      - '\b(?:from|import)[ \t]+prismor\.runtime\b[^\n]*\bproxy_(?:route|connect)\b[\s\S]*?(?:\b(?:disconnect|set_enforce|set_routes|change_connected|remove_service|_turn_off|_org_off|_update|_replace)\b|\bobserve\b)'
+      - '\b(?:__import__|import_module)\([ \t]*[''"]prismor\.runtime\.(?:enterprise\.)?proxy_(?:route|connect)'
       # The memory baseline reached by import rather than the CLI.
       - '\bprismor\.runtime(\.memory_guard\b|[ \t]+import[ \t]+memory_guard\b)[^\n]*\b(approve|trust|sign|unsign)_memory_file\b'
       # ...or wrapped in a shell, which is how the anchors above would

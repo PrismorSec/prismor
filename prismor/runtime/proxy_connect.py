@@ -31,7 +31,15 @@ WHY = {
     "unreadable": "its config file could not be read",
     "no_config": "its settings folder does not exist yet; run it once, then connect again",
     "shell": "its address goes in a shell profile, and only zsh and bash are set up for you",
+    "no_hook": "your organization's route needs Prismor's hooks for it on the whole machine "
+               "(prismor install-hooks --agent <agent> --scope global)",
+    "not_started": "the proxy has not started, so its settings were not changed",
 }
+#: The states in which the agent's settings do name the proxy.
+WORDS = {"routed": "connected, traffic seen in the last 24 hours",
+         "waiting": "connected, no traffic yet",
+         "partial": "connected, but some sessions went around the proxy",
+         "bypassed": "connected, but its sessions went around the proxy"}
 # Not plain "prismor-proxy": people already run `prismor proxy` from a service of that name.
 LABEL = "dev.prismor.proxy-connect"
 
@@ -55,11 +63,31 @@ def _service_file() -> Path:
 def _environment() -> dict:
     """What the proxy needs from this shell: a login service inherits none of it.
     It rewrites the agents' files too, so it must find the same ones: without SHELL,
-    say, it would put Antigravity's line in ~/.bashrc beside the one in ~/.zshrc."""
-    names = ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "HOME", "SHELL", "ZDOTDIR",
-             "CLAUDE_CONFIG_DIR", "CODEX_HOME", "T3CODE_HOME")
-    keep = {k: v for k, v in os.environ.items() if k.upper() in names and v}
-    return {**keep, "PRISMOR_HOME": str(route._identity.prismor_home())}
+    say, it would put Antigravity's line in ~/.bashrc beside the one in ~/.zshrc.
+    What this shell does not set is kept from the service file: a dashboard started at
+    login has none of it, and disconnecting every agent removes the file."""
+    names = ("HOME", "SHELL", "ZDOTDIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "T3CODE_HOME")
+    if not route._inside_warp():    # there these name a tunnel and a CA that end with one agent
+        names += ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR")
+    here = {k: v for k, v in os.environ.items() if k.upper() in names and v}
+    have = {k.upper() for k in here}
+    kept = {k: v for k, v in _service_environment().items() if k.upper() not in have}
+    return {**kept, **here, "PRISMOR_HOME": str(route._identity.prismor_home())}
+
+
+def _service_environment() -> Dict[str, str]:
+    """The environment in the service file there is now, or {}."""
+    try:
+        text = _service_file().read_text(encoding="utf-8")
+        if sys.platform == "darwin":
+            import plistlib
+            return dict(plistlib.loads(text.encode())["EnvironmentVariables"])
+        import shlex
+        pairs = [shlex.split(ln[len("Environment="):])[0].replace("%%", "%").partition("=")
+                 for ln in text.splitlines() if ln.startswith("Environment=")]
+        return {k: v for k, _, v in pairs}
+    except Exception:       # missing, or not a file we can read: nothing to keep
+        return {}
 
 
 def _run(*cmd: str) -> bool:
@@ -153,6 +181,9 @@ def preview(agents: List[str]) -> int:
     """``connect --dry-run``: the lines that would go in, and nothing written or started."""
     port = int(route._read().get("port") or route.DEFAULT_PORT)
     for agent in agents:
+        if agent == "claude" and agent not in route.connected() and _shell_gateway():
+            print(_GATEWAY.format(NAMES[agent]))
+            continue
         paths = route._configs(agent)
         if not paths:
             print(f"{NAMES[agent]}: not connected, "
@@ -174,6 +205,17 @@ def preview(agents: List[str]) -> int:
     return 0
 
 
+def _shell_gateway() -> bool:
+    """This shell sends Claude Code to an address of the user's own. settings.json outranks
+    the shell, so ours would move it, and the login it uses there, to the provider."""
+    url = os.environ.get("ANTHROPIC_BASE_URL") or ""
+    return bool(url) and not route._OURS.match(url) and not any(os.environ.get(k) for k in route._HOST)
+
+
+_GATEWAY = ("{}: not connected, ANTHROPIC_BASE_URL already sends it to an address of its own, which was left "
+            "alone. To connect it anyway, unset that first.")
+
+
 def _org_keeps(agent: str) -> bool:
     """The organization routes this agent, or did when its policy could last be read."""
     want = route.desired()
@@ -187,9 +229,10 @@ def rows() -> Dict[str, Any]:
     for agent, name in NAMES.items():
         locked = _org_keeps(agent)
         if installed(agent) or agent in mine:
-            state = str(now.get(agent) or "") if agent in mine or locked else ""
-            out.append({"id": agent, "name": name, "on": agent in mine or locked, "state": state,
-                        "why": WHY.get(state, ""), "locked": locked})
+            on = agent in mine or locked
+            state = str(now.get(agent) or "") if on else ""
+            why = "" if not on or state in WORDS else WHY.get(state, "its settings do not name the proxy yet")
+            out.append({"id": agent, "name": name, "on": on, "state": state, "why": why, "locked": locked})
     return {"up": route.healthy(), "agents": out}
 
 
@@ -197,6 +240,12 @@ def connect(agents: List[str], service: bool = True, mode: str = "", say: Callab
     from prismor.runtime.hooks import hook_installed
     # Before the proxy starts: its first check takes out the lines of an agent nobody asked for.
     before = route.connected()
+    gateway = "claude" in agents and "claude" not in before and _shell_gateway()
+    if gateway:
+        say(_GATEWAY.format(NAMES["claude"]))
+        agents = [a for a in agents if a != "claude"]
+        if not agents:
+            return 1
     route.change_connected(add=tuple(agents))
     at_login = install_service() if service else False
     if not route._wait(3 if at_login else 0.2):
@@ -246,15 +295,16 @@ def connect(agents: List[str], service: bool = True, mode: str = "", say: Callab
                   "Sessions in the Claude desktop app go around the proxy.")
         if service and not at_login:
             say("The proxy could not be set to start at login here. After a restart, connect again.")
-    return 1 if failed else 0
+    return 1 if failed or gateway else 0
 
 
 def disconnect(agents: List[str], say: Callable[[str], Any] = print) -> int:
     want = route.desired()
-    route.change_connected(drop=tuple(agents))
+    kept = tuple(a for a in agents if _org_keeps(a))
+    route.change_connected(drop=tuple(agents), still_on=kept)
     code = 0
     for agent in agents:
-        if _org_keeps(agent):
+        if agent in kept:
             say(f"{NAMES[agent]}: your organization keeps it on the proxy." if want else
                   f"{NAMES[agent]}: left on the proxy. Your organization had it there, and its policy "
                   "cannot be read right now.")
@@ -279,15 +329,11 @@ def show(check: bool = False) -> int:
     if up == "running" and not (now or {}).get("agents"):
         up += ", for sessions still open on it. It stops by itself after 8 unused hours"
     print(f"Proxy: {up}")
-    words = {"routed": "connected, traffic seen in the last 24 hours",
-             "waiting": "connected, no traffic yet",
-             "partial": "connected, but some sessions went around the proxy",
-             "bypassed": "connected, but its sessions went around the proxy"}
     for agent, name in NAMES.items():
         state = (now or {"agents": {}})["agents"].get(agent)
         if state:
-            print(f"  {name}: {words.get(state) or 'not connected, ' + WHY.get(state, state)}"
-                  + (". The proxy blocks" if agent in route.enforced() and state in words else ""))
+            print(f"  {name}: {WORDS.get(state) or 'not connected, ' + WHY.get(state, state)}"
+                  + (". The proxy blocks" if agent in route.enforced() and state in WORDS else ""))
             for line in [*probe(agent), *overrides(agent)] if check else []:
                 print(f"    {line}")
         elif installed(agent):
@@ -308,8 +354,8 @@ def main(argv: List[str]) -> int:
             print(f"\nName the agent: prismor proxy {argv[0]} {here[0]}"
                   + (f"  (or {', '.join([*here[1:], 'all'])})" if len(here) > 1 else ""))
         return 1
-    p =argparse.ArgumentParser(
-        prog=f"prismor proxy {argv[0]}",
+    p = argparse.ArgumentParser(
+        prog=f"prismor proxy {argv[0]}", allow_abbrev=False,    # policy knows `--mode observe`, not `--mo`
         description="Agents: " + ", ".join(NAMES) + ", or all. Any other agent: prismor proxy -- <agent>")
     p.add_argument("agents", nargs="+", metavar="agent")
     if argv[0] == "connect":

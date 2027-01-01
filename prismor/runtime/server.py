@@ -1618,11 +1618,14 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             # The lines that say what did not work are the ones a person needs.
             wrong = [ln for ln in said if "not connected" in ln or "did not start" in ln
                      or "your organization" in ln.lower()] if code else []
+            # Some connected: that is done, so the page must not show it as a failure.
+            some = on and any(ln.startswith(f"{proxy_connect.NAMES[a]}: connected.") for a in agents for ln in said)
             # What connected but still needs a person. "this terminal" is the server's here.
             notes = [ln.strip() for ln in said if "could not be set to start" in ln or "nothing blocks" in ln
                      or ("  Note: " in ln and "this terminal" not in ln)]
-            self._send_json({"ok": not code, "said": said, "notes": notes, **({"error": " ".join(wrong or said)} if code else {}),
-                             "proxy": proxy_connect.rows()}, status=409 if code else 200)
+            failed = {"failed": wrong} if some else {"error": " ".join(wrong or said)}
+            self._send_json({"ok": not code, "said": said, "notes": notes, **(failed if code else {}),
+                             "proxy": proxy_connect.rows()}, status=409 if code and not some else 200)
             return
 
         # POST /api/extensions/approve — a human accepts an extension after review

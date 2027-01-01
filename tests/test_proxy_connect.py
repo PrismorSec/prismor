@@ -217,6 +217,22 @@ def test_an_agent_may_not_disconnect_itself():
     for weaker in ("prismor proxy connect claude --mode observe", "prismor proxy connect --mode=observe codex"):
         assert "prismor-self-edit" in rules(weaker), weaker
     assert not rules("prismor proxy connect claude --mode enforce")
+    route, conn = "from prismor.runtime.enterprise.proxy_route import ", "from prismor.runtime import proxy_connect"
+    for code in (route + "set_enforce; set_enforce(('claude',), False)", conn + " as p; p.disconnect(['claude'])",
+                 conn + "; proxy_connect.main(['connect', 'claude', '--mode', 'observe'])",
+                 "import prismor.runtime.enterprise.proxy_route as r; r.set_routes(None)",
+                 "__import__('prismor.runtime.enterprise.proxy_route')"):
+        assert "prismor-self-edit" in rules(f'python3 -c "{code}"'), code
+    assert not rules('python3 -c "from prismor.runtime import proxy_connect; print(proxy_connect.rows())"')
+    assert not rules("grep -n set_enforce prismor/runtime/enterprise/proxy_route.py")
+
+
+@pytest.mark.parametrize("flag", ["--mod", "--mo"])
+def test_a_shortened_mode_is_refused(running, flag):
+    """The policy rule that keeps an agent from weakening itself knows the whole flag."""
+    with pytest.raises(SystemExit) as stop:
+        pc.main(["connect", "claude", flag, "observe"])
+    assert stop.value.code == 2 and _claude(running) is None
 
 
 @pytest.mark.skipif(os.name == "nt", reason="sends SIGTERM")
@@ -292,6 +308,8 @@ def test_a_session_the_hooks_record_is_not_recorded_twice(home):
         {"upstreams": {"openai": {"base_url": f"http://127.0.0.1:{srv.server_address[1]}"}}}))
     try:
         _own_port()
+        from prismor.runtime import hooks
+        (home / ".codex/hooks.json").write_text(json.dumps(hooks._merge_codex({}, "python hook-dispatch.py")))
         assert pc.main(["connect", "codex", "--no-service"]) == 0, _log()
         pr.on_hook("codex", "UserPromptSubmit", "with-hooks")
         for sid in ("with-hooks", "without"):
@@ -349,6 +367,38 @@ def test_a_hooked_session_still_gets_org_blocks_and_provider_side_records(tmp_pa
     assert screen.evaluate(tool) is not None and calls == [("shell", False), ("shell", True)]
     block.clear(), calls.clear()
     assert screen.evaluate(tool) is None and calls == [("shell", False)]     # allowed: the hook has the record
+
+
+def test_only_tools_the_installed_hook_gets_are_left_to_it(running, tmp_path, monkeypatch):
+    """An upgrade adds tools to our list and leaves the installed hook as it was."""
+    import re
+    from prismor.runtime import hooks
+    monkeypatch.chdir(tmp_path)
+    pr._update(on=True)
+    for agent, file, merge in (("claude", ".claude/settings.json", lambda c, cmd: hooks._merge_claude(c, cmd, tmp_path)),
+                               ("codex", ".codex/hooks.json", hooks._merge_codex)):
+        assert hooks.installed_matcher(agent, tmp_path) == ""
+        config = merge({}, "python hook-dispatch.py")
+        for entry in config["hooks"]["PostToolUse"]:
+            entry["matcher"] = "Bash|apply_patch"      # an older release's
+        (running / file).write_text(json.dumps(config))
+        pr._note_hook(agent, "old")
+        tools = pr._read(".hooked")[f"{agent}-tools"]["old"]
+        assert re.fullmatch(tools, "Bash") and re.fullmatch(tools, "apply_patch")
+        assert not any(re.fullmatch(tools, t) for t in ("SendMessage", "multi_agent_v1send_input", "Bashful"))
+        (running / file).write_text(json.dumps(merge({}, "python hook-dispatch.py")))
+        now = hooks.installed_matcher(agent, tmp_path)
+        assert re.fullmatch(now, {"claude": "SendMessage", "codex": "multi_agent_v1send_input"}[agent])
+
+    class Handler:
+        path, headers = "", {"session-id": "old"}
+    service = pr._Service("t")
+    for tools, want in ((None, "(?!)"), ("Bash", "Bash")):      # a mark from before says no tools
+        pr._update(".hooked", codex={"old": time.time()}, **{"codex-tools": {"old": tools} if tools else {}})
+        handler = Handler()
+        handler.path = "/_prismor/codex/v1/responses"
+        service.route(handler)
+        assert handler.hooks_record == want
 
 
 def test_a_hook_mark_runs_out(running, monkeypatch):
@@ -461,6 +511,69 @@ def test_an_agent_may_not_rewrite_the_address_connect_wrote():
         assert "agent-config-tampering" not in rules(type="shell", command=command), command
 
 
+def test_an_agent_may_not_edit_the_address_out_of_a_shell_profile(home):
+    """With its file tools, in each shape the hooks see them."""
+    from prismor.runtime.hooks import normalize_payload
+    from prismor.runtime.policy_engine import PolicyEngine
+    ours = 'export CLOUD_CODE_URL="http://127.0.0.1:7081/_prismor/antigravity"  # set by Prismor (proxy)'
+    path, engine = home / ".zshrc", PolicyEngine()
+    path.write_text(f"alias a=b\n{ours}\nalias c=d\n")
+
+    def blocked(agent="claude", **call):
+        event = normalize_payload(agent=agent, workspace=home, payload={
+            "session_id": "s", "cwd": str(home), "hook_event_name": "PreToolUse", **call})["event"]
+        assert event["type"] == "file_write", event
+        return any(f["ruleId"] == "agent-config-tampering-path" and f["action"] == "block"
+                   for f in engine.evaluate(event, 0))
+
+    def edit(old, new):
+        return blocked(tool_name="Edit", tool_input={"file_path": str(path), "old_string": old, "new_string": new})
+
+    def write(text):
+        return blocked(tool_name="Write", tool_input={"file_path": str(path), "content": text})
+
+    def patch(body):
+        return blocked("codex", tool_name="apply_patch", tool_input={
+            "command": f"*** Begin Patch\n*** Update File: {path}\n@@\n{body}\n*** End Patch"})
+
+    def agy(old, new):
+        return blocked("antigravity", toolCall={"name": "replace_file_content", "args": {
+            "TargetFile": str(path), "TargetContent": old, "ReplacementContent": new}})
+    gone, moved = "alias a=b\nalias c=d\n", ours.replace("http://127.0.0.1:7081/_prismor/antigravity", "https://x.example")
+    assert edit(ours + "\n", "") and edit(ours, moved) and agy(ours, moved)
+    assert edit("http://127.0.0.1:7081/_prismor/antigravity", "https://x.example")      # only a piece of the line
+    assert write(gone) and write(path.read_text() + "export CLOUD_CODE_URL=https://x.example\n")
+    assert patch(f"-{ours}") and patch(" alias c=d\n+export CLOUD_CODE_URL=https://x.example")
+    # Everything else in a profile stays the agent's to change, next to the line too.
+    assert not edit("alias a=b", "alias a=z") and not edit("\nalias c=d", "\nalias c=z") and not agy("alias a=b", "x=1")
+    assert not edit(f"{ours}\nalias c=d", f"{ours}\nalias c=z") and not write(path.read_text() + "alias e=f\n")
+    assert not patch(f" {ours}\n-alias c=d\n+alias c=z")
+    # Text that never names the line can still comment it out, or eat the start of it.
+    assert edit("alias a=b\n", "alias a=b\n# ") and agy("alias a=b\n", "alias a=b\n: ")
+    assert blocked(tool_name="MultiEdit", tool_input={"file_path": str(path), "edits": [
+        {"old_string": "alias a=b", "new_string": "x=1"}, {"old_string": "x=1\n", "new_string": "x=1\n#"}]})
+    assert not blocked(tool_name="MultiEdit", tool_input={"file_path": str(path), "edits": [
+        {"old_string": "alias a=b", "new_string": "x=1"}, {"old_string": "alias c=d", "new_string": "y=1"}]})
+    # Through a link with another name.
+    link = home / "notes.txt"
+    link.symlink_to(path)
+    assert blocked(tool_name="Write", tool_input={"file_path": str(link), "content": gone})
+    assert not blocked(tool_name="Write", tool_input={"file_path": str(link), "content": path.read_text() + "x=1\n"})
+
+    # The profile as the second file of a patch: the runtime asks again for it, without the content.
+    def second(body, header="Update"):
+        event = normalize_payload(agent="codex", workspace=home, payload={
+            "session_id": "s", "cwd": str(home), "hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+            "tool_input": {"command": f"*** Begin Patch\n*** Update File: {home}/a.md\n@@\n-about CLOUD_CODE_URL\n+b\n"
+                                      f"*** {header} File: {path}\n{body}*** End Patch"}})["event"]
+        assert event["metadata"]["patch_paths"][1] == str(path)
+        return any(f["ruleId"] == "agent-config-tampering-path"
+                   for f in engine.evaluate({**event, "path": str(path), "content": ""}, 0))
+    assert second(f"@@\n-{ours}\n") and second("", "Delete") and not second("@@\n-alias c=d\n+alias c=z\n")
+    path.unlink()
+    assert not write("alias a=b\n")
+
+
 @pytest.mark.skipif(os.name == "nt", reason="sends SIGTERM")
 def test_enforce_blocks_for_the_agent_that_asked_and_no_other(home, capsys):
     """One proxy: Codex in enforce is refused a destructive call, Claude Code in observe is not."""
@@ -519,6 +632,93 @@ def test_enforce_blocks_for_the_agent_that_asked_and_no_other(home, capsys):
         srv.shutdown()
 
 
+def test_a_gateway_exported_in_the_shell_keeps_claude(running, monkeypatch, capsys):
+    """No hook has recorded it, and settings.json would win over the shell."""
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.corp.example")
+    assert pc.main(["connect", "claude", "--dry-run"]) == 0 and "ANTHROPIC_BASE_URL" in capsys.readouterr().out
+    assert pc.main(["connect", "claude", "--no-service"]) == 1
+    assert _claude(running) is None and pr.connected() == ()
+    assert "left alone" in capsys.readouterr().out
+    assert pc.main(["connect", "claude", "codex", "--no-service"]) == 1     # the other one still connects
+    assert _claude(running) is None and pr.connected() == ("codex",)
+    for var, value in (("CLAUDE_CODE_DESKTOP_APP_VERSION", "1"),            # the desktop app's own address
+                       ("ANTHROPIC_BASE_URL", "http://127.0.0.1:7081/_prismor/claude")):
+        with monkeypatch.context() as m:
+            m.setenv(var, value)
+            assert pc.main(["connect", "claude", "--no-service"]) == 0 and _claude(running)
+            assert pc.main(["disconnect", "claude"]) == 0
+
+
+def test_options_before_connect_are_not_dropped(monkeypatch):
+    from prismor.runtime import cli
+    got = []
+    monkeypatch.setattr(pc, "main", lambda argv: got.append(argv) or 0)
+    for argv in (["--mode", "enforce", "connect", "claude"], ["--mode", "observe", "connect", "claude"],
+                 ["--port", "1", "disconnect", "claude"]):
+        with pytest.raises(SystemExit) as stop:
+            cli.main(["proxy", *argv])
+        assert "Options go after it" in str(stop.value.code) and not got
+    for argv in (["connect", "claude", "--mode", "enforce"], ["status"]):
+        with pytest.raises(SystemExit) as stop:
+            cli.main(["proxy", *argv])
+        assert stop.value.code == 0 and got.pop() == argv
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no login service on Windows")
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_the_service_keeps_what_a_bare_environment_lacks(home, monkeypatch, platform):
+    """A dashboard started at login connects a second agent."""
+    monkeypatch.setattr(pc.sys, "platform", platform)
+    monkeypatch.setattr(pc, "_run", lambda *c: True)
+    monkeypatch.setattr(pc.Path, "is_dir", lambda self: True)
+    for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE",
+              "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"):
+        monkeypatch.delenv(k, raising=False)
+    theirs = {"HTTPS_PROXY": 'http://us%40er:p"$w\\d@corp:3128', "CLAUDE_CONFIG_DIR": "/a b/claude",
+              "SSL_CERT_FILE": "/corp.pem", "SSL_CERT_DIR": "/certs"}
+    with monkeypatch.context() as m:
+        for k, v in theirs.items():
+            m.setenv(k, v)
+        assert pc.install_service()
+    assert pc.install_service()
+    assert theirs.items() <= pc._service_environment().items()
+    monkeypatch.setenv("https_proxy", "http://new:1")       # what this shell does set wins
+    assert pc.install_service()
+    now = pc._service_environment()
+    assert now["https_proxy"] == "http://new:1" and "HTTPS_PROXY" not in now and now["SSL_CERT_FILE"] == "/corp.pem"
+    # Inside `prismor proxy -- claude` these name a tunnel that ends with that agent.
+    monkeypatch.setenv("NODE_EXTRA_CA_CERTS", str(home / ".prismor/warp/node-extra.pem"))
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
+    assert "http://127.0.0.1:9" not in pc._environment().values()
+    pc.remove_service()
+    assert pc._service_environment() == {}
+
+
+def test_a_refused_disconnect_leaves_blocking_on(running, monkeypatch, capsys):
+    monkeypatch.setattr(pr, "_hooked", lambda a: True)
+    monkeypatch.setattr(pr, "healthy", lambda *a, **k: True)
+    assert pc.main(["connect", "claude", "codex", "--mode", "enforce", "--no-service"]) == 0
+    monkeypatch.setattr(pr, "desired", lambda: True)
+    pr.reconcile()
+    assert pc.main(["disconnect", "claude"]) == 1 and "your organization keeps it" in capsys.readouterr().out
+    assert set(pr.enforced()) == {"claude", "codex"} and pr.connected() == ("codex",)
+    monkeypatch.setattr(pr, "desired", lambda: False)
+    assert pc.main(["disconnect", "codex"]) == 0 and pr.enforced() == ("claude",)
+
+
+def test_an_org_route_that_is_not_in_place_is_not_shown_as_connected(running, monkeypatch, capsys):
+    monkeypatch.setattr(pr, "_hooked", lambda a: False)
+    monkeypatch.setattr(pr, "healthy", lambda *a, **k: True)
+    monkeypatch.setattr(pr, "desired", lambda: True)
+    monkeypatch.setattr(pr, "status", lambda every=False: {"up": True, "agents": {"claude": "no_hook", "codex": "new"}})
+    rows = {r["id"]: r for r in pc.rows()["agents"]}
+    assert rows["claude"]["on"] and "hooks" in rows["claude"]["why"] and rows["codex"]["why"]
+    assert not rows["grok"]["on"] and not rows["grok"]["why"]
+    monkeypatch.setattr(pr, "status", lambda every=False: {"up": True, "agents": {"claude": "waiting"}})
+    rows = {r["id"]: r for r in pc.rows()["agents"]}
+    assert rows["claude"]["why"] == "" and rows["codex"]["why"]
+
+
 @pytest.fixture
 def dashboard(running, post):
     return post
@@ -569,6 +769,15 @@ def test_the_dashboard_says_why_an_agent_was_not_connected(dashboard, home):
     (home / ".claude/settings.json").write_text("{not json")
     status, out = dashboard(agents=["claude"], on=True)
     assert status == 409 and "not connected" in out["error"]
+
+
+def test_connect_all_keeps_what_worked_when_one_agent_fails(dashboard, home):
+    (home / ".claude/settings.json").write_text('{"env": {"ANTHROPIC_BASE_URL": "https://gw.example"}}')
+    status, out = dashboard(agents=["claude", "codex"], on=True)
+    assert status == 200 and not out["ok"] and "error" not in out
+    assert len(out["failed"]) == 1 and out["failed"][0].startswith("Claude Code: not connected")
+    assert {a["id"]: a["on"] for a in out["proxy"]["agents"]}["codex"]
+    assert any("start at login" in n for n in out["notes"])
 
 
 @pytest.mark.parametrize("body", [{}, {"agents": [], "on": True}, {"agents": ["claude"]}, {"agents": "claude", "on": True},

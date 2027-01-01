@@ -131,13 +131,16 @@ def connected() -> Tuple[str, ...]:
     return tuple(a for a in _read().get("connected") or [] if a in _EDIT)
 
 
-def change_connected(add: Tuple[str, ...] = (), drop: Tuple[str, ...] = ()) -> Tuple[str, ...]:
+def change_connected(add: Tuple[str, ...] = (), drop: Tuple[str, ...] = (),
+                     still_on: Tuple[str, ...] = ()) -> Tuple[str, ...]:
+    """``still_on``: dropped agents the org keeps on the proxy, which go on blocking if they did."""
     from prismor.runtime.store import file_lock
     with file_lock(_file()):
         state = _read()
         now = [a for a in dict.fromkeys([*(state.get("connected") or []), *add]) if a not in drop]
         _replace(_file(), json.dumps({**state, "connected": now,
-                                      "enforce": [a for a in state.get("enforce") or [] if a not in drop]}))
+                                      "enforce": [a for a in state.get("enforce") or []
+                                                  if a not in drop or a in still_on]}))
     return tuple(now)
 
 
@@ -590,9 +593,15 @@ def _note_hook(agent: str, session_id: str) -> None:
     """Tell the proxy that hooks record this session, so that it does not as well."""
     if agent not in AGENTS or not session_id or not _file().exists():
         return
-    known = _read(".hooked").get(agent) or {}
+    marks = _read(".hooked")
+    known = marks.get(agent) or {}
     if time.time() - float(known.get(session_id) or 0) > 600:
-        _update(".hooked", **{agent: _recent({**known, session_id: time.time()}, HOOK_KEEP)})
+        from prismor.runtime.hooks import installed_matcher
+        now = _recent({**known, session_id: time.time()}, HOOK_KEEP)
+        # With the tools those hooks are really called for: an upgrade widens our
+        # list and leaves the installed one as it was.
+        tools = {**(marks.get(f"{agent}-tools") or {}), session_id: installed_matcher(agent, Path.cwd())}
+        _update(".hooked", **{agent: now, f"{agent}-tools": {s: t for s, t in tools.items() if s in now}})
 
 
 def _recent(sessions: Dict[str, float], keep: float = SEEN_KEEP) -> Dict[str, float]:
@@ -681,10 +690,10 @@ class _Service:
             now = time.time()
             # ponytail: only agents that send the id their hooks log under. Grok and
             # Antigravity do not, so with hooks they are still recorded twice.
-            if sid in _recent(_read(".hooked").get(name) or {}, HOOK_KEEP):
-                from prismor.runtime import hooks
-                handler.hooks_record = {"claude": hooks._CLAUDE_TOOL_MATCHER,
-                                        "codex": hooks._CODEX_TOOL_MATCHER}.get(name, "")
+            marks = _read(".hooked")
+            if sid in _recent(marks.get(name) or {}, HOOK_KEEP):
+                # "(?!)", which matches no tool, when that hook did not say which.
+                handler.hooks_record = (marks.get(f"{name}-tools") or {}).get(sid) or "(?!)"
             with self.lock:
                 # Saved before the reply, so the hook for the first tool call sees it.
                 if sid and now - self.seen[name].get(sid, 0) > 600:

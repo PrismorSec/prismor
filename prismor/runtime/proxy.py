@@ -2279,14 +2279,16 @@ class Screen:
         except Exception as exc:
             sys.stderr.write(f"[prismor-proxy] provider-side call not recorded: {exc}\n")
 
-    def connect_refusal(self, url: str) -> Optional[str]:
+    def connect_refusal(self, url: str, model_host: bool = False) -> Optional[str]:
         """Why the agent may not open a connection to ``url``, or None. Logged
-        once per address: an agent opens the same few connections all day."""
+        once per address: an agent opens the same few connections all day.
+        ``model_host``: the agent's own, refused when denied but not for being
+        absent from an egress allowlist."""
         key = "connect" + url
         known, finding = self._cached(key)
         if not known:
             event = self._base("PreToolUse", None)
-            event["metadata"].update(tool_name="connect", proposed=False)
+            event["metadata"].update(tool_name="connect", proposed=False, model_host=model_host)
             event.update(type="network", url=url)
             try:
                 decision = self.evaluate(event, rate_accounting=False)

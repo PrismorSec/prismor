@@ -7004,6 +7004,73 @@ def _resolve_path(path: str) -> str:
     return "\n".join(seen)
 
 
+_SHELL_PROFILE = re.compile(r"(?:^|[/\\])\.(?:zshrc|zlogin|bash_profile|bash_login|profile|bashrc)$")
+_OLD_KEYS = ("old_string", "old_str", "old_text", "oldstring", "oldtext", "target", "targetcontent")
+_NEW_KEYS = ("new_string", "new_str", "new_text", "newstring", "newtext", "replacement", "replacementcontent")
+
+
+def _edit_calls(value: Any) -> List[Tuple[str, str]]:
+    """(old, new) of each edit in a tool call's arguments, in any agent's spelling."""
+    if isinstance(value, list):
+        return [e for v in value for e in _edit_calls(v)]
+    if not isinstance(value, dict):
+        return []
+    args = {str(k).lower(): v for k, v in value.items() if isinstance(v, str)}
+    old = next((args[k] for k in _OLD_KEYS if k in args), None)
+    if old is not None:
+        return [(old, next((args[k] for k in _NEW_KEYS if k in args), ""))]
+    return [e for v in value.values() for e in _edit_calls(v)]
+
+
+def _patch_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value if re.search(r"(?m)^\*\*\* (?:Add|Update|Delete) File:", value) else ""
+    inner = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return next(filter(None, map(_patch_text, inner)), "")
+
+
+def _model_address_edit(event: Dict[str, Any]) -> str:
+    """"CLOUD_CODE_URL" when a write to a shell profile adds, changes or removes that
+    line: `prismor proxy connect antigravity` keeps the agent's model address there.
+
+    ponytail: compares the lines that name it, so shell code above it that stops the
+    profile early, or a later file that sets it again, is not seen."""
+    path, name = str(event.get("path") or ""), "CLOUD_CODE_URL"
+    if event.get("type") != "file_write" or not any(map(_SHELL_PROFILE.search, _resolve_path(path).split("\n"))):
+        return ""
+    meta, new = event.get("metadata"), str(event.get("content") or "")
+    meta = meta if isinstance(meta, dict) else {}
+
+    def lines(text: str, sign: str = "") -> List[str]:
+        return sorted(ln[len(sign):].strip() for ln in text.splitlines() if name in ln and ln.startswith(sign))
+    try:
+        with open(Path(str(meta.get("cwd") or "."), Path(path).expanduser()), encoding="utf-8", errors="replace") as fh:
+            text = fh.read(1 << 20)
+    except (OSError, ValueError, RuntimeError):
+        text = ""
+    patch = _patch_text(new) or _patch_text(meta)   # the content is left out for a patch's later files
+    if patch:
+        for section in re.split(r"(?m)^(?=\*\*\* (?:Add|Update|Delete) File:)", patch):
+            head = re.match(r"\*\*\* (\w+) File:[ \t]*(.+?)[ \t]*(?:\n|\Z)", section)
+            if head and (path == head[2] or path.endswith("/" + head[2])) and (
+                    lines(text) if head[1] == "Delete" else lines(section, "-") != lines(section, "+")):
+                return name
+        return ""
+    edits = _edit_calls(meta)
+    if edits:
+        after = text
+        for old, put in edits:
+            after = after.replace(old, put) if old else after
+        # Done on the file, since an edit next to the line can comment it out. When the
+        # file is not here to read, or has the edit already, by what the edit itself names.
+        if after != text:
+            return name if lines(after) != lines(text) else ""
+        return name if lines("\n".join(o for o, _ in edits)) != lines("\n".join(n for _, n in edits)) else ""
+    if not lines(new) and re.search(r'(?i)"(?:command|mode)": "(?:append|insert)"|insert_?line', json.dumps(meta, default=str)):
+        return ""               # adds to the file, so it cannot take the line out
+    return name if lines(text) != lines(new) else ""
+
+
 def _extract_fields(event: Dict[str, Any]) -> Dict[str, str]:
     """Extract all matchable fields from an event."""
     combined_parts = []
@@ -7029,6 +7096,7 @@ def _extract_fields(event: Dict[str, Any]) -> Dict[str, str]:
     return {
         "command": _normalize_command(raw_command, str((event.get("metadata") or {}).get("cwd") or "")),
         "path": _resolve_path(raw_path),
+        "model_address": _model_address_edit(event),
         "url": str(event.get("url", "")),
         "combined_text": "\n".join(combined_parts),
         # MCP identity + arguments, exposed so a custom guardrail can match on

@@ -251,7 +251,7 @@ def test_live_model_sockets_are_refused_in_enforce_and_logged_in_observe(tmp_pat
         conn.request("GET", path, headers=ws)
         assert conn.getresponse().status == status
         tunnel.shutdown()
-    assert asked == ["wss://api.openai.com/v1/realtime"] and len(opened) == 2
+    assert [u for u in asked if u.startswith("wss:")] == ["wss://api.openai.com/v1/realtime"] and len(opened) == 2
 
 
 def test_policy_decides_which_other_hosts_the_agent_reaches(tmp_path, monkeypatch):
@@ -279,6 +279,74 @@ def test_connect_check_uses_the_egress_policy(tmp_path):
         s = Screen(workspace=tmp_path, mode=mode, session_id="c")
         s.evaluate = lambda *a, **k: 1 / 0
         assert bool(s.connect_refusal("https://fine.example/")) is refused
+
+
+def test_a_denied_model_host_is_refused_before_it_is_decrypted(tmp_path):
+    """The list of decrypted hosts must not double as an egress exemption."""
+    import yaml
+    from prismor.runtime.proxy import Screen
+    (tmp_path / ".prismor").mkdir()
+
+    def screen(**egress):
+        (tmp_path / ".prismor" / "policy.yaml").write_text(yaml.safe_dump({"version": "1.0", "settings": {
+            "egress": {"enabled": True, "mode": "enforce", **egress}}}))
+        return Screen(workspace=tmp_path, mode="enforce", session_id="c")
+    s = screen(default="allow", deny=[{"host": "api.deepseek.com"}])
+    _ca, tunnel = _tunnel(tmp_path, judge=s.connect_refusal)
+    for host, status in (("api.deepseek.com", b"403"), ("api.groq.com", b"200")):
+        with socket.create_connection(("127.0.0.1", tunnel.server_address[1]), timeout=10) as sock:
+            sock.sendall(f"CONNECT {host}:443 HTTP/1.1\r\n\r\n".encode())
+            assert status in sock.recv(200), host
+    tunnel.shutdown()
+    # The agent's own model host is not cut off by an allowlist, only by a deny.
+    s = screen(default="deny", allow=[{"host": "pypi.org"}], deny=[{"host": "api.openai.com"}])
+    assert s.connect_refusal("https://api.anthropic.com/", model_host=True) is None
+    assert s.connect_refusal("https://api.openai.com/", model_host=True)
+    assert s.connect_refusal("https://api.groq.com/")
+
+
+def test_run_warp_tells_the_agents_own_model_hosts_apart(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    got, asked = {}, {}
+
+    def start(*a, **kw):
+        got.update(kw)
+        raise RuntimeError("stop")
+    screen = SimpleNamespace(connect_refusal=lambda url, model_host=False: asked.update({url: model_host}))
+    server = SimpleNamespace(RequestHandlerClass=type("H", (), {"screen": screen}), serve_forever=lambda: None,
+                             server_address=("127.0.0.1", 1))
+    config = SimpleNamespace(warp_hosts=["api.groq.com", "mine.example"], upstreams={})
+    monkeypatch.setenv("PRISMOR_HOME", str(tmp_path))
+    monkeypatch.setattr(warp, "build_proxy_server", lambda *a, **kw: (server, tmp_path, None, config))
+    monkeypatch.setattr(warp, "start_tunnel", start)
+    with pytest.raises(RuntimeError, match="stop"):
+        warp.run_warp(["true"])
+    for host in ("api.anthropic.com", "api.groq.com", "mine.example", "api.mistral.ai", "cli-chat-proxy.grok.com", "pypi.org"):
+        got["judge"](f"https://{host}/")
+    got["judge"]("wss://api.openai.com/v1/realtime")     # cannot be screened, so an allowlist still holds
+    assert [u.split("/")[2] for u, own in asked.items() if own] == ["api.anthropic.com", "api.groq.com", "mine.example"]
+
+
+def test_every_model_call_to_a_model_only_host_is_diverted(rig):
+    ca, _port, stub_port = rig
+    tunnel = warp.start_tunnel(ca.server_context(["api.mistral.ai"]), stub_port, hosts=["api.mistral.ai"])
+
+    def post(path, kind="application/json"):
+        conn = _via(ca, tunnel.server_address[1], "api.mistral.ai")
+        conn.request("POST", path, b"{}", {"Content-Type": kind})
+        return conn.getresponse().status
+    for path in ("/v1/fim/completions", "/v1/agents/completions", "/v1/conversations", "/beta/completions"):
+        _Stub.seen = []
+        post(path)
+        assert [s[0] for s in _Stub.seen] == [path]
+    handler = object.__new__(type("_D", (warp._Decrypted,), {"divert_port": 1}))
+    handler.command, handler.path, handler.headers = "POST", "/v1/files", {"Content-Type": "multipart/form-data; boundary=x"}
+    for host, kind, diverted in (("api.mistral.ai", "multipart/form-data; boundary=x", False),
+                                 ("api.mistral.ai", "application/json", True),
+                                 ("api.openai.com", "application/json", False)):
+        handler.upstream, handler.headers = (host, 443), {"Content-Type": kind}
+        assert handler._diverts() is diverted
+    tunnel.shutdown()
 
 
 class _Corp(BaseHTTPRequestHandler):

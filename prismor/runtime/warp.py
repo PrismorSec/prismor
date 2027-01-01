@@ -57,19 +57,23 @@ from prismor.runtime.proxy import (
 )
 from prismor.runtime.store import prismor_home
 
+#: Providers that serve nothing but models, which agent frameworks call by name.
+#: Each has model calls on paths of its own (Mistral's /v1/agents/completions,
+#: DeepSeek's /beta/completions), so every POST to them goes to the proxy.
+MODEL_HOSTS = frozenset({
+    "api.groq.com", "api.mistral.ai", "api.deepseek.com", "api.x.ai", "api.together.xyz",
+    "api.fireworks.ai", "api.cerebras.ai", "router.huggingface.co"})
+
 #: Hosts agents call for model traffic. Only these are decrypted, and only
 #: their generation paths are diverted; each diverted call goes back to the
 #: host it was sent to. Seen live 2026-11-21: Codex with a ChatGPT login calls
 #: chatgpt.com, agy calls daily-cloudcode-pa, OpenCode's default model calls
 #: opencode.ai.
-INTERCEPT_HOSTS = frozenset(
+INTERCEPT_HOSTS = MODEL_HOSTS | frozenset(
     {urlsplit(u["base_url"]).hostname for u in DEFAULT_UPSTREAMS.values()
      if u["base_url"].startswith("https://")}
     | {"chatgpt.com", "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com",
-       "opencode.ai", "openrouter.ai",
-       # OpenAI-compatible providers that agent frameworks call by name.
-       "api.groq.com", "api.mistral.ai", "api.deepseek.com", "api.x.ai", "cli-chat-proxy.grok.com",
-       "api.together.xyz", "api.fireworks.ai", "api.cerebras.ai", "router.huggingface.co"})
+       "opencode.ai", "openrouter.ai", "cli-chat-proxy.grok.com"})
 
 
 def env_model_hosts(env: Mapping[str, str]) -> Set[str]:
@@ -336,11 +340,15 @@ class _Decrypted(BaseHTTPRequestHandler):
     def _diverts(self) -> bool:
         """Model traffic goes to the proxy. Besides generation that is token
         counting and embeddings (masked there), and batches and the like, which
-        the proxy masks in observe and refuses in enforce."""
+        the proxy masks in observe and refuses in enforce. So is any path we do
+        not know on a host that serves only models; a multipart form is a file
+        upload there, never a prompt."""
         return bool(self.divert_port) and bool(
             generation_route(self.path)
-            or (self.command == "POST" and (is_unscreened_model_path(self.path)
-                                            or is_passthrough(self.path))))
+            or (self.command == "POST" and (
+                is_unscreened_model_path(self.path) or is_passthrough(self.path)
+                or (self.upstream[0] in MODEL_HOSTS
+                    and not (self.headers.get("Content-Type") or "").lower().startswith("multipart/")))))
 
     def __init__(self, request, client_address, server, upstream) -> None:
         self.upstream = upstream
@@ -514,12 +522,13 @@ class _Tunnel(BaseHTTPRequestHandler):
         except ValueError:
             self.send_error(400)
             return
+        # Before the decrypt branch: a model host that policy denies is denied too.
+        where = f"[{host}]" if ":" in host else host
+        reason = self.judge and self.judge(f"https://{where}" + ("/" if port == 443 else f":{port}/"))
+        if reason:
+            self.send_error(403, _one_line(reason))
+            return
         if host not in self.hosts:
-            where = f"[{host}]" if ":" in host else host
-            reason = self.judge and self.judge(f"https://{where}" + ("/" if port == 443 else f":{port}/"))
-            if reason:
-                self.send_error(403, _one_line(reason))
-                return
             try:
                 up = _dial(host, port)
             except OSError:
@@ -543,8 +552,7 @@ def start_tunnel(tls: ssl.SSLContext, divert_port: int,
                  judge: Optional[Callable[[str], Optional[str]]] = None) -> _ThreadingHTTPServer:
     """Bind the CONNECT proxy on a kernel-picked loopback port and serve it.
 
-    ``judge`` gets the address of each host that is not decrypted and returns a
-    refusal, or None to connect.
+    ``judge`` gets the address of each host and returns a refusal, or None to connect.
     """
     check = staticmethod(judge) if judge else None
     decrypted = type("_D", (_Decrypted,), {"divert_port": divert_port, "token": token,
@@ -626,13 +634,20 @@ def run_warp(command: Sequence[str], *, mode: str = "observe",
     hosts = INTERCEPT_HOSTS | env_model_hosts(os.environ) | set(config.warp_hosts)
     for host in hosts:
         config.upstreams.setdefault(f"warp:{host}", {"base_url": f"https://{host}"})
+    # An allowlist is written for an agent's tools and would cut off its own model,
+    # so that host needs no entry there; a deny still stops it. The hosts left out here
+    # were refused under `default: deny` while they were only tunnelled, and still are.
+    own = (hosts - MODEL_HOSTS - {"cli-chat-proxy.grok.com"}) | set(config.warp_hosts)
+    screen = server.RequestHandlerClass.screen
     token = secrets.token_urlsafe(24)
     server.RequestHandlerClass.warp_token = token
     threading.Thread(target=server.serve_forever, daemon=True).start()
     ca = LocalCA.load_or_create(prismor_home() / "warp")
     tunnel = start_tunnel(ca.server_context(hosts), server.server_address[1], hosts=hosts,
                           token=token, enforce=mode == "enforce",
-                          judge=server.RequestHandlerClass.screen.connect_refusal)
+                          # Not for wss://: a live session cannot be screened, so the allowlist holds.
+                          judge=lambda url: screen.connect_refusal(
+                              url, model_host=url.startswith("https://") and urlsplit(url).hostname in own))
     url = f"http://127.0.0.1:{tunnel.server_address[1]}"
     env = child_env(os.environ, url, ca.write_trust_files(os.environ), hosts)
 

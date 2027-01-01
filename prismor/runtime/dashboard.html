@@ -11623,7 +11623,7 @@ function gsStepAgents() {
 
 let _gsProxyNotes = [];
 function gsStepProxy() {
-  const px = _gs.proxy || {agents: []}, all = px.agents, on = all.filter(a => a.on), off = all.filter(a => !a.on);
+  const px = _gs.proxy || {agents: []}, all = px.agents, on = all.filter(a => a.on && !a.why), off = all.filter(a => !a.on);
   const how = {antigravity: 'Open a new terminal before you start it.'};
   const cost = {claude: ' While connected, /remote-control and claude.ai connectors are off in Claude Code, and the Claude desktop app is not covered.'};
   const text = a => !a.on ? 'Its model calls go straight to the provider.' + (cost[a.id] || '')
@@ -11640,7 +11640,7 @@ function gsStepProxy() {
       more: gsMore('proxywrap', 'Show examples', gsCmd('A coding agent, such as Goose, OpenCode, Qwen Code or OpenHands:', 'prismor proxy --mode enforce -- goose')
         + gsCmd('An app built on a Python agent framework:', 'prismor proxy --mode enforce -- python app.py')
         + gsCmd('An app built on a Node agent framework (Node 22.21 or newer):', 'prismor proxy --mode enforce -- node app.mjs'))});
-  return gsCard({n: 2, done: all.length > 0 && !off.length, title: 'Send model calls through Prismor',
+  return gsCard({n: 2, done: all.length > 0 && on.length === all.length, title: 'Send model calls through Prismor',
     sub: 'Prismor masks secrets in each prompt and records the call before it leaves this computer. Your logins are not changed.',
     meta: all.length ? fmtNum(on.length) + ' of ' + fmtNum(all.length) + ' connected' : '',
     action: off.length > 1 ? gsBtn('Connect all', 'gsProxy(' + gsIds(off) + ',true)', true) : '',
@@ -11734,8 +11734,8 @@ function gsProxy(ids, on) {
   // Starting the proxy for the first time can take most of this.
   return gsRun(async () => {
     const r = await apiFetch('/api/proxy/connect', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({agents: ids, on}), timeoutMs: 45000});
-    _gsProxyNotes = on ? r.notes || [] : [];
-    toast(on ? 'Connected. Restart open sessions to use it.' : 'Disconnected. Open sessions change over when you restart them.');
+    _gsProxyNotes = on ? [...(r.failed || []), ...(r.notes || [])] : [];
+    toast(r.failed ? 'Some agents were connected, others were not. The reason is under the list.' : on ? 'Connected. Restart open sessions to use it.' : 'Disconnected. Open sessions change over when you restart them.');
   });
 }
 async function gsSwitch(id, to) {

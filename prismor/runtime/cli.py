@@ -516,6 +516,11 @@ def _cmd_proxy_mint(args: argparse.Namespace, rest: List[str]) -> Any:
 
 
 # ── proxy: the LLM lane ──────────────────────────────────────────────
+#: The parser's defaults, to tell which options were given.
+_PROXY_DEFAULTS = {"port": 7080, "host": "127.0.0.1", "mode": None, "config": None,
+                   "session_id": "", "agent_name": "", "judge": "", "judge_budget_ms": 0, "lock_network": False}
+
+
 def _cmd_proxy(args: argparse.Namespace, **_: Any) -> Any:
     from pathlib import Path as _Path
     warp_cmd = [a for a in (getattr(args, "warp_command", None) or [])]
@@ -523,7 +528,15 @@ def _cmd_proxy(args: argparse.Namespace, **_: Any) -> Any:
         return _cmd_proxy_mint(args, warp_cmd[1:])
     if warp_cmd and warp_cmd[0] in ("connect", "disconnect", "status"):
         from prismor.runtime.proxy_connect import main as _connect
+        # These words take their own options; one written before them belongs to
+        # running a proxy and would be dropped without a word.
+        early = [f"--{k.replace('_', '-')}" for k, v in _PROXY_DEFAULTS.items() if getattr(args, k, v) != v]
+        if early:
+            sys.exit(f"prismor proxy: {', '.join(early)} does nothing before `{warp_cmd[0]}`. Options go after "
+                     f"it: prismor proxy {' '.join(warp_cmd)}"
+                     + (f" --mode {args.mode}" if args.mode and warp_cmd[0] == "connect" else ""))
         sys.exit(_connect(warp_cmd))
+    args.mode = args.mode or "observe"
     if warp_cmd and warp_cmd[0] == "--":
         warp_cmd = warp_cmd[1:]
     if warp_cmd:
@@ -4075,7 +4088,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _pp.add_argument("--port", type=int, default=7080, help="Port to listen on (default: 7080)")
     _pp.add_argument("--host", default="127.0.0.1", help="Host to bind (default: 127.0.0.1)")
-    _pp.add_argument("--mode", choices=["observe", "enforce"], default="observe",
+    _pp.add_argument("--mode", choices=["observe", "enforce"], default=None,
                      help="observe=log only (default), enforce=block policy violations")
     _pp.add_argument("--workspace", default=None,
                      help="Workspace for policy + session store (default: $PRISMOR_HOME/surfaces/proxy). "

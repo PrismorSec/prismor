@@ -65,6 +65,10 @@ at it in the agent's own settings. Logins stay as they are, subscriptions includ
   request, and records what a hook cannot see, such as a tool the provider runs. Grok Build
   and Antigravity do not say which session a request belongs to, so those show up twice.
 - An agent that already has its own model address, or uses a cloud provider, is left alone.
+  For Claude Code that includes `ANTHROPIC_BASE_URL` in the shell you run `connect` from.
+- The proxy that starts at login keeps your `HTTPS_PROXY`, `SSL_CERT_FILE` and similar
+  settings from the last shell that had them. To clear one, disconnect every agent and
+  connect again.
 - If the proxy is stopped, a connected agent cannot reach its model.
 - Claude Code turns off `/remote-control` and claude.ai connectors. Sessions in the Claude
   desktop app use the app's own address and go around the proxy.
@@ -119,6 +123,11 @@ is refused so that the client falls back to HTTPS. Live audio sessions
 (`/v1/realtime`, Gemini Live) have no HTTPS form to fall back to: enforce refuses
 them, observe logs them and lets them through.
 
+Hosts that serve only models (Groq, Mistral, DeepSeek, xAI, Together, Fireworks, Cerebras,
+the Hugging Face router) also have model calls on paths of their own, such as Mistral's
+`/v1/agents/completions`. Every `POST` there goes through the proxy, except a file upload
+(`multipart/form-data`). Enforce refuses a path it cannot read.
+
 The built-in list has Anthropic, OpenAI, ChatGPT, Gemini, OpenRouter, Groq, Mistral, DeepSeek,
 xAI, Together, Fireworks, Cerebras, the Hugging Face router and the coding agents' own hosts.
 The decrypted hosts are that list, plus the Bedrock, Vertex or Foundry
@@ -131,6 +140,9 @@ host that Claude Code's own variables name (`CLAUDE_CODE_USE_BEDROCK` with
 
 **Every other host** is tunnelled without being decrypted. The address is logged
 in the session and checked against `settings.egress`; a denied host gets a `403`.
+A model host you deny is refused in the same way. Under `default: deny`, the eight providers
+above and Grok Build's host need an entry in `allow`, unless you name them in `warp_hosts`. The agent's own model
+hosts do not.
 
 **Company proxy.** If `HTTPS_PROXY` is already set, connections out go through it,
 with its credentials, and `NO_PROXY` still applies to them. The same is true of

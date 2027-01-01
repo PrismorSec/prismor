@@ -471,6 +471,31 @@ def hook_installed(agent: str, scope: str, workspace: Path) -> bool:
         return False
 
 
+def installed_matcher(agent: str, workspace: Path) -> str:
+    """A regex for the tools whose calls and results Prismor's installed hooks get
+    (Claude Code and Codex), or "" when there are none or it cannot be told."""
+    seen: Dict[str, List[str]] = {"PreToolUse": [], "PostToolUse": []}
+    for scope in ("global", "system", "project"):
+        try:
+            config = json.loads(_config_path(agent, scope, workspace).read_text(encoding="utf-8"))
+            for event, found in seen.items():
+                for entry in config["hooks"].get(event) or []:
+                    if any("hook-dispatch" in str(h.get("command") or "") for h in entry.get("hooks") or []):
+                        matcher = str(entry.get("matcher") or "*")
+                        found.append(".*" if matcher == "*" else matcher)
+        except Exception:
+            continue
+    if not all(seen.values()):
+        return ""
+    before, after = ("|".join(f"(?:{m})" for m in found) for found in seen.values())
+    pattern = rf"(?=(?:{before})\Z)(?:{after})"
+    try:
+        re.compile(pattern)
+    except re.error:
+        return ""
+    return pattern
+
+
 _HOOK_MODE_RE = re.compile(r"--mode\s+(observe|enforce)\b")
 def hook_mode(agent: str, scope: str, workspace: Path) -> Optional[str]:
     """The ``--mode`` Prismor's hook at ``scope`` runs in: "observe", "enforce",
