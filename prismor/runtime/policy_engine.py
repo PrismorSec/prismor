@@ -1377,17 +1377,26 @@ def _rule_hits(rule: "CompiledRule", text: str) -> bool:
 def _layer_shape_error(raw: Dict[str, Any]) -> Optional[str]:
     """Why a parsed policy layer has the wrong shape to merge, or None if it is fine.
 
-    Checks only what the merge and the compile step iterate or index. An empty
-    section (``rules:``) is fine; values are left to validate_policy.
+    Checks only what the merge and the compile step iterate, hash or index.
+    Skipping a layer drops all of it, so a shape that already loads and works
+    (an empty section, ``rule_ids: "*"``) stays valid; values are left to
+    validate_policy.
     """
-    if not isinstance(raw.get("settings") or {}, dict):
+    settings = raw.get("settings") or {}
+    if not isinstance(settings, dict):
         return "'settings' must be a mapping"
+    for key in ("block_categories", "egress_allowlist", "manifest_patterns"):
+        value = settings.get(key) or []
+        if not isinstance(value, (list, str)):
+            return f"settings.{key}: must be a list"
+        if key != "egress_allowlist" and not all(isinstance(v, str) for v in value):
+            return f"settings.{key}: must be a list of strings"
     for section, required, lists in (
         ("rules", ("id",), ("event_types", "fields", "patterns", "add_patterns", "disable_patterns")),
         ("allowlists", ("id", "rule_ids", "patterns"), ("rule_ids", "patterns")),
     ):
         entries = raw.get(section)
-        if entries is None:
+        if not entries:
             continue
         if not isinstance(entries, list):
             return f"'{section}' must be a list"
@@ -1398,14 +1407,24 @@ def _layer_shape_error(raw: Dict[str, Any]) -> Optional[str]:
             for field in required:
                 if entry.get(field) is None:
                     return f"{prefix}: missing required field '{field}'"
-            if isinstance(entry["id"], (list, dict)):
-                return f"{prefix}.id: must be a string"
+            for field in ("id", "category"):
+                if isinstance(entry.get(field), (list, dict)):
+                    return f"{prefix}.{field}: must be a string"
             for field in lists:
-                value = entry.get(field)
-                if value is None and field != "event_types" or field not in entry:
+                if field not in entry:
+                    continue
+                value = entry[field]
+                if (value is None and field != "event_types") or (field == "rule_ids" and value == "*"):
                     continue
                 if not isinstance(value, list) or any(isinstance(v, (list, dict)) for v in value):
                     return f"{prefix}.{field}: must be a list of strings"
+            if section == "allowlists":
+                if not all(isinstance(v, str) for v in entry["patterns"]):
+                    return f"{prefix}.patterns: must be a list of strings"
+                continue
+            groups = entry.get("pattern_groups") or {}
+            if not isinstance(groups, dict) or not all(isinstance(v or [], (list, str)) for v in groups.values()):
+                return f"{prefix}.pattern_groups: must be a mapping of lists"
     return None
 
 
@@ -2330,8 +2349,9 @@ class PolicyEngine:
                     _sys_raw = _load_yaml(user_path) if user_path.exists() else None
                 except Exception:
                     _sys_raw = None
-                _sys_settings = (_sys_raw or {}).get("settings") or {} if isinstance(_sys_raw, dict) else {}
-                if override_path is not None and _sys_settings.get("allow_project_policy") is not True:
+                _sys_settings = _sys_raw.get("settings") if isinstance(_sys_raw, dict) else None
+                if override_path is not None and not (
+                        isinstance(_sys_settings, dict) and _sys_settings.get("allow_project_policy") is True):
                     self.project_policy_ignored = str(override_path)
                     override_path = None
             if not user_path.exists() or (override_path is not None
@@ -7839,11 +7859,15 @@ def policy_layer_error(text: str) -> Optional[str]:
                else yaml.safe_load(text))
         if raw is not None and not isinstance(raw, dict):
             raise ValueError("the top level must be a mapping (version:, rules:, settings:)")
+        shape_error = _layer_shape_error(raw or {})
+        if shape_error:
+            raise ValueError(shape_error)
         settings = (raw or {}).get("settings") or {}
         from prismor.runtime import ratelimit
         for key, check in (("mcp_tool_repeat_limits", ratelimit.validate_repeat_limits),
                            ("mcp_session_tool_limit", ratelimit.validate_session_tool_limit),
-                           ("rate_limit", ratelimit.validate_settings)):
+                           ("rate_limit", ratelimit.validate_settings),
+                           ("denial_breaker", ratelimit.validate_denial_breaker)):
             if key in settings:
                 errors = check(settings[key])
                 if errors:
@@ -7919,9 +7943,6 @@ def validate_policy(path: Path) -> List[str]:
 
     # `rules` is optional: a settings-only policy (what `prismor egress ...`
     # writes) is valid and adds no rules.
-    if not isinstance(raw.get("rules", []), list):
-        errors.append("'rules' must be a list")
-        return errors
     shape_error = _layer_shape_error(raw)
     if shape_error:
         errors.append(shape_error)
@@ -7978,9 +7999,9 @@ def validate_policy(path: Path) -> List[str]:
             errors.append(f"{prefix}: duplicate rule id '{rule_id}'")
         seen_ids.add(rule_id)
 
-        for j, pattern in enumerate(rule.get("patterns", [])):
+        for j, pattern in enumerate(rule.get("patterns") or []):
             try:
-                re.compile(pattern)
+                re.compile(str(pattern))
             except re.error as e:
                 errors.append(f"{prefix}.patterns[{j}]: invalid regex: {e}")
 

@@ -7,7 +7,8 @@ the last good copy first, so later loads had nothing to fall back to.
 import pytest
 import yaml
 
-from prismor.runtime.policy_engine import PolicyEngine, validate_policy
+from prismor.runtime import system_install
+from prismor.runtime.policy_engine import PolicyEngine, policy_layer_error, validate_policy
 
 GOOD = """version: '1.0'
 rules:
@@ -31,6 +32,16 @@ WRONG_SHAPES = [
     ("allowlists: [5]", "allowlists[0]: must be a mapping"),
     ("allowlists: [{rule_ids: [r], patterns: [x]}]", "allowlists[0]: missing required field 'id'"),
     ("allowlists: [%s]" % ALLOW.replace("[x]", "5") % "", "allowlists[0].patterns"),
+    ("allowlists: [%s]" % ALLOW.replace("[x]", "[5]") % "", "allowlists[0].patterns"),
+    ("rules: [%s]" % (RULE.replace("category: c", "category: [c]") % ""), "rules[0].category"),
+    ("rules: [{id: rate-limit-exceeded, category: [c]}]", "rules[0].category"),
+    ("rules: [%s]" % (RULE % ", condition: patterns, pattern_groups: [g]"), "rules[0].pattern_groups"),
+    ("rules: [%s]" % (RULE % ", condition: patterns, pattern_groups: {g: 5}"), "rules[0].pattern_groups"),
+    ("settings: {block_categories: 5}", "settings.block_categories"),
+    ("settings: {block_categories: [5]}", "settings.block_categories"),
+    ("settings: {egress_allowlist: 5}", "settings.egress_allowlist"),
+    ("settings: {manifest_patterns: 5}", "settings.manifest_patterns"),
+    ("settings: {manifest_patterns: [5]}", "settings.manifest_patterns"),
 ]
 
 
@@ -58,6 +69,7 @@ def test_wrong_shape_is_reported_and_built_in_rules_still_apply(ws, body, proble
     assert not (ws / ".prismor" / ".policy.last-good.yaml").exists()
     assert _hits(engine, "rm -rf /")
     assert any(problem in e for e in validate_policy(path))
+    assert problem in policy_layer_error(path.read_text())  # writers refuse it too
 
 
 def test_last_good_policy_stays_enforced(ws):
@@ -81,8 +93,27 @@ def test_broken_last_good_copy_is_not_used(ws):
     assert _hits(engine, "rm -rf /")
 
 
-@pytest.mark.parametrize("body", ["rules:\nsettings:\nallowlists:", yaml.safe_dump(
-    {"rules": [{"id": "no-foo", "add_patterns": None}], "allowlists": []})])
-def test_empty_sections_stay_valid(ws, body):
-    (ws / ".prismor" / "policy.yaml").write_text(f"version: '1.0'\n{body}\n")
+@pytest.mark.parametrize("body", ["rules:\nsettings:\nallowlists:", "rules: {}\nallowlists: {}",
+    'allowlists: [{id: a, rule_ids: "*", patterns: [x]}]',  # a working wildcard
+    yaml.safe_dump({"rules": [{"id": "rate-limit-exceeded", "mode": "observe", "add_patterns": None}], "allowlists": []})])
+def test_working_shapes_stay_valid(ws, body):
+    path = ws / ".prismor" / "policy.yaml"
+    path.write_text(f"version: '1.0'\n{body}\n")
     assert PolicyEngine(workspace=ws).project_policy_error is None
+    assert policy_layer_error(path.read_text()) is None
+    assert validate_policy(path) == []
+
+
+def test_system_install_survives_a_wrong_shaped_machine_policy(ws, tmp_path, monkeypatch):
+    # The machine policy is read for allow_project_policy before the layer loop.
+    machine = tmp_path / "machine"
+    machine.mkdir()
+    (machine / "policy.yaml").write_text("version: '1.0'\nsettings: [allow_project_policy]\n")
+    (ws / ".prismor" / "policy.yaml").write_text(GOOD)
+    monkeypatch.setattr(system_install, "policy_home", lambda: machine)
+    monkeypatch.setattr(system_install, "is_system_managed", lambda: True)
+
+    engine = PolicyEngine(workspace=ws)
+
+    assert engine.project_policy_ignored  # fails closed
+    assert "'settings' must be a mapping" in engine.project_policy_error
