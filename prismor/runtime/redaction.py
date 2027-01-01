@@ -100,6 +100,14 @@ def mask_pii(value: Any, workspace: Optional[Path] = None) -> Any:
     return mask_tree(value, engine.pii, content=True)
 
 
+def is_placeholder_password(value: str, host: str) -> bool:
+    """A URL password nobody can use: a template slot, or a local or example host."""
+    from prismor.runtime.data_boundary import (
+        _FORMAT_SLOT_RE, _PLACEHOLDER_RE, _is_unreachable_host)
+    return bool(_is_unreachable_host(host) or _FORMAT_SLOT_RE.match(value)
+                or _PLACEHOLDER_RE.match(value))
+
+
 def _mask_url_password(m: "re.Match[str]") -> str:
     """Mask a URL password unless the host or the value's shape rules it out.
 
@@ -107,12 +115,8 @@ def _mask_url_password(m: "re.Match[str]") -> str:
     still that database's password.
     """
     try:
-        from prismor.runtime.data_boundary import (
-            _FORMAT_SLOT_RE, _PLACEHOLDER_RE, _is_unreachable_host)
         rest = re.match(r"[^\s/?#'\"]*", m.string[m.end():])
-        value = m.group(2)
-        if (_is_unreachable_host(rest.group(0)) or _FORMAT_SLOT_RE.match(value)
-                or _PLACEHOLDER_RE.match(value)):
+        if is_placeholder_password(m.group(2), rest.group(0)):
             return m.group(0)
     except Exception:
         pass

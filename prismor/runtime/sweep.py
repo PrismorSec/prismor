@@ -51,6 +51,22 @@ _FALLBACK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     )),
 ]
 
+# The password in scheme://user:password@host. Kept out of _FALLBACK_PATTERNS,
+# which `discover` reads as a list of vendors, and out of the gitleaks rules,
+# because gitleaks also decodes %40 and then returns a value that is not in the
+# file. Stricter than redaction._URL_PASSWORD: with quotes allowed, one-line JSON
+# such as "http://localhost:3000","by":"a@b.io" is a match. Redis has no user.
+_URL_RULE = "connection-password"
+_URL_PASSWORD = re.compile(
+    rb"://[A-Za-z0-9_.+%\-]{0,64}:(?P<secret>[^\s:/@\"'`<>\\]{3,512})@"
+    rb"(?P<host>\[[0-9A-Fa-f:.]+\]|[^\s/:?#@\"'`<>\\,;)]+|(?=/))")      # no host: a socket
+_BEFORE_URL_PASSWORD = re.compile(r"://[A-Za-z0-9_.+%\-]{0,64}:\Z")
+_NOT_A_PASSWORD = re.compile(
+    r"[$#%][{(].*|\{.*\}|\$\w+|%\w+%|%[sdrv]"               # ${db_pw}, $(cat f), {cfg.pw}, $pw, %PW%, %s
+    r"|•+|.*(?:…|\.{3})|.*\[\^.*"                            # masked or cut short by others, regex source
+    r"|(?:.{4})?\*{4,}[0-9a-f]*|\*+[0-9a-f]*"                 # sweep's own masks
+    r"|\d{1,5}[,;&?#)\]}|].*", re.DOTALL)                     # a port, then other text up to an @
+
 # Directories to scan, keyed by tool name
 TOOL_DIRS: dict[str, Path] = {
     "windsurf": Path.home() / ".codeium",
@@ -470,6 +486,8 @@ def _database_scan(directory: Path) -> list[dict]:
                     chunk = fh.read(_DB_CHUNK)
                     while chunk:
                         seen.update((r, m.group(0)) for r, p in patterns for m in p.finditer(chunk))
+                        seen.update((_URL_RULE, m.group("secret"))
+                                    for m, placeholder in _connection_passwords(chunk) if not placeholder)
                         more = fh.read(_DB_CHUNK)
                         # Overlap, so a key on the boundary is still seen whole.
                         chunk = chunk[-512:] + more if more else b""
@@ -480,7 +498,7 @@ def _database_scan(directory: Path) -> list[dict]:
                 "File": filepath, "RuleID": rule, "Secret": secret.decode("latin-1"),
                 "StartLine": 0, "StartColumn": 0, "EndColumn": 0, "Database": True,
             } for rule, secret in sorted(seen)
-                if not any(o != secret and o.startswith(secret) for r, o in seen if r == rule))
+                if rule == _URL_RULE or not any(o != secret and o.startswith(secret) for r, o in seen if r == rule))
     return findings
 
 
@@ -525,6 +543,54 @@ def _fallback_scan(directory: Path, *, only_utf16: bool = False) -> list[dict]:
             except (OSError, PermissionError):
                 pass
 
+    return findings
+
+
+def _connection_passwords(data: bytes):
+    """(match, is_placeholder) for each password in a connection address."""
+    from prismor.runtime.data_boundary import _PLACEHOLDER_CREDS
+    from prismor.runtime.redaction import is_placeholder_password
+    for m in _URL_PASSWORD.finditer(data):
+        secret, host = (m.group(g).decode("utf-8", "replace") for g in ("secret", "host"))
+        yield m, bool(is_placeholder_password(secret, host) or _NOT_A_PASSWORD.fullmatch(secret)
+                      # "password" on a bare name is an example; on a full host it may be real.
+                      or secret.lower() in _PLACEHOLDER_CREDS and "." not in host)
+
+
+def _connection_scan(directory: Path) -> list[dict]:
+    """Passwords in connection addresses, in every text file whatever its name.
+    Runs with and without gitleaks, whose rules do not cover them."""
+    findings: list[dict] = []
+    for root, dirs, files in _walk(directory):
+        dirs[:] = [d for d in dirs if d not in {".git", "node_modules"}]
+        for filename in files:
+            filepath = os.path.join(root, filename)
+            if _DATABASE.search(filename):
+                continue            # _database_scan reads these
+            try:
+                if not os.path.isfile(filepath) or os.path.getsize(filepath) > int(_GITLEAKS_MAX_MB) << 20:
+                    continue        # a pipe or socket would hang; gitleaks reports the large ones
+                if _is_utf16(filepath):
+                    data = _read_text(filepath).encode("utf-8", "replace")
+                else:
+                    with open(filepath, "rb") as fh:
+                        data = fh.read(4096)
+                        if b"\0" in data:
+                            continue
+                        data += fh.read()
+            except OSError:
+                continue
+            line, at = 1, 0
+            for m, placeholder in _connection_passwords(data):
+                line += data.count(b"\n", at, m.start("secret"))
+                at = m.start("secret")
+                col = at - (data.rfind(b"\n", 0, at) + 1)
+                findings.append({
+                    "File": filepath, "RuleID": _URL_RULE,
+                    "Secret": m.group("secret").decode("utf-8", "replace"),
+                    "StartLine": line, "StartColumn": col, "EndColumn": col + len(m.group("secret")),
+                    "Placeholder": placeholder,
+                })
     return findings
 
 
@@ -597,6 +663,8 @@ def _is_vendor_key(finding: dict) -> bool:
 def _is_noise(finding: dict) -> bool:
     """A name, an id or a date: 97% of what a scan of real transcripts returned."""
     secret = str(finding.get("Secret") or "")
+    if finding.get("RuleID") == _URL_RULE:      # a password may well be a plain word
+        return bool(finding.get("Placeholder"))
     if _VENDOR_KEY.match(secret):
         return False
     return bool(_NOT_A_KEY.fullmatch(secret)
@@ -659,13 +727,17 @@ def scan(custom_dirs: Optional[list[str]] = None) -> list[dict]:
                 findings = _fallback_scan(directory)
         else:
             findings = _fallback_scan(directory)
+        # A token used as the password is listed once. Only findings that will be
+        # shown count: a hex password seen elsewhere as a "hash" is ignored there.
+        known = {(f["File"], f["Secret"]) for f in findings if not _is_noise(f) and not _is_git_object_id(f)}
+        findings += [f for f in _connection_scan(directory) if (f["File"], f["Secret"]) not in known]
         findings += _database_scan(directory)
         real = [f for f in findings if not _is_noise(f) and not _is_git_object_id(f)]
         noise += len(findings) - len(real)
         all_findings.extend(real)
 
     if noise:
-        info(f"Ignored {noise} match(es) that look like names, ids, hashes or dates.")
+        info(f"Ignored {noise} match(es) that look like names, ids, hashes, dates or example passwords.")
     return all_findings
 
 
@@ -746,23 +818,22 @@ def stop_hook_message(payload: dict) -> Optional[str]:
     return " ".join(said)
 
 
-def _print_by_rule(findings: list[dict], color: str) -> None:
+def _print_by_rule(findings: list[dict], color: str, limit: Optional[int] = 3) -> None:
     by_rule: dict[str, list[dict]] = {}
     for f in findings:
         by_rule.setdefault(f["RuleID"], []).append(f)
 
     for rule, items in sorted(by_rule.items()):
         print(f"  {_c('●', color)} {_c(rule, _BOLD)}  ({len(items)} occurrences)")
-        # Show first 3 files
         shown = set()
-        for item in items[:3]:
+        for item in items[:limit]:
             short = item["File"].replace(str(Path.home()), "~")
             key = f"{short}:{item['StartLine']}"
             if key not in shown:
                 print(f"    {_c(short, _DIM)}:{item['StartLine']}")
                 shown.add(key)
-        if len(items) > 3:
-            print(f"    {_c(f'...and {len(items) - 3} more', _DIM)}")
+        if limit and len(items) > limit:
+            print(f"    {_c(f'...and {len(items) - limit} more', _DIM)}")
 
 
 def report_findings(findings: list[dict]) -> None:
@@ -790,13 +861,11 @@ def report_findings(findings: list[dict]) -> None:
 
     if config:
         print()
-        info(f"{len(config)} secret(s) in config files (skipped — these are intentional):")
-        for f in config[:5]:
-            short = f["File"].replace(str(Path.home()), "~")
-            print(f"    {_c('○', _YELLOW)} {short}")
-        if len(config) > 5:
-            print(f"    {_c(f'...and {len(config) - 5} more', _DIM)}")
-
+        info(f"{len(config)} secret(s) found in config files and left unchanged. Sweep never edits these files, "
+             "because a tool may need the key.")
+        info("Check each one. If the tool does not need it, for example a key saved inside a permission "
+             "rule, delete it from the file and replace the key at its provider:")
+        _print_by_rule(config, _YELLOW, limit=None)     # all of them: each needs a look
 
     if databases:
         print()
@@ -823,6 +892,22 @@ def _unique_mask(secret: str) -> str:
         return head + "*" * (n - len(head) - len(tag)) + tag
     stars = "*" * min(4, n // 2)
     return head + stars + _secrets.token_hex(n)[:n - len(head) - len(stars)]
+
+
+def _find(data: bytes, text: str, enc: str, start: int, rule: str) -> int:
+    """Offset of ``text`` in ``data``, or -1. A connection password counts only
+    where a URL holds its password: it is often also the user name or a plain word."""
+    old = text.encode(enc)
+    if rule != _URL_RULE:
+        return data.find(old, start)
+    colon, end = ":".encode(enc), "@".encode(enc)
+    at = data.find(colon + old + end, max(0, start - len(colon)))
+    while at >= 0:
+        here = at + len(colon)
+        if _BEFORE_URL_PASSWORD.search(bytes(data[max(0, here - 160):here]).decode(enc, "replace")):
+            return here
+        at = data.find(colon + old + end, here)
+    return -1
 
 
 _JSON_NAME = re.compile(rb'\\*"\s*:')
@@ -872,20 +957,28 @@ def redact(findings: list[dict], passphrase: str, purge: bool = False, include_w
         missing = False
         # Longest first: a key inside a longer match goes with it.
         for finding in sorted(file_findings, key=lambda f: -len(f["Secret"] or "")):
-            secret = finding["Secret"]
+            secret, rule = finding["Secret"], finding["RuleID"]
             if not secret:
                 continue
             old = secret.encode(enc)
             missing = missing or old not in original
-            at = data.find(old)
+            at = _find(data, secret, enc, 0, rule)
             while at >= 0:
                 if not _is_vendor_key(finding) and _JSON_NAME.match(data, at + len(old)):
-                    at = data.find(old, at + len(old))      # a field name, not a value
+                    at = _find(data, secret, enc, at + len(old), rule)      # a field name, not a value
                     continue
                 # One vault entry and one unique mask per occurrence: a shared
                 # mask made restore put back only the first copy, or the wrong key.
                 mask = _plain_mask(secret) if purge else _unique_mask(secret)
                 new = mask.encode(enc)
+                # A short mask can repeat, and restore would then mix two values up.
+                tries = 0
+                while not purge and new in data and tries < 1000:
+                    mask, tries = _unique_mask(secret), tries + 1
+                    new = mask.encode(enc)
+                if tries == 1000:
+                    missing = True
+                    break
                 if len(new) != len(old):    # non-ASCII text: length differs by encoding
                     mask = "*" * (len(old) // len("*".encode(enc)))
                     new = mask.encode(enc)
@@ -902,9 +995,9 @@ def redact(findings: list[dict], passphrase: str, purge: bool = False, include_w
                         "redacted_at": now,
                     })
                 data[at:at + len(old)] = new
-                at = data.find(old, at + len(new))
+                at = _find(data, secret, enc, at + len(new), rule)
         if missing:     # gitleaks also reads base64 and URL-encoded text
-            warn(f"{filepath} holds a secret in an encoded form that sweep cannot mask. Edit it by hand.")
+            warn(f"{filepath} holds a secret that sweep cannot mask: it is in an encoded form, or too short. Edit it by hand.")
             failed += 1
         if edits:
             pending.append((filepath, edits))
@@ -953,12 +1046,12 @@ def redact(findings: list[dict], passphrase: str, purge: bool = False, include_w
     return redacted_count
 
 
-def _unmask(filepath: str, mask: str, secret: str) -> bool:
+def _unmask(filepath: str, mask: str, secret: str, rule: str = "") -> bool:
     """Put one secret back over its mask. False if the mask is not in the file."""
     data = Path(filepath).read_bytes()
     enc = _encoding(data)
     old, new = mask.encode(enc), secret.encode(enc)
-    at = data.find(old)
+    at = _find(data, mask, enc, 0, rule)
     if at < 0:
         return False
     if len(old) == len(new):
@@ -1016,7 +1109,7 @@ def restore(passphrase: str, target_file: Optional[str] = None, all_entries: boo
             warn(f"File gone: {filepath}")
             continue
         try:
-            if not _unmask(filepath, entry["mask"], entry["secret"]):
+            if not _unmask(filepath, entry["mask"], entry["secret"], entry["rule"]):
                 continue
         except OSError as e:
             warn(f"Cannot restore {filepath}: {e.strerror or e}")
