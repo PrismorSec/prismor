@@ -613,3 +613,87 @@ def test_low_budget_skips_post_verdict_finding_persistence_and_audit_trail(trail
     finally:
         monkeypatch.setattr(hook_failclosed, "_DEADLINE", None)
         perf.reset()
+
+
+# ── calls whose record was never written ─────────────────────────────────────
+
+def _evaluate(tmp_path, n=0):
+    from prismor.runtime import runtime
+    return runtime.evaluate_tool_call(
+        event={"type": "shell", "command": f"echo {n}", "agent_event": "PreToolUse",
+               "metadata": {"tool_name": "Bash"}},
+        workspace=tmp_path, agent="claude", session_id="s1", flush_at_exit=False)
+
+
+def test_call_with_no_record_is_reported(trail, tmp_path, monkeypatch):
+    """A record takes its seq when it is written, so one that never was left no
+    gap and verify said ok."""
+    _evaluate(tmp_path, 0)
+    real = trail._append
+    monkeypatch.setattr(trail, "_append", lambda rec: (_ for _ in ()).throw(OSError("disk full")))
+    assert _evaluate(tmp_path, 1).blocking is None
+    monkeypatch.setattr(trail, "_append", real)
+    _evaluate(tmp_path, 2)
+
+    assert trail.verify_trail()["unrecorded"] == []  # it could still be running
+    monkeypatch.setattr(trail, "_IN_FLIGHT_S", 0)
+    report = trail.verify_trail()
+    assert report["gaps"] == [] and report["errors"] == [] and report["records"] == 2
+    assert [n["tool_name"] for n in report["unrecorded"]] == ["Bash"]
+    assert report["status"] == "gaps" and not report["ok"]
+
+
+def test_no_record_at_all_is_not_empty(trail, monkeypatch):
+    trail.begin_call(EVENT, agent="claude", session_id="s1")
+    monkeypatch.setattr(trail, "_IN_FLIGHT_S", 0)
+    assert trail.verify_trail()["status"] == "gaps"
+
+
+def test_recorded_calls_and_old_trails_verify(trail, tmp_path, monkeypatch):
+    monkeypatch.setattr(trail, "_IN_FLIGHT_S", 0)
+    _append_n(trail, 2)  # written before start notes existed
+    for i in range(3):
+        _evaluate(tmp_path, i)
+    report = trail.verify_trail()
+    assert report["unrecorded"] == [] and report["starts_missing"] == 0
+    assert report["status"] in ("ok", "unsigned")
+
+
+def test_removed_start_notes_are_reported(trail, tmp_path):
+    _evaluate(tmp_path)
+    trail.started_path().unlink()
+    report = trail.verify_trail()
+    assert report["starts_missing"] == 1 and report["status"] == "gaps"
+
+
+def test_start_note_failure_never_reaches_the_call(trail, tmp_path, monkeypatch):
+    monkeypatch.setattr(trail, "started_path", lambda: tmp_path)  # a directory
+    assert _evaluate(tmp_path).allow
+    record = json.loads(trail.trail_path().read_text().splitlines()[-1])
+    assert "call_id" not in record
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGALRM watchdog is POSIX-only")
+def test_timeout_record_closes_the_call_it_cut_short(tmp_path):
+    import os
+    import subprocess
+    import textwrap
+    script = textwrap.dedent("""
+        import sys, time
+        from pathlib import Path
+        sys.path.insert(0, sys.argv[1])
+        from prismor.runtime import hook_failclosed, runtime
+        runtime.PolicyEngine = lambda **k: time.sleep(30)
+        hook_failclosed.arm_watchdog(["--agent", "claude", "--event", "PreToolUse"], "{}")
+        runtime.evaluate_tool_call(
+            event={"type": "shell", "command": "echo hi", "agent_event": "PreToolUse"},
+            workspace=Path(sys.argv[2]), agent="claude", session_id="s1", flush_at_exit=False)
+    """)
+    env = {**os.environ, "PRISMOR_HOME": str(tmp_path), "PRISMOR_HOOK_BUDGET_MS": "3000"}
+    subprocess.run([sys.executable, "-c", script, str(_REPO), str(tmp_path)], env=env,
+                   capture_output=True, text=True, timeout=60)
+    audit = tmp_path / "audit"
+    started = [json.loads(x)["call_id"] for x in (audit / "started.jsonl").read_text().splitlines()]
+    records = [json.loads(x) for x in (audit / "trail.jsonl").read_text().splitlines()]
+    assert [r["event_type"] for r in records] == ["hook_timeout"]
+    assert [r["call_id"] for r in records] == started

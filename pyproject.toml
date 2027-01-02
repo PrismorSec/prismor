@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "prismor"
 dynamic = ["version"]
 description = "Runtime security for AI coding agents: policy enforcement, secret prevention, and supply-chain blocking."
-readme = "PYPI.md"
+readme = "packaging/PYPI.md"
 requires-python = ">=3.8"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -155,7 +155,7 @@ packages = [
 "adapters/ag2/prismor/ag2/__init__.py" = "prismor/ag2/__init__.py"
 "adapters/beeai/prismor/beeai/__init__.py" = "prismor/beeai/__init__.py"
 "adapters/claude-agent-sdk/prismor/claude_agent_sdk/__init__.py" = "prismor/claude_agent_sdk/__init__.py"
-"immunity-agent.pth" = "immunity-agent.pth"
+"packaging/immunity-agent.pth" = "immunity-agent.pth"
 "advisories/immunity-feed.json" = "prismor/runtime/data/advisories/immunity-feed.json"
 "advisories/immunity-feed.json.sig" = "prismor/runtime/data/advisories/immunity-feed.json.sig"
 "keys/public.pub" = "prismor/runtime/data/keys/public.pub"
@@ -285,7 +285,7 @@ include = [
     # (impl modules + namespace shims) must ride along or the published wheel
     # ships shims that import nothing (the 1.14.1 bug).
     "adapters/",
-    "immunity-agent.pth",
+    "packaging/immunity-agent.pth",
     "advisories/immunity-feed.json",
     "advisories/immunity-feed.json.sig",
     "keys/public.pub",
@@ -295,12 +295,12 @@ include = [
     # files; doc images stay out.
     "SKILL.md",
     "docs/*.md",
-    "PYPI.md",
+    "packaging/PYPI.md",
     "LICENSE",
 ]
 
 # Type checking is advisory (not a CI gate). Scoped to shipped code so a local
-# venv/, build/ or a nested worktree is never walked (#585). See CONTRIBUTING.md.
+# venv/, build/ or a nested worktree is never walked (#585). See .github/CONTRIBUTING.md.
 [tool.pyright]
 include = ["prismor", "adapters", "supplychain"]
 exclude = ["**/node_modules", "**/__pycache__", "**/.*", "venv", "build", "dist"]

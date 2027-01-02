@@ -343,7 +343,7 @@ def disconnect(client: Client, agent_ids: List[str], *,
         orig = entry.get("original") or {}
         # custom_llm goes back too, as null if there was none: ElevenLabs rejects
         # a custom_llm block on an agent whose llm is not custom-llm.
-        restore: Dict[str, Any] = {"llm": orig.get("llm") or "gpt-4o-mini",
+        restore: Dict[str, Any] = {"llm": orig.get("llm") or "gpt-6-luna",
                                    "custom_llm": orig.get("custom_llm")}
         restore["backup_llm_config"] = orig.get("backup_llm_config") or {"preference": "default"}
         restore["cascade_timeout_seconds"] = orig.get("cascade_timeout_seconds") or 4.0

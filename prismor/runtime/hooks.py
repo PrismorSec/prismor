@@ -471,6 +471,31 @@ def hook_installed(agent: str, scope: str, workspace: Path) -> bool:
         return False
 
 
+def installed_matcher(agent: str, workspace: Path) -> str:
+    """A regex for the tools whose calls and results Prismor's installed hooks get
+    (Claude Code and Codex), or "" when there are none or it cannot be told."""
+    seen: Dict[str, List[str]] = {"PreToolUse": [], "PostToolUse": []}
+    for scope in ("global", "system", "project"):
+        try:
+            config = json.loads(_config_path(agent, scope, workspace).read_text(encoding="utf-8"))
+            for event, found in seen.items():
+                for entry in config["hooks"].get(event) or []:
+                    if any("hook-dispatch" in str(h.get("command") or "") for h in entry.get("hooks") or []):
+                        matcher = str(entry.get("matcher") or "*")
+                        found.append(".*" if matcher == "*" else matcher)
+        except Exception:
+            continue
+    if not all(seen.values()):
+        return ""
+    before, after = ("|".join(f"(?:{m})" for m in found) for found in seen.values())
+    pattern = rf"(?=(?:{before})\Z)(?:{after})"
+    try:
+        re.compile(pattern)
+    except re.error:
+        return ""
+    return pattern
+
+
 _HOOK_MODE_RE = re.compile(r"--mode\s+(observe|enforce)\b")
 def hook_mode(agent: str, scope: str, workspace: Path) -> Optional[str]:
     """The ``--mode`` Prismor's hook at ``scope`` runs in: "observe", "enforce",
@@ -486,7 +511,7 @@ def hook_mode(agent: str, scope: str, workspace: Path) -> Optional[str]:
     return next(iter(modes), None)
 
 
-def _dispatcher_self_test(executable: str, shim: Path) -> Tuple[str, str]:
+def _dispatcher_self_test(executable: str, shim: Path, agent: str) -> Tuple[str, str]:
     """Probe only our generated shim, with synthetic events and disposable state."""
     try:
         source = shim.read_text(encoding="utf-8")
@@ -512,25 +537,47 @@ def _dispatcher_self_test(executable: str, shim: Path) -> Tuple[str, str]:
                                       encoding="utf-8", errors="replace", timeout=10)
             if imported.returncode:
                 return "fail", "configured interpreter cannot import dispatcher dependencies in the isolated environment"
-            # This exercises the installed dispatcher using a known protocol, not
-            # the client or its policy. No shell command is ever executed.
-            for command, expected in (("pwd", 0), ("rm -rf /", 2)):
-                payload = {"hook_event_name": "PreToolUse", "session_id": "doctor-" + str(expected),
-                           "cwd": scratch, "tool_name": "Bash", "tool_input": {"command": command}}
+            if agent not in ("claude", "codex", "copilot", "qwen", "muse"):
+                return "warn", f"imports verified; {agent} protocol self-test not supported, verdicts not checked"
+            # Match the registered PreToolUse payload and the client's deny
+            # signal. No client is launched and no shell command is executed.
+            nested = agent in ("qwen", "muse") or (agent == "codex" and os.name == "nt")
+            json_verdict = nested or agent == "copilot"
+            for command, blocked in (("pwd", False), ("rm -rf /", True)):
+                payload = {"hook_event_name": "PreToolUse", "session_id": "doctor-" + str(blocked),
+                           "cwd": scratch, "tool_name": {"qwen": "run_shell_command", "muse": "bash"}.get(agent, "Bash"),
+                           "tool_input": {"command": command}}
                 result = subprocess.run(
-                    [executable, "-I", str(shim), "hook-dispatch", "--agent", "claude",
+                    [executable, "-I", str(shim), "hook-dispatch", "--agent", agent,
                      "--workspace", scratch, "--mode", "enforce"],
                     input=json.dumps(payload), cwd=scratch, env=env,
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
                 )
-                denial = "Prismor blocked this action:" in result.stderr and "(rule: destructive-command)" in result.stderr
-                if result.returncode != expected or (expected == 2 and not denial):
-                    return "fail", "dispatcher self-test did not produce the expected allow/block verdict"
+                expected_exit = 2 if blocked and not json_verdict else 0
+                if json_verdict:
+                    try:
+                        output = json.loads(result.stdout) if result.stdout.strip() else {}
+                        verdict = output.get("hookSpecificOutput", {}) if nested else output
+                        valid = isinstance(verdict, dict)
+                        if blocked:
+                            valid = (valid and verdict.get("permissionDecision") == "deny"
+                                     and "(rule: destructive-command)" in str(verdict.get("permissionDecisionReason", ""))
+                                     and (not nested or verdict.get("hookEventName") == "PreToolUse"))
+                        else:
+                            valid = valid and verdict.get("permissionDecision") in (None, "allow")
+                    except (ValueError, AttributeError):
+                        valid = False
+                else:
+                    valid = not result.stdout.strip() and (
+                        not blocked or ("Prismor blocked this action:" in result.stderr
+                                        and "(rule: destructive-command)" in result.stderr))
+                if result.returncode != expected_exit or not valid:
+                    return "fail", f"{agent} dispatcher self-test did not produce the expected allow/block verdict"
         except subprocess.TimeoutExpired:
             return "fail", "dispatcher self-test timed out"
         except OSError:
             return "fail", "configured interpreter could not be started"
-    return "ok", "imports and synthetic Claude-protocol allow/block verified; client invocation and active policy not verified"
+    return "ok", f"imports and synthetic {agent}-protocol allow/block verified; client invocation and active policy not verified"
 
 
 def _agy_snap() -> Optional[str]:
@@ -637,7 +684,7 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
         return found
 
     results: List[Dict[str, Any]] = []
-    probes: Dict[Tuple[str, str], Tuple[str, str]] = {}
+    probes: Dict[Tuple[str, str, str], Tuple[str, str]] = {}
     for scope in scopes:
         for entry in load_registry():
             if entry.kind != "coding-agent" or entry.id not in _SUPPORTED_AGENTS:
@@ -807,9 +854,9 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
                     row.update(state="fail", detail="dispatcher script is missing or unreadable")
                     break
                 if self_test:
-                    key = (executable, str(shim))
+                    key = (executable, str(shim), entry.id)
                     if key not in probes:
-                        probes[key] = _dispatcher_self_test(executable, shim)
+                        probes[key] = _dispatcher_self_test(executable, shim, entry.id)
                     state, detail = probes[key]
                     if row["state"] == "ok" or state == "fail":
                         row.update(state=state, detail=detail)
@@ -1182,7 +1229,8 @@ def uninstall_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str)
                 config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         if scope != "project" and current_agent in ("claude", "codex"):
             from prismor.runtime.enterprise import proxy_route
-            if not proxy_route._hooked(current_agent):  # no hook left to restart the proxy
+            # No hook left to restart the proxy, unless the user connected it: that starts at login.
+            if not proxy_route._hooked(current_agent) and current_agent not in proxy_route.connected():
                 proxy_route.set_routes(None, (current_agent,))
         account_errors: List[str] = []
         if scope not in ("project", "system") and current_agent in _ACCOUNT_FILES:
@@ -2879,9 +2927,12 @@ def _merge_nested(
     return {**config, "hooks": hooks}
 
 
+_CODEX_TOOL_MATCHER = ("Bash|apply_patch|spawn_agent|collaborationspawn_agent|multi_agent_v1send_input|"
+                       "collaborationsend_message|collaborationfollowup_task|webrun|mcp__.*")
+
+
 def _merge_codex(config: Dict[str, Any], command: str) -> Dict[str, Any]:
-    tools = ("Bash|apply_patch|spawn_agent|collaborationspawn_agent|multi_agent_v1send_input|"
-             "collaborationsend_message|collaborationfollowup_task|webrun|mcp__.*")
+    tools = _CODEX_TOOL_MATCHER
     # SubagentStop (Codex 0.16x): records the subagent's name and final message
     # and tells the person what Prismor did inside it. Stop records the main
     # agent's reply (last_assistant_message). Informational; never blocks.

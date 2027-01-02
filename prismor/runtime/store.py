@@ -216,19 +216,13 @@ def _load_secret_map() -> List[tuple[str, str]]:
     value which is a substring of another is replaced after the longer one.
     Only values of length >= 8 are considered, to avoid over-eager replacement
     of short, low-entropy strings."""
-    sdir = _secrets_dir()
-    if not sdir.is_dir():
-        return []
+    # One hook call asks up to seven times; files are read again only when one changed.
+    from prismor.runtime.cloaking.runtime import _read_secret_map
     pairs: List[tuple[str, str]] = []
-    for f in sdir.iterdir():
-        if not f.is_file():
-            continue
-        try:
-            value = f.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeDecodeError):
-            continue
+    for name, raw in _read_secret_map(_secrets_dir()).items():
+        value = raw.strip()
         if len(value) >= 8:
-            pairs.append((value, f"@@SECRET:{f.name}@@"))
+            pairs.append((value, f"@@SECRET:{name}@@"))
     pairs.sort(key=lambda p: len(p[0]), reverse=True)
     return pairs
 
@@ -812,6 +806,16 @@ class SessionEvents(Sequence):
         self._cache: Dict[int, Dict[str, Any]] = {}
         self.clean_end, self.clean_count = clean_end, clean_count
 
+    def clean_offset(self, count: int) -> Optional[int]:
+        """Bytes that hold exactly the first ``count`` events, one per line, or
+        None when the log is not clean that far."""
+        if not 0 < count <= self.clean_count:
+            return None
+        end = self.clean_end
+        for _ in range(self.clean_count - count):
+            end = self._raw.rfind(b"\n", 0, end - 1) + 1
+        return end
+
     def __len__(self) -> int:
         return self._n + len(self._tail)
 
@@ -1172,6 +1176,7 @@ def initialize_database(workspace: Path) -> Path:
             CREATE INDEX IF NOT EXISTS idx_sc_session ON supply_chain_events(session_id);
             CREATE INDEX IF NOT EXISTS idx_token_usage_ts ON token_usage(ts DESC);
             CREATE INDEX IF NOT EXISTS idx_token_usage_workspace ON token_usage(workspace_path);
+            CREATE INDEX IF NOT EXISTS idx_token_usage_session_id ON token_usage(session_id);
             CREATE INDEX IF NOT EXISTS idx_tool_output_size_ts ON tool_output_size(ts DESC);
             CREATE INDEX IF NOT EXISTS idx_tool_output_size_workspace ON tool_output_size(workspace_path);
             """
@@ -5336,17 +5341,20 @@ def _attach_matched_patterns(events: List[Dict[str, Any]], workspace: Optional[P
 
     A finding names its rule but not the line inside it that matched, which
     leaves a blocked row saying "policy said no" over a 400-character command.
-    Findings written from now on carry the pattern; older rows are re-derived
-    by re-running the rule over the event's own text -- the stored evidence is
-    truncated, so the full command is what the pattern is matched against.
+    Findings carry their pattern; older blocked rows are re-derived by
+    re-running the rule over the event's own text. The stored evidence is cut
+    short, so the full command is searched first.
     Guards that are code rather than policy rules (the vault, egress and
     semantic guards) have no pattern to quote and keep none.
     """
-    blocked = [
-        item for item in events
-        if item.get("verdict") == "blocked" and not (item.get("policy") or {}).get("pattern")
-    ]
-    if not blocked:
+    missing = []
+    for item in events:
+        policy = item.get("policy") or {}
+        if policy.get("pattern"):
+            _quote_match(item, policy)
+        elif item.get("verdict") == "blocked":
+            missing.append(item)
+    if not missing:
         return
     try:
         from prismor.runtime.policy_engine import PolicyEngine
@@ -5360,7 +5368,7 @@ def _attach_matched_patterns(events: List[Dict[str, Any]], workspace: Optional[P
     # enrichment lost the rule id is still attributable.
     by_length = sorted(rules, key=len, reverse=True)
 
-    for item in blocked:
+    for item in missing:
         policy = item.get("policy") or {}
         raw_id = policy.get("ruleId") or ""
         rule = rules.get(raw_id) or next(
@@ -5368,19 +5376,29 @@ def _attach_matched_patterns(events: List[Dict[str, Any]], workspace: Optional[P
         )
         if not rule:
             continue
-        artifacts = item.get("artifacts") or {}
-        text = (artifacts.get("command") or artifacts.get("path") or artifacts.get("url")
-                or artifacts.get("prompt") or policy.get("evidence") or "")
-        pattern = rule.matched_pattern(text) if text else None
-        if not pattern:
-            continue
-        policy["pattern"] = pattern
+        pattern = next(filter(None, map(rule.matched_pattern, _checked_texts(item, policy))), None)
+        if pattern:
+            policy["pattern"] = pattern
+            _quote_match(item, policy)
+
+
+def _checked_texts(item: Dict[str, Any], policy: Dict[str, Any]) -> List[str]:
+    artifacts = item.get("artifacts") or {}
+    texts = [artifacts.get(k) for k in ("command", "path", "url", "prompt")]
+    return [str(t) for t in (*texts, policy.get("evidence")) if t]
+
+
+def _quote_match(item: Dict[str, Any], policy: Dict[str, Any]) -> None:
+    """Set ``matched`` to the words the pattern hit. It stays unset when the
+    rule matched a rewritten copy (quotes removed, variables filled in)."""
+    for text in _checked_texts(item, policy):
         try:
-            hit = re.search(pattern, text, re.IGNORECASE | re.DOTALL)
+            hit = re.search(policy["pattern"], text, re.IGNORECASE | re.DOTALL)
         except re.error:
-            hit = None
-        if hit:
-            policy["matched"] = hit.group(0)[:300]
+            return
+        if hit and hit.group(0).strip():
+            policy["matched"] = hit.group(0).strip()[:300]
+            return
 
 
 def _format_duration(seconds: float) -> str:

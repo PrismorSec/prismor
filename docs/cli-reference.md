@@ -143,7 +143,7 @@ prismor
 | `prismor update` | `--check` | Check for (or install) a newer prismor release. |
 | `prismor info` | `--workspace` | _Deprecated_ alias of `status`. |
 
-Agent → config matrix and per-agent details: [AGENT_INTEGRATIONS.md](../AGENT_INTEGRATIONS.md).
+Agent → config matrix and per-agent details: [AGENT_INTEGRATIONS.md](../docs/reference/AGENT_INTEGRATIONS.md).
 Modes (`observe` vs `enforce`): [Prismor](prismor-runtime.md).
 
 Hook health checks are passive: they parse registered agents' hook configurations
@@ -161,12 +161,13 @@ checks do not validate every matcher, optional event or client-specific schema.
 `prismor doctor --self-test` additionally runs recognized generated dispatcher
 scripts through their configured interpreter, with a temporary home and workspace
 and no inherited Prismor settings or credentials. It verifies imports and synthetic
-Claude-protocol allow/block responses, with a timeout on each subprocess. The
-synthetic commands are evaluated, never executed. Modified dispatcher scripts,
-custom launchers, portable wrappers, and plugins are skipped with a warning.
-This verifies the shared dispatcher, not each client's protocol or the current
-workspace policy. Client loading, trust, and actual invocation still require a
-live client check. Disposable state is not an OS sandbox.
+allow/block responses for the configured agent: Claude, Codex, Copilot, Qwen or Muse.
+It checks the agent's expected exit code and, where required, its JSON denial
+shape. Each subprocess has a timeout. The synthetic commands are evaluated,
+never executed. Other agents, modified dispatcher scripts, custom launchers,
+portable wrappers, and plugins are skipped with a warning.
+This verifies dispatcher responses, not the current workspace policy. Client
+loading, trust, and actual invocation still require a live client check. Disposable state is not an OS sandbox.
 The probe uses Python's isolated mode (`-I`); dependencies available only through
 user-site packages or `PYTHONPATH` are excluded and can fail the import probe.
 
@@ -507,6 +508,7 @@ outside all of this, the same as every other Prismor control.
 | Command | Key flags | Description |
 |---|---|---|
 | `prismor proxy` | `--port` (default 7080), `--host` (default 127.0.0.1), `--mode <observe\|enforce>`, `--workspace`, `--config`, `--session-id`, `--agent-name`, `--judge typesafe\|prismor\|api\|claude\|codex`, `--judge-budget-ms`, `--lock-network` | The LLM lane: sits in front of Anthropic, OpenAI-compatible and Google Gen AI endpoints so an agent Prismor cannot hook is still governed. Point the client at it with `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, or `genai.Client(http_options=types.HttpOptions(base_url=...))` — nothing else about the agent changes. The outbound prompt is screened and cloak-masked; every proposed tool call (`tool_use` / `tool_calls` / `functionCall`) is reshaped into the event a `Bash` hook produces and run through the same policy; streamed tool calls are held until they can be judged. See [LLM proxy](llm-proxy.md). `prismor proxy -- <agent>` runs an agent behind the proxy with no base URL to set; `--lock-network` (macOS) makes the OS refuse its other connections. |
+| `prismor proxy connect <agent>` | `claude`, `codex`, `grok`, `antigravity` or `all`; `--no-service`, `--dry-run`, `--mode <observe\|enforce>` | Keep an agent on a background proxy that starts at login. `prismor proxy status` shows what is connected, and with `--probe` checks each agent's own setting against the running proxy; `prismor proxy disconnect <agent>` undoes it. See [LLM proxy](llm-proxy.md). |
 | `prismor proxy mint --task ID` | `--ttl` (default 8h), `--max-usd`, `--subject`, `--upstream`, `--config` | Mint a short-lived key for one task, with an optional spend cap. |
 
 ### hosted-proxy
@@ -578,7 +580,7 @@ Full policy model, rule schema, and the default rule list: [Prismor](prismor-run
 | `prismor blame <path[:line]>` | `--workspace`, `--json` | Which agent session wrote this file or line, and what that session was asked. |
 | `prismor friction` | `--days`, `--all`, `--workspace`, `--json` | Failures that recur across sessions, grouped by command and printed as AGENTS.md lines. |
 | `prismor tokens` | `--by day\|week\|month\|model\|project\|agent\|session`, `--since YYYY-MM-DD`, `--until YYYY-MM-DD`, `--session ID`, `--hours N` (default 24), `--all`, `--workspace`, `--json` | Token usage, estimated cost and the models behind it, and where it is going. `--by` groups usage and cost by local day, week (from Monday), month, model, project, agent or session over `--since`..`--until` (default: the last 30 days). `--session` gives one session's usage and estimated cost (Claude Code, Codex, Copilot CLI, Gemini CLI, OpenCode; see [Cost per session](dashboard.md#cost-per-session)). Costs are list prices, not a subscription bill. |
-| `prismor trail verify` | `--pubkey`, `--json` | Verify the signed audit trail end-to-end: recompute hashes, prev-hash linkage, seq gaps, Ed25519 signatures. Exit non-zero on anything but a clean chain. See [Signed Audit Trail](audit-trail.md). |
+| `prismor trail verify` | `--pubkey`, `--json` | Verify the signed audit trail end-to-end: recompute hashes, prev-hash linkage, seq gaps, calls with no record, Ed25519 signatures. Exit non-zero on anything but a clean chain. See [Signed Audit Trail](audit-trail.md). |
 | `prismor trail show` | `--last N` | Render recent audit-trail records (verdict, agent, tool, input). |
 | `prismor trail export` | `--session`, `--from`, `--to`, `--out` (default `evidence-pack`), `--verify PACK`, `--pubkey`, `--json` | Write a verifiable evidence pack for a session or date range, or check one with `--verify`. |
 | `prismor trail checkpoint` | `--out FILE` | Export a signed chain-head checkpoint for anchoring outside the machine. |
@@ -590,6 +592,7 @@ Full policy model, rule schema, and the default rule list: [Prismor](prismor-run
 | `prismor status --all` | `--days N` | Terminal overview of every registered workspace. See [Dashboard](dashboard.md). |
 | `prismor dashboard` | `--port`, `--host`, `--no-open` | Local web dashboard at `http://127.0.0.1:7070` (opens a browser tab). See [Dashboard](dashboard.md). |
 | `prismor query "SQL"` | `--schema`, `--path`, `--workspace`, `--limit`, `--format json\|jsonl\|table` | Read-only SQL over the local session store (SELECT/WITH/EXPLAIN only, output redacted). See [Query your data](query-your-data.md). |
+| `prismor storage [remove\|compact]` | `--older-than DAYS`, `--json` | What takes the space in Prismor's folder. `--older-than 90d` shows which sessions would go and changes nothing. `remove` deletes them and `compact` gives the space back to the disk; both need a terminal and the Prismor password. See [the FAQ](faq.md#how-do-i-delete-my-data). |
 | `prismor docs [NAME]` | | Print a bundled doc page in the terminal, or list them. |
 | `prismor serve` | `--port`, `--host`, `--no-open` | _Deprecated_ alias of `dashboard --no-open` (headless server only). |
 

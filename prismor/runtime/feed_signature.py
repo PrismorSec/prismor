@@ -1,6 +1,6 @@
 """Ed25519 verification of the signed advisory feed.
 
-``pipeline/sign_feed.sh`` signs ``advisories/immunity-feed.json`` with the
+``scripts/pipeline/sign_feed.sh`` signs ``advisories/immunity-feed.json`` with the
 Ed25519 private key (``openssl pkeyutl -sign -rawin``) and writes the raw
 signature, base64-encoded, to ``immunity-feed.json.sig``. ``keys/public.pub``
 is the matching PEM public key. This module is the single place that checks

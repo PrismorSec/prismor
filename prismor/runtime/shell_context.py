@@ -19,7 +19,7 @@ import re
 import shlex
 import tempfile
 from pathlib import Path
-from typing import Dict, List, NamedTuple, Optional, Pattern, Tuple
+from typing import Dict, List, NamedTuple, Optional, Pattern, Set, Tuple
 
 # Commands whose quoted argument is executed, not printed. A match inside one of
 # these payloads is code and must never be downgraded.
@@ -3254,3 +3254,110 @@ def statements(command: str, remote: bool = True) -> List[str]:
     _statements(command, remote, 0, out)
     out = list(dict.fromkeys(out))
     return [] if out == [command.strip()] else out
+
+
+# ── Source and page files written by a heredoc ────────────────────────────────
+# What `cat > film.js <<'E'` writes. Not .json, .yaml or a name with no extension:
+# those can hold commands that something else runs.
+_SOURCE_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".css", ".scss", ".html", ".htm", ".svg", ".vue", ".svelte")
+_SOURCE_NAME_RE = re.compile("(?:" + "|".join(map(re.escape, _SOURCE_EXTS)) + r")(?![\w.])", re.I)
+# Ways JavaScript starts a program without a shell, and every other way it starts
+# one or runs a string.
+_SOURCE_SPAWNS_RE = re.compile(r"\bchild_process\b|\bspawn(?:Sync)?\b|\bexecFile(?:Sync)?\b")
+_SOURCE_STARTS_RE = re.compile(
+    r"child_process|\bexec\w*(?:Sync|File)\b|\bexeca\b|\bspawn\w*|\bfork\s*\(|shelljs|\bzx\b|\bDeno\b|\bBun\b|node-pty"
+    r"|\beval\b|\bFunction\s*\(|\[\s*['\"`]constructor|\.\s*constructor\s*\(|\bprocess\s*(?:\.\s*binding|\[)|createRequire"
+    r"|\b(?:require|import)\s*\(\s*(?![\s'\"])")
+_SHELL_SETS_RE = re.compile(r"(?:^|;)[ \t]*(?:export[ \t]+)?([A-Za-z_]\w*)=", re.M)
+_SHELL_USES_RE = re.compile(r"\$([A-Za-z_]\w*)|(?:^|[;&|])[ \t]*\$\{([A-Za-z_]\w*)\}", re.M)
+_ANY_USE_RE = re.compile(r"\$\{?([A-Za-z_]\w*)")
+_PLAIN_SED = r"s/(?:\\.|[^/\\\n'])*/(?:\\.|[^/\\\n'])*/[gI0-9]*"
+# What may run beside such a file: tools that read JavaScript and never shell, or
+# run what the project already had. A file run by its own path is not on the list.
+_SOURCE_BESIDE_RE = re.compile(
+    r"(?:time[ \t]+)?(?:node|npx[ \t]+(?:tsc|jest|vitest|eslint|prettier|prisma)|python[\d.]*(?:[ \t]+-I)?[ \t]+" + _PLAIN_PATH + r")"
+    r"(?:[ \t]+(?:<[ \t]*)?" + _PASSIVE_WORD + r"|[ \t]*\d*>&\d)*"
+    r"|(?:npm|pnpm|yarn)(?:[ \t]+--prefix[ \t]+[\w-]+)?[ \t]+(?:run[ \t]+[\w:-]+|test|ci|install)"
+    r"|sed[ \t]+-i(?:[ \t]+(?:''|\"\"))?[ \t]+(['\"])" + _PLAIN_SED + r"(?:;[ \t]*" + _PLAIN_SED + r")*\1(?:[ \t]+[\w./-]+)+"
+    r"|sed[ \t]+-n[ \t]+\d+(?:,\d+)?p[ \t]+[\w./-]+")
+
+
+@functools.lru_cache(maxsize=8)
+def source_file_spans(command: str) -> Tuple[Tuple[int, int], ...]:
+    """Bodies of quoted heredocs that ``cat`` saves as a source or page file, when
+    nothing in ``command`` can hand them to a shell.
+
+    A shell fills in no variable and resolves no path in such a text, so copies of
+    it with those filled in say nothing about it: ``${x}`` is JavaScript there. It
+    is still matched as written. This only decides what is copied; it makes no
+    match inert. A closed grammar: anything not listed leaves the bodies as code."""
+    hdocs = heredocs(command)
+    if not any(_SOURCE_NAME_RE.search(command, command.rfind("\n", 0, h.start) + 1, h.body_start) for h in hdocs):
+        return ()
+    layout = _layout(command, hdocs)
+    if layout is None or not layout.contained:
+        return ()
+    spans: List[Tuple[int, int]] = []
+    data: Optional[List[Tuple[int, int]]] = None
+    names: Set[str] = set()
+    others: List[str] = []  # bodies that stay code and could name a file to run
+    for h in hdocs:
+        body = command[h.body_start:h.body_end]
+        tokens = _opener_tokens(command, h)
+        target = _sink_target(tokens) or ""
+        if h.expands:
+            return ()
+        if tokens[:1] == ["cat"] and target.lower().endswith(_SOURCE_EXTS):
+            rest = _SOURCE_SPAWNS_RE.sub(" ", body)
+            if body.startswith("#!") or _SOURCE_STARTS_RE.search(rest) or _reads_as_shell(body):
+                return ()
+            if rest == body:
+                spans.append((h.body_start, h.body_end))
+                names.add(target.rsplit("/", 1)[-1].lower())
+            elif re.search(r"\bexec\b|\bshell\b", rest):
+                return ()
+            else:
+                others.append(rest.lower())  # it may start ffmpeg, not a shell or a file above
+        elif tokens[:1] == ["cat"] and target.endswith(".json") and not target.endswith("package.json"):
+            others.append(body.lower())
+        else:
+            data = data_heredoc_spans(command, written_files=False) if data is None else data
+            if (h.body_start, h.body_end) not in data:
+                return ()
+    if any(name in body for name in names for body in others) or any(
+            _TEXT_RUNNER_RE.search(body) or re.search(r"(?:^|[\s\"'`;&|])\.\s", body) for body in others):
+        return ()
+    text = _blank(layout.text, layout.comments)
+    runs = saves = False
+    for start, end, _ in layout.statements:
+        part = text[start:end].strip()
+        if not part:
+            continue
+        opener = any(start <= h.start < end for h in hdocs)
+        if opener:
+            part = re.sub(r"[ \t]*<<-?[ \t]*(?:'\w+'|\"\w+\"|\\\w+)", "", part)
+        plain = _HARMLESS_REDIRECT_RE.sub(" ", part).strip()
+        if _SOURCE_BESIDE_RE.fullmatch(plain) or opener and _PY_STDIN_RUN_RE.fullmatch(plain):
+            runs = True
+            if _SOURCE_STARTS_RE.search(part):
+                return ()
+        elif not (_PASSIVE_COMMAND_RE.fullmatch(plain) or _is_filter(plain)):
+            return ()
+        elif re.match(r"(?:git|gh|prismor|immunity)\b", plain):
+            runs = True  # hooks and configured programs
+        # A copy under another name may be a file one of those tools runs.
+        if re.match(r"(?:tee|chmod)\b", plain) or not opener and ">" in _HARMLESS_REDIRECT_RE.sub(" ", layout.bare[start:end]):
+            saves = saves or not re.search(r">[ \t]*[\w./-]+$", plain) or not plain.lower().endswith(_SOURCE_EXTS)
+    return () if runs and saves else tuple(spans)
+
+
+def _reads_as_shell(body: str) -> bool:
+    """Shell under another name: ``C=ls`` and a ``$C``. JavaScript writes
+    ``${C}``, and only between backticks."""
+    names = set(_SHELL_SETS_RE.findall(body))
+    if not names:
+        return False
+    used = {a or b for a, b in _SHELL_USES_RE.findall(body)}
+    if "`" not in body:
+        used |= set(_ANY_USE_RE.findall(body))
+    return bool(names & used)

@@ -25,9 +25,13 @@ When a hash mismatch is detected, Prismor asks git what happened:
 | `agent_session_change` | An **agent tool call** modified its own instruction file in the same session | **HIGH** |
 | `untracked_change` | The file is not tracked by git (untracked or ignored), so git can't say how it changed | LOW |
 | `file_removed` | The file was deleted | LOW |
-| `unclassified_change` | Git is unavailable; can't determine origin | LOW |
+| `unclassified_change` | Prismor can't tell how it changed; the title says why (not in a git repository, git unavailable, or git could not read the repository) | LOW |
 
 This lets the human distinguish between "reviewed PR change" and "the agent edited its own rules."
+
+The agent is told about a changed file in every session until you approve it. The
+same unchanged LOW or MEDIUM finding is stored and uploaded once, not once per
+session. Any new change is recorded again, and HIGH findings always are.
 
 ### Counter-Instruction Integration
 
@@ -90,7 +94,7 @@ Together they address the full ASI06 threat surface: content scanning stops the 
 
 ## Limitations
 
-- **Git-dependent classification:** Without git, all changes are `unclassified_change` (LOW severity)
+- **Git-dependent classification:** Without git, or outside a git repository, all changes are `unclassified_change` (LOW severity)
 - **Not a block:** Integrity findings are warn-level, never blocking. The philosophy is "inform, don't break"
 - **Approval is the human's:** an agent cannot run `memory approve`/`trust`/`sign`/`unsign` or rewrite `memory-trust.json` or `agent-writes.json` (`prismor-self-edit`). The commands themselves also ask for the Prismor password, which a wrapper or a script can't supply; with none set they refuse to run until you set one with `prismor unlock --set-password`. Deleting the whole `.prismor` directory still resets the baseline
 - **File count cap:** Maximum 64 instruction files scanned per session

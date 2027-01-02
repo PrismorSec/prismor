@@ -193,8 +193,8 @@ def placeholder_names(text: str) -> List[str]:
 _SECRET_MAP_CACHE: Dict[str, Any] = {}
 
 
-def _read_secret_map() -> Dict[str, str]:
-    sdir = secrets_dir()
+def _read_secret_map(sdir: Optional[Path] = None) -> Dict[str, str]:
+    sdir = sdir or secrets_dir()
     if not sdir.is_dir():
         return {}
     try:

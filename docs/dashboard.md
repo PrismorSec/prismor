@@ -24,6 +24,9 @@ Implementation: [`prismor/runtime/server.py`](../prismor/runtime/server.py), ses
 Every workspace writes to this one store (`$PRISMOR_HOME` moves it), so the
 dashboards can show all the projects you've protected.
 
+Nothing is deleted by itself. `prismor storage` shows what takes the space, and
+you can remove old sessions; see [the FAQ](faq.md#how-do-i-delete-my-data).
+
 ```
    workspace A ─┐
    workspace B ─┼─► ~/.prismor/prismor.db ─► status --all / dashboard ─► you
@@ -40,7 +43,9 @@ prismor status --all  # ALL workspaces: risk, findings, mode, last activity
 prismor status --perf # hook latency: p50/p95, slowest stages and rules
 ```
 
-- **`status`** is the per-workspace health check — run it first every session. It
+- **`status`** is the per-workspace health check — run it first every session.
+  The headline says what happens to a call here, with the project hook, the
+  global hook and your organization's settings taken together. It
   ends with the single next action that matters (install hooks, switch to
   enforce, review findings, or "clean").
 - **`status --all`** is the cross-project bird's-eye view: one line per registered
@@ -96,6 +101,7 @@ token instead of getting a random one per start.
 | `GET /api/agents` | Agent registry merged with per-agent call stats and the organization's controls (`disabled_by`, `org_mode`) |
 | `POST /api/agents/<name>` | Update per-agent controls: `{enabled?, mode?, iam_profile?, scope?}`. `scope: "device"` saves to `~/.prismor/agents.yaml`, for every project; without it, only the project the dashboard was started in |
 | `GET /api/get-started` | What the Get started page shows: each agent's switch and the suggestions (`?fresh=1` reads the sessions again) |
+| `POST /api/proxy/connect` | Connect agents to the proxy or take them off it (`{agents: ["claude"], on: true}`). Taking off needs the Prismor password |
 | `POST /api/agents/skills` | Add (`{id}`) or remove (`{id, remove: true}`) one bundled security skill for every agent found. An edited copy is left alone |
 | `POST /api/vault/import-env` | Add the credentials in this project's `.env` files to the vault. Returns names, never values |
 | `GET /api/policy` | Effective policy state: mode, blocking/total rule counts, how many agents are blocking (`agentsBlocking` of `agentsCovered`), `explicitSelection`, editability |
@@ -146,8 +152,7 @@ are registered yet — install hooks in a project first to collect data.
 ### Get started
 
 The dashboard opens on this page the first time, while nothing is blocked yet.
-It has three steps. Each change applies from the agent's next call and can be
-undone on the same page.
+It has four steps. Each change can be undone on the same page.
 
 **1. Choose what each agent may do.** One switch per agent, applied in every
 project on this computer.
@@ -163,7 +168,15 @@ row, with the command that covers each. An agent whose hook was installed with
 `--mode enforce` stays on Block; the page shows the command that changes it. On
 an enrolled device the organization's policy decides between Watch and Block.
 
-**2. Add limits from your history.** These come from the agent sessions already
+**2. Send model calls through Prismor.** One switch per agent (Claude Code, Codex, Grok
+Build, Antigravity), or **Connect all**. It does what `prismor proxy connect` does: starts the
+[LLM proxy](llm-proxy.md) on this computer, now and at every login, and points the agent at
+it, so secrets are masked and calls recorded before they leave. Restart open sessions to use
+it. Switching one off puts the agent's settings back and takes your Prismor password, since an
+agent could otherwise do it. An agent your organization keeps on the proxy has no switch. The
+step also has the command to copy for any other agent, or for an app built on an agent framework.
+
+**3. Add limits from your history.** These come from the agent sessions already
 on this computer. Prismor reads the newest ones from the last 90 days, for about
 a minute of processor time, and says how many calls that covered. Nothing is
 sent anywhere and no site an old command named is contacted.
@@ -182,7 +195,7 @@ The reading is kept until the dashboard restarts. If it found no sessions, or
 failed, **Check again** reads them again. On an enrolled device the
 organization's policy sets the ask and block limits, so none are offered here.
 
-**3. Give your agents security skills.** A skill is a short instruction file an
+**4. Give your agents security skills.** A skill is a short instruction file an
 agent reads when the situation comes up. Prismor ships these:
 
 | Skill | What it tells the agent |

@@ -62,6 +62,22 @@ def test_blocked_row_quotes_the_pattern_that_fired(monkeypatch):
     assert events[0]["policy"]["matched"] == "yes |"
 
 
+def test_a_finding_that_carries_its_pattern_still_quotes_the_words():
+    from prismor.runtime import store
+
+    def event(command, verdict="blocked"):
+        return {"verdict": verdict, "artifacts": {"command": command},
+                "policy": {"pattern": r"frob\s+--hard", "evidence": command[:20] + "..."}}
+
+    late = event("echo " + "x" * 300 + "; frob --hard now")
+    warned = event("FROB --hard", "warned")
+    rewritten = event("fr''ob --hard")
+    store._attach_matched_patterns([late, warned, rewritten], None)
+    assert late["policy"]["matched"] == "frob --hard"
+    assert warned["policy"]["matched"] == "FROB --hard"
+    assert "matched" not in rewritten["policy"]
+
+
 def test_hook_runs_from_the_transcript_attach_to_their_call_and_prompt(tmp_path):
     # Prismor sees only its own hook; the agent's transcript lists every hook
     # that ran for a call, with timing. Pre sorts before Post.

@@ -274,6 +274,7 @@ def batch_has_vulns(
 
 def fetch_vulns_batch(
     packages: List[Tuple[str, str, str]],
+    detail_cap: Optional[int] = None,
 ) -> Dict[Tuple[str, str, str], List[Dict[str, Any]]]:
     """Query OSV for vulnerabilities affecting many (name, ecosystem,
     version) tuples at once — built for scanning a whole resolved
@@ -285,11 +286,11 @@ def fetch_vulns_batch(
     flag) to keep batch responses small. Phase 1 batches the presence
     check across all packages. Phase 2 fetches full details via
     /v1/vulns/{id} — but only once per *distinct* vuln ID found, capped
-    at `_BATCH_DETAIL_FETCH_CAP`, so cost scales with how many different
-    CVEs actually showed up, not with the package count. IDs beyond the
-    cap still appear in the result (so a caller never silently loses a
-    package), just with a default-medium synthetic entry instead of a
-    fetched title/severity.
+    at `detail_cap` (`_BATCH_DETAIL_FETCH_CAP` unless given), so cost scales
+    with how many different CVEs actually showed up, not with the package
+    count. IDs beyond the cap, or whose details could not be fetched, still
+    appear in the result (so a caller never silently loses a package), just
+    with a default-medium synthetic entry instead of a fetched title/severity.
 
     Returns {(name, ecosystem, version): [vuln dicts]} in the same shape
     `fetch_vulns()` returns. Fails open: a key whose ecosystem isn't
@@ -334,7 +335,8 @@ def fetch_vulns_batch(
 
     # Phase 2: full details for each distinct ID, capped. Malware first: "MAL-"
     # sorts after "GHSA-", so a big tree's malware records were the ones cut.
-    ids_to_fetch = sorted(all_ids, key=lambda i: (not i.startswith("MAL-"), i))[:_BATCH_DETAIL_FETCH_CAP]
+    ids_to_fetch = sorted(all_ids, key=lambda i: (not i.startswith("MAL-"), i))[
+        :_BATCH_DETAIL_FETCH_CAP if detail_cap is None else detail_cap]
     with ThreadPoolExecutor(max_workers=8) as pool:
         detail_cache: Dict[str, Optional[dict]] = dict(zip(ids_to_fetch, pool.map(
             lambda vid: _get_json(OSV_VULN_URL_TEMPLATE.format(id=vid), timeout=4), ids_to_fetch)))
@@ -344,17 +346,15 @@ def fetch_vulns_batch(
         key = (name, ecosystem, version)
         parsed: List[Dict[str, Any]] = []
         for vid in id_map.get(key, []):
-            if vid not in detail_cache:
-                # Beyond the detail-fetch cap — still report the package
-                # as affected rather than silently dropping it.
+            if detail_cache.get(vid) is None:
+                # Beyond the detail-fetch cap, or the request failed — still
+                # report the package as affected rather than silently dropping it.
                 malicious = vid.startswith("MAL-")
                 parsed.append({"id": vid, "severity": "critical" if malicious else "medium",
                                "title": vid, "malicious": malicious})
                 continue
             vuln = detail_cache[vid]
-            if vuln is None and vid.startswith("MAL-"):  # the id alone says it
-                vuln = {"id": vid}
-            if not vuln or vuln.get("withdrawn"):
+            if vuln.get("withdrawn"):
                 continue
             parsed.append({
                 "id": vid,
