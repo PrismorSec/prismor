@@ -178,7 +178,11 @@ def run(
     db = get_db_path(workspace)
     if not db.exists():
         initialize_database(workspace)
-    pool = candidates(db, datetime.now(timezone.utc) - timedelta(seconds=secs))
+    try:
+        start = datetime.now(timezone.utc) - timedelta(seconds=secs)
+    except OverflowError:
+        raise ValueError(f"window {window!r} is too long (try 30m, 24h, 7d)") from None
+    pool = candidates(db, start)
     picked = [c for c in pool if sampled(c["event_id"], rate)][:max(cap, 0)]
     report: Dict[str, Any] = {"window": window, "sample_rate": rate, "max": cap,
                               "eligible": len(pool), "sampled": len(picked),

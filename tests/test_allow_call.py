@@ -83,6 +83,15 @@ class _Rig(unittest.TestCase):
         return self.run_printed(printed.group(1), cwd)
 
 
+class TestExpiresTooLong(_Rig):
+    def test_it_is_a_clean_error_and_saves_nothing(self):
+        done = self.run_printed("prismor allow plain-canary --pattern x --expires 9999999d")
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("too long", done.stdout)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual(self.policy_file.read_text(), self.policy)
+
+
 class TestPrintedCommandClearsTheBlock(_Rig):
     def _check(self, command, rules=1):
         for _ in range(rules):  # one exception for each rule that stops the call
