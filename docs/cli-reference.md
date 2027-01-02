@@ -143,7 +143,7 @@ prismor
 | `prismor update` | `--check` | Check for (or install) a newer prismor release. |
 | `prismor info` | `--workspace` | _Deprecated_ alias of `status`. |
 
-Agent → config matrix and per-agent details: [AGENT_INTEGRATIONS.md](../AGENT_INTEGRATIONS.md).
+Agent → config matrix and per-agent details: [AGENT_INTEGRATIONS.md](../docs/reference/AGENT_INTEGRATIONS.md).
 Modes (`observe` vs `enforce`): [Prismor](prismor-runtime.md).
 
 Hook health checks are passive: they parse registered agents' hook configurations

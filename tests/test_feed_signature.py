@@ -1,6 +1,6 @@
 """load_feed verifies the detached Ed25519 signature on the advisory feed.
 
-The feed is signed by pipeline/sign_feed.sh (openssl pkeyutl -sign -rawin, raw
+The feed is signed by scripts/pipeline/sign_feed.sh (openssl pkeyutl -sign -rawin, raw
 64-byte signature, base64 in ``immunity-feed.json.sig``). A bad or missing
 signature means the feed is refused; no way to check means it is used but
 marked unverified -- never a crash.

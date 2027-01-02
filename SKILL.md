@@ -182,7 +182,7 @@ onto their own VM (Claude Code on the web, Codex cloud, Copilot coding agent)
 use a committed `install-hooks --portable` config — see
 [`docs/cloud-agents.md`](./docs/cloud-agents.md). Full matrix, including
 partial and rules-only agents:
-[`AGENT_INTEGRATIONS.md`](https://github.com/PrismorSec/prismor/blob/main/AGENT_INTEGRATIONS.md).
+[`AGENT_INTEGRATIONS.md`](https://github.com/PrismorSec/prismor/blob/main/docs/reference/AGENT_INTEGRATIONS.md).
 
 After install, re-run `prismor status`. The `Hooks:` line lists configured agents; it does not prove the client loaded or executed them. `prismor doctor` passively checks hook configuration and recognized launchers for missing interpreters or dispatcher files, alongside policy, remote-policy signature, enrollment, telemetry sink, and chain state. `prismor doctor --self-test` opts into import and synthetic Claude-protocol allow/block probes through recognized generated dispatchers, using disposable state. This checks the shared dispatcher, not each client's protocol, actual invocation, or active workspace policy. Modified/custom/portable launchers and registered plugins remain unverified. `--json` exits non-zero on failure.
 
@@ -850,5 +850,5 @@ and `prismor docs <page>` (e.g. `prismor docs llm-proxy`) prints one.
 - [`docs/openclaw.md`](./docs/openclaw.md): OpenClaw runtime integration
 
 Project docs:
-- [`AGENT_INTEGRATIONS.md`](https://github.com/PrismorSec/prismor/blob/main/AGENT_INTEGRATIONS.md): per-agent hook surfaces (matrix)
+- [`AGENT_INTEGRATIONS.md`](https://github.com/PrismorSec/prismor/blob/main/docs/reference/AGENT_INTEGRATIONS.md): per-agent hook surfaces (matrix)
 - [`AGENTS.md`](https://github.com/PrismorSec/prismor/blob/main/AGENTS.md): guidance for contributors editing the Prismor repo
