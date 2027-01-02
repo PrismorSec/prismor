@@ -13,8 +13,10 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from prismor.runtime.cli import analyze_events
-from prismor.runtime.learning import accept_candidate_rule, mine_patterns, save_candidate_rules
-from prismor.runtime.policy_engine import validate_policy
+from prismor.runtime.learning import (
+    accept_candidate_rule, list_candidate_rules, mine_patterns, reject_candidate_rule, save_candidate_rules,
+)
+from prismor.runtime.policy_engine import PolicyEngine, validate_policy
 from prismor.runtime.store import save_session_snapshot
 
 
@@ -42,7 +44,7 @@ class TestMinePatterns(unittest.TestCase):
         self._record_sessions("psql -h analytics-db.internal -U admin mydb", 5)
         candidates = mine_patterns(self.workspace, min_support=3)
         self.assertTrue(candidates, "psql should now be minable")
-        self.assertEqual(candidates[0]["rule"]["id"], "learned-psql-0")
+        self.assertRegex(candidates[0]["rule"]["id"], r"^learned-psql-[0-9a-f]{8}$")
         self.assertEqual(candidates[0]["support_count"], 5)
 
     def test_below_min_support_is_not_proposed(self):
@@ -54,6 +56,42 @@ class TestMinePatterns(unittest.TestCase):
         self._record_sessions("banana-cli --do-something-recurring", 5)
         candidates = mine_patterns(self.workspace, min_support=3)
         self.assertEqual(candidates, [])
+
+
+    def _hits(self, rule, command):
+        import yaml
+        path = self.workspace / "mined.yaml"
+        path.write_text(yaml.safe_dump({"version": "1.0", "rules": [rule]}))
+        engine = PolicyEngine(workspace=self.workspace, policy_path=path)
+        event = {"type": "shell", "command": command, "agent_event": "PreToolUse"}
+        return any(f.get("ruleId") == rule["id"] for f in engine.evaluate(event, 0))
+
+    def test_mined_rule_matches_the_command_not_every_use_of_the_tool(self):
+        self._record_sessions('psql -h prod  -c "select 1" mydb', 4)
+        rule = mine_patterns(self.workspace)[0]["rule"]
+        self.assertTrue(self._hits(rule, 'psql -h prod -c "select 1" mydb'))
+        self.assertTrue(self._hits(rule, 'cd x && psql -h prod -c "select 1" mydb | head'))
+        self.assertFalse(self._hits(rule, "psql -h localhost dev"))
+        self.assertFalse(self._hits(rule, 'psql -h prod -c "select 1" mydb2'))
+
+    def test_a_second_run_saves_nothing_new_and_a_rejected_rule_stays_rejected(self):
+        self._record_sessions("psql -h prod mydb", 4)
+        found = mine_patterns(self.workspace)
+        self.assertEqual(save_candidate_rules(self.workspace, found), 1)
+        self.assertEqual(save_candidate_rules(self.workspace, mine_patterns(self.workspace)), 0)
+        self.assertTrue(reject_candidate_rule(self.workspace, 1))
+        self.assertEqual(save_candidate_rules(self.workspace, mine_patterns(self.workspace)), 0)
+        self.assertEqual(list_candidate_rules(self.workspace), [])
+
+    def test_old_command_name_rules_are_retired(self):
+        old = {"rule": {"id": "learned-npm-0", "patterns": [r"(?:^|\s|;|&|\|)npm\b"]},
+               "source": "pattern_mining", "confidence": 0.9, "support_count": 9}
+        save_candidate_rules(self.workspace, [old])
+        self._record_sessions("psql -h prod mydb", 4)
+        save_candidate_rules(self.workspace, mine_patterns(self.workspace))
+        ids = [c["rule"]["id"] for c in list_candidate_rules(self.workspace)]
+        self.assertEqual(len(ids), 1)
+        self.assertTrue(ids[0].startswith("learned-psql-"))
 
 
 class TestAcceptCandidateWritesValidPolicy(unittest.TestCase):

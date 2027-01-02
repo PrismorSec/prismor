@@ -27,7 +27,7 @@ class TestParseDuration(unittest.TestCase):
         self.assertEqual(pause.parse_duration("1.5h"), 5400)
 
     def test_garbage_raises(self):
-        for bad in ("", "abc", "10x", "m"):
+        for bad in ("", "abc", "10x", "m", "9999999d"):
             with self.assertRaises(ValueError):
                 pause.parse_duration(bad)
 
@@ -116,6 +116,17 @@ class TestBeatGating(unittest.TestCase):
         self.assertTrue(sent["detail"]["paused"])
         # Chained like screening events, so a forged pause shows as a gap.
         self.assertTrue(sent.get("hash") and sent.get("prev_hash") and "chain_seq" in sent)
+
+    def test_a_saved_pause_too_long_for_a_date_has_no_end_time(self):
+        pause.set_paused(9_999_999 * 86400)  # past year 9999
+        state = pause.active_state()
+        self.assertIsNone(state["until"])
+        uploads = []
+        with patch("prismor.runtime.enterprise.identity.is_enrolled", return_value=True), \
+             patch("prismor.runtime.enterprise.identity.load_identity", return_value={"device_id": "d"}), \
+             patch("prismor.runtime.sinks.upload_telemetry", side_effect=lambda recs, **k: uploads.append(recs)):
+            self.assertTrue(pause.beat(agent="claude", state=state))
+        self.assertIsNone(uploads[0][0]["detail"]["pausedUntil"])
 
     def test_resumed_heartbeat_is_chained(self):
         uploads = []

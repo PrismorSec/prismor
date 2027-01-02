@@ -3758,16 +3758,56 @@ def _cmd_scope(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
 
 
 # ── learn subcommand ──────────────────────────────────────────────
+def _apply_exception(candidate_id: int, workspace: Path) -> None:
+    """`learn --apply` on a drafted exception. It loosens policy, so a person
+    must confirm it, and everything is checked again on the current label."""
+    from prismor.runtime import fp_exceptions as _fpx
+    from prismor.runtime.enterprise import fp_report as _fp
+
+    # The reviewer may have changed the label since the draft was made.
+    pulled = _fp.pull_labels(workspace)
+    if not pulled.get("ok"):
+        sys.stderr.write(f"[prismor] could not check the console for a newer label: {pulled.get('error')}\n")
+    saved = _fpx.get(workspace, candidate_id) or {}
+    try:
+        draft = _fpx.draft_for(workspace, saved["event_id"])
+    except _fpx.NoDraft as exc:
+        sys.stderr.write(f"Not applied: {exc}\n")
+        raise SystemExit(1)
+    if not draft["editable"]:
+        sys.stderr.write("Not applied: your organization enforces this rule. An admin can allow this exact "
+                         f"call on the console:\n  {draft.get('url') or 'open the event under Sessions'}\n")
+        raise SystemExit(1)
+
+    def _shown() -> _Shown:
+        from prismor.runtime.allow import policy_path
+        lines = [f"  Rule:    {draft['rule_id']}", f"  File:    {policy_path(workspace)}",
+                 "  Allows:  this exact command, every time, until you remove it", "  Command:"]
+        return lines + _quoted(draft["command"]), draft["pattern"]
+
+    _confirm_person(f"prismor learn --apply {candidate_id}", "stop a rule blocking one command", show=_shown)
+    entry = _fpx.apply(workspace, candidate_id, draft)
+    print(_color("Added", _GREEN) + f" {entry['id']}: {draft['rule_id']} will not stop that exact command.")
+    if draft["other_rules"]:
+        print(f"Other rules still stop it: {', '.join(draft['other_rules'])}")
+    print(f"Undo: prismor allow --undo {entry['id']}")
+
+
 def _cmd_learn(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
+    import sqlite3
     from prismor.runtime.learning import (
         mine_patterns, track_false_positives, propose_rule_refinements,
         save_candidate_rules, list_candidate_rules,
         accept_candidate_rule, reject_candidate_rule,
-        format_learning_report,
+        format_learning_report, format_exception,
     )
+    from prismor.runtime import fp_exceptions as _fpx
 
     # Accept a candidate
     if getattr(args, "apply", None) is not None:
+        if _fpx.get(workspace, args.apply):
+            _apply_exception(args.apply, workspace)
+            return
         rule = accept_candidate_rule(workspace, args.apply)
         if rule is None:
             sys.stderr.write(f"No pending candidate with id {args.apply}\n")
@@ -3792,7 +3832,7 @@ def _cmd_learn(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
 
     # Reject a candidate
     if getattr(args, "reject", None) is not None:
-        if reject_candidate_rule(workspace, args.reject):
+        if _fpx.close(workspace, args.reject, "rejected") or reject_candidate_rule(workspace, args.reject):
             print(_color("Rejected", _YELLOW) + f" candidate #{args.reject}")
         else:
             sys.stderr.write(f"No pending candidate with id {args.reject}\n")
@@ -3802,6 +3842,13 @@ def _cmd_learn(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     # List candidates
     if getattr(args, "candidates", False):
         pending = list_candidate_rules(workspace, status="pending")
+        drafts = _fpx.pending(workspace)
+        if drafts:
+            print(f"  {_color('PRISMOR', _BOLD)}  exceptions drafted from reviewer labels")
+            for d in drafts:
+                print("\n".join(format_exception(d)) + "\n")
+        if drafts and not pending:
+            return
         if not pending:
             print("No pending candidate rules.")
             return
@@ -3830,6 +3877,11 @@ def _cmd_learn(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
     candidates = mine_patterns(workspace, min_support=args.min_support)
     false_pos = track_false_positives(workspace, threshold=args.fp_threshold)
     refinements = propose_rule_refinements(workspace)
+    try:
+        exceptions = _fpx.propose(workspace)
+    except (_fpx.NoDraft, sqlite3.Error, ValueError) as exc:  # one bad row must not cost the whole report
+        sys.stderr.write(f"[prismor] no exceptions drafted: {exc}\n")
+        exceptions = {"drafts": [], "skipped": []}
 
     # Save mined candidates
     if candidates:
@@ -3843,10 +3895,11 @@ def _cmd_learn(args: argparse.Namespace, workspace: Path, **_: Any) -> Any:
                             "support_count": c["support_count"], "source": c["source"]}
                            for c in candidates],
             "false_positives": false_pos,
+            "exceptions": exceptions,
             "refinements": refinements,
         }, indent=2))
     else:
-        print(format_learning_report(candidates, false_pos, refinements))
+        print(format_learning_report(candidates, false_pos, refinements, exceptions))
     return
 
 
@@ -5367,11 +5420,11 @@ def build_parser() -> argparse.ArgumentParser:
     learn_parser.add_argument("--json", action="store_true", dest="json_output",
                               help="Output raw JSON instead of formatted report")
     learn_parser.add_argument("--apply", metavar="ID", type=int,
-                              help="Accept a candidate rule and append to project policy")
+                              help="Accept a candidate rule, or a drafted exception (asks for the Prismor password)")
     learn_parser.add_argument("--reject", metavar="ID", type=int,
-                              help="Reject a candidate rule")
+                              help="Reject a candidate rule or a drafted exception")
     learn_parser.add_argument("--candidates", action="store_true",
-                              help="List pending candidate rules")
+                              help="List pending candidate rules and drafted exceptions")
     learn_parser.add_argument("--console", action="store_true",
                               help="First pull the reviewers' true/false-positive labels from the org console")
 
@@ -7774,6 +7827,9 @@ def _approvals_cmd(args: Any) -> int:
               "anything different still stops.")
     else:
         mins = _appr.APPROVED_TTL // 60
+        if rec.get("rule") == "injection-gating":
+            print("When that call runs, the rest of the session is unlocked too, "
+                  "until something new is flagged.")
         print(f"{agent} is not waiting on it, so Prismor cannot resume it for you. Go back to "
               f"{agent} and tell it to retry - the same call runs once within {mins} minutes.")
     return 0
@@ -8127,11 +8183,15 @@ def _allow_cmd(args, workspace: Path) -> int:
             print(f"Could not read --expires '{args.expires}'. Use 30m, 2h or 7d.")
             return 2
 
-    entry = _allow.add_allowlist(
-        workspace, rule_id, pattern,
-        reason=getattr(args, "reason", "") or "",
-        expires_seconds=expires_seconds,
-    )
+    try:
+        entry = _allow.add_allowlist(
+            workspace, rule_id, pattern,
+            reason=getattr(args, "reason", "") or "",
+            expires_seconds=expires_seconds,
+        )
+    except OverflowError:
+        print(f"--expires '{args.expires}' is too long. Use 30m, 2h or 7d.")
+        return 2
     window = f" until {entry['expires']}" if entry.get("expires") else ""
     print(f"Added {entry['id']}{window} — {rule_id} will not block what matches:")
     if call_id:
