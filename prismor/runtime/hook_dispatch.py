@@ -1243,6 +1243,22 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             _subagents.record_call(payload, current_findings, blocking)
         except Exception:
             pass
+    if _hook_claimed:
+        for _jf in current_findings:
+            if _jf.get("ruleId") != "same-tool-approval" or str(_hook_event or "PreToolUse") != "PreToolUse":
+                continue
+            try:
+                from prismor.runtime import approvals_local as _appr_job
+                from prismor.runtime.enterprise import audit_trail as _audit
+                _appr_job.count_use(_jf["approvalId"])
+                if _audit.enabled():
+                    _audit.append_approval_record(
+                        status="approved_local_same_tool", approval_id=_jf["approvalId"],
+                        tool=str(normalized.get("toolName") or ""), rule_id=_jf.get("approvedRule"),
+                        severity="CRITICAL", reason=_jf["title"], agent=args.agent,
+                        session_id=str(normalized.get("sessionId") or ""))
+            except Exception as exc:
+                sys.stderr.write(f"[prismor] audit trail error: {exc}\n")
     _hook_trace.after_decision(
         decision, agent=args.agent, payload=payload, event=event, hook_event=str(_hook_event or ""),
         workspace=workspace, session_id=normalized["sessionId"], claimed=_record_call)
@@ -1683,6 +1699,12 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                     _wait = _appr.wait_seconds(args.agent, is_subagent=bool(payload.get("agent_id")))
                     _what = str(event.get("command") or event.get("path") or event.get("url")
                                 or blocking.get("evidence") or normalized.get("toolName") or "")
+                    if blocking.get("sameTool"):
+                        # Approving more than this one call: show what it says and where it goes.
+                        from prismor.runtime.cloaking.runtime import scrub_text as _scrub_job
+                        from prismor.runtime.policy_engine import _tag_rule_call_text as _job_text
+                        from prismor.runtime.store import mask_secret_patterns as _mask_job
+                        _what = _mask_job(_scrub_job(_job_text(event)))
                     _tool_name = str(normalized.get("toolName") or _appr.extract_tool_name(payload, event) or "")
                     _approval_req = _appr.request(
                         _afp, agent=args.agent, session_id=str(normalized.get("sessionId") or ""),
@@ -1784,6 +1806,8 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
         _matched = _matched_line(blocking, event)
         if _shown_evidence(blocking):
             reason += f"\n{_shown_evidence(blocking)}{_matched}"
+        if blocking.get("why"):
+            reason += f"\n{blocking['why']}"
         if blocking.get("remediation"):
             reason += f"\nRecommended fix: {blocking['remediation']}"
         if blocking.get("guidance"):

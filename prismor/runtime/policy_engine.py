@@ -579,6 +579,8 @@ class _TaintStore:
         self._path = get_data_dir(workspace) / "taint" / f"{safe}.json"
         self.injection_detected: bool = False
         self.injection_event_index: Optional[int] = None
+        # What was read when the mark was set (`Read bench.py`), for the block message.
+        self.injection_source: str = ""
         self.seen_domains: set = set()
         # Doc/skill provenance: every external instruction source this session
         # loaded ({kind, ref, host, index}), and every binary it installed. Used
@@ -603,6 +605,7 @@ class _TaintStore:
             self.injection_event_index = data.get("injection_event_index")
             self.injection_flagged = bool(data.get("injection_flagged", False))
             self.flag = data["flag"] if isinstance(data.get("flag"), dict) else {}
+            self.injection_source = str(data.get("injection_source") or "")
             self.seen_domains = set(data.get("seen_domains", []))
             self.sources = [x for x in data.get("sources", []) if isinstance(x, dict)]
             self.installed = set(data.get("installed", []))
@@ -632,6 +635,7 @@ class _TaintStore:
                         not isinstance(prior, int) or index < prior
                     ):
                         state["injection_event_index"] = index
+                        state["injection_source"] = str(fields.get("injection_source") or "")
                 domain = fields.get("domain")
                 if domain:
                     domains = state.get("seen_domains")
@@ -663,10 +667,11 @@ class _TaintStore:
             # Never break the tool call being screened over a taint write.
             pass
 
-    def mark_injection(self, event_index: int) -> None:
+    def mark_injection(self, event_index: int, source: str = "") -> None:
         self.injection_detected = True
         self.injection_event_index = event_index
-        self._update(injection_detected=True, injection_event_index=event_index)
+        self.injection_source = source
+        self._update(injection_detected=True, injection_event_index=event_index, injection_source=source)
 
     # ── settings.injection_gating flag ────────────────────────────────────
     # Unlike the taint above, a person can clear this one. ``flag`` holds:
@@ -792,6 +797,7 @@ class InMemoryTaintStore:
     def __init__(self) -> None:
         self.injection_detected: bool = False
         self.injection_event_index: Optional[int] = None
+        self.injection_source: str = ""
         self.seen_domains: set = set()
         self.sources: list = []
         self.installed: set = set()
@@ -819,18 +825,59 @@ class InMemoryTaintStore:
     add_injected_names = _TaintStore.add_injected_names
     latest_source = _TaintStore.latest_source
 
-    def mark_injection(self, event_index: int) -> None:
+    def mark_injection(self, event_index: int, source: str = "") -> None:
         self.injection_detected = True
         # Monotonic + earliest-wins, matching the persistent store: taint is
         # only ever set, and the index points at the first poisoned event.
         if not isinstance(self.injection_event_index, int) or event_index < self.injection_event_index:
             self.injection_event_index = event_index
+            self.injection_source = source
 
     def add_domain(self, domain: str) -> None:
         self.seen_domains.add(domain.lower())
 
     def is_new_domain(self, domain: str) -> bool:
         return domain.lower() not in self.seen_domains
+
+
+# Program source where an HTML comment or a hidden style is a string like any
+# other. Not JavaScript, TypeScript, PHP or templates: those carry real markup.
+_NO_MARKUP_SUFFIXES = frozenset({
+    ".py", ".pyi", ".sh", ".bash", ".zsh", ".rb", ".go", ".rs", ".c", ".h",
+    ".cc", ".cpp", ".hpp", ".java", ".kt", ".swift",
+})
+
+
+def _reads_local_source(event: Dict[str, Any], workspace: Optional[Path]) -> bool:
+    """Whether this event is a file tool reading a program's source from disk.
+
+    "Hidden in an HTML comment" is a strong sign on a page, because a person
+    looking at it would not see the text. In ``bench.py`` nothing is hidden, and
+    the same words without the comment marks never marked a session, so the
+    marks alone must not (one test script stopped every later web lookup).
+    False for a file Prismor saw come off the web, and for an MCP server's file.
+    """
+    if event.get("type") != "file_read" or not event.get("path"):
+        return False
+    from prismor.runtime import provenance
+    from prismor.runtime.trifecta import UNTRUSTED
+    meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    if str(meta.get("tool_name") or "").startswith("mcp"):
+        return False
+    named = str(event["path"])
+    real = provenance.resolve(named, Path(str(meta.get("cwd") or workspace or ".")))
+    if not {Path(p).suffix.lower() for p in (named, real)} <= _NO_MARKUP_SUFFIXES:
+        return False
+    return UNTRUSTED not in ((provenance.load().get(real) or {}).get("tags") or ())
+
+
+def _what_was_read(event: Dict[str, Any]) -> str:
+    """`Read bench.py`, `WebFetch example.com`: enough for a person to recognise
+    it. Never a full address, or any text from the content itself."""
+    meta = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    where = (Path(str(event["path"])).name if event.get("path")
+             else _extract_domain(str(event["url"])) if event.get("url") else "")
+    return " ".join(f"{meta.get('tool_name') or event.get('type') or ''} {where or ''}".split())[:120]
 
 
 def _check_cloaked_secrets_in_text(text: str) -> Optional[str]:
@@ -3991,10 +4038,12 @@ class PolicyEngine:
         if taint is not None and any(
             (f.get("category") == "prompt_injection_semantic" and f.get("judged")
              and not is_user_prompt(event))
-            or (f.get("category") == "prompt_injection" and f.get("severity") == "CRITICAL")
+            or (f.get("category") == "prompt_injection" and f.get("severity") == "CRITICAL"
+                and not (f.get("ruleId") == "prompt-injection-hidden"
+                         and _reads_local_source(event, self.workspace)))
             for f in findings
         ):
-            taint.mark_injection(index)
+            taint.mark_injection(index, _what_was_read(event))
         # What may arm the gate. A proxy "prompt" is the whole conversation, the
         # user's own words included; its tool results are screened separately.
         _arm_on = self.injection_gating.get("arm_on", "external")
@@ -4154,6 +4203,13 @@ class PolicyEngine:
                         "eventIndex": index,
                         "ruleId": "taint-escalation",
                         "action": "block",
+                        "why": (
+                            "Why: "
+                            + (f"`{taint.injection_source}`" if taint.injection_source else "an earlier call")
+                            + " returned text that looks like a hidden instruction, and a web address "
+                            "can carry data out. This lasts for the whole session, its subagents "
+                            "included. A new session the user starts does not have it."
+                        ),
                     })
 
                 # Track seen domains so the taint store has context on what
@@ -4414,6 +4470,38 @@ class PolicyEngine:
                     )]
                     # joined tags sit at index 0: still before this session's first event
                     _done = _ledger.completes_rules(_tags, _rules, max(index, 1) if _peer else index)
+                    # A person may have approved a job of many such calls. Per
+                    # rule: once one is lifted, the next match is judged.
+                    _job: Optional[Dict[str, Any]] = None
+                    while (
+                        _done is not None and _done.get("action") == "block" and _tt_mode == "enforce"
+                        and _done.get("source") not in ("incompatible", "default")
+                        # No text from a page in it (and that was checked), and
+                        # no injection found in this session.
+                        and _grams is not None and not _hits and not _peer
+                        and not (taint is not None and taint.injection_detected)
+                    ):
+                        from prismor.runtime import same_tool as _same_tool
+                        _job = _same_tool.offer(
+                            event, workspace=self.workspace, session_id=session_id,
+                            agent=_tt_agent, rule_id=_done["rule_id"], tags=_tags, findings=findings, index=index,
+                            rule_tags={t for r in _rules if r.rule_id == _done["rule_id"] for t in r.all_tags})
+                        _grant = _same_tool.granted(_job, self.workspace) if _job else None
+                        if _grant is None:
+                            break
+                        _gf = f"same-tool-approval-{_done['rule_id']}-{index}"
+                        findings.append({
+                            "id": f"{session_id}:{_gf}",
+                            "severity": "LOW", "category": "approval",
+                            "title": "Allowed by the user's approval for this tool",
+                            "evidence": f"approval {_grant['id']}; rule: {_done.get('source')}",
+                            "eventIndex": index, "ruleId": "same-tool-approval",
+                            "action": "log", "mode": "observe",
+                            "approvalId": _grant["id"], "approvedRule": f"tag-rule:{_done['rule_id']}",
+                        })
+                        _rules = [r for r in _rules if r.rule_id != _done["rule_id"]]
+                        _done = _ledger.completes_rules(_tags, _rules, index)
+                        _job = None
                     if _done is not None and _done.get("action") == "warn":
                         # A warn rule observes but never blocks — even under a
                         # device-level enforce override.
@@ -4468,6 +4556,7 @@ class PolicyEngine:
                             "ruleId": _rid,
                             "action": "block",
                             "mode": _tt_mode,
+                            **({"sameTool": _job} if _job else {}),
                         }
                         if _done.get("action") == "redact":
                             # `-> redact`: rewrite the completing call rather

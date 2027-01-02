@@ -739,7 +739,7 @@ def inherit_session(src_ws: Path, source: str, dst_ws: Path, target: str) -> Non
 
     old, new = _TaintStore(src_ws, source), _TaintStore(dst_ws, target)
     if old.injection_detected:
-        new.mark_injection(0)
+        new.mark_injection(0, old.injection_source)
     for domain in old.seen_domains:
         new.add_domain(domain)
     for src in old.sources:
