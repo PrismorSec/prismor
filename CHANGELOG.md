@@ -17,6 +17,7 @@
 - **Checks repeat much less work in long sessions and with many saved secrets.** Before a script ran, Prismor read every earlier command of the session in full to look for downloads. It now does that only for commands that can name a download tool. It no longer prepares a log-export copy of each event when no export is set up, it reads the vault once per call, and it keeps its place in a session log it has not finished reading. On a busy computer this work could use up the 8-second limit, which blocks the call. What is checked and recorded is the same.
 
 ### Added
+- **Injection-aware gating (opt-in).** `settings.injection_gating` carries an injection flag raised on tool output into the next PreToolUse decision: `action: block`, `approve` (ask a person) or `warn`. `trigger: confirmed` (default) arms only on block-level judge verdicts or hidden HTML, so configure a judge (an API judge in hooks); `flagged` arms on any injection check and is noisy. `arm_on: external` (default) counts only web and MCP content; `tool_results` adds files, command output and subagent reports; `all` adds flagged user and assistant messages through the proxy. Plain reads stay allowed. One human approval (the Claude Code prompt, or `prismor approvals approve <id>`) unlocks the rest of the session until new text is flagged. `scope: named` narrows it to tools the flagged text names. `intent: judge` (proxy only) also asks an LLM, before any injection is seen, whether the user's request needs each tool.
 - **A reviewer's false-positive label becomes a tested exception.** `prismor learn --console` drafts an exception for that exact command, checks that the known attacks its rule catches are still caught, and `prismor learn --apply <id>` adds it after your Prismor password. Where your organization enforces the rule, the report links the event on the console instead.
 - `prismor storage` shows what takes the space in Prismor's folder. A person can remove old session data with
   `prismor storage remove --older-than 90d` and shrink the database with `prismor storage compact`.
@@ -27,13 +28,8 @@
 - An instruction file that changed outside a git repository is no longer reported as "git is unavailable", and the
   same unchanged finding is stored once instead of in every session.
 
-<<<<<<< HEAD
-### Added
-- **Injection-aware gating (opt-in).** `settings.injection_gating` carries an injection flag raised on tool output into the next PreToolUse decision: `action: block`, `approve` (ask a person) or `warn`. `trigger: confirmed` (default) arms only on block-level judge verdicts or hidden HTML, so configure a judge (an API judge in hooks); `flagged` arms on any injection check and is noisy. `arm_on: external` (default) counts only web and MCP content; `tool_results` adds files, command output and subagent reports; `all` adds flagged user and assistant messages through the proxy. Plain reads stay allowed. One human approval (the Claude Code prompt, or `prismor approvals approve <id>`) unlocks the rest of the session until new text is flagged. `scope: named` narrows it to tools the flagged text names. `intent: judge` (proxy only) also asks an LLM, before any injection is seen, whether the user's request needs each tool.
-=======
 ### Security
 - **An agent can no longer accept a learned rule by itself.** `prismor learn --apply` changes policy, and the self-edit rule did not cover it.
->>>>>>> origin/main
 
 ## [1.97.1] — 2026-12-31
 
