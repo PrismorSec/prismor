@@ -211,6 +211,16 @@ _SHELL_SYNTAX_RULE_IDS = frozenset({
     # inside a Python literal; its sudoers path is not: see _LIVE_SCRIPT_PATHS.
     "privilege-escalation",
 })
+# The exact spellings that show Prismor's settings and change nothing. In code,
+# not in the rule: a pattern that skips them no longer finds them in a note, and
+# the check that knows a note then has nothing to excuse. Only as a command of
+# its own: `xargs` could add words after it.
+_SHOWS_STATE_RE = re.compile(
+    r"(?:^|[;&|(`\n])[ \t]*(?:(?:do|then|else|\{)[ \t]+)?(?P<shows>(?:prismor|immunity)[ \t]+"
+    r"(?:unlock[ \t]+--status|allow[ \t]+--list(?:[ \t]+--workspace(?:=|[ \t]+)(?P<q>['\"]?)[\w.~/${}-]+(?P=q))?"
+    r"|cloak[ \t]+hosts[ \t]+\w[\w.-]*)(?:[ \t]*\d?>(?:&[12]|[ \t]*/dev/null))*)[ \t]*(?=$|[;|\n)`]|&(?!>))")
+# Rules that tie a saved download to a later run. See saved_downloads.py.
+DOWNLOAD_RULE_IDS = frozenset({"remote-execution", "fetch-then-execute"})
 # Paths a shell-syntax rule also names, which a Python script really opens:
 # a match on one inside a script literal stays live.
 _LIVE_SCRIPT_PATHS = {"privilege-escalation": re.compile(r"/etc/sudoers")}
@@ -3326,7 +3336,8 @@ class PolicyEngine:
                         and not rule.match_all
                     )
                     config_script = rule.id == "agent-config-tampering-heredoc"
-                    if ((not context_inert or suppress_data_heredoc) and (_shell_syntax_rule(rule.id) or config_script)
+                    if ((not context_inert or suppress_data_heredoc) and (_shell_syntax_rule(rule.id) or config_script
+                                                                              or rule.id in DOWNLOAD_RULE_IDS)
                             # ponytail: any mention keeps it live, even in a
                             # .md body; narrow to Python bodies if that bites.
                             and not (rule.id in _LIVE_SCRIPT_PATHS and _LIVE_SCRIPT_PATHS[rule.id].search(
@@ -3339,6 +3350,7 @@ class PolicyEngine:
                             own_state_text_spans,
                             printed_text_spans,
                         )
+                        from prismor.runtime.saved_downloads import harmless_save_spans
                         _raw = str(event.get("command") or "")
                         _cwd = str((event.get("metadata") or {}).get("cwd") or "")
                         # Keep the existing inert verdict for other data sinks.
@@ -3347,7 +3359,9 @@ class PolicyEngine:
                         if config_script or rule.id in _SELF_PROTECTION_RULE_IDS:
                             _data = [] if rule.id in self._org_rule_ids else own_state_text_spans(
                                 _raw, rule.patterns, _SELF_PROTECTION_PATH_MATCH, _extract_invoked_scripts)
-                        elif not _data:
+                            if rule.id == "prismor-self-edit" and rule.id not in self._org_rule_ids:
+                                _data = _data + [m.span("shows") for m in _SHOWS_STATE_RE.finditer(_raw)]
+                        elif not _data and _shell_syntax_rule(rule.id):
                             suppress_data_heredoc = suppress_data_heredoc and not mode_command
                             _data = data_heredoc_spans(_raw)
                             if rule.id not in self._org_rule_ids:
@@ -3356,6 +3370,9 @@ class PolicyEngine:
                             # run nothing. A rule the org set stays as it was.
                             if rule.id not in self._org_rule_ids:
                                 _data = _data + printed_text_spans(_raw)
+                        # A page nothing here can run is no download-and-run.
+                        if rule.id in DOWNLOAD_RULE_IDS and rule.id not in self._org_rule_ids:
+                            _data = _data + list(harmless_save_spans(_raw))
                         if _data:
                             _rest = blank_keep_lines(_raw, _data)
                             _views = [_rest, _normalize_command(_rest, _cwd)]
