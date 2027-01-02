@@ -99,7 +99,7 @@ token instead of getting a random one per start.
 | `GET /api/network-calls` | Destinations the recorded sessions reached, busiest first (`?days`) |
 | `GET /api/dependencies` | External dependencies used: secrets, MCP servers, skills, packages (`?days`) |
 | `GET /api/agents` | Agent registry merged with per-agent call stats and the organization's controls (`disabled_by`, `org_mode`) |
-| `POST /api/agents/<name>` | Update per-agent controls: `{enabled?, mode?, iam_profile?, scope?}`. `scope: "device"` saves to `~/.prismor/agents.yaml`, for every project; without it, only the project the dashboard was started in |
+| `POST /api/agents/<name>` | Update per-agent controls: `{enabled?, mode?, iam_profile?, scope?}`. `scope: "device"` saves to `~/.prismor/agents.yaml`, for every project; without it, only the project the dashboard was started in. Starting a stopped agent, or any mode but `enforce`, needs the Prismor password |
 | `GET /api/get-started` | What the Get started page shows: each agent's switch and the suggestions (`?fresh=1` reads the sessions again) |
 | `POST /api/proxy/connect` | Connect agents to the proxy or take them off it (`{agents: ["claude"], on: true}`). Taking off needs the Prismor password |
 | `POST /api/agents/skills` | Add (`{id}`) or remove (`{id, remove: true}`) one bundled security skill for every agent found. An edited copy is left alone |
@@ -141,8 +141,8 @@ token instead of getting a random one per start.
 
 Every request must come from the dashboard's own origin (no CORS); when the dashboard is bound off loopback it also needs the dashboard's token.
 
-Approving a call, turning an extension on or off, and any change that can loosen
-policy, asks for your Prismor password. Set one with `prismor unlock --set-password`, or create it on the page
+Approving a call, turning an extension on or off, changing what an agent loads at
+startup, and any change that can loosen policy, asks for your Prismor password. Set one with `prismor unlock --set-password`, or create it on the page
 with this computer's password. It is not asked again for 30 minutes. Denying or
 tightening needs none.
 

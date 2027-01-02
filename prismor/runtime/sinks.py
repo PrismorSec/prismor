@@ -1057,7 +1057,8 @@ _BATCH_DISPATCHERS = {
 #: name is the sink ``type``; the target is a module with any of
 #: ``dispatch_events(cfg, events)``, ``dispatch_inventory(cfg, rows)`` and the
 #: lifecycle hooks ``start_background``, ``exit_flush``, ``system_sync`` and
-#: ``doctor`` (each takes the policy ``outputs`` or None). Events and rows are
+#: ``doctor`` (each takes the policy ``outputs`` or None). ``system_sync`` runs
+#: as the user who owns $PRISMOR_HOME, not as root. Events and rows are
 #: built by this module, so a plugin only sees what the builtin sinks see.
 SINK_PLUGIN_GROUP = "prismor.sinks"
 _SINK_PLUGINS: Optional[Dict[str, Any]] = None

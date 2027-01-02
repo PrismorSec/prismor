@@ -167,8 +167,15 @@ LOOSEN = [
     ("POST", "/api/mcp-config", {"override": False}),
     ("POST", "/api/extensions/toggle", {"id": "x", "enabled": False}),
     ("POST", "/api/extensions/toggle", {"id": "x", "enabled": True}),
-    ("POST", "/api/agents/claude", {"enabled": False}),
+    ("POST", "/api/decisions", {"target": "rule", "ruleId": "destructive-command", "action": "deny", "scope": "device",
+                                "expires": "2999-01-01T00:00:00Z"}),
     ("POST", "/api/agents/claude", {"mode": "observe"}),
+    ("POST", "/api/agents/claude", {"mode": None}),
+    ("POST", "/api/agents/claude", {"mode": ""}),
+    ("POST", "/api/startup-context/apply", {"agent": "claude", "off": []}),
+    ("POST", "/api/startup-context/measure", {"agent": "claude", "off": []}),
+    ("POST", "/api/startup-context/profiles", {"agent": "claude", "name": "x", "off": []}),
+    ("POST", "/api/startup-context/profiles/delete", {"agent": "claude", "name": "x"}),
     ("POST", "/api/agents/skills", {"id": "x", "remove": True}),
     ("POST", "/api/vault/remove", {"name": "X"}),
     ("POST", "/api/vault/agents", {"name": "X", "agents": None}),
@@ -183,6 +190,8 @@ TIGHTEN = [
     ("POST", "/api/tool-policy", {"scope": "global", "tool": "shell", "action": "deny"}),
     ("POST", "/api/allow-rules", {"action": "off", "ids": ["x"]}),
     ("POST", "/api/agents/claude", {"mode": "enforce"}),
+    ("POST", "/api/agents/claude", {"enabled": True, "mode": "enforce"}),  # the page's Watch -> Block
+    ("POST", "/api/agents/codex", {"enabled": False}),
     ("POST", "/api/pause", {"paused": False}),
     ("PUT", "/api/policy/egress", {"action": "add", "host": "evil.test", "list": "deny"}),
     ("PATCH", "/api/sessions/s1/control", {"action": "resume"}),
@@ -190,7 +199,10 @@ TIGHTEN = [
 
 
 def test_loosening_needs_the_password_and_tightening_does_not(tmp_path, monkeypatch):
+    from prismor.runtime import startup_context
     monkeypatch.setattr(srv, "_SERVER_WORKSPACE", tmp_path)
+    for name in ("apply", "measure", "save_profile", "delete_profile"):  # never start a real agent
+        monkeypatch.setattr(startup_context, name, lambda *a: {})
     httpd, call = _serve()
     try:
         unlock.set_password(PW)
@@ -210,6 +222,45 @@ def test_loosening_needs_the_password_and_tightening_does_not(tmp_path, monkeypa
             status, data = call(method, path, {**body, "workspace": str(tmp_path)}, cookie=cookie)
             # A pause is signed with the password, so it needs the password itself.
             assert bool(data.get("needs_password")) == (path == "/api/pause"), (path, status, data)
+    finally:
+        httpd.shutdown(); httpd.server_close()
+
+
+def test_lifting_a_deny_needs_the_password(tmp_path, monkeypatch):
+    """GHSA-43g5: removing a deny was free and removing an allow was not; a deny
+    re-posted with a past expiry replaced the standing one and then lapsed."""
+    from prismor.runtime import decisions
+    monkeypatch.setattr(srv, "_SERVER_WORKSPACE", tmp_path)
+    httpd, call = _serve()
+    try:
+        unlock.set_password(PW)
+        made = {a: decisions.add({"target": "tool", "tool": "T" + a, "action": a, "scope": "device",
+                                  "workspace": str(tmp_path)})["id"] for a in ("allow", "ask", "deny")}
+        deny = {"target": "tool", "tool": "Tdeny", "action": "deny", "scope": "device", "workspace": str(tmp_path)}
+        assert call("POST", "/api/decisions", {**deny, "expires": "2020-01-01T00:00:00Z"})[0] == 401
+        assert call("POST", "/api/decisions", {"remove": made["deny"]})[0] == 401
+        assert call("POST", "/api/decisions", {"remove": made["ask"]})[0] == 401
+        assert call("POST", "/api/decisions", {"remove": made["allow"]})[0] == 200
+        assert {d["id"] for d in decisions.list_all()} == {made["ask"], made["deny"]}
+        assert call("POST", "/api/decisions", {"remove": made["deny"], "password": PW})[1]["ok"]
+    finally:
+        httpd.shutdown(); httpd.server_close()
+
+
+def test_restarting_a_stopped_agent_needs_the_password(tmp_path, monkeypatch):
+    """GHSA-43g5: ``enabled: false`` is the kill switch, so it is turning it back on that loosens."""
+    from prismor.runtime.agents import resolve_agent_control
+    monkeypatch.setattr(srv, "_SERVER_WORKSPACE", tmp_path)
+    httpd, call = _serve()
+    try:
+        unlock.set_password(PW)
+        for scope in ({}, {"scope": "device"}):
+            assert call("POST", "/api/agents/claude", {"enabled": False, **scope})[0] == 200
+            for body in ({"enabled": True}, {"enabled": True, "mode": "enforce"}):
+                assert call("POST", "/api/agents/claude", {**body, "scope": "device"})[0] == 401
+            assert not resolve_agent_control("claude", tmp_path).enabled
+            assert call("POST", "/api/agents/claude", {"enabled": True, "scope": "device", "password": PW})[0] == 200
+            assert resolve_agent_control("claude", tmp_path).enabled
     finally:
         httpd.shutdown(); httpd.server_close()
 
@@ -285,3 +336,14 @@ def test_cli_first_password_and_reset_take_this_computers_password(monkeypatch, 
     assert _unlock_cli(monkeypatch, tmp_path, ["login password", "new password!", "new password!"],
                        reset_password=True) == 0
     assert unlock.verify("new password!")[0]
+
+
+def test_filter_options_are_escaped():
+    """GHSA-vghr: a project policy names its own categories, and a process its own agent."""
+    import re
+    from pathlib import Path
+    page = (Path(srv.__file__).parent / "dashboard.html").read_text(encoding="utf-8")
+    rows = re.findall(r"data\.(?:agents|categories)\.map\(\w+=>'<option.*", page)
+    assert len(rows) == 3
+    for row in rows:
+        assert row.count("safeAttr(") == 2, row

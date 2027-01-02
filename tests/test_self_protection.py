@@ -65,6 +65,9 @@ BLOCKED_COMMANDS = [
     "echo '{}' > /var/lib/prismor-home/unlock-grant.json",
     # Other runtime state that governs enforcement.
     "echo '{}' > ~/.prismor/pause.json",
+    # What startup-context apply may take out of the user's own settings.
+    "echo '{}' > ~/.prismor/startup_context.json",
+    "cp /tmp/x ~/.prismor/startup_profiles.json",
     "rm ~/.prismor/identity.json",
     # The signed org-policy cache: an older signed policy written back is a rollback.
     "cp /tmp/old.yaml ~/.prismor/remote-policy.yaml",
@@ -210,6 +213,12 @@ class TestSelfEditRoutesAreBlocked(unittest.TestCase):
             {"type": "file_write", "path": "/work/.prismor/policy.yaml"}, index=0
         )
         self.assertIsNotNone(should_block(findings, {**PRE, "type": "file_write"}))
+
+    def test_startup_context_write_event_blocks(self):
+        for name in ("startup_context", "startup_profiles"):
+            findings = _engine("version: '1.0'\n").evaluate(
+                {"type": "file_write", "path": f"/home/u/.prismor/{name}.json"}, index=0)
+            self.assertIsNotNone(should_block(findings, {**PRE, "type": "file_write"}), name)
 
     def test_unlock_credential_read_event_blocks(self):
         findings = self.eng.evaluate(

@@ -8619,7 +8619,7 @@ function shortId(s, n) {
   if (x.length <= (n||20)) return x;
   return x.slice(0,(n||20)) + '…';
 }
-function sevClass(s) { return 'sev-' + (s || 'low'); }
+function sevClass(s) { return 'sev-' + safeAttr(s || 'low'); }
 function riskClass(n) {
   if (n >= 80) return 'risk-80';
   if (n >= 60) return 'risk-60';
@@ -10770,11 +10770,11 @@ async function loadFindings(){
     findState.page=data.page; findState.pages=data.pages; findState.total=data.total;
     if(data.agents){
       const sel=document.getElementById('fAgent'); const cur=sel.value;
-      sel.innerHTML='<option value="">All</option>'+data.agents.map(a=>'<option value="'+a+'"'+(a===cur?' selected':'')+'>'+a+'</option>').join('');
+      sel.innerHTML='<option value="">All</option>'+data.agents.map(a=>'<option value="'+safeAttr(a)+'"'+(a===cur?' selected':'')+'>'+safeAttr(a)+'</option>').join('');
     }
     if(data.categories){
       const sel=document.getElementById('fCat'); const cur=sel.value;
-      sel.innerHTML='<option value="">All</option>'+data.categories.map(c=>'<option value="'+c+'"'+(c===cur?' selected':'')+'>'+( catLabel(c))+'</option>').join('');
+      sel.innerHTML='<option value="">All</option>'+data.categories.map(c=>'<option value="'+safeAttr(c)+'"'+(c===cur?' selected':'')+'>'+safeAttr(catLabel(c))+'</option>').join('');
     }
     renderFindings(data.items);
     buildPager('findPager',findState,loadFindings);
@@ -10845,7 +10845,7 @@ async function loadEvents(){
     evtState.page=data.page; evtState.pages=data.pages; evtState.total=data.total;
     if(data.agents){
       const sel=document.getElementById('evtAgent'); const cur=sel.value;
-      sel.innerHTML='<option value="">All</option>'+data.agents.map(a=>'<option value="'+a+'"'+(a===cur?' selected':'')+'>'+a+'</option>').join('');
+      sel.innerHTML='<option value="">All</option>'+data.agents.map(a=>'<option value="'+safeAttr(a)+'"'+(a===cur?' selected':'')+'>'+safeAttr(a)+'</option>').join('');
     }
     // Rule dropdown: only under Blocked / Warned, listing the rules that fired.
     const ruleSel=document.getElementById('evtRule');
@@ -13069,7 +13069,7 @@ async function loadLogs(silent) {
     if (req === _logsReq) document.getElementById('logsBody').innerHTML = '<tr><td colspan="7" class="empty">Could not load logs: ' + safe(e.message || String(e)) + '</td></tr>';
   }
 }
-function logStatus(st) { const [t, l, title] = LOG_STATUS[st] || ['neutral', st, '']; return '<span class="tone t-' + t + '" title="' + safeAttr(title) + '">' + l + '</span>'; }
+function logStatus(st) { const [t, l, title] = LOG_STATUS[st] || ['neutral', safeAttr(st), '']; return '<span class="tone t-' + t + '" title="' + safeAttr(title) + '">' + l + '</span>'; }
 function logLabel(k, v) {
   if (k === 'status') return (LOG_STATUS[v] || [0, v])[1];
   if (k === 'type') return v.replace(/_/g, ' ');

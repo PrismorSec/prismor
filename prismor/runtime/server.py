@@ -1655,16 +1655,21 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 agent = str(body.get("agent") or "")
                 off = [str(x) for x in body.get("off") or []]
                 action = path[len("/api/startup-context/"):]
+                if action not in ("apply", "measure", "profiles", "profiles/delete"):
+                    self._send_json({"error": "not found"}, status=404)
+                    return
+                # Apply can take deny rules out of the agent's settings, a
+                # profile is what the next apply uses, and measure spends money.
+                if self._person_refused(body):
+                    return
                 if action == "apply":
                     self._send_json(startup_context.apply(agent, ws, off))
                 elif action == "measure":
                     self._send_json(startup_context.measure(agent, ws, off))
                 elif action == "profiles":
                     self._send_json({"profiles": startup_context.save_profile(agent, str(body.get("name") or ""), off)})
-                elif action == "profiles/delete":
-                    self._send_json({"profiles": startup_context.delete_profile(agent, str(body.get("name") or ""))})
                 else:
-                    self._send_json({"error": "not found"}, status=404)
+                    self._send_json({"profiles": startup_context.delete_profile(agent, str(body.get("name") or ""))})
             except (ValueError, RuntimeError) as exc:
                 self._send_json({"error": str(exc)}, status=400)
             except Exception as exc:
@@ -1696,9 +1701,9 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
             try:
                 body = self._read_json_body()
                 if body.get("remove"):
-                    # Taking back a deny loosens nothing; any other removal does.
+                    # Taking back an allow loosens nothing; any other removal does.
                     gone = next((d for d in decisions.list_all() if d.get("id") == str(body["remove"])), {})
-                    if gone.get("action") != "deny" and self._person_refused(body):
+                    if gone.get("action") != "allow" and self._person_refused(body):
                         return
                     self._send_json({"ok": decisions.remove(str(body["remove"]))})
                     return
@@ -1713,7 +1718,8 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                             "This workspace is managed by your organization, so only Deny applies "
                             "here. Allow or Ask from the Prismor console instead.")}, status=403)
                         return
-                if body.get("action") != "deny" and self._person_refused(body):
+                # A deny that expires replaces a standing one, then lapses.
+                if (body.get("action") != "deny" or body.get("expires")) and self._person_refused(body):
                     return
                 rec = decisions.add({**body, "scopeId": sid,
                                      "workspace": body.get("workspace") or str(_SERVER_WORKSPACE or "")})
@@ -1824,7 +1830,11 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 if fields.get("mode") not in (None, "observe", "enforce"):
                     self._send_json({"error": "mode must be observe or enforce"}, status=400)
                     return
-                if ((fields.get("enabled") is False or fields.get("mode") == "observe" or "iam_profile" in fields)
+                # Stopping an agent or making it block only tightens. Starting a
+                # stopped one, or any other mode (None drops a block), loosens.
+                restarts = bool(fields.get("enabled")) and not resolve_agent_control(
+                    unquote(agent_name), workspace).enabled
+                if ((restarts or fields.get("mode", "enforce") != "enforce" or "iam_profile" in fields)
                         and self._person_refused(body)):
                     return
                 # "device": every project on this computer. Without it only the

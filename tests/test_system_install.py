@@ -491,3 +491,59 @@ def test_enroll_never_prompts_on_a_system_install(sysdir, tmp_path, monkeypatch,
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True, raising=False)
     cli._offer_post_enroll_install(tmp_path)
     assert "already screens every user" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.name == "nt" or os.getuid() == 0, reason="needs a non-root owner to switch to")
+def test_system_sync_works_in_a_home_as_its_owner(sysdir, tmp_path, monkeypatch):
+    """GHSA-p4pq: root opened and chowned files in a folder the user controls, so a link there reached root's files."""
+    from prismor.runtime import sinks
+    from prismor.runtime.enterprise import identity, remote_policy, telemetry_spool
+    _manage(sysdir)
+    identity.save_identity({"device_id": "d1", "org_id": "o1", "device_key": "k"})
+    good, bad = tmp_path / "alice" / ".prismor", tmp_path / "bob" / ".prismor"
+    for h in (good, bad):
+        h.mkdir(parents=True)
+        monkeypatch.setenv("PRISMOR_HOME", str(h))
+        telemetry_spool.append([{"id": h.parent.name}])
+    monkeypatch.delenv("PRISMOR_HOME")
+    ids = {"uid": 0}
+    real_uid = os.getuid()
+
+    def seteuid(uid):
+        if uid and os.environ.get("PRISMOR_HOME") == str(bad):
+            raise PermissionError("no switch")
+        ids["uid"] = uid
+    monkeypatch.setattr(os, "geteuid", lambda: ids["uid"])
+    monkeypatch.setattr(os, "seteuid", seteuid)
+    monkeypatch.setattr(os, "setegid", lambda gid: None)
+    monkeypatch.setattr(os, "setgroups", lambda groups: None)
+    monkeypatch.setattr(system_install, "user_prismor_homes", lambda: [good, bad])
+    monkeypatch.setattr(remote_policy, "fetch", lambda force=False: True)
+    seen = []
+
+    def upload(records, **_):
+        if records:  # the machine's own status, sent as root
+            return
+        # The key file is root's: the user being acted as could not open it.
+        monkeypatch.setattr(identity, "identity_path", lambda: tmp_path / "unreadable")
+        seen.append((ids["uid"], identity.load_identity()["device_key"], [r["id"] for r in telemetry_spool.drain(500)]))
+    monkeypatch.setattr(sinks, "upload_telemetry", upload)
+    res = system_install.sync()
+    assert seen == [(real_uid, "k", ["alice"])]
+    assert any("no switch" in e for e in res["errors"])  # bob's home is skipped, never touched as root
+    assert ids["uid"] == 0 and identity.held is None
+
+
+@pytest.mark.skipif(os.name == "nt" or os.getuid() == 0, reason="needs a non-root owner to switch to")
+def test_a_linked_prismor_folder_does_not_keep_root(tmp_path, monkeypatch):
+    """~/.prismor -> a root-owned folder must not make the sync think the home is root's."""
+    home = tmp_path / ".prismor"
+    home.symlink_to("/etc")
+    switched = []
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "seteuid", switched.append)
+    monkeypatch.setattr(os, "setegid", lambda gid: None)
+    monkeypatch.setattr(os, "setgroups", lambda groups: None)
+    with system_install._as_owner(home):
+        assert switched == [os.getuid()]
+    assert switched == [os.getuid(), 0]

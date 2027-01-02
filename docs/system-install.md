@@ -177,7 +177,9 @@ machine is enrolled and to apply the org policy, and they spool telemetry in
 their own `~/.prismor`. `prismor system-sync`, run every minute by the timer
 or scheduled task, pulls the signed org policy into the system folder (every
 user's hook verifies the signature before applying it) and uploads every
-user's spooled telemetry with the device key.
+user's spooled telemetry with the device key. On Linux and macOS it works in
+each `~/.prismor` as that home's owner, never as root, so a link a user puts
+there cannot reach a root-owned file.
 
 ## Requirements and checks
 

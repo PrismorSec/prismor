@@ -31,6 +31,10 @@ DEFAULT_API_BASE = "https://www.prismor.dev"
 
 _SCHEMA = "prismor.runtime.identity.v1"
 
+# The identity `system-sync` read as root, kept while it acts as a user who
+# cannot read the key file (system_install._as_owner). None everywhere else.
+held: Optional[Dict[str, Any]] = None
+
 
 def prismor_home() -> Path:
     """Return the Prismor home dir, honoring $PRISMOR_HOME (default ~/.prismor)."""
@@ -86,6 +90,8 @@ def load_identity() -> Optional[Dict[str, Any]]:
     env = _env_identity()
     if env is not None:
         return env
+    if held is not None:
+        return dict(held)
     path = identity_path()
     if not path.exists():
         return None

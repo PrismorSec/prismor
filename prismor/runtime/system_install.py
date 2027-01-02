@@ -25,9 +25,10 @@ import os
 import stat
 import subprocess
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 
 IS_WINDOWS = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
@@ -286,21 +287,40 @@ def user_prismor_homes() -> list:
     return [r / ".prismor" for r in roots if (r / ".prismor").is_dir()]
 
 
-def _give_back(home: Path) -> None:
-    """Files the sync rewrote in a user's home go back to that user; a
-    root-owned spool would stop their hooks from appending to it."""
-    if IS_WINDOWS:
-        return  # profile ACLs are inherited; the user keeps full control
-    st = home.stat()
-    for f in home.iterdir():
-        # Sink plugins spool to files named after their sink type.
-        from prismor.runtime.sinks import sink_plugins
-        owned = ("telemetry-", "device-revoked") + tuple(f"{kind}-" for kind in sink_plugins())
-        if f.name.startswith(owned) or f.suffix == ".lock":
-            try:
-                os.chown(f, st.st_uid, st.st_gid)
-            except OSError:
-                pass
+@contextmanager
+def _as_owner(home: Path) -> Iterator[None]:
+    """Act as the user who controls ``home`` (a ``~/.prismor``) for the block.
+
+    That user can put a link to any file in there, at any moment, so root must
+    not open, replace or chown anything in it (GHSA-p4pq-fmjc-gvwc). As the
+    user, a link reaches only what they could already reach, and the files the
+    sync writes are theirs. Effective ids only: the process stays root's, so
+    the user cannot inspect it for the device key. Raises if it cannot switch.
+    """
+    if IS_WINDOWS or os.geteuid() != 0:
+        yield
+        return
+    # The folder holding ~/.prismor first: a user can link ~/.prismor itself to
+    # a root-owned folder. All three root's: root's own home.
+    st = next((s for s in (home.parent.stat(), home.lstat(), home.stat()) if s.st_uid), None)
+    if st is None:
+        yield
+        return
+    import pwd
+    try:
+        gid = pwd.getpwuid(st.st_uid).pw_gid
+    except KeyError:  # the account is gone, its home is not
+        gid = st.st_gid
+    root_gid = os.getegid()
+    try:
+        os.setgroups([gid])
+        os.setegid(gid)
+        os.seteuid(st.st_uid)
+        yield
+    finally:
+        os.seteuid(0)
+        os.setegid(root_gid)
+        os.setgroups([root_gid])
 
 
 def sync() -> Dict[str, Any]:
@@ -316,7 +336,8 @@ def sync() -> Dict[str, Any]:
 
     out: Dict[str, Any] = {"policy_pulled": False, "homes": 0, "pending_before": 0,
                            "pending_after": 0, "errors": []}
-    if identity.load_identity() is None:
+    ident = identity.load_identity()
+    if ident is None:
         out["errors"].append("not enrolled (or the key is unreadable): run `prismor enroll <TOKEN>` as admin")
         return out
     out["policy_pulled"] = remote_policy.fetch(force=True)
@@ -329,24 +350,27 @@ def sync() -> Dict[str, Any]:
         out["errors"].append(f"device status: {exc}")
     saved = os.environ.get("PRISMOR_HOME")
     try:
+        identity.held = ident  # a user cannot read the key file
         for home in user_prismor_homes():
             os.environ["PRISMOR_HOME"] = str(home)
             out["homes"] += 1
-            before = telemetry_spool.pending_count()
-            out["pending_before"] += before
             try:
-                for _ in range(50):  # 500 per batch; a home far behind catches up over runs
-                    if not telemetry_spool.pending_count():
-                        break
-                    sinks.upload_telemetry([])
-            except Exception as exc:
+                with _as_owner(home):
+                    out["pending_before"] += telemetry_spool.pending_count()
+                    try:
+                        for _ in range(50):  # 500 per batch; a home far behind catches up over runs
+                            if not telemetry_spool.pending_count():
+                                break
+                            sinks.upload_telemetry([])
+                    except Exception as exc:
+                        out["errors"].append(f"{home}: {exc}")
+                    out["pending_after"] += telemetry_spool.pending_count()
+                    # Sink plugins ship this user's spool while PRISMOR_HOME points at it.
+                    sinks.run_sink_hook("system_sync")
+            except Exception as exc:  # could not switch to this user: leave the home alone
                 out["errors"].append(f"{home}: {exc}")
-            out["pending_after"] += telemetry_spool.pending_count()
-            # Sink plugins ship this user's spool while PRISMOR_HOME points at it.
-            from prismor.runtime.sinks import run_sink_hook
-            run_sink_hook("system_sync")
-            _give_back(home)
     finally:
+        identity.held = None
         if saved is None:
             os.environ.pop("PRISMOR_HOME", None)
         else:
