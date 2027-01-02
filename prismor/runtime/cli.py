@@ -7799,6 +7799,9 @@ def _approvals_cmd(args: Any) -> int:
               "anything different still stops.")
     else:
         mins = _appr.APPROVED_TTL // 60
+        if rec.get("rule") == "injection-gating":
+            print("When that call runs, the rest of the session is unlocked too, "
+                  "until something new is flagged.")
         print(f"{agent} is not waiting on it, so Prismor cannot resume it for you. Go back to "
               f"{agent} and tell it to retry - the same call runs once within {mins} minutes.")
     return 0

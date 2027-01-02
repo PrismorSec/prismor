@@ -1613,6 +1613,32 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
     force_observe = args.mode == "observe" and os.environ.get("PRISMOR_LOCAL_DRY_RUN", "").lower() in {"1", "true", "yes", "on"}
     _paused = _pstate is not None and (blocking is None or _pause.lifts_block(_pstate, blocking))
 
+    # settings.injection_gating: one human yes unlocks the session. ``_gate`` is
+    # its flag store. Claude leaves no record of an inline answer, but a call we
+    # asked about only runs if the answer was yes, so its result is the proof.
+    _gate = None
+    if getattr(_current_engine, "injection_gating", None):
+        _gate = _current_engine._get_taint(normalized["sessionId"])
+    _gate_call = f"call:{payload.get('tool_use_id')}" if payload.get("tool_use_id") else ""
+
+    def _gate_clear(key: str) -> None:
+        if _gate is None or not _gate.clear_flag(key):
+            return
+        sys.stderr.write("[prismor] injection flag cleared for this session by human approval\n")
+        try:
+            from prismor.runtime.enterprise import audit_trail as _audit
+            if _audit.enabled():
+                _audit.append_approval_record(
+                    status="injection_flag_cleared", rule_id="injection-gating", severity="HIGH",
+                    tool=str(payload.get("tool_name") or ""),
+                    reason=f"a person approved a call after a flag from {_gate.flag.get('from')}",
+                    agent=args.agent, session_id=normalized["sessionId"])
+        except Exception as exc:
+            sys.stderr.write(f"[prismor] audit trail error: {exc}\n")
+
+    if args.agent == "claude" and _hook_event == "PostToolUse" and _gate_call:
+        _gate_clear(_gate_call)
+
     # One-shot human approval (approvals_local.py): a person ran
     # `prismor approvals approve <id>` for exactly this call. Not for
     # self-protection rules, not on org-managed workspaces (the org's own
@@ -1668,6 +1694,8 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                         whole_command=bool(event.get("type") == "shell" and event.get("command")
                                            and not blocking.get("viaScript")
                                            and not blocking.get("execTarget")))
+                    if _gate is not None and _block_rid == "injection-gating":
+                        _gate.ask_to_clear(f"req:{_approval_req['id']}")
                     if _wait:
                         _appr_cmd = _appr.approve_command(_approval_req["id"])
                         _appr.notify(f"Prismor: {args.agent} is waiting",
@@ -1683,6 +1711,7 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
                         else:
                             _hook_trace.approval_wait_ended(_note_outcome, _approval_req["id"], blocking.get("ruleId"))
                 if _granted is not None:
+                    _gate_clear(f"req:{_granted['id']}")
                     sys.stderr.write(
                         f"[prismor] allowed once by human approval {_granted['id']} "
                         f"(rule: {blocking.get('ruleId')})\n")
@@ -1785,6 +1814,10 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             # approval is already open, so still say how to give it.
             if _approval_req is not None:
                 unblock_text = "\n".join(_unblock.approve_lines(_approval_req) + [_unblock.RETRY_ONCE])
+        if _approval_req is not None and _gate is not None and blocking.get("ruleId") == "injection-gating":
+            # One yes covers more than this call; say so before it is given.
+            unblock_text = unblock_text.replace(
+                "To run just this once,", "To run this and unlock the rest of the session,", 1)
         _pnote = ""
         if _pstate is not None:
             # Only a floor rule or a switched-off agent reaches here while
@@ -1910,6 +1943,17 @@ def _run(args: Any, workspace: Path, repo_root: Path, ws_value: Optional[str], h
             if args.agent in ("claude", "qwen", "muse"):
                 # Qwen Code's hooks are Claude-Code-shaped and documents the
                 # same hookSpecificOutput.permissionDecision "ask" value.
+                # Only modes where a person answers the prompt: with nobody there,
+                # Claude Code 2.1.346 refuses the call in each of these, and a
+                # refusal sends no PostToolUse. In any other mode (auto, dontAsk,
+                # unknown) the yes covers this call only.
+                if (_gate is not None and _gate_call and args.agent == "claude"
+                        and blocking.get("ruleId") == "injection-gating"
+                        and payload.get("permission_mode") in (
+                            "default", "acceptEdits", "plan", "bypassPermissions")):
+                    _gate.ask_to_clear(_gate_call)
+                    ask_reason = ("Approving also unlocks the rest of this session, until something "
+                                  "new is flagged.\n\n" + ask_reason)
                 sys.stdout.write(json.dumps({
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
