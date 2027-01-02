@@ -44,7 +44,7 @@ jobs:
         if: env.NPM_TOKEN == ''
         run: echo "NPM_TOKEN secret not set — skipping npm publish." && exit 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: env.NPM_TOKEN != ''
         with:
           node-version: "20"
