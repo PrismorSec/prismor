@@ -126,3 +126,9 @@ def test_missing_key_says_which_variable(monkeypatch, capsys):
     monkeypatch.delenv(cgl.KEY_ENV, raising=False)
     assert cgl.cmd_sync("ws-1", None, 24, cgl.DEFAULT_BASE) == 2
     assert cgl.KEY_ENV in capsys.readouterr().err
+
+
+def test_too_long_since_hours_is_a_clean_error(monkeypatch, capsys):
+    monkeypatch.setenv(cgl.KEY_ENV, "k")
+    assert cgl.cmd_sync("ws-1", None, 24_000_000, cgl.DEFAULT_BASE) == 1
+    assert "--since-hours" in capsys.readouterr().err
