@@ -134,7 +134,9 @@ ls "$DH/.prismor"/hookd* >/dev/null 2>&1 && bad "warm hook server used on a syst
 : > "$DH/.prismor/telemetry-left.jsonl.lock"; chmod 600 "$DH/.prismor/telemetry-left.jsonl.lock"
 $PRISMOR system-sync >/tmp/sync.out 2>&1 || true; cat /tmp/sync.out
 [ ! -e "$DH/.prismor/telemetry-left.jsonl.lock" ] && ok "root's leftover lock cleared" || bad "root's leftover lock still in dev's home"
-grep -q "Permission denied" /tmp/sync.out && bad "the sync could not open a home" || ok "the sync opened every home"
+grep -q "$DH/.prismor" /tmp/sync.out && bad "the sync had a problem in dev's home" || ok "no problem in dev's home"
+# The account running this script can have a ~/.prismor made by sudo: skipped with the reason, not a bare error.
+grep -q "Permission denied" /tmp/sync.out && bad "a home failed with no explanation" || ok "a skipped home says why"
 grep -q "auth=Bearer prism_dev_FAK" /tmp/cp.log 2>/dev/null && ok "admin sync uploaded with the key" || { bad "control plane got nothing"; cat /tmp/cp.log 2>/dev/null; }
 [ ! -s "$DH/.prismor/telemetry-spool.jsonl" ] && ok "dev spool drained" || bad "spool not drained"
 [ ! -e "$DH/.prismor/telemetry-spool.jsonl" ] || [ "$(owner_of "$DH/.prismor/telemetry-spool.jsonl")" = dev ] && ok "spool still dev's" || bad "spool owner $(owner_of "$DH/.prismor/telemetry-spool.jsonl")"

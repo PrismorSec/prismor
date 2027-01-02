@@ -560,6 +560,10 @@ def test_system_sync_clears_what_sudo_left_in_a_home(sysdir, tmp_path, monkeypat
     telemetry_spool.append([{"id": "kept"}])
     assert [r["id"] for r in telemetry_spool.drain(500)] == ["kept"]
     assert (home / "mine.lock").exists() and (home / "policy.yaml").exists()
+    # Root made the whole folder: say so, and leave what is in it.
+    monkeypatch.setattr(system_install, "_left_by_root", lambda f: True)
+    assert any("belongs to root" in e for e in system_install.sync()["errors"])
+    assert (home / "mine.lock").exists()
 
 
 @pytest.mark.skipif(os.name == "nt" or os.getuid() == 0, reason="needs a non-root owner to switch to")

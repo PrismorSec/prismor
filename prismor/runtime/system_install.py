@@ -382,6 +382,10 @@ def sync() -> Dict[str, Any]:
             try:
                 with _as_owner(home):
                     if not IS_WINDOWS and os.geteuid() != 0:
+                        if _left_by_root(home):
+                            out["errors"].append(f"{home}: skipped, the folder belongs to root (made by `sudo prismor`), "
+                                                 "so this user's records are not kept. Move it aside and Prismor makes a new one.")
+                            continue
                         _clear_root_leftovers(home)
                     out["pending_before"] += telemetry_spool.pending_count()
                     try:
