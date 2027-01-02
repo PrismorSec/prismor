@@ -8099,11 +8099,15 @@ def _allow_cmd(args, workspace: Path) -> int:
             print(f"Could not read --expires '{args.expires}'. Use 30m, 2h or 7d.")
             return 2
 
-    entry = _allow.add_allowlist(
-        workspace, rule_id, pattern,
-        reason=getattr(args, "reason", "") or "",
-        expires_seconds=expires_seconds,
-    )
+    try:
+        entry = _allow.add_allowlist(
+            workspace, rule_id, pattern,
+            reason=getattr(args, "reason", "") or "",
+            expires_seconds=expires_seconds,
+        )
+    except OverflowError:
+        print(f"--expires '{args.expires}' is too long. Use 30m, 2h or 7d.")
+        return 2
     window = f" until {entry['expires']}" if entry.get("expires") else ""
     print(f"Added {entry['id']}{window} — {rule_id} will not block what matches:")
     if call_id:
