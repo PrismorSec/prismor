@@ -59,6 +59,14 @@ def test_with_cte_allowed_but_sqlite_error_is_a_query_error(db):
         run_query("SELECT nope FROM findings", db)
 
 
+def test_semicolon_inside_a_string_or_comment_is_one_statement(db):
+    assert run_query("SELECT finding_id FROM findings WHERE 'a;b' LIKE '%;%' ORDER BY 1;", db) == [
+        {"finding_id": "f1"}, {"finding_id": "f2"}]
+    assert run_query("SELECT 1 AS one -- a; b", db) == [{"one": 1}]
+    with pytest.raises(QueryError, match="one statement"):
+        run_query("SELECT ';'; SELECT 2", db)
+
+
 def test_limit_caps_rows(db):
     assert len(run_query("SELECT * FROM findings", db, limit=1)) == 1
     assert len(run_query("SELECT * FROM findings", db, limit=0)) == 2
