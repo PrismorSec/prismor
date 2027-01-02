@@ -13,7 +13,7 @@ permissions:
 jobs:
   # A tag can point at any commit, so the publish below must not trust it.
   # Only release a commit that is on main and already passed the checks
-  # branch protection requires there.
+  # branch protection requires there, plus the test suite.
   ci-gate:
     runs-on: ubuntu-latest
     permissions:
@@ -30,7 +30,7 @@ jobs:
           if [ "$status" != "identical" ] && [ "$status" != "behind" ]; then
             echo "::error::$SHA is not on main (compare status: $status)"; exit 1
           fi
-          for check in oss-safe lint-and-sast security; do
+          for check in oss-safe lint-and-sast security pytest; do
             result=$(gh api "repos/$REPO/commits/$SHA/check-runs?check_name=$check" \
               --jq '[.check_runs[] | select(.status == "completed")] | sort_by(.completed_at) | last | .conclusion')
             if [ "$result" != "success" ]; then
