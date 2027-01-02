@@ -1,3 +1,5 @@
+#!/usr/bin/env python3
+"""Prismor CLI — local session-security utility for AI coding agents.
 
 Commands:
   check         Quick pre-check a command or file path against policy rules
