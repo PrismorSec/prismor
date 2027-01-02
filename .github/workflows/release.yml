@@ -47,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -189,7 +189,7 @@ jobs:
 #       HAS_NOTARY: ${{ secrets.APPLE_NOTARY_KEY_P8 != '' }}
 #     steps:
 #       - uses: actions/checkout@v4
-#       - uses: actions/setup-python@v5
+#       - uses: actions/setup-python@v7
 #         with:
 #           python-version: "3.12"
 #       - name: Build the wheel
@@ -252,7 +252,7 @@ jobs:
 #       HAS_SIGNING: ${{ secrets.WINDOWS_CODESIGN_PFX != '' }}
 #     steps:
 #       - uses: actions/checkout@v4
-#       - uses: actions/setup-python@v5
+#       - uses: actions/setup-python@v7
 #         with:
 #           python-version: "3.12"
 #       - name: Build the wheel and the package
@@ -371,7 +371,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Build the wheel and both plugins
