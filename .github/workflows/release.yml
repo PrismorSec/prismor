@@ -74,7 +74,7 @@ jobs:
         run: python -m build packaging/immunity-agent-shim --outdir dist-shim
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/*
@@ -235,7 +235,7 @@ jobs:
 #       - name: Checksum
 #         run: cd out && for f in *.pkg; do shasum -a 256 "$f" > "$f.sha256"; done
 #       - name: Attest build provenance
-#         uses: actions/attest-build-provenance@v2
+#         uses: actions/attest-build-provenance@v4
 #         with:
 #           subject-path: out/*.pkg
 #       - name: Attach to the release
@@ -286,7 +286,7 @@ jobs:
 #             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" | Set-Content -Encoding ascii "$($_.FullName).sha256"
 #           }
 #       - name: Attest build provenance
-#         uses: actions/attest-build-provenance@v2
+#         uses: actions/attest-build-provenance@v4
 #         with:
 #           subject-path: |
 #             out/*.zip
@@ -383,7 +383,7 @@ jobs:
           done
           cd out && for f in *.plugin; do sha256sum "$f" > "$f.sha256"; done
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: out/*.plugin
       - name: Attach to the release
