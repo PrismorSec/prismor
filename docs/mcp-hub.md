@@ -42,38 +42,35 @@ use your personal sign-in when you have one.
 
 ## 2. Add a server
 
-Click **Add an MCP**. The wizard has five steps.
+Click **Add a custom MCP** for a server you run, or one that is not in
+*Recommended*.
 
-**General.** Name the server and give its source: a URL for a remote server, or
-a command such as `npx -y @modelcontextprotocol/server-github` for a local one.
-The tool prefix is filled in from the name; agents see each tool as
-`<prefix>__<tool>`. Put any keys the server needs under *Secrets*, one
+**URL or command.** Where the server is: a URL for a remote server, or the
+command that starts a local one, such as
+`npx -y @modelcontextprotocol/server-github`.
+
+**Name.** Filled in from the URL or command; change it if you like. It also sets
+the tool prefix, so agents see each tool as `<name>__<tool>`. The prefix can't
+be changed after the server is added.
+
+**Needs an API key?** Open this if the server wants a key. For a URL, write one
+header per line, such as `Authorization: Bearer ...`. For a command, write one
 `KEY=value` per line. They are encrypted at rest and never shown again.
 
-![Step 1, General: name DeepWiki, source https://mcp.deepwiki.com/mcp](mcp-hub/add-general.jpg)
+**Keep it off until I've checked its tools** adds the server switched off for
+everyone. Look through its tools, then turn it on from its page.
+This needs a Team or Enterprise plan.
 
-**Configuration.** How the gateway talks to the server. The defaults suit most
-servers; [section 3](#3-the-server-page) covers each field.
+![The form: URL https://mcp.deepwiki.com/mcp, with the name deepwiki filled in](mcp-hub/add-custom.jpg)
 
-**Route.** Which hosted endpoints should serve this server. Every local
-gateway can run it regardless. You can skip this and attach endpoints later.
-
-![Step 3, Route: pick the hosted endpoints that serve the server](mcp-hub/add-route.jpg)
-
-**Access.** *Everyone in the organization* makes the tools callable as soon as
-you finish. *Nobody yet* adds the server switched off, so you can review its
-tools first. *New tools start off* keeps any tool the server adds later
-switched off until someone turns it on.
-
-![Step 4, Access: everyone, or nobody yet; new tools start off](mcp-hub/add-access.jpg)
-
-**Tools.** The server's tools, read from a live connection. Switch any off, or
-rename them, before agents ever see them. Click **Finish**.
+Click **Add** and the server's page opens. Everything else is there, and can be
+changed at any time: gateway settings and labels, which tools are on, and the
+hosted endpoints that serve it (*Endpoints* tab).
 
 ## 3. The server page
 
-Finishing the wizard opens the server's page. *Overview* shows calls and blocks
-over the last 30 days, and an *About* card with a copy button on each value:
+*Overview* shows calls and blocks over the last 30 days, and an *About* card
+with a copy button on each value:
 the name, the name agents see (`deepwiki__<tool>`), and the URL or command.
 
 ![The DeepWiki server page: Overview with call counts and the About card](mcp-hub/server-overview.jpg)
@@ -137,12 +134,14 @@ their own tool rules apply. Then click **Create**.
 
 ![Creating docs-research with the cfdocs and deepwiki servers](mcp-hub/spin-up.jpg)
 
-The key is shown once, ready to paste into Claude Code, Cursor, VS Code,
-Windsurf, Codex, Gemini CLI or any client that reads `.mcp.json`. The
-key is the credential, so store it like a secret. It is sent as an
-`Authorization` header, so it stays out of the URL.
+The key is shown once, ready to paste into a coding agent (Claude Code, Cursor,
+VS Code, Windsurf, Codex, Gemini CLI or any client that reads `.mcp.json`) or an
+app (the Claude app, ChatGPT, Grok or Muse). Pick yours and follow the steps.
+The key is the credential, so store it like a secret. It is sent as an
+`Authorization` header, so it stays out of the URL. ChatGPT is the exception:
+its form has no place for a key, so its URL contains it.
 
-![docs-research is live: the claude mcp add command, with the key masked here](mcp-hub/endpoint-url.jpg)
+![team-tools is live: the Claude app steps, with the URL and a made-up key to paste](mcp-hub/endpoint-url.jpg)
 
 Connect an agent:
 
@@ -150,6 +149,11 @@ Connect an agent:
 claude mcp add --transport http prismor https://<your-endpoint>/mcp \
   --header "Authorization: Bearer <key>"
 ```
+
+In the Claude app, open **Customize**, then **Connectors**, press **+** and choose
+**Add custom connector**. Paste the URL, choose **API key** as the sign-in method,
+send it as **Authorization: Bearer**, and paste the key. On a Team or Enterprise
+plan, an owner adds it under **Organization settings**, then **Connectors**.
 
 Any other MCP client takes the same URL and header:
 

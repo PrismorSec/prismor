@@ -1,4 +1,4 @@
-"""The feed publisher Worker (deploy/assets/src/worker.js) must classify, merge
+"""The feed publisher Worker (packaging/assets-worker/src/worker.js) must classify, merge
 and sign exactly as the Python pipeline does, or clients reject what it publishes."""
 import json
 import shutil
@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / "deploy" / "assets" / "src"
-sys.path.insert(0, str(ROOT / "pipeline"))
+WORKER = ROOT / "packaging" / "assets-worker" / "src"
+sys.path.insert(0, str(ROOT / "scripts" / "pipeline"))
 
 node = shutil.which("node")
 pytestmark = pytest.mark.skipif(not node, reason="node is not installed")
@@ -58,7 +58,7 @@ def run_worker(tmp_path, feed, key_pem):
 
 def test_rules_match_the_python_pipeline():
     import fetch_nvd_intel as p
-    schema = json.loads((ROOT / "pipeline/schemas/threat-object.schema.json").read_text())
+    schema = json.loads((ROOT / "scripts/pipeline/schemas/threat-object.schema.json").read_text())
     rules = json.loads((WORKER / "rules.json").read_text())
     assert rules == {
         "keywords": p.KEYWORDS,
@@ -66,7 +66,7 @@ def test_rules_match_the_python_pipeline():
         "descriptionTypes": [list(pair) for pair in p.DESCRIPTION_TYPE_PATTERNS],
         "actions": p.TYPE_ACTION_MAP,
         "types": schema["properties"]["advisories"]["items"]["properties"]["type"]["enum"],
-    }, "deploy/assets/src/rules.json is out of date with pipeline/fetch_nvd_intel.py"
+    }, "packaging/assets-worker/src/rules.json is out of date with scripts/pipeline/fetch_nvd_intel.py"
 
 
 def test_worker_output_matches_the_pipeline_and_verifies(tmp_path):
@@ -95,7 +95,7 @@ def test_worker_output_matches_the_pipeline_and_verifies(tmp_path):
         assert got == want
 
     feed = json.loads(out["text"])
-    jsonschema.validate(feed, json.loads((ROOT / "pipeline/schemas/threat-object.schema.json").read_text()))
+    jsonschema.validate(feed, json.loads((ROOT / "scripts/pipeline/schemas/threat-object.schema.json").read_text()))
     assert [a["id"] for a in feed["advisories"]][:2] == ["CVE-2020-9999", "CVE-2026-0001"]
     assert feed["advisories"][1]["title"] != "stale title"
     assert len(feed["advisories"]) == 6

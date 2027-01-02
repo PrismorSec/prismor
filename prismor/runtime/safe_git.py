@@ -31,6 +31,16 @@ class UnsafeRepoConfig(Exception):
     """This module cannot switch off every program the repository names."""
 
 
+def head_is_published(cwd: Path) -> bool:
+    """A local remote-tracking branch must contain HEAD, possibly as an ancestor."""
+    try:
+        result = run(["for-each-ref", "--contains=HEAD", "--count=1", "--format=%(objectname)",
+                      "refs/remotes/"], cwd, timeout=1)
+        return result.returncode == 0 and bool(result.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired, UnsafeRepoConfig):
+        return False
+
+
 def _exec(overrides: Sequence[str], args: Sequence[str], cwd: Any, **kw: Any) -> subprocess.CompletedProcess:
     argv = ["git"]
     for item in overrides:

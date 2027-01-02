@@ -263,7 +263,8 @@ def maybe_fleet_scan(now: Optional[float] = None) -> Dict[str, object]:
     The scan is skipped when inventory settings are absent. Jitter is 0–60
     minutes, stable per machine id. ``PRISMOR_INVENTORY_NO_JITTER=1`` disables
     it. ``PRISMOR_INVENTORY_INLINE=1`` runs in-process; otherwise a child
-    process is capped at 10 minutes.
+    process is capped at 10 minutes. Results go to ``last.ndjson`` and to every
+    configured sink, never to the console.
     """
     import hashlib
     import json
@@ -307,23 +308,31 @@ def maybe_fleet_scan(now: Optional[float] = None) -> Dict[str, object]:
     except OSError:
         return {"skipped": "unwritable"}
     dest = directory / "last.ndjson"
+    stamp = json.dumps({"last_run": current})
     try:
         if os.environ.get("PRISMOR_INVENTORY_INLINE") == "1":
             ctx = context_from_env(Path.cwd(), settings=settings)
             records = run(["inventory"], ctx)
             dest.write_text(to_ndjson(records), encoding="utf-8")
             count = len(records)
+            from prismor.runtime import inventory_cli  # it imports this module
+            inventory_cli._emit(inventory_cli._rows(records), ["*"], settings,
+                                report=False, workspace=ctx.workspace)
         else:
-            proc = subprocess.run(
-                [sys.executable, "-m", "prismor.runtime.cli", "discover", "inventory",
-                 "--format", "ndjson", "--out", str(dest), "--all-users"],
-                timeout=600, check=False, capture_output=True,
-            )
+            try:
+                # stderr stays the job's own, so a failing sink shows in its log.
+                proc = subprocess.run(
+                    [sys.executable, "-m", "prismor.runtime.cli", "discover", "inventory",
+                     "--format", "ndjson", "--out", str(dest), "--all-users", "--sink", "*"],
+                    timeout=600, check=False, stdout=subprocess.DEVNULL,
+                )
+            except subprocess.TimeoutExpired:
+                # Stamped too, or a slow sink gets the same rows again every minute.
+                stamp_path.write_text(stamp, encoding="utf-8")
+                return {"skipped": "timeout"}
             count = proc.returncode
-        stamp_path.write_text(json.dumps({"last_run": current}), encoding="utf-8")
+        stamp_path.write_text(stamp, encoding="utf-8")
         return {"wrote": str(dest), "count": count}
-    except subprocess.TimeoutExpired:
-        return {"skipped": "timeout"}
     except OSError as exc:
         return {"skipped": "failed", "error": exc.__class__.__name__}
     finally:

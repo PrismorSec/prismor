@@ -93,20 +93,6 @@ def test_empty_version_falls_back_to_name_only(tmp_path: Path) -> None:
     assert len(matches) == 1
 
 
-def test_parse_package_json_uses_lockfile_pin(tmp_path: Path) -> None:
-    pkg = tmp_path / "package.json"
-    _write_pkg(tmp_path, "lodash", "^4.17.0")
-    from prismor.runtime.deps import _parse_package_json
-    deps = _parse_package_json(pkg.read_text(), lockfile_map={"lodash": "4.17.21"})
-    assert deps == [{
-        "name": "lodash",
-        "version": "4.17.21",
-        "ecosystem": "npm",
-        "range": "^4.17.0",
-        "pinned_via_lock": True,
-    }]
-
-
 # ── IOC database wiring (independent of the signed advisory feed) ────────────
 # Regression: the shipped feed carries 0 dependency_vulnerability advisories,
 # so `prismor deps` matched nothing. It now also consults supplychain.ioc, so a

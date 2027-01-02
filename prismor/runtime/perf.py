@@ -17,6 +17,7 @@ RULES: Dict[str, List[float]] = {}
 DEGRADED: List[str] = []
 LAST = ""  # the stage that last finished
 RUNNING = ""  # the stage under way, when known: the watchdog names it on a timeout
+CUTS = 0  # how often the watchdog cut optional work short (hook_failclosed.SoftDeadline)
 _last = time.perf_counter()
 
 
@@ -63,9 +64,10 @@ def timed_rules(rules: Iterable[Any], findings: List[Any]) -> Iterator[Any]:
     A rule matched when ``findings`` grew during its turn. An exception in the
     body closes this generator at the yield, which counts as that rule's error
     and re-raises: a rule that throws shows up in rule health, it is not hidden.
+    A rule that was only running when time ran out did nothing wrong (``CUTS``).
     """
     for rule in rules:
-        n, t0 = len(findings), time.perf_counter()
+        n, t0, cuts = len(findings), time.perf_counter(), CUTS
         error = True
         try:
             yield rule
@@ -75,7 +77,7 @@ def timed_rules(rules: Iterable[Any], findings: List[Any]) -> Iterator[Any]:
             c[0] += 1
             c[1] += len(findings) > n
             c[2] += (time.perf_counter() - t0) * 1000
-            c[3] += error
+            c[3] += error and cuts == CUTS
 
 
 def degraded(what: str) -> None:

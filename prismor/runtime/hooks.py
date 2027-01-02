@@ -471,6 +471,31 @@ def hook_installed(agent: str, scope: str, workspace: Path) -> bool:
         return False
 
 
+def installed_matcher(agent: str, workspace: Path) -> str:
+    """A regex for the tools whose calls and results Prismor's installed hooks get
+    (Claude Code and Codex), or "" when there are none or it cannot be told."""
+    seen: Dict[str, List[str]] = {"PreToolUse": [], "PostToolUse": []}
+    for scope in ("global", "system", "project"):
+        try:
+            config = json.loads(_config_path(agent, scope, workspace).read_text(encoding="utf-8"))
+            for event, found in seen.items():
+                for entry in config["hooks"].get(event) or []:
+                    if any("hook-dispatch" in str(h.get("command") or "") for h in entry.get("hooks") or []):
+                        matcher = str(entry.get("matcher") or "*")
+                        found.append(".*" if matcher == "*" else matcher)
+        except Exception:
+            continue
+    if not all(seen.values()):
+        return ""
+    before, after = ("|".join(f"(?:{m})" for m in found) for found in seen.values())
+    pattern = rf"(?=(?:{before})\Z)(?:{after})"
+    try:
+        re.compile(pattern)
+    except re.error:
+        return ""
+    return pattern
+
+
 _HOOK_MODE_RE = re.compile(r"--mode\s+(observe|enforce)\b")
 def hook_mode(agent: str, scope: str, workspace: Path) -> Optional[str]:
     """The ``--mode`` Prismor's hook at ``scope`` runs in: "observe", "enforce",
@@ -1182,7 +1207,8 @@ def uninstall_hooks(*, repo_root: Path, workspace: Path, agent: str, scope: str)
                 config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         if scope != "project" and current_agent in ("claude", "codex"):
             from prismor.runtime.enterprise import proxy_route
-            if not proxy_route._hooked(current_agent):  # no hook left to restart the proxy
+            # No hook left to restart the proxy, unless the user connected it: that starts at login.
+            if not proxy_route._hooked(current_agent) and current_agent not in proxy_route.connected():
                 proxy_route.set_routes(None, (current_agent,))
         account_errors: List[str] = []
         if scope not in ("project", "system") and current_agent in _ACCOUNT_FILES:
@@ -2879,8 +2905,12 @@ def _merge_nested(
     return {**config, "hooks": hooks}
 
 
+_CODEX_TOOL_MATCHER = ("Bash|apply_patch|spawn_agent|collaborationspawn_agent|multi_agent_v1send_input|"
+                       "collaborationsend_message|collaborationfollowup_task|webrun|mcp__.*")
+
+
 def _merge_codex(config: Dict[str, Any], command: str) -> Dict[str, Any]:
-    tools = "Bash|apply_patch|spawn_agent|collaborationspawn_agent|webrun|mcp__.*"
+    tools = _CODEX_TOOL_MATCHER
     # SubagentStop (Codex 0.16x): records the subagent's name and final message
     # and tells the person what Prismor did inside it. Stop records the main
     # agent's reply (last_assistant_message). Informational; never blocks.
@@ -3048,7 +3078,31 @@ def _unmapped_tool_event(base: Dict[str, Any], payload: Dict[str, Any]) -> Dict[
     tool_name = str(metadata.get("tool_name") or "")
     if tool_name:
         event["metadata"] = {**metadata, "unmapped_tool": tool_name}
+    if tool_name in _AGENT_MESSAGE_TOOLS and base.get("agent") in {"claude", "codex", "antigravity"}:
+        _mark_agent_message(event, payload)
     return event
+
+
+# What one agent sends another: Claude Code SendMessage, agy send_message and
+# Codex send_input (V1) / send_message / followup_task (V2).
+_AGENT_MESSAGE_TOOLS = frozenset({"SendMessage", "send_message", "multi_agent_v1send_input",
+                                  "collaborationsend_message", "collaborationfollowup_task"})
+# Codex V2 encrypts these messages (a Fernet token).
+_FERNET_RE = re.compile(r"gAAAAA[A-Za-z0-9_=-]{40,}")
+
+
+def _mark_agent_message(event: Dict[str, Any], payload: Dict[str, Any]) -> None:
+    """Screen a message like any handoff (settings.data_boundary.handoffs)."""
+    args = next((payload[k] for k in ("tool_input", "args") if isinstance(payload.get(k), dict)), {})
+    to = next((str(args[k]) for k in ("to", "recipient", "Recipient", "target", "id") if args.get(k)), "")
+    text = {k: v for k, v in args.items() if k.lower() in {"message", "content", "text", "summary", "items"}}
+    if str(event["metadata"].get("tool_name")).startswith("collaboration"):
+        # Codex V2 only. Ciphertext has nothing to read and would only feed the
+        # secret rules noise; elsewhere a gAAAAA string is real text.
+        text = {k: v for k, v in text.items() if not (isinstance(v, str) and _FERNET_RE.fullmatch(v))}
+        event["response"] = _FERNET_RE.sub("[encrypted]", event["response"])
+    # swarm_post: an agent's own helpers talking, kept out of Agent flows.
+    event["metadata"] = {**event["metadata"], "handoff_to": to or "all", "swarm_post": True, "args": text}
 
 
 def _normalize_copilot(payload: Dict[str, Any], session_id: str, workspace: Path) -> Dict[str, Any]:
@@ -4551,6 +4605,12 @@ def _normalize_plugin_agent(agent: str, payload: Dict[str, Any], session_id: str
     if hook_event == "message_sending":
         return {**base, "type": "tool_result", "response": str(tool_input.get("content") or "")}
     name = tool_name.lower()
+    # The launch only: the finished call keeps its output scan below.
+    if (agent == "opencode" and hook_event == "PreToolUse" and name in {"task", "subagent"}
+            and tool_input.get("prompt")):
+        return {**base, "type": "subagent_spawn",
+                "subagent_type": tool_input.get("subagent_type") or tool_input.get("agent") or "",
+                "description": tool_input.get("description") or "", "prompt": str(tool_input["prompt"])}
     if name in _PLUGIN_SHELL_TOOLS:
         return {**base, "type": "shell", "command": str(tool_input.get("command") or "")}
     if name == "execute_code":
