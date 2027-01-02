@@ -24,7 +24,7 @@
   "devDependencies": {
     "typescript": "^5.0.0",
     "ai": "^7.0.51",
-    "@types/node": "^20.0.0"
+    "@types/node": "^26.6.12"
   },
   "keywords": [
     "prismor",
