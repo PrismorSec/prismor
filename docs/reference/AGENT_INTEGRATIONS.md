@@ -226,7 +226,7 @@ Effort: S is a normalizer plus a config writer, M adds a plugin file or a new in
 - **Plugin hooks:** `before_tool_call` (pre), `after_tool_call` (record), `message_received` (inbound channel messages, record only).
 - **Blocking:** dispatcher exit 2 → the handler returns `{block: true, blockReason}`. A hook that errors or times out lets the call run.
 - **Verified live** against OpenClaw 2026.3.2 (2026-10-15): `chmod -R 777` and an agent write to `.prismor/policy.yaml` blocked, `ls` allowed, sessions recorded as `agent=openclaw`.
-- **Code:** `prismor/runtime/hooks.py` `_write_openclaw_plugin()`, `_normalize_openclaw()`. **Docs:** [docs/openclaw.md](docs/openclaw.md).
+- **Code:** `prismor/runtime/hooks.py` `_write_openclaw_plugin()`, `_normalize_openclaw()`. **Docs:** [docs/openclaw.md](../openclaw.md).
 
 ### Hermes Agent (Nous Research)
 
@@ -236,7 +236,7 @@ Prismor integrates with Hermes at two layers, both Python plugins Hermes loads i
 - **Config:** `~/.hermes/plugins/prismor/` (global) or `./.hermes/plugins/prismor/` (project): `plugin.yaml` + `__init__.py`. Builds up to 1.61 wrote a JS plugin and a `~/.hermes/config.json` Hermes never read; install and uninstall now remove them.
 - **Plugin hooks:** `pre_tool_call` (block), `post_tool_call` (record), `pre_llm_call` (screen the user turn; Hermes cannot stop a turn here, so a flagged prompt becomes context telling the model not to act on it).
 - **Verified live** against Hermes Agent v0.19.0 (2026-10-15): `chmod -R 777` blocked, `ls` allowed, sessions recorded as `agent=hermes`.
-- **Session history:** offline analysis of `~/.hermes/sessions/*.jsonl` via `prismor analyze-history --agent hermes`, which sweeps the whole store automatically. The Hermes transcript adapter is contract-tested but has not been verified against real Hermes session data — run it with `--strict` and report a zero-event sweep. See [Transcript Ingest](docs/transcript-ingest.md).
+- **Session history:** offline analysis of `~/.hermes/sessions/*.jsonl` via `prismor analyze-history --agent hermes`, which sweeps the whole store automatically. The Hermes transcript adapter is contract-tested but has not been verified against real Hermes session data — run it with `--strict` and report a zero-event sweep. See [Transcript Ingest](../transcript-ingest.md).
 - **Code:** `prismor/runtime/hooks.py` `_write_hermes_plugin()`, `_normalize_hermes()`.
 
 **2. Secret cloaking** (`prismor cloak install --agent hermes --scope global`):
@@ -245,7 +245,7 @@ Prismor integrates with Hermes at two layers, both Python plugins Hermes loads i
 - **Auto-vaulting:** pasted secrets are vaulted under `auto_<hash>` names and the agent only ever sees the placeholder.
 - **Verified live** against Hermes Agent v0.19.0: a placeholder in a `terminal` call ran with the real value (hash matched) while the output, transcript and Hermes' `state.db` held only the placeholder.
 - **Code:** `prismor/runtime/cloaking/hermes_installer.py`, `prismor/runtime/cloaking/hermes_plugin_entry.py`.
-- **Docs:** [docs/hermes.md](docs/hermes.md).
+- **Docs:** [docs/hermes.md](../hermes.md).
 
 ### GitHub Copilot CLI
 
@@ -395,24 +395,24 @@ execution and calls the shared `prismor.runtime.runtime.evaluate_tool_call` pipe
 same policy, observe/enforce model, and session store the coding-agent hooks use.
 These adapters are also the layer that carries **per-user** attribution: one
 deployed agent serving many users tags each tool call with the calling
-`Subject` (see [`prismor/runtime/principal.py`](prismor/runtime/principal.py)) so policy, IAM, and
+`Subject` (see [`prismor/runtime/principal.py`](../../prismor/runtime/principal.py)) so policy, IAM, and
 telemetry scope to the end-user.
 
 ### OpenAI Agents SDK
 
 - **Surface:** in-process tool wrapper / guardrail (`surface: sdk`).
-- **Package:** [`adapters/openai-agents/`](adapters/openai-agents/), bundled in
+- **Package:** [`adapters/openai-agents/`](../../adapters/openai-agents/), bundled in
   `pip install "prismor[openai-agents]"`. `from prismor.openai import prismor_guard`.
 - **Blocking:** raises `PrismorBlocked` before the tool runs; `mode="observe"` is log-only.
 - **Per-user:** `subject` → policy + IAM (`user:<id>` / `team:<id>` profiles) + telemetry.
 - **Code:** `adapters/openai-agents/prismor_openai/__init__.py`,
   `prismor/runtime/runtime.py`, `prismor/runtime/principal.py`.
-- **Docs:** [docs/frameworks-openai-agents.md](docs/frameworks-openai-agents.md).
+- **Docs:** [docs/frameworks-openai-agents.md](../frameworks-openai-agents.md).
 
 ### LangChain / LangGraph
 
 - **Surface:** in-process tool wrapper + optional callback handler (`surface: sdk`).
-- **Package:** [`adapters/langchain/`](adapters/langchain/), bundled in
+- **Package:** [`adapters/langchain/`](../../adapters/langchain/), bundled in
   `pip install "prismor[langchain]"`. `from prismor.langchain import guard_tools`;
   or `PrismorCallbackHandler(...)` for capture.
 - **Blocking:** wraps each tool's `func`/`coroutine`; denied call returns a denial
@@ -424,7 +424,7 @@ telemetry scope to the end-user.
 ### CrewAI
 
 - **Surface:** in-process tool wrapper (`surface: sdk`).
-- **Package:** [`adapters/crewai/`](adapters/crewai/), bundled in
+- **Package:** [`adapters/crewai/`](../../adapters/crewai/), bundled in
   `pip install "prismor[crewai]"`. `from prismor.crewai import guard_tools`.
 - **Blocking:** wraps each tool's `func`/`_run`/`run`; denied call returns a
   denial string (or raises). `mode="observe"` is log-only.
@@ -435,7 +435,7 @@ telemetry scope to the end-user.
 ### Pydantic AI
 
 - **Surface:** in-process `WrapperToolset` (`surface: sdk`).
-- **Package:** [`adapters/pydantic-ai/`](adapters/pydantic-ai/), bundled in
+- **Package:** [`adapters/pydantic-ai/`](../../adapters/pydantic-ai/), bundled in
   `pip install "prismor[pydantic-ai]"`. `from prismor.pydantic_ai import guard_toolsets`.
 - **Hook:** `PrismorToolset(WrapperToolset)` overrides `call_tool(name, tool_args, ctx, tool)` —
   the single choke point every tool call passes through (plain functions, MCP-server
@@ -453,7 +453,7 @@ telemetry scope to the end-user.
 ### AutoGen (Microsoft) — Core runtime
 
 - **Surface:** in-process `InterventionHandler` (`surface: sdk`).
-- **Package:** [`adapters/autogen-core/`](adapters/autogen-core/), bundled in
+- **Package:** [`adapters/autogen-core/`](../../adapters/autogen-core/), bundled in
   `pip install "prismor[autogen-core]"`. `from prismor.autogen_core import
   PrismorInterventionHandler`, passed to
   `SingleThreadedAgentRuntime(intervention_handlers=[...])`.
@@ -480,7 +480,7 @@ telemetry scope to the end-user.
 ### Agno
 
 - **Surface:** in-process `tool_hooks` chain (`surface: sdk`).
-- **Package:** [`adapters/agno/`](adapters/agno/), bundled in
+- **Package:** [`adapters/agno/`](../../adapters/agno/), bundled in
   `pip install "prismor[agno]"`. `from prismor.agno import prismor_tool_hook`;
   `Agent(tools=[...], tool_hooks=[prismor_tool_hook])`, or
   `make_tool_hook(subject="user:alice", mode="enforce")` to customize.
@@ -505,7 +505,7 @@ telemetry scope to the end-user.
 ### Semantic Kernel (Microsoft)
 
 - **Surface:** in-process filter middleware (`surface: sdk`).
-- **Package:** [`adapters/semantic-kernel/`](adapters/semantic-kernel/), bundled in
+- **Package:** [`adapters/semantic-kernel/`](../../adapters/semantic-kernel/), bundled in
   `pip install "prismor[semantic-kernel]"`. `from prismor.semantic_kernel import make_filter`;
   `kernel.add_filter(FilterTypes.AUTO_FUNCTION_INVOCATION, make_filter(subject="user:alice", mode="enforce"))`.
 - **Hook:** `filter_fn(context, next)` wraps the actual invocation — every
@@ -528,7 +528,7 @@ telemetry scope to the end-user.
 ### Google Agent Development Kit (ADK)
 
 - **Surface:** in-process `before_tool_callback` (`surface: sdk`).
-- **Package:** [`adapters/google-adk/`](adapters/google-adk/), bundled in
+- **Package:** [`adapters/google-adk/`](../../adapters/google-adk/), bundled in
   `pip install "prismor[google-adk]"`. `from prismor.google_adk import make_before_tool_callback`;
   `LlmAgent(before_tool_callback=make_before_tool_callback(subject="user:alice", mode="enforce"))`.
 - **Hook:** `before_tool_callback(tool, args, tool_context)` on `LlmAgent`
@@ -549,7 +549,7 @@ telemetry scope to the end-user.
 ### Mastra (TypeScript)
 
 - **Surface:** in-process tool wrapper, via the Prismor eval-server sidecar (`surface: sdk`).
-- **Package:** [`adapters/mastra/`](adapters/mastra/) → `@prismor/mastra` (npm).
+- **Package:** [`adapters/mastra/`](../../adapters/mastra/) → `@prismor/mastra` (npm).
   `prismorTool("run_shell", runShell, { mode: "enforce", subject: "user:alice" })`.
 - **Hook:** wraps a tool's `execute` function directly — the same pattern
   the CrewAI/LangChain adapters use — calling the Prismor eval-server
@@ -577,7 +577,7 @@ telemetry scope to the end-user.
 ### BeeAI Framework (IBM Research / Linux Foundation)
 
 - **Surface:** in-process tool wrapper (`surface: sdk`).
-- **Package:** [`adapters/beeai/`](adapters/beeai/), bundled in
+- **Package:** [`adapters/beeai/`](../../adapters/beeai/), bundled in
   `pip install "prismor[beeai]"`. `from prismor.beeai import guard_tool`;
   `guard_tool(tool, subject="user:alice", mode="enforce")` / `guard_tools([...])`.
 - **Hook:** subscribes a blocking listener to a `Tool`'s `Emitter`
@@ -603,7 +603,7 @@ telemetry scope to the end-user.
 ### Claude Code Agent SDK
 
 - **Surface:** in-process hooks (`surface: sdk`).
-- **Package:** [`adapters/claude-agent-sdk/`](adapters/claude-agent-sdk/), bundled
+- **Package:** [`adapters/claude-agent-sdk/`](../../adapters/claude-agent-sdk/), bundled
   in `pip install "prismor[claude-agent-sdk]"`. `from prismor.claude_agent_sdk
   import prismor_hook_matcher`; `prismor_hook_matcher(mode="enforce",
   subject="user:alice")` passed into `ClaudeAgentOptions(hooks={"PreToolUse": [...]})`.
@@ -920,8 +920,8 @@ These agents expose no hook Prismor can install into. What is left:
 
 - **Sweep** — scanning the agent's config directory for leaked secrets with `prismor sweep`.
 - **Rules** — shipping `AGENTS.md` / rules-file content the agent loads on every turn (static guardrails, no runtime enforcement).
-- **MCP gateway** — where the agent takes MCP servers, routing them through Prismor's [MCP gateway](docs/mcp-gateway.md) screens those calls, not the built-in tools.
-- **LLM proxy** — where the agent takes a custom model endpoint, [`prismor proxy`](docs/llm-proxy.md) sees every tool call the model asks for.
+- **MCP gateway** — where the agent takes MCP servers, routing them through Prismor's [MCP gateway](../mcp-gateway.md) screens those calls, not the built-in tools.
+- **LLM proxy** — where the agent takes a custom model endpoint, [`prismor proxy`](../llm-proxy.md) sees every tool call the model asks for.
 
 Trae and Kilocode were listed here before; both now have blocking hooks, see [Trae](#trae--trae-cn-bytedance) and [Kilo CLI](#kilo-cli-and-kilo-code) under Roadmap.
 

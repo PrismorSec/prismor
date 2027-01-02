@@ -31,7 +31,7 @@ from agno.models.openai import OpenAIChat
 from prismor.agno import prismor_tool_hook
 
 agent = Agent(
-    model=OpenAIChat(id="gpt-4o-mini"),
+    model=OpenAIChat(id="gpt-6-luna", reasoning_effort="none"),
     tools=[run_shell],
     tool_hooks=[prismor_tool_hook],
 )

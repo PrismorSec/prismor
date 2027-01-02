@@ -77,7 +77,7 @@ prismor_hook_latency_seconds_sum 192.661000
 
 ## Grafana
 
-`grafana/prismor-dashboard.json` imports as-is — the datasource is a
+`docs/observability/grafana/prismor-dashboard.json` imports as-is — the datasource is a
 `DS_PROMETHEUS` input, so Grafana prompts for it on import rather than pinning a
 uid:
 

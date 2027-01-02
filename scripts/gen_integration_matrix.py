@@ -23,7 +23,7 @@ sys.path.insert(0, str(_REPO_ROOT))
 
 from prismor.runtime.integrations.registry import Integration, load_registry  # noqa: E402
 
-_DOC_PATH = _REPO_ROOT / "AGENT_INTEGRATIONS.md"
+_DOC_PATH = _REPO_ROOT / "docs" / "reference" / "AGENT_INTEGRATIONS.md"
 _BEGIN = "<!-- BEGIN GENERATED: coverage-matrix (scripts/gen_integration_matrix.py) -->"
 _END = "<!-- END GENERATED: coverage-matrix -->"
 
@@ -118,7 +118,7 @@ def render_readme() -> str:
         "Config scan only (no hook protocol to intercept): "
         + ", ".join(i.name for i in others if i.status == "sweep-only") + ". "
         "Next up: " + ", ".join(i.name for i in others if i.status == "roadmap") + ". "
-        "Full matrix, frameworks and SDKs: [AGENT_INTEGRATIONS.md](AGENT_INTEGRATIONS.md) and "
+        "Full matrix, frameworks and SDKs: [AGENT_INTEGRATIONS.md](docs/reference/AGENT_INTEGRATIONS.md) and "
         "[governance surfaces](docs/governance-surfaces.md).",
         "",
         _README_END,
