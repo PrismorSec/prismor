@@ -40,7 +40,7 @@ agent = Agent(
     role="ops",
     goal="...",
     tools=tools,
-    llm="gpt-4o-mini",
+    llm="gpt-6-luna",
 )
 ```
 
@@ -66,7 +66,7 @@ from prismor.crewai import guard_tools, use_subject
 
 tools = guard_tools([run_shell, search], mode="enforce")   # once, at startup — no bound subject
 
-agent = Agent(role="ops", tools=tools, llm="gpt-4o-mini", ...)
+agent = Agent(role="ops", tools=tools, llm="gpt-6-luna", ...)
 crew = Crew(agents=[agent], tasks=[...])
 
 # per-request handler

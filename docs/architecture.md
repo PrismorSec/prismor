@@ -9,8 +9,8 @@ server, or a LangChain agent in production. The shape of that event and the
 verdict vocabulary are the [decision contract](decision-contract.md).
 
 **Enforcement points** are where Prismor interposes. They differ in what they
-can see and what they can do about it — a pre-action hook can refuse a file
-read, while a surface carrying the response can hand the file back with the
+can see and what they can do about it — most hooks can only refuse a file
+read, while the MCP mirror can hand the file back with the
 credential masked. See [governance surfaces](governance-surfaces.md) for which
 to use per agent.
 
@@ -115,7 +115,7 @@ it arrives.
 
 | surface | what it governs | refuse | rewrite input | redact output |
 |---|---|:--:|:--:|:--:|
-| Coding-agent hooks | an agent's entire tool surface | yes | on agents that support it | no |
+| Coding-agent hooks | an agent's entire tool surface | yes | on agents that support it | on agents that support it |
 | MCP gateway | every MCP server behind one connector | yes | yes | yes |
 | Mirrored built-ins | the agent's own Bash/Read/Write, over MCP | yes | yes | yes |
 | Framework SDK adapters | in-process agents (17 frameworks) | yes | no | yes |
@@ -124,9 +124,10 @@ it arrives.
 | `prismor eval-server` | non-Python callers, external proxies | yes | yes | yes |
 | Inference-hook channel | hosted transcript-turn webhook | yes | no | no |
 
-"Redact output" is why the mirror exists: a pre-action hook can only *refuse* a
-file read, while a surface that carries the response can return the file with the
-credential masked.
+Hooks redact output on Claude Code, OpenCode and Hermes. On Claude Code the file
+tools are left out, because the agent could write the mask back to disk: a read
+that shows a credential brings a notice instead. The mirror covers file reads, and
+agents whose hooks cannot change a result.
 
 This is checked rather than asserted — `tests/test_surface_conformance.py`
 replays one action through each surface's own normalizer and fails if they
@@ -186,7 +187,7 @@ still visible.
 
 No single interposition point covers every agent. Hooks are the widest — the
 agent keeps its own tools and everything it can do is screened — but not every
-host has them, and none of them can see tool *output*. MCP is the only
+host has them, and only some let a hook change a tool's *output*. MCP is the only
 interposition point some agents expose at all. Production framework agents run
 where there is no host to hook. Rather than pick one and claim the rest do not
 matter, Prismor meets each agent where it can actually be intercepted, and keeps

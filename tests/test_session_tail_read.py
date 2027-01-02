@@ -168,3 +168,44 @@ def test_hook_calls_record_the_prefix_and_match_a_full_replay(tmp_path):
     full = analyze_events(read_session_events(tmp_path, "s1"), repo_root=tmp_path,
                           workspace=tmp_path, session_id="s1")
     assert sorted(f["id"] for f in state["findings"]) == sorted(f["id"] for f in full["findings"])
+
+
+def test_a_backlog_keeps_its_place_in_the_log(tmp_path, monkeypatch):
+    """A call that stops part way records how far it got, so the next one does
+    not decode the whole log again, and no event or finding is lost."""
+    from prismor.runtime import analysis
+    from prismor.runtime.store import session_analysis_path
+
+    path = _write(tmp_path, "s", "".join(json.dumps(_ev(i)) + "\n" for i in range(12)))
+    raw, seen, asked = path.read_bytes(), [], []
+
+    def evaluate(self, event, index, session_id=""):
+        assert event == _ev(index)
+        seen.append(index)
+        return [{"id": f"s:{index}", "eventIndex": index, "severity": "LOW", "category": "x"}] if index % 3 == 1 else []
+
+    def time_left():  # out of time after a few events
+        asked.append(1)
+        return 100.0 if len(asked) < 5 else 0.0
+    monkeypatch.setattr(analysis.PolicyEngine, "evaluate", evaluate)
+    monkeypatch.setattr("prismor.runtime.hook_failclosed.time_left", time_left)
+    offset, calls = 0, 0
+    while offset < len(raw):
+        asked.clear()
+        events = _same(tmp_path, "s")
+        assert len(events._tail) == 12 - raw.count(b"\n", 0, offset)  # only what is new is decoded
+        analysis.analyze_session_incremental(events, repo_root=tmp_path, workspace=tmp_path, session_id="s")
+        state = json.loads(session_analysis_path(tmp_path, "s").read_text())
+        assert state["offset"] > offset and raw.count(b"\n", 0, state["offset"]) == state["events"]
+        offset, calls = state["offset"], calls + 1
+    assert calls > 1 and seen == list(range(12))
+    assert sorted(f["eventIndex"] for f in state["findings"]) == [1, 4, 7, 10]
+
+
+@pytest.mark.parametrize("name", ["clean", "welded", "junk line", "blank lines"])
+def test_no_place_is_recorded_past_a_line_that_is_not_one_event(tmp_path, name):
+    _write(tmp_path, "s", LOGS[name])
+    events, raw = _same(tmp_path, "s"), LOGS[name].encode()
+    assert events.clean_offset(0) is None and events.clean_offset(events.clean_count + 1) is None
+    for n in range(1, events.clean_count + 1):
+        assert [json.loads(line) for line in raw[:events.clean_offset(n)].splitlines()] == list(events)[:n]

@@ -381,6 +381,25 @@ def test_responses_stream_replaces_denied_call(monkeypatch, tmp_path):
     assert b"rm -rf" not in out and b"Blocked by Prismor" in out
 
 
+def test_every_responses_event_keeps_a_sequence_number(monkeypatch, tmp_path):
+    """Grok Build stops with a parse error at an event without one, and never goes back."""
+    from prismor.runtime.proxy import _spoken_response
+    screen, _ = _screen(monkeypatch, tmp_path, block_when="forbidden")
+    stream, number = StreamScreen(screen, "openai", "m", None), iter(range(99))
+    item = {"id": "fc_1", "type": "function_call", "name": "Bash", "call_id": "c", "arguments": '{"command": "forbidden"}'}
+    out = b""
+    for event in ({"type": "response.output_text.delta", "output_index": 0, "delta": "some words the proxy holds"},
+                  {"type": "response.output_text.done", "output_index": 0, "text": "some words the proxy holds"},
+                  {"type": "response.output_item.added", "output_index": 1, "item": {**item, "arguments": ""}},
+                  {"type": "response.output_item.done", "output_index": 1, "item": item},
+                  {"type": "response.completed", "response": {"id": "r", "output": [item]}}):
+        out += stream.feed(_sse(event["type"], {**event, "sequence_number": next(number)}))
+    assert b"Blocked by Prismor" in out and b"forbidden" not in out
+    for sse in (out, _spoken_response("m", "no", True)):
+        numbers = [json.loads(line[6:]).get("sequence_number") for line in sse.decode().splitlines() if line.startswith("data: ")]
+        assert len(numbers) > 5 and None not in numbers and numbers == sorted(numbers)
+
+
 def test_responses_stream_releases_allowed_call(monkeypatch, tmp_path):
     screen, _ = _screen(monkeypatch, tmp_path, block_when="rm -rf")
     stream = StreamScreen(screen, "openai", "gpt-6-luna", None)

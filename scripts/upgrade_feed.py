@@ -11,7 +11,7 @@ Behaviour:
   - No changes needed           → exit 0 without touching the file (signature
                                   stays valid).
   - Changes applied in CI       → feed is re-signed automatically via
-                                  pipeline/sign_feed.sh.
+                                  scripts/pipeline/sign_feed.sh.
   - Changes applied locally     → warn loudly that the signature is now
                                   stale; `prismor audit` will fail until the
                                   user re-clones or a signed feed is pulled.
@@ -23,8 +23,8 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-# Add parent dir to path so we can import the pipeline module
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# The pipeline module sits next to this script
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pipeline.fetch_nvd_intel import (
     TYPE_ACTION_MAP,
@@ -34,7 +34,7 @@ from pipeline.fetch_nvd_intel import (
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FEED_PATH = os.path.join(REPO_ROOT, "advisories", "immunity-feed.json")
-SIGN_SCRIPT = os.path.join(REPO_ROOT, "pipeline", "sign_feed.sh")
+SIGN_SCRIPT = os.path.join(REPO_ROOT, "scripts", "pipeline", "sign_feed.sh")
 
 
 def upgrade_advisory(adv):
