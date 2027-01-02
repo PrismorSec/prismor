@@ -80,7 +80,7 @@ jobs:
             dist/*
             dist-shim/*
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
@@ -239,7 +239,7 @@ jobs:
 #         with:
 #           subject-path: out/*.pkg
 #       - name: Attach to the release
-#         uses: softprops/action-gh-release@v2
+#         uses: softprops/action-gh-release@v3
 #         with:
 #           files: |
 #             out/*.pkg
@@ -292,7 +292,7 @@ jobs:
 #             out/*.zip
 #             out/*.intunewin
 #       - name: Attach to the release
-#         uses: softprops/action-gh-release@v2
+#         uses: softprops/action-gh-release@v3
 #         with:
 #           files: |
 #             out/*.zip
@@ -387,7 +387,7 @@ jobs:
         with:
           subject-path: out/*.plugin
       - name: Attach to the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             out/*.plugin
