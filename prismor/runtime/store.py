@@ -5402,6 +5402,8 @@ def _quote_match(item: Dict[str, Any], policy: Dict[str, Any]) -> None:
 
 
 def _format_duration(seconds: float) -> str:
+    if seconds >= 10:
+        seconds = round(seconds)  # before splitting, so 119.6s is not "1m 60s"
     if seconds < 60:
         return f"{seconds:.1f}s" if seconds < 10 else f"{round(seconds)}s"
     minutes = int(seconds // 60)

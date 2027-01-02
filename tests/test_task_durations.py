@@ -146,3 +146,9 @@ def test_hook_stats_count_one_hook_however_it_was_launched(tmp_path):
     assert (dispatch["runs"], dispatch["failures"], dispatch["timeouts"], dispatch["p50Ms"]) == (3, 1, 1, 10)
     assert len(dispatch["variants"]) == 2 and dispatch["sessionCount"] == 1
     assert hooks["other.mjs"]["runs"] == 1
+
+def test_duration_rounds_up_into_the_next_minute():
+    calls = {"toolu_1": {"ts": "2026-09-10T16:18:00+00:00", "tool": "Bash", "detail": "npm test"}}
+    events = [_note("b4", "toolu_1", "2026-09-10T16:19:59.600000+00:00")]
+    _attach_task_durations(events, calls)
+    assert events[0]["artifacts"]["task_took"] == "2m 0s"
