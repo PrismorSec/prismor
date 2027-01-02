@@ -323,6 +323,31 @@ def _as_owner(home: Path) -> Iterator[None]:
         os.setgroups([root_gid])
 
 
+def _left_by_root(f: Path) -> bool:
+    return f.lstat().st_uid == 0
+
+
+def _clear_root_leftovers(home: Path) -> None:
+    """Delete lock and spool files root left in a user's ``home``.
+
+    ``sudo prismor`` on a Mac keeps the user's HOME, so it leaves files there
+    they cannot open, and a lock like that makes their hooks drop every record.
+    Call it as the user (``_as_owner``): they may delete files in their own
+    folder, and a link only loses the link. Never chown or copy them as root:
+    a hard link could make one any root file. A spool deleted here loses what
+    was still waiting in it.
+    """
+    from prismor.runtime.sinks import sink_plugins
+    spools = ("telemetry-",) + tuple(f"{kind}-" for kind in sink_plugins())
+    for f in home.iterdir():
+        if f.name.startswith(spools) or f.suffix == ".lock":
+            try:
+                if _left_by_root(f):
+                    f.unlink()
+            except OSError:
+                pass
+
+
 def sync() -> Dict[str, Any]:
     """`prismor system-sync`: the admin-side half of a system install.
 
@@ -356,6 +381,12 @@ def sync() -> Dict[str, Any]:
             out["homes"] += 1
             try:
                 with _as_owner(home):
+                    if not IS_WINDOWS and os.geteuid() != 0:
+                        if _left_by_root(home):
+                            out["errors"].append(f"{home}: skipped, the folder belongs to root (made by `sudo prismor`), "
+                                                 "so this user's records are not kept. Move it aside and Prismor makes a new one.")
+                            continue
+                        _clear_root_leftovers(home)
                     out["pending_before"] += telemetry_spool.pending_count()
                     try:
                         for _ in range(50):  # 500 per batch; a home far behind catches up over runs

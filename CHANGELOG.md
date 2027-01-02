@@ -7,7 +7,7 @@
 - **Framework examples use `gpt-6-luna`.** Agno, AG2, LlamaIndex and smolagents need reasoning turned off for tool calls, and their examples now show how.
 
 ### Security
-- **`prismor system-sync` no longer works in a user's folder as root** (Linux and macOS system installs). A user could put a link in `~/.prismor` and have the sync hand them a root-owned file. It now acts as the folder's owner there, and skips the folder if it cannot. Sink plugins' `system_sync` hook runs as that user too. Reported by Iamxpp (GHSA-p4pq-fmjc-gvwc).
+- **`prismor system-sync` no longer works in a user's folder as root** (Linux and macOS system installs). A user could put a link in `~/.prismor` and have the sync hand them a root-owned file. It now acts as the folder's owner there, and skips the folder if it cannot. Sink plugins' `system_sync` hook runs as that user too. Spool and lock files that `sudo prismor` left in a user's folder are deleted there, so that user's records keep uploading. Reported by Iamxpp (GHSA-p4pq-fmjc-gvwc).
 - **The local dashboard escapes category and agent names in its filters.** A project's `.prismor/policy.yaml` could name a rule category that ran as a script when the Findings page opened. Reported by hungkien05 (GHSA-vghr-grr4-8mp8).
 - **Undoing a deny in the local dashboard takes the Prismor password.** So do a deny with an expiry, starting a stopped agent, clearing an agent's mode, and changing or measuring startup context; a local script could do each without it. Stopping an agent and removing an allow no longer ask. Agents can no longer write `startup_context.json` or `startup_profiles.json`. Reported by JPili (GHSA-43g5-x35f-26xq).
 
