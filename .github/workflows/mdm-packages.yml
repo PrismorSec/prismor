@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo INSTALL=pkg PKG="$(ls "$PWD"/out/*.pkg)" PYTHON="${{ steps.tools.outputs.python }}" \
             TOOL_PATH="${{ steps.tools.outputs.path }}" bash scripts/e2e/system_install/run.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: prismor-macos-pkg
           path: out/*.pkg
@@ -90,7 +90,7 @@ jobs:
           $pk = (Get-ChildItem out -Directory -Filter "prismor-*-windows").FullName
           & powershell -NoProfile -ExecutionPolicy Bypass -File packaging/mdm/windows/make_intunewin.ps1 -Package $pk -Out out
           if ($LASTEXITCODE -ne 0) { throw "intunewin failed" }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: prismor-windows-package
           path: |
