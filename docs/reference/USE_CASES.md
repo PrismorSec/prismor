@@ -64,7 +64,7 @@ From this point, any tool call that matches those rules gets blocked before the 
 | `curl` to an IP address (raw, no hostname) | `egress-raw-ip` | block |
 | Shell command following a suspicious file read | `untrusted-content + critical-action tag combo` | block |
 
-See [docs/prismor-runtime.md](docs/prismor-runtime.md) for the full rule schema.
+See [docs/prismor-runtime.md](../prismor-runtime.md) for the full rule schema.
 
 ---
 
@@ -115,7 +115,7 @@ allowlists:
     reason: "Test env has no real secrets"
 ```
 
-See [docs/policy-layers-and-exemptions.md](docs/policy-layers-and-exemptions.md) for org/project/repo layer precedence.
+See [docs/policy-layers-and-exemptions.md](../policy-layers-and-exemptions.md) for org/project/repo layer precedence.
 
 ---
 
@@ -159,7 +159,7 @@ subjects:
 
 A tool call from `customer-a` that tries to read `/data/customer-b/` gets blocked by the IAM check before the tool executes.
 
-See [docs/frameworks-overview.md](docs/frameworks-overview.md) for the full framework adapter list (14 SDKs).
+See [docs/frameworks-overview.md](../frameworks-overview.md) for the full framework adapter list (14 SDKs).
 
 ---
 
@@ -219,9 +219,9 @@ prismor mcp-gateway install --all  # every MCP config on the machine
 
 `prismor discover --fix` does the same for everything `discover` found, after showing you the plan.
 
-To refuse every server you have not approved, list the approved ones by URL, package or command in `settings.mcp_servers`. See [docs/mcp-allowlist.md](docs/mcp-allowlist.md).
+To refuse every server you have not approved, list the approved ones by URL, package or command in `settings.mcp_servers`. See [docs/mcp-allowlist.md](../mcp-allowlist.md).
 
-See [docs/skill-scanner.md](docs/skill-scanner.md) and [docs/attestation-bundle.md](docs/attestation-bundle.md#host-discovery).
+See [docs/skill-scanner.md](../skill-scanner.md) and [docs/attestation-bundle.md](../attestation-bundle.md#host-discovery).
 
 ---
 
@@ -264,7 +264,7 @@ prismor analyze-history
 
 This finds on-disk session transcripts from supported agents and replays them through the live policy engine, so the dashboard is populated and you can show what enforcement would have blocked. Use `--coverage` to identify sessions that ran with no monitoring at all.
 
-See [docs/attestation-bundle.md](docs/attestation-bundle.md) and [docs/transcript-ingest.md](docs/transcript-ingest.md).
+See [docs/attestation-bundle.md](../attestation-bundle.md) and [docs/transcript-ingest.md](../transcript-ingest.md).
 
 ---
 
@@ -317,7 +317,7 @@ prismor pause-hard     # same, but no auto-resume: stays paused until `prismor r
 
 Both keep the audit trail while removing the block. `prismor pause` auto-resumes after 24h (`--for 2h` to change it), so prefer it for most incidents.
 
-See [docs/prismor-runtime.md](docs/prismor-runtime.md) for the full `action` reference.
+See [docs/prismor-runtime.md](../prismor-runtime.md) for the full `action` reference.
 
 ---
 
@@ -424,17 +424,17 @@ Each agent's tool calls are evaluated against its declared profile. `agent:retri
 
 Every finding in the dashboard names the specific agent identity that triggered it, not the service account the process runs under.
 
-See [docs/iam.md](docs/iam.md) for the full identity schema and session management options.
+See [docs/iam.md](../iam.md) for the full identity schema and session management options.
 
 ---
 
 ## Further Reading
 
-- [Prismor Runtime](docs/prismor-runtime.md) — policy engine, rule schema, CLI reference
-- [Framework Adapters](docs/frameworks-overview.md) — production framework integration (14 SDKs)
-- [MCP Gateway](docs/mcp-gateway.md) — protocol-level enforcement for MCP tool servers
-- [Allowed MCP Servers](docs/mcp-allowlist.md) — allow servers by URL, package or command
-- [Supply Chain](docs/supply-chain.md) — package scoring, IOC matching, lockdown hardening
-- [Attestation Bundle](docs/attestation-bundle.md) — signed compliance artifacts and host discovery
-- [Layered Policy](docs/policy-layers-and-exemptions.md) — org / project / repo precedence and non-overridable rules
-- [Dashboard](docs/dashboard.md) — session forensics, findings, token breakdown
+- [Prismor Runtime](../prismor-runtime.md) — policy engine, rule schema, CLI reference
+- [Framework Adapters](../frameworks-overview.md) — production framework integration (14 SDKs)
+- [MCP Gateway](../mcp-gateway.md) — protocol-level enforcement for MCP tool servers
+- [Allowed MCP Servers](../mcp-allowlist.md) — allow servers by URL, package or command
+- [Supply Chain](../supply-chain.md) — package scoring, IOC matching, lockdown hardening
+- [Attestation Bundle](../attestation-bundle.md) — signed compliance artifacts and host discovery
+- [Layered Policy](../policy-layers-and-exemptions.md) — org / project / repo precedence and non-overridable rules
+- [Dashboard](../dashboard.md) — session forensics, findings, token breakdown

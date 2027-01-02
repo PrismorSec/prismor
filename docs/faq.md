@@ -426,7 +426,7 @@ PreSkillShellCommand hooks (Claude Code 2.1.329 or later), so a hook that cannot
 start at all, such as a moved Python, or that times out, blocks the call
 too. Until the install is fixed (`prismor install-hooks`), or the hooks are
 removed ([Disabling Prismor](disabling-prismor.md)), Claude cannot run tools. See
-[Agent integrations](../AGENT_INTEGRATIONS.md) and
+[Agent integrations](../docs/reference/AGENT_INTEGRATIONS.md) and
 [Semantic Guard](semantic-guard.md).
 
 ## How do I update Prismor?
