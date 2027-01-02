@@ -534,6 +534,34 @@ def test_system_sync_works_in_a_home_as_its_owner(sysdir, tmp_path, monkeypatch)
     assert ids["uid"] == 0 and identity.held is None
 
 
+@pytest.mark.skipif(os.name == "nt" or os.getuid() == 0, reason="needs folder permissions to apply")
+def test_system_sync_clears_what_sudo_left_in_a_home(sysdir, tmp_path, monkeypatch):
+    """`sudo prismor` on a Mac leaves root's lock in the user's ~/.prismor; their hooks then dropped every record."""
+    from prismor.runtime import sinks
+    from prismor.runtime.enterprise import identity, remote_policy, telemetry_spool
+    _manage(sysdir)
+    identity.save_identity({"device_id": "d1", "org_id": "o1", "device_key": "k"})
+    home = tmp_path / "alice" / ".prismor"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("PRISMOR_HOME", str(home))
+    telemetry_spool.append([{"id": "from-sudo"}])
+    roots = {"telemetry-spool.jsonl", "telemetry-spool.jsonl.lock"}
+    for name in roots:
+        (home / name).chmod(0)  # what root's 0600 file is to alice
+    (home / "mine.lock").write_text("")
+    (home / "policy.yaml").write_text("")
+    telemetry_spool.append([{"id": "lost"}])
+    monkeypatch.setattr(system_install, "_left_by_root", lambda f: f.name in roots | {"policy.yaml"})
+    monkeypatch.setattr(system_install, "user_prismor_homes", lambda: [home])
+    monkeypatch.setattr(remote_policy, "fetch", lambda force=False: True)
+    monkeypatch.setattr(sinks, "upload_telemetry", lambda records, **_: None)
+    res = system_install.sync()
+    assert not [e for e in res["errors"] if str(home) in e]
+    telemetry_spool.append([{"id": "kept"}])
+    assert [r["id"] for r in telemetry_spool.drain(500)] == ["kept"]
+    assert (home / "mine.lock").exists() and (home / "policy.yaml").exists()
+
+
 @pytest.mark.skipif(os.name == "nt" or os.getuid() == 0, reason="needs a non-root owner to switch to")
 def test_a_linked_prismor_folder_does_not_keep_root(tmp_path, monkeypatch):
     """~/.prismor -> a root-owned folder must not make the sync think the home is root's."""
