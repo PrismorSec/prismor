@@ -41,7 +41,8 @@ from llama_index.llms.openai import OpenAI
 from prismor.llamaindex import guard_tools
 
 tools = guard_tools([run_shell, lookup_order], name="support-bot", mode="enforce")
-agent = FunctionAgent(tools=tools, llm=OpenAI(model="gpt-4o-mini"))
+llm = OpenAI(model="gpt-6-luna", additional_kwargs={"reasoning_effort": "none"})
+agent = FunctionAgent(tools=tools, llm=llm)
 response = await agent.run("Look up order 4417")
 ```
 

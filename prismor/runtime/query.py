@@ -71,8 +71,6 @@ def run_query(
     stmt = sql.strip().rstrip(";").strip()
     if not _ALLOWED.match(stmt):
         raise QueryError("only SELECT / WITH / EXPLAIN statements are allowed (the store is read-only)")
-    if ";" in stmt:
-        raise QueryError("one statement per query")
     if not db_path.exists():
         raise QueryError(f"no store at {db_path} — run an agent through Prismor first")
     conn = _connect(db_path, query_only=not redact)
@@ -81,7 +79,7 @@ def run_query(
             _install_redacted_views(conn, _redactor(workspace))
         try:
             cur = conn.execute(stmt)
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, sqlite3.Warning) as exc:  # a second statement is a Warning before Python 3.11
             raise QueryError(str(exc)) from exc
         cols = [d[0] for d in cur.description or []]
         rows = cur.fetchmany(limit) if limit > 0 else cur.fetchall()

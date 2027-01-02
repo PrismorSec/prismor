@@ -57,16 +57,23 @@ from prismor.runtime.proxy import (
 )
 from prismor.runtime.store import prismor_home
 
+#: Providers that serve nothing but models, which agent frameworks call by name.
+#: Each has model calls on paths of its own (Mistral's /v1/agents/completions,
+#: DeepSeek's /beta/completions), so every POST to them goes to the proxy.
+MODEL_HOSTS = frozenset({
+    "api.groq.com", "api.mistral.ai", "api.deepseek.com", "api.x.ai", "api.together.xyz",
+    "api.fireworks.ai", "api.cerebras.ai", "router.huggingface.co"})
+
 #: Hosts agents call for model traffic. Only these are decrypted, and only
 #: their generation paths are diverted; each diverted call goes back to the
 #: host it was sent to. Seen live 2026-11-21: Codex with a ChatGPT login calls
 #: chatgpt.com, agy calls daily-cloudcode-pa, OpenCode's default model calls
 #: opencode.ai.
-INTERCEPT_HOSTS = frozenset(
+INTERCEPT_HOSTS = MODEL_HOSTS | frozenset(
     {urlsplit(u["base_url"]).hostname for u in DEFAULT_UPSTREAMS.values()
      if u["base_url"].startswith("https://")}
     | {"chatgpt.com", "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com",
-       "opencode.ai", "openrouter.ai"})
+       "opencode.ai", "openrouter.ai", "cli-chat-proxy.grok.com"})
 
 
 def env_model_hosts(env: Mapping[str, str]) -> Set[str]:
@@ -215,7 +222,10 @@ class LocalCA:
         if roots is None:
             sys.stderr.write("[prismor] warp: no system root bundle found; non-provider HTTPS "
                              "in the agent may fail. Set SSL_CERT_FILE before launching.\n")
-        out = {"NODE_EXTRA_CA_CERTS": str(extra)}
+        # Goose asks the macOS keychain and reads none of the others; its own setting
+        # adds to that, like Node's. One the user set is for their gateway: theirs wins.
+        out = {"NODE_EXTRA_CA_CERTS": str(extra),
+               "GOOSE_CA_CERT_PATH": env.get("GOOSE_CA_CERT_PATH") or str(self.cert)}
         out.update({k: str(bundle) for k in ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE")})
         return out
 
@@ -239,6 +249,9 @@ def child_env(base: Mapping[str, str], proxy_url: str, trust: Mapping[str, str],
     env.pop("ANTHROPIC_BASE_URL", None)
     env.pop("ANTHROPIC_UNIX_SOCKET", None)
     env["HTTPS_PROXY"] = env["https_proxy"] = proxy_url
+    # Node's own fetch, which the OpenAI, Anthropic and Google SDKs use, ignores
+    # HTTPS_PROXY without this (Node 22.21+ and 24+; older ones have no such switch).
+    env["NODE_USE_ENV_PROXY"] = "1"
     given = [p for p in (env.get("NO_PROXY") or env.get("no_proxy") or "").split(",") if p]
     # The tunnel still honours the dropped entries when it dials out itself.
     no_proxy = [p for p in given if not _covers(p, hosts)]
@@ -327,11 +340,15 @@ class _Decrypted(BaseHTTPRequestHandler):
     def _diverts(self) -> bool:
         """Model traffic goes to the proxy. Besides generation that is token
         counting and embeddings (masked there), and batches and the like, which
-        the proxy masks in observe and refuses in enforce."""
+        the proxy masks in observe and refuses in enforce. So is any path we do
+        not know on a host that serves only models; a multipart form is a file
+        upload there, never a prompt."""
         return bool(self.divert_port) and bool(
             generation_route(self.path)
-            or (self.command == "POST" and (is_unscreened_model_path(self.path)
-                                            or is_passthrough(self.path))))
+            or (self.command == "POST" and (
+                is_unscreened_model_path(self.path) or is_passthrough(self.path)
+                or (self.upstream[0] in MODEL_HOSTS
+                    and not (self.headers.get("Content-Type") or "").lower().startswith("multipart/")))))
 
     def __init__(self, request, client_address, server, upstream) -> None:
         self.upstream = upstream
@@ -360,7 +377,8 @@ class _Decrypted(BaseHTTPRequestHandler):
                 # Codex opens a WebSocket to /v1/responses first. Spliced to the
                 # real host it would skip the screen, so refuse it: the client
                 # falls back to HTTPS, which is diverted like any other call.
-                self.send_error(403, "prismor warp: model traffic must use HTTPS to be screened")
+                # 426, as the proxy answers: on a 403 Codex retries for 8 s first.
+                self.send_error(426, "prismor warp: model traffic must use HTTPS to be screened")
                 self.close_connection = True
                 return
             if is_unscreened_model_path(self.path):
@@ -375,6 +393,7 @@ class _Decrypted(BaseHTTPRequestHandler):
             self._upgrade(host, port, body)
             return
         if self._diverts():
+            self.server.screened = True
             conn = HTTPConnection("127.0.0.1", self.divert_port, timeout=600)
             headers = {k: v for k, v in headers.items() if k.lower() != "host"}
             headers["Host"] = f"127.0.0.1:{self.divert_port}"
@@ -503,12 +522,13 @@ class _Tunnel(BaseHTTPRequestHandler):
         except ValueError:
             self.send_error(400)
             return
+        # Before the decrypt branch: a model host that policy denies is denied too.
+        where = f"[{host}]" if ":" in host else host
+        reason = self.judge and self.judge(f"https://{where}" + ("/" if port == 443 else f":{port}/"))
+        if reason:
+            self.send_error(403, _one_line(reason))
+            return
         if host not in self.hosts:
-            where = f"[{host}]" if ":" in host else host
-            reason = self.judge and self.judge(f"https://{where}" + ("/" if port == 443 else f":{port}/"))
-            if reason:
-                self.send_error(403, _one_line(reason))
-                return
             try:
                 up = _dial(host, port)
             except OSError:
@@ -532,8 +552,7 @@ def start_tunnel(tls: ssl.SSLContext, divert_port: int,
                  judge: Optional[Callable[[str], Optional[str]]] = None) -> _ThreadingHTTPServer:
     """Bind the CONNECT proxy on a kernel-picked loopback port and serve it.
 
-    ``judge`` gets the address of each host that is not decrypted and returns a
-    refusal, or None to connect.
+    ``judge`` gets the address of each host and returns a refusal, or None to connect.
     """
     check = staticmethod(judge) if judge else None
     decrypted = type("_D", (_Decrypted,), {"divert_port": divert_port, "token": token,
@@ -615,13 +634,20 @@ def run_warp(command: Sequence[str], *, mode: str = "observe",
     hosts = INTERCEPT_HOSTS | env_model_hosts(os.environ) | set(config.warp_hosts)
     for host in hosts:
         config.upstreams.setdefault(f"warp:{host}", {"base_url": f"https://{host}"})
+    # An allowlist is written for an agent's tools and would cut off its own model,
+    # so that host needs no entry there; a deny still stops it. The hosts left out here
+    # were refused under `default: deny` while they were only tunnelled, and still are.
+    own = (hosts - MODEL_HOSTS - {"cli-chat-proxy.grok.com"}) | set(config.warp_hosts)
+    screen = server.RequestHandlerClass.screen
     token = secrets.token_urlsafe(24)
     server.RequestHandlerClass.warp_token = token
     threading.Thread(target=server.serve_forever, daemon=True).start()
     ca = LocalCA.load_or_create(prismor_home() / "warp")
     tunnel = start_tunnel(ca.server_context(hosts), server.server_address[1], hosts=hosts,
                           token=token, enforce=mode == "enforce",
-                          judge=server.RequestHandlerClass.screen.connect_refusal)
+                          # Not for wss://: a live session cannot be screened, so the allowlist holds.
+                          judge=lambda url: screen.connect_refusal(
+                              url, model_host=url.startswith("https://") and urlsplit(url).hostname in own))
     url = f"http://127.0.0.1:{tunnel.server_address[1]}"
     env = child_env(os.environ, url, ca.write_trust_files(os.environ), hosts)
 
@@ -649,6 +675,10 @@ def run_warp(command: Sequence[str], *, mode: str = "observe",
             signal.signal(sig, lambda s, _f: child.send_signal(s))
     try:
         rc = child.wait()
+        if not getattr(tunnel, "screened", False):
+            err(f"[prismor] warp: no model call from {command[0]} went through Prismor, so nothing was "
+                "screened. If it did call a model, it ignores HTTPS_PROXY (Node before 22.21 does) or uses "
+                "a host that is not decrypted: add that one to `warp_hosts` in proxy.json.\n")
     finally:
         if child.poll() is None:
             child.terminate()

@@ -223,3 +223,9 @@ def test_audit_settings_from_policy():
 def test_table_in_query_schema(home):
     from prismor.runtime.query import schema
     assert "verdict" in schema(get_db_path(home))["judge_audit"]
+
+
+def test_too_long_window_is_a_clean_error(home):
+    for window in ("1000000d", "99999999999d"):
+        with pytest.raises(ValueError, match="too long"):
+            ja.run(home, since=window, dry_run=True)
