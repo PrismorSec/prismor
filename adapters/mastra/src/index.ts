@@ -19,7 +19,7 @@
  *
  * Quick start:
  *   const agent = new Agent({
- *     name: "ops", model: openai("gpt-4o-mini"),
+ *     name: "ops", model: openai("gpt-6-luna"),
  *     tools: { run_shell: prismorTool("run_shell", runShell, { mode: "enforce" }) },
  *   });
  *

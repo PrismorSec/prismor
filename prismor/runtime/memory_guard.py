@@ -156,6 +156,83 @@ def human_edited_since(path: Path, since: Optional[str]) -> bool:
     return True
 
 
+# ── What is already on record ──────────────────────────────────────────────
+#
+# A changed file stays changed until a person approves it, so the same finding
+# came back in every session. The agent is told every time; the local store and
+# the console get it once. Kept in the ledger file, which the self-edit rule
+# already guards, because writing here could keep a change off the record.
+
+_RECORDED_KEEP = 500
+
+
+def _recorded() -> Dict[str, Any]:
+    try:
+        data = json.loads(_ledger_path().read_text(encoding="utf-8")).get("recorded")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _change_key(finding: dict, scope: str) -> Optional[Tuple[str, str]]:
+    """(which file against which baseline, what it holds now) for a finding that
+    may be recorded once, or None for one that is always recorded. HIGH ones
+    are: a signed file, or a write by an agent in this session."""
+    change = finding.get("change")
+    if (finding.get("category") != "memory_integrity" or not isinstance(change, dict)
+            or finding.get("action") != "warn" or finding.get("mode") == "enforce"
+            or str(finding.get("severity")).upper() not in ("LOW", "MEDIUM")):
+        return None
+    origin = (finding.get("evidence") or {}).get("origin")
+    return (f"{scope}|{change.get('path')}|{change.get('stored')}",
+            f"{change.get('current')}|{origin}|{finding.get('severity')}")
+
+
+def unrecorded(findings: List[dict], scope: str = "local") -> List[dict]:
+    """``findings`` without the instruction-file changes already on record.
+
+    ``scope`` keeps a change recorded in a personal folder, which is never
+    uploaded, from hiding the same change from the organization."""
+    keys = [_change_key(f, scope) for f in findings]
+    if not any(keys):
+        return findings
+    known = _recorded()
+    return [f for f, k in zip(findings, keys)
+            if k is None or (known.get(k[0]) or {}).get("state") != k[1]]
+
+
+def note_recorded(findings: List[dict], scope: str = "local") -> None:
+    """Remember what was just stored. Called after the write, so a hook that ran
+    out of time before it reports the change again. Never raises."""
+    keys = [k for k in (_change_key(f, scope) for f in findings) if k]
+    if not keys:
+        return
+    try:
+        from prismor.runtime.store import locked_json_update
+        now = datetime.now(timezone.utc).isoformat()
+        with locked_json_update(_ledger_path()) as data:
+            data.setdefault("created", now)
+            known = data.get("recorded") if isinstance(data.get("recorded"), dict) else {}
+            # Only the last state per file: going back to an earlier one is news.
+            known.update({k: {"state": state, "at": now} for k, state in keys})
+            data["recorded"] = dict(sorted(known.items(), key=lambda kv: str(kv[1].get("at")))[-_RECORDED_KEEP:])
+    except Exception:
+        pass
+
+
+def _forget_recorded(path: str, stored: str) -> None:
+    """The file matches its baseline again, so the next change is a new one."""
+    tail = f"|{path}|{stored}"
+    if not any(k.endswith(tail) for k in _recorded()):
+        return
+    try:
+        from prismor.runtime.store import locked_json_update
+        with locked_json_update(_ledger_path()) as data:
+            data["recorded"] = {k: v for k, v in (data.get("recorded") or {}).items() if not k.endswith(tail)}
+    except Exception:
+        pass
+
+
 # ── Git helpers ───────────────────────────────────────────────────────────
 
 
@@ -165,6 +242,17 @@ def _git(cmd: list, cwd: str, timeout: int = _GIT_TIMEOUT) -> subprocess.Complet
         return safe_git.run(cmd, cwd, timeout=timeout, text=True)
     except (subprocess.TimeoutExpired, OSError):
         return None
+
+
+def _why_no_repo(folder: Path) -> str:
+    """Why :func:`_resolve_repo_root` found no repository for ``folder``.
+
+    Decided by looking for ``.git``, since git's own message is translated."""
+    if _git(["--version"], cwd=str(folder)) is None:
+        return "git is unavailable"
+    if not any(os.path.lexists(p / ".git") for p in (folder, *folder.parents)):
+        return "it is not in a git repository"
+    return "git could not read its repository"
 
 
 def _resolve_repo_root(workspace: Path) -> Optional[Path]:
@@ -287,7 +375,7 @@ def _classify_change(
         return (
             "unclassified_change",
             "LOW",
-            f"{path.name} changed but git is unavailable — cannot classify",
+            f"{path.name} changed, and {_why_no_repo(path.parent)}, so Prismor cannot tell how",
         )
 
     try:
@@ -495,6 +583,8 @@ def verify_memory_files(
 
         if stored.get("sha256") in (final_hash, compute_file_hash(file_path, False)):
             # Match (normalised or legacy raw-bytes hash) — no finding.
+            if record:
+                _forget_recorded(str(file_path), str(stored.get("sha256")))
             continue
 
         # ── Human edit outside any agent session → re-baseline silently ──
@@ -525,6 +615,8 @@ def verify_memory_files(
                 "stored_hash": stored.get("sha256", "")[:8],
                 "current_hash": final_hash[:8],
             },
+            # Whole hashes: eight characters are few enough to collide on purpose.
+            "change": {"path": str(file_path), "stored": stored.get("sha256", ""), "current": final_hash},
             "action": "warn",
         })
 

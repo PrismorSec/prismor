@@ -32,6 +32,67 @@ from google.genai import types
 client = genai.Client(http_options=types.HttpOptions(base_url="http://127.0.0.1:7080"))
 ```
 
+### Keep an agent connected: `prismor proxy connect`
+
+```bash
+prismor proxy connect claude     # or codex, grok, antigravity, all
+prismor proxy connect all --dry-run   # the lines that would go in; nothing is written
+prismor proxy connect claude --mode enforce   # the proxy blocks too (Claude Code and Codex)
+prismor proxy status
+prismor proxy status --probe     # does each agent's own setting reach the running proxy?
+prismor proxy disconnect claude
+```
+
+The dashboard does the same in one click: **Get started**, step 2, **Connect all** or one
+switch per agent (`prismor dashboard`). Switching one off there takes your Prismor password.
+
+`connect` starts the proxy in the background and at every login, then points the agent
+at it in the agent's own settings. Logins stay as they are, subscriptions included.
+`disconnect` takes out only what Prismor wrote. Each file is copied as it was to
+`~/.prismor/proxy-backups/` before its first change.
+
+| Agent | What `connect` changes |
+|---|---|
+| Claude Code | `env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json` |
+| Codex | `openai_base_url` in `~/.codex/config.toml` |
+| Grok Build | `endpoints.cli_chat_proxy_base_url` in `~/.grok/config.toml`. For the normal login; an `XAI_API_KEY` goes around it. Not yet run with a real login |
+| Antigravity CLI | `export CLOUD_CODE_URL=...` in your shell profile (zsh or bash), so open a new terminal. For a personal Google login |
+
+- The connected proxy masks secrets and logs. It does not block tool calls; the agent's
+  hooks do (`prismor install-hooks --agent <agent> --scope global`).
+- With Prismor's hooks on too, Claude Code and Codex sessions are checked and recorded once,
+  by the hooks. The proxy still masks them, applies your organization's blocks to the whole
+  request, and records what a hook cannot see, such as a tool the provider runs. Grok Build
+  and Antigravity do not say which session a request belongs to, so those show up twice.
+- An agent that already has its own model address, or uses a cloud provider, is left alone.
+  For Claude Code that includes `ANTHROPIC_BASE_URL` in the shell you run `connect` from.
+- The proxy that starts at login keeps your `HTTPS_PROXY`, `SSL_CERT_FILE` and similar
+  settings from the last shell that had them. To clear one, disconnect every agent and
+  connect again.
+- If the proxy is stopped, a connected agent cannot reach its model.
+- Claude Code turns off `/remote-control` and claude.ai connectors. Sessions in the Claude
+  desktop app use the app's own address and go around the proxy.
+- The start at login needs macOS, or Linux with systemd. Elsewhere, run `connect` again
+  after a restart. `--no-service` skips it.
+- An agent cannot run `disconnect` itself where Prismor's hooks block, nor edit the settings
+  above. A person still can: `status --probe` says when a setting no longer names the proxy,
+  and what in the current shell or folder sends sessions around it (an API key, a repo's own
+  address, the Claude desktop app).
+- The connected proxy masks and logs. With `--mode enforce` it also blocks for Claude Code and
+  Codex: prompts, the tool calls the model asks for, and tool results, by the same policy as the
+  hooks. Grok Build and Antigravity stay in observe, since enforce refuses request paths the
+  proxy does not know. `--mode observe` puts an agent back; an agent cannot run that itself
+  where hooks block. With hooks as well, a tool call is decided by both and recorded once.
+- Nothing forces an agent through the proxy. `prismor proxy --lock-network -- <agent>` (macOS)
+  does, for one run.
+- With hooks, a session counts as recorded by them for 30 minutes after a hook last ran in it.
+  Remove the hooks during a session and the proxy starts recording it again after that.
+- Remove the connections (`prismor proxy disconnect all`) before you uninstall Prismor. A
+  running proxy does this itself when the package goes; a stopped one cannot.
+- Antigravity needs zsh or bash. For another shell, export `CLOUD_CODE_URL` yourself.
+- Any other agent: `prismor proxy -- <agent>`, below. Cursor and Kiro use a protocol the
+  proxy cannot read; use hooks for those.
+
 ### Without a base URL: `prismor proxy -- <agent>`
 
 Claude Code turns off `/remote-control` and claude.ai connectors when
@@ -62,7 +123,14 @@ is refused so that the client falls back to HTTPS. Live audio sessions
 (`/v1/realtime`, Gemini Live) have no HTTPS form to fall back to: enforce refuses
 them, observe logs them and lets them through.
 
-The decrypted hosts are the built-in list, plus the Bedrock, Vertex or Foundry
+Hosts that serve only models (Groq, Mistral, DeepSeek, xAI, Together, Fireworks, Cerebras,
+the Hugging Face router) also have model calls on paths of their own, such as Mistral's
+`/v1/agents/completions`. Every `POST` there goes through the proxy, except a file upload
+(`multipart/form-data`). Enforce refuses a path it cannot read.
+
+The built-in list has Anthropic, OpenAI, ChatGPT, Gemini, OpenRouter, Groq, Mistral, DeepSeek,
+xAI, Together, Fireworks, Cerebras, the Hugging Face router and the coding agents' own hosts.
+The decrypted hosts are that list, plus the Bedrock, Vertex or Foundry
 host that Claude Code's own variables name (`CLAUDE_CODE_USE_BEDROCK` with
 `AWS_REGION`, and so on). Add any other model host to `$PRISMOR_HOME/proxy.json`:
 
@@ -72,6 +140,9 @@ host that Claude Code's own variables name (`CLAUDE_CODE_USE_BEDROCK` with
 
 **Every other host** is tunnelled without being decrypted. The address is logged
 in the session and checked against `settings.egress`; a denied host gets a `403`.
+A model host you deny is refused in the same way. Under `default: deny`, the eight providers
+above and Grok Build's host need an entry in `allow`, unless you name them in `warp_hosts`. The agent's own model
+hosts do not.
 
 **Company proxy.** If `HTTPS_PROXY` is already set, connections out go through it,
 with its credentials, and `NO_PROXY` still applies to them. The same is true of
@@ -98,6 +169,14 @@ already listening on loopback, which could itself relay traffic.
 | OpenCode | `prismor proxy -- opencode` | opencode.ai (default model) | prompts screened |
 | Antigravity CLI | `prismor proxy -- agy` | daily-cloudcode-pa.googleapis.com | prompts + tool calls screened (CloudCode envelope unwrapped; agy tools mapped as in the Antigravity hook: `run_command` → shell, `write_file`/`edit_file` (agy 1.5; `write_to_file`/`replace_file_content` in older builds) → file write, `read_file` → file read, `run_workflow` → shell (`python3 …`), `call_mcp_tool` → MCP) |
 | cursor-agent | — | api2.cursor.sh | own protocol, not screened |
+
+Checked 2026-12-31 against a scripted model, not the real providers, in enforce. In each, a
+token in the prompt was masked, an allowed command ran, and a denied one did not run and the
+agent was told: Claude Code 2.1.358, Codex 0.177.1, OpenCode 1.18.16, Goose 1.46.0, Qwen Code
+0.24.4, OpenHands CLI 1.16.0, Grok Build 1.0.92.
+
+If no model call came through by the time the command ends, Prismor says so. The command then
+used a host outside the list, or a client that ignores `HTTPS_PROXY`.
 
 One agent run is one proxy session when the agent sends its own session id
 (`X-Claude-Code-Session-Id`, Codex `session-id`, `x-opencode-session`). Each
@@ -128,6 +207,16 @@ in observe it is forwarded, masked.
 The same run as an animation: [demo.gif](llm-proxy/demo.gif).
 
 ## Pointing an SDK or framework at it
+
+The shortest way changes no code. Start your app with Prismor in front:
+
+```bash
+prismor proxy --mode enforce -- python app.py
+prismor proxy --mode enforce -- node app.mjs     # Node 22.21 or newer
+```
+
+Older Node versions have no way to send `fetch` through a proxy, so there set a base URL. To
+run the proxy as a service of its own, set a base URL too.
 
 Every client below needs only its base URL changed. `$P` is the proxy,
 `http://127.0.0.1:7080`. Copy the suffix exactly, since it differs between
@@ -183,6 +272,14 @@ llama-index-llms-openai 0.9.1, litellm 1.113.1, smolagents 1.26.0, agno 3.3.2,
 ollama 0.6.5. TypeScript: openai 7.72.0, @anthropic-ai/sdk 1.19.0,
 @google/genai 3.9.0, ai 7.1.4, @openai/agents 0.23.2, @langchain/langgraph
 1.7.8, @mastra/core 1.89.0, ollama 0.6.4.
+
+Checked 2026-12-31 under `prismor proxy --mode enforce --` with no change to the app's code, against
+a scripted model: a masked token, an allowed call and a denied call. Python: openai 3.77.0,
+anthropic 2.25.0, google-genai 3.12.0, openai-agents 0.30.0, langgraph 1.3.6, pydantic-ai 2.85.0,
+llama-index-llms-openai 0.9.1, litellm 1.116.0, smolagents 1.26.2, agno 3.3.7, dspy 3.5.1,
+strands-agents 1.72.0, haystack-ai 3.6.0, google-adk 2.17.1, crewai 1.15.56, autogen-agentchat
+0.7.5. Node 24.8: openai 7.83.0, @anthropic-ai/sdk 1.25.0, @google/genai 3.12.0, ai 7.1.23,
+@openai/agents 0.25.0, @langchain/langgraph 1.8.2, @mastra/core 1.91.0.
 
 ## What it screens
 

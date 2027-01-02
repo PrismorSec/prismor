@@ -626,6 +626,29 @@ class TestFetchVulnsBatch:
             assert result[("pkg-b", "npm", "1.0.0")][0]["id"] == "GHSA-two"
             assert result[("pkg-b", "npm", "1.0.0")][0]["severity"] == "medium"
 
+    def test_failed_detail_request_still_reports_the_package(self):
+        from supplychain.scoring import osv_lookup as osv
+
+        batch_response = {"results": [{"vulns": [{"id": "GHSA-one"}]}]}
+        with patch.object(osv, "_post_json", return_value=batch_response), \
+             patch.object(osv, "_get_json", return_value=None):
+            result = osv.fetch_vulns_batch([("pkg-failed", "npm", "1.0.0")])
+
+        assert [v["id"] for v in result[("pkg-failed", "npm", "1.0.0")]] == ["GHSA-one"]
+
+    def test_deps_scan_shows_the_severity_of_every_advisory(self):
+        from prismor.runtime.deps import check_against_osv
+        from supplychain.scoring import osv_lookup as osv
+
+        deps = [{"name": f"pkg-{i}", "ecosystem": "npm", "version": "1.0.7"} for i in range(80)]
+        batch_response = {"results": [{"vulns": [{"id": f"GHSA-{i}"}]} for i in range(80)]}
+        detail = {"summary": "x", "database_specific": {"severity": "CRITICAL"}}
+        with patch.object(osv, "_post_json", return_value=batch_response), \
+             patch.object(osv, "_get_json", return_value=detail):
+            matches = check_against_osv(deps)
+
+        assert [m["severity"] for m in matches] == ["critical"] * 80
+
     def test_uses_cache_to_avoid_requerying(self):
         from supplychain.scoring import osv_lookup as osv
 

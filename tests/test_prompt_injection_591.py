@@ -70,7 +70,7 @@ def test_default_rule_patterns_compile_with_python_re():
         re.compile(pattern, re.IGNORECASE)
 
 
-@pytest.mark.parametrize("name", ["CLAUDE.md", "AGENTS.md"])
+@pytest.mark.parametrize("name", [".claude/CLAUDE.md", "AGENTS.md"])
 @pytest.mark.parametrize("source", ["tool_result", "memory", "prompt"])
 def test_repo_memory_files_do_not_match(engine, name, source):
     text = (ROOT / name).read_text(encoding="utf-8")
