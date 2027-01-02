@@ -125,12 +125,47 @@ These rules inspect command text; they do not resolve Git aliases or read
 their scope. Approval uses the same surface support and fail-closed behavior
 described below.
 
+### Approval before publishing a Rust crate
+
+`cargo-publish` warns on explicit `cargo publish` commands. Set `mode: enforce`
+and `action: step_up` on the rule to require approval. In
+`cargo publish --dry-run && cargo publish`, only the second invocation triggers
+the rule. `cargo package` and help stay quiet.
+
+### Approval before amending a published commit
+
+`git-amend-published` warns on `git commit --amend` when a local
+remote-tracking branch contains `HEAD`. To require approval, set
+`mode: enforce` and `action: step_up` on the rule.
+
+Prismor checks the target repository inside the workspace without fetching.
+Remote-tracking refs reflect the last local update and can be stale. Local-only
+commits, dry runs and help stay quiet. Prismor skips this warning when it
+cannot confirm publication, for example after a branch switch in the same call.
+
 ### Approval before publishing an npm package
 
 `npm-publish` reports explicit publish commands by default. Set `mode: enforce`
 and `action: step_up` on the rule to require approval. `npm pack`, help and
 explicit dry runs stay quiet. In `npm publish --dry-run && npm publish`, the
 second command requires approval. The rule reads options from the command line.
+
+### Approval before uploading with Twine
+
+`twine-upload` reports `twine upload` and `python -m twine upload` by default.
+Set `mode: enforce` and `action: step_up` on this rule to require approval
+before uploading a Python distribution. `twine check` and help stay quiet.
+### Approval before pushing a Docker image
+
+`docker-push` warns on `docker push` and `docker image push`, including pushes
+with an explicit Docker context. Set `mode: enforce` and `action: step_up` on
+the rule to require approval. Pulling, tagging and displaying help stay quiet.
+### Approval before publishing a Ruby gem
+
+`gem-push` warns on explicit `gem push` commands, including pushes to a custom host.
+Set `mode: enforce` and `action: step_up` to require approval. Building a gem or
+showing help stays quiet. In `gem push --help && gem push pkg/example.gem`, only
+the second command triggers the rule.
 
 ### Custom guardrails for MCP tools
 
@@ -291,6 +326,82 @@ capacity or ask the operator to review policy; changing session ids does not
 reset quota. The internal `rate_limit` policy event and `rate.*` conditions are
 populated by the live gate; supplied event metadata cannot manufacture them.
 
+## Session denial breaker
+
+An opt-in circuit breaker pauses a session tree after repeated enforced
+policy denials, preventing an agent from working around controls by trying
+variants or following a prompt injection. It is disabled by default; enable it
+in `.prismor/policy.yaml` or your signed org policy:
+
+```yaml
+version: "1.0"
+settings:
+  denial_breaker:
+    enabled: true
+    consecutive: 3      # trip after 3 enforced denials in a row (default: 3)
+    total: 20           # or 20 enforced denials in the session tree (default: 20)
+    action: step_up     # step_up (ask a human) or block (hard deny)
+```
+
+Only `enabled: true` is required; omitted fields keep their defaults. A signed
+org policy is authoritative over a workspace's `.prismor/policy.yaml`, and a
+project policy cannot disable or loosen a breaker enabled in a user or system
+policy.
+
+### How it counts and trips
+
+- **Scope:** Counters are stored atomically in `$PRISMOR_HOME/prismor.db`
+  (SQLite WAL) keyed by `(canonical workspace, tree_session)` and expire after
+  24 hours of inactivity. No raw commands, paths, URLs, or secrets are stored.
+- **Subagent sharing:** Parent and subagent tool calls share the same
+  `tree_session`, so denials inside spawned subagents count toward the same
+  breaker. Separate sessions stay isolated.
+- **Triggering call:** When the Nth enforced denial trips the breaker, that
+  call keeps its original rule verdict (a hard `block` is never downgraded to
+  `step_up`). Subsequent pre-action tool calls in the session tree receive the
+  `denial-breaker` finding (`category: agent-control`, `mode: enforce`) with
+  the configured `action`.
+- **Streak behavior:** Any allowed pre-action tool call before the breaker
+  trips resets `consecutive` to `0` while preserving `total`.
+
+### What is excluded from counting
+
+- Observe-mode findings (not enforced).
+- Blocks lifted by an active `prismor pause` (rules that still enforce while
+  paused, such as safety-floor and self-protection rules, still count).
+- Rate-limit and MCP repeat/session-tool limit denials (`rate_limit`).
+- `denial-breaker`'s own `step_up`/`block` verdicts (no self-feeding).
+- Non-live or non-tool evaluations: `prismor check` (`PreCheck`), prompts,
+  memory/skill scans, post-tool hooks, transcript replays, and post-approval
+  re-checks (`record=False` / `rate_accounting=False`).
+- Self-edits lifted by an open `prismor unlock` window, benign allowlisted
+  `.claude/settings.json` edits, and calls approved by a human via
+  `prismor approvals approve`.
+- Duplicate hook deliveries for the same tool call (global + project hooks or
+  `PreToolUse` + `PermissionRequest`) are deduplicated so each call counts once.
+
+### How it resets
+
+With `action: block` there is nothing to approve: the session stays stopped
+until you start a new one, or 24 hours pass without another counted denial.
+
+Approving a `denial-breaker` prompt resets both `consecutive` and `total` to
+`0` and clears the tripped state:
+
+- **Inline approval hosts** (Claude Code, Qwen Code, Muse Code, Copilot,
+  Cursor, Antigravity): approving the inline prompt lets the held call run;
+  its matching `PostToolUse` or `PostToolUseFailure` (or Antigravity transcript
+  result) resets the breaker. Unrelated or concurrent post-tool events do not
+  reset it, and denying the prompt leaves the breaker tripped.
+- **Local / subagent approval queue** (Codex, subagents, headless hooks):
+  approving the pending request with `prismor approvals approve <id>` (either
+  hold-open via `PRISMOR_APPROVAL_WAIT` / `PRISMOR_SUBAGENT_APPROVAL_WAIT` or
+  on retry) resets the breaker.
+- **Enterprise approval queue** (SDK adapters / gateway): approving the
+  `step_up` request in the console resets the breaker after the post-approval
+  re-check succeeds. Denial, expiration, timeout, or post-approval revocation
+  leaves the breaker tripped.
+
 ## Allowed models and spend budgets
 
 Two optional settings cap what agents may use and spend. Configure a workspace
@@ -344,6 +455,24 @@ provider-reported cost is used first, then the list price. A model with no
 known price is counted at $5 / $25 per million input/output tokens, so it is
 never free.
 
+To check the cost of a request before the proxy sends it, add this entry
+to `rules` alongside the spend rules above. It is off by default.
+
+```yaml
+- {id: spend-budget-projected, enabled: true, mode: enforce}
+```
+
+The proxy estimates input at four characters per token and prices the full
+output cap (`max_tokens`, `max_completion_tokens`, `max_output_tokens` or
+Gemini's `generationConfig.maxOutputTokens`) for each requested completion. If the estimate exceeds the smallest remaining
+budget, `enforce` refuses the request and `observe` only records a finding.
+An exact fit passes. With this rule enabled, screening finishes before
+forwarding even when the client requests parallel screening.
+
+The estimate reserves no funds. A short reply may cost less, and concurrent
+requests can still overspend. Requests without a positive integer cap use
+the existing checks. Actual usage and stream cutoffs are unchanged.
+
 Where each check runs:
 
 - **LLM proxy.** It checks each request before the request goes to the
@@ -360,6 +489,13 @@ Where each check runs:
   the turn itself. Hooks do not see the model on each call, so the model check
   uses the model that the session's last turn used.
 
+  Only Claude Code turns are recorded as they end. For Codex, Copilot, Gemini,
+  OpenCode and Antigravity, Prismor reads usage from the agent's own files,
+  mainly when you open the dashboard or run `prismor tokens`. Each charge keeps
+  its original time, so an hourly budget never counts one that is read more than
+  60 minutes late. Daily and longer budgets count it once it is read, if their
+  period has not ended. For an hourly cap on these agents, use the LLM proxy.
+
 ```bash
 prismor spend status
 prismor spend status --workspace /path/to/project --agent ci-bot --json
@@ -370,6 +506,11 @@ dashboard Logs page shows spend today and this month, each budget's use, and
 per model the requests, tokens, cost and median latency (proxy calls only).
 An invalid `models` or `spend_budgets` value is dropped. It then reports
 `spend-budget-unavailable` and does not pass calls without a check.
+
+Version 1.96.0 and earlier do not know `period: hourly`. They drop the whole
+`spend_budgets` list, so the other budgets stop working too: enforce mode
+refuses every checked call, and observe mode applies no cap. Upgrade every
+device before you add an hourly budget to an organization policy.
 
 ## Allowed MCP servers
 

@@ -71,6 +71,7 @@ def agent_states(workspace: Path, agent_ids: Optional[List[str]] = None, engine:
     from prismor.runtime import hooks
     from prismor.runtime.agents import resolve_agent_control
     from prismor.runtime.enterprise import identity
+    from prismor.runtime.hook_dispatch import _global_hook_yields
 
     org = getattr(engine, "agent_controls", None)
     enrolled = identity.is_enrolled()
@@ -80,6 +81,8 @@ def agent_states(workspace: Path, agent_ids: Optional[List[str]] = None, engine:
                  if hooks.hook_installed(agent, scope, workspace)}
         if not modes and agent_ids is None:
             continue
+        if "project" in modes and _global_hook_yields(agent, {"cwd": str(workspace)}, None):
+            modes = {"project": modes["project"]}  # the other hooks step aside in this folder
         ctrl = resolve_agent_control(agent, workspace, org)
         blocking_hook = next((s for s, m in modes.items() if m in ("enforce", "mixed")), "")
         base, locked = "watch", None
@@ -377,6 +380,8 @@ def payload(workspace: Path, *, fresh: bool = False) -> Dict[str, Any]:
     managed = not is_policy_editable(workspace)["editable"]
     rows = switches(workspace, PolicyEngine(workspace=workspace))
     found = scan(workspace, fresh=fresh)
+    from prismor.runtime import proxy_connect
     from prismor.runtime.security_skills import status
     return {"workspace": workspace.name, "managed": managed, "agents": rows, "scan": found.progress(),
-            "suggestions": suggest(workspace, rows, found, managed=managed), "skills": status(rows)}
+            "suggestions": suggest(workspace, rows, found, managed=managed), "skills": status(rows),
+            "proxy": proxy_connect.rows()}

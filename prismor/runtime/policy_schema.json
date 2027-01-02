@@ -114,6 +114,32 @@
           },
           "description": "Optional per-identity, per-workspace admissions in an exact rolling 60 seconds. Capacity is requests_per_minute + max_burst. Enforcement follows the rate-limit-exceeded and rate-limit-unavailable rules."
         },
+        "denial_breaker": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "consecutive": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 3
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 20
+            },
+            "action": {
+              "type": "string",
+              "enum": ["step_up", "block"],
+              "default": "step_up"
+            }
+          },
+          "description": "Opt-in session denial circuit breaker. Escalates subsequent calls in the session tree to step_up (or block) after consecutive or cumulative enforced denials until a human approves a call."
+        },
         "default_mode": {
           "type": "string",
           "enum": [

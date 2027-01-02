@@ -3,7 +3,7 @@
 //   https://assets.prismor.dev/feed/immunity-feed.json.sig
 // Clients pull these with `prismor feed update` (prismor/runtime/feed_update.py).
 //
-// This is pipeline/fetch_nvd_intel.py | pipeline/merge_intel.py | pipeline/sign_feed.sh
+// This is scripts/pipeline/fetch_nvd_intel.py | scripts/pipeline/merge_intel.py | scripts/pipeline/sign_feed.sh
 // as one cron run. The keyword list and classification tables are not copied by
 // hand: rules.json is exported from the Python pipeline, and
 // tests/test_feed_publisher_worker.py fails when the two drift apart.

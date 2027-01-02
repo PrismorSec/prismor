@@ -79,18 +79,18 @@ def substitution_cap() -> int:
     return expanded_cap() // 10
 
 
-def _expanded_size(event: Dict[str, Any]) -> int:
-    """Characters the rules would read for this command when that is too many, else 0."""
+def _expanded_size(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Characters the rules would read for this command when that is too many, else {}."""
     command = event.get("command")
     if not isinstance(command, str) or not 1024 < len(command) <= command_cap() or _pathological(command):
-        return 0
+        return {}
     cut = unread_expansion(command)
     if cut and len(command) > _COMMAND_WINDOW:
-        return cut[0]["expanded"]  # refused anyway: do not also match all of it
+        return {"expanded": cut[0]["expanded"], "variables": True}  # refused anyway: do not also match all of it
     from prismor.runtime.policy_engine import _normalize_command
     meta = event.get("metadata")
     size = len(_normalize_command(command, str((meta if isinstance(meta, dict) else {}).get("cwd") or "")))
-    return size if size > expanded_cap() else 0
+    return {"expanded": size} if size > expanded_cap() else {}
 
 
 def field_cap() -> int:
@@ -110,7 +110,7 @@ def bound_event(event: Dict[str, Any]) -> List[Dict[str, Any]]:
     cuts: List[Dict[str, Any]] = []
     shell = event.get("type") == "shell"
     ccap, fcap = command_cap(), field_cap()
-    grown = _expanded_size(event) if shell else 0
+    grown = _expanded_size(event) if shell else {}
 
     def walk(node: Any, path: str, depth: int) -> None:
         if depth > 8:
@@ -124,7 +124,7 @@ def bound_event(event: Dict[str, Any]) -> List[Dict[str, Any]]:
                 if is_cmd and grown:
                     if len(val) > _GROWN_WINDOW:
                         node[key] = _window(val, _GROWN_WINDOW)
-                    cuts.append({"path": here, "size": len(val), "command": True, "expanded": grown})
+                    cuts.append({"path": here, "size": len(val), "command": True, **grown})
                 elif len(val) > cap or (is_cmd and _pathological(val)):
                     node[key] = _window(val, _COMMAND_WINDOW if is_cmd else cap)
                     cuts.append({"path": here, "size": len(val), "command": is_cmd})
@@ -139,7 +139,7 @@ def unread_expansion(command: str) -> List[Dict[str, Any]]:
     """The cut record for variable uses the engine left as written, if any."""
     from prismor.runtime.egress import _expand_command_vars
     full = _expand_command_vars(command)[1]
-    return [{"path": "command", "size": len(command), "command": True, "expanded": full}] if full else []
+    return [{"path": "command", "size": len(command), "command": True, "expanded": full, "variables": True}] if full else []
 
 
 def findings_for(cuts: List[Dict[str, Any]], session_id: str, seq: int) -> List[Dict[str, Any]]:
@@ -153,10 +153,14 @@ def findings_for(cuts: List[Dict[str, Any]], session_id: str, seq: int) -> List[
         out.append({
             "id": f"{session_id}:payload-too-large:{seq}", "ruleId": "payload-too-large",
             "action": "block", "mode": "enforce", "severity": "HIGH", "category": "payload-too-large",
-            "title": (f"Shell command is {size:,} characters and expands to {grown:,} for screening "
-                      f"(limit {expanded_cap():,}, or {substitution_cap():,} added by its variables, less "
-                      "in one unbroken word), too large to check in time. Put the script in a "
-                      "file (Write tool) and run that file, or raise PRISMOR_MAX_EXPANDED_BYTES."
+            "title": ((f"Shell command is {size:,} characters and expands to {grown:,} "
+                       + (f"when its variables are filled in, which may add {substitution_cap():,} at most, "
+                          "or less in one unbroken word."
+                          if any(c.get("variables") for c in cmd) else
+                          f"for screening. The limit is {expanded_cap():,}.")
+                       + " That is too large to check in time. Save each file with the Write tool "
+                         "instead of cat <<EOF, then run a short command. A person can raise "
+                         "PRISMOR_MAX_EXPANDED_BYTES.")
                       if grown else
                       f"Shell command is {size:,} characters with an oversized unbroken word or "
                       f"more than {command_cap():,} characters, so it cannot be screened in full. "

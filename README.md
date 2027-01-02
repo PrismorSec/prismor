@@ -29,7 +29,7 @@ Prismor is highly customizable based on user's own policies. Get inventory of sh
 
 ---
 <p align="center">
-  <img src="assets/readme-demo.gif" width="90%" alt="Prismor demo: pip install prismor, prismor setup, then the dashboard's overview, sessions, extensions and MCP servers views"/>
+  <img src=".github/assets/readme-demo.gif" width="90%" alt="Prismor demo: pip install prismor, prismor setup, then the dashboard's overview, sessions, extensions and MCP servers views"/>
 </p>
 
 ---
@@ -66,7 +66,7 @@ For the Skill, curl, and git-clone alternatives, plus PEP 668 systems and secret
 
 ## Capabilities<a name="capabilities" />
 
-![Prismor Architecture](assets/immunity-highlevel.png)
+![Prismor Architecture](.github/assets/immunity-highlevel.png)
 
 - 🛡️ [Policy engine](docs/policy-engine.md): Checks every tool call against your policy before it runs, each rule in observe or enforce, with session logs and a security audit
 - 🔐 [Secrets & sensitive data](docs/secrets-and-sensitive-data.md): Masks registered secrets printed whole in command output, and stops secrets and personal data leaving through pipes, files, pushes or requests [![Assay: masks registered secrets, whole secrets only](https://img.shields.io/endpoint?url=https://assay.chalkbadger.com/badges/ASSAY-2026-0003.json)](https://assay.chalkbadger.com/assays/ASSAY-2026-0003/)
@@ -87,7 +87,7 @@ These capabilities map to the [OWASP Top 10 for LLM Applications](https://genai.
 
 ## Scenarios and Use Cases<a name="scenarios-and-use-cases" />
 
-Real workflows with the commands and config that make them work — onboarding a team in observe mode, per-user IAM attribution for multi-agent and framework pipelines, shadow AI discovery, step-up approval for high-stakes operations, and generating a signed attestation bundle for a compliance audit. See [USE_CASES.md](USE_CASES.md).
+Real workflows with the commands and config that make them work — onboarding a team in observe mode, per-user IAM attribution for multi-agent and framework pipelines, shadow AI discovery, step-up approval for high-stakes operations, and generating a signed attestation bundle for a compliance audit. See [USE_CASES.md](docs/reference/USE_CASES.md).
 
 ---
 
@@ -101,7 +101,7 @@ Full command map: [docs/cli-reference.md](docs/cli-reference.md).
 
 `prismor setup` asks you to pick one posture instead of configuring six policy axes by hand. Each compiles into `.prismor/policy.yaml` — enforcement, egress, tool access, tag rules, sandbox and data boundary together.
 
-![Prismor governance modes](assets/prismor-modes.png)
+![Prismor governance modes](.github/assets/prismor-modes.png)
 
 | Mode | For | Coverage | Friction |
 |---|---|---|---|
@@ -178,14 +178,14 @@ Three modules from [Capabilities](#capabilities), with setup, output, and result
 
 Regex rules catch known injection shapes. The semantic guard adds an intent-aware layer: a heuristic pre-screen handles clear-cut cases in <1 ms, and uncertain inputs escalate to an LLM judge that owns the verdict either way — it confirms paraphrased attacks the regex only half-saw and clears benign text that tripped an authority-claim signal. Tested across 800+ cases — **+30% recall** with no added false positives, including paraphrased and in-file injections that bypass regex. (Measured outside the repo with the LLM judge; that corpus is not checked in. `python3 scripts/bench_policy.py` reproduces the deterministic layers on the in-repo corpus; see [docs/residual-risk.md](docs/residual-risk.md).)
 
-![Semantic Guard Results](assets/semantic-guard-results.png)
+![Semantic Guard Results](.github/assets/semantic-guard-results.png)
 
 The judge runs on a login you already have — no API key needed. `prismor setup` asks on its **LLM judge** step; scripted:
 
 ```bash
 prismor setup --non-interactive --judge claude   # Claude Code CLI, your Claude login
 prismor setup --non-interactive --judge codex    # Codex CLI, your ChatGPT login
-prismor setup --non-interactive --judge api --judge-model gpt-4o-mini   # any litellm model + key
+prismor setup --non-interactive --judge api --judge-model gpt-6-luna   # any litellm model + key
 ```
 
 ```yaml
@@ -218,7 +218,7 @@ Sessions, findings, threat categories, agent breakdowns, and a live event feed -
 
 <h3>Local dashboard as an agent control plane</h3>
 
-<img src="assets/session-flow.png" width="90%" alt="Prismor dashboard: a session's flow with problems, changes and the tool-call detail panel showing a blocked command"/>
+<img src=".github/assets/session-flow.png" width="90%" alt="Prismor dashboard: a session's subagents drawn as a map, its calls below, and the detail panel showing a blocked command"/>
 
 
 ---
@@ -231,18 +231,18 @@ Need to turn Prismor off, or just stop it from blocking? Uninstall the hooks per
 
 ## Contributing<a name="contributing" />
 
-PRs are welcome. Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you start — it explains the one thing that matters most here: **reuse the mechanisms that already exist, and solve the problem in the fewest lines you can.** Smaller diffs get merged faster.
+PRs are welcome. Read [CONTRIBUTING.md](.github/CONTRIBUTING.md) before you start — it explains the one thing that matters most here: **reuse the mechanisms that already exist, and solve the problem in the fewest lines you can.** Smaller diffs get merged faster.
 
 The short version:
 
 - New detection rules go in `prismor/runtime/default_policy.yaml`, following the schema in `prismor/runtime/policy_schema.json` — detection patterns never go in Python
-- Check [the extension-point table](./CONTRIBUTING.md#before-you-write-code-check-whether-the-seam-already-exists) before adding a new module; most changes are configuration, not code
+- Check [the extension-point table](.github/CONTRIBUTING.md#before-you-write-code-check-whether-the-seam-already-exists) before adding a new module; most changes are configuration, not code
 - Tests live in `tests/` — run `bash scripts/run_security_tests.sh` before opening a PR
 - Open an issue first if you're unsure where something fits
 
-By participating you agree to the [Code of Conduct](./CODE_OF_CONDUCT.md).
+By participating you agree to the [Code of Conduct](.github/CODE_OF_CONDUCT.md).
 
-Found a vulnerability? Report it privately as described in [SECURITY.md](./SECURITY.md), not in a public issue.
+Found a vulnerability? Report it privately as described in [SECURITY.md](.github/SECURITY.md), not in a public issue.
 
 ---
 

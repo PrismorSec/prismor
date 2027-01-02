@@ -47,10 +47,10 @@ prismor/runtime/opencode-plugin/
 *.swp
 *.swo
 .DS_Store
-assets/*
-!assets/readme-demo.gif
-!assets/prismor-modes.png
-!assets/session-flow.png
+.github/assets/*
+!.github/assets/readme-demo.gif
+!.github/assets/prismor-modes.png
+!.github/assets/session-flow.png
 experiments/*
 .agents/*node_modules/
 node_modules/

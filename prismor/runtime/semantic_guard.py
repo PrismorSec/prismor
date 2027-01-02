@@ -546,7 +546,7 @@ def default_model() -> str:
     if os.environ.get("ANTHROPIC_API_KEY"):
         return "claude-haiku-4-5-20251001"
     if os.environ.get("OPENAI_API_KEY"):
-        return "gpt-4o-mini"
+        return "gpt-6-luna"
     if os.environ.get("GEMINI_API_KEY"):
         return "gemini/gemini-flash-latest"  # 2.0/2.5-flash 404 for new keys
     return ""
@@ -602,9 +602,11 @@ def _complete_direct(system: str, user: str, model: str) -> Optional[str]:
         return "".join(b.get("text", "") for b in data.get("content") or [] if b.get("type") == "text")
     if route == "openai" and (key := os.environ.get("OPENAI_API_KEY")):
         # max_completion_tokens, no temperature: what reasoning models accept,
-        # and older chat models take it too.
+        # and older chat models take it too. gpt-6-luna thinks at "medium" unless
+        # told not to, too slow inside a hook; older models reject the field.
+        effort = {"reasoning_effort": "none"} if m.startswith("gpt-6-luna") else {}
         data = _post_json("https://api.openai.com/v1/chat/completions",
-                          {"model": m, "max_completion_tokens": 2048,
+                          {"model": m, "max_completion_tokens": 2048, **effort,
                            "messages": [{"role": "system", "content": system},
                                         {"role": "user", "content": user}]},
                           {"Authorization": f"Bearer {key}"})
