@@ -511,7 +511,7 @@ def hook_mode(agent: str, scope: str, workspace: Path) -> Optional[str]:
     return next(iter(modes), None)
 
 
-def _dispatcher_self_test(executable: str, shim: Path) -> Tuple[str, str]:
+def _dispatcher_self_test(executable: str, shim: Path, agent: str) -> Tuple[str, str]:
     """Probe only our generated shim, with synthetic events and disposable state."""
     try:
         source = shim.read_text(encoding="utf-8")
@@ -537,25 +537,47 @@ def _dispatcher_self_test(executable: str, shim: Path) -> Tuple[str, str]:
                                       encoding="utf-8", errors="replace", timeout=10)
             if imported.returncode:
                 return "fail", "configured interpreter cannot import dispatcher dependencies in the isolated environment"
-            # This exercises the installed dispatcher using a known protocol, not
-            # the client or its policy. No shell command is ever executed.
-            for command, expected in (("pwd", 0), ("rm -rf /", 2)):
-                payload = {"hook_event_name": "PreToolUse", "session_id": "doctor-" + str(expected),
-                           "cwd": scratch, "tool_name": "Bash", "tool_input": {"command": command}}
+            if agent not in ("claude", "codex", "copilot", "qwen", "muse"):
+                return "warn", f"imports verified; {agent} protocol self-test not supported, verdicts not checked"
+            # Match the registered PreToolUse payload and the client's deny
+            # signal. No client is launched and no shell command is executed.
+            nested = agent in ("qwen", "muse") or (agent == "codex" and os.name == "nt")
+            json_verdict = nested or agent == "copilot"
+            for command, blocked in (("pwd", False), ("rm -rf /", True)):
+                payload = {"hook_event_name": "PreToolUse", "session_id": "doctor-" + str(blocked),
+                           "cwd": scratch, "tool_name": {"qwen": "run_shell_command", "muse": "bash"}.get(agent, "Bash"),
+                           "tool_input": {"command": command}}
                 result = subprocess.run(
-                    [executable, "-I", str(shim), "hook-dispatch", "--agent", "claude",
+                    [executable, "-I", str(shim), "hook-dispatch", "--agent", agent,
                      "--workspace", scratch, "--mode", "enforce"],
                     input=json.dumps(payload), cwd=scratch, env=env,
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
                 )
-                denial = "Prismor blocked this action:" in result.stderr and "(rule: destructive-command)" in result.stderr
-                if result.returncode != expected or (expected == 2 and not denial):
-                    return "fail", "dispatcher self-test did not produce the expected allow/block verdict"
+                expected_exit = 2 if blocked and not json_verdict else 0
+                if json_verdict:
+                    try:
+                        output = json.loads(result.stdout) if result.stdout.strip() else {}
+                        verdict = output.get("hookSpecificOutput", {}) if nested else output
+                        valid = isinstance(verdict, dict)
+                        if blocked:
+                            valid = (valid and verdict.get("permissionDecision") == "deny"
+                                     and "(rule: destructive-command)" in str(verdict.get("permissionDecisionReason", ""))
+                                     and (not nested or verdict.get("hookEventName") == "PreToolUse"))
+                        else:
+                            valid = valid and verdict.get("permissionDecision") in (None, "allow")
+                    except (ValueError, AttributeError):
+                        valid = False
+                else:
+                    valid = not result.stdout.strip() and (
+                        not blocked or ("Prismor blocked this action:" in result.stderr
+                                        and "(rule: destructive-command)" in result.stderr))
+                if result.returncode != expected_exit or not valid:
+                    return "fail", f"{agent} dispatcher self-test did not produce the expected allow/block verdict"
         except subprocess.TimeoutExpired:
             return "fail", "dispatcher self-test timed out"
         except OSError:
             return "fail", "configured interpreter could not be started"
-    return "ok", "imports and synthetic Claude-protocol allow/block verified; client invocation and active policy not verified"
+    return "ok", f"imports and synthetic {agent}-protocol allow/block verified; client invocation and active policy not verified"
 
 
 def _agy_snap() -> Optional[str]:
@@ -662,7 +684,7 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
         return found
 
     results: List[Dict[str, Any]] = []
-    probes: Dict[Tuple[str, str], Tuple[str, str]] = {}
+    probes: Dict[Tuple[str, str, str], Tuple[str, str]] = {}
     for scope in scopes:
         for entry in load_registry():
             if entry.kind != "coding-agent" or entry.id not in _SUPPORTED_AGENTS:
@@ -832,9 +854,9 @@ def hook_health(workspace: Path, *, self_test: bool = False, check_client: bool 
                     row.update(state="fail", detail="dispatcher script is missing or unreadable")
                     break
                 if self_test:
-                    key = (executable, str(shim))
+                    key = (executable, str(shim), entry.id)
                     if key not in probes:
-                        probes[key] = _dispatcher_self_test(executable, shim)
+                        probes[key] = _dispatcher_self_test(executable, shim, entry.id)
                     state, detail = probes[key]
                     if row["state"] == "ok" or state == "fail":
                         row.update(state=state, detail=detail)
@@ -1460,6 +1482,10 @@ def _subagent_injection_report(finding: Dict[str, Any], event: Dict[str, Any]) -
             and is_subagent_report(event))
 
 
+def _is_injection_gate(finding: Dict[str, Any]) -> bool:
+    return finding.get("ruleId") == "injection-gating"
+
+
 def should_block(
     findings: List[Dict[str, Any]],
     event: Dict[str, Any],
@@ -1490,6 +1516,9 @@ def should_block(
             if event.get("type") == "file_read" and not _read_may_block(finding):
                 continue
             eligible.append(finding)
+    # A person can lift the injection gate for the session, and that yes lifts
+    # the whole call. Any other finding with the same verdict must govern instead.
+    eligible.sort(key=_is_injection_gate)
     return strongest(eligible)
 
 
@@ -1534,7 +1563,9 @@ def legacy_should_block(
         return None
     if not _is_pre_action(str(event.get("agent_event", ""))):
         return None
-    for finding in findings:
+    # The injection gate goes last here too (see should_block): this takes the
+    # first match, and approving the gate would lift whatever came after it.
+    for finding in sorted(findings, key=_is_injection_gate):
         if (finding.get("contextInert") or _own_prompt_injection(finding, event)
                 or _subagent_injection_report(finding, event)):
             continue

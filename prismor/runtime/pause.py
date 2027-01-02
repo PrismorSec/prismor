@@ -151,6 +151,10 @@ def _mac(record: Dict[str, Any], key: bytes) -> str:
     return hmac.new(key, blob, hashlib.sha256).hexdigest()
 
 
+# Far enough for anyone, and still a date every platform can print.
+_MAX_DURATION_SECONDS = 36_500 * 86400
+
+
 def parse_duration(text: str) -> int:
     """Parse a human duration into seconds: ``30m`` / ``2h`` / ``90s`` / ``1d``.
     A bare number is read as minutes. Raises ``ValueError`` on anything else."""
@@ -161,8 +165,8 @@ def parse_duration(text: str) -> int:
     unit = units.get(s[-1])
     # float() raises ValueError on garbage like "abcm"; a bare number is minutes
     seconds = float(s[:-1]) * unit if unit else float(s) * 60
-    if not 1 <= seconds < float("inf"):
-        raise ValueError("duration must be at least one second")
+    if not 1 <= seconds <= _MAX_DURATION_SECONDS:
+        raise ValueError("duration must be between one second and 100 years")
     return int(seconds)
 
 
@@ -428,6 +432,8 @@ def _local_state() -> Optional[Dict[str, Any]]:
             if _now() >= float(until):
                 clear_paused()
                 return None
+            if float(until) > _now() + _MAX_DURATION_SECONDS:
+                rec["until"] = None  # saved before the limit existed; no such date, so no end time
         except (TypeError, ValueError):
             pass
     return rec

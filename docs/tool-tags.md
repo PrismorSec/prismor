@@ -142,6 +142,40 @@ and other matching tag rules and attack rules still apply. `--off` and `--observ
 are not supported for tag rules. Organization-managed workspaces still require an
 admin exemption. Legacy `tool-category-crossover` rules keep their existing behavior.
 
+### Approve a job of many calls
+
+A blocking rule stops every later matching call in the session, not only the
+first: otherwise a retry would be the way around it. An approval covers one exact
+call. For a job of many similar calls, such as adding events to a calendar, the
+block message offers a wider one, given in your own terminal with the Prismor
+password:
+
+```bash
+prismor approvals approve <id> --same-tool --for 30m      # at most 2h
+```
+
+It also lets the agent's other calls to that tool run, as long as they belong to
+the same job:
+
+- same session, agent, subagent, MCP tool and rule;
+- the same arguments, none added or left out, and the same value for every
+  recipient, id, address, link, one-word value and on/off switch. Sentences,
+  dates and small numbers may differ;
+- no text copied from untrusted content, and nothing else Prismor reports on the
+  call. Every other rule still applies.
+
+It ends as soon as anything else reaches the agent: a page, a file, a command,
+another tool or a subagent's report, even between the block and your approval. Your own messages and the
+agent's to-do list do not end it. (The one call you approved can still repeat until
+the time is up, as with `--for`.) While it is open, **the text of those calls is
+not limited**, so approve it only when the place they go to is yours.
+
+It is offered only for MCP tools, and not for tools that read pages themselves,
+delete, run code or queries, or pay, nor for a rule that names `private_data` or
+`data.secret`. If the session has read a secret, the password prompt says so. Shell commands and web requests need an approval each. It does
+not exist in org-managed folders or on a system install, where the org or the
+administrator decides.
+
 ### `with` vs `then`, concretely
 
 Session: `send_email` (critical) → `read_email` (untrusted) → `send_email`.

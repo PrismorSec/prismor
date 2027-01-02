@@ -281,7 +281,11 @@ def sync(client: Client, principal_id: str, workspace: Path, *, since: str,
 
 
 def default_since(hours: float) -> str:
-    return (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        start = datetime.now(timezone.utc) - timedelta(hours=hours)
+    except OverflowError:
+        raise ValueError(f"--since-hours {hours:g} is too long") from None
+    return start.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def cmd_sync(principal_id: str, workspace: Optional[str], since_hours: float, base: str) -> int:
