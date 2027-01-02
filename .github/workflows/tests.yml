@@ -29,14 +29,14 @@ jobs:
         run: python -m pytest -q -n auto --testscope-record tests
       - name: Save map
         if: github.event_name == 'push' && always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .testscope/map.json
           key: testscope-${{ github.sha }}
 
       - name: Restore newest map from main
         if: github.event_name == 'pull_request'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .testscope/map.json
           key: testscope-none
