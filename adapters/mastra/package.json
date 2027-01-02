@@ -22,7 +22,7 @@
     }
   },
   "devDependencies": {
-    "@types/node": "^20.0.0",
+    "@types/node": "^26.6.12",
     "typescript": "^5.0.0"
   },
   "keywords": [
