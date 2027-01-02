@@ -7,12 +7,9 @@
 - **Framework examples use `gpt-6-luna`.** Agno, AG2, LlamaIndex and smolagents need reasoning turned off for tool calls, and their examples now show how.
 
 ### Fixed
-<<<<<<< HEAD
-- **A web check followed by a script is no longer blocked as a download that runs.** `curl -o /dev/null …` before any script with a full path was refused, because the rule let the saved name shrink to `/`. The same happened when `curl -o page.html …` came before `python3 -c "import …"`. Such a save is now let through when nothing in the command can run the page. Archives, scripts and anything Prismor cannot follow are still blocked.
 - **An agent can look at Prismor's settings again.** `prismor unlock --status`, `prismor allow --list` and `prismor cloak hosts NAME 2>&1` only show something, but were refused as changes. With any other word after them they still are.
-=======
+- **A web check followed by a script is no longer blocked as a download that runs.** `curl -o /dev/null …` before any script with a full path was refused, because the rule let the saved name shrink to `/`. The same happened when `curl -o page.html …` came before `python3 -c "import …"`. Such a save is now let through when nothing in the command can run the page. Archives, scripts and anything Prismor cannot follow are still blocked.
 - **The dashboard shows the words that set a rule off.** The "Matched" row was filled in only for old records, so a blocked or flagged call showed the start of the command instead. When the words are not in the recorded text, the panel now says so. It also has one-click links to ask ChatGPT, Claude, Perplexity, Grok, Google AI Mode or Copilot why. A link sends the rule and the matched words, not the whole command; "Copy prompt" includes the command.
->>>>>>> origin/main
 - **A policy file with the wrong shape no longer blocks every tool call.** `rules: 5` and similar made the engine crash and saved the broken file as the last good copy. It is now reported like any other invalid policy, and dashboard and egress saves refuse it. A rule with `event_types`, `fields` or `patterns` written as a single string used to load; the whole file is now reported, so run `prismor policy validate` after upgrading.
 - **`prismor sweep` now finds passwords in connection addresses** (Postgres, MySQL, MongoDB, Redis and any other `scheme://user:password@host`), with and without gitleaks. They are listed as possible secrets, and `--redact --include-weak` masks only the password. Example passwords, references such as `${DB_PASSWORD}` and local hosts are not listed.
 - **`prismor sweep` no longer calls keys in config files "intentional".** It says they were found and left unchanged, shows the type, file and line of each, and says what to do. It still never edits those files.
@@ -33,14 +30,8 @@
 - An instruction file that changed outside a git repository is no longer reported as "git is unavailable", and the
   same unchanged finding is stored once instead of in every session.
 
-<<<<<<< HEAD
-### Fixed
-- **A web check followed by a script is no longer blocked as a download that runs.** `curl -o /dev/null …` before any script with a full path was refused, because the rule let the saved name shrink to `/`. The same happened when `curl -o page.html …` came before `python3 -c "import …"`. Such a save is now let through when nothing in the command can run the page. Archives, scripts and anything Prismor cannot follow are still blocked.
-- **An agent can look at Prismor's settings again.** `prismor unlock --status`, `prismor allow --list` and `prismor cloak hosts NAME 2>&1` only show something, but were refused as changes. With any other word after them they still are.
-=======
 ### Security
 - **An agent can no longer accept a learned rule by itself.** `prismor learn --apply` changes policy, and the self-edit rule did not cover it.
->>>>>>> origin/main
 
 ## [1.97.1] — 2026-12-31
 
@@ -54,11 +45,8 @@
 - **A session's summary cards open in a dialog.** Problems, Changes, Context, Used and Extensions no longer open in a short strip above the session. In Problems, each blocked or failed call is one row with the reason in plain words, and "Show in session" takes you to it.
 
 ### Fixed
-<<<<<<< HEAD
-=======
 - **`prismor trail verify` reports a call whose record was never written.** A record got its number only when it was written, so one that failed left no gap and `verify` said ok, although the docs promised a gap. Each call is now noted before it is judged, and `verify` lists the ones with no record. Calls from before this version are not covered.
 - **The docs say which hooks can redact output.** They said none can. Claude Code, OpenCode and Hermes hooks do, except for Claude Code's file tools.
->>>>>>> 4a7cbad7d2c72d626ccf8931ea50bdb1fc3702ad
 - **`prismor deps` checks the versions in `Cargo.lock`, `poetry.lock` and `uv.lock`.** It read them only when no manifest was next to them, so a project with `time = "0.1"` in `Cargo.toml` passed whatever version was locked. Transitive packages are checked too, so a scan may now report more. The project's own packages and path or git ones are left out of the lookup.
 - **`prismor deps` checks every version in npm, Yarn, pnpm and Bun lockfiles.** Next to a `package.json` it used only the top-level versions in `package-lock.json`, so a Yarn or pnpm project with a vulnerable `lodash` locked passed, and transitive packages were checked for malware only. A scan may now report more.
 - **The scheduled inventory scan sends its results to your sinks.** `system-sync` wrote `last.ndjson` and sent nothing to the sinks in `inventory.yaml`; only a manual `discover inventory --sink` did. On macOS and Linux a sink that fails is now named in the job's log. A scan that hits the 10-minute limit now waits for the next interval instead of starting again a minute later.
