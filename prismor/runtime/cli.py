@@ -177,6 +177,12 @@ def _cursor_deny_text(user_message: str, agent_message: str) -> str:
         return f"{user_message}\n\n{agent_message}\n"
     return user_message + "\n"
 
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or greater")
+    return number
+
 
 def _spool_status_line(pending: int, failures: int, verified: Dict[str, Any]) -> str:
     """What `enroll-status` says about spooled telemetry. Events sit in the
@@ -4286,7 +4292,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--pubkey", help="Pin verification to this base64 raw Ed25519 public key")
     trail_verify.add_argument("--json", action="store_true", help="Machine-readable report")
     trail_show = trail_sub.add_parser("show", help="Render recent trail records")
-    trail_show.add_argument("--last", type=int, default=20, help="Number of records (default 20)")
+    trail_show.add_argument("--last", type=_positive_int, default=20, help="Number of records (default 20)")
     trail_checkpoint = trail_sub.add_parser(
         "checkpoint", help="Emit a signed chain-head checkpoint for external anchoring")
     trail_checkpoint.add_argument("--out", help="Write the checkpoint JSON to FILE (default stdout)")
@@ -4787,7 +4793,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     egress_report_p = egress_sub.add_parser(
         "report", help="Destinations recorded sessions contacted + current verdicts")
-    egress_report_p.add_argument("--last", type=int, default=20,
+    egress_report_p.add_argument("--last", type=_positive_int, default=20,
                                  help="How many recent sessions to scan (default 20)")
     egress_report_p.add_argument("--fail-on-block", action="store_true",
                                  help="Exit 1 if any recorded destination would be blocked")
@@ -4845,7 +4851,7 @@ def build_parser() -> argparse.ArgumentParser:
     tags_sub = tags_parser.add_subparsers(dest="tags_command")
 
     tags_list_p = tags_sub.add_parser("list", help="Tools seen in sessions + resolved tags + tier")
-    tags_list_p.add_argument("--last", type=int, default=50, help="How many recent sessions to scan")
+    tags_list_p.add_argument("--last", type=_positive_int, default=50, help="How many recent sessions to scan")
     tags_list_p.add_argument("--workspace", help="Workspace path")
 
     tags_set_p = tags_sub.add_parser("set", help="Tag a tool (writes .prismor/policy.yaml)")
@@ -4881,7 +4887,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     tags_test_p = tags_sub.add_parser("test", help="Dry-run tag rules against recorded session logs")
     tags_test_p.add_argument("--session", help="Replay one specific session id")
-    tags_test_p.add_argument("--last", type=int, default=5, help="Replay the N most recent sessions (default 5)")
+    tags_test_p.add_argument("--last", type=_positive_int, default=5, help="Replay the N most recent sessions (default 5)")
     tags_test_p.add_argument("--rule", action="append", default=[],
                              help="Extra candidate rule expression (repeatable, what-if)")
     tags_test_p.add_argument("--fail-on-hit", action="store_true", help="Exit 1 if any rule would fire")
