@@ -40,14 +40,13 @@ agent = Agent(
     role="ops",
     goal="...",
     tools=tools,
-    llm="gpt-4o-mini",
+    llm="gpt-6-luna",
 )
 ```
 
 > **Pass `mode="enforce"` to block.** The default is `mode="observe"`: every call is checked and logged, but nothing is refused, and the guard prints one `OBSERVE mode` warning the first time it lets through a call enforce would have blocked.
 
-`guard_tools` wraps the tool's implementation callable in-place — it tries
-`tool.func`, then `tool._run`, then `tool.run` (first found). The tool object
+`guard_tools` wraps the tool's implementation callable in-place — it wraps whichever of `tool.func`, `tool._run` and `tool.run` the tool has, and checks each call once. The tool object
 is returned unchanged so CrewAI's introspection and schema generation are
 unaffected.
 
@@ -67,7 +66,7 @@ from prismor.crewai import guard_tools, use_subject
 
 tools = guard_tools([run_shell, search], mode="enforce")   # once, at startup — no bound subject
 
-agent = Agent(role="ops", tools=tools, llm="gpt-4o-mini", ...)
+agent = Agent(role="ops", tools=tools, llm="gpt-6-luna", ...)
 crew = Crew(agents=[agent], tasks=[...])
 
 # per-request handler
@@ -80,16 +79,17 @@ Per-user IAM example (`.prismor/iam.yaml`):
 ```yaml
 agents:
   user:bob:
-    deny_tools: [Bash]
+    allowed_tools: ["*"]
+    deny_tools: ["Shell runner"]
     deny_network: true
     allowed_paths: ["**"]
   team:analysts:
+    allowed_tools: ["*"]
     allowed_paths: ["/data/**"]
     deny_network: false
 ```
 
-Use `"user=alice;team=analysts"` as the subject string to match both
-`user:alice` and `team:analysts` profiles simultaneously.
+Use `"user=alice;team=analysts"` as the subject string to carry both. `user:alice`'s profile applies if there is one, otherwise `team:analysts`.
 
 ## Tool shapes supported
 
@@ -125,7 +125,7 @@ guard_tools([ShellTool()])   # wraps tool._run
 By default a blocked call returns a denial string to the crew:
 
 ```
-⛔ Prismor blocked this tool call: [HIGH] destructive-command matched
+⛔ Prismor blocked this tool call: [CRITICAL] Blocks rm -rf /, world-writable chmod/chown -R, mkfs, dd to disk, shutdown, reboot
 ```
 
 CrewAI surfaces this as the tool's output, and the agent typically reports the
@@ -148,10 +148,10 @@ or write files rather than running shell commands.
 | Symbol | Purpose |
 |---|---|
 | `guard_tools(tools, **kwargs)` | Guard a list of CrewAI tools in one call |
+| `guard_crew(crew, **kwargs)` | Guard every agent in a crew, including delegation and task-level tools |
 | `prismor_guard_tool(tool, **kwargs)` | Guard a single tool |
 | `use_subject(value)` | Per-request subject contextmanager |
 | `PrismorBlocked` | Raised on enforce-mode block (when `raise_on_block=True`) |
 
-All functions accept: `subject`, `workspace`, `agent`, `mode`, `session_id`,
-`event_type`, `raise_on_block`. See [`adapters/crewai/`](../adapters/crewai/)
+All functions accept: `subject`, `workspace`, `agent`, `name`, `mode`, `session_id`, `event_type`, `raise_on_block`, `approvals`. See [`adapters/crewai/`](../adapters/crewai/)
 for full signatures.

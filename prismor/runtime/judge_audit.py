@@ -124,7 +124,7 @@ def judge_text(raw: Dict[str, Any], workspace: Optional[Path]) -> str:
     and data-boundary values (redact_text), then the sink scrubber (secret
     patterns, URL passwords, key=value credentials; fails closed).
     """
-    from prismor.runtime.redaction import redact_text
+    from prismor.runtime.redaction import mask_pii, redact_text
     from prismor.runtime.sinks import _scrub_for_sink
 
     tool, payload = _tool_and_input(raw)
@@ -133,7 +133,7 @@ def judge_text(raw: Dict[str, Any], workspace: Optional[Path]) -> str:
     # prior approval as social engineering (measured: 0.35 on a bare `ls -la`).
     text = f"AI coding agent tool call\ntool: {tool}\ninput: {body}"
     text, _ = redact_text(text, workspace=workspace)
-    return _scrub_for_sink(text)[:_TEXT_CAP]
+    return _scrub_for_sink(mask_pii(text, workspace))[:_TEXT_CAP]
 
 
 def build_guard(cfg: Dict[str, Any]):

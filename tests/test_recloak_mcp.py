@@ -13,6 +13,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 _HOOK = Path(__file__).resolve().parent.parent / "prismor/runtime/cloaking/hooks/recloak-mcp.sh"
 
 _SECRETS = {
@@ -58,3 +60,29 @@ def test_large_response_is_fast(tmp_path):
     t = time.time()
     got = _run(tmp_path, big)
     assert got.endswith(" @@SECRET:A_KEY@@") and time.time() - t < 15
+
+
+_GOOGLE = ["AIza" + "Sy" + "aB3" * 11, "1//" + "0g" + "aB3" * 30]
+
+
+@pytest.mark.parametrize("key", _GOOGLE)
+def test_key_shape_inside_a_base64_blob_is_left_alone(tmp_path, key):
+    blob = "aB3+" * 100 + key + "/9Zz" * 100
+    assert _run(tmp_path, f"img {blob}") == ""
+    assert not list((tmp_path / "secrets dir").glob("auto_*"))
+
+
+@pytest.mark.parametrize("key", _GOOGLE)
+@pytest.mark.parametrize("before", ["", "key=", '{"k":"', "\n", "https://x.example/v1/maps/", "aB3+" * 100 + "== "])
+def test_real_google_key_is_still_masked(tmp_path, key, before):
+    got = _run(tmp_path, f"{before}{key} end")
+    assert key not in got and "@@SECRET:auto_" in got
+
+
+def test_unvaulted_pattern_is_vaulted_and_scrubbed(tmp_path):
+    # A key the vault never saw (the MCP server read it from its own store).
+    tok = "ghp_" + "A1b2" * 9
+    got = _run(tmp_path, f"token={tok}")
+    assert tok not in got and got.startswith("token=@@SECRET:auto_")
+    names = [p.name for p in (tmp_path / "secrets dir").iterdir()]
+    assert any(n.startswith("auto_") for n in names)

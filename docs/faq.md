@@ -35,23 +35,29 @@ thing with a timeline.
 Use `prismor allow` with the rule's id. Start with the narrowest option.
 
 ```bash
-prismor allow secret-exfiltration --pattern 'curl -F f=@.env'   # just this one case
-prismor allow secret-exfiltration --observe                     # keep the rule, stop it blocking
-prismor allow secret-exfiltration --off --yes                   # turn the rule off in this project
+prismor allow network-exfil-tool --pattern 'curl -d @report.json https://api.example.com/ingest'   # just this command
+prismor allow network-exfil-tool --call 3fa91c                  # the exact command in that block message
+prismor allow network-exfil-tool --observe                      # keep the rule, stop it blocking
+prismor allow network-exfil-tool --off --yes                    # turn the rule off in this project
 ```
+
+`--pattern` matches the whole command, not a part of it. A safety-floor rule
+such as `secret-exfiltration` only accepts `--pattern`, and needs `--yes`.
+`--off` is always refused for it, and `--observe` is refused unless you chose the
+blocking rules yourself in setup.
 
 With no `--pattern`, `allow` uses the text of the most recent block for that
 rule. Add `--expires 30m` to make an exception that runs out on its own.
 
 ```bash
 prismor allow --list                              # exceptions you have added
-prismor allow --undo allow-secret-exfiltration    # remove one
+prismor allow --undo allow-network-exfil-tool    # remove one
 ```
 
 Some things cannot be allowed this way:
 
-- **Self-protection rules** always block. They stop the agent from editing
-  Prismor itself.
+- **Self-protection rules** cannot be turned off by policy. They stop the agent
+  from editing Prismor itself.
 - **Safety floor rules** can be narrowed, but not turned off.
 - **Org-managed projects** follow your organization's signed policy. Ask an
   admin instead: `prismor exempt request --reason "why you need it"`.
@@ -69,17 +75,23 @@ More: [Making exceptions](cli-reference.md#making-exceptions) and
 ## How do I turn Prismor off for a while?
 
 Pause it. Pausing stops blocking but keeps checking and recording, so your
-history has no gaps.
+history has no gaps. The floor (destructive commands, secret exfiltration,
+reverse shells, Prismor self-protection) keeps blocking. `prismor pause --hard`
+lifts the floor too and lets agents edit Prismor itself; it needs your unlock
+password.
 
 ```bash
-prismor pause                                     # stop blocking for 24 hours
+prismor pause                                     # stop blocking for 24 hours (floor rules stay on)
 prismor pause --for 2h --reason "release hotfix"  # pick the length
-prismor pause-hard                                # stop blocking until you resume
+prismor pause --hard                              # also lift floor rules and allow self-edit (needs unlock password)
+prismor pause --indefinite                        # stop blocking until you resume (floor rules stay on)
 prismor resume                                    # start blocking again
 ```
 
 `pause` turns itself off after 24 hours (or the `--for` time), even if you
-forget. `prismor status` shows `Paused: yes` while a pause is on.
+forget. `prismor status` shows `Paused: yes` while a pause is on. To set the unlock password for `pause --hard`, run `prismor unlock
+--set-password`. If you forgot it, run `prismor unlock --reset-password`, which
+asks for this computer's password.
 
 To stop Prismor watching one agent completely, remove that agent's hooks:
 
@@ -93,15 +105,16 @@ pause cannot be lifted with `prismor resume`. See
 
 ## How do I uninstall Prismor?
 
-First remove the hooks from every agent, so nothing calls Prismor any more:
+First remove the hooks from every agent at every scope where you installed
+them, so nothing calls Prismor any more:
 
 ```bash
-prismor uninstall-hooks --agent all
+prismor uninstall-hooks --scope global --agent all
+prismor cloak uninstall --scope global --agent all
+# Inside any repo that also has project-level hooks:
+prismor uninstall-hooks --scope project --agent all
+prismor cloak uninstall --scope project --agent all
 ```
-
-If you installed at user level rather than per project, add the same scope you
-used, for example `--scope user`. For Claude Code this also removes the
-secret-cloaking hooks.
 
 If you turned on the MCP mirror or the MCP gateway, undo those too:
 
@@ -110,12 +123,34 @@ prismor mirror off
 prismor mcp-gateway uninstall
 ```
 
-Then remove the package. For a pip install, that is the standard pip command
-(the Prismor docs do not describe this step, so this is general pip usage):
+Delete `~/.prismor` only after no agent config calls it. Hooks run
+`~/.prismor/hook-dispatch.py`, and when that file is gone Python exits with
+code 2, which Claude Code reads as "block": every prompt is refused with
+`can't open file ... hook-dispatch.py`. The usual cause is a repo with project
+hooks that was missed. To recover, run
+`prismor uninstall-hooks --scope project --agent all` in that repo, or, if the
+package is already gone, delete the entries that mention `hook-dispatch.py`
+from its agent config (`.claude/settings.json` for Claude Code).
+
+Removing only the package leaves the hooks behind. In observe mode they report
+that the call was not screened and let it run. An `enforce` install for Claude
+Code sets `"onFailure": "block"`, so Claude refuses every tool call until you
+remove the hooks.
+
+To also remove org enrollment, local state, and the CLI package:
 
 ```bash
-pip uninstall prismor
+prismor logout
+rm -rf ~/.prismor .prismor .prismor-warden
+pipx uninstall prismor     # or: pip uninstall prismor / uv tool uninstall prismor
 ```
+
+For a **machine-wide / admin (system) install**, run as root or an elevated
+Administrator — see [System install — Remove](system-install.md#remove)
+(`sudo prismor uninstall-hooks --scope system --agent all`, then remove
+`/Library/Application Support/Prismor` + `/opt/prismor` on macOS,
+`/etc/prismor` + `/opt/prismor` on Linux, or `C:\Program Files\Prismor` +
+`C:\ProgramData\Prismor` on Windows).
 
 Uninstalling does not delete your recorded history or settings. See
 [How do I delete my data?](#how-do-i-delete-my-data).
@@ -130,26 +165,38 @@ A few things do make network requests:
 
 - **Update check.** Prismor asks PyPI for the latest version at most once a
   day. Set `PRISMOR_NO_UPDATE_CHECK=1` to stop it.
-- **Dashboard assets.** Your browser loads a chart library from a CDN and
-  fonts from Google Fonts. Your data is not sent with them.
+- **Site icons in the dashboard.** Your browser loads the favicon of each site an
+  agent read, from that site. Session data is not sent, but those sites see the
+  request. All other icons ship with Prismor.
 - **Cost prices.** To estimate token cost, Prismor downloads a public price
   list at most every 12 hours. Set `PRISMOR_PRICING_OFFLINE=1` to never fetch.
+- **Advisory feed, only when you ask.** The feed that shipped with your
+  version is used. `prismor feed update` downloads a newer signed one, checks
+  its signature, and keeps it in `~/.prismor/cache/feed/`. Nothing downloads
+  by itself and nothing about you is sent. `prismor feed` shows the date and
+  source.
 - **The AI judge, if you set one up.** If you choose a model to double-check
   uncertain cases (your Claude or Codex login, an API key, or the Prismor
   hosted judge), the text being judged is sent to that model. Choose
   "heuristics only" in `prismor setup` to keep it local. See
   [Semantic Guard](semantic-guard.md).
-- **Dependency checks.** `prismor deps` looks up package versions on OSV.dev.
-  `prismor deps --offline` skips that.
+- **Dependency checks.** The install check and `prismor deps` look up package
+  versions in Prismor's cache of OSV (`assets.prismor.dev`), and ask OSV.dev
+  directly if it does not answer. Prismor counts each package's name, version
+  and result there. See [Supply chain](supply-chain.md). `prismor deps
+  --offline` skips the lookup.
 - **Sinks you configure.** If you add a telemetry sink (a SIEM, a log
   collector), findings are sent there. See [Telemetry sinks](telemetry-sinks.md).
 
 If you connect to an organization (`prismor enroll` or `prismor login`),
-**org-managed** projects send redacted telemetry to the control plane: rule
-ids, severity, verdicts, agent names and short hashes. By default it never
-sends commands, command output, file paths, URLs, file contents, prompts or
-responses. Personal projects send nothing. An admin can turn on fuller capture
-for an organization; if they do, `prismor enroll-status` shows `capture: FULL`.
+**org-managed** projects send telemetry to the control plane: rule ids, severity,
+verdicts, agent names and short hashes. New organizations start with full capture
+on, which also sends commands, command output, file paths, URLs, file contents,
+prompts and responses, with secrets stripped. An admin can turn it off, and then
+none of that is sent, except for an MCP server set to `logPayloads: true`.
+`prismor enroll-status` shows `capture: FULL` while it is on. Personal projects
+send nothing. If one session works in both kinds of project, the control plane
+is told that part of it stayed on your machine, and nothing about that part.
 Details: [Connecting to the platform](connecting-to-the-platform.md#3-redacted-telemetry-what-leaves-the-box)
 and [Telemetry receipts](telemetry-receipts.md).
 
@@ -163,8 +210,25 @@ Local protection stays on after logout.
 
 ## How do I delete my data?
 
-There is no single "delete my data" command that we could find. Prismor's data
-is ordinary files, so you delete them by hand. The default locations are:
+For old session history there is a command. You run it yourself, in a terminal,
+with your Prismor password. An agent can run the first two commands, not the last two:
+
+```bash
+prismor storage                            # what takes the space
+prismor storage --older-than 90d           # what that age would remove; changes nothing
+prismor storage remove --older-than 90d    # remove it
+prismor storage compact                    # give the freed space back to the disk
+```
+
+It removes whole sessions: their log files, and their steps, findings, timings
+and session entry in the database. It
+keeps the signed audit trail, spend history, secrets, policy, approvals, trust
+baselines, files it does not know, and sessions still waiting to be uploaded.
+`compact` locks the database while it runs and needs free disk space of about
+twice the data that stays, so close your agents first.
+
+Everything else is ordinary files, so you delete them by hand. The default
+locations are:
 
 | What | Where |
 |---|---|
@@ -221,7 +285,7 @@ To clean up secrets that already leaked into AI tool files on disk:
 prismor sweep --redact
 ```
 
-Cloak does not work on native Windows yet; use WSL or Git Bash. More:
+On Windows, the cloak hooks need Git Bash (Claude Code's default hook shell) or WSL. More:
 [Sweep and Cloak](sweep-and-cloak.md).
 
 ## The dashboard is slow or shows "–"
@@ -254,14 +318,14 @@ We could not find any other documented tuning for dashboard speed.
 Check this machine:
 
 ```bash
-prismor status       # this project: hooks, mode, latest session
+prismor status       # this project: hooks, pause, policy
 prismor surfaces     # every agent, and what (if anything) is watching it
 prismor discover agents   # agents on this machine that Prismor does not cover
 ```
 
-Hooks can be installed for Claude Code, Codex, Cursor, Windsurf, Copilot,
-Gemini CLI, OpenClaw, Hermes, Grok, Kiro, Crush, OpenHands, Qwen Code, Continue,
-Goose, OpenCode and Antigravity. Add one with:
+Hooks can be installed for Claude Code, Codex, Grok Build (Cursor), Windsurf, Copilot,
+Gemini CLI, OpenClaw, Hermes, Grok Build CLI, Kiro, Crush, OpenHands, Qwen Code, Continue,
+Goose, OpenCode, Antigravity and Muse Code. Add one with:
 
 ```bash
 prismor install-hooks --agent cursor
@@ -269,8 +333,9 @@ prismor install-hooks --agent cursor
 
 Things that can leave an agent unwatched:
 
-- **Codex hooks not trusted yet.** Open `codex` once in the project and accept
-  the hook-trust prompt. `prismor status` and `prismor doctor` warn about this.
+- **Codex hooks not trusted.** The install records trust for you. If
+  `prismor status` or `prismor doctor` still says the hooks are untrusted, open
+  `codex` once in the project and accept the hook-trust prompt.
 - **Activity from before you installed.** Hooks only see new sessions.
 - **An agent with no hook support.** The [MCP mirror](mcp-gateway.md) or the
   [LLM proxy](llm-proxy.md) can cover some of these. See
@@ -293,7 +358,32 @@ To see what a stricter setup would block before turning it on:
 prismor mode apply dev-safe --observe
 ```
 
-Prismor's self-protection rules block in every mode. See [Modes](modes.md).
+Prismor's self-protection rules block on an enforce install and on any enrolled
+machine, whatever mode you apply. An observe install on a machine that is not
+enrolled only reports them. See [Modes](modes.md).
+
+## Still getting blocked in observe mode?
+
+An observe install on a machine that is not enrolled blocks nothing. On an enrolled machine, or with hooks installed by `--mode enforce`, the safety floor, the self-protection rules and rules set to `enforce` still block. If actions are still being stopped after you switched to observe, work through these in order:
+
+1. **Check the mode applies to this project and agent.** Mode lives in the project's `.prismor/policy.yaml` and `.prismor/agents.yaml`, not in the installed binary, so reinstalling Prismor does not reset it. A mode set for one agent does not cover the others. Set it where the block happens:
+
+   ```bash
+   prismor mode apply dev-safe --observe      # this project
+   prismor agents set <name> --mode observe  # one agent
+   ```
+
+2. **Check whether an org policy is in play.** `prismor enroll-status` shows whether this machine is enrolled and which org policy version is cached (the `policy:` line). If it says `Not enrolled`, no org policy can be blocking you — the block comes from the built-in or project rules. If it shows an org and a policy version, the org policy is merged in as an overlay on top of your local rules.
+3. **A revoked device stops getting org policy, but the local rules keep running.** If `enroll-status` says the control plane rejected this device's key, the org overlay no longer applies; the built-in and project rules still run. A 401 or 403 from anything other than the console (a corporate proxy, a captive portal) does not count: the last org policy keeps applying. Re-link with `prismor enroll <token>`, or fully un-enroll with `prismor logout` (step 4).
+4. **Un-enroll when the org is gone.** You do not need the org, its console, or the old enterprise ID: `prismor logout` is local-only. It deletes the device identity (`~/.prismor/identity.json`), the cached org policy, the telemetry spool, and the heartbeat and scope state. Local protection stays on afterwards.
+
+   ```bash
+   prismor logout
+   ```
+
+   Then re-check with `prismor enroll-status` — it should say `Not enrolled`.
+5. **Check for a second enrollment source.** If `PRISMOR_AGENT_KEY` is set in the environment, it takes precedence over the identity file, so the runtime stays enrolled even after `logout` deletes the file. Unset it, and remove it from shell profiles, CI secrets, or container images that bake it in. On a system install the device key is held by the administrator and the org policy is pulled by the admin's `system-sync`; un-enrolling needs the admin.
+6. **Check the hooks match the installed version.** After an upgrade, old hooks can still be the ones firing. `prismor doctor` warns when the hooks and the `prismor` in your terminal are different versions and prints the command to upgrade them.
 
 ## A hook is slow or timing out
 
@@ -326,8 +416,16 @@ settings:
 If the hooks and the `prismor` you run in your terminal are different versions,
 `prismor doctor` warns and prints the command to upgrade the hooks' copy.
 
-On some agents a hook that times out or crashes lets the action through rather
-than blocking it (this is the agent's behaviour, not Prismor's). See
+On some agents a hook that times out lets the action through rather than
+blocking it (this is the agent's behaviour, not Prismor's). A hook that
+*crashes* or cannot load `prismor` is different: when it is installed in
+`enforce` mode it denies the call, except for reads, Stop and prompt events, so
+a broken install does not silently stop screening. For Claude Code, an
+`enforce` install also writes `"onFailure": "block"` on its PreToolUse and
+PreSkillShellCommand hooks (Claude Code 2.1.329 or later), so a hook that cannot
+start at all, such as a moved Python, or that times out, blocks the call
+too. Until the install is fixed (`prismor install-hooks`), or the hooks are
+removed ([Disabling Prismor](disabling-prismor.md)), Claude cannot run tools. See
 [Agent integrations](../AGENT_INTEGRATIONS.md) and
 [Semantic Guard](semantic-guard.md).
 

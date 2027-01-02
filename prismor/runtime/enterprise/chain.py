@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional, Tuple
@@ -74,7 +75,9 @@ def _norm_str(value: Any, cap: int) -> Optional[str]:
     """Mirror the ingest endpoint's `str()` helper: non-empty strings are
     truncated to ``cap``; everything else stores as null."""
     if isinstance(value, str) and value:
-        return value[:cap]
+        # The console cuts with JavaScript's slice, which counts UTF-16 units,
+        # and stores a cut-in-half character as U+FFFD.
+        return value.encode("utf-16-le", "surrogatepass")[:cap * 2].decode("utf-16-le", "replace")
     return None
 
 
@@ -119,11 +122,12 @@ def next_link(record: Dict[str, Any]) -> Tuple[int, str, str]:
         seq = int(state["seq"]) + 1
         prev_hash = str(state.get("last_hash") or GENESIS)
         digest = compute_hash(record, seq, prev_hash)
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(
             json.dumps({"seq": seq, "last_hash": digest}), encoding="utf-8"
         )
-        tmp.replace(path)
+        from prismor.runtime.winutil import replace_retry
+        replace_retry(tmp, path)
         return seq, prev_hash, digest
 
 

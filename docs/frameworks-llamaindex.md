@@ -31,8 +31,7 @@ executes a tool with `tool.acall(**kwargs)`, and synchronous code uses
 so the adapter guards those two callables: a denied call never reaches your
 function, and the denial comes back to the model as an ordinary tool output so
 the run carries on. Other `BaseTool` subclasses (`QueryEngineTool` and
-friends) are guarded at `call` / `acall`. Allowed output is redacted before
-the model reads it.
+friends) are guarded at `call` / `acall`. A `FunctionTool`'s allowed output is redacted before the model reads it.
 
 ## Use
 
@@ -42,7 +41,8 @@ from llama_index.llms.openai import OpenAI
 from prismor.llamaindex import guard_tools
 
 tools = guard_tools([run_shell, lookup_order], name="support-bot", mode="enforce")
-agent = FunctionAgent(tools=tools, llm=OpenAI(model="gpt-4o-mini"))
+llm = OpenAI(model="gpt-6-luna", additional_kwargs={"reasoning_effort": "none"})
+agent = FunctionAgent(tools=tools, llm=llm)
 response = await agent.run("Look up order 4417")
 ```
 

@@ -1,5 +1,10 @@
 # MCP Hub: from server to governed endpoint
 
+> **Prismor console feature.** This page needs a Prismor console account; the
+> open-source runtime on its own does not include it.
+> [Sign in to the console](https://prismor.dev/sign-in), then connect this
+> machine as described in [Connecting to the platform](connecting-to-the-platform.md).
+
 This guide walks through the console's **MCP Hub**, from adding an MCP server to
 an agent calling it through a governed URL. It uses
 [DeepWiki](https://mcp.deepwiki.com), a public server that needs no key, so
@@ -13,8 +18,9 @@ By the end you will have:
 4. a switched-off tool that the agent can't see or call, with the blocked
    attempt in the activity log.
 
-Hosted endpoints need a Team or Enterprise plan. Everything else on this page
-also works with the local gateway on any plan. See
+Hosted endpoints, and switching servers or tools off from the console, need a
+Team or Enterprise plan. The rest of this page also works with the local gateway
+on any plan. See
 [MCP Gateway](mcp-gateway.md) for the CLI side.
 
 ## 1. Your registry
@@ -27,43 +33,44 @@ turns the whole server on or off for everyone.
 
 ![The MCP Hub registry: server cards with their prefix, type, tool count and hosted endpoints](mcp-hub/registry.jpg)
 
-*Recommended servers* lists well-known servers to start from, and
+The *Recommended* tab lists well-known apps to add in one click, and
 *Import .mcp.json* adds the servers from an MCP config file you already have.
+
+Some apps need a sign-in instead of a key. Sign in from the server's card or page:
+hosted endpoints use the team account, and your own endpoint key and console tests
+use your personal sign-in when you have one.
 
 ## 2. Add a server
 
-Click **Add an MCP**. The wizard has five steps.
+Click **Add a custom MCP** for a server you run, or one that is not in
+*Recommended*.
 
-**General.** Name the server and give its source: a URL for a remote server, or
-a command such as `npx -y @modelcontextprotocol/server-github` for a local one.
-The tool prefix is filled in from the name; agents see each tool as
-`<prefix>__<tool>`. Put any keys the server needs under *Secrets*, one
+**URL or command.** Where the server is: a URL for a remote server, or the
+command that starts a local one, such as
+`npx -y @modelcontextprotocol/server-github`.
+
+**Name.** Filled in from the URL or command; change it if you like. It also sets
+the tool prefix, so agents see each tool as `<name>__<tool>`. The prefix can't
+be changed after the server is added.
+
+**Needs an API key?** Open this if the server wants a key. For a URL, write one
+header per line, such as `Authorization: Bearer ...`. For a command, write one
 `KEY=value` per line. They are encrypted at rest and never shown again.
 
-![Step 1, General: name DeepWiki, source https://mcp.deepwiki.com/mcp](mcp-hub/add-general.jpg)
+**Keep it off until I've checked its tools** adds the server switched off for
+everyone. Look through its tools, then turn it on from its page.
+This needs a Team or Enterprise plan.
 
-**Configuration.** How the gateway talks to the server. The defaults suit most
-servers; [section 3](#3-the-server-page) covers each field.
+![The form: URL https://mcp.deepwiki.com/mcp, with the name deepwiki filled in](mcp-hub/add-custom.jpg)
 
-**Route.** Which hosted endpoints should serve this server. Every local
-gateway can run it regardless. You can skip this and attach endpoints later.
-
-![Step 3, Route: pick the hosted endpoints that serve the server](mcp-hub/add-route.jpg)
-
-**Access.** *Everyone in the organization* makes the tools callable as soon as
-you finish. *Nobody yet* adds the server switched off, so you can review its
-tools first. *New tools start off* keeps any tool the server adds later
-switched off until someone turns it on.
-
-![Step 4, Access: everyone, or nobody yet; new tools start off](mcp-hub/add-access.jpg)
-
-**Tools.** The server's tools, read from a live connection. Switch any off, or
-rename them, before agents ever see them. Click **Finish**.
+Click **Add** and the server's page opens. Everything else is there, and can be
+changed at any time: gateway settings and labels, which tools are on, and the
+hosted endpoints that serve it (*Endpoints* tab).
 
 ## 3. The server page
 
-Finishing the wizard opens the server's page. *Overview* shows calls and blocks
-over the last 30 days, and an *About* card with a copy button on each value:
+*Overview* shows calls and blocks over the last 30 days, and an *About* card
+with a copy button on each value:
 the name, the name agents see (`deepwiki__<tool>`), and the URL or command.
 
 ![The DeepWiki server page: Overview with call counts and the About card](mcp-hub/server-overview.jpg)
@@ -118,7 +125,7 @@ A hosted endpoint is one MCP URL, run by Prismor, that serves the servers you
 pick. Nothing is installed on the machine that uses it, and server secrets stay
 on Prismor's side.
 
-In MCP Hub, scroll to *Hosted endpoints* and click **Spin up MCP instance**.
+In MCP Hub, open the *Hosted endpoints* tab and click **Spin up MCP instance**.
 
 ![The Hosted endpoints table: each endpoint, its servers, keys, activity and mode](mcp-hub/hosted-endpoints.jpg)
 
@@ -127,26 +134,43 @@ their own tool rules apply. Then click **Create**.
 
 ![Creating docs-research with the cfdocs and deepwiki servers](mcp-hub/spin-up.jpg)
 
-The URL is shown once, as a Claude Code command or an `.mcp.json` block. The
-key in the URL is the credential, so store it like a secret.
+The key is shown once, ready to paste into a coding agent (Claude Code, Cursor,
+VS Code, Windsurf, Codex, Gemini CLI or any client that reads `.mcp.json`) or an
+app (the Claude app, ChatGPT, Grok or Muse). Pick yours and follow the steps.
+The key is the credential, so store it like a secret. It is sent as an
+`Authorization` header, so it stays out of the URL. ChatGPT is the exception:
+its form has no place for a key, so its URL contains it.
 
-![docs-research is live: the claude mcp add command, with the key masked here](mcp-hub/endpoint-url.jpg)
+![team-tools is live: the Claude app steps, with the URL and a made-up key to paste](mcp-hub/endpoint-url.jpg)
 
 Connect an agent:
 
 ```bash
-claude mcp add --transport http prismor https://<your-endpoint>/mcp/<key>
+claude mcp add --transport http prismor https://<your-endpoint>/mcp \
+  --header "Authorization: Bearer <key>"
 ```
 
-Any other MCP client takes the same URL:
+In the Claude app, open **Customize**, then **Connectors**, press **+** and choose
+**Add custom connector**. Paste the URL, choose **API key** as the sign-in method,
+send it as **Authorization: Bearer**, and paste the key. On a Team or Enterprise
+plan, an owner adds it under **Organization settings**, then **Connectors**.
+
+Any other MCP client takes the same URL and header:
 
 ```json
 {
   "mcpServers": {
-    "prismor": { "type": "http", "url": "https://<your-endpoint>/mcp/<key>" }
+    "prismor": {
+      "type": "http",
+      "url": "https://<your-endpoint>/mcp",
+      "headers": { "Authorization": "Bearer <key>" }
+    }
   }
 }
 ```
+
+A client that can't send headers can use the older form with the key in the
+path, `https://<your-endpoint>/mcp/<key>`.
 
 The agent now sees one connector with every tool from the endpoint's servers:
 `cfdocs__search_cloudflare_documentation`, `deepwiki__ask_wiki_question`, and
@@ -183,6 +207,62 @@ Resources keep their URIs; prompts are named `<prefix>__<prompt>`, like tools.
 Reading a resource or getting a prompt goes through the same policy as a tool
 call, so switching a server off covers all three, and what comes back is
 screened the same way.
+
+## Tool decision webhook
+
+An endpoint can ask your own server about each tool call before it runs. Open
+the endpoint, go to **Policies**, and fill in **Tool decision webhook**:
+
+- **URL.** Your receiver. It must be `https` and reachable from the internet.
+- **Timeout.** 100 to 5000 ms. The default is 3000.
+- **Fallback.** Required. It decides what happens when your server times out,
+  answers with a status other than 200, or sends a reply Prismor can't read:
+  *Block the call* or *Let the call run*. Prismor never retries, because the
+  agent is waiting on the call.
+- **Also check results.** Also sends each result to your server before the
+  agent sees it.
+
+**Turn on** shows a signing secret once. **Send test** sends a sample call and
+shows how a real call would be handled. Endpoints pick up a change within 30
+seconds.
+
+Prismor POSTs each call as JSON. Requests are signed like the console's other
+webhooks: `X-Prismor-Signature` is
+`v1=hex(HMAC_SHA256(secret, "<X-Prismor-Timestamp>.<raw body>"))`, and
+`X-Prismor-Event` is `tool.before` or `tool.after`.
+
+```json
+{"event": "tool.before", "delivery_id": "whd_...", "created_at": "...",
+ "data": {"endpoint_id": "...", "session_id": "...", "subject": "user:...",
+          "client": "claude-code", "server": "deepwiki", "tool": "ask_question",
+          "arguments": {"repoName": "facebook/react", "question": "..."}}}
+```
+
+Answer with HTTP 200 and one of these:
+
+```json
+{"action": "continue"}
+{"action": "block", "message": "Questions about this repo need a ticket id."}
+{"action": "continue", "override": {"arguments": {"repoName": "facebook/react", "question": "..."}}}
+```
+
+After a call, a `tool.after` request carries `data.result`. There, `override`
+takes `{"result": {"content": [{"type": "text", "text": "..."}]}}` instead.
+
+The agent reads a block's message as the tool result:
+
+```
+Blocked by Prismor: [high] tool-webhook before: block (rule: tool-webhook)
+Questions about this repo need a ticket id.
+```
+
+Your webhook runs first, then Prismor's policy checks the arguments that will
+actually run, so an override can't get around a rule. This means your webhook
+also sees calls that Prismor then blocks. Tools left out of the endpoint are
+never sent to it. Every decision is logged on the call in Activity as rule
+`tool-webhook`, with the outcome in the title, for example
+`tool-webhook before: fallback block (timeout)`. For the runtime details, see
+[MCP Gateway](mcp-gateway.md#tool-decision-webhook).
 
 ## Turning things off
 

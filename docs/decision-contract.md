@@ -126,12 +126,17 @@ surface is being asked to *do*:
 a caller that clears `blocking` (the hook path does this when a deferred check
 adjudicates ALLOW) cannot leave a stale verdict behind.
 
+When several rules independently deny a call, the reason includes
+`Also blocked by: <rule ids>.` The winning rule and verdict stay the same.
+`additional_blocking_rules` carries the distinct additional rule IDs (omitted
+from JSON when empty). Observe-only and inert findings, and rules requesting
+approval or rewriting, are not listed as additional blocks.
+
 ### Two rules every surface follows
 
 **Fail closed.** A surface that cannot honor its verdict refuses. If a policy
 says `modify` and the host offers no way to rewrite tool input, the call is
-blocked — never quietly allowed. The one deliberate exception is documented in
-`cli.py`: a `data_boundary` verdict degrades to a warning on hosts that can
+blocked — never quietly allowed. The one deliberate exception is documented in `hook_dispatch.py`: a `data_boundary` verdict degrades to a warning on hosts that can
 neither rewrite nor ask, because turning "redact my email before sending" into
 a hard block on Codex is the false positive that policy was tuned to avoid.
 
@@ -148,19 +153,21 @@ surface sits, not preferences:
 
 | surface | refuse | rewrite input | redact output |
 |---|:--:|:--:|:--:|
-| `hook` — coding-agent hooks | yes | yes¹ | no² |
+| `hook` — coding-agent hooks | yes | yes¹ | yes² |
 | `mcp-gateway` — MCP servers | yes | yes | yes |
 | `mirror` — mirrored built-ins | yes | yes | yes |
-| `sdk-adapter` — framework SDKs | yes | no | no |
+| `acp` — ACP editors | yes | yes | yes |
+| `sdk-adapter` — framework SDKs | yes | no | yes³ |
 | `eval-server` — HTTP PDP | yes | yes | yes |
+| `llm-proxy` — model traffic and A2A | yes | yes | yes |
 | `inference-hook` — hosted channel | yes | no | no |
 
-¹ Claude/Qwen PreToolUse only. ² A pre-action hook sees the request, never the
-response; Claude's PostToolUse stream is scrubbed by a separate shell path.
+¹ Claude Code, Grok, Gemini CLI and OpenCode. Codex, Qwen Code and Muse Code need `PRISMOR_REWRITE_AUTO_APPROVE=1`. ² Claude Code, OpenCode and Hermes. On
+Claude Code not for the file tools (Read, Edit, Write and the notebook tools), where the
+agent could write the mask back to disk.
 
-That "redact output" column is the whole argument for the mirror: a hook can
-only refuse a file read, while a surface that carries the response can hand back
-the file with the credential masked.
+The mirror covers what is left: file reads, and agents whose hooks cannot change a
+result. It can hand back the file with the credential masked.
 
 ## Result redaction
 
@@ -211,8 +218,16 @@ Prefer the `event` form when a field must stay addressable. The
 is fine for regex matching but loses the distinction between a `file_write`'s
 path and its content.
 
+Pass `session_id` to tie a caller's calls together: taint from an earlier call
+(an injection seen in a tool result) carries to later calls in the same session.
+A call that names no session gets one of its own, never another caller's. The
+server writes no session transcript; decisions reach the console as telemetry.
+It caps the semantic judge at 4s per call by default (`PRISMOR_SEMANTIC_BUDGET_MS`,
+or `budget_ms` in policy), under the adapters' 5s `PRISMOR_EVAL_TIMEOUT`.
+
 Bind beyond localhost only with `--api-key` (or `PRISMOR_EVAL_KEY`): anyone who
-can reach the port can otherwise evaluate against your policy.
+can reach the port can otherwise evaluate against your policy. An enrolled server refuses every call with rule
+`org-policy-missing` while its org policy is missing or its key is revoked.
 
 ## Adding a surface
 

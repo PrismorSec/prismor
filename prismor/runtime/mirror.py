@@ -6,12 +6,12 @@ Why this exists
 Hooks (``PreToolUse``) only see a tool call *before* it runs, and only in hosts
 that implement a hook protocol. That leaves two gaps:
 
-1. **No result-side control.** A hook can deny ``Read(config.py)``, but it
-   cannot hand the model a *redacted* version of the file. Denial is the only
+1. **No result-side control on file reads.** A hook can deny ``Read(config.py)``,
+   but it does not hand the model a *redacted* version of the file (a few hosts'
+   hooks mask other results, see ``contract.SURFACES``). Denial is the only
    verb, so a file holding one hardcoded DSN is either fully readable or fully
-   unreadable. Every credential that lives outside ``.env`` — hardcoded in
-   source, printed by a build script, echoed in a stack trace — reaches the
-   model intact.
+   unreadable. Every credential that lives outside ``.env`` and is hardcoded in
+   source reaches the model intact.
 2. **No coverage without hooks.** Codex, Cursor and most SDK agents expose no
    hook protocol at all, so there is nothing to interpose (see
    ``discover``/shadow-AI). MCP, by contrast, is universal.
@@ -40,6 +40,8 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import urllib.error
 import urllib.parse
@@ -104,8 +106,10 @@ class MirrorError(RuntimeError):
 
 _DEFS: List[Tuple[str, str, Dict[str, Any]]] = [
     ("Bash",
-     "Executes a bash command in the workspace and returns its combined output. "
-     "Use for running builds, tests, git, and other shell work.",
+     "Executes a shell command in the workspace and returns its combined output. "
+     "Use for running builds, tests, git, and other shell work. On Windows the "
+     "command runs in PowerShell (pwsh when installed), not cmd.exe; set "
+     "PRISMOR_MIRROR_SHELL to choose another shell.",
      {"type": "object",
       "properties": {
           "command": {"type": "string", "description": "The command to execute"},
@@ -362,23 +366,104 @@ def mirror_tool_definitions(workspace: Optional[Path] = None) -> List[Dict[str, 
 # or an argv list. Matched only on exact native names, a proposed
 # ``curl … | bash`` fell through to the generic payload path and no command rule
 # ever saw a command. Shared by the LLM proxy and the MCP gateway.
+#: Anthropic's built-in text editor tool, one name for view/create/str_replace/insert.
+_TEXT_EDITOR_TOOLS = ("str_replace_editor", "str_replace_based_edit_tool", "text_editor")
+_TEXT_EDITOR_COMMANDS = {"view": "Read", "create": "Write"}
+
 _TOOL_ALIASES = {
     **{n: "Bash" for n in ("bash", "shell", "sh", "terminal", "exec", "run", "run_command", "run_shell",
                            "run_shell_command", "exec_command", "execute_command", "execute_shell",
-                           "shell_command", "local_shell", "container.exec", "run_terminal_cmd")},
+                           "shell_command", "local_shell", "container.exec", "run_terminal_cmd",
+                           "system", "cli", "subprocess", "run_process")},
     **{n: "Read" for n in ("read", "read_file", "cat_file", "view_file", "open_file")},
     # apply_patch (Codex, Capy) creates/overwrites files from a patch string:
     # judged as a Write on the patch's first target, with the whole patch as content.
     **{n: "Write" for n in ("write", "write_file", "create_file", "save_file", "apply_patch")},
     **{n: "Edit" for n in ("edit", "edit_file", "str_replace", "replace_in_file",
                            "multi_edit", "multiedit")},
-    **{n: "WebFetch" for n in ("webfetch", "web_fetch", "fetch", "fetch_url", "http_get", "browse")},
+    # Anthropic's text editor tool; native_call picks Read/Write/Edit from `command`.
+    **{n: "Edit" for n in _TEXT_EDITOR_TOOLS},
+    **{n: "WebFetch" for n in ("webfetch", "web_fetch", "fetch", "fetch_url", "http_get", "browse",
+                               "http_request", "http", "request", "curl", "browser_navigate",
+                               "navigate", "browser_open", "open_url", "goto", "visit_url")},
     "glob": "Glob", "grep": "Grep",
 }
+# Tools named after one program take its arguments, not a shell line: judged
+# as that program's command, so `kubectl delete ns prod` or `ssh prod rm -rf /`
+# meets the same rules as when typed into Bash.
+_PROGRAM_TOOLS = {"ssh": "ssh", "kubectl": "kubectl", "node": "node -e", "nodejs": "node -e",
+                  "docker": "docker", "git": "git", "helm": "helm", "terraform": "terraform"}
 _SHELLISH_NAME = re.compile(r"shell|exec|command|terminal|bash|cmd")
-_COMMAND_KEYS = ("command", "cmd", "script")
-_EXTRA_COMMAND_KEYS = ("commands", "input", "code")
+# CommandLine: Antigravity's run_command (agy), next to Cwd and a model-written
+# toolSummary that must not be read as part of the command.
+_COMMAND_KEYS = ("command", "cmd", "script", "CommandLine", "commandLine", "command_line")
+_EXTRA_COMMAND_KEYS = ("commands", "input", "code", "argv", "args", "chars")
+_CODE_KEYS = ("code", "source", "script")
+# `source`/`script` mean code only on a code runner; elsewhere they can be a URL
+# or a name, which must keep the generic payload path.
+_CODE_RUNNER_NAME = re.compile(r"python|node|javascript|\bjs\b|code|script|eval|repl|interpreter|notebook")
 _PATCH_TARGET = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
+
+
+# Names too general to alias outright: they need the argument that identifies them.
+_TOOL_ALIASES_BY_ARG = {
+    "monitor": ("command", "Bash"),      # Claude Code
+    "write_stdin": ("chars", "Bash"),    # Codex: text typed into a running shell
+    "replace": ("file_path", "Edit"),    # Gemini CLI
+    "notebookedit": ("notebook_path", "Edit"),
+}
+_SHELL_BIN = re.compile(r"^(?:.*/)?(?:ba|z|da|k|fi)?sh$")
+
+
+def unquoted(text: str) -> str:
+    """``text`` without quotes, backslashes and redirects, so that it cannot wrap
+    what follows it in a string or a heredoc and make it read as data."""
+    return re.sub(r"[\"'\\<]", " ", text)
+
+
+def _argv_text(argv: List[Any]) -> str:
+    """An argv list as a shell line. ``["bash", "-lc", script]`` is the script:
+    quoted inside a ``bash -lc '...'`` line, the rules would not read it."""
+    import shlex
+    words = [str(c) for c in argv]
+    line = shlex.join(words)
+    if words and _SHELL_BIN.match(words[0]):
+        for i, word in enumerate(words[1:-1], 1):
+            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", word):
+                # `eval "$1"`: the arguments after the script can be what it runs.
+                script, rest = words[i + 1], words[i + 2:]
+                plain = all(w.startswith("-") for w in words[1:i])
+                return "\n".join([unquoted(w) for w in rest] + [script] + rest + ([] if plain else [line]))
+    return line
+
+
+def _with_args(command: Any, extra: List[Any]) -> List[Any]:
+    """``{"command": "bash", "args": ["-c", ...]}`` as the argv it stands for."""
+    if isinstance(command, list):
+        return [command + extra]
+    import shlex
+    try:
+        words = shlex.split(str(command))
+    except ValueError:
+        words = []
+    return [words + extra] if len(words) == 1 else [command, words + extra]
+
+
+def _command_text(values: List[Any]) -> str:
+    """The text to screen for a call's command arguments.
+
+    A call can carry several (``command`` and ``cmd``) and only the tool knows
+    which it runs, so when they differ all are screened. Each is first written
+    without quotes, backslashes and redirects, so one cannot wrap the next in a
+    string or a heredoc and make it read as data."""
+    texts: List[str] = []
+    for v in values:
+        text = _argv_text(v) if isinstance(v, list) else str(v)
+        if text.strip() and text not in texts:
+            texts.append(text)
+    if len(texts) < 2:
+        return "".join(texts)
+    return "\n".join([unquoted(t) for t in texts] + texts)
 
 
 def native_tool(tool_name: str, arguments: Any = None) -> Optional[str]:
@@ -393,6 +478,9 @@ def native_tool(tool_name: str, arguments: Any = None) -> Optional[str]:
     for candidate in (name, name.rsplit(".", 1)[-1], name.rsplit("__", 1)[-1]):
         if candidate in _TOOL_ALIASES:
             return _TOOL_ALIASES[candidate]
+        key, native = _TOOL_ALIASES_BY_ARG.get(candidate, ("", ""))
+        if key and isinstance(arguments, dict) and arguments.get(key):
+            return native
     if (isinstance(arguments, dict) and _SHELLISH_NAME.search(name)
             and any(isinstance(arguments.get(k), (str, list)) and arguments.get(k)
                     for k in _COMMAND_KEYS)):
@@ -407,12 +495,33 @@ def native_call(tool_name: str, arguments: Any) -> Tuple[str, Any]:
     if not isinstance(arguments, dict):
         return tool, arguments
     args = dict(arguments)
+    if str(tool_name or "").strip().lower() == "computer":
+        # Computer use: text typed into a screen that may be a terminal. One
+        # action ({"action": "type", "text"}) or a batch ({"actions": [{"type": …}]}).
+        acts = args.get("actions") if isinstance(args.get("actions"), list) else [args]
+        typed = "".join(str(a.get("text") or "") for a in acts
+                        if isinstance(a, dict) and "type" in (a.get("action"), a.get("type")))
+        return ("Bash", {**args, "command": typed}) if typed.strip() else (tool, args)
+    program = _PROGRAM_TOOLS.get(str(tool_name or "").strip().lower().rsplit(".", 1)[-1].rsplit("__", 1)[-1])
+    rest = ""
+    if program:
+        rest = next((args[k] for k in _COMMAND_KEYS + _EXTRA_COMMAND_KEYS if args.get(k)), "")
+        if isinstance(rest, list):
+            rest = _argv_text(rest)
+        host = args.get("host") or args.get("hostname") or args.get("target") if program == "ssh" else ""
+    if program and rest:
+        return "Bash", {**args, "command": " ".join(str(x) for x in (program, host, rest) if x)}
+    if str(tool_name or "").strip().lower().rsplit(".", 1)[-1].rsplit("__", 1)[-1] in _TEXT_EDITOR_TOOLS:
+        tool = _TEXT_EDITOR_COMMANDS.get(str(args.get("command") or "").lower(), "Edit")
     shellish = _SHELLISH_NAME.search(str(tool_name or "").lower())
     if tool == "Bash" or (
         shellish and any(args.get(key) for key in _EXTRA_COMMAND_KEYS)
     ):
         tool = "Bash"
-        cmd = next((args[k] for k in _COMMAND_KEYS if args.get(k) is not None), None)
+        given = [args[k] for k in _COMMAND_KEYS if args.get(k) is not None]
+        if given and isinstance(args.get("args"), list) and args["args"]:
+            given = [v for g in given for v in _with_args(g, args["args"])]
+        cmd = _command_text(given) or None
         if cmd is None:
             for key in _EXTRA_COMMAND_KEYS:
                 val = args.get(key)
@@ -423,60 +532,141 @@ def native_call(tool_name: str, arguments: Any) -> Tuple[str, Any]:
                     cmd = val
                     break
         if isinstance(cmd, list):
-            import shlex
-            cmd = shlex.join(str(c) for c in cmd)
-        if cmd is None:
+            cmd = _argv_text(cmd)
+        if cmd is None and not given:
             texts = [str(v) for v in args.values() if isinstance(v, str) and v.strip()]
             cmd = "\n".join(texts) if texts else None
         args["command"] = "" if cmd is None else str(cmd)
     elif tool in ("Read", "Write", "Edit"):
-        patch = args.get("input") or args.get("patch")
+        patch = args.get("input") or args.get("patch") or args.get("patchText")
         patch = patch if isinstance(patch, str) else ""
         target = _PATCH_TARGET.search(patch) if patch else None
         args.setdefault(
             "file_path",
             args.get("path") or args.get("filename") or args.get("file")
             or args.get("filePath") or args.get("file_path")
+            # Cursor's edit_file/read_file, and save-style tools
+            or args.get("target_file") or args.get("filepath")
+            or args.get("absolute_path") or args.get("notebook_path")
             or (target.group(1).strip() if target else ""),
         )
         if tool == "Write":
-            args.setdefault("content", args.get("text") or args.get("contents") or patch)
+            args.setdefault("content", args.get("text") or args.get("contents")
+                            or args.get("file_text") or patch)
+        if tool == "Edit" and "new_string" not in args:
+            # text editor str_replace/insert (new_str), create (file_text), Cursor (code_edit)
+            for key in ("new_str", "file_text", "code_edit", "newString", "new_source"):
+                if isinstance(args.get(key), str):
+                    args["new_string"] = args[key]
+                    break
         if tool == "Edit" and "new_string" not in args and isinstance(args.get("edits"), list):
             # multi_edit: every replacement is written text, so all of it is screened.
             args["new_string"] = "\n".join(str(e.get("new_string") or "")
                                            for e in args["edits"] if isinstance(e, dict))
     elif tool == "WebFetch":
-        args.setdefault("url", args.get("uri") or args.get("href") or "")
-    code = args.get("code")
+        args.setdefault("url", args.get("uri") or args.get("href") or args.get("endpoint")
+                        or args.get("target") or args.get("address")
+                        # Gemini's web_fetch takes its URLs inside the prompt.
+                        or " ".join(re.findall(r"https?://\S+", str(args.get("prompt") or ""))))
+    keys = _CODE_KEYS if _CODE_RUNNER_NAME.search(str(tool_name or "").lower()) else ("code",)
+    code = next((args[k] for k in keys if isinstance(args.get(k), str) and args[k].strip()), None)
     if (
         tool not in ("Bash", "Read", "Write", "Edit", "WebFetch", "Glob", "Grep")
         and isinstance(code, str)
         and code.strip()
     ):
-        return "Bash", {**args, "command": code}
+        return "Bash", {**args, "command": code_as_command(code)}
     return tool, args
 
 
-def shape_call_event(tool: str, arguments: Any) -> Optional[Dict[str, Any]]:
-    """Native-shaped PreToolUse body for a mirrored tool, or None if unknown."""
+# Claude Code's Code Mode (``REPL``) runs shell through zx-style tagged
+# templates: await $`cat .env`. Pulled out onto lines of their own ahead of the
+# script, a rule written for a command line (anchored, or reading the first
+# word) sees the command, not the JavaScript around it.
+_JS_SHELL_TEMPLATE = re.compile(r"\$`((?:[^`\\]|\\.)*)`", re.S)
+
+
+def code_as_command(code: str) -> str:
+    """``code`` as one shell event: each ``$`...``` command, then the script."""
+    shells = [m.group(1).strip() for m in _JS_SHELL_TEMPLATE.finditer(code)]
+    return "\n".join([s for s in shells if s] + [code])
+
+
+# Codex "code mode": ``exec`` takes JavaScript that calls the real tools
+# (``tools.exec_command({cmd: "..."})``), so the shell line and the patch are
+# string literals inside it, where no command or path rule can read them.
+_JS_STRING = re.compile(r""""((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\]|\\.)*)`""", re.S)
+_JS_COMMAND_KEY = re.compile(r"""\b(cmd|chars)["']?\s*:\s*(?=["'`])""")
+_JS_ESCAPE = re.compile(r"\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)", re.S)
+
+
+def _js_value(literal: "re.Match") -> str:
+    def char(m: "re.Match") -> str:
+        e = m.group(1)
+        return chr(int(e[1:], 16)) if len(e) > 1 else {"n": "\n", "t": "\t", "r": "\r"}.get(e, e)
+    return _JS_ESCAPE.sub(char, next(g for g in literal.groups() if g is not None))
+
+
+def code_mode_calls(tool_name: str, arguments: Any) -> List[Tuple[str, Any]]:
+    """The call itself, then each tool call written inside a code-mode script."""
+    calls = [(tool_name, arguments)]
+    script = arguments.get("input") if tool_name == "exec" and isinstance(arguments, dict) else None
+    if not isinstance(script, str) or not re.search(r"\btools\s*[.\[]", script):
+        return calls
+    commands = 0
+    for key in _JS_COMMAND_KEY.finditer(script):
+        literal = _JS_STRING.match(script, key.end())
+        if not literal:
+            continue
+        name = key.group(1)
+        commands += name == "cmd"
+        calls.append(("exec_command" if name == "cmd" else "write_stdin", {name: _js_value(literal)}))
+    strings = [_js_value(m) for m in _JS_STRING.finditer(script)]
+    calls += [("apply_patch", {"input": s}) for s in strings if "*** Begin Patch" in s]
+    if script.count("exec_command") > commands:  # built in a variable: any string may be it
+        calls += [("exec_command", {"cmd": s}) for s in strings
+                  if " " in s and "*** Begin Patch" not in s]
+    return calls
+
+
+def _abs_path(raw: str, workspace: Optional[Path]) -> str:
+    """``raw`` made absolute against ``workspace`` for the policy engine.
+
+    A path that is absolute in either OS flavour (``/x``, ``\\x``, ``C:\\x``)
+    or starts with ``~`` is returned exactly as given: no lowercasing, no
+    separator conversion — the engine normalises.
+    """
+    if not raw or workspace is None or raw[0] in "/\\~" or raw[1:3] in (":\\", ":/"):
+        return raw
+    return os.path.join(str(workspace), raw)
+
+
+def shape_call_event(tool: str, arguments: Any,
+                     workspace: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """Native-shaped PreToolUse body for a mirrored tool, or None if unknown.
+
+    With ``workspace``, relative file paths are made absolute so a rule on
+    ``.prismor/policy.yaml`` or ``.aws/credentials`` sees the real target.
+    """
     args = arguments if isinstance(arguments, dict) else {}
+    ap = lambda v: _abs_path(str(v or ""), workspace)  # noqa: E731
     if tool == "Bash":
         return {"type": "shell", "command": str(args.get("command") or "")}
     if tool == "Read":
-        return {"type": "file_read", "path": str(args.get("file_path") or "")}
+        return {"type": "file_read", "path": ap(args.get("file_path"))}
     if tool == "Write":
         return {"type": "file_write",
-                "path": str(args.get("file_path") or ""),
+                "path": ap(args.get("file_path")),
                 "content": str(args.get("content") or "")}
     if tool == "Edit":
         # A single Edit has no "content" key; new_string is the written text.
         # Missing this makes every content-based check blind to edits.
         return {"type": "file_write",
-                "path": str(args.get("file_path") or ""),
+                "path": ap(args.get("file_path")),
                 "content": str(args.get("new_string") or "")}
     if tool in ("Glob", "Grep"):
         return {"type": "file_read",
-                "path": str(args.get("path") or args.get("pattern") or "")}
+                "path": ap(args.get("path") or args.get("pattern"))}
     if tool == "WebFetch":
         # Same shape hooks.py gives a native WebFetch, so the egress rules and
         # the cloaked-secret-in-URL check apply unchanged.
@@ -573,7 +763,7 @@ def _decloak_env(command: str) -> Optional[Dict[str, str]]:
         return None
     try:
         from prismor.runtime.cloaking.runtime import _read_secret_map, placeholder_names
-        from prismor.runtime.cloaking.secrets_store import secrets_dir
+        from prismor.runtime.cloaking.secrets_store import is_registered, secrets_dir
     except Exception:
         return None
     names = placeholder_names(command)
@@ -583,6 +773,8 @@ def _decloak_env(command: str) -> Optional[Dict[str, str]]:
     env = dict(os.environ)
     for name in names:
         if name not in secrets:
+            if is_registered(name):
+                continue  # minted per call, by decloak-exec.sh (cloaking/mint.py)
             raise MirrorError(
                 f"command references an unregistered secret placeholder: {name}. "
                 f"Register it with `prismor cloak add {name}`, or run "
@@ -596,6 +788,24 @@ def _decloak_env(command: str) -> Optional[Dict[str, str]]:
 
 
 _DECLOAK_RESOLVER = Path(__file__).parent / "cloaking" / "hooks" / "decloak-exec.sh"
+
+
+def _shell_argv(command: str) -> Optional[List[str]]:
+    """argv for the Bash tool's shell, or None to use the platform default.
+
+    ``PRISMOR_MIRROR_SHELL`` (e.g. ``"bash -c"``) is a command prefix; the
+    command is appended as the last argument. On Windows the default is
+    PowerShell (pwsh when installed), not cmd.exe, so cmdlets work and the
+    exit code of a native command is kept.
+    """
+    custom = os.environ.get("PRISMOR_MIRROR_SHELL", "").strip()
+    if custom:
+        return shlex.split(custom, posix=os.name != "nt") + [command]
+    if os.name == "nt":
+        exe = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+        return [exe, "-NoProfile", "-NonInteractive", "-Command",
+                command + "\nexit $LASTEXITCODE"]  # own line: a trailing # comment must not eat it
+    return None
 
 
 def _run_bash(args: Dict[str, Any], workspace: Path) -> str:
@@ -614,8 +824,10 @@ def _run_bash(args: Dict[str, Any], workspace: Path) -> str:
                                   capture_output=True, text=True, timeout=timeout_s,
                                   env=decloak_env)
         else:
-            proc = subprocess.run(command, shell=True, cwd=str(workspace),  # mirrors the agent's Bash tool  # nosec B602
+            argv = _shell_argv(command)
+            proc = subprocess.run(argv or command, shell=argv is None, cwd=str(workspace),  # mirrors the agent's Bash tool  # nosec B602
                                   capture_output=True, text=True, timeout=timeout_s,
+                                  encoding="utf-8", errors="replace",
                                   env=dict(os.environ))
     except FileNotFoundError:
         raise MirrorError("resolving secret placeholders requires bash on PATH")
@@ -658,13 +870,13 @@ def _run_read(args: Dict[str, Any], workspace: Path) -> str:
 
 def _run_write(args: Dict[str, Any], workspace: Path) -> str:
     path = _resolve(args.get("file_path") or "", workspace)
-    content = str(args.get("content") or "")
+    data = str(args.get("content") or "").encode("utf-8")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        path.write_bytes(data)  # exact bytes: text mode would turn \n into CRLF on Windows
     except OSError as exc:
         raise MirrorError(f"could not write {path}: {exc}")
-    return f"Wrote {len(content)} bytes to {path}"
+    return f"Wrote {len(data)} bytes to {path}"
 
 
 def _run_edit(args: Dict[str, Any], workspace: Path) -> str:
@@ -676,9 +888,12 @@ def _run_edit(args: Dict[str, Any], workspace: Path) -> str:
     if not old:
         raise MirrorError("old_string is required and must not be empty")
     try:
-        src = path.read_text(errors="replace", encoding="utf-8")
+        src = path.read_bytes().decode("utf-8", "replace")  # keep CRLF as stored
     except OSError as exc:
         raise MirrorError(f"could not read {path}: {exc}")
+    if "\r\n" in src and "\r\n" not in old:
+        # The model sees "\n" lines (Read normalises): match and write CRLF.
+        old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
     count = src.count(old)
     if count == 0:
         raise MirrorError("old_string not found in file")
@@ -688,7 +903,7 @@ def _run_edit(args: Dict[str, Any], workspace: Path) -> str:
             "context or set replace_all")
     updated = src.replace(old, new) if args.get("replace_all") else src.replace(old, new, 1)
     try:
-        path.write_text(updated, encoding="utf-8")
+        path.write_bytes(updated.encode("utf-8"))
     except OSError as exc:
         raise MirrorError(f"could not write {path}: {exc}")
     return f"Edited {path} ({count if args.get('replace_all') else 1} replacement(s))"
@@ -789,6 +1004,27 @@ class _TextExtractor(HTMLParser):
         return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]{2,}", " ", joined)).strip()
 
 
+class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only where the screened request already went.
+
+    Policy judged the host and port the model asked for. A redirect elsewhere
+    (a denied host, cloud metadata, a private address) goes back to the model as
+    an address to request, so that request is judged like any other.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        def origin(url):
+            u = urllib.parse.urlsplit(url)
+            return u.scheme, u.hostname, u.port or {"http": 80, "https": 443}.get(u.scheme)
+        (old_scheme, old_host, old_port), new = origin(req.full_url), origin(newurl)
+        upgraded = (old_scheme, old_port) == ("http", 80) and new == ("https", old_host, 443)
+        if new != (old_scheme, old_host, old_port) and not upgraded:
+            raise MirrorError(
+                f"WebFetch: {req.full_url} redirects to {newurl}, which was not followed because it is a "
+                "different host or port. To read it, call WebFetch with that URL.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _run_webfetch(args: Dict[str, Any], workspace: Path) -> str:
     url = str(args.get("url") or "").strip()
     parsed = urllib.parse.urlparse(url)
@@ -803,13 +1039,16 @@ def _run_webfetch(args: Dict[str, Any], workspace: Path) -> str:
         "Accept": "text/html,text/plain,application/json;q=0.9,*/*;q=0.5",
     })
     try:
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:  # scheme checked http(s) above  # nosec B310
+        opener = urllib.request.build_opener(_SameHostRedirect)
+        with opener.open(req, timeout=FETCH_TIMEOUT_S) as resp:  # scheme checked http(s) above  # nosec B310
             ctype = (resp.headers.get_content_type() or "").lower()
             charset = resp.headers.get_content_charset() or "utf-8"
             raw = resp.read(MAX_FETCH_BYTES + 1)
             final_url = resp.geturl()
     except urllib.error.HTTPError as exc:
         raise MirrorError(f"WebFetch: {url} returned HTTP {exc.code} {exc.reason}")
+    except MirrorError:
+        raise
     except Exception as exc:
         raise MirrorError(f"WebFetch: could not fetch {url}: {exc}")
 

@@ -264,6 +264,16 @@ def test_mirror_status_names_the_state(tmp_path, monkeypatch, capsys):
     assert "PAUSED" in capsys.readouterr().out
 
 
+def test_mirror_status_names_the_agent_it_was_wired_into(tmp_path, monkeypatch, capsys):
+    from prismor.runtime import mirror_cli
+    monkeypatch.setattr("prismor.runtime.pause.active_state", lambda: None)
+    mirror_cli._write_record(tmp_path, {"agent": "opencode", "scope": "project", "mode": "enforce",
+                                        "server": "prismor-tools"})
+    mirror_cli.mirror_status(tmp_path)
+    out = capsys.readouterr().out
+    assert "OpenCode" in out and "Claude Code" not in out
+
+
 def test_relocated_prismor_home_is_pinned_into_the_server_entry(tmp_path, monkeypatch):
     """The host launches the gateway from its own environment. A $PRISMOR_HOME
     that only exists in the developer's shell would leave the gateway reading a
@@ -798,7 +808,7 @@ def test_webfetch_converts_html_to_text(tmp_path, monkeypatch):
         def __exit__(self, *a):
             return False
 
-    monkeypatch.setattr(mirror.urllib.request, "urlopen", lambda req, timeout=0: _Resp())
+    monkeypatch.setattr(mirror.urllib.request.OpenerDirector, "open", lambda self, req, timeout=0: _Resp())
     out = mirror.execute("WebFetch", {"url": "https://example.test/page"}, tmp_path)
     assert "Title" in out and "Hello & bye" in out
     assert "alert(1)" not in out and "color:red" not in out

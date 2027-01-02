@@ -87,3 +87,23 @@ def latest_known_version() -> Optional[str]:
         "latest_version": latest or cache.get("latest_version"),
     })
     return latest or cache.get("latest_version")
+
+
+def newer_known_version(current: str) -> Optional[str]:
+    """The newest release already in the cache when it is newer than ``current``.
+    Never contacts PyPI, whatever the cache's age: `prismor status` must stay fast."""
+    from prismor.runtime.immunity_cli import _is_newer
+    cache = _read_cache()
+    latest = cache.get("latest_version") if cache.get("package") == _PACKAGE else None
+    return latest if isinstance(latest, str) and _is_newer(latest, current) else None
+
+
+def notice_due(latest: str) -> bool:
+    """True at most once per ``_CHECK_INTERVAL`` for the same version, and
+    records the showing; a newer release is shown at once."""
+    cache = _read_cache()
+    if cache.get("notified_version") == latest and time.time() - cache.get("notified_at", 0) < _CHECK_INTERVAL:
+        return False
+    cache.update(notified_version=latest, notified_at=time.time())
+    _write_cache(cache)
+    return True

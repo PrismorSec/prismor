@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+import re
 from typing import Any, Dict, Mapping, Optional
 
 # Context output shapes.
@@ -38,6 +39,8 @@ class HookCaps:
     session_context: Optional[str] = None
     post_context: Optional[str] = None
     prompt_context: Optional[str] = None
+    # Context added before a tool runs (an `instruct` rule's guidance).
+    pre_context: Optional[str] = None
     input_rewrite: Optional[str] = None
     # Native event name -> canonical name, for agents that don't use Claude's.
     event_aliases: Mapping[str, str] = field(default_factory=dict)
@@ -46,10 +49,11 @@ class HookCaps:
 
 
 CAPS: Dict[str, HookCaps] = {
-    # https://code.claude.com/docs/en/hooks
+    # https://code.claude.com/docs/en/hooks (PreToolUse also takes
+    # hookSpecificOutput.additionalContext, added before the tool runs)
     "claude": HookCaps(
         session_context=NESTED, post_context=NESTED, prompt_context=NESTED,
-        input_rewrite=REWRITE_CLAUDE,
+        pre_context=NESTED, input_rewrite=REWRITE_CLAUDE,
     ),
     # https://learn.chatgpt.com/docs/hooks and openai/codex
     # codex-rs/hooks/src/engine/output_parser.rs: updatedInput is applied only
@@ -63,6 +67,12 @@ CAPS: Dict[str, HookCaps] = {
     # updatedInput replaces the whole input and needs permissionDecision
     # (+ permissionDecisionReason) on PreToolUse output.
     "qwen": HookCaps(
+        session_context=NESTED, post_context=NESTED, prompt_context=NESTED,
+        input_rewrite=REWRITE_ALLOW,
+    ),
+    # Muse Code 0.2.1 binary's hook-output validator: Claude-shaped
+    # hookSpecificOutput; PreToolUse allow is rejected without updatedInput.
+    "muse": HookCaps(
         session_context=NESTED, post_context=NESTED, prompt_context=NESTED,
         input_rewrite=REWRITE_ALLOW,
     ),
@@ -106,7 +116,19 @@ CAPS: Dict[str, HookCaps] = {
     # top-level additionalContext from the dispatcher's stdout and appends it
     # to the tool's output, which tool.execute.after may mutate
     # (packages/plugin/src/index.ts, session/tools.ts in sst/opencode).
-    "opencode": HookCaps(post_context=FLAT),
+    # It applies hookSpecificOutput.updatedInput to the call's args, but only
+    # plugins written since that support say so (payload canRewrite): an
+    # older plugin would drop the rewrite and run the original call.
+    "opencode": HookCaps(post_context=FLAT, input_rewrite=REWRITE_CLAUDE),
+    # https://docs.openhands.dev/sdk/guides/hooks: an exit-0 UserPromptSubmit
+    # hook prints {"additionalContext": "..."} (the inject_git_context example).
+    # SessionStart and PostToolUse semantics are not documented, so not listed.
+    "openhands": HookCaps(prompt_context=FLAT),
+    # continuedev/continue extensions/cli/src/hooks/hookRunner.ts collects
+    # hookSpecificOutput.additionalContext for UserPromptSubmit (and plain
+    # stdout). Where the CLI places the collected text was not read; if it is
+    # dropped the notice is lost, never misdelivered.
+    "continue": HookCaps(prompt_context=NESTED),
 }
 
 _NONE = HookCaps()
@@ -124,6 +146,7 @@ def canonical_event(agent: str, native: Any) -> str:
 
 _CONTEXT_KIND = {
     "SessionStart": "session_context",
+    "PreToolUse": "pre_context",
     "PostToolUse": "post_context",
     "UserPromptSubmit": "prompt_context",
 }
@@ -173,12 +196,23 @@ def _rewrite_mode(caps: "HookCaps") -> Optional[str]:
     return caps.input_rewrite
 
 
-def supports_rewrite(agent: str) -> bool:
+# Agents whose rewrite support depends on the installed plugin's age: the
+# payload must carry this key, set by a plugin that applies updatedInput.
+_PAYLOAD_GATED_REWRITE = {"opencode": "canRewrite"}
+
+
+def supports_rewrite(agent: str, payload: Optional[Mapping[str, Any]] = None) -> bool:
+    key = _PAYLOAD_GATED_REWRITE.get(str(agent or ""))
+    if key and not (payload or {}).get(key):
+        return False
+    # Claude Code blocks a skill's injected shell command on any updatedInput.
+    if (payload or {}).get("hook_event_name") == "PreSkillShellCommand":
+        return False
     return bool(_rewrite_mode(caps_for(agent)))
 
 
 def rewrite_output(agent: str, claude_update: Optional[Dict[str, Any]],
-                   reason: str = "") -> Optional[Dict[str, Any]]:
+                   reason: str = "", payload: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Translate a transform's Claude-shaped ``updatedInput`` output for ``agent``.
 
     Transforms (and the sandbox) return Claude hook JSON. Returns None when the
@@ -186,6 +220,8 @@ def rewrite_output(agent: str, claude_update: Optional[Dict[str, Any]],
     closed exactly as before.
     """
     caps = caps_for(agent)
+    if not supports_rewrite(agent, payload):
+        return None
     mode = _rewrite_mode(caps)
     if not mode or not isinstance(claude_update, dict):
         return None
@@ -228,3 +264,31 @@ def transform_payload(agent: str, payload: Dict[str, Any], event: Dict[str, Any]
     if event.get("type") == "shell" and isinstance((out.get("tool_input") or {}).get("command"), str):
         out["tool_name"] = "Bash"
     return out
+
+
+# Claude Code's "protected paths" (code.claude.com/docs/en/permission-modes).
+_CLAUDE_PROTECTED = re.compile(
+    r"(?:^|[\s/\\\"'=<>;&|(~])(?:"
+    r"\.(?:git|vscode|idea|husky|cargo|devcontainer|yarn|mvn|claude)(?=[/\\\s\"';&|)]|$)|\.config[/\\]git\b"
+    r"|\.(?:gitconfig|gitmodules|bashrc|bash_profile|bash_login|bash_aliases|bash_logout|zshrc|zprofile|zshenv"
+    r"|zlogin|zlogout|profile|envrc|npmrc|yarnrc|bazelrc|bazelversion|bazeliskrc|ripgreprc)\b"
+    r"|\.pnp\.(?:cjs|loader\.mjs)|\.pnpmfile\.cjs|\.?bunfig\.toml|\.pre-commit-config\.yaml|\.?lefthook\.ya?ml"
+    r"|(?:gradle|maven)-wrapper\.properties|\.devcontainer\.json|pyrightconfig\.json|\.(?:mcp|claude)\.json"
+    r"|remote-settings\.json)", re.IGNORECASE)
+
+
+def claude_skips_ask(payload: Dict[str, Any], event: Dict[str, Any]) -> bool:
+    """Claude Code may run this call without showing a hook's "ask".
+
+    Seen on 2.1.358 with permission prompts off: `echo ... >> ~/.bashrc` ran with
+    no question, twice, while `terraform destroy` did ask. Why is not proven. Its
+    docs allow writes to "protected paths" in that mode and `.bashrc` is one, so
+    the whole list is treated alike, as a precaution. Matched on the
+    text, so a command that only reads one of these is refused too, but only
+    when a rule already wanted a person's OK.
+    """
+    if payload.get("permission_mode") != "bypassPermissions":
+        return False
+    meta = event.get("metadata")
+    named = [event.get("command"), event.get("path"), *((meta.get("patch_paths") or []) if isinstance(meta, dict) else [])]
+    return any(_CLAUDE_PROTECTED.search(str(text)) for text in named if text)

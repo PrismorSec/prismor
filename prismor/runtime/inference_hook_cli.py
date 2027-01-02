@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -25,7 +26,7 @@ from prismor.runtime.inference_hook import (
     signature_headers,
 )
 
-SAMPLES = ("clean", "pci", "secret", "injection", "config-test")
+SAMPLES = ("clean", "pci", "secret", "injection", "tool-call", "config-test")
 
 
 def _load_frame(path: str) -> Dict[str, Any]:
@@ -127,7 +128,7 @@ def cmd_test(
     if frame_path:
         frames.append((Path(frame_path).name, _load_frame(frame_path)))
     else:
-        wanted = samples or ["clean", "pci", "secret", "injection"]
+        wanted = samples or ["clean", "pci", "secret", "injection", "tool-call"]
         if wanted == ["all"]:
             wanted = list(SAMPLES)
         for kind in wanted:
@@ -136,7 +137,8 @@ def cmd_test(
             frames.append((kind, sample_frame(kind, tenant_id=tenant, application=application)))
 
     # Expected outcomes for the built-in samples so `--expect` / CI can assert.
-    expected = {"clean": "allow", "config-test": "allow", "pci": "deny", "secret": "deny", "injection": "deny"}
+    expected = {"clean": "allow", "config-test": "allow", "pci": "deny", "secret": "deny", "injection": "deny",
+                "tool-call": "deny"}
 
     if not as_json:
         target = url or "in-process (no --url)"
@@ -152,7 +154,11 @@ def cmd_test(
             if bearer:
                 headers["Authorization"] = f"Bearer {bearer}"
             elif secret and not unsigned:
-                headers.update(signature_headers(secret, message_id=str(frame.get("request_id") or label), body=body))
+                try:
+                    headers.update(signature_headers(secret, message_id=str(frame.get("request_id") or label), body=body))
+                except ValueError as exc:
+                    sys.stderr.write(f"[prismor] inference-hook test: {exc}\n")
+                    return 2
             wire = _post(url, body, headers, timeout)
         else:
             cfg: ChannelConfig = resolve_config(tenant, workspace=workspace)

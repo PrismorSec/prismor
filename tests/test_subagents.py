@@ -147,7 +147,7 @@ class HookDispatchForSubagents(unittest.TestCase):
         self.assertEqual(code, 0)
         decision = out["hookSpecificOutput"]
         self.assertEqual(decision["permissionDecision"], "deny")
-        self.assertIn("a subagent cannot ask", decision["permissionDecisionReason"])
+        self.assertIn("a subagent cannot show an inline approval prompt", decision["permissionDecisionReason"])
         # The main agent still gets the real approval prompt.
         code, out = self._dispatch({"hook_event_name": "PreToolUse", "tool_use_id": "t2", "tool_name": "Bash",
                                     "tool_input": {"command": cmd}})
@@ -199,13 +199,13 @@ class HookDispatchForSubagents(unittest.TestCase):
         from prismor.runtime import cli
         with mock.patch("prismor.runtime.enterprise.telemetry_spool.clear_backoff") as clear, \
              mock.patch("prismor.runtime.enterprise.heartbeat.maybe_flush") as flush, \
-             mock.patch("prismor.runtime.cli.evaluate_tool_call") as evaluate, \
+             mock.patch("prismor.runtime.hook_dispatch.evaluate_tool_call") as evaluate, \
              mock.patch("sys.stdin", new=__import__("io").StringIO(json.dumps(
                  {"hook_event_name": "SessionEnd", "session_id": "s9", "cwd": str(self.ws)}))), \
              mock.patch.dict(os.environ, {"PRISMOR_HOME": str(self.root / "home" / ".prismor")}):
             cli.main(["hook-dispatch", "--agent", "claude", "--workspace", str(self.ws), "--mode", "observe"])
         clear.assert_called_once()
-        flush.assert_called_once_with(force=True, timeout=6.0)
+        flush.assert_called_once_with(force=True, timeout=1.0)
         evaluate.assert_not_called()
 
     def test_claude_install_registers_session_end(self):

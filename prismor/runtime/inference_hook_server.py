@@ -43,10 +43,13 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
+from prismor.runtime.http_gate import browser_gate
 from prismor.runtime.inference_hook import (
     AGENT_ID,
+    EVENT_FILE,
+    EVENT_TOOL_CALL,
     ChannelConfig,
     ConfigError,
     Frame,
@@ -127,6 +130,20 @@ def _bearer(headers: Any) -> str:
     return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
 
 
+_CREDENTIAL_KEYS = ("signing_secret", "previous_signing_secret", "api_key")
+
+
+def _has_credential(entry: Any) -> bool:
+    return isinstance(entry, dict) and any(
+        isinstance(entry.get(k), str) and entry[k].strip() for k in _CREDENTIAL_KEYS)
+
+
+def credentialed_orgs(file_config: Optional[Dict[str, Any]]) -> List[str]:
+    """Orgs in the channel config that carry a credential of their own."""
+    orgs = (file_config or {}).get("orgs")
+    return sorted(o for o, e in orgs.items() if _has_credential(e)) if isinstance(orgs, dict) else []
+
+
 def authenticate(
     cfg: ChannelConfig,
     headers: Any,
@@ -134,6 +151,7 @@ def authenticate(
     frame: Frame,
     *,
     cli_overrides: Optional[Dict[str, Any]] = None,
+    file_config: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str, str]:
     """Decide whether this request may receive a verdict.
 
@@ -169,6 +187,13 @@ def authenticate(
     if cfg.allow_unsigned:
         return True, "unsigned-allowed", "allow_unsigned is set"
     if not cfg.is_signed and not cfg.api_key and not fallback_key:
+        # Once any org has a credential the server is set up: a tenant that is
+        # empty or not configured is not a new org bootstrapping, it is a
+        # caller dodging its own org's secret (or forging another's org_id).
+        orgs = (file_config or {}).get("orgs")
+        known = isinstance(orgs, dict) and bool(frame.tenant_id) and frame.tenant_id in orgs
+        if credentialed_orgs(file_config) and not known:
+            return False, "rejected", "unknown tenant"
         # No credential of any kind configured for this org: bootstrap state.
         return True, "unsigned-bootstrap", "no signing secret configured yet"
     return False, "rejected", "unsigned request but a signing secret is configured"
@@ -186,10 +211,36 @@ class InferenceHookHandler(BaseHTTPRequestHandler):
     pool: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=16)
     cache: _VerdictCache = _VerdictCache()
     _bootstrap_warned = False
+    _file_warned = False
     verbose: bool = False
 
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
         pass  # per-request logging belongs in telemetry, not stderr
+
+    def _any_credential(self) -> bool:
+        if credentialed_orgs(self.file_config) or (self.cli_overrides or {}).get("api_key"):
+            return True
+        try:
+            cfg = _env_overrides(resolve_config("", file_config=self.file_config, workspace=self.workspace))
+        except Exception:
+            return False
+        return bool(cfg.is_signed or cfg.api_key)
+
+    def parse_request(self) -> bool:
+        # The dashboard's browser gate: a web page the user has open must not
+        # post frames (forged verdicts, receipts) or read verdicts back. The
+        # webhook sender is not a browser, so it sends no Origin. With a signing
+        # secret configured, callers prove themselves and may arrive through a
+        # tunnel under another Host, so the rebinding check applies only while
+        # the server is still unauthenticated (bootstrap).
+        if not super().parse_request():
+            return False
+        refused = browser_gate(self, check_host=not self._any_credential())
+        if refused is None:
+            return True
+        self.close_connection = True
+        self._send_json({"error": refused[1]}, status=refused[0])
+        return False
 
     # ── plumbing ────────────────────────────────────────────────────────────
 
@@ -275,7 +326,8 @@ class InferenceHookHandler(BaseHTTPRequestHandler):
         if self.cli_overrides.get("allow_unsigned"):
             cfg.allow_unsigned = True
 
-        ok, method, detail = authenticate(cfg, self.headers, raw, frame, cli_overrides=self.cli_overrides)
+        ok, method, detail = authenticate(cfg, self.headers, raw, frame, cli_overrides=self.cli_overrides,
+                                     file_config=self.file_config)
         if not ok:
             # 401 rather than a deny verdict: this is not a policy outcome, and
             # a forged or misconfigured caller must not learn our verdicts.
@@ -288,6 +340,14 @@ class InferenceHookHandler(BaseHTTPRequestHandler):
                 "[prismor] inference-hook: accepted an UNSIGNED request because no signing secret is "
                 "configured. Fine for the first claude.ai 'Test connection'; set the secret "
                 "(--signing-secret / PRISMOR_INFERENCE_HOOK_SECRET / config) before enforcing.\n"
+            )
+
+        if frame.type == EVENT_FILE and not InferenceHookHandler._file_warned:
+            InferenceHookHandler._file_warned = True
+            sys.stderr.write(
+                "[prismor] inference-hook: received a file check. Prismor does not inspect files on "
+                "this channel yet, so every file is allowed. Turn off 'Check files' in claude.ai, or "
+                "do not count it as a control.\n"
             )
 
         # Idempotency: Anthropic's one retry reuses webhook-id and the body.
@@ -315,59 +375,75 @@ class InferenceHookHandler(BaseHTTPRequestHandler):
             sys.stderr.write(f"[prismor] inference-hook: evaluation error: {exc}\n")
             verdict = fail_verdict(cfg, f"evaluation error: {exc}")
 
+        # Under PRISMOR_AUDIT_STRICT nothing is allowed without its record, so
+        # there the receipt goes first. Otherwise the provider is not kept waiting.
+        strict = _audit_strict()
+        if strict and not _record_receipt(verdict, frame=frame, cfg=cfg, workspace=self.workspace) and verdict.allow:
+            verdict = TurnVerdict(
+                allow=False, basis="fail_closed",
+                reason="Security screening could not record this request, so it was blocked. Please try again shortly.",
+            )
+
         wire = verdict.to_wire(org_id=frame.tenant_id, footer=cfg.deny_footer)
         wire["prismor"]["auth"] = method
         wire["prismor"]["application"] = frame.application or None
+        wire["prismor"]["event"] = frame.type
         self.cache.put(webhook_id, wire)
         self._send_json(wire)
 
         if self.verbose:
             sys.stderr.write(
-                f"[prismor] inference-hook: {verdict.action:5s} basis={verdict.basis} "
+                f"[prismor] inference-hook: {verdict.action:5s} event={frame.type} basis={verdict.basis} "
                 f"app={frame.application or '-'} tenant={frame.tenant_id or '-'} "
                 f"actor={frame.actor_email or frame.actor_id or '-'} events={verdict.events_evaluated} "
                 f"ms={verdict.eval_ms} ref={verdict.reference_id}\n"
             )
-        _record_receipt(verdict, frame=frame, cfg=cfg, workspace=self.workspace)
+        if not strict:
+            _record_receipt(verdict, frame=frame, cfg=cfg, workspace=self.workspace)
 
 
-def _record_receipt(verdict: TurnVerdict, *, frame: Frame, cfg: ChannelConfig, workspace: Path) -> None:
-    """Append one signed turn record to the audit trail.
+def _audit_strict() -> bool:
+    from prismor.runtime.enterprise import audit_trail
+    return audit_trail.enabled() and audit_trail.strict()
 
-    Signed with this host's key and carrying a null ``device_id``: there is no
-    enrolled device on this path, so the record attests that *this service*
+
+def _record_receipt(verdict: TurnVerdict, *, frame: Frame, cfg: ChannelConfig, workspace: Path) -> bool:
+    """Append one signed turn record to the audit trail. False if that failed.
+
+    Signed with this host's key and marked ``attestation: service``: no user
+    device is on this path, so the record attests that *this service*
     reached this verdict, not that a known machine did. That is genuinely weaker
     non-repudiation than the local channel and is left visible in the record
     rather than papered over. The record carries the ``reference_id`` we
     returned so a denial in Anthropic's Activity Feed joins to it.
 
-    Runs after the response is written — the provider is waiting, and a receipt
-    is not worth latency on their critical path.
+    Runs after the response is written unless the audit trail is strict — the
+    provider is waiting, and a receipt is not worth latency on their critical path.
     """
     try:
         from prismor.runtime.enterprise import audit_trail
         if not audit_trail.enabled():
-            return
+            return True
         event = {
             "type": "prompt",
-            "agent_event": "UserPromptSubmit",
+            "agent_event": "PreToolUse" if frame.type == EVENT_TOOL_CALL else "UserPromptSubmit",
             "session_id": frame.session_id,
-            "metadata": {
-                "channel": "inference_hook",
-                "protocol": "claude-inference-hooks",
-                "org_id": frame.tenant_id or None,
-                "application": frame.application or None,
-                "model": frame.model or None,
-                "request_id": frame.request_id or None,
-                "reference_id": verdict.reference_id,
-                "attestation": "service",
-                "basis": verdict.basis,
-                "events_evaluated": verdict.events_evaluated,
-                "transcript_truncated": verdict.truncated,
-                "approval_id": verdict.approval_id,
-                "downgraded_action": verdict.downgraded_action,
-                "shadow_action": verdict.shadow_action,
-            },
+        }
+        detail = {
+            "channel": "inference_hook",
+            "hook_event": frame.type,
+            "source": {"application": frame.application or None},
+            "model": frame.model or None,
+            "request_id": frame.request_id or None,
+            "reference_id": verdict.reference_id,
+            "attestation": "service",
+            "action": verdict.action,
+            "basis": verdict.basis,
+            "events_evaluated": verdict.events_evaluated,
+            "transcript_truncated": verdict.truncated,
+            "approval_id": verdict.approval_id,
+            "downgraded_action": verdict.downgraded_action,
+            "shadow_action": verdict.shadow_action,
         }
         subject: Dict[str, Any] = {}
         if frame.tenant_id:
@@ -377,7 +453,8 @@ def _record_receipt(verdict: TurnVerdict, *, frame: Frame, cfg: ChannelConfig, w
         audit_trail.append_action_record(
             event=event,
             findings=verdict.findings,
-            blocking=verdict.blocking,
+            # Evidence quotes the transcript around the match; the rule names it.
+            blocking={**verdict.blocking, "evidence": None} if verdict.blocking else None,
             workspace=workspace,
             agent=AGENT_ID,
             agent_name=AGENT_ID,
@@ -385,9 +462,12 @@ def _record_receipt(verdict: TurnVerdict, *, frame: Frame, cfg: ChannelConfig, w
             subject=subject,
             mode=cfg.mode,
             eval_ms=verdict.eval_ms,
+            detail=detail,
         )
+        return True
     except Exception as exc:
         sys.stderr.write(f"[prismor] inference-hook: receipt write failed: {exc}\n")
+        return False
 
 
 def _preflight(workspace: Path) -> None:
@@ -480,7 +560,13 @@ def run_inference_hook_server(
     orgs = InferenceHookHandler.file_config.get("orgs")
     org_count = len(orgs) if isinstance(orgs, dict) else 0
     has_default_cred = bool(default_cfg.is_signed or default_cfg.api_key or api_key)
-    if not has_default_cred and org_count == 0 and not InferenceHookHandler.config_error:
+    signed_orgs = credentialed_orgs(InferenceHookHandler.file_config)
+    open_orgs = sorted(set(orgs) - set(signed_orgs)) if isinstance(orgs, dict) else []
+    if not has_default_cred and signed_orgs and open_orgs and not InferenceHookHandler.config_error:
+        sys.stderr.write(
+            "[prismor] inference-hook: tenant(s) with no credential accept UNSIGNED requests "
+            f"(bootstrap): {', '.join(open_orgs)}. Unknown tenants are refused.\n")
+    if not has_default_cred and not signed_orgs and not InferenceHookHandler.config_error:
         sys.stderr.write(
             "[prismor] inference-hook: no signing secret configured — running in BOOTSTRAP mode "
             "(unsigned requests accepted).\n"
@@ -502,7 +588,8 @@ def run_inference_hook_server(
           f"· timeout {default_cfg.timeout_s}s · judge budget {os.environ['PRISMOR_SEMANTIC_BUDGET_MS']}ms/event · deny floor: {', '.join(sorted(default_cfg.deny_categories))}")
     print(f"[prismor] auth: "
           + ("signature (whsec_ configured)" if default_cfg.is_signed else
-             ("bearer key" if (default_cfg.api_key or api_key) else "BOOTSTRAP (unsigned accepted)"))
+             ("bearer key" if (default_cfg.api_key or api_key) else
+              "per-tenant (unknown tenants refused)" if signed_orgs else "BOOTSTRAP (unsigned accepted)"))
           + (f" · {org_count} tenant override(s)" if org_count else ""))
     print(f"[prismor] POST <any path>   →  prompt frame → {{action: allow|deny}}")
     print(f"[prismor] GET  /health       →  liveness check")

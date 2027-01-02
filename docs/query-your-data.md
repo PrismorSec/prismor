@@ -45,7 +45,8 @@ the same thing, so an agent with the skill loaded does not need the prompt.
 
 `prismor query --workspace <path>` opens a workspace-scoped store where one
 exists. The dashboard merges old per-workspace stores into the shared one on
-first read, so the shared store is normally the whole history.
+first read, so the shared store is normally the whole history. Sessions a person
+removed with `prismor storage remove` are no longer in it.
 
 ## Schema
 
@@ -57,8 +58,7 @@ The tables that matter for policy work:
 | `events` | tool call seen by a hook | `id`, `session_id`, `ts`, `type` (`shell`, `file_read`, `file_write`, `network`, `mcp` …), `agent_event` (`PreToolUse` / `PostToolUse`), `command_text`, `path_text`, `url_text`, `content_text`, `raw_json` (the full hook payload) |
 | `findings` | rule match on an event | `finding_id`, `session_id`, `event_index` (→ `events.id`), `severity`, `category`, `title`, `evidence` (the matched text), `enrichment_json` |
 | `supply_chain_events` | package install screened | `ts`, `ecosystem`, `package_name`, `package_version`, `install_cmd`, `verdict`, `score`, `signals_json`, `ioc_id` |
-| `messages` | transcript turn (when transcripts are ingested) | `session_id`, `seq`, `role`, `model`, `tool_name`, `content_text`, `tokens_in`, `tokens_out` |
-| `token_usage` | model call | `session_id`, `ts`, `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens` |
+| `token_usage` | model call | `message_id`, `session_id`, `workspace_path`, `ts`, `model`, `agent`, `subject`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens` (includes `cache_1h_tokens`), `reported_cost_usd`, `latency_ms` |
 | `tool_output_size` | tool result | `session_id`, `ts`, `agent`, `tool_name`, `size_chars`, `approx_tokens` |
 | `candidate_rules` | rule proposed by learning | `proposed_at`, `status`, `rule_json`, `confidence`, `support_count`, `sample_evidence` |
 | `dismissals` | finding marked not-a-problem | `session_id`, `rule_id`, `evidence`, `dismissed_at`, `reason` |
@@ -229,7 +229,7 @@ as sensitive and prefer `prismor query` when the reader is an agent.
 
 The dashboard's JSON API (`GET /api/sessions`, `/api/findings`, `/api/events`,
 `/api/stats`, …) is a third route, loopback-only, and returns the same rows
-already paginated; see [Dashboard](dashboard.md#api).
+already paginated; see [Dashboard](dashboard.md#web-prismor-dashboard).
 
 ---
 

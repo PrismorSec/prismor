@@ -36,9 +36,27 @@ def list_all() -> List[Dict[str, Any]]:
         data = json.loads(path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
-    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     items = data.get("decisions") if isinstance(data, dict) else None
-    return [d for d in (items or []) if isinstance(d, dict) and not (d.get("expires") and d["expires"] < now)]
+    return [d for d in (items if isinstance(items, list) else []) if isinstance(d, dict) and _live(d)]
+
+
+def _expiry(value: Any) -> datetime:
+    """An ISO-8601 time (UTC unless it says otherwise). ValueError on anything else."""
+    if not isinstance(value, str):
+        raise ValueError("expires must be an ISO-8601 time")
+    when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _live(d: Dict[str, Any]) -> bool:
+    """One unreadable expiry must not take the other decisions down with it: a
+    deny stays, anything that relaxes a rule is dropped."""
+    if not d.get("expires"):
+        return True
+    try:
+        return _expiry(d["expires"]) > datetime.now(timezone.utc)
+    except ValueError:
+        return d.get("action") == "deny"
 
 
 def add(decision: Dict[str, Any]) -> Dict[str, Any]:
@@ -59,6 +77,8 @@ def add(decision: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(f"scopeId required for {scope} scope")
     if scope == "workspace" and not decision.get("workspace"):
         raise ValueError("workspace required for workspace scope")
+    if decision.get("expires") not in (None, ""):
+        _expiry(decision["expires"])
     if target == "rule":
         from prismor.runtime.policy_engine import is_self_protection_rule
         rule_id = str(decision["ruleId"])
@@ -77,9 +97,12 @@ def add(decision: Dict[str, Any]) -> Dict[str, Any]:
         # The newest decision for the same thing at the same scope replaces the
         # old one, so flipping allow -> deny never leaves both behind.
         same = ("target", "ruleId", "tool", "pattern", "scope", "scopeId", "workspace")
+        replaced = [d for d in items if all(d.get(k) == rec.get(k) for k in same)]
         items = [d for d in items if any(d.get(k) != rec.get(k) for k in same)]
         items.append(rec)
         data["decisions"] = items
+    _audit("decision_added", rec, reason=str(rec.get("reason") or ""),
+           before=replaced[0] if replaced else None, after=rec)
     return rec
 
 
@@ -89,7 +112,19 @@ def remove(decision_id: str) -> bool:
         items = [d for d in (data.get("decisions") or []) if isinstance(d, dict)]
         kept = [d for d in items if d.get("id") != decision_id]
         data["decisions"] = kept
+    removed = [d for d in items if d.get("id") == decision_id]
+    if removed:
+        _audit("decision_removed", removed[0], before=removed[0])
     return len(kept) != len(items)
+
+
+def _audit(event: str, decision: Dict[str, Any], reason: str = "", **detail: Any) -> None:
+    from prismor.runtime.allow import audit_policy_change
+    ws = decision.get("workspace")
+    audit_policy_change(
+        event, Path(ws) if ws else None, rule_id=decision.get("ruleId"),
+        source="dashboard", reason=reason, **detail,
+    )
 
 
 def _is_floor(rule_id: str) -> bool:

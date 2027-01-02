@@ -40,7 +40,7 @@ const run_shell = tool({
 const tools = prismorTools({ run_shell }, { subject: `user:${userId}` });
 
 const result = await generateText({
-  model: openai("gpt-5-mini"),
+  model: openai("gpt-6-luna"),
   tools,
   prompt: "List the files in the current directory",
 });

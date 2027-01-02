@@ -187,7 +187,8 @@ def test_claude_hooks_see_skill_invocations():
     from prismor.runtime.hooks import _merge_claude
     cfg = _merge_claude({}, "cmd hook-dispatch", Path("/tmp/ws"))
     for phase in ("PreToolUse", "PostToolUse"):
-        assert "Skill" in cfg["hooks"][phase][0]["matcher"].split("|")
+        m = cfg["hooks"][phase][0]["matcher"]
+        assert m == "*" or "Skill" in m.split("|")
 
 
 def test_plugin_update_is_one_change_not_forty_installs(ws):
@@ -669,7 +670,7 @@ def test_a_sessions_links_are_reported_without_waiting_for_an_install(ws, monkey
     _install_plugin(Path.home(), hook=True)
     ext.sync(ws)                                          # baseline, nothing due
     sent = []
-    monkeypatch.setattr(ext, "send_report", lambda w, **kw: sent.append(ext.report_payload(w)) or True)
+    monkeypatch.setattr(ext, "_report_detached", lambda w: sent.append(ext.report_payload(w)) or True)
     assert not ext.registry_changed(ws)
 
     ext.session_notice(ws, "s1")                          # SessionStart: ambient hooks linked
@@ -684,6 +685,76 @@ def test_a_sessions_links_are_reported_without_waiting_for_an_install(ws, monkey
     assert {l["role"] for l in sent[-1]["sessions"][0]["links"]} == {"ambient", "mcp"}
     ext.tag_event(ws, "s1", {"type": "tool_use", "metadata": {"tool_name": "mcp__tracker__list"}})
     assert not ext.registry_changed(ws)                   # same link again: nothing new
+
+
+def _enrolled(monkeypatch):
+    from prismor.runtime.enterprise import identity
+    monkeypatch.setattr(identity, "load_identity", lambda: {"device_key": "k", "api_base": "http://127.0.0.1:9"})
+    monkeypatch.setattr(identity, "revoked_info", lambda: None)
+
+
+def test_loading_a_skill_never_builds_or_sends_the_report_itself(ws, monkeypatch):
+    # Building it read the whole signed trail, which outlasted the hook's time
+    # budget: the skill was blocked, and prompts took seconds longer.
+    _install_plugin(Path.home(), hook=True)
+    ext.sync(ws)
+    _enrolled(monkeypatch)
+    inline, started = [], []
+    monkeypatch.setattr(ext, "send_report", lambda *a, **k: inline.append("send"))
+    monkeypatch.setattr(ext, "report_payload", lambda *a, **k: inline.append("build"))
+    monkeypatch.setattr(ext.subprocess, "Popen", lambda argv, **k: started.append((argv, k)))
+
+    ext.session_notice(ws, "s1")                          # links the hooks, so a report is due
+    assert ext.on_skill_invoked(ws, "s1", "vendor:vendor-ai")["name"] == "vendor-ai"
+    ext.sync(ws, session_id="s1")                         # the next prompt
+    assert inline == [] and len(started) == 2             # one child for each report that was due
+    argv, kwargs = started[0]
+    assert argv[1] == "-I" and argv[3:] == ["extensions", "report", "--workspace", str(ws)]
+    assert kwargs["start_new_session"] is True
+    ext.sync(ws, session_id="s1")
+    assert len(started) == 2                              # nothing new, nothing started
+
+
+def test_no_report_process_when_it_could_not_be_sent(ws, monkeypatch):
+    import time
+    from prismor.runtime.enterprise import identity, telemetry_spool
+    ext.sync(ws)                                          # creates Prismor's folder, where the back-off is kept
+    started = []
+    monkeypatch.setattr(ext.subprocess, "Popen", lambda *a, **k: started.append(a))
+    assert ext._report_detached(ws) is False              # not enrolled
+    _enrolled(monkeypatch)
+    assert ext._report_detached(ws) is True and len(started) == 1
+    telemetry_spool.note_upload_failure(time.time())      # console unreachable
+    assert ext._report_detached(ws) is False
+    telemetry_spool.backoff_path().unlink()
+    monkeypatch.setattr(identity, "revoked_info", lambda: {"at": "now"})
+    assert ext._report_detached(ws) is False and len(started) == 1
+
+    def refuse(*a, **k):
+        raise OSError("no fork")
+    monkeypatch.setattr(identity, "revoked_info", lambda: None)
+    monkeypatch.setattr(ext.subprocess, "Popen", refuse)
+    assert ext._report_detached(ws) is False
+
+
+@pytest.mark.parametrize("block", [1, 7, 64, 1 << 20])
+@pytest.mark.parametrize("text", ["", "one", "one\n", "one\ntwo", "\n\none\n\nzwei \u00fc\n" + "x" * 200 + "\nend\n"])
+def test_reading_from_the_end_gives_the_same_lines(tmp_path, block, text):
+    f = tmp_path / "t"
+    f.write_text(text, encoding="utf-8")
+    assert list(ext._lines_from_end(f, block))[::-1] == text.encode().split(b"\n")
+
+
+def test_overview_lists_the_newest_records_first_and_skips_an_unfinished_one(ws, monkeypatch):
+    from prismor.runtime.enterprise import audit_trail
+    ext.sync(ws)
+    p = audit_trail.trail_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    rec = lambda n, kind: json.dumps({"record_type": kind, "seq": n, "event": "e"}, separators=(",", ":"))
+    p.write_text("\n".join(rec(n, "extension" if n % 3 == 0 else "tool") for n in range(300))
+                 + '\n{"record_type":"extension","seq":300,"ev')
+    assert [e["seq"] for e in ext.overview(ws, events=5)["events"]] == [297, 294, 291, 288, 285]
+    assert len(ext.overview(ws, events=500)["events"]) == 100
 
 
 def test_personal_workspace_sessions_stay_off_the_org_report(ws, monkeypatch, tmp_path):
@@ -734,3 +805,19 @@ def test_console_reviews_are_ignored_outside_a_managed_workspace(ws, monkeypatch
         {"kind": "skill", "name": "vendor-ai", "sha256": skill["sha256"]}]}}})
     monkeypatch.setattr(workspace_scope, "is_managed", lambda w_: False)
     assert next(r for r in ext.sync(ws) if r["kind"] == "skill" and r["name"] == "vendor-ai")["status"] != "approved"
+
+
+def test_skills_approve_clears_the_dashboard_review_flag_until_the_skill_changes(ws):
+    # #922: `prismor skills approve` wrote only the skills baseline, so the
+    # dashboard kept showing the reviewed skill as unreviewed.
+    from prismor.runtime.skills_audit import approve_skill
+    ext.sync(ws)
+    skill = Path.home() / ".claude" / "skills" / "demo" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(SKILL)
+    row = lambda: next(r for r in ext.overview(ws)["rows"] if r["kind"] == "skill")
+    assert row()["needs_review"]
+    approve_skill(ws, skill)
+    assert not row()["needs_review"]
+    skill.write_text(SKILL + "\nnew line\n")
+    assert row()["needs_review"]

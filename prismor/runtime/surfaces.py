@@ -16,11 +16,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List
 
-#: Surfaces that govern one named agent. The gateway is machine-level (it
-#: fronts MCP servers, not an agent's own tools) so it is reported separately.
-AGENT_SURFACES = ("hook", "mirror")
-
-
 def _mirror_agents(workspace: Path) -> set:
     """Agents `prismor mirror on` currently governs, per its install records."""
     out = set()
@@ -105,3 +100,16 @@ def ungoverned(workspace: Path) -> List[str]:
     """
     return sorted(a for a, s in resolve(workspace).items()
                   if s["possible"] and not s["active"])
+
+
+def unsupported_present() -> List[str]:
+    """Installed coding agents Prismor cannot intercept at all (sweep-only:
+    no hooks, no mirror). Not a gap Prismor can close, but one the owner must
+    see: everything such an agent runs is unscreened."""
+    try:
+        from prismor.runtime.integrations.registry import by_status
+        return sorted(e.id for e in by_status("sweep-only")
+                      if e.kind == "coding-agent" and e.sweep_dir
+                      and Path(e.sweep_dir).expanduser().exists())
+    except Exception:
+        return []
