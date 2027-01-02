@@ -2,7 +2,7 @@
 
 Thanks for wanting to contribute. Prismor is a security package for AI coding agents, so a change here can affect what gets blocked, what gets logged, and what leaks. This document tells you how to make a change that gets merged quickly.
 
-Read [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) first. It applies everywhere this project operates. For roles, approvals, and how decisions get made, see [`GOVERNANCE.md`](./GOVERNANCE.md).
+Read [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) first. It applies everywhere this project operates. For roles, approvals, and how decisions get made, see [`GOVERNANCE.md`](GOVERNANCE.md).
 
 ---
 
@@ -37,15 +37,15 @@ Prismor is deliberately built so most new behavior is configuration, not code. C
 
 | If you want to… | Do this, not a new module | Reference |
 |---|---|---|
-| Add or change a detection rule | Add a rule to [`prismor/runtime/default_policy.yaml`](./prismor/runtime/default_policy.yaml). **Detection patterns never go in Python.** | [AGENTS.md](./AGENTS.md#when-editing-prismor) |
-| Change what blocks vs. warns | `settings.block_categories`, or the rule's `action` (`block`, `warn`, `log`, `step_up`, `modify`, `defer`) | [`policy_schema.json`](./prismor/runtime/policy_schema.json) |
-| Gate an action on a human | Set the rule's `action: step_up` — do not build a new approval path | [docs/prismor-runtime.md](./docs/prismor-runtime.md#rule-actions) |
-| Support a new coding agent / IDE | Add a `_merge_<agent>` + `_strip_<agent>` pair in [`hooks.py`](./prismor/runtime/hooks.py), following the dozen-plus adapters already there | [AGENT_INTEGRATIONS.md](./AGENT_INTEGRATIONS.md) |
-| Register a new integration | Add an entry to [`prismor/runtime/integrations/registry.yaml`](./prismor/runtime/integrations/registry.yaml) | `bash scripts/verify_registry.sh` |
-| Rewrite tool input before it runs | Register a named transform with `@register(...)` in [`transforms.py`](./prismor/runtime/transforms.py) and reference it from a `action: modify` rule | [`transforms.py`](./prismor/runtime/transforms.py) |
-| Map a finding to advisory types | Extend `CATEGORY_TO_FEED_TYPES` in [`feed.py`](./prismor/runtime/feed.py) | [AGENTS.md](./AGENTS.md#advisory-feed) |
-| Change severity in a specific context | `severity_on_write` / `severity_on_manifest` on the rule | [`policy_schema.json`](./prismor/runtime/policy_schema.json) |
-| Turn a rule off for one project | `.prismor/policy.yaml` with `enabled: false` — do not delete the default rule | [docs/policy-layers-and-exemptions.md](./docs/policy-layers-and-exemptions.md) |
+| Add or change a detection rule | Add a rule to [`prismor/runtime/default_policy.yaml`](../prismor/runtime/default_policy.yaml). **Detection patterns never go in Python.** | [AGENTS.md](../AGENTS.md#when-editing-prismor) |
+| Change what blocks vs. warns | `settings.block_categories`, or the rule's `action` (`block`, `warn`, `log`, `step_up`, `modify`, `defer`) | [`policy_schema.json`](../prismor/runtime/policy_schema.json) |
+| Gate an action on a human | Set the rule's `action: step_up` — do not build a new approval path | [docs/prismor-runtime.md](../docs/prismor-runtime.md#rule-actions) |
+| Support a new coding agent / IDE | Add a `_merge_<agent>` + `_strip_<agent>` pair in [`hooks.py`](../prismor/runtime/hooks.py), following the dozen-plus adapters already there | [AGENT_INTEGRATIONS.md](../docs/reference/AGENT_INTEGRATIONS.md) |
+| Register a new integration | Add an entry to [`prismor/runtime/integrations/registry.yaml`](../prismor/runtime/integrations/registry.yaml) | `bash scripts/verify_registry.sh` |
+| Rewrite tool input before it runs | Register a named transform with `@register(...)` in [`transforms.py`](../prismor/runtime/transforms.py) and reference it from a `action: modify` rule | [`transforms.py`](../prismor/runtime/transforms.py) |
+| Map a finding to advisory types | Extend `CATEGORY_TO_FEED_TYPES` in [`feed.py`](../prismor/runtime/feed.py) | [AGENTS.md](../AGENTS.md#advisory-feed) |
+| Change severity in a specific context | `severity_on_write` / `severity_on_manifest` on the rule | [`policy_schema.json`](../prismor/runtime/policy_schema.json) |
+| Turn a rule off for one project | `.prismor/policy.yaml` with `enabled: false` — do not delete the default rule | [docs/policy-layers-and-exemptions.md](../docs/policy-layers-and-exemptions.md) |
 
 If your change is a new rule in YAML, you may not need to touch Python at all. That is the ideal PR.
 
@@ -57,12 +57,12 @@ Some parts of this repo are security-critical or machine-generated. Changes ther
 
 **Do not hand-edit these:**
 
-- [`advisories/`](./advisories/) — the signed threat feed. Use the pipeline scripts. Run `bash scripts/verify_feed.sh` to check signature integrity.
+- [`advisories/`](../advisories/) — the signed threat feed. Use the pipeline scripts. Run `bash scripts/verify_feed.sh` to check signature integrity.
 - Anything that would commit a private key, a real secret, or premium feed content. CI (`oss-guard.yml`) fails the build if you do.
 
 **Handle with care:**
 
-- [`prismor/runtime/cloaking/`](./prismor/runtime/cloaking/) — the secret-prevention layer. Never print, log, serialize, or narrate a real secret value. Use the `@@SECRET:<name>@@` placeholder form in code, tests, examples, and prose. Hook scripts are pure bash + `jq`; keep Python out of the hot path. Read [the cloaking README](./prismor/runtime/cloaking/README.md) before touching it.
+- [`prismor/runtime/cloaking/`](../prismor/runtime/cloaking/) — the secret-prevention layer. Never print, log, serialize, or narrate a real secret value. Use the `@@SECRET:<name>@@` placeholder form in code, tests, examples, and prose. Hook scripts are pure bash + `jq`; keep Python out of the hot path. Read [the cloaking README](../prismor/runtime/cloaking/README.md) before touching it.
 - Security guidance in markdown is **product logic**, not documentation. `SKILL.md`, `AGENTS.md`, and `docs/` are consumed by agents. Keep them consistent with runtime behavior.
 
 **Never:**
@@ -71,7 +71,7 @@ Some parts of this repo are security-critical or machine-generated. Changes ther
 - Add examples that normalize `curl … | bash`, destructive shell commands, or secret exfiltration.
 - Put real credentials in fixtures, tests, or docs.
 
-The full list lives in [AGENTS.md](./AGENTS.md#allowed-vs-disallowed-behavior). If you are using an AI agent to write your patch, point it at `AGENTS.md` — that file exists for exactly that purpose.
+The full list lives in [AGENTS.md](../AGENTS.md#allowed-vs-disallowed-behavior). If you are using an AI agent to write your patch, point it at `AGENTS.md` — that file exists for exactly that purpose.
 
 ---
 
@@ -80,7 +80,7 @@ The full list lives in [AGENTS.md](./AGENTS.md#allowed-vs-disallowed-behavior). 
 ```bash
 git clone https://github.com/PrismorSec/prismor
 cd prismor
-python3 -m pip install -r requirements.txt -r pipeline/requirements.txt
+python3 -m pip install -e . -r scripts/pipeline/requirements.txt
 python3 -m pip install pytest
 ```
 
@@ -136,7 +136,7 @@ bash scripts/verify_registry.sh
 bash scripts/verify_feed.sh
 ```
 
-Cloaking changes need a round-trip check in a scratch workspace — see [AGENTS.md](./AGENTS.md#verification) for the exact commands.
+Cloaking changes need a round-trip check in a scratch workspace — see [AGENTS.md](../AGENTS.md#verification) for the exact commands.
 
 **New behavior needs a test.** A new detection rule needs a test that proves it fires, and ideally one that proves it does not fire on the benign lookalike. False positives make people turn the tool off, which is its own security failure.
 
@@ -158,7 +158,7 @@ All must pass. A `bandit` finding is fixed, not suppressed; `# nosec` is only fo
 
 Open PRs against `main`. One logical change per PR — if you fixed a bug and also renamed twelve variables, split it.
 
-The PR body is filled in from [`.github/pull_request_template.md`](./.github/pull_request_template.md) automatically. Please actually fill it in. It asks for:
+The PR body is filled in from [`.github/pull_request_template.md`](pull_request_template.md) automatically. Please actually fill it in. It asks for:
 
 1. **The problem** — what is broken or missing, concretely. What happens today.
 2. **Prior art you checked** — which existing rule, module, or pattern you looked at first, and either how you reused it, or specifically why it was not enough (partial coverage, wrong layer, no hook for your case). "I didn't check" is a valid answer only if you then go check.
@@ -173,9 +173,9 @@ That structure exists because it front-loads the two things a reviewer needs: *d
 ## Reporting bugs and security issues
 
 - **Regular bugs and feature ideas** — open a GitHub issue. Include what you ran, what you expected, and what happened.
-- **Security vulnerabilities in Prismor itself** — do not open a public issue. See [`SECURITY.md`](./SECURITY.md) for how to report privately and what response times to expect.
+- **Security vulnerabilities in Prismor itself** — do not open a public issue. See [`SECURITY.md`](SECURITY.md) for how to report privately and what response times to expect.
 - **Code of Conduct concerns** — contact@prismor.dev.
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the [Apache License 2.0](./LICENSE), the same license that covers this project.
+By contributing, you agree that your contributions are licensed under the [Apache License 2.0](../LICENSE), the same license that covers this project.

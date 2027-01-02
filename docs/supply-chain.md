@@ -378,7 +378,7 @@ The `prismor` binary at the repo root is a thin shebang wrapper over `supplychai
 
 ## LLM frameworks without a runtime adapter
 
-For frameworks with no runtime adapter, coverage comes from two mechanisms in `supplychain/` and `pipeline/`:
+For frameworks with no runtime adapter, coverage comes from two mechanisms in `supplychain/` and `scripts/pipeline/`:
 
 - **Vulnerability lookups at install time.** `prismor supplychain <pm> install <pkg>` checks the version being installed against OSV and the signed IOC feed. `pipeline/fetch_nvd_intel.py` also tracks NVD CVEs for the names in its `KEYWORDS` list.
 - **Typosquat checks** (`supplychain/scoring/typosquat.py`): an install name that is a near-miss of a popular package is flagged.

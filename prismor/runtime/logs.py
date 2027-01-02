@@ -158,6 +158,14 @@ def _refresh(db, idx: Dict[str, Any]) -> bool:
         return False
     try:
         conn.execute("BEGIN")  # every read below sees the same store
+        shape = tuple(conn.execute(sql).fetchone()[0] for sql in (
+            "PRAGMA schema_version", "SELECT COUNT(*) FROM sessions"))
+        held = idx.get("shape")
+        if held and (shape[0] != held[0] or shape[1] < held[1]):
+            # `prismor storage` ran: compacting renumbers the findings' rowids
+            # (and raises this version), and removing leaves fewer sessions.
+            idx.update(_new_index(recent=idx["sids"] is not None))
+        idx["shape"] = shape
         sids_held = idx["sids"]
         first_recent = sids_held is not None and not idx["last_id"]
         # The first recent read needs only to know which sessions to bring in.

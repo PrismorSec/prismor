@@ -2,7 +2,7 @@
 # advisory feed under /feed/, rebuilt once a day by src/worker.js, and a
 # caching proxy for OSV.dev under /osv/ that counts which packages are checked.
 #
-# Deploy: cd deploy/assets && wrangler deploy
+# Deploy: cd packaging/assets-worker && wrangler deploy
 # One-time setup for the feed:
 #   wrangler kv namespace create FEED        (put the id it prints below)
 #   wrangler secret put PRISMOR_SIGNING_PRIVATE_KEY   (PEM, the feed signing key)

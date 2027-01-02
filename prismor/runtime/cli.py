@@ -516,11 +516,27 @@ def _cmd_proxy_mint(args: argparse.Namespace, rest: List[str]) -> Any:
 
 
 # ── proxy: the LLM lane ──────────────────────────────────────────────
+#: The parser's defaults, to tell which options were given.
+_PROXY_DEFAULTS = {"port": 7080, "host": "127.0.0.1", "mode": None, "config": None,
+                   "session_id": "", "agent_name": "", "judge": "", "judge_budget_ms": 0, "lock_network": False}
+
+
 def _cmd_proxy(args: argparse.Namespace, **_: Any) -> Any:
     from pathlib import Path as _Path
     warp_cmd = [a for a in (getattr(args, "warp_command", None) or [])]
     if warp_cmd and warp_cmd[0] == "mint":
         return _cmd_proxy_mint(args, warp_cmd[1:])
+    if warp_cmd and warp_cmd[0] in ("connect", "disconnect", "status"):
+        from prismor.runtime.proxy_connect import main as _connect
+        # These words take their own options; one written before them belongs to
+        # running a proxy and would be dropped without a word.
+        early = [f"--{k.replace('_', '-')}" for k, v in _PROXY_DEFAULTS.items() if getattr(args, k, v) != v]
+        if early:
+            sys.exit(f"prismor proxy: {', '.join(early)} does nothing before `{warp_cmd[0]}`. Options go after "
+                     f"it: prismor proxy {' '.join(warp_cmd)}"
+                     + (f" --mode {args.mode}" if args.mode and warp_cmd[0] == "connect" else ""))
+        sys.exit(_connect(warp_cmd))
+    args.mode = args.mode or "observe"
     if warp_cmd and warp_cmd[0] == "--":
         warp_cmd = warp_cmd[1:]
     if warp_cmd:
@@ -985,6 +1001,11 @@ def _cmd_trail(args: argparse.Namespace, **_: Any) -> Any:
 def _cmd_query(args: argparse.Namespace, **_: Any) -> Any:
     _run_query(args)
     return
+
+
+def _cmd_storage(args: argparse.Namespace, **_: Any) -> Any:
+    from prismor.runtime import storage
+    raise SystemExit(storage.run(args.action, args.older_than, args.json))
 
 
 def _cmd_docs(args: argparse.Namespace, **_: Any) -> Any:
@@ -3908,6 +3929,7 @@ _COMMANDS: Dict[str, Any] = {
     "doctor": _cmd_doctor,
     "trail": _cmd_trail,
     "query": _cmd_query,
+    "storage": _cmd_storage,
     "docs": _cmd_docs,
     "attest": _cmd_attest,
     "discover": _cmd_discover,
@@ -4072,7 +4094,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _pp.add_argument("--port", type=int, default=7080, help="Port to listen on (default: 7080)")
     _pp.add_argument("--host", default="127.0.0.1", help="Host to bind (default: 127.0.0.1)")
-    _pp.add_argument("--mode", choices=["observe", "enforce"], default="observe",
+    _pp.add_argument("--mode", choices=["observe", "enforce"], default=None,
                      help="observe=log only (default), enforce=block policy violations")
     _pp.add_argument("--workspace", default=None,
                      help="Workspace for policy + session store (default: $PRISMOR_HOME/surfaces/proxy). "
@@ -4100,7 +4122,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Optional: `-- <agent> [args...]` runs the agent behind the proxy "
                           "with no base URL (HTTPS_PROXY + a local CA trusted by that agent only), "
                           "so Claude Code keeps /remote-control and connectors. Needs openssl. Or "
-                          "`mint --task ID [--ttl 2h] [--max-usd 10]`: print a key that works for one task")
+                          "`mint --task ID [--ttl 2h] [--max-usd 10]`: print a key that works for one task. "
+                          "Or `connect <agent>...|all`, `disconnect <agent>...|all`, `status`: keep Claude Code, "
+                          "Codex, Grok Build or Antigravity on the proxy")
 
     # ── elevenlabs: route ElevenLabs voice agents through the proxy ──────
     _elp = subparsers.add_parser(
@@ -4340,6 +4364,18 @@ def build_parser() -> argparse.ArgumentParser:
     query_parser.add_argument("--limit", type=_nonneg_int, default=200, help="Max rows (0 = no cap; default 200)")
     query_parser.add_argument("--format", choices=["json", "jsonl", "table"], default="json")
     query_parser.add_argument("--path", action="store_true", help="Print the store path and exit")
+
+    storage_parser = subparsers.add_parser(
+        "storage",
+        help="What takes the space in Prismor's folder; a person can remove old session data",
+    )
+    storage_parser.add_argument(
+        "action", nargs="?", choices=["remove", "compact"],
+        help="remove: delete the sessions --older-than picks. compact: give the database's free space back to "
+             "the disk. Both need a terminal and the Prismor password. Leave out to only look")
+    storage_parser.add_argument("--older-than", metavar="DAYS",
+                                help="Age, for example 90d (at least 7d). Without `remove` it only shows what would go")
+    storage_parser.add_argument("--json", action="store_true", help="Output raw JSON")
 
     docs_parser = subparsers.add_parser("docs", help="Print a bundled doc page, or list them")
     docs_parser.add_argument("name", nargs="?", help="Page name, e.g. query-your-data (.md optional)")
@@ -5977,9 +6013,11 @@ def _warn_enrolled_self_heal(workspace: Path, scope: str, agents: List[str]) -> 
 
 
 def _hooked_twice(project: Iterable[str], global_: Iterable[str], workspace: Path) -> List[str]:
-    """Agents hooked at both scopes. In ~ both can be one file, hooked once."""
+    """Agents whose calls two hooks screen here. In ~ both scopes can be one file,
+    hooked once, and a recorded project hook makes the global one step aside."""
     from prismor.runtime.hooks import shares_global_config
-    return sorted(a for a in set(project) & set(global_) if not shares_global_config(a, workspace))
+    return sorted(a for a in set(project) & set(global_) if not shares_global_config(a, workspace)
+                  and not _global_hook_yields(a, {"cwd": str(workspace)}, None))
 
 
 def _hooks_by_scope(workspace: Path, checks: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Dict[str, Optional[str]]]:
@@ -6310,6 +6348,21 @@ def _run_trail(args) -> None:
             span = f"record {lo}" if lo == hi else f"records {lo}–{hi}"
             print(f"  ⚠ gap: {span} missing — crash and deletion look identical locally; "
                   f"compare against a saved checkpoint (prismor trail checkpoint) to tell them apart")
+        _lost = report["unrecorded"]
+        for note in _lost[:_cap]:
+            _when = datetime.fromtimestamp(note["t"]).strftime("%Y-%m-%d %H:%M:%S") if isinstance(
+                note.get("t"), (int, float)) else "unknown time"
+            print(f"  ⚠ no record: {note.get('tool_name') or 'a call'} started {_when} by "
+                  f"{note.get('agent') or 'an agent'}, session {note.get('session_id') or '-'}")
+        if len(_lost) > _cap:
+            print(f"  … and {len(_lost) - _cap} more call(s) with no record (--json for all)")
+        if _lost:
+            print("  These calls were started, and their verdict was never written. The hook may have been "
+                  "stopped, run out of time, or failed to write. Set PRISMOR_AUDIT_STRICT=1 to refuse a call "
+                  "whose record cannot be written.")
+        if report["starts_missing"]:
+            print(f"  ⚠ {report['starts_missing']} record(s) have no start note: "
+                  "started.jsonl was cut or replaced, so calls with no record may be missing from this list")
         for err in report["errors"]:
             where = f"seq {err['seq']}" if err.get("seq") is not None else f"line {err.get('line')}"
             if err.get("seq") is None and err.get("line") is None:
@@ -6880,6 +6933,37 @@ def _revoked_note() -> str:
     return f" — revoked by org{when}, org policy no longer applies"
 
 
+def _call_outcome(states: Dict[str, Dict[str, Any]], blocking: Optional[int], pause: Optional[Dict[str, Any]]) -> str:
+    """What happens to a call here, in one phrase, from ``suggestions.agent_states``
+    and how many rules block. The hook's own ``--mode`` is not it, and neither is
+    the org policy's ``default_mode``: that is only what rules without a mode do."""
+    by: Dict[str, List[str]] = {"block": [], "watch": [], "stop": []}
+    for agent, state in sorted(states.items()):
+        by[state["state"]].append(agent)
+    if pause is not None:
+        from prismor.runtime import pause as _pause
+        block = ("paused: calls are logged, not blocked" if _pause.lifts_floor(pause)
+                 else "paused: only the safety floor blocks")
+    elif blocking == 0:
+        block = "enforce, but no rule is set to block"
+    else:
+        block = "enforce: a call that matches a blocking rule is stopped"
+    watch = "observe: calls are logged, not blocked"
+    if by["watch"]:
+        try:
+            from prismor.runtime import decisions
+            limits = sum(1 for d in decisions.list_all() if d.get("action") in ("ask", "deny"))
+        except Exception:
+            limits = 0
+        if limits:  # these act on an agent on observe as well
+            watch += f", except {limits} you set to ask or deny"
+    parts = [(by["block"], block), (by["watch"], watch), (by["stop"], "stopped: every call is refused")]
+    parts = [(names, text) for names, text in parts if names]
+    if len(parts) == 1:
+        return parts[0][1]
+    return "; ".join(f"{', '.join(names)}: {text}" for names, text in parts)
+
+
 def _print_status_overview(workspace: Path) -> None:
     """One-shot health check: hooks, pause, policy, cloak.
 
@@ -6893,7 +6977,16 @@ def _print_status_overview(workspace: Path) -> None:
     ws_display = str(workspace).replace(home, "~")
 
     print()
-    print(f"  {_color('PRISMOR', _BOLD)}  status  {_color('v' + __version__, _DIM)}")
+    # From the cached lookup only: status makes no network call for it.
+    newer = None
+    if not os.environ.get("PRISMOR_NO_UPDATE_CHECK"):
+        try:
+            from prismor.runtime.version_check import newer_known_version
+            newer = newer_known_version(__version__)
+        except Exception:
+            pass
+    print(f"  {_color('PRISMOR', _BOLD)}  status  {_color('v' + __version__, _DIM)}"
+          + (f"  {_color(f'{newer} is out: prismor update', _YELLOW)}" if newer else ""))
     print(f"  {_color('─' * 50, _DIM)}")
     print()
     print(f"  {_color('Workspace:', _GREEN)}   {ws_display}")
@@ -6919,41 +7012,54 @@ def _print_status_overview(workspace: Path) -> None:
     # hook on top and every tool call was then evaluated twice.
     from prismor.runtime.hooks import hook_health
     hooks_by_scope: Dict[str, List[str]] = {"project": [], "global": [], "system": []}
-    modes_by_scope: Dict[str, Optional[str]] = {"project": None, "global": None, "system": None}
+    hook_modes: Dict[str, Dict[str, Optional[str]]] = {}
     hook_checks = hook_health(workspace, check_client=True, scopes=("project", "global", "system"))
     for check in hook_checks:
         if check["configured"]:
-            scope_name = check["scope"]
-            hooks_by_scope[scope_name].append(check["agent"])
-            if check["mode"] == "enforce" or modes_by_scope[scope_name] is None:
-                modes_by_scope[scope_name] = check["mode"]
+            hooks_by_scope[check["scope"]].append(check["agent"])
+            hook_modes.setdefault(check["agent"], {})[check["scope"]] = check["mode"]
 
     agents_with_hooks = sorted(set().union(*hooks_by_scope.values()))
-    # Effective mode: enforce wins if any scope enforces (all the hooks run).
-    mode: Optional[str] = None
-    for _m in modes_by_scope.values():
-        if _m == "enforce":
-            mode = "enforce"
-        elif _m == "observe" and mode is None:
-            mode = "observe"
 
-    # On an enrolled device the signed org policy outranks the hook's local
-    # --mode (runtime.evaluate_tool_call), so report what actually applies.
-    mode_source = ""
+    engine = blocking = None
     try:
-        from prismor.runtime.enterprise import identity as _identity, remote_policy as _remote
-        if _identity.is_enrolled():
-            _org = ((_remote.verify_and_load() or {}).get("settings") or {}).get("default_mode")
-            if _org in ("enforce", "observe"):
-                mode, mode_source = _org, f" — org policy v{_remote.current_version()}"
-        mode_source = mode_source or _revoked_note()
+        engine = PolicyEngine(workspace=workspace)
+        from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS
+        blocking = sum(1 for r in engine.rules
+                       if r.id not in _SELF_PROTECTION_RULE_IDS and engine._resolve_mode(r) == "enforce")
     except Exception:
         pass
+    try:
+        from prismor.runtime import pause as _pause
+        _pstate = _pause.active_state()
+    except Exception:
+        _pstate = None
+
+    # What each agent's calls get here, resolved in the order the hook does it.
+    states: Dict[str, Dict[str, Any]] = {}
+    try:
+        from prismor.runtime.suggestions import agent_states
+        states = agent_states(workspace, agents_with_hooks, engine)
+    except Exception:
+        pass
+    blocked_for = [a for a, s in states.items() if s["state"] != "watch"]
+    logged_only = [a for a, s in states.items() if s["state"] == "watch"]
+    org_meta = getattr(engine, "remote_policy_meta", None)
+    mode_source = ""
+    if org_meta:
+        _v = org_meta.get("version")
+        mode_source = " — org policy" + (f" v{_v}" if _v is not None else "")
+    try:
+        from prismor.runtime.enterprise import identity as _identity
+        enrolled = _identity.is_enrolled()
+    except Exception:
+        enrolled = False
 
     if agents_with_hooks:
-        mode_color = _GREEN if mode == "enforce" else _YELLOW
-        mode_str = _color(mode or "unknown", mode_color) + mode_source
-        print(f"  {_color('Hooks:', _GREEN)}       installed  ({mode_str}; configured)")
+        mode_str = (_color(_call_outcome(states, blocking, _pstate),
+                           _GREEN if blocking and not logged_only and _pstate is None else _YELLOW)
+                    if states else _color("mode unknown", _YELLOW))
+        print(f"  {_color('Hooks:', _GREEN)}       installed  ({mode_str}{mode_source or _revoked_note()})")
         for _scope_name, _label in (("project", "project:"), ("global", "global: ")):
             _names = ", ".join(sorted(set(hooks_by_scope[_scope_name])))
             print(f"               {_label} {_names or _color('not installed', _DIM)}")
@@ -6971,9 +7077,21 @@ def _print_status_overview(workspace: Path) -> None:
         if _both:
             print(f"  {_color('Note:', _YELLOW)}        {', '.join(_both)} hooked at both scopes — each tool call is "
                   f"screened twice. Remove one: prismor uninstall-hooks --agent {_both[0]} --scope project|global")
-        if modes_by_scope["project"] and modes_by_scope["global"] and modes_by_scope["project"] != modes_by_scope["global"]:
-            print(f"  {_color('Note:', _YELLOW)}        project hooks are {modes_by_scope['project']}, global hooks are "
-                  f"{modes_by_scope['global']} — enforce wins")
+        # The hook files say one thing and calls get another: say which one counts.
+        if enrolled and blocked_for and any(m == "observe" for ms in hook_modes.values() for m in ms.values()):
+            print(f"  {_color('Note:', _DIM)}        some hooks were installed as observe. On an enrolled computer "
+                  "that does not count: the rules decide.")
+        elif not enrolled:
+            for _agent, _modes in sorted(hook_modes.items()):
+                if not _modes.get("project") or len(set(_modes.values())) < 2:
+                    continue
+                if _global_hook_yields(_agent, {"cwd": str(workspace)}, None):
+                    print(f"  {_color('Note:', _YELLOW)}        {_agent}: the project hook ({_modes['project']}) "
+                          "decides in this folder; the global hook steps aside")
+                else:
+                    print(f"  {_color('Note:', _YELLOW)}        {_agent}: "
+                          + ", ".join(f"{s} hook is {m or 'unknown'}" for s, m in _modes.items())
+                          + "; both run, so enforce counts")
     else:
         print(f"  {_color('Hooks:', _GREEN)}       {_color('not installed', _YELLOW)}")
 
@@ -7005,11 +7123,6 @@ def _print_status_overview(workspace: Path) -> None:
 
     # Paused? Local enforcement is suspended without uninstalling the hooks
     # (observe-mode screening/telemetry keeps running).
-    try:
-        from prismor.runtime import pause as _pause
-        _pstate = _pause.active_state()
-    except Exception:
-        _pstate = None
     if _pstate is None:
         print(f"  {_color('Paused:', _GREEN)}      no")
     else:
@@ -7035,12 +7148,12 @@ def _print_status_overview(workspace: Path) -> None:
 
     try:
         from prismor.runtime.enterprise import proxy_route as _route
-        _routing = _route.status()
+        _routing = _route.status(every=True)
     except Exception:
         _routing = None
     if _routing is not None:
         _up = "running" if _routing["up"] else _color("not running", _RED)
-        print(f"  Org proxy:   {_up}  ({', '.join(f'{a}: {v}' for a, v in _routing['agents'].items()) or 'no agents'})")
+        print(f"  Proxy:       {_up}  ({', '.join(f'{a}: {v}' for a, v in _routing['agents'].items()) or 'no agents'})")
 
     # Cloaking — lazy import so the cloaking subsystem stays optional
     cloak_state = "unknown"
@@ -7073,22 +7186,18 @@ def _print_status_overview(workspace: Path) -> None:
             print(f"  {_color('OpenCode cloak:', _GREEN)} plugin masks output and fills placeholders")
 
     # Rules
-    blocking = None
-    try:
-        engine = PolicyEngine(workspace=workspace)
-        from prismor.runtime.policy_engine import _SELF_PROTECTION_RULE_IDS
-        blocking = sum(1 for r in engine.rules
-                       if r.id not in _SELF_PROTECTION_RULE_IDS and engine._resolve_mode(r) == "enforce")
+    if engine is not None:
         print(f"  {_color('Policy:', _GREEN)}      {_policy_layers(engine, workspace)}")
-        print(f"  {_color('Rules:', _GREEN)}       {len(engine.rules)} active, {blocking} block")
+        _only_log = (" (they only log here)" if states and not blocked_for else
+                     f" (they only log for {', '.join(logged_only)})" if logged_only else "")
+        print(f"  {_color('Rules:', _GREEN)}       {len(engine.rules)} active, "
+              f"{blocking} set to block{_only_log if blocking else ''}")
         if engine.project_policy_error:
             _kept = ("its last valid version is enforced" if engine.project_policy_fallback
                      else "only built-in and org rules apply")
             print(f"  {_color('Policy:', _RED)}      INVALID, {_kept}: {engine.project_policy_error}")
             print(f"               Fix it, then: prismor policy validate")
-    except Exception:
-        engine = None
-    if mode == "enforce" and blocking == 0:
+    if blocked_for and blocking == 0:
         print(f"  {_color('Note:', _YELLOW)}        {_color('enforce, but no rules are opted in to block: nothing is stopped yet', _YELLOW)}")
 
     # Advisory feed: date and source. Nothing is downloaded here.
@@ -7110,10 +7219,20 @@ def _print_status_overview(workspace: Path) -> None:
         print(f"  {_color('Next:', _CYAN)} prismor status   (in a normal terminal)")
     elif not agents_with_hooks:
         print(f"  {_color('Next:', _CYAN)} prismor setup   (or scripted: prismor setup --non-interactive --mode enforce --recommended)")
-    elif mode == "observe":
-        print(f"  {_color('Tip:', _DIM)}  observe mode logs only. Switch with:")
+    elif logged_only and all(states[a]["lockedBy"] for a in logged_only):
+        print(f"  {_color('Tip:', _DIM)}  your organization has {', '.join(logged_only)} on observe: calls are logged, "
+              "not blocked. An admin can change that in the console.")
+    elif logged_only and blocked_for:
+        _who = logged_only[0]
+        _where = next((s for s in ("project", "global", "system") if s in hook_modes.get(_who, {})), "global")
+        print(f"  {_color('Tip:', _DIM)}  {', '.join(logged_only)}: calls are logged, not blocked. To block there too:")
+        print(f"        prismor install-hooks --agent {_who} --scope {_where} --mode enforce")
+    elif logged_only:
+        print(f"  {_color('Tip:', _DIM)}  calls are logged, not blocked. To block:")
         print(f"        prismor setup --mode enforce --recommended   (picks the rules that block)")
-    elif mode == "enforce" and blocking == 0:
+    elif blocked_for and blocking == 0 and org_meta:
+        print(f"  {_color('Next:', _CYAN)} an admin of your organization can pick the rules that block, in the console")
+    elif blocked_for and blocking == 0:
         print(f"  {_color('Next:', _CYAN)} prismor setup --mode enforce --recommended   (pick the rules that block)")
     print()
 

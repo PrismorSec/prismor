@@ -2,7 +2,7 @@
 
 This document describes how the Prismor open-source project is run: who makes decisions, how those decisions get made, and how someone moves from first PR to maintainer.
 
-It covers the public repository at [github.com/PrismorSec/prismor](https://github.com/PrismorSec/prismor) and the community spaces listed in the [Code of Conduct](./CODE_OF_CONDUCT.md#scope). For how to make a change, see [`CONTRIBUTING.md`](./CONTRIBUTING.md). For behavior, see [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md).
+It covers the public repository at [github.com/PrismorSec/prismor](https://github.com/PrismorSec/prismor) and the community spaces listed in the [Code of Conduct](CODE_OF_CONDUCT.md#scope). For how to make a change, see [`CONTRIBUTING.md`](CONTRIBUTING.md). For behavior, see [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
 ---
 
@@ -10,7 +10,7 @@ It covers the public repository at [github.com/PrismorSec/prismor](https://githu
 
 - **Open by default.** Design discussion, review, and decisions happen in public issues, pull requests, and discussions. Security embargoes are the one exception.
 - **Security posture outranks velocity.** Prismor decides what AI agents are allowed to do. A change that weakens a default, widens what gets through, or touches secret handling gets more scrutiny than one that adds a feature, regardless of who wrote it.
-- **Reuse over invention.** Most changes belong in configuration or an existing seam. Reviewers are expected to push back on new abstractions when options 1–3 of the [contribution ladder](./CONTRIBUTING.md#the-one-rule-that-matters-most) would have covered.
+- **Reuse over invention.** Most changes belong in configuration or an existing seam. Reviewers are expected to push back on new abstractions when options 1–3 of the [contribution ladder](CONTRIBUTING.md#the-one-rule-that-matters-most) would have covered.
 - **Merit, not affiliation.** Roles are earned through sustained, high-quality contribution and review. Employment at Prismor does not grant a role by itself, and not being employed there does not exclude anyone.
 - **Tooling-neutral.** Contributions written with AI agents are held to the same bar as any other, no higher and no lower.
 
@@ -29,7 +29,7 @@ Prismor has four roles. Each one includes everything the role before it can do.
 
 ### Contributor
 
-No sign-up required. Follow the [Code of Conduct](./CODE_OF_CONDUCT.md) and [`CONTRIBUTING.md`](./CONTRIBUTING.md). Contributions are licensed under [Apache 2.0](./LICENSE).
+No sign-up required. Follow the [Code of Conduct](CODE_OF_CONDUCT.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md). Contributions are licensed under [Apache 2.0](../LICENSE).
 
 ### Triager
 
@@ -75,7 +75,7 @@ Anyone may step down from a role at any time by opening a PR against [Current ma
 
 A reviewer or maintainer who has not reviewed, merged, or participated in project decisions for 6 months may be moved to Emeritus by a majority of the other maintainers, after a private check-in. Emeritus members can return through a lighter process: one maintainer's nomination and no objection within 7 days.
 
-Roles may also be removed for a Code of Conduct violation, handled under the [enforcement process](./CODE_OF_CONDUCT.md#enforcement).
+Roles may also be removed for a Code of Conduct violation, handled under the [enforcement process](CODE_OF_CONDUCT.md#enforcement).
 
 ---
 
@@ -89,7 +89,7 @@ Most decisions are made by **lazy consensus** in the relevant PR or issue: a pro
 
 A PR can merge when:
 
-1. CI is green, including `oss-guard` and `security-regression` (see [What CI checks](./CONTRIBUTING.md#what-ci-checks))
+1. CI is green, including `oss-guard` and `security-regression` (see [What CI checks](CONTRIBUTING.md#what-ci-checks))
 2. It has the approvals required for the area it touches:
 
 | Change touches | Required approvals |
@@ -120,13 +120,13 @@ If votes are tied, the proposal fails and the status quo stands.
 
 Changes to these paths follow the stricter approval rule above:
 
-- [`prismor/runtime/cloaking/`](./prismor/runtime/cloaking/) — secret prevention. Real secret values are never printed, logged, or committed; use the `@@SECRET:<name>@@` placeholder form.
-- [`default_policy.yaml`](./prismor/runtime/default_policy.yaml), and the policy engine — anything that changes what is blocked, warned, or allowed by default.
-- [`prismor/runtime/hooks.py`](./prismor/runtime/hooks.py) and the hook dispatcher — the enforcement path.
-- [`pipeline/`](./pipeline/), [`keys/`](./keys/), and the signing scripts — the threat feed supply chain.
-- Anything under [`.github/workflows/`](./.github/workflows/) — CI is a security control here.
+- [`prismor/runtime/cloaking/`](../prismor/runtime/cloaking/) — secret prevention. Real secret values are never printed, logged, or committed; use the `@@SECRET:<name>@@` placeholder form.
+- [`default_policy.yaml`](../prismor/runtime/default_policy.yaml), and the policy engine — anything that changes what is blocked, warned, or allowed by default.
+- [`prismor/runtime/hooks.py`](../prismor/runtime/hooks.py) and the hook dispatcher — the enforcement path.
+- [`scripts/pipeline/`](../scripts/pipeline/), [`keys/`](../keys/), and the signing scripts — the threat feed supply chain.
+- Anything under [`.github/workflows/`](workflows/) — CI is a security control here.
 
-[`advisories/`](./advisories/) is never hand-edited. It is produced by the pipeline and signed; see [`CLAUDE.md`](./CLAUDE.md#working-in-this-repo).
+[`advisories/`](../advisories/) is never hand-edited. It is produced by the pipeline and signed; see [`CLAUDE.md`](../.claude/CLAUDE.md#working-in-this-repo).
 
 ---
 
@@ -134,7 +134,7 @@ Changes to these paths follow the stricter approval rule above:
 
 - Only maintainers cut releases to PyPI and npm, via the release workflows.
 - Only maintainers hold feed signing keys. Keys never enter the public repository; `oss-guard` enforces this.
-- A release that weakens a default policy must say so in [`CHANGELOG.md`](./CHANGELOG.md) under its own heading, not buried in a list.
+- A release that weakens a default policy must say so in [`CHANGELOG.md`](../CHANGELOG.md) under its own heading, not buried in a list.
 
 ## Security response
 
