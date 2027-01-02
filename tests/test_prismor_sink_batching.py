@@ -183,3 +183,18 @@ def test_first_upload_carries_device_status_once(monkeypatch, tmp_path):
     assert [r.get("type") for r in uploads[0]] == ["device_status", None]
     assert [r.get("type") for r in uploads[1]] == [None]
     assert len(seen) == 1 and str(seen[0]) == str(tmp_path)
+
+
+def test_the_generic_event_is_built_only_for_a_sink_that_takes_it(monkeypatch, tmp_path):
+    """Scrubbing that event works out every encoded form of every vault value."""
+    _setup(monkeypatch, tmp_path, "observed")
+    built, sent = [], []
+    real = sinks._build_event
+    monkeypatch.setattr(sinks, "_build_event", lambda *a, **k: built.append(1) or real(*a, **k))
+    monkeypatch.setitem(sinks._DISPATCHERS, "file", lambda cfg, event: sent.append(event))
+
+    sinks.dispatch([_finding()], [{"type": "prismor"}], raw_event={"type": "shell"})
+    assert built == [] and spool.pending_count() == 1
+
+    sinks.dispatch([_finding()], [{"type": "prismor"}, {"type": "file"}], raw_event={"type": "shell"})
+    assert len(sent) == 1 and spool.pending_count() == 2

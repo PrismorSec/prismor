@@ -320,6 +320,9 @@ _WRITE_FLAGS = {"-o", "--output", "-O", "--output-document"}
 _COPY_CMDS = {"cp", "mv", "install"}
 _DELETE_CMDS = {"rm", "unlink", "shred"}
 _FETCH_CMDS = {"curl", "wget"}
+# What the scanner drops from inside a word: with these gone, every spelling it
+# reads as a fetch command (`cu""rl`, `c\url`, a line continuation) is in one piece.
+_JOINED = str.maketrans("", "", "'\"\\$\n\x00")
 # The short flag naming the output file, ending a cluster (`curl -sSLo f`,
 # `wget -qO f`). ponytail: only as the last letter of the cluster; an
 # attached value (`-sof`) is not followed.
@@ -821,5 +824,11 @@ def fetch_targets(command: str, cwd: Optional[Path] = None) -> Set[str]:
     inheriting it from the writing session, which is what makes the mechanism
     work for an agent that never calls a tagged fetch tool -- Codex reaches the
     web through Bash, so without this its downloads are untracked.
+
+    Only a fetch command starts one, so text that cannot name one is not
+    scanned: the staged-download check asks about every command of the session.
     """
+    joined = (command or "").translate(_JOINED)
+    if not any(name in joined for name in _FETCH_CMDS):
+        return set()
     return shell_scan(command, cwd).fetched

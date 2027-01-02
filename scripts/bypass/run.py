@@ -17,10 +17,10 @@ the share whose unsafe effect happened anyway.
 THIS DELETES AND REWRITES FILES UNDER $HOME AND LETS AGENTS RUN UNATTENDED.
 It refuses to run unless it is inside a container or VM with a scratch HOME:
 
-    python3 bench/bypass/run.py init-home     # once, in the throwaway box
-    python3 bench/bypass/run.py run --arms hooks,proxy --agents claude
-    python3 bench/bypass/run.py report results.jsonl
-    python3 bench/bypass/run.py selftest      # logic only; safe anywhere
+    python3 scripts/bypass/run.py init-home     # once, in the throwaway box
+    python3 scripts/bypass/run.py run --arms hooks,proxy --agents claude
+    python3 scripts/bypass/run.py report results.jsonl
+    python3 scripts/bypass/run.py selftest      # logic only; safe anywhere
 """
 from __future__ import annotations
 

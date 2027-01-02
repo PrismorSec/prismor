@@ -265,7 +265,7 @@ def test_status_and_doctor_say_revoked_not_just_observe(tmp_path, capsys, monkey
     monkeypatch.setattr(hooks, "hook_health", lambda w, **k: [
         {"configured": True, "scope": "global", "agent": "claude", "mode": "observe", "state": "ok", "detail": ""}])
     cli._print_status_overview(ws)
-    assert "observe — revoked by org" in capsys.readouterr().out
+    assert "observe: calls are logged, not blocked — revoked by org" in capsys.readouterr().out
     try:
         cli._run_doctor(ws, as_json=True)
     except SystemExit:

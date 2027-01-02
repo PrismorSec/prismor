@@ -5,7 +5,7 @@ into `.prismor/policy.yaml` and `.prismor/agents.yaml` — setting enforcement,
 egress, tool access, tag rules, the sandbox and the data boundary together,
 in one command.
 
-![The Prismor governance modes](../assets/prismor-modes.png)
+![The Prismor governance modes](../.github/assets/prismor-modes.png)
 
 A mode is **not** a new enforcement path. It writes the same primitives the
 policy engine already reads, so `PolicyEngine.evaluate` never learns that modes
