@@ -1,6 +1,7 @@
 ## [Unreleased]
 
 ### Changed
+- **Rules suggested by `prismor learn` match the command that recurred.** They matched the bare command name, so one learned from `npm run build` warned on every npm call. Running it again no longer saves copies, and old suggestions of that kind are retired.
 - **The `api` judge defaults to `gpt-6-luna` when only an OpenAI key is set.** OpenAI shuts `gpt-4o-mini` down on January 14, 2027. The direct call asks for no reasoning, to keep the hook fast. If you set `gpt-4o-mini` yourself (`PRISMOR_SEMANTIC_MODEL`, `settings.semantic_guard.model` or `--judge-model`), change it before then.
 - **`prismor elevenlabs disconnect` falls back to `gpt-6-luna`.** It applies only when Prismor has no record of the agent's original model. It was `gpt-4o-mini`.
 - **Framework examples use `gpt-6-luna`.** Agno, AG2, LlamaIndex and smolagents need reasoning turned off for tool calls, and their examples now show how.
@@ -16,6 +17,7 @@
 - **Checks repeat much less work in long sessions and with many saved secrets.** Before a script ran, Prismor read every earlier command of the session in full to look for downloads. It now does that only for commands that can name a download tool. It no longer prepares a log-export copy of each event when no export is set up, it reads the vault once per call, and it keeps its place in a session log it has not finished reading. On a busy computer this work could use up the 8-second limit, which blocks the call. What is checked and recorded is the same.
 
 ### Added
+- **A reviewer's false-positive label becomes a tested exception.** `prismor learn --console` drafts an exception for that exact command, checks that the known attacks its rule catches are still caught, and `prismor learn --apply <id>` adds it after your Prismor password. Where your organization enforces the rule, the report links the event on the console instead.
 - `prismor storage` shows what takes the space in Prismor's folder. A person can remove old session data with
   `prismor storage remove --older-than 90d` and shrink the database with `prismor storage compact`.
 
@@ -24,6 +26,9 @@
   settings taken together, and says when a newer release is out.
 - An instruction file that changed outside a git repository is no longer reported as "git is unavailable", and the
   same unchanged finding is stored once instead of in every session.
+
+### Security
+- **An agent can no longer accept a learned rule by itself.** `prismor learn --apply` changes policy, and the self-edit rule did not cover it.
 
 ## [1.97.1] — 2026-12-31
 
