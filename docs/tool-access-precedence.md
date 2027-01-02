@@ -29,7 +29,8 @@ toggles):
   one condition nothing can override. It blocks *every* tool for that agent,
   not just one.
 - An **org deny** for a tool always blocks, regardless of what a local file
-  says.
+  says. It also beats an org **approval** rule that covers the same call, in
+  whichever order the two were added.
 - An **org allow** is a real override, not just "no deny exists." Toggling a
   tool to "Allowed" on the dashboard writes a signed rule that lifts a local
   `.prismor/agents.yaml` deny and a session's scoped-agent restriction for

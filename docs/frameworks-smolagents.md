@@ -49,8 +49,11 @@ action.
 from smolagents import ToolCallingAgent, OpenAIServerModel
 from prismor.smolagents import guard_agent
 
+class Gpt6Model(OpenAIServerModel):
+    supports_stop_parameter = False   # gpt-6 models reject `stop`
+
 agent = ToolCallingAgent(tools=[run_shell, lookup_order],
-                         model=OpenAIServerModel(model_id="gpt-4o-mini"))
+                         model=Gpt6Model(model_id="gpt-6-luna", reasoning_effort="none"))
 guard_agent(agent, name="support-bot", mode="enforce")   # after construction
 agent.run("Look up order 4417")
 ```
@@ -76,7 +79,7 @@ with use_subject("user:alice"):       # per request; or guard_agent(..., subject
 
 Live-tested on smolagents 1.26.0 with a `ToolCallingAgent` on `gpt-6-luna`, reporting to the console through an agent key: a benign order lookup ran, and a `curl -X POST ... -d @/etc/passwd` tool call was denied before the tool ran. With a `CodeAgent`, the same call made from the model's generated Python was denied too.
 
-> smolagents 1.26 does not know the gpt-6 models yet: it sends `stop` and the default reasoning effort, which the API rejects with tools. Subclass `OpenAIServerModel` with `supports_stop_parameter` returning `False`, and pass `reasoning_effort="none"`.
+> smolagents 1.26 does not know the gpt-6 models yet: it sends `stop` and the default reasoning effort, which the API rejects with tools. Subclass `OpenAIServerModel` with `supports_stop_parameter = False`, as above, and pass `reasoning_effort="none"`.
 
 ## See also
 

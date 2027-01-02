@@ -104,7 +104,7 @@ _DASHBOARD_HTML = Path(__file__).with_name("dashboard.html")
 # Chart.js, marked and the logo ship with the package: a CDN copy left the
 # dashboard on its loading screen with no network (initCharts threw first).
 _STATIC_DIR = Path(__file__).with_name("static")
-_STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".png": "image/png"}
+_STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".png": "image/png", ".woff2": "font/woff2"}
 # Routes whose JSON carries raw event text (commands, URLs, prompts, results).
 _EVENT_TEXT_ROUTES = frozenset({
     "/api/events", "/api/logs", "/api/logs/event", "/api/findings", "/api/approvals", "/api/sessions",
@@ -1591,6 +1591,41 @@ class PrismorRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json({"ok": r.returncode == 0, "output": (r.stdout + r.stderr)[-4000:]},
                             status=200 if r.returncode == 0 else 500)
+            return
+
+        # POST /api/proxy/connect {"agents": ["claude"], "on": true}: put agents on the
+        # local proxy, or take them off. Off loosens, and an agent may not run
+        # `prismor proxy disconnect`, so that takes the password.
+        if path == "/api/proxy/connect":
+            from prismor.runtime import proxy_connect
+            try:
+                body = self._read_json_body()
+                agents, on = body.get("agents"), body.get("on")
+                if (not isinstance(agents, list) or not agents or not isinstance(on, bool)
+                        or any(not isinstance(a, str) or a not in proxy_connect.NAMES for a in agents)):
+                    raise ValueError("`agents` must name agents the proxy can be connected to, and `on` be true or false")
+            except (ValueError, AttributeError) as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            if not on and self._person_refused(body, "prismor proxy disconnect " + " ".join(agents)):
+                return
+            said: List[str] = []
+            try:
+                code = (proxy_connect.connect if on else proxy_connect.disconnect)(agents, say=said.append)
+            except Exception as exc:
+                self._send_json({"error": f"{type(exc).__name__}: {exc}"}, status=500)
+                return
+            # The lines that say what did not work are the ones a person needs.
+            wrong = [ln for ln in said if "not connected" in ln or "did not start" in ln
+                     or "your organization" in ln.lower()] if code else []
+            # Some connected: that is done, so the page must not show it as a failure.
+            some = on and any(ln.startswith(f"{proxy_connect.NAMES[a]}: connected.") for a in agents for ln in said)
+            # What connected but still needs a person. "this terminal" is the server's here.
+            notes = [ln.strip() for ln in said if "could not be set to start" in ln or "nothing blocks" in ln
+                     or ("  Note: " in ln and "this terminal" not in ln)]
+            failed = {"failed": wrong} if some else {"error": " ".join(wrong or said)}
+            self._send_json({"ok": not code, "said": said, "notes": notes, **(failed if code else {}),
+                             "proxy": proxy_connect.rows()}, status=409 if code and not some else 200)
             return
 
         # POST /api/extensions/approve — a human accepts an extension after review

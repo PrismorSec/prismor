@@ -133,6 +133,8 @@ _RECOMMENDED_RULE_IDS = frozenset({
     "persistence-windows-autorun",
     "cloud-metadata-ssrf",
     "mcp-arg-metadata-endpoint",
+    "agent-mailbox-tampering",
+    "agent-mailbox-tampering-shell",
 })
 
 # Recommended rules that ask the user (step_up) instead of blocking: actions an
@@ -181,10 +183,12 @@ def _local_jurisdiction(rule_id: str) -> bool:
 # (vault/secret paths, /etc/sudoers, urllib fetches) stay out: Python really
 # does open those. See shell_context.is_inert_script_literal.
 _SHELL_SYNTAX_RULE_IDS = frozenset({
+    "docker-push",
     "destructive-command",
     "dos-resource-exhaustion",
     "remote-execution",
     "rce-canary",
+    "cargo-publish",
     "git-remote-hijack",
     "nudge-git-force-push",
     "git-branch-force-delete",
@@ -192,6 +196,8 @@ _SHELL_SYNTAX_RULE_IDS = frozenset({
     "git-reset-hard",
     "git-stash-delete",
     "npm-publish",
+    "twine-upload",
+    "gem-push",
     "pkg-install-from-url",
     "secret-exfiltration",
     "credential-aggregation",
@@ -1368,6 +1374,60 @@ def _rule_hits(rule: "CompiledRule", text: str) -> bool:
     return rule.patterns.search(text) is not None
 
 
+def _layer_shape_error(raw: Dict[str, Any]) -> Optional[str]:
+    """Why a parsed policy layer has the wrong shape to merge, or None if it is fine.
+
+    Checks only what the merge and the compile step iterate, hash or index.
+    Skipping a layer drops all of it, so a shape that already loads and works
+    (an empty section, ``rule_ids: "*"``) stays valid; values are left to
+    validate_policy.
+    """
+    settings = raw.get("settings") or {}
+    if not isinstance(settings, dict):
+        return "'settings' must be a mapping"
+    for key in ("block_categories", "egress_allowlist", "manifest_patterns"):
+        value = settings.get(key) or []
+        if not isinstance(value, (list, str)):
+            return f"settings.{key}: must be a list"
+        if key != "egress_allowlist" and not all(isinstance(v, str) for v in value):
+            return f"settings.{key}: must be a list of strings"
+    for section, required, lists in (
+        ("rules", ("id",), ("event_types", "fields", "patterns", "add_patterns", "disable_patterns")),
+        ("allowlists", ("id", "rule_ids", "patterns"), ("rule_ids", "patterns")),
+    ):
+        entries = raw.get(section)
+        if not entries:
+            continue
+        if not isinstance(entries, list):
+            return f"'{section}' must be a list"
+        for i, entry in enumerate(entries):
+            prefix = f"{section}[{i}]"
+            if not isinstance(entry, dict):
+                return f"{prefix}: must be a mapping"
+            for field in required:
+                if entry.get(field) is None:
+                    return f"{prefix}: missing required field '{field}'"
+            for field in ("id", "category"):
+                if isinstance(entry.get(field), (list, dict)):
+                    return f"{prefix}.{field}: must be a string"
+            for field in lists:
+                if field not in entry:
+                    continue
+                value = entry[field]
+                if (value is None and field != "event_types") or (field == "rule_ids" and value == "*"):
+                    continue
+                if not isinstance(value, list) or any(isinstance(v, (list, dict)) for v in value):
+                    return f"{prefix}.{field}: must be a list of strings"
+            if section == "allowlists":
+                if not all(isinstance(v, str) for v in entry["patterns"]):
+                    return f"{prefix}.patterns: must be a list of strings"
+                continue
+            groups = entry.get("pattern_groups") or {}
+            if not isinstance(groups, dict) or not all(isinstance(v or [], (list, str)) for v in groups.values()):
+                return f"{prefix}.pattern_groups: must be a mapping of lists"
+    return None
+
+
 def _last_good_path(path: Path) -> Path:
     return path.with_name(f".{path.stem}.last-good{path.suffix}")
 
@@ -1389,7 +1449,8 @@ def _load_last_good(path: Path) -> Optional[Dict[str, Any]]:
         raw = _load_yaml(good) if good.exists() else None
     except Exception:
         return None
-    return raw if isinstance(raw, dict) else None
+    # A copy saved before the shape was checked may itself be broken.
+    return raw if isinstance(raw, dict) and not _layer_shape_error(raw) else None
 
 
 class AllowlistEntry:
@@ -1628,6 +1689,9 @@ class PolicyEngine:
         self.mcp_session_tool_limit_source = "default"
         self.rate_limit_source: str = "default"
         self.rate_limit_error: Optional[str] = None
+        self.denial_breaker: Optional[Dict[str, Any]] = None
+        self.denial_breaker_source: str = "default"
+        self.denial_breaker_error: Optional[str] = None
         self.outputs: List[Dict[str, Any]] = []
         self.semantic_guard_config: Dict[str, Any] = {}
         self.sandbox_config: Dict[str, Any] = {}
@@ -1654,6 +1718,10 @@ class PolicyEngine:
                 self.parent_rules = self._parent_rules(workspace)
             except Exception as exc:  # it can only add blocks: go on without it
                 sys.stderr.write(f"[prismor] parent policy not applied: {exc}\n")
+
+    @property
+    def estimates_spend(self) -> bool:
+        return bool(self.spend_budgets and self.merged_rules.get("spend-budget-projected", {}).get("enabled"))
 
     def _parent_rules(self, workspace: Path) -> List[CompiledRule]:
         """Blocking rules from the nearest parent policy, for a folder that has
@@ -1861,6 +1929,13 @@ class PolicyEngine:
                 # Reject the whole invalid layer before it can weaken the
                 # previous rate rules while leaving their settings behind.
                 self.rate_limit_error = "; ".join(_rate_errors)
+                return
+        if "denial_breaker" in _layer_settings:
+            from prismor.runtime.ratelimit import validate_denial_breaker
+            _db_errors = validate_denial_breaker(_layer_settings["denial_breaker"])
+            if _db_errors:
+                # Reject the whole invalid layer before it can weaken earlier layers.
+                self.denial_breaker_error = "; ".join(_db_errors)
                 return
         # A repo may bring its own MCP allow list, but not replace or switch off
         # the one the user or the machine's admin already set.
@@ -2072,6 +2147,45 @@ class PolicyEngine:
         if "rate_limit" in override_settings:
             self.rate_limit_source = source
             self.rate_limit_error = None
+        if isinstance(override_settings.get("denial_breaker"), dict):
+            from prismor.runtime.ratelimit import DENIAL_BREAKER_DEFAULTS
+            _db_in = override_settings["denial_breaker"]
+            _db_earlier = settings.get("denial_breaker")
+            if source == "remote":
+                # Signed org policy resets over defaults — never inherit looser
+                # local/project thresholds (e.g. consecutive: 999).
+                override_settings["denial_breaker"] = {
+                    **DENIAL_BREAKER_DEFAULTS,
+                    **_db_in,
+                }
+                self.denial_breaker_source = "remote"
+                self.denial_breaker_error = None
+            elif source == "project" and isinstance(_db_earlier, dict) and _db_earlier.get("enabled") is True:
+                # Project layer is tighten-only when user/system already enabled the breaker.
+                _db_merged = {**DENIAL_BREAKER_DEFAULTS, **_db_earlier}
+                if _db_in.get("enabled") is False:
+                    sys.stderr.write(
+                        "[prismor] Ignoring settings.denial_breaker.enabled: false from the "
+                        "project policy layer (already enabled in an earlier policy layer)\n"
+                    )
+                _db_merged["enabled"] = True
+                if "consecutive" in _db_in:
+                    _db_merged["consecutive"] = min(int(_db_merged["consecutive"]), int(_db_in["consecutive"]))
+                if "total" in _db_in:
+                    _db_merged["total"] = min(int(_db_merged["total"]), int(_db_in["total"]))
+                if "action" in _db_in:
+                    if _db_merged["action"] != "block" and _db_in["action"] == "block":
+                        _db_merged["action"] = "block"
+                override_settings["denial_breaker"] = _db_merged
+                self.denial_breaker_error = None
+            else:
+                override_settings["denial_breaker"] = {
+                    **DENIAL_BREAKER_DEFAULTS,
+                    **(_db_earlier if isinstance(_db_earlier, dict) else {}),
+                    **_db_in,
+                }
+                self.denial_breaker_source = source
+                self.denial_breaker_error = None
         if "default_mode" in override_settings or "mode" in override_settings:
             self._default_mode_source = source
         # semantic_guard is a nested stanza with its own defaults (enabled,
@@ -2235,8 +2349,9 @@ class PolicyEngine:
                     _sys_raw = _load_yaml(user_path) if user_path.exists() else None
                 except Exception:
                     _sys_raw = None
-                _sys_settings = (_sys_raw or {}).get("settings") or {} if isinstance(_sys_raw, dict) else {}
-                if override_path is not None and _sys_settings.get("allow_project_policy") is not True:
+                _sys_settings = _sys_raw.get("settings") if isinstance(_sys_raw, dict) else None
+                if override_path is not None and not (
+                        isinstance(_sys_settings, dict) and _sys_settings.get("allow_project_policy") is True):
                     self.project_policy_ignored = str(override_path)
                     override_path = None
             if not user_path.exists() or (override_path is not None
@@ -2250,6 +2365,9 @@ class PolicyEngine:
                 override_raw = _load_yaml(layer_path)
                 if override_raw is not None and not isinstance(override_raw, dict):
                     raise ValueError("the top level must be a mapping (version:, rules:, settings:)")
+                _shape_error = _layer_shape_error(override_raw or {})
+                if _shape_error:
+                    raise ValueError(_shape_error)
                 _rate_settings = (override_raw or {}).get("settings") or {}
                 if "mcp_tool_repeat_limits" in _rate_settings:
                     from prismor.runtime.ratelimit import validate_repeat_limits
@@ -2269,6 +2387,12 @@ class PolicyEngine:
                     if _rate_errors:
                         self.rate_limit_error = "; ".join(_rate_errors)
                         raise ValueError(self.rate_limit_error)
+                if "denial_breaker" in _rate_settings:
+                    from prismor.runtime.ratelimit import validate_denial_breaker
+                    _db_errors = validate_denial_breaker(_rate_settings["denial_breaker"])
+                    if _db_errors:
+                        self.denial_breaker_error = "; ".join(_db_errors)
+                        raise ValueError(self.denial_breaker_error)
             except Exception as exc:  # malformed YAML or shape: fall back, say so
                 override_raw = None
                 detail = " ".join(str(exc).split())[:240]
@@ -2338,6 +2462,8 @@ class PolicyEngine:
         # Compile settings.
         self.block_categories = set(settings.get("block_categories", []))
         self.rate_limit = settings.get("rate_limit")
+        from prismor.runtime.ratelimit import normalize_denial_breaker
+        self.denial_breaker = normalize_denial_breaker(settings.get("denial_breaker"))
         from prismor.runtime import budgets as _budgets
         _spend_errors: List[str] = []
         for _key, _check in (("models", _budgets.validate_models),
@@ -2842,6 +2968,16 @@ class PolicyEngine:
 
             if matched_evidence is None:
                 continue
+
+            if rule.id == "git-amend-published":
+                # Today's HEAD says nothing about a past or completed command.
+                if self.stored or not _is_pre_action_event(event) or not self.workspace:
+                    continue
+                from prismor.runtime.command_facts import published_amend
+                fact = published_amend(str(event.get("command") or ""), self.workspace,
+                                       str((event.get("metadata") or {}).get("cwd") or ""))
+                if not fact:
+                    continue
 
             when_holds: Optional[bool] = None
             if rule.when is not None:
@@ -4809,10 +4945,15 @@ class PolicyEngine:
 
     def _extract_manifest_pins(self, content: str, ecosystem: str) -> List[Tuple[str, str]]:
         """Return [(name, version), ...] of exact-pinned dependencies for
-        `ecosystem` found anywhere in `content`. Range-specified versions
-        (^, ~, >=, caret-implied, ...) are skipped — they don't resolve to
-        a single OSV-queryable version.
+        `ecosystem` found anywhere in `content`, except on lines starting
+        with `-`. Range-specified versions (^, ~, >=, caret-implied, ...)
+        are skipped — they don't resolve to a single OSV-queryable version.
         """
+        # A patch's removed lines hold the old pins. The first pin of a name
+        # counts, so reading them would judge an upgrade by what it removes and
+        # let a downgrade through. In a whole file no `-` line holds a pin: in
+        # requirements.txt those are pip options (-r, -e, --index-url).
+        content = re.sub(r"(?m)^-.*", "", content)
         if ecosystem == "npm":
             return [(m.group(1), m.group(2)) for m in _NPM_MANIFEST_PIN_RE.finditer(content)]
         if ecosystem == "pip":
@@ -4827,6 +4968,7 @@ class PolicyEngine:
                     continue
                 version = m.group(2) or m.group(3)
                 out.append((name, version))
+            out.extend((m.group(1), m.group(2)) for m in _CARGO_TABLE_PIN_RE.finditer(content))
             return out
         return []
 
@@ -6413,8 +6555,8 @@ def _without_plain_data(cmd: str) -> str:
     """
     if "<<" not in cmd:
         return cmd
-    from prismor.runtime.shell_context import data_heredoc_spans
-    for start, end in reversed(data_heredoc_spans(cmd, written_files=False)):
+    from prismor.runtime.shell_context import data_heredoc_spans, source_file_spans
+    for start, end in sorted({*data_heredoc_spans(cmd, written_files=False), *source_file_spans(cmd)}, reverse=True):
         kept = [line for line in cmd[start:end].splitlines(keepends=True)
                 if _basename_command_words(_equate_shell(line)) != line
                 or _PROTECTED_NAME_RE.search(line)]
@@ -6996,6 +7138,73 @@ def _resolve_path(path: str) -> str:
     return "\n".join(seen)
 
 
+_SHELL_PROFILE = re.compile(r"(?:^|[/\\])\.(?:zshrc|zlogin|bash_profile|bash_login|profile|bashrc)$")
+_OLD_KEYS = ("old_string", "old_str", "old_text", "oldstring", "oldtext", "target", "targetcontent")
+_NEW_KEYS = ("new_string", "new_str", "new_text", "newstring", "newtext", "replacement", "replacementcontent")
+
+
+def _edit_calls(value: Any) -> List[Tuple[str, str]]:
+    """(old, new) of each edit in a tool call's arguments, in any agent's spelling."""
+    if isinstance(value, list):
+        return [e for v in value for e in _edit_calls(v)]
+    if not isinstance(value, dict):
+        return []
+    args = {str(k).lower(): v for k, v in value.items() if isinstance(v, str)}
+    old = next((args[k] for k in _OLD_KEYS if k in args), None)
+    if old is not None:
+        return [(old, next((args[k] for k in _NEW_KEYS if k in args), ""))]
+    return [e for v in value.values() for e in _edit_calls(v)]
+
+
+def _patch_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value if re.search(r"(?m)^\*\*\* (?:Add|Update|Delete) File:", value) else ""
+    inner = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return next(filter(None, map(_patch_text, inner)), "")
+
+
+def _model_address_edit(event: Dict[str, Any]) -> str:
+    """"CLOUD_CODE_URL" when a write to a shell profile adds, changes or removes that
+    line: `prismor proxy connect antigravity` keeps the agent's model address there.
+
+    ponytail: compares the lines that name it, so shell code above it that stops the
+    profile early, or a later file that sets it again, is not seen."""
+    path, name = str(event.get("path") or ""), "CLOUD_CODE_URL"
+    if event.get("type") != "file_write" or not any(map(_SHELL_PROFILE.search, _resolve_path(path).split("\n"))):
+        return ""
+    meta, new = event.get("metadata"), str(event.get("content") or "")
+    meta = meta if isinstance(meta, dict) else {}
+
+    def lines(text: str, sign: str = "") -> List[str]:
+        return sorted(ln[len(sign):].strip() for ln in text.splitlines() if name in ln and ln.startswith(sign))
+    try:
+        with open(Path(str(meta.get("cwd") or "."), Path(path).expanduser()), encoding="utf-8", errors="replace") as fh:
+            text = fh.read(1 << 20)
+    except (OSError, ValueError, RuntimeError):
+        text = ""
+    patch = _patch_text(new) or _patch_text(meta)   # the content is left out for a patch's later files
+    if patch:
+        for section in re.split(r"(?m)^(?=\*\*\* (?:Add|Update|Delete) File:)", patch):
+            head = re.match(r"\*\*\* (\w+) File:[ \t]*(.+?)[ \t]*(?:\n|\Z)", section)
+            if head and (path == head[2] or path.endswith("/" + head[2])) and (
+                    lines(text) if head[1] == "Delete" else lines(section, "-") != lines(section, "+")):
+                return name
+        return ""
+    edits = _edit_calls(meta)
+    if edits:
+        after = text
+        for old, put in edits:
+            after = after.replace(old, put) if old else after
+        # Done on the file, since an edit next to the line can comment it out. When the
+        # file is not here to read, or has the edit already, by what the edit itself names.
+        if after != text:
+            return name if lines(after) != lines(text) else ""
+        return name if lines("\n".join(o for o, _ in edits)) != lines("\n".join(n for _, n in edits)) else ""
+    if not lines(new) and re.search(r'(?i)"(?:command|mode)": "(?:append|insert)"|insert_?line', json.dumps(meta, default=str)):
+        return ""               # adds to the file, so it cannot take the line out
+    return name if lines(text) != lines(new) else ""
+
+
 def _extract_fields(event: Dict[str, Any]) -> Dict[str, str]:
     """Extract all matchable fields from an event."""
     combined_parts = []
@@ -7021,6 +7230,7 @@ def _extract_fields(event: Dict[str, Any]) -> Dict[str, str]:
     return {
         "command": _normalize_command(raw_command, str((event.get("metadata") or {}).get("cwd") or "")),
         "path": _resolve_path(raw_path),
+        "model_address": _model_address_edit(event),
         "url": str(event.get("url", "")),
         "combined_text": "\n".join(combined_parts),
         # MCP identity + arguments, exposed so a custom guardrail can match on
@@ -7341,9 +7551,20 @@ _PIP_MANIFEST_PIN_RE = re.compile(
 _GO_MANIFEST_PIN_RE = re.compile(
     r'([A-Za-z0-9.\-]+(?:/[A-Za-z0-9._~\-]+)+)\s+(v\d+\.\d+\.\d+[\w.\-+]*)'
 )
+# A leading `=` (Cargo's exact pin) is matched outside the version group.
 _CARGO_MANIFEST_PIN_RE = re.compile(
-    r'([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"(\d[0-9A-Za-z.\-+]*)"'
-    r'|\{[^}]*?version\s*=\s*"(\d[0-9A-Za-z.\-+]*)"[^}]*?\})'
+    r'([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"'
+    r'|\{[^}]*?version\s*=\s*"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"[^}]*?\})'
+)
+# The same pin written as its own table: `[dependencies.time]`, then `version`
+# on a later line. It reads snippets and patches too, so a line may start with
+# `+` or a space, and a header may be a hunk's `@@` anchor. Only the table's
+# first `version` counts, and only before the next header, hunk or file.
+_CARGO_TABLE_PIN_RE = re.compile(
+    r'^(?:@@|[+ ])?[ \t]*\[[^\]\n]*?dependencies\.["\']?([A-Za-z][A-Za-z0-9_-]*)["\']?\][^\n]*'
+    r'(?:\n(?![+ ]?[ \t]*(?:\[|version[ \t]*=)|@@|\*\*\*)[^\n]*)*'
+    r'\n[+ ]?[ \t]*version[ \t]*=[ \t]*"(?:=[ \t]*)?(\d[0-9A-Za-z.\-+]*)"',
+    re.MULTILINE,
 )
 # Cargo.toml [package] metadata keys that look like `key = "value"` but
 # aren't dependencies — most importantly the crate's own `version =
@@ -7638,11 +7859,15 @@ def policy_layer_error(text: str) -> Optional[str]:
                else yaml.safe_load(text))
         if raw is not None and not isinstance(raw, dict):
             raise ValueError("the top level must be a mapping (version:, rules:, settings:)")
+        shape_error = _layer_shape_error(raw or {})
+        if shape_error:
+            raise ValueError(shape_error)
         settings = (raw or {}).get("settings") or {}
         from prismor.runtime import ratelimit
         for key, check in (("mcp_tool_repeat_limits", ratelimit.validate_repeat_limits),
                            ("mcp_session_tool_limit", ratelimit.validate_session_tool_limit),
-                           ("rate_limit", ratelimit.validate_settings)):
+                           ("rate_limit", ratelimit.validate_settings),
+                           ("denial_breaker", ratelimit.validate_denial_breaker)):
             if key in settings:
                 errors = check(settings[key])
                 if errors:
@@ -7718,8 +7943,9 @@ def validate_policy(path: Path) -> List[str]:
 
     # `rules` is optional: a settings-only policy (what `prismor egress ...`
     # writes) is valid and adds no rules.
-    if not isinstance(raw.get("rules", []), list):
-        errors.append("'rules' must be a list")
+    shape_error = _layer_shape_error(raw)
+    if shape_error:
+        errors.append(shape_error)
         return errors
 
     if "mcp_tool_repeat_limits" in (raw.get("settings") or {}):
@@ -7733,6 +7959,10 @@ def validate_policy(path: Path) -> List[str]:
     if "rate_limit" in (raw.get("settings") or {}):
         from prismor.runtime.ratelimit import validate_settings
         errors.extend(validate_settings(raw["settings"]["rate_limit"]))
+
+    if "denial_breaker" in (raw.get("settings") or {}):
+        from prismor.runtime.ratelimit import validate_denial_breaker
+        errors.extend(validate_denial_breaker(raw["settings"]["denial_breaker"]))
 
     from prismor.runtime import budgets as _budgets
     for _key, _check in (("models", _budgets.validate_models),
@@ -7769,9 +7999,9 @@ def validate_policy(path: Path) -> List[str]:
             errors.append(f"{prefix}: duplicate rule id '{rule_id}'")
         seen_ids.add(rule_id)
 
-        for j, pattern in enumerate(rule.get("patterns", [])):
+        for j, pattern in enumerate(rule.get("patterns") or []):
             try:
-                re.compile(pattern)
+                re.compile(str(pattern))
             except re.error as e:
                 errors.append(f"{prefix}.patterns[{j}]: invalid regex: {e}")
 
@@ -7924,6 +8154,7 @@ def export_effective_policy(engine: "PolicyEngine") -> Dict[str, Any]:
             "mcp_transport_action": engine.mcp_transport_action,
             "mcp_tool_repeat_limits": engine.mcp_tool_repeat_limits,
             "mcp_session_tool_limit": engine.mcp_session_tool_limit,
+            "denial_breaker": engine.denial_breaker,
             "supply_chain_install_check": engine.supply_chain_install_check,
             "supply_chain_transitive_scan": engine.supply_chain_transitive_scan,
             "semantic_guard": engine.semantic_guard_config,

@@ -230,6 +230,20 @@ def build(events: List[Dict[str, Any]], now: Optional[datetime] = None) -> Dict[
 
 
 def session_agents(session_id: str) -> Dict[str, Any]:
+    from prismor.runtime.attribution import _app_records, spawn_links
+    from prismor.runtime.devlog import _redact
+
+    out = _session_agents(session_id)
+    # Which session started this one and which it started. Here, not only in /dev,
+    # so the page header has them as soon as it opens.
+    links = spawn_links(session_id)
+    if links:
+        links["title"] = next((r[3] for r in _app_records() if session_id in r[1]), "")
+        out["launches"] = _redact(links)
+    return out
+
+
+def _session_agents(session_id: str) -> Dict[str, Any]:
     from prismor.runtime.attribution import app_session
     from prismor.runtime.devlog import _redact
     from prismor.runtime.store import _connect_ro, prismor_home

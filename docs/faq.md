@@ -165,9 +165,9 @@ A few things do make network requests:
 
 - **Update check.** Prismor asks PyPI for the latest version at most once a
   day. Set `PRISMOR_NO_UPDATE_CHECK=1` to stop it.
-- **Dashboard icons.** Your browser loads agent icons from `thesvg.org`, and the
-  favicon of each site an agent read from that site. Session data is not sent,
-  but those sites see the request.
+- **Site icons in the dashboard.** Your browser loads the favicon of each site an
+  agent read, from that site. Session data is not sent, but those sites see the
+  request. All other icons ship with Prismor.
 - **Cost prices.** To estimate token cost, Prismor downloads a public price
   list at most every 12 hours. Set `PRISMOR_PRICING_OFFLINE=1` to never fetch.
 - **Advisory feed, only when you ask.** The feed that shipped with your
@@ -210,8 +210,25 @@ Local protection stays on after logout.
 
 ## How do I delete my data?
 
-There is no single "delete my data" command that we could find. Prismor's data
-is ordinary files, so you delete them by hand. The default locations are:
+For old session history there is a command. You run it yourself, in a terminal,
+with your Prismor password. An agent can run the first two commands, not the last two:
+
+```bash
+prismor storage                            # what takes the space
+prismor storage --older-than 90d           # what that age would remove; changes nothing
+prismor storage remove --older-than 90d    # remove it
+prismor storage compact                    # give the freed space back to the disk
+```
+
+It removes whole sessions: their log files, and their steps, findings, timings
+and session entry in the database. It
+keeps the signed audit trail, spend history, secrets, policy, approvals, trust
+baselines, files it does not know, and sessions still waiting to be uploaded.
+`compact` locks the database while it runs and needs free disk space of about
+twice the data that stays, so close your agents first.
+
+Everything else is ordinary files, so you delete them by hand. The default
+locations are:
 
 | What | Where |
 |---|---|
@@ -409,7 +426,7 @@ PreSkillShellCommand hooks (Claude Code 2.1.329 or later), so a hook that cannot
 start at all, such as a moved Python, or that times out, blocks the call
 too. Until the install is fixed (`prismor install-hooks`), or the hooks are
 removed ([Disabling Prismor](disabling-prismor.md)), Claude cannot run tools. See
-[Agent integrations](../AGENT_INTEGRATIONS.md) and
+[Agent integrations](../docs/reference/AGENT_INTEGRATIONS.md) and
 [Semantic Guard](semantic-guard.md).
 
 ## How do I update Prismor?

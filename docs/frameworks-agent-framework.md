@@ -41,7 +41,7 @@ from agent_framework.openai import OpenAIChatClient
 from prismor.agent_framework import PrismorMiddleware
 
 agent = Agent(
-    client=OpenAIChatClient(model="gpt-4o-mini"),
+    client=OpenAIChatClient(model="gpt-6-luna"),
     name="ops",
     tools=[run_shell, lookup_order],
     middleware=[PrismorMiddleware(name="ops-bot", mode="enforce")],

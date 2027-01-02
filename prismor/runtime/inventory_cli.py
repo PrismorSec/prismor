@@ -134,7 +134,7 @@ def _emit(rows, sink_names, settings, *, report: bool, workspace: Path) -> None:
     from prismor.runtime.sinks import dispatch_inventory
     configured = _resolve_refs(list(settings.get("sinks") or []), workspace)
     chosen = []
-    if sink_names:
+    if sink_names and "*" not in sink_names:
         by_name = {str(item.get("name") or item.get("type")): item for item in configured if isinstance(item, dict)}
         for name in sink_names:
             if name in by_name:

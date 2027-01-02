@@ -140,7 +140,7 @@ browser extension, a hosted connector or a plugin, is recorded the first time it
 is used, as `installed by: observed` and unreviewed. Hooks are not,
 because they run whether or not anything uses them.
 
-The session page has an "Extensions in this session" panel: each extension with
+The session page has an **Extensions** card that opens a list: each extension with
 its origin, who installed it, the calls it caused in that session, the documents
 it sent the agent to read, and a review button. The Extensions tab opens on the
 by-session view, with by-agent and installed views beside it. The agent page
